@@ -1,8 +1,9 @@
 # Rustball · Estado del proyecto
 
-Resumen verificable del juego de fútbol en Rust inspirado en PES 2017.
-Última verificación: **630 tests en el workspace** (`cargo test --workspace`)
-y smokes de ventana de menú, partido 1P y 2P con salida 0.
+Resumen verificable del juego de fútbol en Rust con contenido propio.
+Última verificación: suite completa del workspace en verde
+(`cargo test --workspace`) y smokes de ventana (menú, partido y entrenamiento)
+con salida 0.
 
 ## Cómo ejecutar
 
@@ -16,24 +17,24 @@ cargo run -p rb-app -- season  # liga completa simulada
 
 ## Crates
 
-| crate | contenido | tests |
-|---|---|---|
-| `rb-core` | matemática 2D, RNG determinista, JSON y fechas propios, clima | 16 |
-| `rb-data` | modelo editable, persistencia, importadores PES/modernos, pirámide, selecciones y presets | 46 |
-| `rb-comp` | fixtures, tablas, llaves, temporada completa y formatos personalizados | 38 |
-| `rb-sim` | motor de partido: física, IA, reglas, set pieces, tanda, entrenamiento | 114 |
-| `rb-render` | framebuffer, cancha/estadio, sprites, HUD, escudos, clima, ventana Win32 y gamepad | 147 |
-| `rb-audio` | síntesis, mezcla, ambiente de clima/tribuna y salida waveOut | 43 |
-| `rb-ui` | pantallas, modos offline, editor, carrera y leyenda | 146 + integración |
-| `rb-app` | bucle de juego en ventana, CLI y consola interactiva | 29 |
+| crate | contenido |
+|---|---|
+| `rb-core` | matemática 2D, RNG determinista, JSON y fechas propios, clima |
+| `rb-data` | modelo editable, persistencia, importadores genéricos, pirámide, selecciones y presets |
+| `rb-comp` | fixtures, tablas, llaves, temporada completa y formatos personalizados |
+| `rb-sim` | motor de partido: física, IA, reglas, set pieces, tanda, entrenamiento |
+| `rb-render` | framebuffer, cancha/estadio, sprites, HUD, escudos, clima, ventana Win32, presentación GPU y gamepad |
+| `rb-audio` | síntesis, mezcla, ambiente de clima/tribuna y salida waveOut |
+| `rb-ui` | pantallas, modos offline, editor, carrera y leyenda |
+| `rb-app` | bucle de juego en ventana, CLI y consola interactiva |
 
 ## Contenido
 
-- Base de PES 2017 importada: **501 equipos, 12.139 jugadores y 16 ligas**
-  (`cargo run -p rb-data --example import_pes_db`).
-- Planteles modernos con overall real de Transfermarkt aplicados sobre el mundo
-  guardado: **533 equipos y 21.404 jugadores** en `saves/world.json`
-  (`cargo run -p rb-data --example import_modern`).
+- Contenido por defecto 100% propio: liga de ejemplo generada por código
+  (`rb_data::sample`) con equipos, jugadores, escudos y colores ficticios.
+- El mundo es JSON editable (`World::save` / `World::load`); los datos reales
+  sólo se cargan con importadores opcionales que aporta el usuario (fuentes y
+  licencias en `docs/DATOS_REALES.md`).
 
 ## Modos offline
 
@@ -59,9 +60,7 @@ y Editor completo (equipos, jugadores, competiciones, reglas, formaciones).
 
 - Animaciones más ricas (más poses, transiciones, festejos en cancha).
 - IA de compañeros más profunda (triangulaciones, rupturas coordinadas).
-- Atributos reales de PES: la zona de stats de `Player.bin` no se pudo mapear
-  todavía (documentado en las investigaciones del workspace).
-- Más contenido de ligas y competiciones desde los datos modernos.
+- Más contenido de ligas y competiciones con datos propios o abiertos.
 
 ## Migración GPU (wgpu)
 

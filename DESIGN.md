@@ -1,15 +1,15 @@
 # Rustball · Diseño técnico
 
-Juego de fútbol en Rust inspirado en PES 2017, **solo modos offline**, con
-editor completo y competiciones personalizadas.
+Juego de fútbol en Rust con **solo modos offline**, editor completo y
+competiciones personalizadas.
 
 ## Objetivo de calidad
 
-El norte es el feel de PES 2017: control de balón con peso, pases con contexto,
-remates con dirección/efecto, defensa con timing, IA de compañeros que se
-desmarcan, cámara de cancha, HUD y transmisión. No se copia ningún asset ni
-código propietario: se reconstruye el comportamiento a partir de la experiencia
-de juego. Todos los datos y gráficos son propios/generados.
+El norte es el feel del fútbol de consola clásico: control de balón con peso,
+pases con contexto, remates con dirección/efecto, defensa con timing, IA de
+compañeros que se desmarcan, cámara de cancha, HUD y transmisión. No se copia
+ningún asset ni código propietario: el comportamiento se reconstruye a partir de
+la experiencia de juego. Todos los datos y gráficos son propios/generados.
 
 ## Restricciones del entorno (importante)
 
