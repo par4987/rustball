@@ -125,6 +125,17 @@ el usuario.
 
 MIT OR Apache-2.0. Ver [LICENSE-MIT](LICENSE-MIT) y [LICENSE-APACHE](LICENSE-APACHE).
 
+## Cómo se construyó
+
+El proyecto se desarrolló desde **DeepSeek Harness** usando **SubQ Savant** como
+agente de código. Savant trabajó sobre el workspace completo en una sola sesión
+larga, sin chunking del código: migración del render 3D al pipeline GPU de wgpu
+(manteniendo el rasterizador por software como fallback), eliminación de las
+dependencias de datos propietarias, reescritura de gráficos y verificación
+continua con la suite de tests del workspace.
+
+![Partido](docs/media/match_play.png)
+
 ## Créditos
 
-Desarrollado desde **DeepSeek Harness** usando **SubQ Savant**.
+Hecho desde **DeepSeek Harness** con **SubQ Savant**.
