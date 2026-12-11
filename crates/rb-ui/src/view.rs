@@ -1,0 +1,1113 @@
+//! Vista textual de cada pantalla.
+//!
+//! `ScreenView` es el contrato entre la lógica de UI y cualquier frontend:
+//! título, líneas de detalle, menú ya numerado, mensaje y prompt pendiente.
+
+use crate::career::Career;
+use crate::match_mode::team_strength;
+use crate::screen::{AppState, Message, Mode};
+use crate::text;
+
+/// Campo pendiente de entrada, listo para mostrar.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PromptView {
+    pub label: String,
+    pub current: String,
+    pub hint: String,
+}
+
+/// Todo lo que un frontend necesita dibujar de una pantalla.
+#[derive(Debug, Clone)]
+pub struct ScreenView {
+    pub title: String,
+    pub mode: Mode,
+    pub breadcrumb: String,
+    pub lines: Vec<String>,
+    pub menu: Vec<String>,
+    pub message: Option<Message>,
+    pub prompt: Option<PromptView>,
+    pub footer: String,
+}
+
+impl ScreenView {
+    /// Render plano (consola, tests, logs).
+    pub fn to_text(&self) -> String {
+        let mut out = String::new();
+        out.push_str(&self.title);
+        out.push('\n');
+        if !self.breadcrumb.is_empty() {
+            out.push_str(&self.breadcrumb);
+            out.push('\n');
+        }
+        out.push_str(&text::divider(self.title.chars().count().max(24)));
+        out.push('\n');
+        for line in &self.lines {
+            out.push_str(line);
+            out.push('\n');
+        }
+        if !self.lines.is_empty() {
+            out.push('\n');
+        }
+        for line in &self.menu {
+            out.push_str(line);
+            out.push('\n');
+        }
+        if let Some(message) = &self.message {
+            out.push('\n');
+            out.push_str(if message.error { "✗ " } else { "· " });
+            out.push_str(&message.text);
+            out.push('\n');
+        }
+        if let Some(prompt) = &self.prompt {
+            out.push('\n');
+            out.push_str(&format!(
+                "{}: {} ({})\n",
+                prompt.label, prompt.current, prompt.hint
+            ));
+        }
+        out.push('\n');
+        out.push_str(&self.footer);
+        out.push('\n');
+        out
+    }
+}
+
+/// Arma la vista de la pantalla actual.
+pub fn build(state: &AppState) -> ScreenView {
+    let items = state.menu_items();
+    let menu = items
+        .iter()
+        .enumerate()
+        .map(|(index, item)| {
+            format!(
+                "{} {}",
+                if index == state.cursor { ">" } else { " " },
+                item.label
+            )
+        })
+        .collect();
+    let search_prompt = state
+        .pending_prompt
+        .as_ref()
+        .map(|p| p.target == crate::screen::PromptTarget::PickerSearch)
+        .unwrap_or(false);
+    let prompt = state.pending_prompt.as_ref().map(|p| PromptView {
+        label: p.label.clone(),
+        current: p.current.clone(),
+        hint: if p.target == crate::screen::PromptTarget::PickerSearch {
+            "texto a buscar · vacío limpia el filtro".to_string()
+        } else {
+            p.kind.hint()
+        },
+    });
+    let picker_screen = matches!(
+        state.screen,
+        crate::screen::Screen::TeamPicker | crate::screen::Screen::PlayerPicker
+    );
+    let footer = if prompt.is_some() {
+        if search_prompt {
+            "escribí el texto y enter · vacío = limpiar filtro".to_string()
+        } else {
+            "escribí el valor y enter · vacío = cancelar".to_string()
+        }
+    } else if picker_screen {
+        "w/s navegar · enter elegir · b volver · «Buscar» filtra · «Orden» cambia el criterio"
+            .to_string()
+    } else {
+        "w/s mover · enter elegir · número atajo · b volver · h inicio · q salir".to_string()
+    };
+    ScreenView {
+        title: state.screen.title().to_string(),
+        mode: state.screen.mode(),
+        breadcrumb: breadcrumb(state),
+        lines: detail_lines(state),
+        menu,
+        message: state.message.clone(),
+        prompt,
+        footer,
+    }
+}
+
+fn breadcrumb(state: &AppState) -> String {
+    let mut parts: Vec<String> = state
+        .history
+        .iter()
+        .map(|screen| screen.title().to_string())
+        .collect();
+    parts.push(state.screen.title().to_string());
+    if parts.len() <= 1 {
+        String::new()
+    } else {
+        parts.join(" › ")
+    }
+}
+
+fn detail_lines(state: &AppState) -> Vec<String> {
+    match state.screen {
+        crate::screen::Screen::MainMenu => vec![
+            format!(
+                "Rustball v{} · mundo: {} · temporada {} · {} equipos · {} competiciones",
+                env!("CARGO_PKG_VERSION"),
+                state.world.meta.name,
+                state.world.meta.season,
+                state.world.teams.len(),
+                state.world.competitions.len()
+            ),
+            "Juego de fútbol offline: amistosos, competiciones, carrera, entrenamiento y editor.".into(),
+        ],
+        crate::screen::Screen::FriendlySetup => {
+            let mut lines = Vec::new();
+            if let Some(team) = state.friendly_home {
+                lines.push(format!(
+                    "Local: {} · fuerza {}",
+                    text::team_name(&state.world, team),
+                    team_strength(&state.world, team)
+                ));
+            }
+            if let Some(team) = state.friendly_away {
+                lines.push(format!(
+                    "Visitante: {} · fuerza {}",
+                    text::team_name(&state.world, team),
+                    team_strength(&state.world, team)
+                ));
+            }
+            lines.push("Reglas de amistoso: 3 cambios, banco de 7.".into());
+            lines
+        }
+        crate::screen::Screen::MatchResult => match &state.last_match {
+            Some(report) => vec![
+                report.summary(&state.world),
+                format!(
+                    "Semilla {} · {}",
+                    report.seed,
+                    if report.from_sim {
+                        "goles del motor rb-sim"
+                    } else {
+                        "modelo rápido de respaldo"
+                    }
+                ),
+            ],
+            None => vec!["Todavía no jugaste ningún partido.".into()],
+        },
+        crate::screen::Screen::CompetitionMenu => vec![format!(
+            "{} competiciones en el mundo.",
+            state.world.competitions.len()
+        )],
+        crate::screen::Screen::CompetitionDetail => match state.selected_competition {
+            Some(id) => competition_lines(state, id),
+            None => vec!["No hay competición seleccionada.".into()],
+        },
+        crate::screen::Screen::CompetitionTeams => match state.selected_competition {
+            Some(id) => {
+                let teams = state.world.teams_of(id);
+                let mut lines = vec![format!("{} equipos inscriptos.", teams.len())];
+                for team in teams {
+                    lines.push(format!(
+                        "· {} ({})",
+                        team.name,
+                        team.short_name
+                    ));
+                }
+                lines
+            }
+            None => Vec::new(),
+        },
+        crate::screen::Screen::CompetitionRules => match state.selected_competition {
+            Some(id) => {
+                let mut lines = competition_lines(state, id);
+                let comp = state.world.competition(id);
+                if let Some(comp) = comp {
+                    if comp.rules.substitutions > comp.rules.bench_size {
+                        lines.push("⚠ Las sustituciones superan el tamaño del banco.".into());
+                    }
+                }
+                lines
+            }
+            None => Vec::new(),
+        },
+        crate::screen::Screen::CompetitionResult => match &state.last_competition {
+            Some(outcome) => {
+                let mut lines = vec![format!(
+                    "Campeón: {}",
+                    outcome.champion_name(&state.world)
+                )];
+                for table in &outcome.tables {
+                    lines.extend(text::table_lines(&state.world, table));
+                    lines.push(String::new());
+                }
+                if let Some(bracket) = &outcome.bracket {
+                    lines.push(format!(
+                        "Llave de {} rondas · {} partidos jugados.",
+                        bracket.rounds.len(),
+                        outcome.matches_played
+                    ));
+                }
+                lines
+            }
+            None => vec!["No hay resultado de competición.".into()],
+        },
+        crate::screen::Screen::CustomCompetitionEditor => {
+            let spec = &state.custom.spec;
+            let mut lines = vec![
+                format!(
+                    "{} · {} equipos · {} grupo(s) · {} rueda(s)",
+                    spec.name,
+                    spec.teams.len(),
+                    spec.group_count,
+                    spec.legs
+                ),
+                format!(
+                    "Reglas: {} cambios, banco {} · {}{}",
+                    spec.rules.substitutions,
+                    spec.rules.bench_size,
+                    if spec.rules.extra_time { "alargue" } else { "sin alargue" },
+                    if spec.rules.penalties { " · penales" } else { "" }
+                ),
+            ];
+            let problems = state.custom.validate();
+            if problems.is_empty() {
+                lines.push("Validación: lista para crear.".into());
+            } else {
+                for problem in problems {
+                    lines.push(format!("⚠ {problem}"));
+                }
+            }
+            lines
+        }
+        crate::screen::Screen::CareerSetup => {
+            let mut lines = Vec::new();
+            if let Some(team) = state.career_team {
+                lines.push(format!("Equipo: {}", text::team_name(&state.world, team)));
+                let competition = state.world.competitions.values().find(|c| {
+                    c.is_league() && c.teams.contains(&team)
+                });
+                lines.push(match competition {
+                    Some(competition) => format!(
+                        "Liga: {} · {} equipos · {} cambios",
+                        competition.name,
+                        competition.teams.len(),
+                        competition.rules.substitutions
+                    ),
+                    None => "Ese equipo no está en ninguna liga: agregalo desde el editor."
+                        .into(),
+                });
+            } else {
+                lines.push("No hay equipo elegido.".into());
+            }
+            if !state.career_saves.is_empty() {
+                lines.push(format!(
+                    "{} carreras guardadas en disco.",
+                    state.career_saves.len()
+                ));
+            }
+            lines
+        }
+        crate::screen::Screen::CareerHub => match &state.career {
+            Some(career) => career_lines(state, career),
+            None => vec!["No hay carrera activa.".into()],
+        },
+        crate::screen::Screen::CareerTable => match &state.career {
+            Some(career) => {
+                let mut lines = text::table_lines(&state.world, &career.table(&state.world));
+                lines.insert(
+                    0,
+                    format!("Temporada {} · fecha {}/{}", career.season, career.round, career.total_rounds()),
+                );
+                lines
+            }
+            None => vec!["No hay carrera activa.".into()],
+        },
+        crate::screen::Screen::CareerMarket => match &state.career {
+            Some(career) => {
+                let budget = career.budget(&state.world);
+                let squad = career.squad_size(&state.world);
+                let max_squad = career.max_squad(&state.world);
+                vec![
+                    format!("Presupuesto: {budget} · plantel {squad}/{max_squad}"),
+                    format!("Agentes libres disponibles: {}", career.free_agents(&state.world).len()),
+                    "Elegí un jugador para ficharlo. Los jóvenes y los mejores valen más."
+                        .into(),
+                ]
+            }
+            None => vec!["No hay carrera activa.".into()],
+        },
+        crate::screen::Screen::CareerSquad => match &state.career {
+            Some(career) => {
+                let budget = career.budget(&state.world);
+                let mut lines = vec![
+                    format!(
+                        "Plantel {}/{} · presupuesto {budget} · mínimo {}",
+                        career.squad_size(&state.world),
+                        career.max_squad(&state.world),
+                        crate::career::CAREER_MIN_SQUAD
+                    ),
+                    "Vender libera presupuesto, pero no podés bajar del plantel mínimo."
+                        .into(),
+                ];
+                let mut squad = career.squad_players(&state.world);
+                squad.sort_by_key(|id| {
+                    std::cmp::Reverse(state.world.player(*id).map(|p| p.overall()).unwrap_or(0))
+                });
+                for player in squad {
+                    if let Some(p) = state.world.player(player) {
+                        lines.push(format!(
+                            "{} · {} ({}) · edad {} · valor {}",
+                            p.name,
+                            p.position.short(),
+                            p.overall(),
+                            p.age,
+                            crate::career::player_value(p)
+                        ));
+                    }
+                }
+                lines
+            }
+            None => vec!["No hay carrera activa.".into()],
+        },
+        crate::screen::Screen::CareerContracts => match &state.career {
+            Some(career) => {
+                let mut lines = vec![
+                    format!(
+                        "Presupuesto {} · sueldos {} · ingresos {} por temporada",
+                        career.budget(&state.world),
+                        career.wage_bill(),
+                        career.season_income()
+                    ),
+                    format!(
+                        "Técnico: {} año(s) de contrato · sueldo {}",
+                        career.manager_years, career.manager_wage
+                    ),
+                    "Renovar paga una prima de medio sueldo anual y extiende 3 años."
+                        .into(),
+                ];
+                let mut squad = career.squad_players(&state.world);
+                squad.sort_by_key(|id| {
+                    (
+                        career
+                            .contract_of(*id)
+                            .map(|contract| contract.years)
+                            .unwrap_or(0),
+                        std::cmp::Reverse(
+                            state.world.player(*id).map(|p| p.overall()).unwrap_or(0),
+                        ),
+                    )
+                });
+                for player in squad {
+                    if let Some(footballer) = state.world.player(player) {
+                        let contract = career
+                            .contract_of(player)
+                            .map(|contract| contract.label())
+                            .unwrap_or_else(|| "sin contrato · renovación pendiente".into());
+                        let status = if !career.status.is_available(player) {
+                            " · baja"
+                        } else {
+                            ""
+                        };
+                        lines.push(format!(
+                            "· {} ({}) overall {} · edad {} · {}{}",
+                            footballer.name,
+                            footballer.position.short(),
+                            footballer.overall(),
+                            footballer.age,
+                            contract,
+                            status
+                        ));
+                    }
+                }
+                lines
+            }
+            None => vec!["No hay carrera activa.".into()],
+        },
+        crate::screen::Screen::CareerHistory => match &state.career {
+            Some(career) => {
+                let mut lines = career.palmares_lines(&state.world);
+                lines.push(String::new());
+                lines.extend(career.records_lines(&state.world));
+                lines.push(String::new());
+                if career.history.is_empty() {
+                    lines.push("Todavía no cerraste ninguna temporada.".into());
+                }
+                for summary in &career.history {
+                    lines.push(format!("· {}", summary.label(&state.world)));
+                    for award in summary.awards.lines(&state.world) {
+                        lines.push(format!("   {award}"));
+                    }
+                }
+                lines
+            }
+            None => vec!["No hay carrera activa.".into()],
+        },
+        crate::screen::Screen::CareerJobs => match &state.career {
+            Some(career) => {
+                let mut lines = vec![
+                    format!(
+                        "Técnico de {} · contrato {} año(s) · sueldo {}",
+                        text::team_name(&state.world, career.team),
+                        career.manager_years,
+                        career.manager_wage
+                    ),
+                    format!("Reputación {} · presupuesto {}", career.reputation, career.budget(&state.world)),
+                ];
+                if career.job_offers.is_empty() {
+                    lines.push("No hay ofertas: seguís en tu club.".into());
+                } else {
+                    lines.push("Ofertas para la pretemporada (se aceptan antes de la primera fecha):".into());
+                    for offer in &career.job_offers {
+                        lines.push(format!("· {}", offer.label(&state.world)));
+                    }
+                }
+                lines
+            }
+            None => vec!["No hay carrera activa.".into()],
+        },
+        crate::screen::Screen::LegendHub => match &state.legend {
+            Some(legend) => legend_hub_lines(state, legend),
+            None => vec!["No hay leyenda activa. Creá una en «Ser leyenda».".into()],
+        },
+        crate::screen::Screen::LegendStats => legend_stats_lines(state),
+        crate::screen::Screen::LegendMarket => legend_market_lines(state),
+        crate::screen::Screen::LegendSetup => legend_setup_lines(state),
+        crate::screen::Screen::TrainingMenu => {
+            let mut lines = Vec::new();
+            for drill in crate::training::TRAINING_DRILLS {
+                lines.push(format!("{}: {}", drill.label(), drill.description()));
+            }
+            lines
+        }
+        crate::screen::Screen::TrainingSession => {
+            let session = &state.training;
+            let player = session
+                .player
+                .and_then(|id| state.world.player(id))
+                .map(|p| format!("{} ({})", p.name, p.position.short()))
+                .unwrap_or_else(|| "sin jugador".into());
+            let mut lines = vec![
+                format!("Ejercicio: {}", session.drill.label()),
+                format!("Jugador: {player}"),
+                format!(
+                    "Intentos: {} · puntos: {} · mejor intento: {}",
+                    session.attempts, session.score, session.best
+                ),
+            ];
+            if let Some(attempt) = &session.last {
+                lines.push(format!("Último: {} (+{} pts)", attempt.text, attempt.points));
+            }
+            lines
+        }
+        crate::screen::Screen::EditorMenu => {
+            let mut lines = vec![format!(
+                "Mundo: {} · {} equipos · {} jugadores · {} competiciones",
+                state.world.meta.name,
+                state.world.teams.len(),
+                state.world.players.len(),
+                state.world.competitions.len()
+            )];
+            let problems = state.world.validate();
+            if problems.is_empty() {
+                lines.push("Integridad: OK".into());
+            } else {
+                lines.push(format!("Integridad: {} problemas (Validar mundo)", problems.len()));
+            }
+            lines
+        }
+        crate::screen::Screen::TeamList => vec![format!(
+            "{} equipos · {} jugadores en total.",
+            state.world.teams.len(),
+            state.world.players.len()
+        )],
+        crate::screen::Screen::TeamEditor => match state.selected_team.and_then(|id| state.world.team(id)) {
+            Some(team) => vec![
+                format!(
+                    "{} ({}) · {} · {}",
+                    team.name, team.short_name, team.city, team.country
+                ),
+                format!(
+                    "Estadio: {} · presupuesto {} · reputación {}",
+                    team.stadium, team.budget, team.reputation
+                ),
+                format!(
+                    "Colores: {} / {} · formación {} · {} jugadores",
+                    team.colors.primary,
+                    team.colors.secondary,
+                    team.tactics.formation.name,
+                    team.squad.len()
+                ),
+            ],
+            None => vec!["No hay equipo seleccionado.".into()],
+        },
+        crate::screen::Screen::TeamSquad => match state.selected_team.and_then(|id| state.world.team(id)) {
+            Some(team) => {
+                let squad = state.world.players_of(team.id);
+                let average = if squad.is_empty() {
+                    0
+                } else {
+                    squad.iter().map(|p| p.overall() as u32).sum::<u32>() / squad.len() as u32
+                };
+                vec![
+                    format!("{} · {} jugadores · promedio {}", team.name, squad.len(), average),
+                    "Los agentes libres se fichan desde acá; los jugadores se editan al elegirlos."
+                        .into(),
+                ]
+            }
+            None => vec!["No hay equipo seleccionado.".into()],
+        },
+        crate::screen::Screen::PlayerList => {
+            let free = state.world.players.values().filter(|p| p.team.is_none()).count();
+            vec![format!(
+                "{} jugadores · {} agentes libres · ordenados por overall.",
+                state.world.players.len(),
+                free
+            )]
+        }
+        crate::screen::Screen::PlayerEditor => match state.selected_player.and_then(|id| state.world.player(id)) {
+            Some(player) => {
+                let team = player
+                    .team
+                    .map(|t| text::team_name(&state.world, t))
+                    .unwrap_or_else(|| "agente libre".into());
+                let mut lines = vec![
+                    format!(
+                        "{} · {} · {} años · {} (overall {})",
+                        player.name,
+                        player.position.short(),
+                        player.age,
+                        team,
+                        player.overall()
+                    ),
+                    format!(
+                        "Dorsal {} · pie {} · {} cm · {} kg · condición {} · forma {:+}",
+                        player.number,
+                        crate::editor::foot_options()[crate::editor::foot_index(player.foot)],
+                        player.height_cm,
+                        player.weight_kg,
+                        player.condition,
+                        player.form
+                    ),
+                ];
+                lines.extend(attribute_lines(player));
+                lines
+            }
+            None => vec!["No hay jugador seleccionado.".into()],
+        },
+        crate::screen::Screen::PlayerAttributes => match state
+            .selected_player
+            .and_then(|id| state.world.player(id))
+        {
+            Some(player) => vec![format!(
+                "{} · {} · overall {}",
+                player.name,
+                player.position.short(),
+                player.overall()
+            )],
+            None => Vec::new(),
+        },
+        crate::screen::Screen::CompetitionEditor => vec![format!(
+            "{} competiciones · se pueden editar equipos, reglas y formato.",
+            state.world.competitions.len()
+        )],
+        crate::screen::Screen::Settings => vec![
+            format!(
+                "Resolución {}x{} · cámara {:.1} · idioma {}",
+                state.world.settings.resolution_width,
+                state.world.settings.resolution_height,
+                state.world.settings.camera_height,
+                state.world.settings.language
+            ),
+            "Los ajustes se guardan junto con el mundo.".into(),
+        ],
+        crate::screen::Screen::SaveLoad => vec![
+            format!("Directorio: {}", state.save_dir.display()),
+            format!("{} partidas encontradas.", state.saves.len()),
+        ],
+        crate::screen::Screen::TeamPicker | crate::screen::Screen::PlayerPicker => {
+            picker_lines(state)
+        }
+    }
+}
+
+/// Detalle de los selectores: objetivo, resultados, filtro activo y atajos.
+fn picker_lines(state: &AppState) -> Vec<String> {
+    let shown = state.picker_result_count();
+    let count = if shown == 1 {
+        "1 resultado".to_string()
+    } else {
+        format!("{shown} resultados")
+    };
+    let mut lines = vec![
+        state.pick_target.label().to_string(),
+        format!("{count} · {}", state.picker.summary()),
+        "Buscá por nombre, ciudad, país o liga: no distingue mayúsculas ni acentos.".into(),
+    ];
+    if shown == 0 {
+        lines.push("⚠ Sin resultados. Limpiá la búsqueda o probá con otro texto.".into());
+    }
+    lines.push(
+        "Atajos: «Buscar» abre el prompt (vacío limpia) · «Orden» rota nombre/liga/país/overall · b vuelve."
+            .into(),
+    );
+    lines
+}
+
+fn competition_lines(state: &AppState, id: rb_data::CompetitionId) -> Vec<String> {
+    match state.world.competition(id) {
+        Some(comp) => {
+            vec![
+                format!(
+                    "{} ({}) · {} · {} · {} equipos",
+                    comp.name,
+                    comp.short_name,
+                    comp.kind.label(),
+                    comp.country,
+                    comp.teams.len()
+                ),
+                format!(
+                    "Reglas: {} cambios, banco {} · {}{} · puntos {}/{}/{}",
+                    comp.rules.substitutions,
+                    comp.rules.bench_size,
+                    if comp.rules.extra_time {
+                        "alargue"
+                    } else {
+                        "sin alargue"
+                    },
+                    if comp.rules.penalties {
+                        " · penales"
+                    } else {
+                        ""
+                    },
+                    comp.rules.points_win,
+                    comp.rules.points_draw,
+                    comp.rules.points_loss
+                ),
+                format!(
+                "Formato: {} rueda(s) · {} grupo(s) · {} clasificados por grupo · tercer puesto {}",
+                comp.format.legs,
+                comp.format.group_count,
+                comp.format.qualify_per_group,
+                if comp.format.third_place_match { "sí" } else { "no" }
+            ),
+            ]
+        }
+        None => vec!["Competición inexistente.".into()],
+    }
+}
+
+fn career_lines(state: &AppState, career: &Career) -> Vec<String> {
+    let team = text::team_name(&state.world, career.team);
+    let position = career.position(&state.world);
+    let table = career.table(&state.world);
+    let points = table
+        .sorted()
+        .iter()
+        .find(|e| e.team == career.team)
+        .map(|e| e.points)
+        .unwrap_or(0);
+    let budget = career.budget(&state.world);
+    let league = state
+        .world
+        .competition(career.competition)
+        .map(|competition| competition.name.clone())
+        .unwrap_or_else(|| "sin liga".into());
+    let mut lines = vec![
+        format!(
+            "{team} · temporada {} · división {}",
+            career.season,
+            career.division(&state.world)
+        ),
+        format!("Liga: {league}"),
+        format!(
+            "Fecha {}/{} · puesto {} · {} puntos · presupuesto {}",
+            career.round,
+            career.total_rounds(),
+            position,
+            points,
+            budget
+        ),
+        format!(
+            "Reputación {} · plantel {}/{}",
+            career.reputation,
+            career.squad_size(&state.world),
+            career.max_squad(&state.world)
+        ),
+        format!(
+            "Técnico: contrato {} año(s) · sueldo {} · banco del club {}",
+            career.manager_years, career.manager_wage, budget
+        ),
+        format!(
+            "Sueldos del plantel: {} · ingresos estimados: {} por temporada",
+            career.wage_bill(),
+            career.season_income()
+        ),
+    ];
+    if !career.status.injuries.is_empty() || !career.status.suspensions.is_empty() {
+        let unavailable = career.unavailable_players(&state.world);
+        lines.push(format!(
+            "Bajas ({}): {}",
+            unavailable.len(),
+            unavailable
+                .iter()
+                .take(6)
+                .map(|(player, reason)| {
+                    format!(
+                        "{} ({reason})",
+                        state
+                            .world
+                            .player(*player)
+                            .map(|p| p.name.clone())
+                            .unwrap_or_else(|| format!("#{}", player.0))
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join(" · ")
+        ));
+    }
+    for news in career.last_news.iter().take(4) {
+        lines.push(format!("Última fecha: {news}"));
+    }
+    if !career.job_offers.is_empty() {
+        lines.push(format!(
+            "{} ofertas de trabajo en la pretemporada.",
+            career.job_offers.len()
+        ));
+    }
+    if !career.objectives.is_empty() {
+        let objectives: Vec<String> = career
+            .objectives
+            .iter()
+            .map(|objective| objective.label())
+            .collect();
+        lines.push(format!("Objetivos: {}", objectives.join(" · ")));
+    }
+    if let Some(cup) = career.cup {
+        let cup_name = state
+            .world
+            .competition(cup)
+            .map(|competition| competition.name.clone())
+            .unwrap_or_else(|| "Copa".into());
+        let champion = career
+            .cup_champion()
+            .map(|team| text::team_name(&state.world, team))
+            .unwrap_or_else(|| "en juego".into());
+        lines.push(format!("{cup_name}: campeón {champion}"));
+    }
+    if career.finished {
+        lines.push("Temporada terminada: podés iniciar la siguiente.".into());
+    }
+    if let Some(review) = career.last_review() {
+        let met: Vec<String> = review
+            .objectives
+            .iter()
+            .zip(review.met.iter())
+            .map(|(objective, met)| {
+                format!("{} {}", if *met { "✓" } else { "✗" }, objective.label())
+            })
+            .collect();
+        lines.push(format!(
+            "Dirigencia: {} · presupuesto +{} · reputación {:+}",
+            if review.all_met() {
+                "objetivos cumplidos".to_string()
+            } else {
+                format!(
+                    "{}/{} objetivos",
+                    review.met_count(),
+                    review.objectives.len()
+                )
+            },
+            review.budget_award,
+            review.reputation_change
+        ));
+        if !met.is_empty() {
+            lines.push(met.join(" · "));
+        }
+    }
+    if let Some(summary) = career.last_summary() {
+        lines.push(format!(
+            "Temporada {}: puesto {} · {} pts · campeón {}",
+            summary.season,
+            summary.position,
+            summary.points,
+            text::team_name(&state.world, summary.champion)
+        ));
+    }
+    lines
+}
+
+fn attribute_lines(player: &rb_data::Player) -> Vec<String> {
+    use crate::editor::ATTRIBUTES;
+    ATTRIBUTES
+        .chunks(7)
+        .map(|chunk| {
+            chunk
+                .iter()
+                .map(|attribute| {
+                    format!(
+                        "{} {}",
+                        attribute.label(),
+                        attribute.get(&player.attributes)
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join(" · ")
+        })
+        .collect()
+}
+
+// ---------------------------------------------------------------------------
+// Ser leyenda
+// ---------------------------------------------------------------------------
+
+fn legend_setup_lines(state: &AppState) -> Vec<String> {
+    let setup = &state.legend_setup;
+    let mut lines = vec![
+        format!(
+            "{} · {} · {} años · {} · dorsal {}",
+            setup.name,
+            setup.position.short(),
+            setup.age,
+            setup.nationality,
+            setup.number
+        ),
+        format!("Overall estimado al iniciar: {}", setup.overall()),
+    ];
+    lines.push(match setup.club.and_then(|club| state.world.team(club)) {
+        Some(team) => format!(
+            "Club inicial: {} · reputación {}",
+            team.name, team.reputation
+        ),
+        None => "Club inicial: elegí uno para arrancar.".into(),
+    });
+    lines.push(
+        "Los atributos iniciales dependen de la posición y la edad: después crecen con el rendimiento y caen con los años."
+            .into(),
+    );
+    if !state.legend_saves.is_empty() {
+        lines.push(format!(
+            "{} leyendas guardadas en disco.",
+            state.legend_saves.len()
+        ));
+    }
+    lines
+}
+
+fn legend_hub_lines(state: &AppState, legend: &crate::legend::LegendCareer) -> Vec<String> {
+    let mut lines = vec![
+        format!(
+            "{} · {} · {} años · overall {}",
+            legend.player.name,
+            legend.player.position.short(),
+            legend.player.age,
+            legend.overall()
+        ),
+        format!(
+            "{} · {} · puesto {}/{} · {} puntos",
+            legend.club_name(&state.world),
+            legend.league_name(&state.world),
+            legend.position(&state.world),
+            legend.team_count(&state.world),
+            legend.points(&state.world)
+        ),
+        format!(
+            "Temporada {} · fecha {}/{} · sueldo {}",
+            legend.season,
+            legend.round,
+            legend.total_rounds(),
+            legend.wage
+        ),
+        format!(
+            "Contrato: {} año(s) · banco {} · premios individuales {}",
+            legend.contract_years,
+            legend.bank,
+            legend.award_count()
+        ),
+        format!("En curso: {}", legend.stats.line()),
+    ];
+    if let Some(reason) = legend.unavailability() {
+        lines.push(format!("Baja: {reason}"));
+    }
+    if let Some(played) = legend.last_match() {
+        lines.push(format!("Último partido: {}", played.summary(&state.world)));
+    }
+    if let Some(record) = legend.history.last() {
+        lines.push(format!("Última temporada: {}", record.summary()));
+    }
+    if legend.season_finished {
+        lines.push("Temporada cerrada: aceptá una oferta o arrancá la siguiente.".into());
+        if legend.forced_retirement_next_season() {
+            lines.push("⚠ La próxima temporada te retirás por edad.".into());
+        }
+    }
+    lines.push(legend.national.summary());
+    if !legend.trophies.is_empty() {
+        lines.push(format!(
+            "Títulos: {}",
+            legend
+                .trophies
+                .iter()
+                .map(|trophy| trophy.name.clone())
+                .collect::<Vec<_>>()
+                .join(" · ")
+        ));
+    }
+    if legend.retired {
+        lines.push("La leyenda se retiró: mirá el resumen en Estadísticas.".into());
+    }
+    lines
+}
+
+fn legend_stats_lines(state: &AppState) -> Vec<String> {
+    let Some(legend) = &state.legend else {
+        return vec!["No hay leyenda activa.".into()];
+    };
+    let mut lines = vec![
+        legend.player.label(),
+        format!(
+            "Club: {} · {}",
+            legend.club_name(&state.world),
+            legend.league_name(&state.world)
+        ),
+        format!(
+            "Contrato {} año(s) · sueldo {} · banco {} · lesionado: {} · sanción: {}",
+            legend.contract_years,
+            legend.wage,
+            legend.bank,
+            legend
+                .injury
+                .map(|injury| injury.label())
+                .unwrap_or_else(|| "no".into()),
+            legend.suspension
+        ),
+    ];
+    for chunk in crate::editor::ATTRIBUTES.chunks(7) {
+        lines.push(
+            chunk
+                .iter()
+                .map(|attribute| {
+                    format!(
+                        "{} {}",
+                        attribute.label(),
+                        attribute.get(&legend.player.attributes)
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join(" · "),
+        );
+    }
+    lines.push(format!("Carrera: {}", legend.career_stats().line()));
+    lines.push(format!("En curso: {}", legend.stats.line()));
+    lines.push(legend.national.summary());
+    for callup in legend.national.callups.iter().rev().take(5) {
+        lines.push(format!("· Selección {}", callup.label()));
+    }
+    for record in legend.history.iter().rev().take(8) {
+        lines.push(format!("· {}", record.summary()));
+        if !record.awards.names().is_empty() {
+            lines.push(format!("   premios: {}", record.awards.summary()));
+        }
+    }
+    let records = legend.records();
+    lines.push(format!(
+        "Récords: {} goles de carrera · mejor temporada {} goles (T{}) · {} títulos · {} premios",
+        records.career_goals,
+        records
+            .most_goals_season
+            .map(|(_, goals)| goals)
+            .unwrap_or(0),
+        records
+            .most_goals_season
+            .map(|(season, _)| season)
+            .unwrap_or(0),
+        records.titles,
+        records.awards
+    ));
+    lines.extend(legend.palmares_lines(&state.world));
+    if !legend.trophies.is_empty() {
+        lines.push("Títulos:".into());
+        for trophy in &legend.trophies {
+            lines.push(format!(
+                "· T{} · {} · {}",
+                trophy.season,
+                text::team_name(&state.world, trophy.club),
+                trophy.name
+            ));
+        }
+    }
+    if let Some(summary) = &legend.summary {
+        lines.push("Resumen de retiro:".into());
+        lines.push(format!(
+            "{} · {} · {} temporadas",
+            summary.name,
+            summary.position.short(),
+            summary.seasons
+        ));
+        lines.push(summary.stats.line());
+        lines.push(format!(
+            "Mejor overall {} · {} títulos · {} clubes",
+            summary.best_overall,
+            summary.titles(),
+            summary.clubs.len()
+        ));
+        lines.push(format!(
+            "Selección: {} partidos · {} goles",
+            summary.national_caps, summary.national_goals
+        ));
+        lines.push(format!(
+            "Clubes: {}",
+            summary
+                .clubs
+                .iter()
+                .map(|club| text::team_name(&state.world, *club))
+                .collect::<Vec<_>>()
+                .join(" · ")
+        ));
+    }
+    lines
+}
+
+fn legend_market_lines(state: &AppState) -> Vec<String> {
+    let Some(legend) = &state.legend else {
+        return vec!["No hay leyenda activa.".into()];
+    };
+    let mut lines = vec![
+        format!(
+            "{} · overall {} · {} años",
+            legend.player.name,
+            legend.overall(),
+            legend.player.age
+        ),
+        format!(
+            "Club actual: {} · sueldo {} · contrato {} año(s)",
+            legend.club_name(&state.world),
+            legend.wage,
+            legend.contract_years
+        ),
+    ];
+    if !legend.season_finished {
+        lines.push("El mercado se abre cuando termina la temporada.".into());
+        return lines;
+    }
+    if legend.retired {
+        lines.push("La leyenda está retirada: no hay mercado.".into());
+        return lines;
+    }
+    if legend.offers.is_empty() {
+        lines.push("No hay ofertas: podés quedarte en tu club.".into());
+    } else {
+        lines.push(format!(
+            "{} ofertas para la próxima temporada:",
+            legend.offers.len()
+        ));
+        for (index, offer) in legend.offers.iter().enumerate() {
+            let tag = if offer.club == legend.club {
+                " · renovación"
+            } else {
+                ""
+            };
+            lines.push(format!(
+                "{}. {}{}",
+                index + 1,
+                offer.label(&state.world),
+                tag
+            ));
+        }
+    }
+    lines
+}

@@ -1,0 +1,511 @@
+//! Jugadores y equipos dentro de un partido.
+
+use rb_core::math::Vec2;
+use rb_data::{
+    Attributes, Formation, Player as DataPlayer, PlayerId, Position, Tactics, TeamId, World,
+};
+
+use crate::ai::AiRole;
+use crate::geometry;
+
+#[derive(Debug, Clone)]
+pub struct MatchPlayer {
+    pub player_id: PlayerId,
+    pub name: String,
+    pub short_name: String,
+    pub number: u8,
+    pub position: Position,
+    pub attributes: Attributes,
+    pub on_pitch: bool,
+    pub sent_off: bool,
+    pub stamina: f32,
+    pub pos: Vec2,
+    pub vel: Vec2,
+    pub facing: Vec2,
+    pub target: Vec2,
+    pub role: AiRole,
+    pub formation_slot: usize,
+    pub action_cooldown: f32,
+    pub tackle_cooldown: f32,
+    pub yellow_cards: u8,
+    pub minutes_played: f32,
+    pub touches: u32,
+    /// Sprint activo (control humano o persecución de IA).
+    pub sprint: bool,
+    /// Segundos restantes de desmarque después de un pase.
+    pub run_timer: f32,
+    /// Animación de remate en curso (0..0.3 s).
+    pub kick_timer: f32,
+    /// Impulso de gambeta en curso (0..0.5 s).
+    pub burst_timer: f32,
+    /// Animación de salto en curso (0..0.35 s), por ejemplo en un cabezazo.
+    pub jump_timer: f32,
+    /// Animación de estirada del arquero (0..0.4 s).
+    pub dive_timer: f32,
+    /// Lesión: 0 = sano, 1 = leve (juega mermado), 2 = grave (debe salir).
+    pub injury: u8,
+    /// Barrida en curso (0..0.6 s): no se puede cambiar de dirección.
+    pub slide_timer: f32,
+    /// Dirección de la barrida.
+    pub slide_dir: Vec2,
+    // -- estadísticas del partido --
+    pub goals: u8,
+    pub assists: u8,
+    pub shots: u16,
+    pub passes: u16,
+    pub tackles: u16,
+    pub saves: u16,
+}
+
+impl MatchPlayer {
+    pub fn from_data(player: &DataPlayer, formation_slot: usize) -> Self {
+        Self {
+            player_id: player.id,
+            name: player.name.clone(),
+            short_name: player.shirt_name.clone(),
+            number: player.number,
+            position: player.position,
+            attributes: player.attributes,
+            on_pitch: false,
+            sent_off: false,
+            stamina: (player.condition as f32 / 100.0).clamp(0.2, 1.0),
+            pos: Vec2::new(-10.0, -10.0),
+            vel: Vec2::ZERO,
+            facing: Vec2::X,
+            target: Vec2::ZERO,
+            role: AiRole::from_position(player.position),
+            formation_slot,
+            action_cooldown: 0.0,
+            tackle_cooldown: 0.0,
+            yellow_cards: 0,
+            minutes_played: 0.0,
+            touches: 0,
+            sprint: false,
+            run_timer: 0.0,
+            kick_timer: 0.0,
+            burst_timer: 0.0,
+            jump_timer: 0.0,
+            dive_timer: 0.0,
+            injury: 0,
+            slide_timer: 0.0,
+            slide_dir: Vec2::ZERO,
+            goals: 0,
+            assists: 0,
+            shots: 0,
+            passes: 0,
+            tackles: 0,
+            saves: 0,
+        }
+    }
+
+    pub fn is_goalkeeper(&self) -> bool {
+        self.position.is_goalkeeper()
+    }
+
+    pub fn overall(&self) -> u8 {
+        self.attributes.weighted_overall(self.position)
+    }
+
+    pub fn max_speed(&self) -> f32 {
+        4.8 + (self.attributes.pace as f32 / 99.0) * 3.6
+    }
+
+    pub fn acceleration(&self) -> f32 {
+        4.5 + (self.attributes.acceleration as f32 / 99.0) * 7.0
+    }
+
+    pub fn control_radius(&self) -> f32 {
+        0.85 + (self.attributes.ball_control as f32 / 99.0) * 0.55
+    }
+
+    pub fn effective_speed(&self) -> f32 {
+        // Un lesionado leve pierde velocidad; el grave queda casi detenido.
+        let injury_factor = match self.injury {
+            0 => 1.0,
+            1 => 0.82,
+            _ => 0.25,
+        };
+        self.max_speed() * (0.55 + 0.45 * self.stamina.clamp(0.0, 1.0)) * injury_factor
+    }
+
+    pub fn is_injured(&self) -> bool {
+        self.injury > 0
+    }
+
+    pub fn must_leave(&self) -> bool {
+        self.injury >= 2
+    }
+
+    /// Calificación del partido (3..10) según aportes y resultado.
+    pub fn match_rating(&self, team_won: bool, team_lost: bool) -> f32 {
+        let mut rating = 6.0
+            + self.goals as f32 * 1.0
+            + self.assists as f32 * 0.6
+            + (self.saves as f32 * 0.12).min(2.0)
+            + self.tackles as f32 * 0.08
+            + self.shots as f32 * 0.05
+            + self.passes as f32 * 0.01;
+        rating -= self.yellow_cards as f32 * 0.4;
+        if self.sent_off {
+            rating -= 1.5;
+        }
+        if team_won {
+            rating += 0.3;
+        } else if team_lost {
+            rating -= 0.3;
+        }
+        rating.clamp(3.0, 10.0)
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct MatchTeam {
+    pub team_id: TeamId,
+    pub name: String,
+    pub short_name: String,
+    pub attacking_dir: f32,
+    pub score: u8,
+    pub penalty_score: Option<u8>,
+    pub subs_used: u8,
+    pub max_subs: u8,
+    pub bench_size: u8,
+    pub tactics: Tactics,
+    pub formation: Formation,
+    pub players: Vec<MatchPlayer>,
+}
+
+impl MatchTeam {
+    pub fn on_pitch(&self) -> impl Iterator<Item = (usize, &MatchPlayer)> {
+        self.players
+            .iter()
+            .enumerate()
+            .filter(|(_, p)| p.on_pitch && !p.sent_off)
+    }
+
+    pub fn on_pitch_indices(&self) -> Vec<usize> {
+        self.players
+            .iter()
+            .enumerate()
+            .filter(|(_, p)| p.on_pitch && !p.sent_off)
+            .map(|(i, _)| i)
+            .collect()
+    }
+
+    pub fn bench_indices(&self) -> Vec<usize> {
+        self.players
+            .iter()
+            .enumerate()
+            .filter(|(_, p)| !p.on_pitch && !p.sent_off)
+            .map(|(i, _)| i)
+            .collect()
+    }
+
+    pub fn goalkeeper_index(&self) -> Option<usize> {
+        if let Some(index) = self
+            .players
+            .iter()
+            .enumerate()
+            .find(|(_, p)| p.on_pitch && !p.sent_off && p.is_goalkeeper())
+            .map(|(i, _)| i)
+        {
+            return Some(index);
+        }
+        // Arquero de emergencia: el jugador de campo más cercano al arco propio.
+        let goal = geometry::goal_center(geometry::defending_goal(self.attacking_dir));
+        self.players
+            .iter()
+            .enumerate()
+            .filter(|(_, p)| p.on_pitch && !p.sent_off)
+            .min_by(|(_, a), (_, b)| {
+                a.pos
+                    .distance_sq(goal)
+                    .partial_cmp(&b.pos.distance_sq(goal))
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            })
+            .map(|(i, _)| i)
+    }
+
+    /// Base de formación en metros para un jugador.
+    pub fn formation_base(&self, player: &MatchPlayer) -> Vec2 {
+        let slots = &self.formation.slots;
+        if slots.is_empty() {
+            return geometry::CENTER;
+        }
+        let slot = &slots[player.formation_slot.min(slots.len() - 1)];
+        let x = if self.attacking_dir > 0.0 {
+            slot.x
+        } else {
+            1.0 - slot.x
+        };
+        let y = if self.attacking_dir > 0.0 {
+            slot.y
+        } else {
+            1.0 - slot.y
+        };
+        Vec2::new(x * geometry::PITCH_LENGTH, y * geometry::PITCH_WIDTH)
+    }
+}
+
+/// Arma el equipo de partido: 11 titulares según la formación y un banco
+/// limitado por las reglas de la competición.
+pub fn build_match_team(
+    world: &World,
+    team_id: TeamId,
+    attacking_dir: f32,
+    bench_size: u8,
+) -> MatchTeam {
+    let data_team = world.team(team_id);
+    let name = data_team
+        .map(|t| t.name.clone())
+        .unwrap_or_else(|| format!("Equipo {}", team_id.0));
+    let short_name = data_team
+        .map(|t| t.short_name.clone())
+        .unwrap_or_else(|| name.chars().take(10).collect());
+    let tactics = data_team.map(|t| t.tactics.clone()).unwrap_or_default();
+    let formation = if tactics.formation.slots.len() >= 11 {
+        tactics.formation.clone()
+    } else {
+        Formation::preset("4-3-3").expect("preset válido")
+    };
+
+    let mut squad: Vec<&DataPlayer> = world.players_of(team_id);
+    squad.sort_by(|a, b| b.overall().cmp(&a.overall()).then(a.id.cmp(&b.id)));
+
+    let slots = &formation.slots;
+    let mut used = vec![false; squad.len()];
+    let mut starters: Vec<usize> = Vec::new();
+
+    for (slot_index, slot) in slots.iter().take(11).enumerate() {
+        let mut best: Option<(usize, i32)> = None;
+        for (i, player) in squad.iter().enumerate() {
+            if used[i] {
+                continue;
+            }
+            let mut score = player.overall_at(slot.position) as i32;
+            if player.position == slot.position {
+                score += 6;
+            }
+            if slot.position.is_goalkeeper() && player.position.is_goalkeeper() {
+                score += 25;
+            }
+            if best.map(|(_, s)| score > s).unwrap_or(true) {
+                best = Some((i, score));
+            }
+        }
+        if let Some((i, _)) = best {
+            used[i] = true;
+            starters.push(i);
+            let _ = slot_index;
+        }
+    }
+
+    // Garantizar un arquero en cancha.
+    if !starters.iter().any(|i| squad[*i].position.is_goalkeeper()) {
+        if let Some((gk, _)) = squad
+            .iter()
+            .enumerate()
+            .find(|(i, p)| !used[*i] && p.position.is_goalkeeper())
+        {
+            used[gk] = true;
+            if starters.len() >= 11 {
+                let replaced = starters.pop().unwrap();
+                used[replaced] = false;
+            }
+            starters.push(gk);
+        }
+    }
+
+    let mut players: Vec<MatchPlayer> = Vec::new();
+    for (slot_index, squad_index) in starters.iter().enumerate() {
+        let mut mp = MatchPlayer::from_data(squad[*squad_index], slot_index);
+        let slot = &slots[slot_index.min(slots.len() - 1)];
+        let mut pos = Vec2::new(
+            slot.x * geometry::PITCH_LENGTH,
+            slot.y * geometry::PITCH_WIDTH,
+        );
+        if attacking_dir < 0.0 {
+            pos = geometry::mirror(pos);
+        }
+        mp.pos = pos;
+        mp.target = pos;
+        mp.on_pitch = true;
+        mp.facing = if attacking_dir > 0.0 { Vec2::X } else { -Vec2::X };
+        players.push(mp);
+    }
+
+    // Completar con juveniles sintéticos si el plantel no alcanza para 11.
+    let average = if squad.is_empty() {
+        world.team(team_id).map(|t| t.reputation).unwrap_or(55)
+    } else {
+        (squad.iter().map(|p| p.overall() as u32).sum::<u32>() / squad.len() as u32) as u8
+    }
+    .clamp(45, 75);
+    let mut next_number = players.iter().map(|p| p.number).max().unwrap_or(0) + 1;
+    while players.len() < 11 {
+        let slot_index = players.len();
+        let position = slots
+            .get(slot_index)
+            .map(|slot| slot.position)
+            .unwrap_or(Position::Cmf);
+        let number = next_number.min(99);
+        next_number += 1;
+        let data = synthetic_player_data(team_id, position, number, average);
+        let mut mp = MatchPlayer::from_data(&data, slot_index);
+        mp.on_pitch = true;
+        let slot = &slots[slot_index.min(slots.len() - 1)];
+        let mut pos = Vec2::new(
+            slot.x * geometry::PITCH_LENGTH,
+            slot.y * geometry::PITCH_WIDTH,
+        );
+        if attacking_dir < 0.0 {
+            pos = geometry::mirror(pos);
+        }
+        mp.pos = pos;
+        mp.target = pos;
+        mp.facing = if attacking_dir > 0.0 { Vec2::X } else { -Vec2::X };
+        players.push(mp);
+    }
+
+    // Banco.
+    let starters_count = starters.len();
+    let mut bench_taken = 0u8;
+    for (i, player) in squad.iter().enumerate() {
+        if used[i] {
+            continue;
+        }
+        if bench_taken >= bench_size {
+            break;
+        }
+        let mut mp = MatchPlayer::from_data(player, 0);
+        mp.pos = Vec2::new(-10.0 - bench_taken as f32, -10.0);
+        mp.target = mp.pos;
+        players.push(mp);
+        bench_taken += 1;
+    }
+
+    let _ = starters_count;
+
+    MatchTeam {
+        team_id,
+        name,
+        short_name,
+        attacking_dir,
+        score: 0,
+        penalty_score: None,
+        subs_used: 0,
+        max_subs: 0,
+        bench_size,
+        tactics,
+        formation,
+        players,
+    }
+}
+
+/// Jugador de relleno para equipos con plantel incompleto.
+fn synthetic_player_data(team: TeamId, position: Position, number: u8, overall: u8) -> DataPlayer {
+    let mut attributes = Attributes::default();
+    attributes.adjust(overall as i32 - attributes.weighted_overall(position) as i32);
+    DataPlayer {
+        id: PlayerId(900_000 + number as u32),
+        name: format!("Canterano {number}"),
+        shirt_name: format!("CANTERA {number}"),
+        number,
+        position,
+        secondary_positions: Vec::new(),
+        age: 19,
+        nationality: "Local".into(),
+        foot: rb_data::Foot::Right,
+        height_cm: 180,
+        weight_kg: 75,
+        attributes,
+        team: Some(team),
+        condition: 100,
+        form: 0,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lineup_has_eleven_and_bench() {
+        let world = World::sample();
+        let team_id = *world.teams.keys().next().unwrap();
+        let team = build_match_team(&world, team_id, 1.0, 7);
+        assert_eq!(team.on_pitch_indices().len(), 11);
+        assert!(team.bench_indices().len() <= 7);
+        assert!(team.goalkeeper_index().is_some());
+        // Todos los titulares están dentro de la cancha.
+        for i in team.on_pitch_indices() {
+            let p = &team.players[i];
+            assert!(p.pos.x >= 0.0 && p.pos.x <= geometry::PITCH_LENGTH);
+            assert!(p.pos.y >= 0.0 && p.pos.y <= geometry::PITCH_WIDTH);
+        }
+    }
+
+    #[test]
+    fn mirrored_team_starts_on_other_half() {
+        let world = World::sample();
+        let team_id = *world.teams.keys().next().unwrap();
+        let home = build_match_team(&world, team_id, 1.0, 7);
+        let away = build_match_team(&world, team_id, -1.0, 7);
+        let home_gk = &home.players[home.goalkeeper_index().unwrap()];
+        let away_gk = &away.players[away.goalkeeper_index().unwrap()];
+        assert!(home_gk.pos.x < geometry::CENTER.x);
+        assert!(away_gk.pos.x > geometry::CENTER.x);
+    }
+
+    #[test]
+    fn attributes_drive_speed() {
+        let world = World::sample();
+        let team_id = *world.teams.keys().next().unwrap();
+        let team = build_match_team(&world, team_id, 1.0, 7);
+        for p in &team.players {
+            assert!(p.max_speed() >= 4.8 && p.max_speed() <= 8.4);
+            assert!(p.acceleration() > 0.0);
+        }
+    }
+
+    #[test]
+    fn short_squads_are_filled_to_eleven() {
+        let mut world = World::sample();
+        let team_id = *world.teams.keys().next().unwrap();
+        let squad: Vec<_> = world.players_of(team_id).iter().map(|p| p.id).collect();
+        for id in squad.iter().skip(3) {
+            world.remove_player(*id);
+        }
+        let team = build_match_team(&world, team_id, 1.0, 7);
+        assert_eq!(team.on_pitch_indices().len(), 11);
+        let numbers: std::collections::BTreeSet<u8> = team
+            .on_pitch_indices()
+            .into_iter()
+            .map(|i| team.players[i].number)
+            .collect();
+        assert_eq!(numbers.len(), 11, "dorsales únicos");
+    }
+
+    #[test]
+    fn empty_squad_still_fields_eleven() {
+        let mut world = World::sample();
+        let team_id = *world.teams.keys().next().unwrap();
+        let squad: Vec<_> = world.players_of(team_id).iter().map(|p| p.id).collect();
+        for id in squad {
+            world.remove_player(id);
+        }
+        let team = build_match_team(&world, team_id, -1.0, 7);
+        assert_eq!(team.on_pitch_indices().len(), 11);
+    }
+
+    #[test]
+    fn emergency_goalkeeper_when_the_keeper_leaves() {
+        let world = World::sample();
+        let team_id = *world.teams.keys().next().unwrap();
+        let mut team = build_match_team(&world, team_id, 1.0, 7);
+        let gk = team.goalkeeper_index().unwrap();
+        team.players[gk].on_pitch = false;
+        let emergency = team.goalkeeper_index().expect("debe haber un reemplazo");
+        assert_ne!(emergency, gk);
+        assert!(team.players[emergency].on_pitch);
+    }
+}

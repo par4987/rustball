@@ -1,0 +1,3157 @@
+//! Máquina de estados de pantallas, modos offline y flujos del editor.
+//!
+//! La UI es pura lógica: los menús se describen con [`MenuItem`] y cada acción
+//! se resuelve en [`AppState::activate`]. Un frontend de consola o de ventana
+//! solo tiene que mostrar la vista y enviar acciones: nada de esto depende del
+//! renderer.
+
+use std::path::PathBuf;
+
+use rb_data::{CompetitionId, CompetitionKind, CompetitionRules, PlayerId, TeamId, World};
+
+use crate::career::{Career, CareerSave};
+use crate::competition_editor::{CustomCompetitionDraft, CustomField, CUSTOM_FIELDS};
+use crate::competition_mode::{play_competition, CompetitionOutcome};
+use crate::edit_fields::{
+    apply_attribute, attribute_current, CompetitionField, CompetitionRuleField, PlayerField,
+    TeamField, COMPETITION_FIELDS, COMPETITION_RULE_FIELDS, PLAYER_FIELDS, TEAM_FIELDS,
+};
+use crate::editor::{AttributeKind, Editor, ATTRIBUTES};
+use crate::fields::ValueKind;
+use crate::legend::{self, LegendCareer, LegendField, LegendSetup, LEGEND_FIELDS};
+use crate::match_mode::{simulate_match, MatchReport};
+use crate::picker::{self, PickerFilter, PickerSort};
+use crate::save::{self, SaveSlot};
+use crate::settings::{SettingsField, SETTINGS_FIELDS};
+use crate::training::{TrainingDrill, TrainingSession, TRAINING_DRILLS};
+use crate::view::{self, ScreenView};
+
+// ---------------------------------------------------------------------------
+// Pantallas y modos
+// ---------------------------------------------------------------------------
+
+/// Modo offline actual (agrupa pantallas para mostrar contexto).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Mode {
+    Menu,
+    Friendly,
+    Competition,
+    Career,
+    Legend,
+    Training,
+    Editor,
+    Settings,
+    SaveLoad,
+}
+
+impl Mode {
+    pub fn label(self) -> &'static str {
+        match self {
+            Mode::Menu => "Menú",
+            Mode::Friendly => "Amistoso",
+            Mode::Competition => "Competición",
+            Mode::Career => "Carrera",
+            Mode::Legend => "Ser leyenda",
+            Mode::Training => "Entrenamiento",
+            Mode::Editor => "Editor",
+            Mode::Settings => "Ajustes",
+            Mode::SaveLoad => "Guardar / Cargar",
+        }
+    }
+}
+
+/// Pantalla visible. Es `Copy` a propósito: el historial de navegación guarda
+/// copias y el contexto de cada pantalla vive en [`AppState`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Screen {
+    MainMenu,
+    FriendlySetup,
+    MatchResult,
+    CompetitionMenu,
+    CompetitionDetail,
+    CompetitionTeams,
+    CompetitionRules,
+    CompetitionResult,
+    CustomCompetitionEditor,
+    CareerSetup,
+    CareerHub,
+    CareerTable,
+    CareerMarket,
+    CareerSquad,
+    CareerContracts,
+    CareerHistory,
+    CareerJobs,
+    LegendSetup,
+    LegendHub,
+    LegendStats,
+    LegendMarket,
+    TrainingMenu,
+    TrainingSession,
+    EditorMenu,
+    TeamList,
+    TeamEditor,
+    TeamSquad,
+    PlayerList,
+    PlayerEditor,
+    PlayerAttributes,
+    CompetitionEditor,
+    Settings,
+    SaveLoad,
+    TeamPicker,
+    PlayerPicker,
+}
+
+impl Screen {
+    pub fn title(self) -> &'static str {
+        match self {
+            Screen::MainMenu => "Rustball · Menú principal",
+            Screen::FriendlySetup => "Amistoso",
+            Screen::MatchResult => "Resultado del partido",
+            Screen::CompetitionMenu => "Competiciones",
+            Screen::CompetitionDetail => "Detalle de competición",
+            Screen::CompetitionTeams => "Equipos de la competición",
+            Screen::CompetitionRules => "Reglas y formato",
+            Screen::CompetitionResult => "Resultado de la competición",
+            Screen::CustomCompetitionEditor => "Crear competición personalizada",
+            Screen::CareerSetup => "Carrera · Elegir equipo",
+            Screen::CareerHub => "Carrera",
+            Screen::CareerTable => "Carrera · Tabla de posiciones",
+            Screen::CareerMarket => "Carrera · Mercado de fichajes",
+            Screen::CareerSquad => "Carrera · Plantel",
+            Screen::CareerContracts => "Carrera · Contratos y salarios",
+            Screen::CareerHistory => "Carrera · Historial y palmarés",
+            Screen::CareerJobs => "Carrera · Ofertas de trabajo",
+            Screen::LegendSetup => "Ser leyenda · Crear jugador",
+            Screen::LegendHub => "Ser leyenda",
+            Screen::LegendStats => "Ser leyenda · Estadísticas",
+            Screen::LegendMarket => "Ser leyenda · Mercado de pases",
+            Screen::TrainingMenu => "Entrenamiento",
+            Screen::TrainingSession => "Entrenamiento · Sesión",
+            Screen::EditorMenu => "Editor",
+            Screen::TeamList => "Editor · Equipos",
+            Screen::TeamEditor => "Editor · Equipo",
+            Screen::TeamSquad => "Editor · Plantilla",
+            Screen::PlayerList => "Editor · Jugadores",
+            Screen::PlayerEditor => "Editor · Jugador",
+            Screen::PlayerAttributes => "Editor · Atributos",
+            Screen::CompetitionEditor => "Editor · Competiciones",
+            Screen::Settings => "Ajustes",
+            Screen::SaveLoad => "Guardar / Cargar",
+            Screen::TeamPicker => "Elegir equipo",
+            Screen::PlayerPicker => "Elegir jugador",
+        }
+    }
+
+    pub fn mode(self) -> Mode {
+        match self {
+            Screen::MainMenu => Mode::Menu,
+            Screen::FriendlySetup | Screen::MatchResult => Mode::Friendly,
+            Screen::CompetitionMenu
+            | Screen::CompetitionDetail
+            | Screen::CompetitionTeams
+            | Screen::CompetitionRules
+            | Screen::CompetitionResult
+            | Screen::CustomCompetitionEditor => Mode::Competition,
+            Screen::CareerSetup
+            | Screen::CareerHub
+            | Screen::CareerTable
+            | Screen::CareerMarket
+            | Screen::CareerSquad
+            | Screen::CareerContracts
+            | Screen::CareerHistory
+            | Screen::CareerJobs => Mode::Career,
+            Screen::LegendSetup
+            | Screen::LegendHub
+            | Screen::LegendStats
+            | Screen::LegendMarket => Mode::Legend,
+            Screen::TrainingMenu | Screen::TrainingSession => Mode::Training,
+            Screen::EditorMenu
+            | Screen::TeamList
+            | Screen::TeamEditor
+            | Screen::TeamSquad
+            | Screen::PlayerList
+            | Screen::PlayerEditor
+            | Screen::PlayerAttributes
+            | Screen::CompetitionEditor
+            | Screen::TeamPicker
+            | Screen::PlayerPicker => Mode::Editor,
+            Screen::Settings => Mode::Settings,
+            Screen::SaveLoad => Mode::SaveLoad,
+        }
+    }
+
+    pub fn help(self) -> &'static str {
+        match self {
+            Screen::MainMenu => "Elegí un modo offline para empezar.",
+            Screen::FriendlySetup => "Elegí dos equipos y jugá un amistoso.",
+            Screen::MatchResult => "Resumen del último partido simulado.",
+            Screen::CompetitionMenu => "Ligas, copas y competiciones personalizadas.",
+            Screen::CompetitionDetail => "Equipos, reglas y simulación de la competición.",
+            Screen::CompetitionTeams => "Agregá o quitá equipos de la competición.",
+            Screen::CompetitionRules => "Reglas del partido y formato de la competición.",
+            Screen::CompetitionResult => "Campeón y tabla final de la competición jugada.",
+            Screen::CustomCompetitionEditor => "Definí formato, equipos y reglas a medida.",
+            Screen::CareerSetup => "Elegí el club con el que vas a jugar la carrera.",
+            Screen::CareerHub => "Avanzá la temporada, mirá la tabla o fichá jugadores.",
+            Screen::CareerTable => "Posiciones de la temporada en curso.",
+            Screen::CareerMarket => "Jugadores disponibles según tu presupuesto.",
+            Screen::CareerSquad => "Tu plantel: vendé jugadores para liberar presupuesto.",
+            Screen::CareerContracts => "Contratos, años restantes y sueldos del plantel.",
+            Screen::CareerHistory => "Títulos, campeones por temporada y récords.",
+            Screen::CareerJobs => "Ofertas para cambiar de club en la pretemporada.",
+            Screen::LegendSetup => "Creá tu jugador, elegí posición, edad y club inicial.",
+            Screen::LegendHub => "Jugá temporadas, mirá estadísticas, mercado y retirate.",
+            Screen::LegendStats => "Atributos, historial, selección y resumen de carrera.",
+            Screen::LegendMarket => "Ofertas de clubes para la próxima temporada.",
+            Screen::TrainingMenu => "Elegí jugador y ejercicio para practicar.",
+            Screen::TrainingSession => "Cada intento suma puntos según la habilidad.",
+            Screen::EditorMenu => "Editá equipos, jugadores, competiciones y reglas.",
+            Screen::TeamList => "Creá un equipo o elegí uno para editar.",
+            Screen::TeamEditor => "Datos, colores, táctica y plantilla del equipo.",
+            Screen::TeamSquad => "Jugadores del equipo: editá, fichá o creá.",
+            Screen::PlayerList => "Todos los jugadores del mundo.",
+            Screen::PlayerEditor => "Datos del jugador, atributos y equipo.",
+            Screen::PlayerAttributes => "Los 14 atributos editables (1..99).",
+            Screen::CompetitionEditor => "Creá competiciones o editá las existentes.",
+            Screen::Settings => "Preferencias generales del juego.",
+            Screen::SaveLoad => "Guardá o cargá partidas del directorio saves/.",
+            Screen::TeamPicker => "Elegí un equipo de la lista.",
+            Screen::PlayerPicker => "Elegí un jugador de la lista.",
+        }
+    }
+}
+
+/// Todas las pantallas (para tests y para el mapa de navegación de la ventana).
+pub const ALL_SCREENS: [Screen; 35] = [
+    Screen::MainMenu,
+    Screen::FriendlySetup,
+    Screen::MatchResult,
+    Screen::CompetitionMenu,
+    Screen::CompetitionDetail,
+    Screen::CompetitionTeams,
+    Screen::CompetitionRules,
+    Screen::CompetitionResult,
+    Screen::CustomCompetitionEditor,
+    Screen::CareerSetup,
+    Screen::CareerHub,
+    Screen::CareerTable,
+    Screen::CareerMarket,
+    Screen::CareerSquad,
+    Screen::CareerContracts,
+    Screen::CareerHistory,
+    Screen::CareerJobs,
+    Screen::LegendSetup,
+    Screen::LegendHub,
+    Screen::LegendStats,
+    Screen::LegendMarket,
+    Screen::TrainingMenu,
+    Screen::TrainingSession,
+    Screen::EditorMenu,
+    Screen::TeamList,
+    Screen::TeamEditor,
+    Screen::TeamSquad,
+    Screen::PlayerList,
+    Screen::PlayerEditor,
+    Screen::PlayerAttributes,
+    Screen::CompetitionEditor,
+    Screen::Settings,
+    Screen::SaveLoad,
+    Screen::TeamPicker,
+    Screen::PlayerPicker,
+];
+
+// ---------------------------------------------------------------------------
+// Acciones
+// ---------------------------------------------------------------------------
+
+/// Contexto de los selectores de equipo/jugador.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PickTarget {
+    #[default]
+    None,
+    FriendlyHome,
+    FriendlyAway,
+    CareerTeam,
+    LegendClub,
+    CompetitionTeam(CompetitionId),
+    CustomTeam,
+    PlayerTeam(PlayerId),
+    SignFreeAgentToTeam(TeamId),
+    TrainingPlayer,
+}
+
+impl PickTarget {
+    pub fn label(self) -> &'static str {
+        match self {
+            PickTarget::None => "Selección",
+            PickTarget::FriendlyHome => "Elegir local del amistoso",
+            PickTarget::FriendlyAway => "Elegir visitante del amistoso",
+            PickTarget::CareerTeam => "Elegir equipo de la carrera",
+            PickTarget::LegendClub => "Elegir club de la leyenda",
+            PickTarget::CompetitionTeam(_) => "Agregar equipo a la competición",
+            PickTarget::CustomTeam => "Agregar o quitar equipos",
+            PickTarget::PlayerTeam(_) => "Transferir jugador",
+            PickTarget::SignFreeAgentToTeam(_) => "Fichar agente libre",
+            PickTarget::TrainingPlayer => "Elegir jugador para entrenar",
+        }
+    }
+}
+
+/// Objetivo de un campo que se está editando con texto.
+#[derive(Debug, Clone, PartialEq)]
+pub enum PromptTarget {
+    Team(TeamId, TeamField),
+    Player(PlayerId, PlayerField),
+    PlayerAttribute(PlayerId, AttributeKind),
+    Competition(CompetitionId, CompetitionField),
+    CompetitionRule(CompetitionId, CompetitionRuleField),
+    Custom(CustomField),
+    Settings(SettingsField),
+    NewTeam,
+    NewPlayer { team: Option<TeamId> },
+    Legend(LegendField),
+    LegendSave,
+    CareerSave,
+    Save,
+    /// Texto del filtro de los selectores de equipo/jugador.
+    PickerSearch,
+}
+
+impl PromptTarget {
+    pub fn label(&self) -> String {
+        match self {
+            PromptTarget::Team(_, field) => field.label().to_string(),
+            PromptTarget::Player(_, field) => field.label().to_string(),
+            PromptTarget::PlayerAttribute(_, attribute) => attribute.label().to_string(),
+            PromptTarget::Competition(_, field) => field.label().to_string(),
+            PromptTarget::CompetitionRule(_, field) => field.label().to_string(),
+            PromptTarget::Custom(field) => field.label().to_string(),
+            PromptTarget::Settings(field) => field.label().to_string(),
+            PromptTarget::NewTeam => "Nombre del equipo nuevo".into(),
+            PromptTarget::NewPlayer { .. } => "Nombre del jugador nuevo".into(),
+            PromptTarget::Legend(field) => field.label().to_string(),
+            PromptTarget::LegendSave => "Nombre de la leyenda guardada".into(),
+            PromptTarget::CareerSave => "Nombre de la carrera guardada".into(),
+            PromptTarget::PickerSearch => "Buscar en la lista".into(),
+            PromptTarget::Save => "Nombre del guardado".into(),
+        }
+    }
+
+    pub fn kind(&self) -> ValueKind {
+        match self {
+            PromptTarget::Team(_, field) => field.kind(),
+            PromptTarget::Player(_, field) => field.kind(),
+            PromptTarget::PlayerAttribute(..) => ValueKind::Integer { min: 1, max: 99 },
+            PromptTarget::Competition(_, field) => field.kind(),
+            PromptTarget::CompetitionRule(_, field) => field.kind(),
+            PromptTarget::Custom(field) => field.kind(),
+            PromptTarget::Settings(field) => field.kind(),
+            PromptTarget::Legend(field) => field.kind(),
+            PromptTarget::NewTeam
+            | PromptTarget::NewPlayer { .. }
+            | PromptTarget::LegendSave
+            | PromptTarget::CareerSave
+            | PromptTarget::PickerSearch
+            | PromptTarget::Save => ValueKind::Text,
+        }
+    }
+
+    pub fn current(&self, world: &World) -> String {
+        match self {
+            PromptTarget::Team(team, field) => field.current(world, *team),
+            PromptTarget::Player(player, field) => field.current(world, *player),
+            PromptTarget::PlayerAttribute(player, attribute) => {
+                attribute_current(world, *player, *attribute)
+            }
+            PromptTarget::Competition(competition, field) => field.current(world, *competition),
+            PromptTarget::CompetitionRule(competition, field) => field.current(world, *competition),
+            PromptTarget::Custom(_) => String::new(),
+            PromptTarget::Legend(_) => String::new(),
+            PromptTarget::Settings(field) => field.current(&world.settings),
+            PromptTarget::NewTeam
+            | PromptTarget::NewPlayer { .. }
+            | PromptTarget::LegendSave
+            | PromptTarget::CareerSave
+            | PromptTarget::PickerSearch
+            | PromptTarget::Save => String::new(),
+        }
+    }
+}
+
+/// Un campo pendiente de que el frontend pida el texto al usuario.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Prompt {
+    pub target: PromptTarget,
+    pub label: String,
+    pub current: String,
+    pub kind: ValueKind,
+}
+
+/// Acción asociada a un ítem de menú.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Action {
+    Navigate(Screen),
+    Back,
+    Home,
+    Quit,
+    Prompt(PromptTarget),
+    Pick(PickTarget),
+    OpenTeam(TeamId),
+    OpenPlayer(PlayerId),
+    OpenCompetition(CompetitionId),
+    PickTeam(TeamId),
+    PickPlayer(PlayerId),
+    Run(Command),
+}
+
+/// Comandos que no necesitan entrada de texto adicional.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Command {
+    PlayFriendly,
+    PlayCompetition(CompetitionId),
+    DeleteTeam(TeamId),
+    DeletePlayer(PlayerId),
+    ReleasePlayer(PlayerId),
+    RunTraining(TrainingDrill),
+    DeleteCompetition(CompetitionId),
+    AddAllTeamsToCompetition(CompetitionId),
+    RemoveTeamFromCompetition(CompetitionId, TeamId),
+    AddAllTeamsToCustom,
+    ClearCustomTeams,
+    CommitCustomCompetition,
+    NewCustomCompetition,
+    NewLeague,
+    NewCup,
+    StartCareer,
+    AdvanceCareerRound,
+    SimulateCareerSeason,
+    NewCareerSeason,
+    SignCareerTarget(PlayerId),
+    SellCareerPlayer(PlayerId),
+    RenewCareerContract(PlayerId),
+    RenewManagerContract,
+    AcceptCareerJob(usize),
+    DeclineCareerJobs,
+    EndCareer,
+    StartLegend,
+    AdvanceLegendRound,
+    SimulateLegendSeason,
+    NewLegendSeason,
+    AcceptLegendOffer(usize),
+    StayLegendClub,
+    RenewLegendContract,
+    RetireLegend,
+    ResetLegend,
+    LoadLegend(String),
+    LoadCareer(String),
+    TrainingAttempt,
+    ResetTraining,
+    ValidateWorld,
+    LoadSave(String),
+    DeleteSave(String),
+    RefreshSaves,
+    /// Rota el orden del selector: nombre → liga → país → overall.
+    CyclePickerSort,
+    /// Borra el filtro de texto del selector.
+    ClearPickerFilter,
+}
+
+/// Ítem de menú ya resuelto para la pantalla actual.
+#[derive(Debug, Clone, PartialEq)]
+pub struct MenuItem {
+    pub label: String,
+    pub action: Action,
+}
+
+impl MenuItem {
+    pub fn new(label: impl Into<String>, action: Action) -> Self {
+        Self {
+            label: label.into(),
+            action,
+        }
+    }
+}
+
+/// Mensaje breve para el usuario.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Message {
+    pub text: String,
+    pub error: bool,
+}
+
+impl Message {
+    pub fn info(text: impl Into<String>) -> Self {
+        Self {
+            text: text.into(),
+            error: false,
+        }
+    }
+
+    pub fn ok(text: impl Into<String>) -> Self {
+        Self::info(text)
+    }
+
+    pub fn err(text: impl Into<String>) -> Self {
+        Self {
+            text: text.into(),
+            error: true,
+        }
+    }
+}
+
+/// Resultado de activar un ítem.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Outcome {
+    Redraw,
+    Prompt,
+    Quit,
+}
+
+// ---------------------------------------------------------------------------
+// Estado de la aplicación
+// ---------------------------------------------------------------------------
+
+/// Estado completo de la interfaz: mundo, pantalla, selección y borradores.
+#[derive(Debug)]
+pub struct AppState {
+    pub world: World,
+    pub screen: Screen,
+    pub history: Vec<Screen>,
+    pub cursor: usize,
+    pub message: Option<Message>,
+    pub pending_prompt: Option<Prompt>,
+    pub selected_team: Option<TeamId>,
+    pub selected_player: Option<PlayerId>,
+    pub selected_competition: Option<CompetitionId>,
+    pub pick_target: PickTarget,
+    /// Filtro de texto y orden de los selectores de equipo/jugador.
+    pub picker: PickerFilter,
+    pub friendly_home: Option<TeamId>,
+    pub friendly_away: Option<TeamId>,
+    pub career_team: Option<TeamId>,
+    pub last_match: Option<MatchReport>,
+    pub last_competition: Option<CompetitionOutcome>,
+    pub career: Option<Career>,
+    pub legend: Option<LegendCareer>,
+    pub legend_setup: LegendSetup,
+    pub legend_saves: Vec<SaveSlot>,
+    pub career_saves: Vec<SaveSlot>,
+    pub custom: CustomCompetitionDraft,
+    pub training: TrainingSession,
+    pub saves: Vec<SaveSlot>,
+    pub save_dir: PathBuf,
+    pub quit_requested: bool,
+    seed: u64,
+}
+
+impl AppState {
+    pub fn new(world: World) -> Self {
+        let mut state = Self {
+            world,
+            screen: Screen::MainMenu,
+            history: Vec::new(),
+            cursor: 0,
+            message: Some(Message::info("Bienvenido a Rustball · modos offline")),
+            pending_prompt: None,
+            selected_team: None,
+            selected_player: None,
+            selected_competition: None,
+            pick_target: PickTarget::None,
+            picker: PickerFilter::new(),
+            friendly_home: None,
+            friendly_away: None,
+            career_team: None,
+            last_match: None,
+            last_competition: None,
+            career: None,
+            legend: None,
+            legend_setup: LegendSetup::default(),
+            legend_saves: Vec::new(),
+            career_saves: Vec::new(),
+            custom: CustomCompetitionDraft::new(),
+            training: TrainingSession::default(),
+            saves: Vec::new(),
+            save_dir: save::saves_dir(),
+            quit_requested: false,
+            seed: 0x2017_0001,
+        };
+        let teams: Vec<TeamId> = state.world.teams.keys().copied().collect();
+        state.friendly_home = teams.first().copied();
+        state.friendly_away = teams.get(1).copied();
+        state.career_team = teams.first().copied();
+        state.legend_setup.club = teams.first().copied();
+        state.saves = save::list_saves(&state.save_dir);
+        state.legend_saves = save::list_saves(&legend::legends_dir(&state.save_dir));
+        state.career_saves = save::list_saves(&crate::career::careers_dir(&state.save_dir));
+        state
+    }
+
+    pub fn sample() -> Self {
+        Self::new(World::sample())
+    }
+
+    pub fn set_save_dir(&mut self, dir: PathBuf) {
+        self.save_dir = dir;
+        self.refresh_saves();
+    }
+
+    pub fn refresh_saves(&mut self) {
+        self.saves = save::list_saves(&self.save_dir);
+    }
+
+    pub fn refresh_legend_saves(&mut self) {
+        self.legend_saves = save::list_saves(&legend::legends_dir(&self.save_dir));
+    }
+
+    pub fn refresh_career_saves(&mut self) {
+        self.career_saves = save::list_saves(&crate::career::careers_dir(&self.save_dir));
+    }
+
+    // -- navegación --------------------------------------------------------
+
+    pub fn navigate(&mut self, screen: Screen) {
+        if self.screen == screen {
+            return;
+        }
+        self.history.push(self.screen);
+        self.screen = screen;
+        self.cursor = 0;
+        self.message = None;
+        self.pending_prompt = None;
+        if screen == Screen::SaveLoad {
+            self.refresh_saves();
+        }
+        if screen == Screen::LegendSetup {
+            self.refresh_legend_saves();
+        }
+        if screen == Screen::CareerSetup {
+            self.refresh_career_saves();
+        }
+    }
+
+    pub fn back(&mut self) {
+        self.pending_prompt = None;
+        match self.history.pop() {
+            Some(previous) => {
+                self.screen = previous;
+                self.cursor = 0;
+                self.message = None;
+            }
+            None => self.home(),
+        }
+    }
+
+    pub fn home(&mut self) {
+        self.history.clear();
+        self.screen = Screen::MainMenu;
+        self.cursor = 0;
+        self.message = None;
+        self.pending_prompt = None;
+    }
+
+    pub fn cursor_up(&mut self) {
+        let len = self.menu_items().len();
+        if len == 0 {
+            self.cursor = 0;
+            return;
+        }
+        self.cursor = if self.cursor == 0 {
+            len - 1
+        } else {
+            self.cursor - 1
+        };
+    }
+
+    pub fn cursor_down(&mut self) {
+        let len = self.menu_items().len();
+        if len == 0 {
+            self.cursor = 0;
+            return;
+        }
+        self.cursor = if self.cursor + 1 >= len {
+            0
+        } else {
+            self.cursor + 1
+        };
+    }
+
+    pub fn set_cursor(&mut self, index: usize) {
+        if index < self.menu_items().len() {
+            self.cursor = index;
+        }
+    }
+
+    fn next_seed(&mut self) -> u64 {
+        self.seed = self
+            .seed
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        self.seed
+    }
+
+    // -- menú de la pantalla actual ---------------------------------------
+
+    pub fn menu_items(&self) -> Vec<MenuItem> {
+        match self.screen {
+            Screen::MainMenu => vec![
+                item("Amistoso", Action::Navigate(Screen::FriendlySetup)),
+                item("Competiciones", Action::Navigate(Screen::CompetitionMenu)),
+                item("Carrera offline", Action::Navigate(Screen::CareerSetup)),
+                item("Ser leyenda", Action::Navigate(Screen::LegendSetup)),
+                item("Entrenamiento", Action::Navigate(Screen::TrainingMenu)),
+                item("Editor", Action::Navigate(Screen::EditorMenu)),
+                item("Ajustes", Action::Navigate(Screen::Settings)),
+                item("Guardar / Cargar", Action::Navigate(Screen::SaveLoad)),
+                item("Salir", Action::Quit),
+            ],
+            Screen::FriendlySetup => {
+                let home = self.friendly_home.map(|t| text_name(&self.world, t));
+                let away = self.friendly_away.map(|t| text_name(&self.world, t));
+                vec![
+                    item(
+                        format!("Local: {}", home.unwrap_or_else(|| "elegir".into())),
+                        Action::Pick(PickTarget::FriendlyHome),
+                    ),
+                    item(
+                        format!("Visitante: {}", away.unwrap_or_else(|| "elegir".into())),
+                        Action::Pick(PickTarget::FriendlyAway),
+                    ),
+                    item("Jugar amistoso", Action::Run(Command::PlayFriendly)),
+                    item("Volver", Action::Back),
+                ]
+            }
+            Screen::MatchResult => vec![
+                item(
+                    "Jugar otro amistoso",
+                    Action::Navigate(Screen::FriendlySetup),
+                ),
+                item("Menú principal", Action::Home),
+            ],
+            Screen::CompetitionMenu => {
+                let mut items: Vec<MenuItem> = self
+                    .world
+                    .competitions
+                    .values()
+                    .map(|c| {
+                        item(
+                            format!(
+                                "{} · {} · {} equipos",
+                                c.name,
+                                c.kind.label(),
+                                c.teams.len()
+                            ),
+                            Action::OpenCompetition(c.id),
+                        )
+                    })
+                    .collect();
+                items.push(item(
+                    "Nueva competición personalizada",
+                    Action::Run(Command::NewCustomCompetition),
+                ));
+                items.push(item("Volver", Action::Back));
+                items
+            }
+            Screen::CompetitionDetail => {
+                let Some(competition) = self.selected_competition else {
+                    return vec![item("Volver", Action::Back)];
+                };
+                let matches = self
+                    .world
+                    .competition(competition)
+                    .map(|c| c.teams.len())
+                    .unwrap_or(0);
+                vec![
+                    item(
+                        format!("Equipos ({matches})"),
+                        Action::Navigate(Screen::CompetitionTeams),
+                    ),
+                    item(
+                        "Reglas y formato",
+                        Action::Navigate(Screen::CompetitionRules),
+                    ),
+                    item(
+                        "Jugar competición (simular)",
+                        Action::Run(Command::PlayCompetition(competition)),
+                    ),
+                    item(
+                        "Eliminar competición",
+                        Action::Run(Command::DeleteCompetition(competition)),
+                    ),
+                    item("Volver", Action::Back),
+                ]
+            }
+            Screen::CompetitionTeams => {
+                let Some(competition) = self.selected_competition else {
+                    return vec![item("Volver", Action::Back)];
+                };
+                let mut items = vec![
+                    item(
+                        "Agregar equipo...",
+                        Action::Pick(PickTarget::CompetitionTeam(competition)),
+                    ),
+                    item(
+                        "Agregar todos los equipos",
+                        Action::Run(Command::AddAllTeamsToCompetition(competition)),
+                    ),
+                ];
+                for team in self.world.teams_of(competition) {
+                    items.push(item(
+                        format!("Quitar {}", team.name),
+                        Action::Run(Command::RemoveTeamFromCompetition(competition, team.id)),
+                    ));
+                }
+                items.push(item("Volver", Action::Back));
+                items
+            }
+            Screen::CompetitionRules => {
+                let Some(competition) = self.selected_competition else {
+                    return vec![item("Volver", Action::Back)];
+                };
+                let mut items = Vec::new();
+                for field in COMPETITION_FIELDS {
+                    items.push(item(
+                        format!(
+                            "{}: {}",
+                            field.label(),
+                            field.current(&self.world, competition)
+                        ),
+                        Action::Prompt(PromptTarget::Competition(competition, field)),
+                    ));
+                }
+                for field in COMPETITION_RULE_FIELDS {
+                    items.push(item(
+                        format!(
+                            "{}: {}",
+                            field.label(),
+                            field.current(&self.world, competition)
+                        ),
+                        Action::Prompt(PromptTarget::CompetitionRule(competition, field)),
+                    ));
+                }
+                items.push(item("Volver", Action::Back));
+                items
+            }
+            Screen::CompetitionResult => vec![
+                item(
+                    "Volver a la competición",
+                    Action::Navigate(Screen::CompetitionDetail),
+                ),
+                item("Menú principal", Action::Home),
+            ],
+            Screen::CustomCompetitionEditor => {
+                let mut items: Vec<MenuItem> = CUSTOM_FIELDS
+                    .iter()
+                    .map(|field| {
+                        item(
+                            format!("{}: {}", field.label(), self.custom.current(*field)),
+                            Action::Prompt(PromptTarget::Custom(*field)),
+                        )
+                    })
+                    .collect();
+                items.push(item(
+                    format!("Equipos elegidos: {}", self.custom.spec.teams.len()),
+                    Action::Pick(PickTarget::CustomTeam),
+                ));
+                items.push(item(
+                    "Agregar todos los equipos",
+                    Action::Run(Command::AddAllTeamsToCustom),
+                ));
+                items.push(item(
+                    "Limpiar equipos",
+                    Action::Run(Command::ClearCustomTeams),
+                ));
+                items.push(item(
+                    "Crear competición",
+                    Action::Run(Command::CommitCustomCompetition),
+                ));
+                items.push(item("Volver", Action::Back));
+                items
+            }
+            Screen::CareerSetup => {
+                let team = self
+                    .career_team
+                    .map(|t| text_name(&self.world, t))
+                    .unwrap_or_else(|| "elegir".into());
+                let mut items = vec![
+                    item(
+                        format!("Equipo: {team}"),
+                        Action::Pick(PickTarget::CareerTeam),
+                    ),
+                    item("Iniciar carrera", Action::Run(Command::StartCareer)),
+                ];
+                for slot in &self.career_saves {
+                    items.push(item(
+                        format!("Cargar carrera {}", slot.name),
+                        Action::Run(Command::LoadCareer(slot.name.clone())),
+                    ));
+                }
+                items.push(item("Volver", Action::Back));
+                items
+            }
+            Screen::CareerHub => {
+                let mut items = Vec::new();
+                if let Some(career) = &self.career {
+                    if career.finished {
+                        items.push(item(
+                            "Nueva temporada",
+                            Action::Run(Command::NewCareerSeason),
+                        ));
+                    } else {
+                        items.push(item(
+                            "Jugar siguiente jornada",
+                            Action::Run(Command::AdvanceCareerRound),
+                        ));
+                    }
+                    if !career.finished {
+                        items.push(item(
+                            "Simular resto de la temporada",
+                            Action::Run(Command::SimulateCareerSeason),
+                        ));
+                    }
+                }
+                items.push(item("Ver tabla", Action::Navigate(Screen::CareerTable)));
+                items.push(item(
+                    "Mercado de fichajes",
+                    Action::Navigate(Screen::CareerMarket),
+                ));
+                items.push(item("Ver plantel", Action::Navigate(Screen::CareerSquad)));
+                if let Some(career) = &self.career {
+                    items.push(item(
+                        format!("Contratos y salarios ({})", career.contracts.len()),
+                        Action::Navigate(Screen::CareerContracts),
+                    ));
+                    items.push(item(
+                        "Historial y palmarés",
+                        Action::Navigate(Screen::CareerHistory),
+                    ));
+                    if !career.job_offers.is_empty() {
+                        items.push(item(
+                            format!("Ofertas de trabajo ({})", career.job_offers.len()),
+                            Action::Navigate(Screen::CareerJobs),
+                        ));
+                    }
+                }
+                items.push(item(
+                    "Guardar carrera...",
+                    Action::Prompt(PromptTarget::CareerSave),
+                ));
+                items.push(item("Guardar / Cargar", Action::Navigate(Screen::SaveLoad)));
+                items.push(item("Terminar carrera", Action::Run(Command::EndCareer)));
+                items.push(item("Menú principal", Action::Home));
+                items
+            }
+            Screen::CareerTable => vec![item("Volver", Action::Back)],
+            Screen::CareerSquad => {
+                let mut items = Vec::new();
+                if let Some(career) = &self.career {
+                    let mut squad = career.squad_players(&self.world);
+                    squad.sort_by_key(|id| {
+                        std::cmp::Reverse(self.world.player(*id).map(|p| p.overall()).unwrap_or(0))
+                    });
+                    for player in squad {
+                        if let Some(p) = self.world.player(player) {
+                            items.push(item(
+                                format!(
+                                    "Vender {} · {} ({}) · valor {}",
+                                    p.name,
+                                    p.position.short(),
+                                    p.overall(),
+                                    crate::career::player_value(p)
+                                ),
+                                Action::Run(Command::SellCareerPlayer(player)),
+                            ));
+                        }
+                    }
+                }
+                items.push(item("Volver", Action::Back));
+                items
+            }
+            Screen::CareerMarket => {
+                let mut items = Vec::new();
+                if let Some(career) = &self.career {
+                    for player in career.market_candidates(&self.world) {
+                        if let Some(p) = self.world.player(player) {
+                            items.push(item(
+                                format!(
+                                    "{} · {} ({}) · valor {}",
+                                    p.name,
+                                    p.position.short(),
+                                    p.overall(),
+                                    crate::career::player_value(p)
+                                ),
+                                Action::Run(Command::SignCareerTarget(player)),
+                            ));
+                        }
+                    }
+                }
+                items.push(item("Volver", Action::Back));
+                items
+            }
+            Screen::CareerContracts => {
+                let mut items = Vec::new();
+                if let Some(career) = &self.career {
+                    let mut squad = career.squad_players(&self.world);
+                    squad.sort_by_key(|id| {
+                        (
+                            career
+                                .contract_of(*id)
+                                .map(|contract| contract.years)
+                                .unwrap_or(0),
+                            std::cmp::Reverse(
+                                self.world.player(*id).map(|p| p.overall()).unwrap_or(0),
+                            ),
+                        )
+                    });
+                    for player in squad {
+                        if let Some(footballer) = self.world.player(player) {
+                            let contract = career
+                                .contract_of(player)
+                                .map(|contract| contract.label())
+                                .unwrap_or_else(|| "sin contrato".into());
+                            items.push(item(
+                                format!("Renovar {} · {}", footballer.name, contract),
+                                Action::Run(Command::RenewCareerContract(player)),
+                            ));
+                        }
+                    }
+                    if career.manager_years <= 1 {
+                        items.push(item(
+                            format!(
+                                "Renovar contrato del técnico ({} año restante)",
+                                career.manager_years
+                            ),
+                            Action::Run(Command::RenewManagerContract),
+                        ));
+                    }
+                }
+                items.push(item("Volver", Action::Back));
+                items
+            }
+            Screen::CareerHistory => vec![item("Volver", Action::Back)],
+            Screen::CareerJobs => {
+                let mut items = Vec::new();
+                if let Some(career) = &self.career {
+                    for (index, offer) in career.job_offers.iter().enumerate() {
+                        items.push(item(
+                            format!("Aceptar {}", offer.label(&self.world)),
+                            Action::Run(Command::AcceptCareerJob(index)),
+                        ));
+                    }
+                    if !career.job_offers.is_empty() {
+                        items.push(item(
+                            "Seguir en el club",
+                            Action::Run(Command::DeclineCareerJobs),
+                        ));
+                    }
+                }
+                items.push(item("Volver", Action::Back));
+                items
+            }
+            Screen::LegendSetup => {
+                let mut items: Vec<MenuItem> = LEGEND_FIELDS
+                    .iter()
+                    .map(|field| {
+                        item(
+                            format!("{}: {}", field.label(), field.current(&self.legend_setup)),
+                            Action::Prompt(PromptTarget::Legend(*field)),
+                        )
+                    })
+                    .collect();
+                let club = self
+                    .legend_setup
+                    .club
+                    .map(|team| text_name(&self.world, team))
+                    .unwrap_or_else(|| "elegir".into());
+                items.push(item(
+                    format!("Club: {club}"),
+                    Action::Pick(PickTarget::LegendClub),
+                ));
+                items.push(item("Iniciar leyenda", Action::Run(Command::StartLegend)));
+                for slot in &self.legend_saves {
+                    items.push(item(
+                        format!("Cargar leyenda {}", slot.name),
+                        Action::Run(Command::LoadLegend(slot.name.clone())),
+                    ));
+                }
+                items.push(item("Volver", Action::Back));
+                items
+            }
+            Screen::LegendHub => {
+                let mut items = Vec::new();
+                match &self.legend {
+                    Some(legend) if legend.retired => {
+                        items.push(item("Ver resumen", Action::Navigate(Screen::LegendStats)));
+                        items.push(item("Nueva leyenda", Action::Run(Command::ResetLegend)));
+                    }
+                    Some(legend) => {
+                        if legend.season_finished {
+                            items.push(item(
+                                "Nueva temporada",
+                                Action::Run(Command::NewLegendSeason),
+                            ));
+                            items.push(item(
+                                format!("Mercado de pases ({})", legend.offers.len()),
+                                Action::Navigate(Screen::LegendMarket),
+                            ));
+                        } else {
+                            items.push(item(
+                                "Jugar siguiente jornada",
+                                Action::Run(Command::AdvanceLegendRound),
+                            ));
+                            items.push(item(
+                                "Simular resto de la temporada",
+                                Action::Run(Command::SimulateLegendSeason),
+                            ));
+                        }
+                        if legend.can_retire() {
+                            items.push(item("Retirarse", Action::Run(Command::RetireLegend)));
+                        }
+                        items.push(item("Estadísticas", Action::Navigate(Screen::LegendStats)));
+                        if legend.contract_years <= 1 {
+                            items.push(item(
+                                format!(
+                                    "Renovar contrato ({} año restante)",
+                                    legend.contract_years
+                                ),
+                                Action::Run(Command::RenewLegendContract),
+                            ));
+                        }
+                        items.push(item(
+                            "Guardar leyenda...",
+                            Action::Prompt(PromptTarget::LegendSave),
+                        ));
+                    }
+                    None => {}
+                }
+                items.push(item("Menú principal", Action::Home));
+                items
+            }
+            Screen::LegendStats => vec![item("Volver", Action::Back)],
+            Screen::LegendMarket => {
+                let mut items = Vec::new();
+                if let Some(legend) = &self.legend {
+                    if legend.season_finished && !legend.retired {
+                        for (index, offer) in legend.offers.iter().enumerate() {
+                            items.push(item(
+                                format!(
+                                    "Aceptar oferta de {} · sueldo {}",
+                                    text_name(&self.world, offer.club),
+                                    offer.wage
+                                ),
+                                Action::Run(Command::AcceptLegendOffer(index)),
+                            ));
+                        }
+                        items.push(item(
+                            format!("Quedarse en {}", text_name(&self.world, legend.club)),
+                            Action::Run(Command::StayLegendClub),
+                        ));
+                    }
+                }
+                items.push(item("Volver", Action::Back));
+                items
+            }
+            Screen::TrainingMenu => {
+                let player = self
+                    .training
+                    .player
+                    .and_then(|id| self.world.player(id))
+                    .map(|p| format!("{} ({}, {})", p.name, p.position.short(), p.overall()))
+                    .unwrap_or_else(|| "elegir".into());
+                let mut items = vec![item(
+                    format!("Jugador: {player}"),
+                    Action::Pick(PickTarget::TrainingPlayer),
+                )];
+                for drill in TRAINING_DRILLS {
+                    items.push(item(
+                        drill.label(),
+                        Action::Run(Command::RunTraining(drill)),
+                    ));
+                }
+                items.push(item("Volver", Action::Back));
+                items
+            }
+            Screen::TrainingSession => vec![
+                item("Intentar", Action::Run(Command::TrainingAttempt)),
+                item("Reiniciar sesión", Action::Run(Command::ResetTraining)),
+                item("Cambiar ejercicio", Action::Back),
+                item("Menú principal", Action::Home),
+            ],
+            Screen::EditorMenu => vec![
+                item("Equipos", Action::Navigate(Screen::TeamList)),
+                item("Jugadores", Action::Navigate(Screen::PlayerList)),
+                item(
+                    "Competiciones y reglas",
+                    Action::Navigate(Screen::CompetitionEditor),
+                ),
+                item(
+                    "Crear competición personalizada",
+                    Action::Run(Command::NewCustomCompetition),
+                ),
+                item("Validar mundo", Action::Run(Command::ValidateWorld)),
+                item("Volver", Action::Back),
+            ],
+            Screen::TeamList => {
+                let mut items = vec![item("Crear equipo", Action::Prompt(PromptTarget::NewTeam))];
+                for team in self.world.teams.values() {
+                    items.push(item(
+                        format!("{} ({} jugadores)", team.name, team.squad.len()),
+                        Action::OpenTeam(team.id),
+                    ));
+                }
+                items.push(item("Volver", Action::Back));
+                items
+            }
+            Screen::TeamEditor => {
+                let Some(team) = self.selected_team else {
+                    return vec![item("Volver", Action::Back)];
+                };
+                let mut items: Vec<MenuItem> = TEAM_FIELDS
+                    .iter()
+                    .map(|field| {
+                        item(
+                            format!("{}: {}", field.label(), field.current(&self.world, team)),
+                            Action::Prompt(PromptTarget::Team(team, *field)),
+                        )
+                    })
+                    .collect();
+                let squad = self.world.team(team).map(|t| t.squad.len()).unwrap_or(0);
+                items.push(item(
+                    format!("Plantilla ({squad} jugadores)"),
+                    Action::Navigate(Screen::TeamSquad),
+                ));
+                items.push(item(
+                    "Eliminar equipo",
+                    Action::Run(Command::DeleteTeam(team)),
+                ));
+                items.push(item("Volver", Action::Back));
+                items
+            }
+            Screen::TeamSquad => {
+                let Some(team) = self.selected_team else {
+                    return vec![item("Volver", Action::Back)];
+                };
+                let mut items = vec![
+                    item(
+                        "Crear jugador",
+                        Action::Prompt(PromptTarget::NewPlayer { team: Some(team) }),
+                    ),
+                    item(
+                        "Fichar agente libre...",
+                        Action::Pick(PickTarget::SignFreeAgentToTeam(team)),
+                    ),
+                ];
+                for player in self.world.players_of(team) {
+                    items.push(item(
+                        format!(
+                            "{} {} ({}, {})",
+                            player.number,
+                            player.name,
+                            player.position.short(),
+                            player.overall()
+                        ),
+                        Action::OpenPlayer(player.id),
+                    ));
+                }
+                items.push(item("Volver", Action::Back));
+                items
+            }
+            Screen::PlayerList => {
+                let mut players: Vec<&rb_data::Player> = self.world.players.values().collect();
+                players.sort_by(|a, b| b.overall().cmp(&a.overall()).then(a.id.cmp(&b.id)));
+                let mut items = vec![item(
+                    "Crear jugador",
+                    Action::Prompt(PromptTarget::NewPlayer { team: None }),
+                )];
+                for player in players {
+                    let team = player
+                        .team
+                        .map(|t| crate::text::team_short(&self.world, t))
+                        .unwrap_or_else(|| "LIB".into());
+                    items.push(item(
+                        format!(
+                            "{} · {} ({}, {})",
+                            team,
+                            player.name,
+                            player.position.short(),
+                            player.overall()
+                        ),
+                        Action::OpenPlayer(player.id),
+                    ));
+                }
+                items.push(item("Volver", Action::Back));
+                items
+            }
+            Screen::PlayerEditor => {
+                let Some(player) = self.selected_player else {
+                    return vec![item("Volver", Action::Back)];
+                };
+                let mut items: Vec<MenuItem> = PLAYER_FIELDS
+                    .iter()
+                    .map(|field| {
+                        item(
+                            format!("{}: {}", field.label(), field.current(&self.world, player)),
+                            Action::Prompt(PromptTarget::Player(player, *field)),
+                        )
+                    })
+                    .collect();
+                items.push(item(
+                    "Atributos",
+                    Action::Navigate(Screen::PlayerAttributes),
+                ));
+                items.push(item(
+                    "Transferir a equipo...",
+                    Action::Pick(PickTarget::PlayerTeam(player)),
+                ));
+                items.push(item(
+                    "Dejar libre",
+                    Action::Run(Command::ReleasePlayer(player)),
+                ));
+                items.push(item(
+                    "Eliminar jugador",
+                    Action::Run(Command::DeletePlayer(player)),
+                ));
+                items.push(item("Volver", Action::Back));
+                items
+            }
+            Screen::PlayerAttributes => {
+                let Some(player) = self.selected_player else {
+                    return vec![item("Volver", Action::Back)];
+                };
+                let mut items: Vec<MenuItem> = ATTRIBUTES
+                    .iter()
+                    .map(|attribute| {
+                        item(
+                            format!(
+                                "{}: {}",
+                                attribute.label(),
+                                attribute_current(&self.world, player, *attribute)
+                            ),
+                            Action::Prompt(PromptTarget::PlayerAttribute(player, *attribute)),
+                        )
+                    })
+                    .collect();
+                items.push(item("Volver", Action::Back));
+                items
+            }
+            Screen::CompetitionEditor => {
+                let mut items = vec![
+                    item("Crear liga", Action::Run(Command::NewLeague)),
+                    item("Crear copa", Action::Run(Command::NewCup)),
+                    item(
+                        "Crear competición personalizada",
+                        Action::Run(Command::NewCustomCompetition),
+                    ),
+                ];
+                for competition in self.world.competitions.values() {
+                    items.push(item(
+                        format!(
+                            "{} · {} · {} equipos",
+                            competition.name,
+                            competition.kind.label(),
+                            competition.teams.len()
+                        ),
+                        Action::OpenCompetition(competition.id),
+                    ));
+                }
+                items.push(item("Volver", Action::Back));
+                items
+            }
+            Screen::Settings => {
+                let mut items: Vec<MenuItem> = SETTINGS_FIELDS
+                    .iter()
+                    .map(|field| {
+                        item(
+                            format!("{}: {}", field.label(), field.current(&self.world.settings)),
+                            Action::Prompt(PromptTarget::Settings(*field)),
+                        )
+                    })
+                    .collect();
+                items.push(item("Volver", Action::Back));
+                items
+            }
+            Screen::SaveLoad => {
+                let mut items = vec![item(
+                    "Guardar en nuevo slot...",
+                    Action::Prompt(PromptTarget::Save),
+                )];
+                for slot in &self.saves {
+                    items.push(item(
+                        format!("Cargar {}", slot.name),
+                        Action::Run(Command::LoadSave(slot.name.clone())),
+                    ));
+                    items.push(item(
+                        format!("Borrar {}", slot.name),
+                        Action::Run(Command::DeleteSave(slot.name.clone())),
+                    ));
+                }
+                items.push(item("Actualizar lista", Action::Run(Command::RefreshSaves)));
+                items.push(item("Volver", Action::Back));
+                items
+            }
+            Screen::TeamPicker => {
+                // Los controles de búsqueda van primero: con cientos de equipos
+                // filtrar es la acción principal, no un extra al final de la lista.
+                let mut items = self.picker_controls();
+                for team in self.sorted_teams() {
+                    let marker = if self.pick_target == PickTarget::CustomTeam
+                        && self.custom.has_team(team.id)
+                    {
+                        "[x] "
+                    } else {
+                        ""
+                    };
+                    items.push(item(
+                        format!("{marker}{}", team.name),
+                        Action::PickTeam(team.id),
+                    ));
+                }
+                items.push(item("Volver", Action::Back));
+                items
+            }
+            Screen::PlayerPicker => {
+                let mut items = self.picker_controls();
+                for player in self.sorted_players() {
+                    let team = player
+                        .team
+                        .map(|t| crate::text::team_short(&self.world, t))
+                        .unwrap_or_else(|| "LIB".into());
+                    items.push(item(
+                        format!(
+                            "{} · {} ({}, {})",
+                            team,
+                            player.name,
+                            player.position.short(),
+                            player.overall()
+                        ),
+                        Action::PickPlayer(player.id),
+                    ));
+                }
+                items.push(item("Volver", Action::Back));
+                items
+            }
+        }
+    }
+
+    /// Ítems de control comunes a los selectores: buscar, ordenar y limpiar.
+    fn picker_controls(&self) -> Vec<MenuItem> {
+        let noun = if self.screen == Screen::PlayerPicker {
+            "jugador"
+        } else {
+            "equipo"
+        };
+        let mut items = vec![
+            item(
+                format!("Buscar {noun}..."),
+                Action::Prompt(PromptTarget::PickerSearch),
+            ),
+            item(
+                format!("Orden: {}", self.picker.sort().label()),
+                Action::Run(Command::CyclePickerSort),
+            ),
+        ];
+        if self.picker.is_active() {
+            items.push(item(
+                "Limpiar búsqueda",
+                Action::Run(Command::ClearPickerFilter),
+            ));
+        }
+        items
+    }
+
+    /// Equipos visibles para el objetivo actual, filtrados y ordenados.
+    fn sorted_teams(&self) -> Vec<&rb_data::Team> {
+        let mut teams: Vec<&rb_data::Team> = self
+            .world
+            .teams
+            .values()
+            .filter(|team| self.team_visible_in_picker(team.id))
+            .filter(|team| self.picker.accepts(&self.team_search_text(team)))
+            .collect();
+        match self.picker.sort() {
+            PickerSort::Name => teams.sort_by_cached_key(|team| picker::normalize(&team.name)),
+            PickerSort::League => teams.sort_by_cached_key(|team| {
+                (
+                    picker::normalize(&picker::team_league(&self.world, team.id)),
+                    picker::normalize(&team.name),
+                )
+            }),
+            PickerSort::Country => teams.sort_by_cached_key(|team| {
+                (
+                    picker::normalize(&team.country),
+                    picker::normalize(&team.name),
+                )
+            }),
+            PickerSort::Overall => teams.sort_by_cached_key(|team| {
+                (
+                    std::cmp::Reverse(crate::match_mode::team_strength(&self.world, team.id)),
+                    picker::normalize(&team.name),
+                )
+            }),
+        }
+        teams
+    }
+
+    /// Jugadores visibles para el objetivo actual, filtrados y ordenados.
+    fn sorted_players(&self) -> Vec<&rb_data::Player> {
+        let mut players: Vec<&rb_data::Player> = self
+            .world
+            .players
+            .values()
+            .filter(|player| self.player_visible_in_picker(player))
+            .filter(|player| self.picker.accepts(&self.player_search_text(player)))
+            .collect();
+        match self.picker.sort() {
+            PickerSort::Name => {
+                players.sort_by_cached_key(|player| picker::normalize(&player.name))
+            }
+            PickerSort::League => players.sort_by_cached_key(|player| {
+                (
+                    picker::normalize(&self.player_league(player)),
+                    picker::normalize(&player.name),
+                )
+            }),
+            PickerSort::Country => players.sort_by_cached_key(|player| {
+                (
+                    picker::normalize(&self.player_country(player)),
+                    picker::normalize(&player.name),
+                )
+            }),
+            PickerSort::Overall => players.sort_by_cached_key(|player| {
+                (
+                    std::cmp::Reverse(player.overall()),
+                    picker::normalize(&player.name),
+                )
+            }),
+        }
+        players
+    }
+
+    /// Texto contra el que se busca un equipo: nombre, sigla, ciudad, país y liga.
+    fn team_search_text(&self, team: &rb_data::Team) -> String {
+        format!(
+            "{} {} {} {} {} {}",
+            team.name,
+            team.short_name,
+            team.code,
+            team.city,
+            team.country,
+            picker::team_league(&self.world, team.id)
+        )
+    }
+
+    /// Texto contra el que se busca un jugador: nombre, dorsal, posición,
+    /// nacionalidad, club y liga del club.
+    fn player_search_text(&self, player: &rb_data::Player) -> String {
+        let team = player
+            .team
+            .and_then(|id| self.world.team(id))
+            .map(|team| format!("{} {}", team.name, team.short_name))
+            .unwrap_or_else(|| "libre".into());
+        format!(
+            "{} {} {} {} {} {}",
+            player.name,
+            player.shirt_name,
+            player.position.short(),
+            player.nationality,
+            team,
+            self.player_league(player)
+        )
+    }
+
+    fn player_league(&self, player: &rb_data::Player) -> String {
+        player
+            .team
+            .map(|team| picker::team_league(&self.world, team))
+            .unwrap_or_default()
+    }
+
+    fn player_country(&self, player: &rb_data::Player) -> String {
+        player
+            .team
+            .and_then(|team| self.world.team(team))
+            .map(|team| team.country.clone())
+            .filter(|country| !country.is_empty())
+            .unwrap_or_else(|| player.nationality.clone())
+    }
+
+    fn team_visible_in_picker(&self, team: TeamId) -> bool {
+        match self.pick_target {
+            PickTarget::CompetitionTeam(competition) => self
+                .world
+                .competition(competition)
+                .map(|c| !c.teams.contains(&team))
+                .unwrap_or(true),
+            PickTarget::PlayerTeam(player) => self
+                .world
+                .player(player)
+                .map(|p| p.team != Some(team))
+                .unwrap_or(true),
+            _ => true,
+        }
+    }
+
+    fn player_visible_in_picker(&self, player: &rb_data::Player) -> bool {
+        match self.pick_target {
+            PickTarget::SignFreeAgentToTeam(_) => player.team.is_none(),
+            _ => true,
+        }
+    }
+
+    // -- búsqueda de los selectores ----------------------------------------
+
+    /// Consulta activa del selector de equipo/jugador.
+    pub fn picker_query(&self) -> &str {
+        self.picker.query()
+    }
+
+    /// Cantidad de entradas del selector que pasan el filtro actual.
+    pub fn picker_result_count(&self) -> usize {
+        self.menu_items()
+            .iter()
+            .filter(|item| matches!(item.action, Action::PickTeam(_) | Action::PickPlayer(_)))
+            .count()
+    }
+
+    /// Reemplaza la consulta del selector (prompt dedicado o frontend).
+    pub fn picker_set_query(&mut self, query: &str) {
+        if self.picker.set_query(query) {
+            self.picker_cursor_to_first_result();
+        }
+    }
+
+    /// Agrega un carácter a la consulta: filtro incremental tecla a tecla.
+    ///
+    /// Los frontends que reciben texto libre (ventana) pueden llamarlo por cada
+    /// tecla; los que solo leen líneas usan el prompt [`PromptTarget::PickerSearch`].
+    pub fn picker_push_char(&mut self, c: char) -> bool {
+        if self.picker.push(c) {
+            self.picker_cursor_to_first_result();
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Borra el último carácter de la consulta.
+    pub fn picker_pop_char(&mut self) -> bool {
+        if self.picker.pop() {
+            self.picker_cursor_to_first_result();
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Limpia el filtro y deja el cursor arriba de todo.
+    pub fn picker_clear(&mut self) -> bool {
+        if self.picker.clear() {
+            self.cursor = 0;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Rota el orden del selector y devuelve el criterio nuevo.
+    pub fn picker_cycle_sort(&mut self) -> PickerSort {
+        let sort = self.picker.cycle_sort();
+        self.clamp_picker_cursor();
+        sort
+    }
+
+    /// Deja el cursor en la primera entrada de la lista filtrada.
+    fn picker_cursor_to_first_result(&mut self) {
+        if !self.picker.is_active() {
+            self.cursor = 0;
+            return;
+        }
+        let items = self.menu_items();
+        self.cursor = items
+            .iter()
+            .position(|item| matches!(item.action, Action::PickTeam(_) | Action::PickPlayer(_)))
+            .unwrap_or(0);
+    }
+
+    fn clamp_picker_cursor(&mut self) {
+        let len = self.menu_items().len();
+        if len == 0 {
+            self.cursor = 0;
+        } else if self.cursor >= len {
+            self.cursor = len - 1;
+        }
+    }
+
+    // -- activación --------------------------------------------------------
+
+    pub fn activate(&mut self) -> Outcome {
+        let items = self.menu_items();
+        let Some(item) = items.get(self.cursor).cloned() else {
+            return Outcome::Redraw;
+        };
+        match item.action {
+            Action::Navigate(screen) => {
+                self.navigate(screen);
+                Outcome::Redraw
+            }
+            Action::Back => {
+                self.back();
+                Outcome::Redraw
+            }
+            Action::Home => {
+                self.home();
+                Outcome::Redraw
+            }
+            Action::Quit => {
+                self.quit_requested = true;
+                Outcome::Quit
+            }
+            Action::Prompt(target) => self.begin_prompt(target),
+            Action::Pick(target) => {
+                self.open_picker(target);
+                Outcome::Redraw
+            }
+            Action::OpenTeam(team) => {
+                self.selected_team = Some(team);
+                self.navigate(Screen::TeamEditor);
+                Outcome::Redraw
+            }
+            Action::OpenPlayer(player) => {
+                self.selected_player = Some(player);
+                self.navigate(Screen::PlayerEditor);
+                Outcome::Redraw
+            }
+            Action::OpenCompetition(competition) => {
+                self.selected_competition = Some(competition);
+                self.navigate(Screen::CompetitionDetail);
+                Outcome::Redraw
+            }
+            Action::PickTeam(team) => self.pick_team(team),
+            Action::PickPlayer(player) => self.pick_player(player),
+            Action::Run(command) => self.run_command(command),
+        }
+    }
+
+    fn open_picker(&mut self, target: PickTarget) {
+        self.pick_target = target;
+        // Cada apertura arranca sin filtro; el criterio de orden elegido se
+        // conserva como preferencia de la sesión.
+        self.picker.clear();
+        self.cursor = 0;
+        match target {
+            PickTarget::SignFreeAgentToTeam(_) | PickTarget::TrainingPlayer => {
+                self.navigate(Screen::PlayerPicker)
+            }
+            _ => self.navigate(Screen::TeamPicker),
+        }
+    }
+
+    fn pick_team(&mut self, team: TeamId) -> Outcome {
+        match self.pick_target {
+            PickTarget::FriendlyHome => {
+                self.friendly_home = Some(team);
+                self.back();
+                self.info(format!("local: {}", text_name(&self.world, team)))
+            }
+            PickTarget::FriendlyAway => {
+                self.friendly_away = Some(team);
+                self.back();
+                self.info(format!("visitante: {}", text_name(&self.world, team)))
+            }
+            PickTarget::CareerTeam => {
+                self.career_team = Some(team);
+                self.back();
+                self.info(format!(
+                    "equipo de carrera: {}",
+                    text_name(&self.world, team)
+                ))
+            }
+            PickTarget::LegendClub => {
+                self.legend_setup.club = Some(team);
+                self.back();
+                self.info(format!(
+                    "club de la leyenda: {}",
+                    text_name(&self.world, team)
+                ))
+            }
+            PickTarget::CompetitionTeam(competition) => {
+                match self.world.add_team_to_competition(competition, team) {
+                    Ok(()) => {
+                        self.back();
+                        self.info(format!(
+                            "{} agregado a la competición",
+                            text_name(&self.world, team)
+                        ))
+                    }
+                    Err(error) => self.error(error),
+                }
+            }
+            PickTarget::CustomTeam => {
+                let added = self.custom.toggle_team(team);
+                self.info(if added {
+                    format!("{} agregado", text_name(&self.world, team))
+                } else {
+                    format!("{} quitado", text_name(&self.world, team))
+                })
+            }
+            PickTarget::PlayerTeam(player) => {
+                match self.world.transfer_player(player, Some(team)) {
+                    Ok(()) => {
+                        self.back();
+                        self.info(format!(
+                            "jugador transferido a {}",
+                            text_name(&self.world, team)
+                        ))
+                    }
+                    Err(error) => self.error(error),
+                }
+            }
+            PickTarget::SignFreeAgentToTeam(_) | PickTarget::TrainingPlayer | PickTarget::None => {
+                Outcome::Redraw
+            }
+        }
+    }
+
+    fn pick_player(&mut self, player: PlayerId) -> Outcome {
+        match self.pick_target {
+            PickTarget::SignFreeAgentToTeam(team) => {
+                match self.world.transfer_player(player, Some(team)) {
+                    Ok(()) => {
+                        let name = self
+                            .world
+                            .player(player)
+                            .map(|p| p.name.clone())
+                            .unwrap_or_default();
+                        self.back();
+                        self.info(format!(
+                            "{name} fichado por {}",
+                            text_name(&self.world, team)
+                        ))
+                    }
+                    Err(error) => self.error(error),
+                }
+            }
+            PickTarget::TrainingPlayer => {
+                self.training.player = Some(player);
+                self.back();
+                self.info("jugador elegido para entrenar")
+            }
+            _ => Outcome::Redraw,
+        }
+    }
+
+    // -- prompts -----------------------------------------------------------
+
+    pub fn begin_prompt(&mut self, target: PromptTarget) -> Outcome {
+        let current = match &target {
+            PromptTarget::Custom(field) => self.custom.current(*field),
+            PromptTarget::Legend(field) => field.current(&self.legend_setup),
+            PromptTarget::PickerSearch => self.picker.query().to_string(),
+            _ => target.current(&self.world),
+        };
+        let prompt = Prompt {
+            label: target.label(),
+            current,
+            kind: target.kind(),
+            target,
+        };
+        self.pending_prompt = Some(prompt);
+        Outcome::Prompt
+    }
+
+    pub fn cancel_prompt(&mut self) {
+        self.pending_prompt = None;
+    }
+
+    /// Aplica el texto ingresado al campo pendiente. Si falla, el prompt sigue
+    /// pendiente para reintentar.
+    ///
+    /// En el prompt de búsqueda del selector un texto vacío no cancela: limpia
+    /// el filtro y cierra el prompt (así se puede volver a la lista completa).
+    pub fn submit_prompt(&mut self, raw: &str) -> Result<String, String> {
+        let prompt = self
+            .pending_prompt
+            .clone()
+            .ok_or("no hay ningún campo pendiente")?;
+        if raw.trim().is_empty() {
+            self.pending_prompt = None;
+            if prompt.target == PromptTarget::PickerSearch {
+                self.picker_clear();
+                let message = format!(
+                    "filtro borrado · {} resultado(s)",
+                    self.picker_result_count()
+                );
+                self.message = Some(Message::info(message.clone()));
+                return Ok(message);
+            }
+            self.message = Some(Message::info("cancelado"));
+            return Ok("cancelado".into());
+        }
+        match self.apply_prompt(&prompt.target, raw) {
+            Ok(message) => {
+                self.pending_prompt = None;
+                self.message = Some(Message::ok(message.clone()));
+                Ok(message)
+            }
+            Err(error) => {
+                self.message = Some(Message::err(error.clone()));
+                Err(error)
+            }
+        }
+    }
+
+    fn apply_prompt(&mut self, target: &PromptTarget, raw: &str) -> Result<String, String> {
+        match target {
+            PromptTarget::Team(team, field) => field.apply(&mut self.world, *team, raw),
+            PromptTarget::Player(player, field) => field.apply(&mut self.world, *player, raw),
+            PromptTarget::PlayerAttribute(player, attribute) => {
+                apply_attribute(&mut self.world, *player, *attribute, raw)
+            }
+            PromptTarget::Competition(competition, field) => {
+                field.apply(&mut self.world, *competition, raw)
+            }
+            PromptTarget::CompetitionRule(competition, field) => {
+                field.apply(&mut self.world, *competition, raw)
+            }
+            PromptTarget::Custom(field) => self.custom.set_field(*field, raw),
+            PromptTarget::Settings(field) => field.apply(&mut self.world.settings, raw),
+            PromptTarget::NewTeam => {
+                let name = crate::fields::require_text(raw)?;
+                let id = {
+                    let mut editor = Editor::new(&mut self.world);
+                    editor.create_team(&name)
+                };
+                self.selected_team = Some(id);
+                self.navigate(Screen::TeamEditor);
+                Ok(format!("equipo «{name}» creado"))
+            }
+            PromptTarget::NewPlayer { team } => {
+                let name = crate::fields::require_text(raw)?;
+                let id = {
+                    let mut editor = Editor::new(&mut self.world);
+                    editor.create_player(*team, &name, rb_data::Position::Cmf)
+                };
+                self.selected_player = Some(id);
+                self.navigate(Screen::PlayerEditor);
+                Ok(format!("jugador «{name}» creado"))
+            }
+            PromptTarget::Legend(field) => field.apply(&mut self.legend_setup, raw),
+            PromptTarget::LegendSave => {
+                let path = {
+                    let legend = self
+                        .legend
+                        .as_ref()
+                        .ok_or("no hay leyenda activa para guardar")?;
+                    legend.save_named(&legend::legends_dir(&self.save_dir), raw)?
+                };
+                self.refresh_legend_saves();
+                Ok(format!("leyenda guardada en {}", path.display()))
+            }
+            PromptTarget::CareerSave => {
+                let career = self
+                    .career
+                    .as_ref()
+                    .ok_or("no hay carrera activa para guardar")?;
+                let packed = CareerSave {
+                    world: self.world.clone(),
+                    career: career.clone(),
+                };
+                let path = packed.save_named(&crate::career::careers_dir(&self.save_dir), raw)?;
+                self.refresh_career_saves();
+                Ok(format!("carrera guardada en {}", path.display()))
+            }
+            PromptTarget::PickerSearch => {
+                self.picker_set_query(raw);
+                Ok(format!(
+                    "{} resultado(s) · {}",
+                    self.picker_result_count(),
+                    self.picker.summary()
+                ))
+            }
+            PromptTarget::Save => {
+                let path = save::save_world(&self.world, &self.save_dir, raw)?;
+                self.refresh_saves();
+                Ok(format!("guardado en {}", path.display()))
+            }
+        }
+    }
+
+    // -- comandos ----------------------------------------------------------
+
+    fn run_command(&mut self, command: Command) -> Outcome {
+        match command {
+            Command::PlayFriendly => {
+                let (Some(home), Some(away)) = (self.friendly_home, self.friendly_away) else {
+                    return self.error("elegí local y visitante");
+                };
+                if home == away {
+                    return self.error("local y visitante deben ser distintos");
+                }
+                let mut rules = CompetitionRules::standard();
+                rules.match_minutes = self.world.settings.half_minutes.saturating_mul(2).max(2);
+                let seed = self.next_seed();
+                let report = simulate_match(&self.world, home, away, &rules, seed);
+                self.last_match = Some(report);
+                self.navigate(Screen::MatchResult);
+                self.info("amistoso jugado")
+            }
+            Command::PlayCompetition(competition) => {
+                let seed = self.next_seed();
+                match play_competition(&self.world, competition, seed) {
+                    Ok(outcome) => {
+                        let champion = outcome.champion_name(&self.world);
+                        self.last_competition = Some(outcome);
+                        self.selected_competition = Some(competition);
+                        self.navigate(Screen::CompetitionResult);
+                        self.info(format!("campeón: {champion}"))
+                    }
+                    Err(error) => self.error(error),
+                }
+            }
+            Command::DeleteTeam(team) => {
+                if self.world.remove_team(team).is_some() {
+                    self.selected_team = None;
+                    self.back();
+                    self.info("equipo eliminado")
+                } else {
+                    self.error("equipo inexistente")
+                }
+            }
+            Command::DeletePlayer(player) => {
+                if self.world.remove_player(player).is_some() {
+                    self.selected_player = None;
+                    self.back();
+                    self.info("jugador eliminado")
+                } else {
+                    self.error("jugador inexistente")
+                }
+            }
+            Command::ReleasePlayer(player) => match self.world.transfer_player(player, None) {
+                Ok(()) => self.info("jugador dejado libre"),
+                Err(error) => self.error(error),
+            },
+            Command::DeleteCompetition(competition) => {
+                if self.world.remove_competition(competition).is_some() {
+                    self.selected_competition = None;
+                    self.back();
+                    self.info("competición eliminada")
+                } else {
+                    self.error("competición inexistente")
+                }
+            }
+            Command::AddAllTeamsToCompetition(competition) => {
+                let teams: Vec<TeamId> = self.world.teams.keys().copied().collect();
+                let mut added = 0;
+                for team in teams {
+                    if self
+                        .world
+                        .add_team_to_competition(competition, team)
+                        .is_ok()
+                    {
+                        added += 1;
+                    }
+                }
+                self.info(format!("{added} equipos agregados"))
+            }
+            Command::RemoveTeamFromCompetition(competition, team) => {
+                match self.world.remove_team_from_competition(competition, team) {
+                    Ok(()) => self.info("equipo quitado de la competición"),
+                    Err(error) => self.error(error),
+                }
+            }
+            Command::AddAllTeamsToCustom => {
+                let teams: Vec<TeamId> = self.world.teams.keys().copied().collect();
+                let before = self.custom.spec.teams.len();
+                self.custom.add_all(teams);
+                self.info(format!(
+                    "equipos: {} (antes {before})",
+                    self.custom.spec.teams.len()
+                ))
+            }
+            Command::ClearCustomTeams => {
+                self.custom.clear_teams();
+                self.info("lista de equipos vaciada")
+            }
+            Command::CommitCustomCompetition => match self.custom.commit(&mut self.world) {
+                Ok(id) => {
+                    self.selected_competition = Some(id);
+                    self.navigate(Screen::CompetitionDetail);
+                    self.info(format!("competición creada (#{})", id.0))
+                }
+                Err(error) => self.error(error),
+            },
+            Command::NewCustomCompetition => {
+                self.custom = CustomCompetitionDraft::new();
+                self.navigate(Screen::CustomCompetitionEditor);
+                self.info("definí el nombre, los equipos y el formato")
+            }
+            Command::NewLeague => {
+                let count = self.world.competitions.len() + 1;
+                let id = {
+                    let mut editor = Editor::new(&mut self.world);
+                    editor
+                        .create_competition(&format!("Liga Nueva {count}"), CompetitionKind::League)
+                };
+                self.selected_competition = Some(id);
+                self.navigate(Screen::CompetitionDetail);
+                self.info(format!("liga creada (#{})", id.0))
+            }
+            Command::NewCup => {
+                let count = self.world.competitions.len() + 1;
+                let id = {
+                    let mut editor = Editor::new(&mut self.world);
+                    editor.create_competition(&format!("Copa Nueva {count}"), CompetitionKind::Cup)
+                };
+                self.selected_competition = Some(id);
+                self.navigate(Screen::CompetitionDetail);
+                self.info(format!("copa creada (#{})", id.0))
+            }
+            Command::StartCareer => {
+                let Some(team) = self
+                    .career_team
+                    .or_else(|| self.world.teams.keys().next().copied())
+                else {
+                    return self.error("no hay equipos en el mundo");
+                };
+                let seed = self.next_seed();
+                match Career::new(&self.world, team, seed) {
+                    Ok(career) => {
+                        self.career = Some(career);
+                        self.navigate(Screen::CareerHub);
+                        self.info("carrera iniciada")
+                    }
+                    Err(error) => self.error(error),
+                }
+            }
+            Command::AdvanceCareerRound => {
+                let Some(mut career) = self.career.take() else {
+                    return self.error("no hay carrera activa");
+                };
+                let seed = self.next_seed();
+                let message = match career.play_next_round(&mut self.world, seed) {
+                    Ok(matches) => {
+                        let summary = matches
+                            .iter()
+                            .find(|m| m.home == career.team || m.away == career.team)
+                            .map(|m| {
+                                format!(
+                                    "{} {} {}",
+                                    text_name(&self.world, m.home),
+                                    m.scoreline(),
+                                    text_name(&self.world, m.away)
+                                )
+                            })
+                            .unwrap_or_else(|| format!("{} partidos jugados", matches.len()));
+                        let position = career.position(&self.world);
+                        if career.finished {
+                            format!("{summary} · temporada terminada · puesto {position}")
+                        } else {
+                            format!("{summary} · puesto {position}")
+                        }
+                    }
+                    Err(error) => {
+                        self.career = Some(career);
+                        return self.error(error);
+                    }
+                };
+                self.career = Some(career);
+                self.info(message)
+            }
+            Command::SimulateCareerSeason => {
+                let Some(mut career) = self.career.take() else {
+                    return self.error("no hay carrera activa");
+                };
+                let seed = self.next_seed();
+                let message = match career.simulate_rest(&mut self.world, seed) {
+                    Ok(played) => {
+                        let position = career.position(&self.world);
+                        format!("temporada simulada · {played} partidos · puesto {position}")
+                    }
+                    Err(error) => {
+                        self.career = Some(career);
+                        return self.error(error);
+                    }
+                };
+                self.career = Some(career);
+                self.info(message)
+            }
+            Command::NewCareerSeason => {
+                let Some(mut career) = self.career.take() else {
+                    return self.error("no hay carrera activa");
+                };
+                let message = match career.next_season(&mut self.world) {
+                    Ok(()) => match career.last_review() {
+                        Some(review) => {
+                            format!("nueva temporada {} · {}", career.season, review.summary())
+                        }
+                        None => format!("nueva temporada: {}", career.season),
+                    },
+                    Err(error) => {
+                        self.career = Some(career);
+                        return self.error(error);
+                    }
+                };
+                self.career = Some(career);
+                self.info(message)
+            }
+            Command::SignCareerTarget(player) => {
+                let Some(mut career) = self.career.take() else {
+                    return self.error("no hay carrera activa");
+                };
+                let result = career.sign_player(&mut self.world, player);
+                self.career = Some(career);
+                match result {
+                    Ok(message) => self.info(message),
+                    Err(error) => self.error(error),
+                }
+            }
+            Command::SellCareerPlayer(player) => {
+                let Some(mut career) = self.career.take() else {
+                    return self.error("no hay carrera activa");
+                };
+                let result = career.sell_player(&mut self.world, player);
+                self.career = Some(career);
+                match result {
+                    Ok(message) => self.info(message),
+                    Err(error) => self.error(error),
+                }
+            }
+            Command::RenewCareerContract(player) => {
+                let Some(mut career) = self.career.take() else {
+                    return self.error("no hay carrera activa");
+                };
+                let result = career.renew_contract(&mut self.world, player);
+                self.career = Some(career);
+                match result {
+                    Ok(message) => self.info(message),
+                    Err(error) => self.error(error),
+                }
+            }
+            Command::RenewManagerContract => {
+                let Some(mut career) = self.career.take() else {
+                    return self.error("no hay carrera activa");
+                };
+                let result = career.renew_manager_contract();
+                self.career = Some(career);
+                match result {
+                    Ok(message) => self.info(message),
+                    Err(error) => self.error(error),
+                }
+            }
+            Command::AcceptCareerJob(index) => {
+                let Some(mut career) = self.career.take() else {
+                    return self.error("no hay carrera activa");
+                };
+                let result = career.accept_job_offer(&mut self.world, index);
+                self.career = Some(career);
+                match result {
+                    Ok(message) => {
+                        self.navigate(Screen::CareerHub);
+                        self.info(message)
+                    }
+                    Err(error) => self.error(error),
+                }
+            }
+            Command::DeclineCareerJobs => {
+                if let Some(career) = &mut self.career {
+                    career.decline_job_offers();
+                }
+                self.info("seguís en el club")
+            }
+            Command::EndCareer => {
+                self.career = None;
+                self.home();
+                self.info("carrera terminada")
+            }
+            Command::StartLegend => {
+                let seed = self.next_seed();
+                match LegendCareer::new(&self.world, &self.legend_setup, seed) {
+                    Ok(legend) => {
+                        self.legend = Some(legend);
+                        self.navigate(Screen::LegendHub);
+                        self.info("leyenda iniciada · jugá la primera fecha")
+                    }
+                    Err(error) => self.error(error),
+                }
+            }
+            Command::AdvanceLegendRound => self.advance_legend(false),
+            Command::SimulateLegendSeason => self.advance_legend(true),
+            Command::NewLegendSeason => self.move_legend_club(None),
+            Command::AcceptLegendOffer(index) => self.move_legend_club(Some(index)),
+            Command::StayLegendClub => self.move_legend_club(None),
+            Command::RenewLegendContract => {
+                let Some(mut legend) = self.legend.take() else {
+                    return self.error("no hay leyenda activa");
+                };
+                let result = legend.renew_contract();
+                self.legend = Some(legend);
+                match result {
+                    Ok(message) => self.info(message),
+                    Err(error) => self.error(error),
+                }
+            }
+            Command::RetireLegend => {
+                let Some(mut legend) = self.legend.take() else {
+                    return self.error("no hay leyenda activa");
+                };
+                legend.retire();
+                let summary = legend.summary.clone();
+                self.legend = Some(legend);
+                match summary {
+                    Some(summary) => self.info(format!(
+                        "leyenda retirada · {} temporadas · {} partidos · {} goles · calif. {:.1}",
+                        summary.seasons,
+                        summary.stats.matches,
+                        summary.stats.goals,
+                        summary.stats.average_rating()
+                    )),
+                    None => self.info("leyenda retirada"),
+                }
+            }
+            Command::ResetLegend => {
+                self.legend = None;
+                self.legend_setup = LegendSetup::default();
+                self.legend_setup.club = self.world.teams.keys().next().copied();
+                self.navigate(Screen::LegendSetup);
+                self.info("creá una nueva leyenda")
+            }
+            Command::LoadLegend(name) => {
+                let path = legend::legends_dir(&self.save_dir)
+                    .join(format!("{}.json", save::sanitize_name(&name)));
+                match LegendCareer::load(&path) {
+                    Ok(legend) => {
+                        self.legend = Some(legend);
+                        self.navigate(Screen::LegendHub);
+                        self.info(format!("leyenda «{name}» cargada"))
+                    }
+                    Err(error) => self.error(error),
+                }
+            }
+            Command::LoadCareer(name) => {
+                let path = crate::career::careers_dir(&self.save_dir)
+                    .join(format!("{}.json", save::sanitize_name(&name)));
+                match CareerSave::load(&path) {
+                    Ok(packed) => {
+                        self.world = packed.world;
+                        self.career = Some(packed.career);
+                        self.navigate(Screen::CareerHub);
+                        self.info(format!("carrera «{name}» cargada"))
+                    }
+                    Err(error) => self.error(error),
+                }
+            }
+            Command::RunTraining(drill) => {
+                if self.training.player.is_none() {
+                    return self.error("elegí un jugador antes de entrenar");
+                }
+                self.training.start(drill);
+                self.navigate(Screen::TrainingSession);
+                self.info(format!("ejercicio: {}", drill.label()))
+            }
+            Command::TrainingAttempt => {
+                let player = self
+                    .training
+                    .player
+                    .and_then(|id| self.world.player(id).cloned());
+                let attempt = self.training.attempt(player.as_ref());
+                self.info(format!(
+                    "{} +{} pts (total {})",
+                    attempt.text, attempt.points, self.training.score
+                ))
+            }
+            Command::ResetTraining => {
+                self.training.reset();
+                self.info("sesión reiniciada")
+            }
+            Command::ValidateWorld => {
+                let problems = self.world.validate();
+                if problems.is_empty() {
+                    self.info("el mundo es válido")
+                } else {
+                    self.error(format!(
+                        "{} problemas: {}",
+                        problems.len(),
+                        problems.join("; ")
+                    ))
+                }
+            }
+            Command::LoadSave(name) => match save::load_world(&self.save_dir, &name) {
+                Ok(world) => {
+                    self.world = world;
+                    self.career = None;
+                    self.selected_team = None;
+                    self.selected_player = None;
+                    self.selected_competition = None;
+                    self.home();
+                    self.info(format!("partida «{name}» cargada"))
+                }
+                Err(error) => self.error(error),
+            },
+            Command::DeleteSave(name) => match save::delete_save(&self.save_dir, &name) {
+                Ok(()) => {
+                    self.refresh_saves();
+                    self.info(format!("partida «{name}» borrada"))
+                }
+                Err(error) => self.error(error),
+            },
+            Command::RefreshSaves => {
+                self.refresh_saves();
+                self.info(format!("{} partidas en disco", self.saves.len()))
+            }
+            Command::CyclePickerSort => {
+                let sort = self.picker_cycle_sort();
+                self.info(format!("orden: {}", sort.label()))
+            }
+            Command::ClearPickerFilter => {
+                if self.picker_clear() {
+                    self.info("filtro borrado")
+                } else {
+                    self.info("no hay filtro activo")
+                }
+            }
+        }
+    }
+
+    /// Avanza la leyenda una fecha o el resto de la temporada, y la cierra si
+    /// terminó (progresión, selección y ofertas de mercado).
+    /// Avanza una fecha de la leyenda usando un resultado jugado en la ventana
+    /// para el partido de su club.
+    pub fn advance_legend_round_with(&mut self, played: Option<rb_comp::MatchResult>) -> Outcome {
+        self.advance_legend_with(false, played)
+    }
+
+    fn advance_legend(&mut self, simulate_rest: bool) -> Outcome {
+        self.advance_legend_with(simulate_rest, None)
+    }
+
+    fn advance_legend_with(
+        &mut self,
+        simulate_rest: bool,
+        played: Option<rb_comp::MatchResult>,
+    ) -> Outcome {
+        let Some(mut legend) = self.legend.take() else {
+            return self.error("no hay leyenda activa");
+        };
+        let seed = self.next_seed();
+        let injected = played.and_then(|result| {
+            legend
+                .next_club_fixture()
+                .map(|(competition, index, _)| (competition, index, result))
+        });
+        let played = if simulate_rest {
+            legend
+                .simulate_rest(&self.world, seed)
+                .map(|count| format!("{count} partidos jugados por la leyenda"))
+        } else {
+            legend
+                .play_next_round_with(&self.world, seed, injected)
+                .map(|played| match played {
+                    Some(played) => played.summary(&self.world),
+                    None => "fecha jugada sin partido de tu club".into(),
+                })
+        };
+        let mut message = match played {
+            Ok(message) => message,
+            Err(error) => {
+                self.legend = Some(legend);
+                return self.error(error);
+            }
+        };
+        if legend.season_finished {
+            match legend.finish_season(&self.world) {
+                Ok(record) => message.push_str(&format!(
+                    " · temporada cerrada: {} · overall {} · {} ofertas",
+                    record.summary(),
+                    record.overall_after,
+                    record.offers
+                )),
+                Err(error) => {
+                    self.legend = Some(legend);
+                    return self.error(error);
+                }
+            }
+        }
+        self.legend = Some(legend);
+        self.info(message)
+    }
+
+    /// Pasa a la temporada siguiente aceptando una oferta (o quedándose).
+    fn move_legend_club(&mut self, offer: Option<usize>) -> Outcome {
+        let Some(mut legend) = self.legend.take() else {
+            return self.error("no hay leyenda activa");
+        };
+        let result = legend.next_season(&self.world, offer);
+        let retired = legend.retired;
+        let season = legend.season;
+        let age = legend.player.age;
+        let club = legend.club_name(&self.world);
+        self.legend = Some(legend);
+        match result {
+            Ok(accepted) => {
+                let message = match accepted {
+                    Some(offer) => format!("fichado por {club} · sueldo {}", offer.wage),
+                    None => format!("seguís en {club}"),
+                };
+                self.navigate(Screen::LegendHub);
+                if retired {
+                    self.info(format!("{message} · retiro a los {age} años"))
+                } else {
+                    self.info(format!("{message} · temporada {season}"))
+                }
+            }
+            Err(error) => self.error(error),
+        }
+    }
+
+    fn info(&mut self, text: impl Into<String>) -> Outcome {
+        self.message = Some(Message::info(text));
+        Outcome::Redraw
+    }
+
+    fn error(&mut self, text: impl Into<String>) -> Outcome {
+        self.message = Some(Message::err(text));
+        Outcome::Redraw
+    }
+
+    // -- vista -------------------------------------------------------------
+
+    pub fn view(&self) -> ScreenView {
+        view::build(self)
+    }
+}
+
+fn item(label: impl Into<String>, action: Action) -> MenuItem {
+    MenuItem::new(label, action)
+}
+
+fn text_name(world: &World, team: TeamId) -> String {
+    crate::text::team_name(world, team)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    static COUNTER: AtomicU32 = AtomicU32::new(0);
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let n = COUNTER.fetch_add(1, Ordering::SeqCst);
+        let dir = std::env::temp_dir().join(format!(
+            "rustball-screen-test-{tag}-{}-{n}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        dir
+    }
+
+    #[test]
+    fn every_screen_builds_menu_and_view() {
+        let mut state = AppState::sample();
+        for screen in ALL_SCREENS {
+            state.screen = screen;
+            state.cursor = 0;
+            assert!(!screen.title().is_empty());
+            assert!(!screen.help().is_empty());
+            let items = state.menu_items();
+            assert!(!items.is_empty(), "{screen:?} sin ítems de menú");
+            let view = state.view();
+            assert_eq!(view.title, screen.title());
+            assert_eq!(view.mode, screen.mode());
+            assert!(!view.to_text().is_empty());
+        }
+    }
+
+    #[test]
+    fn navigation_history_and_home() {
+        let mut state = AppState::sample();
+        state.navigate(Screen::EditorMenu);
+        state.navigate(Screen::TeamList);
+        assert_eq!(state.screen, Screen::TeamList);
+        assert_eq!(state.history, vec![Screen::MainMenu, Screen::EditorMenu]);
+        state.back();
+        assert_eq!(state.screen, Screen::EditorMenu);
+        state.home();
+        assert_eq!(state.screen, Screen::MainMenu);
+        assert!(state.history.is_empty());
+    }
+
+    #[test]
+    fn cursor_wraps_and_clamps() {
+        let mut state = AppState::sample();
+        let len = state.menu_items().len();
+        assert!(len >= 2);
+        state.cursor_up();
+        assert_eq!(state.cursor, len - 1);
+        state.cursor_down();
+        assert_eq!(state.cursor, 0);
+        state.set_cursor(len + 5);
+        assert_eq!(state.cursor, 0);
+        state.set_cursor(1);
+        assert_eq!(state.cursor, 1);
+    }
+
+    #[test]
+    fn friendly_flow_picks_teams_and_plays() {
+        let mut state = AppState::sample();
+        state.navigate(Screen::FriendlySetup);
+        state.set_cursor(0);
+        state.activate();
+        assert_eq!(state.screen, Screen::TeamPicker);
+        // La lista arranca después de los controles de búsqueda/orden.
+        let first_team = state
+            .menu_items()
+            .iter()
+            .position(|item| matches!(item.action, Action::PickTeam(_)))
+            .expect("hay equipos en el selector");
+        state.set_cursor(first_team);
+        state.activate();
+        assert_eq!(state.screen, Screen::FriendlySetup);
+        assert!(state.friendly_home.is_some());
+
+        let play = state
+            .menu_items()
+            .iter()
+            .position(|i| i.label.contains("Jugar"))
+            .unwrap();
+        state.set_cursor(play);
+        state.activate();
+        assert_eq!(state.screen, Screen::MatchResult);
+        assert!(state.last_match.is_some());
+        assert!(state.view().lines[0].contains(" - "));
+    }
+
+    #[test]
+    fn prompt_edits_team_name() {
+        let mut state = AppState::sample();
+        let team = *state.world.teams.keys().next().unwrap();
+        state.selected_team = Some(team);
+        state.navigate(Screen::TeamEditor);
+        state.begin_prompt(PromptTarget::Team(team, TeamField::Name));
+        assert!(state.pending_prompt.is_some());
+        state.submit_prompt("Nuevo Nombre").unwrap();
+        assert_eq!(state.world.team(team).unwrap().name, "Nuevo Nombre");
+        assert!(state.pending_prompt.is_none());
+    }
+
+    #[test]
+    fn invalid_prompt_keeps_pending_until_cancelled() {
+        let mut state = AppState::sample();
+        let team = *state.world.teams.keys().next().unwrap();
+        state.begin_prompt(PromptTarget::Team(team, TeamField::Reputation));
+        assert!(state.submit_prompt("999").is_err());
+        assert!(state.pending_prompt.is_some());
+        state.submit_prompt("").unwrap();
+        assert!(state.pending_prompt.is_none());
+    }
+
+    #[test]
+    fn custom_competition_flow_commits() {
+        let mut state = AppState::sample();
+        state.run_command(Command::NewCustomCompetition);
+        assert_eq!(state.screen, Screen::CustomCompetitionEditor);
+        state
+            .custom
+            .set_field(CustomField::GroupCount, "2")
+            .unwrap();
+        state
+            .custom
+            .set_field(CustomField::QualifyPerGroup, "2")
+            .unwrap();
+        state.run_command(Command::AddAllTeamsToCustom);
+        assert_eq!(state.custom.spec.teams.len(), state.world.teams.len());
+        let before = state.world.competitions.len();
+        state.run_command(Command::CommitCustomCompetition);
+        assert_eq!(state.world.competitions.len(), before + 1);
+        assert_eq!(state.screen, Screen::CompetitionDetail);
+        let competition = state
+            .world
+            .competition(state.selected_competition.unwrap())
+            .unwrap();
+        assert!(competition.has_groups());
+    }
+
+    #[test]
+    fn save_and_load_roundtrip_through_state() {
+        let dir = temp_dir("state-save");
+        let mut state = AppState::sample();
+        state.set_save_dir(dir.clone());
+        state.begin_prompt(PromptTarget::Save);
+        state.submit_prompt("mi partida").unwrap();
+        assert_eq!(state.saves.len(), 1);
+
+        let team = *state.world.teams.keys().next().unwrap();
+        state.world.remove_team(team);
+        assert!(state.world.team(team).is_none());
+
+        state.run_command(Command::LoadSave("mi partida".into()));
+        assert!(state.world.team(team).is_some());
+        assert_eq!(state.screen, Screen::MainMenu);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn career_flow_advances_and_renews() {
+        let mut state = AppState::sample();
+        state.run_command(Command::StartCareer);
+        assert_eq!(state.screen, Screen::CareerHub);
+        assert!(state.career.is_some());
+
+        state.run_command(Command::AdvanceCareerRound);
+        assert_eq!(state.career.as_ref().unwrap().round, 1);
+
+        state.run_command(Command::SimulateCareerSeason);
+        assert!(state.career.as_ref().unwrap().finished);
+
+        state.run_command(Command::NewCareerSeason);
+        assert!(!state.career.as_ref().unwrap().finished);
+        assert_eq!(state.career.as_ref().unwrap().round, 0);
+    }
+
+    #[test]
+    fn career_market_signs_player() {
+        let mut state = AppState::sample();
+        state.run_command(Command::StartCareer);
+        let career_team = state.career.as_ref().unwrap().team;
+        state.world.team_mut(career_team).unwrap().budget = 1_000_000;
+        let candidate = state
+            .career
+            .as_ref()
+            .unwrap()
+            .market_candidates(&state.world)[0];
+        state.run_command(Command::SignCareerTarget(candidate));
+        assert_eq!(
+            state.world.player(candidate).unwrap().team,
+            Some(career_team)
+        );
+    }
+
+    #[test]
+    fn career_squad_sells_player() {
+        let mut state = AppState::sample();
+        state.run_command(Command::StartCareer);
+        let career_team = state.career.as_ref().unwrap().team;
+        let other = *state
+            .world
+            .teams
+            .keys()
+            .find(|id| **id != career_team)
+            .unwrap();
+        state.world.team_mut(other).unwrap().budget = 1_000_000;
+        let player = state.world.team(career_team).unwrap().squad[0];
+        let budget = state.world.team(career_team).unwrap().budget;
+
+        state.navigate(Screen::CareerSquad);
+        state.run_command(Command::SellCareerPlayer(player));
+
+        assert!(!state
+            .world
+            .team(career_team)
+            .unwrap()
+            .squad
+            .contains(&player));
+        assert!(state.world.team(career_team).unwrap().budget > budget);
+        assert!(!state.message.as_ref().unwrap().error);
+        assert!(state.world.validate().is_empty());
+    }
+
+    #[test]
+    fn career_save_and_load_through_state() {
+        let dir = temp_dir("career-save");
+        let mut state = AppState::sample();
+        state.set_save_dir(dir.clone());
+        state.run_command(Command::StartCareer);
+        state.run_command(Command::AdvanceCareerRound);
+        let round = state.career.as_ref().unwrap().round;
+        state.begin_prompt(PromptTarget::CareerSave);
+        state.submit_prompt("mi carrera").unwrap();
+        assert_eq!(state.career_saves.len(), 1);
+
+        state.career = None;
+        state.run_command(Command::LoadCareer("mi carrera".into()));
+        let career = state.career.as_ref().expect("carrera cargada");
+        assert_eq!(career.round, round);
+        assert_eq!(state.screen, Screen::CareerHub);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn legend_flow_advances_and_renews() {
+        let mut state = AppState::sample();
+        state.navigate(Screen::LegendSetup);
+        state.run_command(Command::StartLegend);
+        assert_eq!(state.screen, Screen::LegendHub);
+        assert!(state.legend.is_some());
+
+        state.run_command(Command::AdvanceLegendRound);
+        assert_eq!(state.legend.as_ref().unwrap().round, 1);
+
+        state.run_command(Command::SimulateLegendSeason);
+        assert!(state.legend.as_ref().unwrap().season_finished);
+        assert_eq!(state.legend.as_ref().unwrap().history.len(), 1);
+
+        state.run_command(Command::NewLegendSeason);
+        assert!(!state.legend.as_ref().unwrap().season_finished);
+        assert_eq!(state.legend.as_ref().unwrap().round, 0);
+    }
+
+    #[test]
+    fn legend_round_uses_the_injected_match_result() {
+        let mut state = AppState::sample();
+        state.navigate(Screen::LegendSetup);
+        state.run_command(Command::StartLegend);
+        let scheduled = state
+            .legend
+            .as_ref()
+            .unwrap()
+            .next_club_fixture()
+            .map(|(_, _, scheduled)| scheduled)
+            .expect("la primera fecha tiene partido del club");
+        let _ = state.advance_legend_round_with(Some(rb_comp::MatchResult::new(9, 0)));
+        let last = state
+            .legend
+            .as_ref()
+            .unwrap()
+            .last_match()
+            .copied()
+            .expect("se jugó el partido de la leyenda");
+        assert_eq!(last.home, scheduled.home);
+        assert_eq!(last.away, scheduled.away);
+        assert_eq!((last.home_goals, last.away_goals), (9, 0));
+    }
+
+    #[test]
+    fn legend_market_accepts_offer_through_state() {
+        let mut state = AppState::sample();
+        state.run_command(Command::StartLegend);
+        state.run_command(Command::SimulateLegendSeason);
+        let old_club = state.legend.as_ref().unwrap().club;
+        assert!(!state.legend.as_ref().unwrap().offers.is_empty());
+        state.run_command(Command::AcceptLegendOffer(0));
+        assert_ne!(state.legend.as_ref().unwrap().club, old_club);
+        assert_eq!(state.screen, Screen::LegendHub);
+    }
+
+    #[test]
+    fn legend_prompt_edits_setup() {
+        let mut state = AppState::sample();
+        state.begin_prompt(PromptTarget::Legend(LegendField::Name));
+        assert!(state.pending_prompt.is_some());
+        state.submit_prompt("Nombre de Prueba").unwrap();
+        assert_eq!(state.legend_setup.name, "Nombre de Prueba");
+        assert!(state.pending_prompt.is_none());
+    }
+
+    #[test]
+    fn training_requires_player_then_scores() {
+        let mut state = AppState::sample();
+        state.run_command(Command::RunTraining(TrainingDrill::Shooting));
+        assert!(state.message.as_ref().unwrap().error);
+        assert_eq!(state.screen, Screen::MainMenu);
+
+        let player = *state.world.players.keys().next().unwrap();
+        state.training.player = Some(player);
+        state.run_command(Command::RunTraining(TrainingDrill::Shooting));
+        assert_eq!(state.screen, Screen::TrainingSession);
+        state.run_command(Command::TrainingAttempt);
+        assert_eq!(state.training.attempts, 1);
+        assert!(state.training.score > 0);
+        state.run_command(Command::ResetTraining);
+        assert_eq!(state.training.attempts, 0);
+    }
+
+    #[test]
+    fn editor_creates_and_deletes_team() {
+        let mut state = AppState::sample();
+        state.navigate(Screen::TeamList);
+        state.begin_prompt(PromptTarget::NewTeam);
+        state.submit_prompt("Equipo Test").unwrap();
+        assert_eq!(state.screen, Screen::TeamEditor);
+        let team = state.selected_team.unwrap();
+        assert_eq!(state.world.team(team).unwrap().name, "Equipo Test");
+        state.run_command(Command::DeleteTeam(team));
+        assert!(state.world.team(team).is_none());
+    }
+
+    #[test]
+    fn competition_creation_and_rules_edit() {
+        let mut state = AppState::sample();
+        state.run_command(Command::NewLeague);
+        assert_eq!(state.screen, Screen::CompetitionDetail);
+        let competition = state.selected_competition.unwrap();
+        state.begin_prompt(PromptTarget::CompetitionRule(
+            competition,
+            CompetitionRuleField::Substitutions,
+        ));
+        state.submit_prompt("5").unwrap();
+        assert_eq!(
+            state
+                .world
+                .competition(competition)
+                .unwrap()
+                .rules
+                .substitutions,
+            5
+        );
+        state.run_command(Command::DeleteCompetition(competition));
+        assert!(state.world.competition(competition).is_none());
+    }
+
+    #[test]
+    fn picker_filters_and_toggles() {
+        let mut state = AppState::sample();
+        state.navigate(Screen::CustomCompetitionEditor);
+        state.open_picker(PickTarget::CustomTeam);
+        let team = *state.world.teams.keys().next().unwrap();
+        state.pick_team(team);
+        assert!(state.custom.has_team(team));
+        assert_eq!(state.screen, Screen::TeamPicker);
+        state.pick_team(team);
+        assert!(!state.custom.has_team(team));
+    }
+
+    /// Nombres de equipo que muestra el selector, en orden.
+    fn picker_team_names(state: &AppState) -> Vec<String> {
+        state
+            .menu_items()
+            .iter()
+            .filter_map(|item| match &item.action {
+                Action::PickTeam(_) => Some(item.label.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn team_picker_filters_by_case_and_accent() {
+        let mut state = AppState::sample();
+        state.open_picker(PickTarget::FriendlyHome);
+        assert_eq!(state.picker_result_count(), state.world.teams.len());
+
+        // Minúsculas y sin acento encuentran «Atlético del Sur» y «Atlético Pampa».
+        state.picker_set_query("atletico");
+        let names = picker_team_names(&state);
+        assert_eq!(names.len(), 2);
+        assert!(names.iter().any(|name| name.contains("Atlético del Sur")));
+
+        // Mayúsculas y acento también.
+        state.picker_set_query("ATLÉTICO");
+        assert_eq!(state.picker_result_count(), 2);
+
+        // El filtro también mira ciudad y país.
+        state.picker_set_query("cordoba");
+        assert_eq!(picker_team_names(&state), vec!["Ferrocarril Central"]);
+    }
+
+    #[test]
+    fn team_picker_empty_result_keeps_controls_and_back() {
+        let mut state = AppState::sample();
+        state.open_picker(PickTarget::FriendlyHome);
+        state.picker_set_query("zzzz");
+
+        assert_eq!(state.picker_result_count(), 0);
+        let items = state.menu_items();
+        assert!(items
+            .iter()
+            .all(|item| !matches!(item.action, Action::PickTeam(_))));
+        assert_eq!(items.last().unwrap().action, Action::Back);
+
+        let view = state.view();
+        assert!(view
+            .lines
+            .iter()
+            .any(|line| line.contains("Sin resultados")));
+        assert!(view.menu.iter().any(|line| line.contains("Buscar equipo")));
+    }
+
+    #[test]
+    fn team_picker_enter_returns_filtered_team() {
+        let mut state = AppState::sample();
+        state.navigate(Screen::FriendlySetup);
+        state.open_picker(PickTarget::FriendlyHome);
+        let target = state
+            .world
+            .teams
+            .values()
+            .find(|team| team.name.contains("Ribera"))
+            .unwrap()
+            .id;
+
+        state.picker_set_query("ribera");
+        // El cursor se posiciona en el primer resultado del filtro.
+        assert_eq!(
+            state.menu_items()[state.cursor].action,
+            Action::PickTeam(target)
+        );
+        state.activate();
+        assert_eq!(state.screen, Screen::FriendlySetup);
+        assert_eq!(state.friendly_home, Some(target));
+    }
+
+    #[test]
+    fn picker_navigates_filtered_list() {
+        let mut state = AppState::sample();
+        state.open_picker(PickTarget::FriendlyHome);
+        state.picker_set_query("atletico");
+        let ids: Vec<TeamId> = state
+            .menu_items()
+            .iter()
+            .filter_map(|item| match item.action {
+                Action::PickTeam(id) => Some(id),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(ids.len(), 2);
+        assert_eq!(
+            state.menu_items()[state.cursor].action,
+            Action::PickTeam(ids[0])
+        );
+        state.cursor_down();
+        assert_eq!(
+            state.menu_items()[state.cursor].action,
+            Action::PickTeam(ids[1])
+        );
+    }
+
+    #[test]
+    fn picker_search_prompt_applies_and_empty_clears() {
+        let mut state = AppState::sample();
+        state.open_picker(PickTarget::FriendlyHome);
+        let total = state.world.teams.len();
+
+        state.begin_prompt(PromptTarget::PickerSearch);
+        let prompt = state.pending_prompt.clone().expect("prompt de búsqueda");
+        assert_eq!(prompt.label, "Buscar en la lista");
+        assert_eq!(prompt.current, "");
+        state.submit_prompt("sur").unwrap();
+        assert_eq!(state.picker_query(), "sur");
+        assert!(state.pending_prompt.is_none());
+        assert_eq!(state.picker_result_count(), 1);
+
+        // Vacío en la búsqueda no cancela: limpia el filtro (a diferencia del
+        // resto de los prompts).
+        state.begin_prompt(PromptTarget::PickerSearch);
+        let message = state.submit_prompt("").unwrap();
+        assert!(message.contains("filtro borrado"));
+        assert_eq!(state.picker_query(), "");
+        assert_eq!(state.picker_result_count(), total);
+    }
+
+    #[test]
+    fn picker_clear_command_restores_full_list() {
+        let mut state = AppState::sample();
+        state.open_picker(PickTarget::FriendlyHome);
+        let total = state.picker_result_count();
+        state.picker_set_query("sur");
+        assert!(state.picker_result_count() < total);
+        state.run_command(Command::ClearPickerFilter);
+        assert_eq!(state.picker_query(), "");
+        assert_eq!(state.picker_result_count(), total);
+        assert_eq!(state.cursor, 0);
+    }
+
+    #[test]
+    fn picker_incremental_typing_filters_and_backspace_restores() {
+        let mut state = AppState::sample();
+        state.open_picker(PickTarget::FriendlyHome);
+        let full = state.picker_result_count();
+        for c in "ribera".chars() {
+            assert!(state.picker_push_char(c));
+        }
+        assert_eq!(state.picker_query(), "ribera");
+        assert_eq!(state.picker_result_count(), 1);
+        while state.picker_pop_char() {}
+        assert_eq!(state.picker_query(), "");
+        assert_eq!(state.picker_result_count(), full);
+    }
+
+    #[test]
+    fn player_picker_filters_and_returns_player() {
+        let mut state = AppState::sample();
+        state.navigate(Screen::TrainingMenu);
+        state.open_picker(PickTarget::TrainingPlayer);
+        assert_eq!(state.screen, Screen::PlayerPicker);
+
+        let name = state.world.players.values().next().unwrap().name.clone();
+        state.picker_set_query(&name.to_uppercase());
+        let picked = match state.menu_items()[state.cursor].action {
+            Action::PickPlayer(id) => id,
+            _ => panic!("el cursor debe quedar sobre un jugador filtrado"),
+        };
+        state.activate();
+        assert_eq!(state.screen, Screen::TrainingMenu);
+        assert_eq!(state.training.player, Some(picked));
+    }
+
+    #[test]
+    fn picker_sorts_by_league_and_country() {
+        use rb_data::{Competition, World};
+
+        let mut world = World::empty();
+        let zeta = world.create_team("Zeta United");
+        let alfa = world.create_team("Alfa FC");
+        let beta = world.create_team("Beta Sporting");
+        world.team_mut(zeta).unwrap().country = "Argentina".into();
+        world.team_mut(alfa).unwrap().country = "Brasil".into();
+        world.team_mut(beta).unwrap().country = "Argentina".into();
+
+        // Liga B: Zeta y Alfa. Liga A: Beta.
+        let mut league_b = Competition::empty(world.alloc_competition_id());
+        league_b.name = "Liga B".into();
+        league_b.kind = CompetitionKind::League;
+        league_b.teams = vec![zeta, alfa];
+        world.add_competition(league_b);
+        let mut league_a = Competition::empty(world.alloc_competition_id());
+        league_a.name = "Liga A".into();
+        league_a.kind = CompetitionKind::League;
+        league_a.teams = vec![beta];
+        world.add_competition(league_a);
+
+        let mut state = AppState::new(world);
+        state.open_picker(PickTarget::FriendlyHome);
+
+        // Orden por defecto: nombre.
+        assert_eq!(
+            picker_team_names(&state),
+            vec!["Alfa FC", "Beta Sporting", "Zeta United"]
+        );
+
+        // Liga: primero Liga A (Beta), después Liga B (Alfa, Zeta por nombre).
+        state.picker_cycle_sort();
+        assert_eq!(state.picker.sort(), PickerSort::League);
+        assert_eq!(
+            picker_team_names(&state),
+            vec!["Beta Sporting", "Alfa FC", "Zeta United"]
+        );
+
+        // País: Argentina (Beta, Zeta) antes que Brasil (Alfa).
+        state.picker_cycle_sort();
+        assert_eq!(
+            picker_team_names(&state),
+            vec!["Beta Sporting", "Zeta United", "Alfa FC"]
+        );
+    }
+
+    #[test]
+    fn picker_view_shows_count_filter_and_shortcuts() {
+        let mut state = AppState::sample();
+        state.open_picker(PickTarget::FriendlyHome);
+        state.picker_set_query("sur");
+
+        let view = state.view();
+        let lines = view.lines.join("\n");
+        assert!(lines.contains("1 resultado"));
+        assert!(lines.contains("filtro «sur»"));
+        assert!(lines.contains("Atajos:"));
+        assert!(view.footer.contains("Buscar"));
+
+        state.begin_prompt(PromptTarget::PickerSearch);
+        let view = state.view();
+        let prompt = view.prompt.expect("prompt de búsqueda visible");
+        assert_eq!(prompt.current, "sur");
+        assert_eq!(prompt.hint, "texto a buscar · vacío limpia el filtro");
+        assert_eq!(
+            view.footer,
+            "escribí el texto y enter · vacío = limpiar filtro"
+        );
+    }
+}

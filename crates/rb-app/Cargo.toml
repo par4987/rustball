@@ -1,0 +1,18 @@
+[package]
+name = "rb-app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "rustball"
+path = "src/main.rs"
+
+[dependencies]
+rb-core.workspace = true
+rb-data.workspace = true
+rb-comp.workspace = true
+rb-sim.workspace = true
+rb-render.workspace = true
+rb-audio.workspace = true
+rb-ui.workspace = true

@@ -1,0 +1,2589 @@
+//! Cancha, cámara con perspectiva simple, jugadores, balón y HUD.
+//!
+//! Coordenadas del mundo: la cancha mide [`PITCH_LENGTH`] x [`PITCH_WIDTH`]
+//! metros, con `x` a lo largo de la cancha (0 = arco izquierdo) e `y` a lo ancho
+//! (0 = lateral superior). La cámara mira desde un costado con una altura y un
+//! campo de visión configurables, proyectando el plano del césped a píxeles.
+
+use std::f32::consts::{PI, TAU};
+
+use rb_core::math::Vec2;
+
+use crate::color::Color;
+use crate::crest::{self, CrestStyle};
+use crate::framebuffer::Framebuffer;
+use crate::fx::{self, SurfaceStyle};
+use crate::sprite;
+use crate::text;
+
+/// Largo reglamentario de la cancha en metros.
+pub const PITCH_LENGTH: f32 = 105.0;
+/// Ancho reglamentario de la cancha en metros.
+pub const PITCH_WIDTH: f32 = 68.0;
+
+/// Vector 3D mínimo usado por la cámara.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct Vec3 {
+    pub x: f32,
+    pub y: f32,
+    pub z: f32,
+}
+
+impl Vec3 {
+    pub const fn new(x: f32, y: f32, z: f32) -> Self {
+        Self { x, y, z }
+    }
+
+    pub fn dot(self, other: Vec3) -> f32 {
+        self.x * other.x + self.y * other.y + self.z * other.z
+    }
+
+    pub fn cross(self, other: Vec3) -> Vec3 {
+        Vec3::new(
+            self.y * other.z - self.z * other.y,
+            self.z * other.x - self.x * other.z,
+            self.x * other.y - self.y * other.x,
+        )
+    }
+
+    pub fn length(self) -> f32 {
+        self.dot(self).sqrt()
+    }
+
+    /// Normaliza; si el vector es nulo devuelve `fallback`.
+    pub fn normalized_or(self, fallback: Vec3) -> Vec3 {
+        let len = self.length();
+        if len > 1e-6 {
+            self * (1.0 / len)
+        } else {
+            fallback
+        }
+    }
+
+    fn lerp(self, other: Vec3, t: f32) -> Vec3 {
+        self + (other - self) * t
+    }
+}
+
+impl std::ops::Add for Vec3 {
+    type Output = Vec3;
+    fn add(self, rhs: Vec3) -> Vec3 {
+        Vec3::new(self.x + rhs.x, self.y + rhs.y, self.z + rhs.z)
+    }
+}
+
+impl std::ops::Sub for Vec3 {
+    type Output = Vec3;
+    fn sub(self, rhs: Vec3) -> Vec3 {
+        Vec3::new(self.x - rhs.x, self.y - rhs.y, self.z - rhs.z)
+    }
+}
+
+impl std::ops::Mul<f32> for Vec3 {
+    type Output = Vec3;
+    fn mul(self, rhs: f32) -> Vec3 {
+        Vec3::new(self.x * rhs, self.y * rhs, self.z * rhs)
+    }
+}
+
+/// Punto del mundo ya proyectado a píxeles de pantalla.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Projected {
+    /// Coordenada horizontal en píxeles.
+    pub x: f32,
+    /// Coordenada vertical en píxeles (0 = arriba).
+    pub y: f32,
+    /// Distancia en metros sobre el eje de visión de la cámara.
+    pub depth: f32,
+    /// Píxeles por metro a esa profundidad (para escalar sprites).
+    pub scale: f32,
+}
+
+/// Cámara de perspectiva simple (look-at + proyección en perspectiva).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Camera {
+    /// Posición de la cámara en el mundo (metros, `z` = altura).
+    pub eye: Vec3,
+    /// Punto al que mira.
+    pub target: Vec3,
+    /// Campo de visión vertical en radianes.
+    pub fov_y: f32,
+    /// Plano cercano; lo que queda detrás se recorta.
+    pub near: f32,
+}
+
+impl Camera {
+    /// Cámara base con parámetros explícitos.
+    pub fn new(eye: Vec3, target: Vec3, fov_y: f32) -> Self {
+        Self {
+            eye,
+            target,
+            fov_y: fov_y.clamp(0.05, 3.0),
+            near: 0.5,
+        }
+    }
+
+    /// Cámara de transmisión: sigue el foco desde un costado, elevada.
+    ///
+    /// La altura y la distancia están elegidas para que el ancho completo de la
+    /// cancha entre en una ventana 16:9 y los arcos queden cerca de los bordes.
+    pub fn broadcast(focus: Vec2) -> Self {
+        let fx = focus.x.clamp(0.0, PITCH_LENGTH);
+        let fy = focus.y.clamp(0.0, PITCH_WIDTH);
+        let eye = Vec3::new(fx, -35.0, 20.0);
+        let target = Vec3::new(fx, fy.max(PITCH_WIDTH * 0.35), 0.0);
+        Self::new(eye, target, 45f32.to_radians())
+    }
+
+    /// Base ortonormal `(derecha, arriba, adelante)` de la cámara.
+    fn basis(&self) -> (Vec3, Vec3, Vec3) {
+        let forward = (self.target - self.eye).normalized_or(Vec3::new(0.0, 1.0, 0.0));
+        let world_up = Vec3::new(0.0, 0.0, 1.0);
+        let right = forward
+            .cross(world_up)
+            .normalized_or(Vec3::new(1.0, 0.0, 0.0));
+        let up = right.cross(forward);
+        (right, up, forward)
+    }
+
+    fn camera_space(&self, point: Vec3, basis: (Vec3, Vec3, Vec3)) -> Vec3 {
+        let rel = point - self.eye;
+        let (right, up, forward) = basis;
+        Vec3::new(rel.dot(right), rel.dot(up), rel.dot(forward))
+    }
+
+    /// Lleva un punto del mundo al espacio de cámara de esta cámara.
+    ///
+    /// El espacio de cámara tiene `x` a la derecha, `y` hacia arriba y `z`
+    /// hacia adelante: `z` es la profundidad positiva delante del ojo. Sirve
+    /// para recortar geometría contra el plano cercano antes de proyectarla.
+    pub fn world_to_camera(&self, point: Vec3) -> Vec3 {
+        self.camera_space(point, self.basis())
+    }
+
+    fn focal(&self, viewport: (u32, u32)) -> Option<f32> {
+        let (_, h) = viewport;
+        if h == 0 {
+            return None;
+        }
+        Some((h as f32 * 0.5) / (self.fov_y * 0.5).tan())
+    }
+
+    /// Proyecta un punto ya expresado en espacio de cámara (ver
+    /// [`Self::world_to_camera`]).
+    ///
+    /// Devuelve `None` si el punto está sobre el plano cercano o detrás de la
+    /// cámara.
+    pub fn project_camera_space(&self, point: Vec3, viewport: (u32, u32)) -> Option<Projected> {
+        if point.z <= self.near {
+            return None;
+        }
+        let focal = self.focal(viewport)?;
+        let (w, h) = viewport;
+        let scale = focal / point.z;
+        Some(Projected {
+            x: w as f32 * 0.5 + point.x * scale,
+            y: h as f32 * 0.5 - point.y * scale,
+            depth: point.z,
+            scale,
+        })
+    }
+
+    /// Proyecta un punto del plano del césped (`z = 0`).
+    pub fn project(&self, world: Vec2, viewport: (u32, u32)) -> Option<Projected> {
+        self.project_point(Vec3::new(world.x, world.y, 0.0), viewport)
+    }
+
+    /// Proyecta un punto 3D del mundo.
+    pub fn project_point(&self, point: Vec3, viewport: (u32, u32)) -> Option<Projected> {
+        let basis = self.basis();
+        let cam = self.camera_space(point, basis);
+        self.project_camera_space(cam, viewport)
+    }
+
+    /// Proyecta un polígono convexo 3D recortándolo contra el plano cercano.
+    ///
+    /// A diferencia de proyectar vértice por vértice, un polígono que cruza el
+    /// plano cercano no se descarta: se recorta (Sutherland-Hodgman) y se
+    /// devuelve la parte visible. Es lo que permite que la cancha se siga
+    /// dibujando con cámaras pegadas al césped (tiros libres, córners).
+    /// Devuelve `None` si todo el polígono queda detrás de la cámara.
+    pub fn project_polygon(
+        &self,
+        points: &[Vec3],
+        viewport: (u32, u32),
+    ) -> Option<Vec<(f32, f32)>> {
+        if points.len() < 3 {
+            return None;
+        }
+        let basis = self.basis();
+        let cam: Vec<Vec3> = points
+            .iter()
+            .map(|point| self.camera_space(*point, basis))
+            .collect();
+        let clip_z = self.near + 1e-3;
+        // Recorte contra z >= clip_z.
+        let mut clipped: Vec<Vec3> = Vec::with_capacity(cam.len() + 2);
+        for i in 0..cam.len() {
+            let current = cam[i];
+            let next = cam[(i + 1) % cam.len()];
+            let current_in = current.z >= clip_z;
+            let next_in = next.z >= clip_z;
+            if current_in {
+                clipped.push(current);
+            }
+            if current_in != next_in {
+                let denom = next.z - current.z;
+                if denom.abs() > f32::EPSILON {
+                    let t = ((clip_z - current.z) / denom).clamp(0.0, 1.0);
+                    clipped.push(current + (next - current) * t);
+                }
+            }
+        }
+        if clipped.len() < 3 {
+            return None;
+        }
+        let mut out = Vec::with_capacity(clipped.len());
+        for point in clipped {
+            let p = self.project_camera_space(point, viewport)?;
+            if !p.x.is_finite() || !p.y.is_finite() {
+                return None;
+            }
+            out.push((p.x, p.y));
+        }
+        Some(out)
+    }
+
+    /// Proyecta un segmento del césped, recortándolo contra el plano cercano.
+    pub fn project_segment(
+        &self,
+        a: Vec2,
+        b: Vec2,
+        viewport: (u32, u32),
+    ) -> Option<((f32, f32), (f32, f32))> {
+        self.project_segment3(Vec3::new(a.x, a.y, 0.0), Vec3::new(b.x, b.y, 0.0), viewport)
+    }
+
+    /// Proyecta un segmento 3D, recortándolo contra el plano cercano.
+    pub fn project_segment3(
+        &self,
+        a: Vec3,
+        b: Vec3,
+        viewport: (u32, u32),
+    ) -> Option<((f32, f32), (f32, f32))> {
+        let basis = self.basis();
+        let mut ca = self.camera_space(a, basis);
+        let mut cb = self.camera_space(b, basis);
+        if ca.z <= self.near && cb.z <= self.near {
+            return None;
+        }
+        let near = self.near;
+        // Se recorta un poco más allá del plano cercano para que el punto
+        // resultante pase el chequeo estricto de `project_camera_space`.
+        let clip_z = near + 1e-3;
+        if ca.z <= near {
+            let denom = cb.z - ca.z;
+            if denom.abs() < f32::EPSILON {
+                return None;
+            }
+            ca = ca.lerp(cb, ((clip_z - ca.z) / denom).clamp(0.0, 1.0));
+        } else if cb.z <= near {
+            let denom = ca.z - cb.z;
+            if denom.abs() < f32::EPSILON {
+                return None;
+            }
+            cb = cb.lerp(ca, ((clip_z - cb.z) / denom).clamp(0.0, 1.0));
+        }
+        let pa = self.project_camera_space(ca, viewport)?;
+        let pb = self.project_camera_space(cb, viewport)?;
+        Some(((pa.x, pa.y), (pb.x, pb.y)))
+    }
+
+    /// Interpola entre dos cámaras: útil para transiciones de presentación
+    /// (por ejemplo de la cámara de transmisión a la de un tiro libre).
+    ///
+    /// `t = 0` devuelve exactamente `self`; `t = 1` devuelve exactamente
+    /// `other`. Un `t` no finito se trata como `0`.
+    pub fn lerp(&self, other: &Camera, t: f32) -> Camera {
+        let t = if t.is_finite() {
+            t.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        Camera {
+            eye: self.eye.lerp(other.eye, t),
+            target: self.target.lerp(other.target, t),
+            fov_y: self.fov_y + (other.fov_y - self.fov_y) * t,
+            near: self.near + (other.near - self.near) * t,
+        }
+    }
+
+    /// Versión con zoom de la cámara: `factor > 1` acerca (menos FOV) y
+    /// `factor < 1` aleja. La posición y la orientación no cambian.
+    pub fn zoomed(&self, factor: f32) -> Camera {
+        let factor = if factor.is_finite() {
+            factor.clamp(0.1, 10.0)
+        } else {
+            1.0
+        };
+        Camera {
+            fov_y: (self.fov_y / factor).clamp(0.05, 3.0),
+            ..*self
+        }
+    }
+
+    /// Cámara de presentación dedicada a una jugada a pelota parada.
+    ///
+    /// Se ubica cerca del foco con un encuadre propio de cada jugada
+    /// (más cerrada y baja para córners y penales, más abierta para el
+    /// festejo de gol). El foco se acota a la cancha.
+    pub fn set_piece(focus: Vec2, kind: SetPieceKind) -> Camera {
+        let focus = Vec2::new(
+            focus.x.clamp(0.0, PITCH_LENGTH),
+            focus.y.clamp(0.0, PITCH_WIDTH),
+        );
+        let (eye_offset, target_offset, fov_deg) = kind.framing(focus);
+        Camera::new(
+            Vec3::new(focus.x + eye_offset.x, focus.y + eye_offset.y, eye_offset.z),
+            Vec3::new(focus.x + target_offset.x, focus.y + target_offset.y, 0.0),
+            fov_deg.to_radians(),
+        )
+    }
+
+    /// Transición de la cámara de transmisión a la de set piece: `t = 0` es
+    /// transmisión pura y `t = 1` el encuadre cerrado.
+    pub fn set_piece_blend(focus: Vec2, kind: SetPieceKind, t: f32) -> Camera {
+        let base = Camera::broadcast(focus);
+        let close = Camera::set_piece(focus, kind);
+        base.lerp(&close, t)
+    }
+}
+
+/// Jugada a pelota parada que se quiere presentar con una cámara dedicada.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SetPieceKind {
+    Kickoff,
+    ThrowIn,
+    Corner,
+    GoalKick,
+    FreeKick,
+    Penalty,
+    GoalCelebration,
+}
+
+impl SetPieceKind {
+    /// Todas las variantes, para recorrerlas en tests o menús.
+    pub const ALL: [SetPieceKind; 7] = [
+        SetPieceKind::Kickoff,
+        SetPieceKind::ThrowIn,
+        SetPieceKind::Corner,
+        SetPieceKind::GoalKick,
+        SetPieceKind::FreeKick,
+        SetPieceKind::Penalty,
+        SetPieceKind::GoalCelebration,
+    ];
+
+    /// Nombre legible (para la UI o el HUD).
+    pub fn label(self) -> &'static str {
+        match self {
+            SetPieceKind::Kickoff => "Saque inicial",
+            SetPieceKind::ThrowIn => "Saque de banda",
+            SetPieceKind::Corner => "Córner",
+            SetPieceKind::GoalKick => "Saque de arco",
+            SetPieceKind::FreeKick => "Tiro libre",
+            SetPieceKind::Penalty => "Penal",
+            SetPieceKind::GoalCelebration => "Festejo",
+        }
+    }
+
+    /// Encuadre de la jugada: desplazamiento del ojo (metros), desplazamiento
+    /// del objetivo y campo de visión vertical en grados.
+    fn framing(self, focus: Vec2) -> (Vec3, Vec2, f32) {
+        // Hacia dónde ataca el jugador que patea, según el lado de la cancha.
+        let toward_goal = if focus.x < PITCH_LENGTH * 0.5 {
+            -1.0
+        } else {
+            1.0
+        };
+        // Hacia adentro de la cancha desde una esquina.
+        let inward = Vec2::new(
+            if focus.x < PITCH_LENGTH * 0.5 {
+                1.0
+            } else {
+                -1.0
+            },
+            if focus.y < PITCH_WIDTH * 0.5 {
+                1.0
+            } else {
+                -1.0
+            },
+        );
+        let goal_y = PITCH_WIDTH * 0.5;
+        match self {
+            SetPieceKind::Kickoff => (Vec3::new(0.0, -18.0, 11.0), Vec2::ZERO, 40.0),
+            SetPieceKind::ThrowIn => (Vec3::new(0.0, -9.0, 6.5), Vec2::ZERO, 32.0),
+            SetPieceKind::Corner => (Vec3::new(-inward.x * 6.0, -6.0, 5.5), inward * 6.0, 34.0),
+            SetPieceKind::GoalKick => (
+                Vec3::new(0.0, -14.0, 9.0),
+                Vec2::new(-toward_goal * 12.0, 0.0),
+                36.0,
+            ),
+            SetPieceKind::FreeKick => (
+                Vec3::new(0.0, -11.0, 7.5),
+                Vec2::new(toward_goal * 8.0, 0.0),
+                33.0,
+            ),
+            SetPieceKind::Penalty => (
+                Vec3::new(-toward_goal * 8.0, -6.0, 6.0),
+                Vec2::new(toward_goal * 10.0, goal_y - focus.y),
+                30.0,
+            ),
+            SetPieceKind::GoalCelebration => (Vec3::new(0.0, -20.0, 14.0), Vec2::ZERO, 46.0),
+        }
+    }
+}
+
+fn viewport(fb: &Framebuffer) -> (u32, u32) {
+    (fb.width() as u32, fb.height() as u32)
+}
+
+/// Segmentos de las marcas de la cancha (en metros).
+pub fn pitch_markings() -> Vec<(Vec2, Vec2)> {
+    let mut lines: Vec<(Vec2, Vec2)> = Vec::new();
+    let lw = PITCH_LENGTH;
+    let lh = PITCH_WIDTH;
+
+    // Perímetro.
+    lines.push((Vec2::new(0.0, 0.0), Vec2::new(lw, 0.0)));
+    lines.push((Vec2::new(lw, 0.0), Vec2::new(lw, lh)));
+    lines.push((Vec2::new(lw, lh), Vec2::new(0.0, lh)));
+    lines.push((Vec2::new(0.0, lh), Vec2::new(0.0, 0.0)));
+
+    // Línea de medio campo y círculo central.
+    lines.push((Vec2::new(lw * 0.5, 0.0), Vec2::new(lw * 0.5, lh)));
+    lines.extend(circle_segments(
+        Vec2::new(lw * 0.5, lh * 0.5),
+        9.15,
+        0.0,
+        TAU,
+        64,
+    ));
+
+    let penalty_y0 = (lh - 40.32) * 0.5;
+    let penalty_y1 = (lh + 40.32) * 0.5;
+    let goal_area_y0 = (lh - 18.32) * 0.5;
+    let goal_area_y1 = (lh + 18.32) * 0.5;
+
+    for (line_x, inward) in [(0.0f32, 1.0f32), (lw, -1.0f32)] {
+        let penalty_x = line_x + inward * 16.5;
+        let goal_area_x = line_x + inward * 5.5;
+        // Área grande.
+        lines.push((
+            Vec2::new(line_x, penalty_y0),
+            Vec2::new(penalty_x, penalty_y0),
+        ));
+        lines.push((
+            Vec2::new(penalty_x, penalty_y0),
+            Vec2::new(penalty_x, penalty_y1),
+        ));
+        lines.push((
+            Vec2::new(penalty_x, penalty_y1),
+            Vec2::new(line_x, penalty_y1),
+        ));
+        // Área chica.
+        lines.push((
+            Vec2::new(line_x, goal_area_y0),
+            Vec2::new(goal_area_x, goal_area_y0),
+        ));
+        lines.push((
+            Vec2::new(goal_area_x, goal_area_y0),
+            Vec2::new(goal_area_x, goal_area_y1),
+        ));
+        lines.push((
+            Vec2::new(goal_area_x, goal_area_y1),
+            Vec2::new(line_x, goal_area_y1),
+        ));
+    }
+
+    // Semicírculos del área grande: radio 9.15 desde el punto penal.
+    let half_angle = (5.5f32 / 9.15).acos();
+    lines.extend(circle_segments(
+        Vec2::new(11.0, lh * 0.5),
+        9.15,
+        -half_angle,
+        half_angle,
+        16,
+    ));
+    lines.extend(circle_segments(
+        Vec2::new(lw - 11.0, lh * 0.5),
+        9.15,
+        PI - half_angle,
+        PI + half_angle,
+        16,
+    ));
+
+    // Arcos de córner de 1 m.
+    lines.extend(circle_segments(Vec2::new(0.0, 0.0), 1.0, 0.0, PI * 0.5, 8));
+    lines.extend(circle_segments(Vec2::new(lw, 0.0), 1.0, PI * 0.5, PI, 8));
+    lines.extend(circle_segments(Vec2::new(0.0, lh), 1.0, -PI * 0.5, 0.0, 8));
+    lines.extend(circle_segments(Vec2::new(lw, lh), 1.0, PI, PI * 1.5, 8));
+
+    lines
+}
+
+fn circle_segments(
+    center: Vec2,
+    radius: f32,
+    from: f32,
+    to: f32,
+    steps: usize,
+) -> Vec<(Vec2, Vec2)> {
+    let steps = steps.max(1);
+    let mut out = Vec::with_capacity(steps);
+    let mut prev = center + Vec2::from_angle(from) * radius;
+    for i in 1..=steps {
+        let angle = from + (to - from) * (i as f32 / steps as f32);
+        let point = center + Vec2::from_angle(angle) * radius;
+        out.push((prev, point));
+        prev = point;
+    }
+    out
+}
+
+/// Cuadrilátero del césped proyectado a enteros, recortado contra la cámara.
+fn project_quad(camera: &Camera, quad: &[Vec2; 4], vp: (u32, u32)) -> Option<Vec<(i32, i32)>> {
+    let points: Vec<Vec3> = quad.iter().map(|p| Vec3::new(p.x, p.y, 0.0)).collect();
+    let poly = camera.project_polygon(&points, vp)?;
+    Some(
+        poly.into_iter()
+            .map(|(x, y)| (x.round() as i32, y.round() as i32))
+            .collect(),
+    )
+}
+
+/// Dibuja una línea del plano del césped.
+pub fn draw_world_line(
+    fb: &mut Framebuffer,
+    camera: &Camera,
+    a: Vec2,
+    b: Vec2,
+    color: Color,
+    thickness: i32,
+) {
+    if let Some(((x0, y0), (x1, y1))) = camera.project_segment(a, b, viewport(fb)) {
+        fb.draw_line_thick(
+            x0.round() as i32,
+            y0.round() as i32,
+            x1.round() as i32,
+            y1.round() as i32,
+            thickness,
+            color,
+        );
+    }
+}
+
+/// Línea de marca con borde suavizado: un halo tenue a cada lado del núcleo.
+///
+/// El núcleo conserva el color exacto de la línea (nítido en capturas y tests),
+/// mientras que los píxeles vecinos se mezclan para que la marca no se vea
+/// escalonada cuando la cancha está en perspectiva.
+fn draw_marking_soft(
+    fb: &mut Framebuffer,
+    camera: &Camera,
+    a: Vec2,
+    b: Vec2,
+    color: Color,
+    thickness: i32,
+) {
+    let Some(((x0, y0), (x1, y1))) = camera.project_segment(a, b, viewport(fb)) else {
+        return;
+    };
+    let (x0, y0, x1, y1) = (
+        x0.round() as i32,
+        y0.round() as i32,
+        x1.round() as i32,
+        y1.round() as i32,
+    );
+    let (dx, dy) = ((x1 - x0) as f32, (y1 - y0) as f32);
+    let length = (dx * dx + dy * dy).sqrt().max(1.0);
+    // Normal en pantalla del segmento: los vecinos se corren perpendicular.
+    let (ox, oy) = ((-dy / length).round() as i32, (dx / length).round() as i32);
+    for (offset, alpha) in [(1, 0.30), (2, 0.12)] {
+        for side in [-1, 1] {
+            fb.blend_line(
+                x0 + side * offset * ox,
+                y0 + side * offset * oy,
+                x1 + side * offset * ox,
+                y1 + side * offset * oy,
+                color,
+                alpha,
+            );
+        }
+    }
+    fb.draw_line_thick(x0, y0, x1, y1, thickness, color);
+}
+
+/// Dibuja una línea 3D (por ejemplo los postes del arco).
+pub fn draw_world_line3(
+    fb: &mut Framebuffer,
+    camera: &Camera,
+    a: Vec3,
+    b: Vec3,
+    color: Color,
+    thickness: i32,
+) {
+    if let Some(((x0, y0), (x1, y1))) = camera.project_segment3(a, b, viewport(fb)) {
+        fb.draw_line_thick(
+            x0.round() as i32,
+            y0.round() as i32,
+            x1.round() as i32,
+            y1.round() as i32,
+            thickness,
+            color,
+        );
+    }
+}
+
+/// Proyecta y rellena un polígono 3D del mundo (triángulo o cuadrilátero).
+///
+/// El polígono se recorta contra el plano cercano: si cruza la cámara se dibuja
+/// la parte visible en vez de descartarlo entero.
+pub fn fill_world_polygon3(fb: &mut Framebuffer, camera: &Camera, points: &[Vec3], color: Color) {
+    let vp = viewport(fb);
+    let Some(poly) = camera.project_polygon(points, vp) else {
+        return;
+    };
+    let poly: Vec<(i32, i32)> = poly
+        .into_iter()
+        .map(|(x, y)| (x.round() as i32, y.round() as i32))
+        .collect();
+    fb.fill_polygon(&poly, color);
+}
+
+/// Entorno de la cancha: fondo, terreno y tribunas del lado lejano.
+fn draw_pitch_environment(fb: &mut Framebuffer, camera: &Camera) {
+    let vp = viewport(fb);
+
+    // Entorno: tribuna oscura arriba y terreno alrededor del campo.
+    const STAND: Color = Color::rgb(22, 24, 30);
+    const SURROUND: Color = Color::rgb(20, 58, 28);
+    fb.clear(STAND);
+    if let Some(poly) = project_quad(
+        camera,
+        &[
+            Vec2::new(-60.0, -30.0),
+            Vec2::new(PITCH_LENGTH + 60.0, -30.0),
+            Vec2::new(PITCH_LENGTH + 60.0, PITCH_WIDTH),
+            Vec2::new(-60.0, PITCH_WIDTH),
+        ],
+        vp,
+    ) {
+        fb.fill_polygon(&poly, SURROUND);
+    }
+    if let Some(poly) = project_quad(
+        camera,
+        &[
+            Vec2::new(-120.0, PITCH_WIDTH),
+            Vec2::new(PITCH_LENGTH + 120.0, PITCH_WIDTH),
+            Vec2::new(PITCH_LENGTH + 120.0, 240.0),
+            Vec2::new(-120.0, 240.0),
+        ],
+        vp,
+    ) {
+        fb.fill_polygon(&poly, STAND);
+    }
+    // Filas de tribuna para dar profundidad.
+    for row in [76.0, 84.0, 94.0, 106.0, 120.0, 138.0, 160.0, 190.0] {
+        draw_world_line(
+            fb,
+            camera,
+            Vec2::new(-120.0, row),
+            Vec2::new(PITCH_LENGTH + 120.0, row),
+            Color::rgb(30, 33, 41),
+            1,
+        );
+    }
+}
+
+/// Dibuja la cancha completa: entorno, césped, marcas, arcos, detalles y puntos.
+pub fn draw_pitch(fb: &mut Framebuffer, camera: &Camera) {
+    draw_pitch_styled(fb, camera, &SurfaceStyle::default());
+}
+
+/// Igual que [`draw_pitch`] pero con una superficie configurable: mojada,
+/// con charcos y brillo, o seca.
+pub fn draw_pitch_styled(fb: &mut Framebuffer, camera: &Camera, surface: &SurfaceStyle) {
+    draw_pitch_environment(fb, camera);
+    draw_pitch_field_styled(fb, camera, surface);
+    draw_pitch_details(fb, camera);
+}
+
+/// Dibuja sólo el césped, las franjas y las marcas, sin limpiar el fondo ni
+/// pintar el entorno.
+///
+/// Pensado para componer la cancha encima de una presentación ya dibujada
+/// (por ejemplo [`crate::stadium::draw_stadium`]).
+pub fn draw_pitch_field(fb: &mut Framebuffer, camera: &Camera) {
+    draw_pitch_field_styled(fb, camera, &SurfaceStyle::default());
+}
+
+/// Mezclador entero determinista (finalizador tipo MurmurHash3) para la
+/// textura del césped: sin RNG con estado, el mismo cuadro siempre.
+fn mix32(mut x: u32) -> u32 {
+    x ^= x >> 16;
+    x = x.wrapping_mul(0x85EB_CA6B);
+    x ^= x >> 13;
+    x = x.wrapping_mul(0xC2B2_AE35);
+    x ^= x >> 16;
+    x
+}
+
+/// Gradiente de profundidad sobre el césped: la luz de los reflectores pega
+/// más cerca de la tribuna lejana y el campo se apaga hacia el espectador.
+///
+/// Es puramente aditivo sobre lo ya pintado y arranca con alpha 0 a un cuarto
+/// de la cancha, así las franjas conservan su color exacto en la zona lejana.
+fn draw_pitch_depth_gradient(fb: &mut Framebuffer, camera: &Camera) {
+    let vp = viewport(fb);
+    let Some(far) = camera.project(Vec2::new(PITCH_LENGTH * 0.5, PITCH_WIDTH), vp) else {
+        return;
+    };
+    let Some(near) = camera.project(Vec2::new(PITCH_LENGTH * 0.5, 0.0), vp) else {
+        return;
+    };
+    let y0 = far.y.round() as i32;
+    let y1 = near.y.round() as i32;
+    if y1 <= y0 {
+        return;
+    }
+    let h = fb.height() as i32;
+    let w = fb.width() as i32;
+    // Verde profundo: oscurece sin cambiar el tono del pasto.
+    let tint = Color::rgb(10, 46, 22);
+    for y in y0..h {
+        let t = ((y - y0) as f32 / (y1 - y0) as f32).clamp(0.0, 1.0);
+        let ramp = ((t - 0.30) / 0.70).max(0.0);
+        let alpha = 0.14 * ramp.powf(1.4);
+        if alpha < 0.004 {
+            continue;
+        }
+        fb.blend_rect(0, y, w, 1, tint, alpha);
+    }
+}
+
+/// Textura fina de césped: briznas cortas deterministas sobre la franja de la
+/// cancha. Celdas de 6x4 píxeles para que sea barata en 1280x720 y no ensucie
+/// la lectura de las marcas.
+fn draw_grass_texture(fb: &mut Framebuffer, camera: &Camera) {
+    let vp = viewport(fb);
+    let Some(far) = camera.project(Vec2::new(PITCH_LENGTH * 0.5, PITCH_WIDTH), vp) else {
+        return;
+    };
+    let Some(near) = camera.project(Vec2::new(PITCH_LENGTH * 0.5, 0.0), vp) else {
+        return;
+    };
+    let y0 = far.y.round().max(0.0) as usize;
+    let y1 = ((near.y.round() as usize) + fb.height() / 8).min(fb.height());
+    let light = Color::rgb(104, 178, 104);
+    let dark = Color::rgb(16, 62, 30);
+    let seed = 0x5EED_2017u32;
+    let mut cell_y = 0u32;
+    let mut y = y0;
+    while y < y1 {
+        let mut cell_x = 0u32;
+        let mut x = 0usize;
+        while x < fb.width() {
+            let hash = mix32(seed ^ mix32(cell_x) ^ mix32(cell_y.rotate_left(11)));
+            let pick = hash % 100;
+            if pick < 34 {
+                let (color, alpha) = if pick < 17 {
+                    (light, 0.04 + (hash >> 8 & 0x7) as f32 * 0.010)
+                } else {
+                    (dark, 0.05 + (hash >> 8 & 0x7) as f32 * 0.010)
+                };
+                let len = 1 + (hash >> 12 & 0x3) as usize;
+                for dx in 0..len {
+                    fb.blend_pixel((x + dx) as i32, y as i32, color, alpha);
+                }
+            }
+            cell_x += 1;
+            x += 6;
+        }
+        cell_y += 1;
+        y += 4;
+    }
+}
+
+/// Igual que [`draw_pitch_field`] con superficie configurable.
+///
+/// La humedad oscurece el césped y agrega reflejos, charcos deterministas y
+/// destellos; con humedad 0 el resultado es el césped seco de siempre.
+pub fn draw_pitch_field_styled(fb: &mut Framebuffer, camera: &Camera, surface: &SurfaceStyle) {
+    let vp = viewport(fb);
+
+    // Franjas de corte: 20 bandas de 5.25 m a lo largo de la cancha.
+    let stripes = 20;
+    for i in 0..stripes {
+        let x0 = i as f32 * PITCH_LENGTH / stripes as f32;
+        let x1 = (i + 1) as f32 * PITCH_LENGTH / stripes as f32;
+        let quad = [
+            Vec2::new(x0, 0.0),
+            Vec2::new(x1, 0.0),
+            Vec2::new(x1, PITCH_WIDTH),
+            Vec2::new(x0, PITCH_WIDTH),
+        ];
+        if let Some(poly) = project_quad(camera, &quad, vp) {
+            let base = if i % 2 == 0 {
+                Color::rgb(46, 132, 60)
+            } else {
+                Color::rgb(38, 118, 52)
+            };
+            fb.fill_polygon(&poly, surface.grass_color(base));
+        }
+    }
+
+    // Profundidad, textura y brillo de superficie mojada, debajo de las marcas
+    // para que las líneas blancas sigan nítidas.
+    draw_pitch_depth_gradient(fb, camera);
+    fx::draw_aerial_haze(fb, camera, 0.16);
+    draw_grass_texture(fb, camera);
+    fx::draw_wet_sheen(fb, camera, surface);
+
+    // Marcas: núcleo nítido con borde suavizado. A 720p el núcleo es de 1 px,
+    // así la cancha se lee fina y no como una red de cintas blancas.
+    let thickness = ((fb.height() as i32) / 480).clamp(1, 3);
+    let line_color = Color::rgb(228, 240, 228);
+    for (a, b) in pitch_markings() {
+        draw_marking_soft(fb, camera, a, b, line_color, thickness);
+    }
+
+    // Puntos penales y central.
+    for spot in [
+        Vec2::new(PITCH_LENGTH * 0.5, PITCH_WIDTH * 0.5),
+        Vec2::new(11.0, PITCH_WIDTH * 0.5),
+        Vec2::new(PITCH_LENGTH - 11.0, PITCH_WIDTH * 0.5),
+    ] {
+        if let Some(p) = camera.project(spot, vp) {
+            let r = (0.25 * p.scale).max(1.0) as i32;
+            fb.fill_circle(p.x.round() as i32, p.y.round() as i32, r, line_color);
+        }
+    }
+
+    draw_goal(fb, camera, 0.0, 1.0, line_color, thickness);
+    draw_goal(fb, camera, PITCH_LENGTH, -1.0, line_color, thickness);
+}
+
+/// Ancho reglamentario del arco (metros).
+const GOAL_WIDTH: f32 = 7.32;
+/// Altura de los postes (metros).
+const GOAL_POST_HEIGHT: f32 = 2.44;
+/// Profundidad de la red detrás de la línea de gol (metros).
+const GOAL_NET_DEPTH: f32 = 2.0;
+/// Altura del fondo de la red (metros): algo menos que el travesaño para que
+/// el techo de la malla quede en pendiente.
+const GOAL_NET_BACK_HEIGHT: f32 = 2.0;
+/// Color de la malla de la red (más apagado que las líneas de la cancha).
+const GOAL_NET_COLOR: Color = Color::rgb(196, 208, 200);
+
+fn goal_y0() -> f32 {
+    (PITCH_WIDTH - GOAL_WIDTH) * 0.5
+}
+
+fn goal_y1() -> f32 {
+    (PITCH_WIDTH + GOAL_WIDTH) * 0.5
+}
+
+/// Segmentos 3D de la malla de una red de arco.
+///
+/// La red tiene tres paneles (fondo, laterales y techo) apoyados en el marco:
+/// los postes sobre `line_x` y el fondo [`GOAL_NET_DEPTH`] metros detrás.
+/// `inward` es `1` para el arco izquierdo y `-1` para el derecho.
+pub fn goal_net_segments(line_x: f32, inward: f32) -> Vec<(Vec3, Vec3)> {
+    let back_x = line_x - inward * GOAL_NET_DEPTH;
+    let y0 = goal_y0();
+    let y1 = goal_y1();
+    let front_top = GOAL_POST_HEIGHT;
+    let back_top = GOAL_NET_BACK_HEIGHT;
+    let mut lines = Vec::with_capacity(64);
+
+    // Fondo: parrilla vertical y horizontal.
+    const BACK_COLS: usize = 14;
+    for i in 0..=BACK_COLS {
+        let y = y0 + (y1 - y0) * i as f32 / BACK_COLS as f32;
+        lines.push((Vec3::new(back_x, y, 0.0), Vec3::new(back_x, y, back_top)));
+    }
+    const BACK_ROWS: usize = 7;
+    for i in 0..=BACK_ROWS {
+        let z = back_top * i as f32 / BACK_ROWS as f32;
+        lines.push((Vec3::new(back_x, y0, z), Vec3::new(back_x, y1, z)));
+    }
+
+    // Laterales: la malla baja desde los postes hasta el fondo.
+    const SIDE_STEPS: usize = 7;
+    for y_side in [y0, y1] {
+        for i in 0..=SIDE_STEPS {
+            let t = i as f32 / SIDE_STEPS as f32;
+            let x = line_x + (back_x - line_x) * t;
+            let z_top = front_top + (back_top - front_top) * t;
+            lines.push((Vec3::new(x, y_side, 0.0), Vec3::new(x, y_side, z_top)));
+        }
+        for i in 0..=SIDE_STEPS {
+            let t = i as f32 / SIDE_STEPS as f32;
+            lines.push((
+                Vec3::new(line_x, y_side, front_top * t),
+                Vec3::new(back_x, y_side, back_top * t),
+            ));
+        }
+    }
+
+    // Techo en pendiente desde el travesaño hasta el fondo.
+    const TOP_COLS: usize = 14;
+    for i in 0..=TOP_COLS {
+        let y = y0 + (y1 - y0) * i as f32 / TOP_COLS as f32;
+        lines.push((
+            Vec3::new(line_x, y, front_top),
+            Vec3::new(back_x, y, back_top),
+        ));
+    }
+    const TOP_ROWS: usize = 5;
+    for i in 0..=TOP_ROWS {
+        let t = i as f32 / TOP_ROWS as f32;
+        let x = line_x + (back_x - line_x) * t;
+        let z = front_top + (back_top - front_top) * t;
+        lines.push((Vec3::new(x, y0, z), Vec3::new(x, y1, z)));
+    }
+
+    lines
+}
+
+/// Reacción elástica de la red cuando entra un gol.
+///
+/// La malla se comporta como una membrana: el remate la empuja hacia atrás y
+/// después oscila y se apaga. Es un modelo puramente determinista (sin estado):
+/// el desplazamiento sale del impulso y de la edad en segundos.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct NetReaction {
+    /// Impulso del remate: 0 = red quieta, 1 = golpe fuerte.
+    pub impulse: f32,
+    /// Tiempo transcurrido desde el golpe, en segundos.
+    pub age: f32,
+}
+
+impl NetReaction {
+    /// Red en reposo (sin gol): el dibujo es idéntico al arco normal.
+    pub const REST: NetReaction = NetReaction {
+        impulse: 0.0,
+        age: 0.0,
+    };
+
+    /// Reacción de un remate; los valores se acotan y los no finitos caen a 0.
+    pub fn new(impulse: f32, age: f32) -> Self {
+        Self {
+            impulse: if impulse.is_finite() {
+                impulse.clamp(0.0, 1.0)
+            } else {
+                0.0
+            },
+            age: if age.is_finite() { age.max(0.0) } else { 0.0 },
+        }
+    }
+
+    /// Desplazamiento actual de la malla, en metros.
+    ///
+    /// Arranca en 0 (la red está tensa), crece con el primer rebote y decae
+    /// exponencialmente: después de ~2 segundos es prácticamente nulo.
+    pub fn displacement(self) -> f32 {
+        let impulse = if self.impulse.is_finite() {
+            self.impulse.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let age = if self.age.is_finite() {
+            self.age.max(0.0)
+        } else {
+            0.0
+        };
+        if impulse <= 0.0 {
+            return 0.0;
+        }
+        impulse * (-age * 2.6).exp() * (age * 16.0).sin()
+    }
+
+    /// Si la red ya está quieta (no hace falta la versión reactiva).
+    pub fn is_resting(self) -> bool {
+        self.displacement().abs() < 1e-5
+    }
+}
+
+/// Segmentos de la malla con la deformación de un gol.
+///
+/// El desplazamiento crece desde el frente del arco (donde la red está fija a
+/// los postes) hacia el fondo, con un leve ripple vertical. Con
+/// [`NetReaction::REST`] devuelve exactamente [`goal_net_segments`].
+pub fn goal_net_segments_reacting(
+    line_x: f32,
+    inward: f32,
+    reaction: NetReaction,
+) -> Vec<(Vec3, Vec3)> {
+    let mut segments = goal_net_segments(line_x, inward);
+    let displacement = reaction.displacement();
+    if displacement.abs() < 1e-5 {
+        return segments;
+    }
+    let depth = GOAL_NET_DEPTH.max(1e-3);
+    for (a, b) in segments.iter_mut() {
+        for point in [a, b] {
+            // 0 en la línea de gol, 1 en el fondo de la red.
+            let t = ((line_x - point.x) / (inward * depth)).clamp(0.0, 1.0);
+            let bulge = t * t;
+            point.x -= inward * displacement * bulge;
+            point.z += displacement.abs() * 0.18 * bulge * (t * PI).sin();
+        }
+    }
+    segments
+}
+
+/// Grosor de los postes en píxeles según la escala proyectada del arco: de
+/// lejos es una línea fina y de cerca el poste gana volumen.
+fn goal_post_thickness(camera: &Camera, vp: (u32, u32), line_x: f32) -> i32 {
+    camera
+        .project(Vec2::new(line_x, PITCH_WIDTH * 0.5), vp)
+        .map(|p| ((0.10 * p.scale).round() as i32).clamp(1, 6))
+        .unwrap_or(1)
+}
+
+/// Dibuja un arco con la red reaccionando a un gol.
+#[allow(clippy::too_many_arguments)]
+pub fn draw_goal_reacting(
+    fb: &mut Framebuffer,
+    camera: &Camera,
+    line_x: f32,
+    inward: f32,
+    color: Color,
+    thickness: i32,
+    reaction: NetReaction,
+) {
+    let back_x = line_x - inward * GOAL_NET_DEPTH;
+    let y0 = goal_y0();
+    let y1 = goal_y1();
+
+    // Base de la red sobre el césped.
+    for (a, b) in [
+        (Vec2::new(line_x, y0), Vec2::new(back_x, y0)),
+        (Vec2::new(line_x, y1), Vec2::new(back_x, y1)),
+        (Vec2::new(back_x, y0), Vec2::new(back_x, y1)),
+    ] {
+        draw_world_line(fb, camera, a, b, color, thickness);
+    }
+
+    // Malla: líneas finas con perspectiva para que se lea la profundidad. Si la
+    // red se mueve, se aclara un poco para que se note el golpe.
+    let net_color = if reaction.is_resting() {
+        GOAL_NET_COLOR
+    } else {
+        GOAL_NET_COLOR.shade(1.18)
+    };
+    for (a, b) in goal_net_segments_reacting(line_x, inward, reaction) {
+        draw_world_line3(fb, camera, a, b, net_color, 1);
+    }
+
+    // Postes y travesaño, por delante de la malla. El grosor crece con la
+    // escala proyectada para que un primer plano no se vea como alambre.
+    let post_thickness = goal_post_thickness(camera, viewport(fb), line_x).max(thickness);
+    let left_bottom = Vec3::new(line_x, y0, 0.0);
+    let left_top = Vec3::new(line_x, y0, GOAL_POST_HEIGHT);
+    let right_bottom = Vec3::new(line_x, y1, 0.0);
+    let right_top = Vec3::new(line_x, y1, GOAL_POST_HEIGHT);
+    draw_world_line3(fb, camera, left_bottom, left_top, color, post_thickness);
+    draw_world_line3(fb, camera, right_bottom, right_top, color, post_thickness);
+    draw_world_line3(fb, camera, left_top, right_top, color, post_thickness);
+}
+
+fn draw_goal(
+    fb: &mut Framebuffer,
+    camera: &Camera,
+    line_x: f32,
+    inward: f32,
+    color: Color,
+    thickness: i32,
+) {
+    draw_goal_reacting(
+        fb,
+        camera,
+        line_x,
+        inward,
+        color,
+        thickness,
+        NetReaction::REST,
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Detalles de presentación: banderines, área técnica y árbitro
+// ---------------------------------------------------------------------------
+
+/// Altura del palo del banderín de córner (metros).
+pub const CORNER_FLAG_HEIGHT: f32 = 1.5;
+
+const CORNER_FLAG_POLE_COLOR: Color = Color::rgb(238, 238, 232);
+const CORNER_FLAG_CLOTH_COLOR: Color = Color::rgb(236, 202, 48);
+
+/// Geometría de un banderín de córner: palo y triángulo de tela.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CornerFlag {
+    /// Base del palo sobre el césped.
+    pub base: Vec3,
+    /// Punta del palo.
+    pub pole_top: Vec3,
+    /// Vértices del triángulo de tela (el primero unido a la punta del palo).
+    pub cloth: [Vec3; 3],
+}
+
+/// Geometría del banderín de una esquina; `inward` apunta al centro de la cancha.
+pub fn corner_flag(corner: Vec2, inward: Vec2) -> CornerFlag {
+    let inward = inward.normalized_or(Vec2::new(1.0, 1.0));
+    let base = Vec3::new(corner.x, corner.y, 0.0);
+    let pole_top = Vec3::new(corner.x, corner.y, CORNER_FLAG_HEIGHT);
+    let cloth = [
+        pole_top,
+        Vec3::new(
+            corner.x + inward.x * 0.62,
+            corner.y + inward.y * 0.62,
+            CORNER_FLAG_HEIGHT - 0.08,
+        ),
+        Vec3::new(
+            corner.x + inward.x * 0.12,
+            corner.y + inward.y * 0.12,
+            CORNER_FLAG_HEIGHT - 0.45,
+        ),
+    ];
+    CornerFlag {
+        base,
+        pole_top,
+        cloth,
+    }
+}
+
+/// Los cuatro banderines, uno por esquina de la cancha.
+pub fn corner_flags() -> [CornerFlag; 4] {
+    [
+        corner_flag(Vec2::new(0.0, 0.0), Vec2::new(1.0, 1.0)),
+        corner_flag(Vec2::new(PITCH_LENGTH, 0.0), Vec2::new(-1.0, 1.0)),
+        corner_flag(Vec2::new(0.0, PITCH_WIDTH), Vec2::new(1.0, -1.0)),
+        corner_flag(Vec2::new(PITCH_LENGTH, PITCH_WIDTH), Vec2::new(-1.0, -1.0)),
+    ]
+}
+
+/// Dibuja los cuatro banderines de córner (palo y banderín).
+pub fn draw_corner_flags(fb: &mut Framebuffer, camera: &Camera) {
+    let thickness = ((fb.height() as i32) / 360).clamp(1, 2);
+    for flag in corner_flags() {
+        draw_world_line3(
+            fb,
+            camera,
+            flag.base,
+            flag.pole_top,
+            CORNER_FLAG_POLE_COLOR,
+            thickness,
+        );
+        fill_world_polygon3(fb, camera, &flag.cloth, CORNER_FLAG_CLOTH_COLOR);
+    }
+}
+
+/// Colores del área técnica.
+const DUGOUT_ROOF: Color = Color::rgb(44, 48, 58);
+const DUGOUT_FRAME: Color = Color::rgb(148, 156, 168);
+const DUGOUT_BENCH: Color = Color::rgb(96, 76, 52);
+const DUGOUT_PEOPLE: [Color; 3] = [
+    Color::rgb(176, 60, 60),
+    Color::rgb(60, 100, 180),
+    Color::rgb(210, 210, 210),
+];
+
+/// Un refugio del banco: techo sobre postes y banco con cuerpo técnico.
+///
+/// `y_front` es el borde más cercano a la cancha y `y_back` el más lejano
+/// (detrás de la línea de banda).
+fn draw_dugout(fb: &mut Framebuffer, camera: &Camera, x0: f32, x1: f32, y_front: f32, y_back: f32) {
+    const ROOF_Z: f32 = 2.4;
+    const BENCH_Z: f32 = 0.45;
+    let vp = viewport(fb);
+
+    // Banco.
+    let bench_y0 = y_back + (y_front - y_back) * 0.25;
+    let bench_y1 = y_back + (y_front - y_back) * 0.8;
+    fill_world_polygon3(
+        fb,
+        camera,
+        &[
+            Vec3::new(x0 + 0.4, bench_y0, BENCH_Z),
+            Vec3::new(x1 - 0.4, bench_y0, BENCH_Z),
+            Vec3::new(x1 - 0.4, bench_y1, BENCH_Z),
+            Vec3::new(x0 + 0.4, bench_y1, BENCH_Z),
+        ],
+        DUGOUT_BENCH,
+    );
+
+    // Cuerpo técnico sentado: torso y cabeza.
+    for (i, color) in DUGOUT_PEOPLE.iter().enumerate() {
+        let t = (i as f32 + 0.5) / DUGOUT_PEOPLE.len() as f32;
+        let x = x0 + (x1 - x0) * t;
+        let y = (bench_y0 + bench_y1) * 0.5;
+        draw_world_line3(
+            fb,
+            camera,
+            Vec3::new(x, y, BENCH_Z),
+            Vec3::new(x, y, BENCH_Z + 0.75),
+            *color,
+            2,
+        );
+        if let Some(p) = camera.project_point(Vec3::new(x, y, BENCH_Z + 0.95), vp) {
+            let radius = ((0.2 * p.scale) as i32).clamp(1, 4);
+            fb.fill_circle(p.x.round() as i32, p.y.round() as i32, radius, *color);
+        }
+    }
+
+    // Postes.
+    for x in [x0, x1] {
+        for y in [y_front, y_back] {
+            draw_world_line3(
+                fb,
+                camera,
+                Vec3::new(x, y, 0.0),
+                Vec3::new(x, y, ROOF_Z),
+                DUGOUT_FRAME,
+                1,
+            );
+        }
+    }
+
+    // Techo: contorno y franja del borde para dar sombra sin tapar el banco.
+    let roof = [
+        Vec3::new(x0, y_front, ROOF_Z),
+        Vec3::new(x1, y_front, ROOF_Z),
+        Vec3::new(x1, y_back, ROOF_Z),
+        Vec3::new(x0, y_back, ROOF_Z),
+    ];
+    for i in 0..4 {
+        draw_world_line3(fb, camera, roof[i], roof[(i + 1) % 4], DUGOUT_ROOF, 2);
+    }
+    fill_world_polygon3(
+        fb,
+        camera,
+        &[
+            Vec3::new(x0, y_back, ROOF_Z),
+            Vec3::new(x1, y_back, ROOF_Z),
+            Vec3::new(x1, y_back + 0.35, ROOF_Z),
+            Vec3::new(x0, y_back + 0.35, ROOF_Z),
+        ],
+        DUGOUT_ROOF,
+    );
+}
+
+/// Área técnica: dos refugios detrás de la línea de banda cercana.
+pub fn draw_technical_area(fb: &mut Framebuffer, camera: &Camera) {
+    let y_front = -2.6;
+    let y_back = -5.4;
+    draw_dugout(fb, camera, 35.0, 44.0, y_front, y_back);
+    draw_dugout(fb, camera, 61.0, 70.0, y_front, y_back);
+}
+
+const REFEREE_KIT: Color = Color::rgb(28, 28, 32);
+const REFEREE_TRIM: Color = Color::rgb(242, 210, 52);
+
+/// Dibuja al árbitro como figura diferenciada: camiseta oscura con vivos
+/// amarillos y sin dorsal.
+pub fn draw_referee(fb: &mut Framebuffer, camera: &Camera, position: Vec2, facing: Vec2) {
+    let vp = viewport(fb);
+    let Some(p) = camera.project(position, vp) else {
+        return;
+    };
+    let cx = p.x.round() as i32;
+    let cy = p.y.round() as i32;
+    let radius = (0.68 * p.scale).clamp(3.0, 22.0) as i32;
+
+    fb.fill_ellipse(
+        cx + radius / 2,
+        cy + radius / 2,
+        radius,
+        (radius / 2).max(1),
+        SHADOW,
+    );
+    fb.fill_circle(cx, cy, radius, REFEREE_KIT);
+    fb.draw_circle(cx, cy, radius, REFEREE_TRIM);
+    // Brazalete amarillo: lo distingue de un jugador a simple vista.
+    fb.fill_circle(
+        cx + radius / 2,
+        cy - radius / 3,
+        (radius / 3).max(1),
+        REFEREE_TRIM,
+    );
+    let forward = facing.normalized_or(Vec2::new(0.0, 1.0));
+    let tip = Vec2::new(cx as f32, cy as f32) + forward * (radius as f32 * 1.3);
+    fb.draw_line(cx, cy, tip.x as i32, tip.y as i32, REFEREE_TRIM);
+}
+
+/// Detalles de presentación que se dibujan sobre la cancha: área técnica,
+/// banderines de córner y árbitro.
+pub fn draw_pitch_details(fb: &mut Framebuffer, camera: &Camera) {
+    draw_pitch_details_with(fb, camera, None);
+}
+
+/// Igual que [`draw_pitch_details`], pero permite ubicar al árbitro según el
+/// partido (`Some((posición, orientación))`). Con `None` queda en su posición
+/// fija de presentación.
+pub fn draw_pitch_details_with(
+    fb: &mut Framebuffer,
+    camera: &Camera,
+    referee: Option<(Vec2, Vec2)>,
+) {
+    draw_technical_area(fb, camera);
+    draw_corner_flags(fb, camera);
+    let (position, facing) = referee.unwrap_or((
+        Vec2::new(PITCH_LENGTH * 0.5 - 5.0, PITCH_WIDTH * 0.5 + 6.0),
+        Vec2::new(1.0, 0.0),
+    ));
+    draw_referee(fb, camera, position, facing);
+}
+
+/// Tono de piel por defecto de los jugadores.
+pub const DEFAULT_SKIN_TONE: Color = Color::rgb(214, 164, 124);
+
+/// Jugador a dibujar: figura orientada con sombra, piernas animadas, brazos,
+/// cabeza y dorsal.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PlayerSprite {
+    /// Posición en la cancha (metros).
+    pub position: Vec2,
+    /// Dorsal (1..=99).
+    pub number: u8,
+    /// Color de la camiseta.
+    pub kit: Color,
+    /// Dirección hacia la que mira.
+    pub facing: Vec2,
+    /// Intensidad de zancada 0..1 (0 = quieto).
+    pub stride: f32,
+    /// Tono de piel de cabeza, brazos y piernas.
+    pub skin: Color,
+    /// Intensidad de la patada 0..1 (0 = sin remate).
+    pub kick: f32,
+    /// Altura del salto 0..1 (0 = en el suelo).
+    pub lift: f32,
+    /// Estirada del arquero 0..1 (0 = parado), con signo lateral (-1..1).
+    pub dive: f32,
+    /// Brazos levantados 0..1 (0 = brazos abajo, 1 = manos sobre la cabeza).
+    /// Lo usan las animaciones de festejo.
+    pub arm_raise: f32,
+    /// Inclinación lateral del tren superior -1..1 (0 = erguido). Se usa al
+    /// girar o frenar de golpe; las piernas quedan plantadas.
+    pub lean: f32,
+}
+
+impl PlayerSprite {
+    pub fn new(position: Vec2, number: u8, kit: Color) -> Self {
+        Self {
+            position,
+            number,
+            kit,
+            facing: Vec2::new(0.0, 1.0),
+            stride: 0.0,
+            skin: DEFAULT_SKIN_TONE,
+            kick: 0.0,
+            lift: 0.0,
+            dive: 0.0,
+            arm_raise: 0.0,
+            lean: 0.0,
+        }
+    }
+
+    pub fn with_facing(mut self, facing: Vec2) -> Self {
+        self.facing = facing.normalized_or(Vec2::new(0.0, 1.0));
+        self
+    }
+
+    pub fn with_stride(mut self, stride: f32) -> Self {
+        self.stride = stride.clamp(0.0, 1.0);
+        self
+    }
+
+    /// Cambia el tono de piel (cabeza, brazos y piernas).
+    pub fn with_skin(mut self, skin: Color) -> Self {
+        self.skin = skin;
+        self
+    }
+
+    /// Intensidad de la patada (0..1) para la animación del remate.
+    pub fn with_kick(mut self, kick: f32) -> Self {
+        self.kick = kick.clamp(0.0, 1.0);
+        self
+    }
+
+    /// Altura del salto (0..1) para la animación de cabezazo.
+    pub fn with_lift(mut self, lift: f32) -> Self {
+        self.lift = lift.clamp(0.0, 1.0);
+        self
+    }
+
+    /// Estirada del arquero: -1 izquierda, 0 centro, 1 derecha.
+    pub fn with_dive(mut self, dive: f32) -> Self {
+        self.dive = dive.clamp(-1.0, 1.0);
+        self
+    }
+
+    /// Brazos levantados (0..1) para el festejo. Un valor no finito cae a 0.
+    pub fn with_arm_raise(mut self, arm_raise: f32) -> Self {
+        self.arm_raise = if arm_raise.is_finite() {
+            arm_raise.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        self
+    }
+
+    /// Inclinación del torso al cambiar de dirección (-1 izquierda, 1 derecha).
+    /// Un valor no finito cae a 0.
+    pub fn with_lean(mut self, lean: f32) -> Self {
+        self.lean = if lean.is_finite() {
+            lean.clamp(-1.0, 1.0)
+        } else {
+            0.0
+        };
+        self
+    }
+}
+
+/// Balón a dibujar; `height` es la altura sobre el césped en metros.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BallSprite {
+    pub position: Vec2,
+    pub height: f32,
+    /// Rotación del patrón de parches en radianes (0..TAU).
+    pub rotation: f32,
+}
+
+impl BallSprite {
+    pub fn new(position: Vec2, height: f32) -> Self {
+        Self {
+            position,
+            height: height.max(0.0),
+            rotation: 0.0,
+        }
+    }
+
+    pub fn ground(position: Vec2) -> Self {
+        Self::new(position, 0.0)
+    }
+
+    /// Gira el patrón de parches del balón; se normaliza a `0..TAU`.
+    pub fn with_rotation(mut self, radians: f32) -> Self {
+        self.rotation = if radians.is_finite() {
+            radians.rem_euclid(TAU)
+        } else {
+            0.0
+        };
+        self
+    }
+}
+
+/// Color de texto legible sobre `background` (negro o blanco).
+pub fn contrast_color(background: Color) -> Color {
+    let lum = 0.299 * background.r() as f32
+        + 0.587 * background.g() as f32
+        + 0.114 * background.b() as f32;
+    if lum > 140.0 {
+        Color::BLACK
+    } else {
+        Color::WHITE
+    }
+}
+
+/// Sombra proyectada de las figuras sobre el césped.
+pub(crate) const SHADOW: Color = Color(0x0018_5028);
+
+/// Dibuja jugadores ordenados de atrás hacia adelante (pintor).
+pub fn draw_players(fb: &mut Framebuffer, camera: &Camera, players: &[PlayerSprite]) {
+    let vp = viewport(fb);
+    let mut visible: Vec<(f32, Projected, &PlayerSprite)> = players
+        .iter()
+        .filter_map(|player| {
+            camera
+                .project(player.position, vp)
+                .map(|p| (p.depth, p, player))
+        })
+        .collect();
+    visible.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
+
+    for (_, p, player) in visible {
+        let cx = p.x.round() as i32;
+        let cy = p.y.round() as i32;
+        // Escala fina por profundidad: satura suave en vez de recortar en seco.
+        // El tope alto deja crecer a los jugadores en primeros planos (set
+        // pieces) sin que un caso extremo genere un sprite gigante.
+        let radius = sprite::sprite_radius(p.scale, 0.72, 3.0, 96.0);
+        sprite::draw_player(fb, cx, cy, radius, player);
+    }
+}
+
+/// Dibuja el balón con su sombra en el césped y sus parches en rotación.
+pub fn draw_ball(fb: &mut Framebuffer, camera: &Camera, ball: &BallSprite) {
+    let vp = viewport(fb);
+    let Some(p) = camera.project(ball.position, vp) else {
+        return;
+    };
+    let cx = p.x.round() as i32;
+    let cy = p.y.round() as i32;
+    let radius = (0.3 * p.scale).clamp(2.0, 10.0) as i32;
+    let lift = (ball.height * p.scale).clamp(0.0, 120.0) as i32;
+    sprite::draw_ball(fb, cx, cy - lift, cy, radius, ball.rotation);
+}
+
+/// Estado del marcador que consume el HUD.
+#[derive(Debug, Clone, PartialEq)]
+pub struct HudState {
+    pub home_name: String,
+    pub away_name: String,
+    pub home_color: Color,
+    pub away_color: Color,
+    pub home_score: u8,
+    pub away_score: u8,
+    /// Segundos jugados.
+    pub clock_seconds: u32,
+    /// 1 = primer tiempo, 2 = segundo tiempo, etc.
+    pub half: u8,
+    /// Descuento anunciado por el árbitro, en segundos (0 = sin descuento).
+    pub stoppage_seconds: u32,
+    /// Sentido de ataque del local en el radar: 1 = derecha, -1 = izquierda.
+    pub attack_direction: i8,
+}
+
+impl HudState {
+    pub fn new(home: impl Into<String>, away: impl Into<String>) -> Self {
+        Self {
+            home_name: home.into(),
+            away_name: away.into(),
+            home_color: Color::rgb(200, 48, 48),
+            away_color: Color::rgb(48, 96, 200),
+            home_score: 0,
+            away_score: 0,
+            clock_seconds: 0,
+            half: 1,
+            stoppage_seconds: 0,
+            attack_direction: 1,
+        }
+    }
+}
+
+impl Default for HudState {
+    fn default() -> Self {
+        Self::new("LOCAL", "VISITANTE")
+    }
+}
+
+/// Formatea segundos como `MM:SS` (los minutos no se recortan a 99).
+pub fn format_clock(seconds: u32) -> String {
+    format!("{:02}:{:02}", seconds / 60, seconds % 60)
+}
+
+/// Límites reglamentarios de cada mitad en minutos: `(inicio, fin)`.
+///
+/// 1 = 0..45, 2 = 45..90, 3 = 90..105 (alargue), 4 = 105..120.
+pub fn half_bounds_minutes(half: u8) -> (u32, u32) {
+    match half.max(1) {
+        1 => (0, 45),
+        2 => (45, 90),
+        3 => (90, 105),
+        4 => (105, 120),
+        _ => (120, 120),
+    }
+}
+
+/// Minuto de juego con descuento, estilo transmisión: `67'` o `45+2'`.
+///
+/// Pasada la base de la mitad (45, 90, 105, 120) se muestra el minuto de
+/// descuento acumulado en lugar de seguir sumando minutos.
+pub fn format_match_minute(seconds: u32, half: u8) -> String {
+    let (_, end) = half_bounds_minutes(half);
+    let end_seconds = end * 60;
+    if seconds <= end_seconds {
+        format!("{}'", seconds / 60)
+    } else {
+        let extra = seconds.saturating_sub(end_seconds).div_ceil(60);
+        format!("{end}+{extra}'")
+    }
+}
+
+/// Fracción jugada de la mitad actual (0..1); el descuento cuenta como 1.
+pub fn half_progress(seconds: u32, half: u8) -> f32 {
+    let (start, end) = half_bounds_minutes(half);
+    let span = (end.saturating_sub(start).max(1) as f32) * 60.0;
+    let elapsed = seconds as f32 - start as f32 * 60.0;
+    (elapsed / span).clamp(0.0, 1.0)
+}
+
+fn radar_geometry(rect: (i32, i32, i32, i32)) -> (i32, i32, i32, i32) {
+    let (x, y, w, h) = rect;
+    let margin = ((w.min(h) as f32) * 0.05).round().max(1.0) as i32;
+    let inner_w = (w - 2 * margin).max(1);
+    let inner_h = (h - 2 * margin).max(1);
+    let scale = (inner_w as f32 / PITCH_LENGTH).min(inner_h as f32 / PITCH_WIDTH);
+    let pitch_w = (PITCH_LENGTH * scale).round() as i32;
+    let pitch_h = (PITCH_WIDTH * scale).round() as i32;
+    let ox = x + margin + (inner_w - pitch_w) / 2;
+    let oy = y + margin + (inner_h - pitch_h) / 2;
+    (ox, oy, pitch_w.max(1), pitch_h.max(1))
+}
+
+/// Mapea una posición de la cancha a un rectángulo de radar `(x, y, ancho, alto)`.
+pub fn radar_point(world: Vec2, rect: (i32, i32, i32, i32)) -> (i32, i32) {
+    let (ox, oy, w, h) = radar_geometry(rect);
+    let fx = (world.x / PITCH_LENGTH).clamp(0.0, 1.0);
+    let fy = (world.y / PITCH_WIDTH).clamp(0.0, 1.0);
+    (
+        ox + (fx * w as f32).round() as i32,
+        oy + (fy * h as f32).round() as i32,
+    )
+}
+
+/// Como [`radar_point`] pero orientado como la vista del partido: la banda
+/// cercana a la cámara (`y = 0`) queda abajo del radar.
+pub fn radar_point_oriented(world: Vec2, rect: (i32, i32, i32, i32)) -> (i32, i32) {
+    radar_point(Vec2::new(world.x, PITCH_WIDTH - world.y), rect)
+}
+
+/// Escudo simplificado de un equipo a partir de su color.
+///
+/// Se mantiene por compatibilidad: delega en [`crate::crest`] con un estilo
+/// genérico (escudo, banda diagonal y borde de contraste). El HUD, que sí
+/// conoce el nombre del club, usa [`crest::draw_team_crest`] para un escudo
+/// con identidad propia.
+pub fn draw_crest(fb: &mut Framebuffer, x: i32, y: i32, size: i32, color: Color) {
+    let style = CrestStyle::from_colors(color, contrast_color(color));
+    crest::draw_crest_at(fb, x, y, size, &style);
+}
+
+/// Rectángulo del mundo dibujado sobre el radar, respetando su orientación.
+#[allow(clippy::too_many_arguments)]
+fn radar_rect(
+    fb: &mut Framebuffer,
+    rect: (i32, i32, i32, i32),
+    x0: f32,
+    x1: f32,
+    y0: f32,
+    y1: f32,
+    color: Color,
+) {
+    let corners = [
+        radar_point_oriented(Vec2::new(x0, y0), rect),
+        radar_point_oriented(Vec2::new(x1, y0), rect),
+        radar_point_oriented(Vec2::new(x1, y1), rect),
+        radar_point_oriented(Vec2::new(x0, y1), rect),
+    ];
+    for i in 0..4 {
+        let a = corners[i];
+        let b = corners[(i + 1) % 4];
+        fb.draw_line(a.0, a.1, b.0, b.1, color);
+    }
+}
+
+fn draw_radar(
+    fb: &mut Framebuffer,
+    rect: (i32, i32, i32, i32),
+    players: &[PlayerSprite],
+    ball: Option<Vec2>,
+    attack_direction: i8,
+) {
+    let (x, y, w, h) = rect;
+    fb.fill_rounded_rect(x, y, w, h, 4, Color::rgb(10, 30, 16));
+    let (ox, oy, pw, ph) = radar_geometry(rect);
+    let grid = Color::rgb(120, 150, 120);
+    let border = Color::rgb(200, 220, 200);
+    fb.draw_rect(ox, oy, pw, ph, border);
+    fb.draw_line(ox + pw / 2, oy, ox + pw / 2, oy + ph, grid);
+    fb.draw_circle(ox + pw / 2, oy + ph / 2, (ph as f32 * 0.12) as i32, grid);
+
+    // Áreas y arcos chicos: la silueta de la cancha se reconoce de un vistazo.
+    let detail = grid.shade(0.65);
+    let penalty_y0 = (PITCH_WIDTH - 40.32) * 0.5;
+    let penalty_y1 = (PITCH_WIDTH + 40.32) * 0.5;
+    let goal_y0 = (PITCH_WIDTH - 18.32) * 0.5;
+    let goal_y1 = (PITCH_WIDTH + 18.32) * 0.5;
+    for (pen_x0, pen_x1, goal_x0, goal_x1) in [
+        (0.0f32, 16.5f32, 0.0f32, 5.5f32),
+        (
+            PITCH_LENGTH - 16.5,
+            PITCH_LENGTH,
+            PITCH_LENGTH - 5.5,
+            PITCH_LENGTH,
+        ),
+    ] {
+        radar_rect(fb, rect, pen_x0, pen_x1, penalty_y0, penalty_y1, detail);
+        radar_rect(fb, rect, goal_x0, goal_x1, goal_y0, goal_y1, detail);
+    }
+
+    // Orientación del ataque del local: chevron sobre la línea media.
+    let dir = if attack_direction < 0 { -1 } else { 1 };
+    let ax = ox + pw / 2;
+    let ay = oy + ph / 2 - ((ph as f32) * 0.16) as i32;
+    let arm = ((w.min(h) as f32) * 0.03).round().max(2.0) as i32;
+    let accent = Color::rgb(240, 210, 90);
+    fb.draw_line(ax - dir * arm, ay - arm, ax + dir * arm, ay, accent);
+    fb.draw_line(ax - dir * arm, ay + arm, ax + dir * arm, ay, accent);
+
+    let dot = ((w.min(h) as f32) * 0.012).round().max(1.0) as i32;
+    for player in players {
+        let (px, py) = radar_point_oriented(player.position, rect);
+        // Tick de orientación: hacia dónde mira el jugador, con el mismo
+        // criterio de pantalla que el radar (y del mundo hacia arriba).
+        let facing =
+            Vec2::new(player.facing.x, -player.facing.y).normalized_or(Vec2::new(0.0, -1.0));
+        let tip = Vec2::new(px as f32, py as f32) + facing * (dot as f32 + 2.0);
+        fb.draw_line(
+            px,
+            py,
+            tip.x.round() as i32,
+            tip.y.round() as i32,
+            player.kit.shade(1.5),
+        );
+        fb.fill_circle(px, py, dot, player.kit);
+    }
+    if let Some(ball) = ball {
+        let (bx, by) = radar_point_oriented(ball, rect);
+        fb.draw_circle(bx, by, dot + 2, Color::WHITE);
+        fb.fill_circle(bx, by, dot, Color::WHITE);
+    }
+}
+
+/// Dibuja el marcador con escudos, el reloj con descuento y el radar orientado.
+pub fn draw_hud(
+    fb: &mut Framebuffer,
+    hud: &HudState,
+    players: &[PlayerSprite],
+    ball: Option<Vec2>,
+) {
+    let w = fb.width() as i32;
+    let h = fb.height() as i32;
+    let unit = (h / 180).clamp(2, 8);
+    let pad = unit * 3;
+    let text_scale = (unit / 2).max(1);
+
+    // ---- Marcador ----
+    let board_w = (unit * 80).min((w - pad * 2).max(unit * 16));
+    let board_h = unit * 16;
+    let bx = pad;
+    let by = pad;
+    // Sombra del panel para despegarlo del césped.
+    fb.fill_rounded_rect(
+        bx + 1,
+        by + 2,
+        board_w,
+        board_h,
+        unit * 2,
+        Color::rgb(4, 8, 12),
+    );
+    fb.fill_rounded_rect(bx, by, board_w, board_h, unit * 2, Color::rgb(16, 22, 30));
+    // Brillo arriba y sombra abajo: el panel gana volumen sin dejar de ser plano.
+    fb.blend_rect(
+        bx + unit,
+        by + 1,
+        board_w - unit * 2,
+        (unit / 2).max(1),
+        Color::WHITE,
+        0.08,
+    );
+    fb.blend_rect(
+        bx + unit,
+        by + board_h - (unit / 2).max(1) - 1,
+        board_w - unit * 2,
+        (unit / 2).max(1),
+        Color::BLACK,
+        0.28,
+    );
+    // Franjas de color de cada equipo en los extremos.
+    fb.fill_rect(bx, by, unit * 2, board_h, hud.home_color);
+    fb.fill_rect(
+        bx + board_w - unit * 2,
+        by,
+        unit * 2,
+        board_h,
+        hud.away_color,
+    );
+
+    // Escudos de cada equipo: estilo determinista por nombre de club.
+    let crest_size = (unit * 6).max(4);
+    let crest_y = by + unit * 2;
+    crest::draw_team_crest(
+        fb,
+        bx + unit * 4,
+        crest_y,
+        crest_size,
+        &hud.home_name,
+        hud.home_color,
+        hud.home_color.lerp(Color::WHITE, 0.6),
+    );
+    crest::draw_team_crest(
+        fb,
+        bx + board_w - unit * 4 - crest_size,
+        crest_y,
+        crest_size,
+        &hud.away_name,
+        hud.away_color,
+        hud.away_color.lerp(Color::WHITE, 0.6),
+    );
+
+    // Nombres junto a cada escudo.
+    let name_max = (board_w / 2 - unit * 14).max(unit * 4);
+    let home = text::truncate(&hud.home_name.to_uppercase(), name_max, text_scale);
+    let away = text::truncate(&hud.away_name.to_uppercase(), name_max, text_scale);
+    text::draw_text(
+        fb,
+        bx + unit * 4 + crest_size + unit * 2,
+        by + unit * 4,
+        &home,
+        Color::WHITE,
+        text_scale,
+    );
+    let away_w = text::text_width(&away, text_scale);
+    text::draw_text(
+        fb,
+        bx + board_w - unit * 4 - crest_size - unit * 2 - away_w,
+        by + unit * 4,
+        &away,
+        Color::WHITE,
+        text_scale,
+    );
+
+    // Separador y marcador grande.
+    let div_y = by + unit * 8;
+    fb.blend_rect(
+        bx + unit * 3,
+        div_y,
+        board_w - unit * 6,
+        1,
+        Color::WHITE,
+        0.16,
+    );
+    let score = format!("{} - {}", hud.home_score, hud.away_score);
+    let score_scale = unit.max(1);
+    let score_w = text::text_width(&score, score_scale);
+    text::draw_text(
+        fb,
+        bx + board_w / 2 - score_w / 2,
+        by + unit * 9,
+        &score,
+        Color::WHITE,
+        score_scale,
+    );
+
+    // ---- Reloj ----
+    let clock_w = unit * 30;
+    let clock_h = unit * 11;
+    let clock_x = (w - clock_w) / 2;
+    let clock_y = pad;
+    fb.fill_rounded_rect(
+        clock_x + 1,
+        clock_y + 2,
+        clock_w,
+        clock_h,
+        unit,
+        Color::rgb(4, 8, 12),
+    );
+    fb.fill_rounded_rect(
+        clock_x,
+        clock_y,
+        clock_w,
+        clock_h,
+        unit,
+        Color::rgb(16, 22, 30),
+    );
+    // Filo superior del reloj, para despegarlo del césped.
+    fb.blend_rect(
+        clock_x + unit,
+        clock_y + 1,
+        clock_w - unit * 2,
+        1,
+        Color::WHITE,
+        0.10,
+    );
+    let minute = format_match_minute(hud.clock_seconds, hud.half);
+    let minute_scale = (unit * 2 / 3).max(1);
+    let minute_w = text::text_width(&minute, minute_scale);
+    text::draw_text(
+        fb,
+        clock_x + (clock_w - minute_w) / 2,
+        clock_y + unit * 2,
+        &minute,
+        Color::WHITE,
+        minute_scale,
+    );
+
+    // Descuento anunciado: se muestra desde el último minuto de la mitad.
+    let (_, half_end) = half_bounds_minutes(hud.half);
+    let near_stoppage = hud.clock_seconds + 60 >= half_end * 60;
+    if hud.stoppage_seconds > 0 && near_stoppage {
+        let badge = format!("+{}", hud.stoppage_seconds.div_ceil(60));
+        let badge_w = text::text_width(&badge, text_scale);
+        text::draw_text(
+            fb,
+            clock_x + clock_w - badge_w - unit,
+            clock_y + unit * 3,
+            &badge,
+            Color::rgb(240, 210, 90),
+            text_scale,
+        );
+    }
+
+    // Barra de progreso de la mitad.
+    let bar_h = (unit / 2).max(1);
+    let bar_y = clock_y + clock_h - bar_h - unit;
+    let bar_w = (clock_w - unit * 4).max(1);
+    fb.fill_rect(
+        clock_x + unit * 2,
+        bar_y,
+        bar_w,
+        bar_h,
+        Color::rgb(40, 52, 66),
+    );
+    let progress = half_progress(hud.clock_seconds, hud.half);
+    fb.fill_rect(
+        clock_x + unit * 2,
+        bar_y,
+        (bar_w as f32 * progress) as i32,
+        bar_h,
+        hud.home_color.lerp(Color::WHITE, 0.35),
+    );
+
+    // ---- Radar ----
+    let radar_w = unit * 36;
+    let radar_h = (radar_w as f32 * PITCH_WIDTH / PITCH_LENGTH) as i32;
+    let radar_rect = (w - radar_w - pad, h - radar_h - pad, radar_w, radar_h);
+    draw_radar(fb, radar_rect, players, ball, hud.attack_direction);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn vp() -> (u32, u32) {
+        (1280, 720)
+    }
+
+    #[test]
+    fn center_of_pitch_projects_to_screen_center() {
+        let camera = Camera::broadcast(Vec2::new(PITCH_LENGTH * 0.5, PITCH_WIDTH * 0.5));
+        let p = camera
+            .project(Vec2::new(PITCH_LENGTH * 0.5, PITCH_WIDTH * 0.5), vp())
+            .expect("el centro debe ser visible");
+        assert!((p.x - 640.0).abs() < 1.0, "x = {}", p.x);
+        assert!((p.y - 360.0).abs() < 1.0, "y = {}", p.y);
+        assert!(p.depth > 0.0);
+        assert!(p.scale > 0.0);
+    }
+
+    #[test]
+    fn all_pitch_corners_are_in_front_of_broadcast_camera() {
+        let camera = Camera::broadcast(Vec2::new(PITCH_LENGTH * 0.5, PITCH_WIDTH * 0.5));
+        for corner in [
+            Vec2::new(0.0, 0.0),
+            Vec2::new(PITCH_LENGTH, 0.0),
+            Vec2::new(0.0, PITCH_WIDTH),
+            Vec2::new(PITCH_LENGTH, PITCH_WIDTH),
+        ] {
+            assert!(camera.project(corner, vp()).is_some(), "corner {corner:?}");
+        }
+    }
+
+    #[test]
+    fn scale_decreases_with_depth() {
+        let camera = Camera::broadcast(Vec2::new(PITCH_LENGTH * 0.5, PITCH_WIDTH * 0.5));
+        let near = camera
+            .project(Vec2::new(PITCH_LENGTH * 0.5, 0.0), vp())
+            .unwrap();
+        let far = camera
+            .project(Vec2::new(PITCH_LENGTH * 0.5, PITCH_WIDTH), vp())
+            .unwrap();
+        assert!(near.depth < far.depth);
+        assert!(near.scale > far.scale);
+    }
+
+    #[test]
+    fn points_behind_camera_are_rejected() {
+        let camera = Camera::new(
+            Vec3::new(0.0, 0.0, 0.0),
+            Vec3::new(0.0, -10.0, 0.0),
+            45f32.to_radians(),
+        );
+        assert!(camera.project(Vec2::new(0.0, 10.0), vp()).is_none());
+        assert!(camera.project(Vec2::new(0.0, -10.0), vp()).is_some());
+    }
+
+    #[test]
+    fn segment_is_clipped_against_near_plane() {
+        let camera = Camera::new(
+            Vec3::new(0.0, 0.0, 0.0),
+            Vec3::new(0.0, -10.0, 0.0),
+            45f32.to_radians(),
+        );
+        // Un extremo delante (y negativo) y otro detrás (y positivo).
+        let clipped = camera.project_segment(Vec2::new(-2.0, -10.0), Vec2::new(2.0, 10.0), vp());
+        assert!(clipped.is_some());
+        let ((x0, _), (x1, _)) = clipped.unwrap();
+        assert!(x0.is_finite() && x1.is_finite());
+        // Ambos extremos detrás: no hay nada que dibujar.
+        assert!(camera
+            .project_segment(Vec2::new(0.0, 5.0), Vec2::new(1.0, 8.0), vp())
+            .is_none());
+    }
+
+    #[test]
+    fn polygon_is_clipped_against_near_plane() {
+        let camera = Camera::new(
+            Vec3::new(0.0, 0.0, 0.0),
+            Vec3::new(0.0, -10.0, 0.0),
+            45f32.to_radians(),
+        );
+        let vp = (640u32, 480u32);
+        // Cuadrado que cruza la cámara: dos vértices delante y dos detrás.
+        let crossing = [
+            Vec3::new(-5.0, -10.0, 0.0),
+            Vec3::new(5.0, -10.0, 0.0),
+            Vec3::new(5.0, 5.0, 0.0),
+            Vec3::new(-5.0, 5.0, 0.0),
+        ];
+        let poly = camera
+            .project_polygon(&crossing, vp)
+            .expect("debe recortarse, no descartarse");
+        assert!(poly.len() >= 3);
+        for (x, y) in poly {
+            assert!(x.is_finite() && y.is_finite());
+        }
+        // Todo detrás de la cámara: no hay nada que dibujar.
+        assert!(camera
+            .project_polygon(
+                &[
+                    Vec3::new(-1.0, 5.0, 0.0),
+                    Vec3::new(1.0, 5.0, 0.0),
+                    Vec3::new(1.0, 8.0, 0.0),
+                ],
+                vp,
+            )
+            .is_none());
+        // Todo delante: se conservan los cuatro vértices.
+        let front = [
+            Vec3::new(-2.0, -10.0, 0.0),
+            Vec3::new(2.0, -10.0, 0.0),
+            Vec3::new(2.0, -6.0, 0.0),
+            Vec3::new(-2.0, -6.0, 0.0),
+        ];
+        assert_eq!(camera.project_polygon(&front, vp).unwrap().len(), 4);
+        // Polígono degenerado.
+        assert!(camera.project_polygon(&[Vec3::default(); 2], vp).is_none());
+    }
+
+    #[test]
+    fn close_camera_still_paints_grass() {
+        // Cámara pegada al césped (tiro libre): las franjas cruzan el plano
+        // cercano y antes se descartaban enteras.
+        let camera = Camera::new(
+            Vec3::new(12.0, 18.0, 7.0),
+            Vec3::new(0.0, 34.0, 1.4),
+            55f32.to_radians(),
+        );
+        let mut fb = Framebuffer::new(320, 180);
+        draw_pitch_field(&mut fb, &camera);
+        assert!(fb.pixels().contains(&Color::rgb(46, 132, 60).0));
+    }
+
+    #[test]
+    fn radar_maps_pitch_corners_inside_rect() {
+        let rect = (10, 20, 210, 136);
+        let center = radar_point(Vec2::new(PITCH_LENGTH * 0.5, PITCH_WIDTH * 0.5), rect);
+        assert!((center.0 - (rect.0 + rect.2 / 2)).abs() <= 1);
+        assert!((center.1 - (rect.1 + rect.3 / 2)).abs() <= 1);
+
+        let top_left = radar_point(Vec2::ZERO, rect);
+        let bottom_right = radar_point(Vec2::new(PITCH_LENGTH, PITCH_WIDTH), rect);
+        assert!(top_left.0 >= rect.0 && top_left.1 >= rect.1);
+        assert!(bottom_right.0 <= rect.0 + rect.2 && bottom_right.1 <= rect.1 + rect.3);
+        assert!(top_left.0 < bottom_right.0 && top_left.1 < bottom_right.1);
+
+        // Fuera de la cancha se recorta al borde.
+        assert_eq!(
+            radar_point(Vec2::new(-50.0, -50.0), rect),
+            radar_point(Vec2::ZERO, rect)
+        );
+    }
+
+    #[test]
+    fn clock_format_is_mm_ss() {
+        assert_eq!(format_clock(0), "00:00");
+        assert_eq!(format_clock(65), "01:05");
+        assert_eq!(format_clock(90 * 60 + 30), "90:30");
+    }
+
+    #[test]
+    fn contrast_picks_opposite_luminance() {
+        assert_eq!(contrast_color(Color::WHITE), Color::BLACK);
+        assert_eq!(contrast_color(Color::BLACK), Color::WHITE);
+    }
+
+    #[test]
+    fn markings_include_border_and_center() {
+        let lines = pitch_markings();
+        assert!(lines.len() >= 90, "segmentos: {}", lines.len());
+        assert!(lines
+            .iter()
+            .any(|(a, b)| *a == Vec2::new(0.0, 0.0) && *b == Vec2::new(PITCH_LENGTH, 0.0)));
+    }
+
+    #[test]
+    fn draw_pitch_paints_grass_and_lines() {
+        let mut fb = Framebuffer::new(640, 360);
+        let camera = Camera::broadcast(Vec2::new(PITCH_LENGTH * 0.5, PITCH_WIDTH * 0.5));
+        draw_pitch(&mut fb, &camera);
+        let line_color = Color::rgb(228, 240, 228);
+        let lines = fb.pixels().iter().filter(|p| **p == line_color.0).count();
+        assert!(lines > 100, "píxeles de línea: {lines}");
+        let grass = Color::rgb(46, 132, 60);
+        assert!(fb.pixels().contains(&grass.0));
+    }
+
+    #[test]
+    fn draw_players_and_ball() {
+        let mut fb = Framebuffer::new(640, 360);
+        let camera = Camera::broadcast(Vec2::new(PITCH_LENGTH * 0.5, PITCH_WIDTH * 0.5));
+        let players = [
+            PlayerSprite::new(Vec2::new(52.5, 34.0), 10, Color::RED),
+            PlayerSprite::new(Vec2::new(30.0, 20.0), 7, Color::BLUE),
+        ];
+        draw_players(&mut fb, &camera, &players);
+        // El balón va al lado de los jugadores: exactamente encima, la sombra
+        // suave del balón mezclaría los píxeles del torso y el test mediría
+        // colores exactos que ya no existen (no es un caso de uso real).
+        draw_ball(
+            &mut fb,
+            &camera,
+            &BallSprite::new(Vec2::new(60.0, 40.0), 0.5),
+        );
+        let reds = fb.pixels().iter().filter(|p| **p == Color::RED.0).count();
+        let blues = fb.pixels().iter().filter(|p| **p == Color::BLUE.0).count();
+        let whites = fb.pixels().iter().filter(|p| **p == Color::WHITE.0).count();
+        assert!(
+            reds > 0 && blues > 0 && whites > 0,
+            "r={reds} b={blues} w={whites}"
+        );
+    }
+
+    #[test]
+    fn draw_hud_paints_team_colors_and_radar_dots() {
+        let mut fb = Framebuffer::new(640, 360);
+        let mut hud = HudState::new("Boca", "River");
+        hud.home_score = 2;
+        hud.away_score = 1;
+        hud.clock_seconds = 67;
+        let dot_color = Color::rgb(1, 2, 3);
+        let players = [PlayerSprite::new(Vec2::new(20.0, 20.0), 9, dot_color)];
+        draw_hud(&mut fb, &hud, &players, Some(Vec2::new(80.0, 50.0)));
+        assert!(fb.pixels().contains(&hud.home_color.0));
+        assert!(fb.pixels().contains(&hud.away_color.0));
+        assert!(fb.pixels().contains(&dot_color.0));
+    }
+
+    #[test]
+    fn sprite_builders_are_bounded() {
+        let sprite = PlayerSprite::new(Vec2::ZERO, 9, Color::RED)
+            .with_facing(Vec2::ZERO)
+            .with_stride(5.0);
+        assert_eq!(sprite.facing, Vec2::new(0.0, 1.0));
+        assert!((sprite.stride - 1.0).abs() < 1e-5);
+    }
+
+    #[test]
+    fn lean_and_arm_raise_builders_are_bounded() {
+        // Valores fuera de rango: se acotan.
+        let sprite = PlayerSprite::new(Vec2::ZERO, 9, Color::RED)
+            .with_lean(4.0)
+            .with_arm_raise(2.0);
+        assert!((sprite.lean - 1.0).abs() < 1e-5);
+        assert!((sprite.arm_raise - 1.0).abs() < 1e-5);
+        assert!((sprite.with_lean(-4.0).lean + 1.0).abs() < 1e-5);
+
+        // Valores no finitos: caen a 0 en vez de propagar NaN.
+        let weird = PlayerSprite::new(Vec2::ZERO, 9, Color::RED)
+            .with_lean(f32::NAN)
+            .with_arm_raise(f32::INFINITY);
+        assert_eq!(weird.lean, 0.0);
+        assert_eq!(weird.arm_raise, 0.0);
+
+        // El default no cambia la figura existente.
+        let base = PlayerSprite::new(Vec2::ZERO, 9, Color::RED);
+        assert_eq!(base.lean, 0.0);
+        assert_eq!(base.arm_raise, 0.0);
+    }
+
+    #[test]
+    fn stride_changes_the_drawing() {
+        let camera = Camera::broadcast(Vec2::new(PITCH_LENGTH * 0.5, PITCH_WIDTH * 0.5));
+        let base = PlayerSprite::new(Vec2::new(52.5, 34.0), 10, Color::RED);
+        let mut plain = Framebuffer::new(320, 180);
+        let mut animated = Framebuffer::new(320, 180);
+        draw_players(&mut plain, &camera, &[base]);
+        draw_players(
+            &mut animated,
+            &camera,
+            &[base.with_stride(1.0).with_facing(Vec2::new(1.0, 0.0))],
+        );
+        assert_ne!(plain.pixels(), animated.pixels());
+    }
+
+    #[test]
+    fn goal_net_segments_stay_inside_goal_box() {
+        for (line_x, inward) in [(0.0f32, 1.0f32), (PITCH_LENGTH, -1.0)] {
+            let back_x = line_x - inward * GOAL_NET_DEPTH;
+            let (x_min, x_max) = if back_x < line_x {
+                (back_x, line_x)
+            } else {
+                (line_x, back_x)
+            };
+            let y0 = goal_y0();
+            let y1 = goal_y1();
+            let segments = goal_net_segments(line_x, inward);
+            assert!(segments.len() >= 40, "segmentos: {}", segments.len());
+            for (a, b) in segments {
+                for p in [a, b] {
+                    assert!(p.x >= x_min - 1e-3 && p.x <= x_max + 1e-3, "x = {}", p.x);
+                    assert!(p.y >= y0 - 1e-3 && p.y <= y1 + 1e-3, "y = {}", p.y);
+                    assert!(
+                        p.z >= -1e-3 && p.z <= GOAL_POST_HEIGHT + 1e-3,
+                        "z = {}",
+                        p.z
+                    );
+                }
+            }
+        }
+    }
+
+    /// Caja proyectada del arco: todos los vértices del volumen de la red.
+    fn goal_bbox(
+        camera: &Camera,
+        vp: (u32, u32),
+        line_x: f32,
+        inward: f32,
+    ) -> (f32, f32, f32, f32) {
+        let back_x = line_x - inward * GOAL_NET_DEPTH;
+        let mut min_x = f32::MAX;
+        let mut min_y = f32::MAX;
+        let mut max_x = f32::MIN;
+        let mut max_y = f32::MIN;
+        for x in [line_x, back_x] {
+            for y in [goal_y0(), goal_y1()] {
+                for z in [0.0, GOAL_POST_HEIGHT] {
+                    let p = camera
+                        .project_point(Vec3::new(x, y, z), vp)
+                        .expect("el arco debe quedar delante de la cámara");
+                    min_x = min_x.min(p.x);
+                    min_y = min_y.min(p.y);
+                    max_x = max_x.max(p.x);
+                    max_y = max_y.max(p.y);
+                }
+            }
+        }
+        (min_x, min_y, max_x, max_y)
+    }
+
+    #[test]
+    fn net_mesh_is_fine_enough_for_closeups() {
+        // Antes eran 47 segmentos: la malla se veía como una reja enorme.
+        let segments = goal_net_segments(0.0, 1.0);
+        assert!(segments.len() >= 70, "segmentos: {}", segments.len());
+    }
+
+    #[test]
+    fn goal_posts_grow_with_projected_scale() {
+        let vp = (640u32, 360u32);
+        let broadcast = Camera::broadcast(Vec2::new(PITCH_LENGTH * 0.5, PITCH_WIDTH * 0.5));
+        let close = Camera::set_piece(Vec2::new(11.0, PITCH_WIDTH * 0.5), SetPieceKind::Penalty);
+        let far_thickness = goal_post_thickness(&broadcast, vp, 0.0);
+        let close_thickness = goal_post_thickness(&close, vp, 0.0);
+        assert_eq!(far_thickness, 1);
+        assert!(
+            close_thickness > far_thickness,
+            "{close_thickness} vs {far_thickness}"
+        );
+        assert!(close_thickness <= 6);
+    }
+
+    #[test]
+    fn goal_nets_are_drawn_inside_the_goal_boxes() {
+        let vp = (640u32, 360u32);
+        let camera = Camera::broadcast(Vec2::new(PITCH_LENGTH * 0.5, PITCH_WIDTH * 0.5));
+        let mut fb = Framebuffer::new(vp.0 as usize, vp.1 as usize);
+        draw_pitch_field(&mut fb, &camera);
+
+        let left = goal_bbox(&camera, vp, 0.0, 1.0);
+        let right = goal_bbox(&camera, vp, PITCH_LENGTH, -1.0);
+        let margin = 2.0;
+        let inside = |b: (f32, f32, f32, f32), x: f32, y: f32| {
+            x >= b.0 - margin && x <= b.2 + margin && y >= b.1 - margin && y <= b.3 + margin
+        };
+
+        let mut net_pixels = 0;
+        for y in 0..fb.height() as i32 {
+            for x in 0..fb.width() as i32 {
+                if fb.get_pixel(x, y) == Some(GOAL_NET_COLOR) {
+                    net_pixels += 1;
+                    assert!(
+                        inside(left, x as f32, y as f32) || inside(right, x as f32, y as f32),
+                        "píxel de red fuera de la zona de los arcos: ({x}, {y})"
+                    );
+                }
+            }
+        }
+        assert!(net_pixels > 100, "píxeles de red: {net_pixels}");
+    }
+
+    #[test]
+    fn corner_flags_sit_on_the_four_corners() {
+        let flags = corner_flags();
+        let corners = [
+            Vec2::new(0.0, 0.0),
+            Vec2::new(PITCH_LENGTH, 0.0),
+            Vec2::new(0.0, PITCH_WIDTH),
+            Vec2::new(PITCH_LENGTH, PITCH_WIDTH),
+        ];
+        for (flag, corner) in flags.iter().zip(corners) {
+            assert_eq!(flag.base, Vec3::new(corner.x, corner.y, 0.0));
+            assert_eq!(flag.pole_top.x, corner.x);
+            assert_eq!(flag.pole_top.y, corner.y);
+            assert!((flag.pole_top.z - CORNER_FLAG_HEIGHT).abs() < 1e-5);
+            assert_eq!(flag.cloth[0], flag.pole_top);
+            // La tela cuelga por debajo de la punta del palo.
+            assert!(flag.cloth[1].z < flag.pole_top.z);
+            assert!(flag.cloth[2].z < flag.cloth[1].z);
+        }
+    }
+
+    #[test]
+    fn pitch_details_do_not_panic_on_tiny_framebuffers() {
+        let camera = Camera::broadcast(Vec2::new(PITCH_LENGTH * 0.5, PITCH_WIDTH * 0.5));
+        for (w, h) in [(1, 1), (2, 2), (3, 5), (8, 8), (33, 17), (320, 180)] {
+            let mut fb = Framebuffer::new(w, h);
+            draw_pitch_details(&mut fb, &camera);
+            assert_eq!(fb.width(), w.max(1));
+            assert_eq!(fb.height(), h.max(1));
+        }
+        // Cámara rara: no debe entrar en pánico aunque casi nada sea visible.
+        let odd = Camera::new(
+            Vec3::new(0.0, 0.0, 0.0),
+            Vec3::new(0.0, 10.0, 5.0),
+            45f32.to_radians(),
+        );
+        let mut fb = Framebuffer::new(64, 64);
+        draw_pitch_details(&mut fb, &odd);
+    }
+
+    #[test]
+    fn details_paint_flags_bench_and_referee() {
+        let camera = Camera::broadcast(Vec2::new(PITCH_LENGTH * 0.5, PITCH_WIDTH * 0.5));
+        let mut fb = Framebuffer::new(640, 360);
+        draw_pitch_details(&mut fb, &camera);
+        assert!(fb.pixels().contains(&CORNER_FLAG_POLE_COLOR.0));
+        assert!(fb.pixels().contains(&DUGOUT_BENCH.0));
+        assert!(fb.pixels().contains(&REFEREE_TRIM.0));
+    }
+
+    #[test]
+    fn wet_pitch_style_changes_pixels_and_tiny_framebuffers() {
+        let camera = Camera::broadcast(Vec2::new(PITCH_LENGTH * 0.5, PITCH_WIDTH * 0.5));
+        let mut dry = Framebuffer::new(320, 180);
+        let mut wet = Framebuffer::new(320, 180);
+        draw_pitch_field(&mut dry, &camera);
+        draw_pitch_field_styled(&mut wet, &camera, &SurfaceStyle::wet(1.0));
+        assert_ne!(
+            dry.pixels(),
+            wet.pixels(),
+            "la humedad debe cambiar la cancha"
+        );
+        // Mojado determinista.
+        let mut again = Framebuffer::new(320, 180);
+        draw_pitch_field_styled(&mut again, &camera, &SurfaceStyle::wet(1.0));
+        assert_eq!(wet.pixels(), again.pixels());
+        for (w, h) in [(1, 1), (2, 2), (3, 5), (8, 8)] {
+            let mut fb = Framebuffer::new(w, h);
+            draw_pitch_styled(&mut fb, &camera, &SurfaceStyle::wet(1.0));
+        }
+    }
+
+    #[test]
+    fn set_piece_cameras_frame_the_action() {
+        let vp = (1280u32, 720u32);
+        let focus = Vec2::new(30.0, 24.0);
+        for kind in SetPieceKind::ALL {
+            let camera = Camera::set_piece(focus, kind);
+            // El objetivo siempre queda en el centro de la pantalla.
+            let target = camera.target;
+            let p = camera
+                .project_point(target, vp)
+                .expect("el objetivo debe ser visible");
+            assert!((p.x - 640.0).abs() < 1.0, "{kind:?} x = {}", p.x);
+            assert!((p.y - 360.0).abs() < 1.0, "{kind:?} y = {}", p.y);
+            // El foco está en cuadro y más grande que en la transmisión.
+            assert!(camera.project(focus, vp).is_some(), "{kind:?}");
+            let broadcast = Camera::broadcast(focus).project(focus, vp).unwrap();
+            let close = camera.project(focus, vp).unwrap();
+            assert!(close.scale > broadcast.scale, "{kind:?} debería acercar");
+            assert!(!kind.label().is_empty());
+        }
+    }
+
+    #[test]
+    fn set_piece_blend_hits_both_ends() {
+        let focus = Vec2::new(80.0, 40.0);
+        let broadcast = Camera::broadcast(focus);
+        for kind in SetPieceKind::ALL {
+            assert_eq!(Camera::set_piece_blend(focus, kind, 0.0), broadcast);
+            assert_eq!(
+                Camera::set_piece_blend(focus, kind, 1.0),
+                Camera::set_piece(focus, kind)
+            );
+            // Un t no finito se trata como 0 y no rompe.
+            assert_eq!(Camera::set_piece_blend(focus, kind, f32::NAN), broadcast);
+        }
+        // Foco fuera de la cancha: se acota, sin pánico.
+        let _ = Camera::set_piece(Vec2::new(-500.0, 900.0), SetPieceKind::Corner);
+    }
+
+    #[test]
+    fn camera_zoom_and_lerp_are_bounded() {
+        let focus = Vec2::new(52.5, 34.0);
+        let base = Camera::broadcast(focus);
+        let vp = (640u32, 360u32);
+        let base_scale = base.project(focus, vp).unwrap().scale;
+        assert!(base.zoomed(2.0).project(focus, vp).unwrap().scale > base_scale);
+        assert!(base.zoomed(0.5).project(focus, vp).unwrap().scale < base_scale);
+        for factor in [f32::NAN, f32::INFINITY, -3.0, 1.0e9] {
+            let z = base.zoomed(factor);
+            assert!(z.fov_y >= 0.05 && z.fov_y <= 3.0);
+        }
+        assert_eq!(base.lerp(&base.zoomed(2.0), 0.0), base);
+        assert_eq!(base.lerp(&base.zoomed(2.0), 1.0), base.zoomed(2.0));
+        assert_eq!(base.lerp(&base.zoomed(2.0), f32::NAN), base);
+    }
+
+    #[test]
+    fn net_reaction_oscillates_and_decays() {
+        let rest = NetReaction::REST;
+        assert_eq!(rest.displacement(), 0.0);
+        assert!(rest.is_resting());
+        let hit = NetReaction::new(1.0, 0.1);
+        assert!(hit.displacement().abs() > 0.1);
+        // Se apaga con el tiempo.
+        assert!(NetReaction::new(1.0, 2.0).displacement().abs() < hit.displacement().abs());
+        // Clamp y valores no finitos.
+        assert_eq!(NetReaction::new(5.0, -3.0).impulse, 1.0);
+        assert_eq!(NetReaction::new(5.0, -3.0).age, 0.0);
+        assert_eq!(NetReaction::new(f32::NAN, f32::NAN).displacement(), 0.0);
+    }
+
+    #[test]
+    fn reacting_net_matches_base_at_rest_and_moves_on_goal() {
+        for (line_x, inward) in [(0.0f32, 1.0f32), (PITCH_LENGTH, -1.0)] {
+            let base = goal_net_segments(line_x, inward);
+            assert_eq!(
+                goal_net_segments_reacting(line_x, inward, NetReaction::REST),
+                base
+            );
+            let moved = goal_net_segments_reacting(line_x, inward, NetReaction::new(1.0, 0.1));
+            assert_eq!(moved.len(), base.len());
+            assert_ne!(moved, base, "el gol debe mover la malla");
+            assert_eq!(
+                moved,
+                goal_net_segments_reacting(line_x, inward, NetReaction::new(1.0, 0.1)),
+                "debe ser determinista"
+            );
+        }
+    }
+
+    #[test]
+    fn draw_goal_reacting_paints_and_handles_tiny_framebuffers() {
+        let camera = Camera::broadcast(Vec2::new(PITCH_LENGTH * 0.5, PITCH_WIDTH * 0.5));
+        let mut fb = Framebuffer::new(640, 360);
+        let reaction = NetReaction::new(1.0, 0.12);
+        draw_goal_reacting(&mut fb, &camera, 0.0, 1.0, Color::WHITE, 1, reaction);
+        assert!(fb.pixels().contains(&GOAL_NET_COLOR.shade(1.18).0));
+        for (w, h) in [(1, 1), (2, 2), (3, 5), (8, 8), (33, 17)] {
+            let mut fb = Framebuffer::new(w, h);
+            draw_goal_reacting(&mut fb, &camera, 0.0, 1.0, Color::WHITE, 1, reaction);
+            draw_goal_reacting(
+                &mut fb,
+                &camera,
+                PITCH_LENGTH,
+                -1.0,
+                Color::WHITE,
+                1,
+                NetReaction::new(f32::NAN, f32::INFINITY),
+            );
+        }
+    }
+
+    #[test]
+    fn match_minute_formats_stoppage() {
+        assert_eq!(format_match_minute(0, 1), "0'");
+        assert_eq!(format_match_minute(67 * 60, 2), "67'");
+        assert_eq!(format_match_minute(45 * 60, 1), "45'");
+        assert_eq!(format_match_minute(45 * 60 + 30, 1), "45+1'");
+        assert_eq!(format_match_minute(46 * 60 + 30, 1), "45+2'");
+        assert_eq!(format_match_minute(90 * 60 + 95, 2), "90+2'");
+        assert_eq!(format_match_minute(100 * 60, 3), "100'");
+        assert_eq!(format_match_minute(107 * 60, 3), "105+2'");
+        assert_eq!(half_bounds_minutes(2), (45, 90));
+        assert_eq!(half_bounds_minutes(9), (120, 120));
+        assert!((half_progress(45 * 60, 2) - 0.0).abs() < 1e-5);
+        assert!((half_progress(67 * 60 + 30, 2) - 0.5).abs() < 1e-3);
+        assert_eq!(half_progress(1_000_000, 2), 1.0);
+    }
+
+    #[test]
+    fn crest_and_oriented_radar_paint() {
+        let mut fb = Framebuffer::new(64, 64);
+        draw_crest(&mut fb, 10, 10, 16, Color::RED);
+        assert!(fb.pixels().contains(&Color::RED.0));
+        // Tamaño mínimo y fuera de pantalla: sin pánico.
+        draw_crest(&mut fb, -20, -20, 1, Color::BLUE);
+        draw_crest(&mut fb, 60, 60, 32, Color::GREEN);
+
+        let rect = (0, 0, 210, 136);
+        let near = radar_point_oriented(Vec2::new(52.5, 0.0), rect);
+        let far = radar_point_oriented(Vec2::new(52.5, PITCH_WIDTH), rect);
+        assert!(near.1 > far.1, "la banda cercana debe quedar abajo");
+        assert_eq!(near.0, far.0);
+
+        let players = [PlayerSprite::new(Vec2::new(30.0, 20.0), 8, Color::RED)
+            .with_facing(Vec2::new(1.0, 0.0))];
+        let mut radar = Framebuffer::new(240, 160);
+        draw_radar(
+            &mut radar,
+            (0, 0, 220, 140),
+            &players,
+            Some(Vec2::new(80.0, 50.0)),
+            -1,
+        );
+        assert!(radar.pixels().contains(&Color::RED.0));
+        assert!(radar.pixels().contains(&Color::WHITE.0));
+    }
+
+    #[test]
+    fn hud_handles_tiny_framebuffers_and_all_halves() {
+        let players = [PlayerSprite::new(Vec2::new(20.0, 20.0), 9, Color::BLUE)];
+        for (w, h) in [(1, 1), (2, 2), (3, 5), (8, 8), (33, 17), (320, 180)] {
+            for half in 1..=4u8 {
+                let mut hud = HudState::new("Local", "Visitante");
+                hud.half = half;
+                hud.clock_seconds = 46 * 60;
+                hud.stoppage_seconds = 180;
+                hud.attack_direction = -1;
+                let mut fb = Framebuffer::new(w, h);
+                draw_hud(&mut fb, &hud, &players, Some(Vec2::new(10.0, 10.0)));
+            }
+        }
+    }
+}

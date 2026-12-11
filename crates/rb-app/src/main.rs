@@ -1,0 +1,15 @@
+//! Punto de entrada del juego.
+
+mod cli;
+mod console;
+mod window_ui;
+
+fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let stdin = std::io::stdin();
+    let mut input = stdin.lock();
+    let stdout = std::io::stdout();
+    let mut output = stdout.lock();
+    let code = cli::run(&args, &mut input, &mut output);
+    std::process::exit(code);
+}

@@ -1,0 +1,14 @@
+[package]
+name = "rb-render"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+rb-core.workspace = true
+
+# Dependencias GPU (crates.io; offline se resuelven desde vendor_v2/)
+wgpu.workspace = true
+winit.workspace = true
+glam.workspace = true
+pollster = "0.4"

@@ -1,0 +1,622 @@
+//! Contratos, salarios, lesiones y sanciones de los modos carrera.
+//!
+//! Estas estructuras viven en `rb-ui` (no en `rb-data`) a propósito: el modelo
+//! del mundo guarda planteles y presupuesto, pero el contrato de un jugador es
+//! estado de la carrera. Así el editor del mundo no se contamina con años
+//! restantes ni sueldos.
+//!
+//! Convenciones:
+//!
+//! - Un [`Contract`] guarda años restantes (1..=[`CONTRACT_MAX_YEARS`]) y sueldo
+//!   por temporada. El sueldo se descuenta del presupuesto al cerrar la
+//!   temporada (en la carrera de técnico).
+//! - [`SquadStatus`] acumula amarillas, sanciones y lesiones. Las lesiones de
+//!   largo plazo son las de 3+ partidos.
+//! - Todo se puede serializar a JSON legible para guardar la carrera.
+
+use std::collections::BTreeMap;
+
+use rb_core::json::Json;
+use rb_core::rng::Rng;
+use rb_data::{Player, PlayerId};
+
+/// Años máximos de un contrato.
+pub const CONTRACT_MAX_YEARS: u8 = 5;
+/// Amarillas que disparan una fecha de sanción.
+pub const YELLOW_SUSPENSION_THRESHOLD: u8 = 5;
+/// Partidos de sanción por roja directa si las reglas no dicen otra cosa.
+pub const DEFAULT_RED_SUSPENSION: u8 = 1;
+/// Partidos mínimos de una lesión de largo plazo.
+pub const LONG_TERM_INJURY: u8 = 3;
+
+// ---------------------------------------------------------------------------
+// Contratos
+// ---------------------------------------------------------------------------
+
+/// Contrato de un jugador con el club de la carrera.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Contract {
+    pub years: u8,
+    pub wage: u32,
+}
+
+impl Contract {
+    pub fn new(years: u8, wage: u32) -> Self {
+        Self {
+            years: years.clamp(1, CONTRACT_MAX_YEARS),
+            wage: wage.max(1),
+        }
+    }
+
+    /// ¿Vence al final de la temporada?
+    pub fn is_expiring(&self) -> bool {
+        self.years <= 1
+    }
+
+    pub fn label(&self) -> String {
+        format!(
+            "{} año{} restante{} · sueldo {}",
+            self.years,
+            if self.years == 1 { "" } else { "s" },
+            if self.years == 1 { "" } else { "s" },
+            self.wage
+        )
+    }
+
+    fn to_json(self) -> Json {
+        Json::Obj(vec![
+            ("years".into(), Json::Num(self.years as f64)),
+            ("wage".into(), Json::Num(self.wage as f64)),
+        ])
+    }
+
+    fn from_json(j: &Json) -> Result<Self, String> {
+        Ok(Self {
+            years: ju8_of(j, "years")?.clamp(1, CONTRACT_MAX_YEARS),
+            wage: ju32_of(j, "wage")?.max(1),
+        })
+    }
+}
+
+/// Libro de contratos del plantel.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ContractBook {
+    entries: BTreeMap<PlayerId, Contract>,
+}
+
+impl ContractBook {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn get(&self, player: PlayerId) -> Option<Contract> {
+        self.entries.get(&player).copied()
+    }
+
+    pub fn set(&mut self, player: PlayerId, contract: Contract) {
+        self.entries.insert(player, contract);
+    }
+
+    pub fn remove(&mut self, player: PlayerId) -> Option<Contract> {
+        self.entries.remove(&player)
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = (PlayerId, Contract)> + '_ {
+        self.entries
+            .iter()
+            .map(|(player, contract)| (*player, *contract))
+    }
+
+    /// Sueldo total del plantel por temporada.
+    pub fn wage_bill(&self) -> u32 {
+        self.entries.values().map(|contract| contract.wage).sum()
+    }
+
+    /// Años restantes del jugador (0 si no tiene contrato registrado).
+    pub fn years_left(&self, player: PlayerId) -> u8 {
+        self.get(player).map(|contract| contract.years).unwrap_or(0)
+    }
+
+    /// Pasa una temporada: baja un año a todos y devuelve los que quedaron
+    /// libres (los que hay que renovar o dejar ir).
+    pub fn tick_season(&mut self) -> Vec<PlayerId> {
+        let mut expired = Vec::new();
+        for (player, contract) in self.entries.iter_mut() {
+            contract.years = contract.years.saturating_sub(1);
+            if contract.years == 0 {
+                expired.push(*player);
+            }
+        }
+        for player in &expired {
+            self.entries.remove(player);
+        }
+        expired
+    }
+
+    /// Solo los contratos de jugadores que siguen en el plantel.
+    pub fn retain_players(&mut self, squad: &[PlayerId]) {
+        self.entries.retain(|player, _| squad.contains(player));
+    }
+
+    pub fn to_json(&self) -> Json {
+        Json::Obj(
+            self.entries
+                .iter()
+                .map(|(player, contract)| (player.0.to_string(), contract.to_json()))
+                .collect(),
+        )
+    }
+
+    pub fn from_json(j: &Json) -> Result<Self, String> {
+        let Json::Obj(fields) = j else {
+            return Err("los contratos no son un objeto".into());
+        };
+        let mut book = Self::new();
+        for (key, value) in fields {
+            let player: u32 = key
+                .parse()
+                .map_err(|_| format!("id de jugador inválido en contratos: {key}"))?;
+            book.set(PlayerId(player), Contract::from_json(value)?);
+        }
+        Ok(book)
+    }
+}
+
+/// Sueldo base de un jugador según nivel y edad (sin azar).
+pub fn player_wage(player: &Player) -> u32 {
+    let overall = player.overall() as u32;
+    let age_factor: u32 = match player.age {
+        0..=21 => 80,
+        22..=27 => 100,
+        28..=31 => 115,
+        _ => 90,
+    };
+    ((overall * overall / 10) * age_factor / 100).max(30)
+}
+
+/// Sueldo propuesto al renovar: sube con los años firmados y con el nivel.
+pub fn renewal_wage(player: &Player, years: u8) -> u32 {
+    let years = years.clamp(1, CONTRACT_MAX_YEARS) as u32;
+    player_wage(player).saturating_mul(100 + years * 4) / 100
+}
+
+// ---------------------------------------------------------------------------
+// Lesiones
+// ---------------------------------------------------------------------------
+
+/// Tipo de lesión. El orden es de menor a mayor gravedad.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Default)]
+pub enum InjuryKind {
+    #[default]
+    Knock,
+    Muscle,
+    Ligament,
+    Fracture,
+}
+
+impl InjuryKind {
+    pub fn label(self) -> &'static str {
+        match self {
+            InjuryKind::Knock => "golpe",
+            InjuryKind::Muscle => "desgarro",
+            InjuryKind::Ligament => "ligamentos",
+            InjuryKind::Fracture => "fractura",
+        }
+    }
+}
+
+/// Lesión con partidos estimados de recuperación.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Injury {
+    pub kind: InjuryKind,
+    pub matches_out: u8,
+}
+
+impl Injury {
+    /// ¿Es de largo plazo? (3 partidos o más)
+    pub fn is_long_term(&self) -> bool {
+        self.matches_out >= LONG_TERM_INJURY
+    }
+
+    pub fn label(&self) -> String {
+        format!(
+            "{} · {} partido{}{}",
+            self.kind.label(),
+            self.matches_out,
+            if self.matches_out == 1 { "" } else { "s" },
+            if self.is_long_term() {
+                " (largo plazo)"
+            } else {
+                ""
+            }
+        )
+    }
+
+    /// Lesión determinista: la mayoría son leves y las graves son raras.
+    pub fn roll(rng: &mut Rng, risk: f32) -> Option<Self> {
+        if !rng.chance(risk.clamp(0.0, 1.0)) {
+            return None;
+        }
+        let roll = rng.next_f32();
+        let (kind, matches_out) = if roll < 0.55 {
+            (InjuryKind::Knock, rng.range_u32(1, 2) as u8)
+        } else if roll < 0.85 {
+            (InjuryKind::Muscle, rng.range_u32(2, 4) as u8)
+        } else if roll < 0.96 {
+            (InjuryKind::Ligament, rng.range_u32(4, 8) as u8)
+        } else {
+            (InjuryKind::Fracture, rng.range_u32(8, 14) as u8)
+        };
+        Some(Self { kind, matches_out })
+    }
+
+    pub fn to_json(self) -> Json {
+        Json::Obj(vec![
+            ("kind".into(), Json::Str(self.kind.label().into())),
+            ("matches_out".into(), Json::Num(self.matches_out as f64)),
+        ])
+    }
+
+    pub fn from_json(j: &Json) -> Result<Self, String> {
+        let raw = jstr_of(j, "kind")?;
+        let kind = [
+            InjuryKind::Knock,
+            InjuryKind::Muscle,
+            InjuryKind::Ligament,
+            InjuryKind::Fracture,
+        ]
+        .into_iter()
+        .find(|kind| kind.label() == raw)
+        .ok_or_else(|| format!("lesión desconocida '{raw}'"))?;
+        Ok(Self {
+            kind,
+            matches_out: ju8_of(j, "matches_out")?,
+        })
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Disponibilidad del plantel
+// ---------------------------------------------------------------------------
+
+/// Estado de disponibilidad del plantel: lesiones, sanciones y amarillas.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct SquadStatus {
+    pub injuries: BTreeMap<PlayerId, Injury>,
+    pub suspensions: BTreeMap<PlayerId, u8>,
+    pub yellows: BTreeMap<PlayerId, u8>,
+}
+
+impl SquadStatus {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn injury(&self, player: PlayerId) -> Option<Injury> {
+        self.injuries.get(&player).copied()
+    }
+
+    pub fn suspension(&self, player: PlayerId) -> Option<u8> {
+        self.suspensions
+            .get(&player)
+            .copied()
+            .filter(|left| *left > 0)
+    }
+
+    pub fn is_available(&self, player: PlayerId) -> bool {
+        self.injury(player).is_none() && self.suspension(player).is_none()
+    }
+
+    /// Jugadores del plantel que pueden jugar.
+    pub fn available_count(&self, squad: &[PlayerId]) -> usize {
+        squad
+            .iter()
+            .filter(|player| self.is_available(**player))
+            .count()
+    }
+
+    /// Jugadores no disponibles, con su motivo.
+    pub fn unavailable(&self, squad: &[PlayerId]) -> Vec<(PlayerId, String)> {
+        let mut out = Vec::new();
+        for player in squad {
+            if let Some(injury) = self.injury(*player) {
+                out.push((*player, format!("lesión: {}", injury.label())));
+            } else if let Some(left) = self.suspension(*player) {
+                out.push((*player, format!("sanción: {left} partido(s)")));
+            }
+        }
+        out
+    }
+
+    /// Suma una amarilla. Devuelve la sanción si llegó al umbral.
+    pub fn book_yellow(&mut self, player: PlayerId) -> Option<u8> {
+        let count = self.yellows.entry(player).or_insert(0);
+        *count += 1;
+        if *count >= YELLOW_SUSPENSION_THRESHOLD {
+            *count = 0;
+            self.suspend(player, 1);
+            Some(1)
+        } else {
+            None
+        }
+    }
+
+    /// Aplica una sanción (roja o acumulación) y devuelve los partidos.
+    pub fn book_red(&mut self, player: PlayerId, matches: u8) -> u8 {
+        let matches = matches.max(1);
+        self.yellows.insert(player, 0);
+        self.suspend(player, matches);
+        matches
+    }
+
+    fn suspend(&mut self, player: PlayerId, matches: u8) {
+        let left = self.suspensions.entry(player).or_insert(0);
+        *left = (*left).max(matches);
+    }
+
+    /// Pasa un partido: descuenta sanciones y recuperaciones.
+    pub fn tick_match(&mut self) {
+        for left in self.suspensions.values_mut() {
+            *left = left.saturating_sub(1);
+        }
+        self.suspensions.retain(|_, left| *left > 0);
+        for injury in self.injuries.values_mut() {
+            injury.matches_out = injury.matches_out.saturating_sub(1);
+        }
+        self.injuries.retain(|_, injury| injury.matches_out > 0);
+    }
+
+    /// Fin de temporada: se curan las lesiones y se limpian las sanciones.
+    pub fn clear_season(&mut self) {
+        self.injuries.clear();
+        self.suspensions.clear();
+        self.yellows.clear();
+    }
+
+    /// Solo jugadores que siguen en el plantel.
+    pub fn retain_players(&mut self, squad: &[PlayerId]) {
+        self.injuries.retain(|player, _| squad.contains(player));
+        self.suspensions.retain(|player, _| squad.contains(player));
+        self.yellows.retain(|player, _| squad.contains(player));
+    }
+
+    pub fn to_json(&self) -> Json {
+        Json::Obj(vec![
+            (
+                "injuries".into(),
+                map_to_json(&self.injuries, |injury| injury.to_json()),
+            ),
+            (
+                "suspensions".into(),
+                Json::Obj(
+                    self.suspensions
+                        .iter()
+                        .map(|(player, left)| (player.0.to_string(), Json::Num(*left as f64)))
+                        .collect(),
+                ),
+            ),
+            (
+                "yellows".into(),
+                Json::Obj(
+                    self.yellows
+                        .iter()
+                        .map(|(player, count)| (player.0.to_string(), Json::Num(*count as f64)))
+                        .collect(),
+                ),
+            ),
+        ])
+    }
+
+    pub fn from_json(j: &Json) -> Result<Self, String> {
+        let mut status = Self::new();
+        if let Some(entries) = j.get("injuries").and_then(|value| value.as_obj()) {
+            for (key, value) in entries {
+                let player: u32 = key.parse().map_err(|_| format!("id inválido: {key}"))?;
+                status
+                    .injuries
+                    .insert(PlayerId(player), Injury::from_json(value)?);
+            }
+        }
+        if let Some(entries) = j.get("suspensions").and_then(|value| value.as_obj()) {
+            for (key, value) in entries {
+                let player: u32 = key.parse().map_err(|_| format!("id inválido: {key}"))?;
+                status
+                    .suspensions
+                    .insert(PlayerId(player), value.as_f64().unwrap_or(0.0) as u8);
+            }
+        }
+        if let Some(entries) = j.get("yellows").and_then(|value| value.as_obj()) {
+            for (key, value) in entries {
+                let player: u32 = key.parse().map_err(|_| format!("id inválido: {key}"))?;
+                status
+                    .yellows
+                    .insert(PlayerId(player), value.as_f64().unwrap_or(0.0) as u8);
+            }
+        }
+        Ok(status)
+    }
+}
+
+/// Castigo en goles por no tener 11 jugadores disponibles.
+///
+/// Decisión: cada dos jugadores faltantes quitan un gol (máximo 3). Con 11 o
+/// más disponibles no hay castigo. Se aplica al marcador simulado del equipo de
+/// la carrera, porque `quick_simulate` juega con el plantel completo.
+pub fn availability_penalty(available: usize) -> u8 {
+    let missing = 11usize.saturating_sub(available);
+    ((missing / 2) as u8).min(3)
+}
+
+// ---------------------------------------------------------------------------
+// JSON helpers
+// ---------------------------------------------------------------------------
+
+fn jstr_of(j: &Json, key: &str) -> Result<String, String> {
+    j.get(key)
+        .and_then(|value| value.as_str())
+        .map(|value| value.to_string())
+        .ok_or_else(|| format!("'{key}' no es texto"))
+}
+
+fn ju8_of(j: &Json, key: &str) -> Result<u8, String> {
+    Ok(ju32_of(j, key)? as u8)
+}
+
+fn ju32_of(j: &Json, key: &str) -> Result<u32, String> {
+    j.get(key)
+        .and_then(|value| value.as_f64())
+        .map(|value| value as u32)
+        .ok_or_else(|| format!("'{key}' no es número"))
+}
+
+fn map_to_json<T>(map: &BTreeMap<PlayerId, T>, value: impl Fn(&T) -> Json) -> Json {
+    Json::Obj(
+        map.iter()
+            .map(|(player, item)| (player.0.to_string(), value(item)))
+            .collect(),
+    )
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rb_data::World;
+
+    fn sample_player() -> Player {
+        World::sample().players.values().next().unwrap().clone()
+    }
+
+    #[test]
+    fn contract_book_tracks_wages_and_expirations() {
+        let mut book = ContractBook::new();
+        assert!(book.is_empty());
+        book.set(PlayerId(1), Contract::new(2, 100));
+        book.set(PlayerId(2), Contract::new(1, 250));
+        assert_eq!(book.wage_bill(), 350);
+        assert_eq!(book.years_left(PlayerId(1)), 2);
+        assert!(book.get(PlayerId(2)).unwrap().is_expiring());
+
+        let expired = book.tick_season();
+        assert_eq!(expired, vec![PlayerId(2)]);
+        assert_eq!(book.len(), 1);
+        assert_eq!(book.years_left(PlayerId(1)), 1);
+        assert_eq!(book.tick_season(), vec![PlayerId(1)]);
+        assert!(book.is_empty());
+    }
+
+    #[test]
+    fn contracts_json_roundtrip() {
+        let mut book = ContractBook::new();
+        book.set(PlayerId(7), Contract::new(3, 420));
+        let parsed = rb_core::json::parse(&book.to_json().to_string_compact()).unwrap();
+        assert_eq!(ContractBook::from_json(&parsed).unwrap(), book);
+        assert!(ContractBook::from_json(&Json::Null).is_err());
+    }
+
+    #[test]
+    fn wages_rise_with_overall_and_renewal_years() {
+        let player = sample_player();
+        assert!(player_wage(&player) >= 30);
+        assert!(renewal_wage(&player, 5) > renewal_wage(&player, 1));
+        assert_eq!(Contract::new(0, 0).years, 1);
+        assert_eq!(Contract::new(9, 0).wage, 1);
+    }
+
+    #[test]
+    fn yellow_accumulation_and_red_trigger_suspensions() {
+        let mut status = SquadStatus::new();
+        let player = PlayerId(1);
+        for _ in 0..YELLOW_SUSPENSION_THRESHOLD - 1 {
+            assert_eq!(status.book_yellow(player), None);
+        }
+        assert_eq!(status.book_yellow(player), Some(1));
+        assert_eq!(status.suspension(player), Some(1));
+        assert!(!status.is_available(player));
+
+        status.tick_match();
+        assert!(status.is_available(player));
+
+        assert_eq!(status.book_red(player, 2), 2);
+        assert_eq!(status.suspension(player), Some(2));
+        status.tick_match();
+        assert_eq!(status.suspension(player), Some(1));
+        status.tick_match();
+        assert!(status.is_available(player));
+    }
+
+    #[test]
+    fn injuries_heal_and_long_term_ones_are_flagged() {
+        let mut rng = Rng::new(7);
+        let mut long_term = 0;
+        let mut total = 0;
+        for _ in 0..500 {
+            if let Some(injury) = Injury::roll(&mut rng, 0.5) {
+                total += 1;
+                if injury.is_long_term() {
+                    long_term += 1;
+                }
+                assert!(injury.matches_out >= 1);
+                assert!(!injury.label().is_empty());
+            }
+        }
+        assert!(total > 0);
+        assert!(long_term > 0);
+        assert!(long_term < total, "las lesiones largas deben ser minoría");
+
+        let mut status = SquadStatus::new();
+        status.injuries.insert(
+            PlayerId(3),
+            Injury {
+                kind: InjuryKind::Fracture,
+                matches_out: 2,
+            },
+        );
+        assert!(!status.is_available(PlayerId(3)));
+        status.tick_match();
+        status.tick_match();
+        assert!(status.is_available(PlayerId(3)));
+    }
+
+    #[test]
+    fn availability_penalty_grows_when_squad_is_short() {
+        assert_eq!(availability_penalty(11), 0);
+        assert_eq!(availability_penalty(20), 0);
+        assert_eq!(availability_penalty(10), 0);
+        assert_eq!(availability_penalty(9), 1);
+        assert_eq!(availability_penalty(5), 3);
+        assert_eq!(availability_penalty(0), 3);
+    }
+
+    #[test]
+    fn status_json_roundtrip_and_clear() {
+        let mut status = SquadStatus::new();
+        status.injuries.insert(
+            PlayerId(1),
+            Injury {
+                kind: InjuryKind::Muscle,
+                matches_out: 4,
+            },
+        );
+        status.suspensions.insert(PlayerId(2), 2);
+        status.yellows.insert(PlayerId(2), 3);
+        let parsed = rb_core::json::parse(&status.to_json().to_string_compact()).unwrap();
+        assert_eq!(SquadStatus::from_json(&parsed).unwrap(), status);
+        let mut cleared = status.clone();
+        cleared.clear_season();
+        assert!(cleared.injuries.is_empty());
+        assert!(cleared.suspensions.is_empty());
+        assert!(cleared.yellows.is_empty());
+    }
+}

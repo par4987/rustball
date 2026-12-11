@@ -1,0 +1,17 @@
+# Artefactos de build
+/target/
+
+# Dependencias vendorizadas para compilar offline (no van al repo público:
+# los usuarios usan crates.io). La config de source replacement es local.
+/vendor_v2/
+/.cargo/
+
+# Datos derivados de PES 2017 o de partidas locales: nunca se publican.
+/saves/
+/snapshots/
+/capturas/
+*.bmp
+
+# Archivos temporales de herramientas
+*.tmp
+*.log

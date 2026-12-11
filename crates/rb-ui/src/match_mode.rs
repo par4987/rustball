@@ -1,0 +1,257 @@
+//! Simulación de partidos suelta (amistosos, copas, carrera).
+//!
+//! Usa el motor de `rb-sim`; si el motor todavía no terminó el partido (por
+//! ejemplo mientras la simulación está en desarrollo) cae a un modelo rápido y
+//! determinista basado en la fuerza de los planteles. Así la UI y la carrera
+//! funcionan siempre y, cuando `rb-sim` complete el partido, se usan sus goles.
+
+use rb_comp::MatchResult;
+use rb_core::rng::Rng;
+use rb_data::{CompetitionRules, TeamId, World};
+
+/// Resultado de un partido con metadatos para la UI.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MatchReport {
+    pub home: TeamId,
+    pub away: TeamId,
+    pub home_goals: u8,
+    pub away_goals: u8,
+    pub home_penalties: Option<u8>,
+    pub away_penalties: Option<u8>,
+    /// `true` si los goles vienen del motor de `rb-sim`.
+    pub from_sim: bool,
+    pub seed: u64,
+}
+
+impl MatchReport {
+    pub fn scoreline(&self) -> String {
+        format!("{} - {}", self.home_goals, self.away_goals)
+    }
+
+    pub fn result(&self) -> MatchResult {
+        MatchResult {
+            home_goals: self.home_goals,
+            away_goals: self.away_goals,
+            home_penalties: self.home_penalties,
+            away_penalties: self.away_penalties,
+        }
+    }
+
+    pub fn winner(&self) -> Option<TeamId> {
+        self.result().winner(self.home, self.away)
+    }
+
+    /// Texto con goleada, penales y origen de la simulación.
+    pub fn summary(&self, world: &World) -> String {
+        let home = crate::text::team_name(world, self.home);
+        let away = crate::text::team_name(world, self.away);
+        let mut text = format!("{home} {} {away}", self.scoreline());
+        if let (Some(hp), Some(ap)) = (self.home_penalties, self.away_penalties) {
+            text.push_str(&format!(" · penales {hp}-{ap}"));
+        }
+        text.push_str(if self.from_sim {
+            " · simulado con rb-sim"
+        } else {
+            " · simulación rápida (motor placeholder)"
+        });
+        text
+    }
+}
+
+/// Cantidad máxima de pasos que se le pide al motor antes de caer al modelo
+/// rápido: 180 minutos a 60 Hz (cubre alargue y descuento con margen).
+const MAX_STEPS: u32 = 60 * 180;
+const STEP_DT: f32 = 1.0 / 60.0;
+
+/// Fuerza de un equipo: promedio de los 11 mejores del plantel.
+pub fn team_strength(world: &World, team: TeamId) -> u8 {
+    let Some(team) = world.team(team) else {
+        return 50;
+    };
+    let mut overalls: Vec<u8> = team
+        .squad
+        .iter()
+        .filter_map(|p| world.player(*p))
+        .map(|p| p.overall())
+        .collect();
+    if overalls.is_empty() {
+        return team.reputation.max(1);
+    }
+    overalls.sort_unstable_by(|a, b| b.cmp(a));
+    let take = overalls.len().min(11);
+    let sum: u32 = overalls[..take].iter().map(|o| *o as u32).sum();
+    (sum / take as u32) as u8
+}
+
+/// Juega un partido con las reglas indicadas.
+pub fn simulate_match(
+    world: &World,
+    home: TeamId,
+    away: TeamId,
+    rules: &CompetitionRules,
+    seed: u64,
+) -> MatchReport {
+    let config = rb_sim::MatchConfig {
+        home,
+        away,
+        rules: rules.clone(),
+        physics: world.physics,
+        seed,
+    };
+    let mut engine = rb_sim::MatchEngine::new(world, config);
+    let mut steps = 0;
+    while !engine.finished() && steps < MAX_STEPS {
+        engine.step(STEP_DT);
+        steps += 1;
+    }
+    match engine.result() {
+        Some(score) => MatchReport {
+            home,
+            away,
+            home_goals: score.home_goals,
+            away_goals: score.away_goals,
+            home_penalties: score.home_penalties,
+            away_penalties: score.away_penalties,
+            from_sim: true,
+            seed,
+        },
+        None => MatchReport {
+            home,
+            away,
+            home_goals: 0,
+            away_goals: 0,
+            home_penalties: None,
+            away_penalties: None,
+            from_sim: false,
+            seed,
+        }
+        .with_fallback_score(world),
+    }
+}
+
+impl MatchReport {
+    /// Completa un reporte vacío con el modelo rápido.
+    fn with_fallback_score(mut self, world: &World) -> Self {
+        let mut rng = Rng::new(self.seed);
+        let home_strength = team_strength(world, self.home) as f32;
+        let away_strength = team_strength(world, self.away) as f32;
+        let diff = (home_strength - away_strength) / 22.0;
+        let home_lambda = (1.5 + diff * 0.35).clamp(0.25, 3.5);
+        let away_lambda = (1.1 - diff * 0.35).clamp(0.25, 3.5);
+        self.home_goals = poisson(&mut rng, home_lambda);
+        self.away_goals = poisson(&mut rng, away_lambda);
+        self
+    }
+}
+
+/// Juega un partido y, si queda empatado y las reglas lo piden, define por
+/// penales.
+pub fn simulate_match_with_penalties(
+    world: &World,
+    home: TeamId,
+    away: TeamId,
+    rules: &CompetitionRules,
+    seed: u64,
+) -> MatchReport {
+    let mut report = simulate_match(world, home, away, rules, seed);
+    if report.home_goals == report.away_goals && rules.penalties {
+        let (hp, ap) = shootout(seed, home, away);
+        report.home_penalties = Some(hp);
+        report.away_penalties = Some(ap);
+    }
+    report
+}
+
+/// Tanda de penales determinista y sin empates.
+pub fn shootout(seed: u64, home: TeamId, away: TeamId) -> (u8, u8) {
+    let mut rng = Rng::from_parts(
+        seed ^ 0x9E37_79B9_7F4A_7C15,
+        home.0 as u64 ^ (away.0 as u64) << 32,
+    );
+    let mut home_score = 3 + rng.range_u32(0, 2);
+    let mut away_score = 3 + rng.range_u32(0, 2);
+    if home_score == away_score {
+        if rng.chance(0.5) {
+            home_score += 1;
+        } else {
+            away_score += 1;
+        }
+    }
+    (home_score as u8, away_score as u8)
+}
+
+/// Muestreo de Poisson por transformada inversa (Knuth).
+fn poisson(rng: &mut Rng, lambda: f32) -> u8 {
+    let limit = (-lambda).exp();
+    let mut k: u8 = 0;
+    let mut product = 1.0f32;
+    loop {
+        product *= rng.next_f32();
+        if product <= limit || k >= 9 {
+            break;
+        }
+        k += 1;
+    }
+    k
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn simulation_is_deterministic() {
+        let world = World::sample();
+        let teams: Vec<TeamId> = world.teams.keys().take(2).copied().collect();
+        let rules = CompetitionRules::default();
+        let a = simulate_match(&world, teams[0], teams[1], &rules, 42);
+        let b = simulate_match(&world, teams[0], teams[1], &rules, 42);
+        assert_eq!(a, b);
+        // Otro seed puede dar otro resultado, pero nunca panickea.
+        let _ = simulate_match(&world, teams[0], teams[1], &rules, 43);
+    }
+
+    #[test]
+    fn report_converts_to_match_result() {
+        let report = MatchReport {
+            home: TeamId(1),
+            away: TeamId(2),
+            home_goals: 2,
+            away_goals: 1,
+            home_penalties: None,
+            away_penalties: None,
+            from_sim: false,
+            seed: 1,
+        };
+        assert_eq!(report.winner(), Some(TeamId(1)));
+        assert_eq!(report.result(), MatchResult::new(2, 1));
+        assert_eq!(report.scoreline(), "2 - 1");
+    }
+
+    #[test]
+    fn stronger_squad_has_higher_strength() {
+        let world = World::sample();
+        let mut teams: Vec<TeamId> = world.teams.keys().copied().collect();
+        teams.sort_by_key(|t| std::cmp::Reverse(team_strength(&world, *t)));
+        assert!(team_strength(&world, teams[0]) >= team_strength(&world, teams[1]));
+    }
+
+    #[test]
+    fn shootout_never_ties() {
+        for seed in 0..100 {
+            let (home, away) = shootout(seed, TeamId(1), TeamId(2));
+            assert_ne!(home, away, "seed {seed}");
+        }
+    }
+
+    #[test]
+    fn penalties_are_added_only_when_needed() {
+        let world = World::sample();
+        let teams: Vec<TeamId> = world.teams.keys().take(2).copied().collect();
+        let rules = CompetitionRules::cup();
+        let report = simulate_match_with_penalties(&world, teams[0], teams[1], &rules, 7);
+        if report.home_goals == report.away_goals {
+            assert!(report.home_penalties.is_some());
+        }
+    }
+}

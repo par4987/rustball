@@ -1,0 +1,54 @@
+//! Exporta todos los efectos, los loops de tribuna por humor, los ambientes
+//! climáticos y la música de menú a WAV para escuchar y hacer QA.
+//!
+//! Uso:
+//! `cargo run -p rb-audio --example export_wavs [directorio-de-salida]`
+//!
+//! Si no se indica directorio se usa la carpeta temporal del sistema.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use rb_audio::{
+    encode_wav, render_ambience_loop, render_crowd_loop, render_crowd_loop_for, render_menu_music,
+    render_sound, AmbienceKind, CrowdMood, Sound, SAMPLE_RATE,
+};
+
+fn write_wav(base: &Path, name: &str, samples: &[f32]) {
+    let path = base.join(format!("{name}.wav"));
+    fs::write(&path, encode_wav(samples, SAMPLE_RATE)).expect("no se pudo escribir el WAV");
+    println!("{}", path.display());
+}
+
+fn main() {
+    let base = std::env::args()
+        .nth(1)
+        .map(PathBuf::from)
+        .unwrap_or_else(|| std::env::temp_dir().join("rustball-audio-qa"));
+    fs::create_dir_all(&base).expect("no se pudo crear el directorio de salida");
+
+    for sound in Sound::ALL {
+        write_wav(
+            &base,
+            &format!("{sound:?}"),
+            &render_sound(sound, SAMPLE_RATE),
+        );
+    }
+
+    write_wav(&base, "Crowd", &render_crowd_loop(SAMPLE_RATE));
+    for mood in CrowdMood::ALL {
+        write_wav(
+            &base,
+            &format!("Crowd-{mood:?}"),
+            &render_crowd_loop_for(mood, SAMPLE_RATE),
+        );
+    }
+    for kind in AmbienceKind::ALL {
+        write_wav(
+            &base,
+            &format!("Ambience-{kind:?}"),
+            &render_ambience_loop(kind, SAMPLE_RATE),
+        );
+    }
+    write_wav(&base, "MenuMusic", &render_menu_music(SAMPLE_RATE));
+}

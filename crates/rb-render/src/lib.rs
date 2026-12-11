@@ -1,0 +1,48 @@
+//! Render software por framebuffer + ventana nativa.
+//!
+//! Estrategia actual (sin crates externos): ventana Win32 con GDI y un
+//! framebuffer RGBA que se dibuja por DIB. Cuando haya red, este crate se puede
+//! reemplazar por wgpu manteniendo la API de dibujo.
+//!
+//! Módulos:
+//! - [`color`]: representación de color 0x00RRGGBB.
+//! - [`crest`]: escudos de club procedurales y deterministas.
+//! - [`framebuffer`]: buffer de píxeles y primitivas 2D.
+//! - [`gamepad`]: entrada de mando XInput (carga dinámica de la DLL).
+//! - [`text`]: fuente bitmap 5x7 propia.
+//! - [`pitch`]: cámara, cancha, jugadores, balón y HUD.
+//! - [`presentation`]: festejo de gol, tarjetas, sustitución y transiciones.
+//! - [`weather`]: partículas de lluvia y nieve sobre la escena.
+//! - [`window`]: ventana Win32 nativa y eventos de entrada.
+
+pub mod color;
+pub mod crest;
+pub mod framebuffer;
+pub mod gpu;
+pub mod raster3d;
+pub mod model3d;
+pub use model3d::*;
+pub use raster3d::*;
+pub mod fx;
+pub mod gamepad;
+pub mod pitch;
+pub mod presentation;
+mod sprite;
+pub mod stadium;
+pub mod text;
+pub mod ui;
+pub mod weather;
+pub mod window;
+
+pub use color::*;
+pub use crest::*;
+pub use framebuffer::*;
+pub use fx::*;
+pub use gamepad::*;
+pub use pitch::*;
+pub use presentation::*;
+pub use stadium::*;
+pub use text::*;
+pub use ui::*;
+pub use weather::*;
+pub use window::*;

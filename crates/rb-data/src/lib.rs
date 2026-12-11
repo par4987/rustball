@@ -1,0 +1,21 @@
+//! Modelo de datos del juego: equipos, jugadores, competiciones y reglas.
+//!
+//! Todo es editable y serializable a JSON legible. La intención es que el
+//! editor del juego pueda tocar cualquier campo sin tocar código.
+
+pub mod import;
+pub mod international;
+pub mod jsonable;
+pub mod model;
+pub mod modern;
+pub mod presets;
+pub mod pyramid;
+pub mod sample;
+pub mod world;
+
+pub use import::*;
+pub use model::*;
+pub use world::*;
+
+// Reexport para que las macros de JSON funcionen en crates consumidores.
+pub use rb_core;

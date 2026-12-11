@@ -1,0 +1,2754 @@
+//! Modo carrera offline multi-temporada.
+//!
+//! La carrera no reimplementa competiciones: [`rb_comp::Season`] es la única
+//! fuente de verdad de fixtures, tablas, llaves y campeones. [`Career`] agrega
+//! encima lo que un modo carrera necesita: avance por jornadas, mercado de
+//! pases, presupuesto, objetivos de la dirigencia y el pasaje de temporada
+//! (ascensos/descensos, premios y nueva temporada).
+//!
+//! Decisiones tomadas (el diseño no cierra estos puntos):
+//!
+//! - Una jornada es una fecha del calendario: se juegan todos los partidos
+//!   programados ese día en todas las competiciones de la temporada, igual que
+//!   en un fin de semana real.
+//! - Los partidos se simulan con [`rb_sim::quick_simulate`] (marcador rápido y
+//!   determinista). Si una serie eliminatoria queda empatada se reintenta con
+//!   una tanda de penales determinista, porque `Season` exige un ganador.
+//! - El mercado usa el presupuesto del club (`Team::budget`): comprar cuesta el
+//!   [`player_value`] del jugador (un agente libre paga solo una prima del 25%)
+//!   y vender acredita el 90% del valor (el resto queda para el representante).
+//! - El plantel no baja de [`CAREER_MIN_SQUAD`] ni supera el `max_squad` de las
+//!   reglas de la liga.
+//! - La reputación de la carrera arranca en la del club y sube/baja según los
+//!   resultados y objetivos cumplidos; también se refleja en `Team::reputation`.
+//! - Al cerrar la temporada se aplican ascensos/descensos a las competiciones
+//!   del mundo. La clasificación a copa que calcula `Season::finish` se guarda
+//!   en [`BoardReview::cup_qualified`]/[`Career::qualified_for_cup`] y alimenta
+//!   premios y reputación, pero la carrera no reescribe las listas de equipos
+//!   de las competiciones: son datos del mundo, editables por el usuario.
+//! - No hay azar escondido: todo sale de las semillas que reciben los métodos,
+//!   así que la misma semilla reproduce exactamente la misma carrera.
+//! - Economía: al cerrar la temporada se acreditan ingresos (taquilla/TV según
+//!   reputación), se descuentan los sueldos del plantel y recién después se
+//!   suma el premio de la dirigencia. Si los sueldos superan ingresos + premio,
+//!   el presupuesto del club baja.
+//! - Contratos: cada jugador tiene años restantes y sueldo por temporada. Al
+//!   vencer quedan libres, salvo que el plantel esté en el mínimo (renovación
+//!   automática). Renovar paga una prima de medio sueldo anual.
+//! - Lesiones y sanciones: se sortean por fecha con un RNG sembrado por partido;
+//!   mientras haya bajas el equipo pierde goles (cada dos jugadores faltantes,
+//!   máximo 3). Una lesión de k partidos hace perder k fechas.
+//! - Premios individuales: MVP, goleador y mejor joven salen de repartir los
+//!   goles de cada equipo entre su plantel con RNG determinista (ver
+//!   [`crate::awards`]).
+//! - Ofertas de trabajo: en la pretemporada el técnico puede cambiar de club;
+//!   aceptar rearma el calendario con el nuevo equipo y conserva el historial.
+//! - Persistencia: [`Career`] y [`CareerSave`] (mundo + carrera) se serializan
+//!   a JSON legible en `saves/careers/`.
+
+use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
+
+use rb_comp::{
+    CompetitionId, LeagueTable, MatchResult, Season, SeasonConfig, SeasonReport, TableEntry,
+};
+use rb_core::json::Json;
+use rb_core::rng::Rng;
+use rb_core::time::GameDate;
+use rb_data::{CompetitionKind, CompetitionRules, Player, PlayerId, TeamId, World};
+use rb_sim::quick_simulate;
+
+use crate::awards::{league_awards, SeasonAwards};
+use crate::contracts::{
+    availability_penalty, player_wage, renewal_wage, Contract, ContractBook, Injury, SquadStatus,
+    CONTRACT_MAX_YEARS, DEFAULT_RED_SUSPENSION,
+};
+use crate::match_mode::shootout;
+use crate::save::sanitize_name;
+
+// ---------------------------------------------------------------------------
+// Constantes
+// ---------------------------------------------------------------------------
+
+/// Tamaño mínimo del plantel: 11 titulares + banco corto.
+pub const CAREER_MIN_SQUAD: usize = 16;
+/// Jugadores que se muestran en el mercado (los agentes libres van primero).
+pub const CAREER_MARKET_LIMIT: usize = 20;
+/// Porcentaje del valor que recibe el club al vender.
+const SELL_FEE_PERCENT: u32 = 90;
+/// Prima de fichaje de un agente libre (porcentaje del valor).
+const FREE_AGENT_FEE_PERCENT: u32 = 25;
+/// Años del contrato que firma un fichaje nuevo.
+pub const CAREER_SIGNING_YEARS: u8 = 3;
+/// Años de contrato inicial del técnico.
+pub const CAREER_MANAGER_START_YEARS: u8 = 2;
+/// Años que se firman al renovar a un jugador.
+pub const CAREER_RENEWAL_YEARS: u8 = 3;
+/// Ingreso base de una temporada (taquilla, TV, camiseta) que paga los sueldos.
+pub const CAREER_BASE_INCOME: u32 = 4_000;
+/// Ingreso extra por punto de reputación del club.
+pub const CAREER_INCOME_PER_REPUTATION: u32 = 100;
+/// Ofertas de trabajo que se muestran como máximo.
+pub const CAREER_JOB_OFFER_LIMIT: usize = 3;
+/// Subdirectorio de `saves/` donde viven las carreras guardadas.
+pub const CAREER_SAVE_SUBDIR: &str = "careers";
+
+// ---------------------------------------------------------------------------
+// Tipos públicos del modo carrera
+// ---------------------------------------------------------------------------
+
+/// Partido ya jugado dentro de la carrera.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CareerMatch {
+    /// Jornada (fecha del calendario) en la que se jugó.
+    pub round: usize,
+    pub home: TeamId,
+    pub away: TeamId,
+    pub home_goals: u8,
+    pub away_goals: u8,
+}
+
+impl CareerMatch {
+    pub fn scoreline(&self) -> String {
+        format!("{} - {}", self.home_goals, self.away_goals)
+    }
+}
+
+/// Resumen de una temporada terminada.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CareerSeasonSummary {
+    pub season: i32,
+    pub position: usize,
+    pub champion: TeamId,
+    /// Campeón de la copa principal, si la hubo.
+    pub cup_champion: Option<TeamId>,
+    pub points: u32,
+    pub played: u32,
+    /// Premios individuales de la liga en esa temporada.
+    pub awards: SeasonAwards,
+}
+
+impl CareerSeasonSummary {
+    pub fn label(&self, world: &World) -> String {
+        format!(
+            "T{} · {}º · {} pts · campeón {}",
+            self.season,
+            self.position,
+            self.points,
+            crate::text::team_short(world, self.champion)
+        )
+    }
+}
+
+/// Objetivo que pone la dirigencia para la temporada.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum BoardObjective {
+    /// Terminar entre los primeros `n` de la liga.
+    FinishTop(usize),
+    /// No descender de división.
+    AvoidRelegation,
+    /// Ganar la copa.
+    WinCup,
+}
+
+impl BoardObjective {
+    pub fn label(self) -> String {
+        match self {
+            BoardObjective::FinishTop(limit) => format!("Terminar entre los primeros {limit}"),
+            BoardObjective::AvoidRelegation => "No descender".into(),
+            BoardObjective::WinCup => "Ganar la copa".into(),
+        }
+    }
+}
+
+/// Premio que otorga la dirigencia al cerrar la temporada.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BoardAward {
+    /// Dinero que se suma al presupuesto del club.
+    pub budget: u32,
+    /// Cambio de reputación (puede ser negativo).
+    pub reputation: i8,
+}
+
+/// Evaluación de fin de temporada que ve el jugador y queda en el historial.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BoardReview {
+    pub season: i32,
+    pub position: usize,
+    pub champion: TeamId,
+    pub cup_champion: Option<TeamId>,
+    pub objectives: Vec<BoardObjective>,
+    /// Un `bool` por objetivo, en el mismo orden.
+    pub met: Vec<bool>,
+    pub promoted: bool,
+    pub relegated: bool,
+    /// Clasificó a copa para la próxima temporada.
+    pub cup_qualified: bool,
+    pub budget_award: u32,
+    pub reputation_change: i8,
+    /// Sueldos del plantel descontados en la temporada.
+    pub wage_bill: u32,
+    /// Ingresos de la temporada (taquilla/TV) que compensan los sueldos.
+    pub season_income: u32,
+    /// Reacción de la dirigencia en texto.
+    pub board_message: String,
+}
+
+impl BoardReview {
+    pub fn met_count(&self) -> usize {
+        self.met.iter().filter(|met| **met).count()
+    }
+
+    pub fn all_met(&self) -> bool {
+        !self.met.is_empty() && self.met.iter().all(|met| *met)
+    }
+
+    pub fn summary(&self) -> String {
+        format!(
+            "temporada {}: puesto {} · objetivos {}/{} · presupuesto +{} · reputación {:+} · sueldos {} · ingresos {}",
+            self.season,
+            self.position,
+            self.met_count(),
+            self.objectives.len(),
+            self.budget_award,
+            self.reputation_change,
+            self.wage_bill,
+            self.season_income
+        )
+    }
+
+    /// ¿La dirigencia quedó conforme?
+    pub fn board_happy(&self) -> bool {
+        self.all_met()
+    }
+}
+
+/// Título ganado por el club de la carrera.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CareerTrophy {
+    pub season: i32,
+    pub competition: CompetitionId,
+    pub name: String,
+}
+
+impl CareerTrophy {
+    pub fn label(&self) -> String {
+        format!("T{} · {}", self.season, self.name)
+    }
+}
+
+/// Oferta de trabajo para el técnico (cambio de club).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct JobOffer {
+    pub club: TeamId,
+    pub competition: CompetitionId,
+    pub wage: u32,
+    pub years: u8,
+    pub prestige: u8,
+}
+
+impl JobOffer {
+    pub fn quality(&self) -> u32 {
+        self.prestige as u32 * 5 + self.wage / 50
+    }
+
+    pub fn label(&self, world: &World) -> String {
+        format!(
+            "{} · {} · prestigio {} · sueldo {} · {} años",
+            crate::text::team_name(world, self.club),
+            world
+                .competition(self.competition)
+                .map(|competition| competition.name.clone())
+                .unwrap_or_else(|| "sin liga".into()),
+            self.prestige,
+            self.wage,
+            self.years
+        )
+    }
+}
+
+/// Récords históricos de la carrera (se recalculan del historial).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct CareerRecords {
+    /// Mejor puesto y temporada en que se logró.
+    pub best_position: Option<(i32, usize)>,
+    /// Máxima puntuación y temporada.
+    pub most_points: Option<(i32, u32)>,
+    /// Goleador histórico de la liga en la carrera: jugador, goles y temporada.
+    pub top_scorer: Option<(PlayerId, u32, i32)>,
+    /// Títulos del club como técnico.
+    pub titles: usize,
+}
+
+/// Fila del mercado de pases.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MarketEntry {
+    pub player: PlayerId,
+    /// Club actual; `None` si es agente libre.
+    pub club: Option<TeamId>,
+    /// Costo de fichaje (prima incluida si es agente libre).
+    pub cost: u32,
+    pub free_agent: bool,
+}
+
+/// Estado de una carrera.
+///
+/// `season` es el año/número de temporada visible; el calendario, las tablas y
+/// las llaves viven en `season_state` ([`rb_comp::Season`]).
+#[derive(Debug, Clone)]
+pub struct Career {
+    pub team: TeamId,
+    /// Liga en la que juega el equipo (cambia con ascensos/descensos).
+    pub competition: CompetitionId,
+    pub season: i32,
+    /// Jornadas jugadas (contador derivado del avance del calendario).
+    pub round: usize,
+    /// Registro liviano de partidos jugados para la UI y el historial; el estado
+    /// oficial de cada partido vive en `season_state`.
+    pub results: Vec<CareerMatch>,
+    pub finished: bool,
+    pub history: Vec<CareerSeasonSummary>,
+    pub reviews: Vec<BoardReview>,
+    /// Objetivos de la dirigencia para la temporada en curso.
+    pub objectives: Vec<BoardObjective>,
+    /// Reputación de la carrera (1..99).
+    pub reputation: u8,
+    /// Copa principal del mundo, si hay.
+    pub cup: Option<CompetitionId>,
+    /// La dirigencia considera clasificado al equipo a copa para esta temporada.
+    pub qualified_for_cup: bool,
+    /// Contratos del plantel: años restantes y sueldo por temporada.
+    pub contracts: ContractBook,
+    /// Años restantes del contrato del técnico.
+    pub manager_years: u8,
+    /// Sueldo del técnico por temporada (lo paga la dirigencia, no el club).
+    pub manager_wage: u32,
+    /// Lesiones, sanciones y amarillas del plantel en la temporada.
+    pub status: SquadStatus,
+    /// Títulos del club ganados durante la carrera.
+    pub trophies: Vec<CareerTrophy>,
+    /// Ofertas de trabajo para la pretemporada siguiente.
+    pub job_offers: Vec<JobOffer>,
+    /// Últimas noticias del plantel (lesiones, sanciones, libres).
+    pub last_news: Vec<String>,
+    season_state: Season,
+    seed: u64,
+}
+
+impl Career {
+    /// Crea una carrera para `team` en la primera liga que lo incluya.
+    pub fn new(world: &World, team: TeamId, seed: u64) -> Result<Self, String> {
+        if world.team(team).is_none() {
+            return Err("equipo inexistente".into());
+        }
+        let competition = world
+            .competitions
+            .values()
+            .find(|competition| competition.is_league() && competition.teams.contains(&team))
+            .or_else(|| {
+                world.competitions.values().find(|competition| {
+                    competition.teams.contains(&team) && competition.teams.len() >= 2
+                })
+            })
+            .ok_or("ese equipo no juega ninguna competición")?
+            .id;
+
+        let season_number = world.meta.season;
+        let config = SeasonConfig {
+            start: GameDate::new(season_number, 7, 1),
+            ..SeasonConfig::default()
+        };
+        let season_state = Season::from_world(world, season_number, config)?;
+        let cup = world
+            .competitions
+            .values()
+            .find(|competition| competition.kind == CompetitionKind::Cup)
+            .map(|competition| competition.id);
+        let reputation = world.team(team).map(|club| club.reputation).unwrap_or(50);
+        let objectives = board_objectives(world, team, competition);
+        let contracts = initial_contracts(world, team, seed);
+        Ok(Self {
+            team,
+            competition,
+            season: season_number,
+            round: 0,
+            results: Vec::new(),
+            finished: false,
+            history: Vec::new(),
+            reviews: Vec::new(),
+            objectives,
+            reputation,
+            cup,
+            qualified_for_cup: false,
+            contracts,
+            manager_years: CAREER_MANAGER_START_YEARS,
+            manager_wage: 200 + reputation as u32 * 4,
+            status: SquadStatus::new(),
+            trophies: Vec::new(),
+            job_offers: Vec::new(),
+            last_news: Vec::new(),
+            season_state,
+            seed,
+        })
+    }
+
+    // -- consultas de la temporada ----------------------------------------
+
+    /// Motor de temporada compartido (fuente de verdad de fixtures y tablas).
+    pub fn season_state(&self) -> &Season {
+        &self.season_state
+    }
+
+    pub fn rules(&self, world: &World) -> CompetitionRules {
+        world
+            .competition(self.competition)
+            .map(|competition| competition.rules.clone())
+            .unwrap_or_default()
+    }
+
+    pub fn team_ids(&self, world: &World) -> Vec<TeamId> {
+        world
+            .competition(self.competition)
+            .map(|competition| competition.teams.clone())
+            .unwrap_or_default()
+    }
+
+    /// Tabla de la liga actual, mantenida por `rb-comp`.
+    pub fn table(&self, world: &World) -> LeagueTable {
+        if let Some(table) = self.season_state.table(self.competition, 0) {
+            return table.clone();
+        }
+        // Respaldo (no debería pasar): tabla vacía con los equipos de la liga.
+        LeagueTable::new(&self.team_ids(world), &self.rules(world))
+    }
+
+    /// Puesto del equipo del jugador (0 si no está en la tabla).
+    pub fn position(&self, _world: &World) -> usize {
+        self.season_state
+            .table(self.competition, 0)
+            .and_then(|table| table.position_of(self.team))
+            .unwrap_or(0)
+    }
+
+    /// Tabla ordenada de una competición de la temporada (para la UI y tests).
+    pub fn standings(&self, competition: CompetitionId) -> Vec<TableEntry> {
+        self.season_state
+            .standings(competition, 0)
+            .map(|entries| entries.into_iter().cloned().collect())
+            .unwrap_or_default()
+    }
+
+    /// Fechas pendientes de jugar, ordenadas.
+    fn pending_dates(&self) -> BTreeSet<GameDate> {
+        self.season_state
+            .competitions
+            .iter()
+            .flat_map(|competition| competition.matches.iter())
+            .filter(|m| m.result.is_none())
+            .map(|m| m.date)
+            .collect()
+    }
+
+    /// Próxima fecha a jugar.
+    pub fn next_date(&self) -> Option<GameDate> {
+        self.pending_dates().into_iter().next()
+    }
+
+    /// Jornadas totales estimadas: jugadas + fechas pendientes.
+    pub fn total_rounds(&self) -> usize {
+        self.round + self.pending_dates().len()
+    }
+
+    /// ¿Se jugó todo? (incluye partidos por el tercer puesto).
+    fn season_finished(&self) -> bool {
+        self.pending_dates().is_empty() && self.season_state.is_complete()
+    }
+
+    pub fn league_champion(&self) -> Option<TeamId> {
+        self.season_state.champion(self.competition)
+    }
+
+    pub fn cup_champion(&self) -> Option<TeamId> {
+        self.cup.and_then(|cup| self.season_state.champion(cup))
+    }
+
+    /// División actual del equipo (1 = primera).
+    pub fn division(&self, world: &World) -> u8 {
+        world
+            .competition(self.competition)
+            .map(|competition| competition.level.max(1))
+            .unwrap_or(1)
+    }
+
+    // -- avance de la temporada -------------------------------------------
+
+    /// Juega la fecha actual (todos sus partidos) y avanza una jornada.
+    pub fn play_next_round(
+        &mut self,
+        world: &mut World,
+        seed: u64,
+    ) -> Result<Vec<CareerMatch>, String> {
+        if self.finished {
+            return Err("la temporada ya terminó".into());
+        }
+        let date = self.next_date().ok_or("no hay más fechas")?;
+        let mut pending: Vec<(CompetitionId, usize)> = Vec::new();
+        for competition in &self.season_state.competitions {
+            for (index, scheduled) in competition.matches.iter().enumerate() {
+                if scheduled.result.is_none() && scheduled.date == date {
+                    pending.push((competition.id, index));
+                }
+            }
+        }
+        if pending.is_empty() {
+            return Err("la fecha no tiene partidos pendientes".into());
+        }
+
+        let mut played = Vec::new();
+        let mut availability_news: Vec<String> = Vec::new();
+        for (ordinal, (competition, index)) in pending.into_iter().enumerate() {
+            let scheduled = self
+                .season_state
+                .match_at(competition, index)
+                .cloned()
+                .ok_or("partido inexistente en la temporada")?;
+            let rules = world
+                .competition(competition)
+                .map(|competition| competition.rules.clone())
+                .unwrap_or_default();
+            let match_seed = match_seed(seed ^ self.seed, self.round, competition, index, ordinal);
+            let score = quick_simulate(world, scheduled.home, scheduled.away, &rules, match_seed);
+            let mut result = score.to_result();
+            // Lesiones y sanciones condicionan el marcador del equipo de la carrera.
+            self.handicap_for_availability(
+                world,
+                scheduled.home,
+                scheduled.away,
+                &mut result,
+                &mut availability_news,
+            );
+            if self
+                .season_state
+                .record_result(competition, index, result)
+                .is_err()
+            {
+                // Serie eliminatoria sin ganador (agregado empatado): se define
+                // por penales de forma determinista.
+                let (home_penalties, away_penalties) =
+                    shootout(match_seed ^ 0x5EED_2017, scheduled.home, scheduled.away);
+                result = result.with_penalties(home_penalties, away_penalties);
+                self.season_state
+                    .record_result(competition, index, result)?;
+            }
+            played.push(CareerMatch {
+                round: self.round,
+                home: scheduled.home,
+                away: scheduled.away,
+                home_goals: result.home_goals,
+                away_goals: result.away_goals,
+            });
+        }
+
+        let team_played = played
+            .iter()
+            .any(|played| played.home == self.team || played.away == self.team);
+        self.results.extend(played.iter().copied());
+        self.round += 1;
+        // Primero se descuentan las lesiones/sanciones vigentes y después se
+        // sortean las nuevas: una lesión de k partidos hace perder k fechas.
+        self.status.tick_match();
+        let mut news = availability_news;
+        if team_played {
+            news.extend(self.roll_squad_events(world, seed));
+        }
+        self.last_news = news;
+        self.finished = self.season_finished();
+        Ok(played)
+    }
+
+    /// Ajusta el marcador del equipo de la carrera si tiene jugadores afuera.
+    fn handicap_for_availability(
+        &self,
+        world: &World,
+        home: TeamId,
+        away: TeamId,
+        result: &mut MatchResult,
+        news: &mut Vec<String>,
+    ) {
+        let is_home = if home == self.team {
+            true
+        } else if away == self.team {
+            false
+        } else {
+            return;
+        };
+        let squad = world
+            .team(self.team)
+            .map(|club| club.squad.clone())
+            .unwrap_or_default();
+        let available = self.status.available_count(&squad);
+        let penalty = availability_penalty(available);
+        if penalty == 0 {
+            return;
+        }
+        if is_home {
+            result.home_goals = result.home_goals.saturating_sub(penalty);
+        } else {
+            result.away_goals = result.away_goals.saturating_sub(penalty);
+        }
+        news.push(format!(
+            "plantel corto: {available} disponibles · -{penalty} gol(es)"
+        ));
+    }
+
+    /// Sortea amarillas, rojas y lesiones de la fecha. Determinista.
+    fn roll_squad_events(&mut self, world: &World, seed: u64) -> Vec<String> {
+        let squad = world
+            .team(self.team)
+            .map(|club| club.squad.clone())
+            .unwrap_or_default();
+        let rules = self.rules(world);
+        let red_matches = rules
+            .red_card_suspension_matches
+            .max(DEFAULT_RED_SUSPENSION);
+        let mut rng = Rng::from_parts(
+            seed ^ self.seed,
+            ((self.season as u64) << 20) ^ self.round as u64,
+        );
+        let mut news = Vec::new();
+        for player in squad {
+            if !self.status.is_available(player) {
+                continue;
+            }
+            let Some(footballer) = world.player(player) else {
+                continue;
+            };
+            if rng.chance(0.07) {
+                if let Some(left) = self.status.book_yellow(player) {
+                    news.push(format!(
+                        "{} suspendido {} partido(s) por acumulación de amarillas",
+                        footballer.name, left
+                    ));
+                }
+            }
+            if rng.chance(0.004) {
+                let left = self.status.book_red(player, red_matches);
+                news.push(format!(
+                    "{} expulsado: {} partido(s) de sanción",
+                    footballer.name, left
+                ));
+            }
+            let risk = if footballer.age >= 32 { 0.022 } else { 0.012 };
+            if let Some(injury) = Injury::roll(&mut rng, risk) {
+                self.status.injuries.insert(player, injury);
+                news.push(format!("{} lesionado: {}", footballer.name, injury.label()));
+            }
+        }
+        news
+    }
+
+    /// Simula todas las fechas restantes. Devuelve cuántos partidos jugó.
+    pub fn simulate_rest(&mut self, world: &mut World, seed: u64) -> Result<usize, String> {
+        let mut total = 0;
+        let mut guard = 0;
+        while !self.finished {
+            guard += 1;
+            if guard > 1_000 {
+                return Err("el calendario de la temporada no termina".into());
+            }
+            let played = self.play_next_round(world, seed.wrapping_add(total as u64))?;
+            total += played.len();
+        }
+        Ok(total)
+    }
+
+    /// Cierra la temporada y arranca la siguiente.
+    ///
+    /// Aplica ascensos/descensos, premios de la dirigencia, presupuesto y
+    /// reputación, y arma el calendario del año siguiente con `rb-comp`.
+    pub fn next_season(&mut self, world: &mut World) -> Result<(), String> {
+        if !self.finished {
+            return Err("hay que terminar la temporada actual primero".into());
+        }
+        let report = self.season_state.finish()?;
+        let league_index = self
+            .season_state
+            .competition_index(self.competition)
+            .ok_or("la liga de la carrera no está en la temporada")?;
+        let league = &self.season_state.competitions[league_index];
+        let table = league
+            .tables
+            .first()
+            .ok_or("la liga no tiene tabla de posiciones")?;
+        let sorted = table.sorted();
+        let champion = sorted
+            .first()
+            .map(|entry| entry.team)
+            .ok_or("la tabla de la liga está vacía")?;
+        let position = table.position_of(self.team).unwrap_or(sorted.len());
+        let (points, played) = sorted
+            .iter()
+            .find(|entry| entry.team == self.team)
+            .map(|entry| (entry.points, entry.played))
+            .unwrap_or((0, 0));
+        let cup_champion = self.cup.and_then(|cup| self.season_state.champion(cup));
+        let cup_won = cup_champion == Some(self.team);
+        let promoted = report.promoted.contains(&self.team);
+        let relegated = report.relegated.contains(&self.team);
+        let cup_qualified = report.cup_qualifiers.contains(&self.team);
+
+        // Premios individuales de la liga antes de resetear la temporada.
+        let awards = league_awards(world, table, self.season);
+
+        // Títulos del club en la temporada (liga, copa, supercopa...).
+        for winner in &report.champions {
+            if winner.team != self.team {
+                continue;
+            }
+            let name = world
+                .competition(winner.competition)
+                .map(|competition| competition.name.clone())
+                .unwrap_or_else(|| "Título".into());
+            self.trophies.push(CareerTrophy {
+                season: self.season,
+                competition: winner.competition,
+                name,
+            });
+        }
+
+        self.history.push(CareerSeasonSummary {
+            season: self.season,
+            position,
+            champion,
+            cup_champion,
+            points,
+            played,
+            awards,
+        });
+
+        // Objetivos, premios y reputación.
+        let met: Vec<bool> = self
+            .objectives
+            .iter()
+            .map(|objective| evaluate_objective(*objective, position, relegated, cup_won))
+            .collect();
+        let met_count = met.iter().filter(|value| **value).count();
+        let award = board_award(
+            position,
+            sorted.len(),
+            met_count,
+            self.objectives.len(),
+            cup_won,
+            promoted,
+            relegated,
+        );
+        let board_message = board_reaction(
+            met_count,
+            self.objectives.len(),
+            position,
+            sorted.len(),
+            cup_won,
+            relegated,
+            &award,
+        );
+        let wage_bill = self.wage_bill();
+        let season_income = self.season_income();
+        let review = BoardReview {
+            season: self.season,
+            position,
+            champion,
+            cup_champion,
+            objectives: self.objectives.clone(),
+            met,
+            promoted,
+            relegated,
+            cup_qualified,
+            budget_award: award.budget,
+            reputation_change: award.reputation,
+            wage_bill,
+            season_income,
+            board_message,
+        };
+        // Cierre económico: ingresos - sueldos + premio de la dirigencia.
+        if let Some(club) = world.team_mut(self.team) {
+            club.budget = club
+                .budget
+                .saturating_add(season_income)
+                .saturating_sub(wage_bill)
+                .saturating_add(award.budget);
+        }
+        self.reputation = (self.reputation as i16 + award.reputation as i16).clamp(1, 99) as u8;
+        if let Some(club) = world.team_mut(self.team) {
+            club.reputation = self.reputation;
+        }
+        self.qualified_for_cup = cup_qualified;
+        self.reviews.push(review);
+
+        // Contratos: pasa una temporada. Los que vencen se van si el plantel
+        // tiene margen; si no, la dirigencia renueva para no romper el mínimo.
+        let expired = self.contracts.tick_season();
+        let mut squad_size = self.squad_size(world);
+        let mut news = Vec::new();
+        for player in expired {
+            let squad = self.squad_players(world);
+            if !squad.contains(&player) {
+                continue;
+            }
+            if squad_size <= CAREER_MIN_SQUAD {
+                if let Some(footballer) = world.player(player) {
+                    let wage = renewal_wage(footballer, 1);
+                    let name = footballer.name.clone();
+                    self.contracts.set(player, Contract::new(1, wage));
+                    news.push(format!("{name}: renovación automática por 1 año"));
+                }
+            } else {
+                let name = world
+                    .player(player)
+                    .map(|footballer| footballer.name.clone())
+                    .unwrap_or_default();
+                if world.transfer_player(player, None).is_ok() {
+                    squad_size -= 1;
+                    news.push(format!("{name} quedó libre al vencer su contrato"));
+                }
+            }
+        }
+        self.status.clear_season();
+        self.status.retain_players(&self.squad_players(world));
+
+        // Contrato del técnico: si vence, la dirigencia lo renueva un año.
+        self.manager_years = self.manager_years.saturating_sub(1);
+        if self.manager_years == 0 {
+            self.manager_years = 1;
+            news.push("la dirigencia renovó tu contrato por un año".into());
+        }
+        self.last_news = news;
+
+        // Ascensos y descensos sobre las competiciones del mundo.
+        apply_division_changes(world, &report);
+
+        // Nueva temporada: mismo motor, calendario nuevo.
+        self.season += 1;
+        world.meta.season = self.season;
+        self.seed = self.seed.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        self.competition = world
+            .competitions
+            .values()
+            .find(|competition| competition.is_league() && competition.teams.contains(&self.team))
+            .map(|competition| competition.id)
+            .ok_or("tu equipo quedó fuera de toda liga")?;
+        self.cup = world
+            .competitions
+            .values()
+            .find(|competition| competition.kind == CompetitionKind::Cup)
+            .map(|competition| competition.id);
+
+        // Ofertas de trabajo para la pretemporada (se pueden aceptar antes de
+        // jugar la primera fecha).
+        self.job_offers = self.generate_job_offers(world, position, met_count);
+
+        let config = SeasonConfig {
+            start: GameDate::new(self.season, 7, 1),
+            ..self.season_state.config.clone()
+        };
+        self.season_state = Season::from_world(world, self.season, config)?;
+        self.round = 0;
+        self.results.clear();
+        self.finished = false;
+        self.objectives = board_objectives(world, self.team, self.competition);
+        Ok(())
+    }
+
+    /// Ofertas de trabajo deterministas para la pretemporada.
+    ///
+    /// Un técnico con buena temporada y reputación recibe ofertas de clubes
+    /// más prestigiosos; si la temporada fue mala no hay ofertas y sigue en su
+    /// club. El orden es por prestigio y el desempate por id.
+    fn generate_job_offers(
+        &self,
+        world: &World,
+        position: usize,
+        met_count: usize,
+    ) -> Vec<JobOffer> {
+        let team_count = world
+            .competition(self.competition)
+            .map(|competition| competition.teams.len())
+            .unwrap_or(1)
+            .max(1);
+        let position_bonus = (team_count + 1 - position.clamp(1, team_count)) as i32;
+        let standing = self.reputation as i32 + met_count as i32 * 6 + position_bonus * 2;
+        if standing < 40 {
+            return Vec::new();
+        }
+        let mut offers: Vec<JobOffer> = Vec::new();
+        for competition in world.competitions.values() {
+            if !competition.is_league() {
+                continue;
+            }
+            for club in &competition.teams {
+                if *club == self.team {
+                    continue;
+                }
+                let prestige = world.team(*club).map(|team| team.reputation).unwrap_or(0);
+                // Un club solo te busca si tu nivel alcanza para su prestigio.
+                if prestige as i32 > standing + 10 {
+                    continue;
+                }
+                let mut rng = Rng::from_parts(
+                    self.seed ^ (self.season as u64),
+                    club.0 as u64 ^ 0x10B5_2017,
+                );
+                let wage = 150 + prestige as u32 * 5 + met_count as u32 * 20;
+                let years = rng.range_u32(2, 3) as u8;
+                offers.push(JobOffer {
+                    club: *club,
+                    competition: competition.id,
+                    wage,
+                    years,
+                    prestige,
+                });
+            }
+        }
+        offers.sort_by_key(|offer| (std::cmp::Reverse(offer.quality()), offer.club.0));
+        offers.dedup_by_key(|offer| offer.club);
+        offers.truncate(CAREER_JOB_OFFER_LIMIT);
+        offers
+    }
+
+    // -- presupuesto y plantel -------------------------------------------
+
+    pub fn budget(&self, world: &World) -> u32 {
+        world.team(self.team).map(|club| club.budget).unwrap_or(0)
+    }
+
+    pub fn squad_size(&self, world: &World) -> usize {
+        world
+            .team(self.team)
+            .map(|club| club.squad.len())
+            .unwrap_or(0)
+    }
+
+    /// Tope de plantel según las reglas de la liga.
+    pub fn max_squad(&self, world: &World) -> usize {
+        self.rules(world).max_squad.max(CAREER_MIN_SQUAD as u16) as usize
+    }
+
+    /// Jugadores del plantel, en el orden en que los guarda el club.
+    pub fn squad_players(&self, world: &World) -> Vec<PlayerId> {
+        world
+            .team(self.team)
+            .map(|club| club.squad.clone())
+            .unwrap_or_default()
+    }
+
+    // -- contratos y sueldos ---------------------------------------------
+
+    pub fn contract_of(&self, player: PlayerId) -> Option<Contract> {
+        self.contracts.get(player)
+    }
+
+    /// Sueldo del plantel por temporada (se descuenta al cerrarla).
+    pub fn wage_bill(&self) -> u32 {
+        self.contracts.wage_bill()
+    }
+
+    /// Ingresos de la temporada: taquilla/TV según reputación.
+    pub fn season_income(&self) -> u32 {
+        CAREER_BASE_INCOME + self.reputation as u32 * CAREER_INCOME_PER_REPUTATION
+    }
+
+    /// Contratos que vencen al terminar la temporada, ordenados por sueldo.
+    pub fn expiring_contracts(&self, world: &World) -> Vec<PlayerId> {
+        let squad = self.squad_players(world);
+        let mut players: Vec<PlayerId> = squad
+            .into_iter()
+            .filter(|player| {
+                self.contracts
+                    .get(*player)
+                    .map(|contract| contract.years <= 1)
+                    .unwrap_or(true)
+            })
+            .collect();
+        players.sort_by_key(|player| {
+            std::cmp::Reverse(
+                self.contracts
+                    .get(*player)
+                    .map(|contract| contract.wage)
+                    .unwrap_or(0),
+            )
+        });
+        players
+    }
+
+    /// Renueva el contrato de un jugador del plantel.
+    ///
+    /// Decisión: la renovación no tiene costo de fichaje, pero paga una prima
+    /// equivalente a medio sueldo anual del nuevo contrato, descontada del
+    /// presupuesto. El sueldo nuevo sale de [`renewal_wage`].
+    pub fn renew_contract(
+        &mut self,
+        world: &mut World,
+        player: PlayerId,
+    ) -> Result<String, String> {
+        let club = world.team(self.team).ok_or("tu club no existe")?;
+        if !club.squad.contains(&player) {
+            return Err("ese jugador no está en tu plantel".into());
+        }
+        let footballer = world.player(player).ok_or("jugador inexistente")?.clone();
+        let years = CAREER_RENEWAL_YEARS;
+        let wage = renewal_wage(&footballer, years);
+        let bonus = wage / 2;
+        let budget = club.budget;
+        if budget < bonus {
+            return Err(format!(
+                "presupuesto insuficiente para la prima: cuesta {bonus} y tenés {budget}"
+            ));
+        }
+        self.contracts.set(player, Contract::new(years, wage));
+        if let Some(club) = world.team_mut(self.team) {
+            club.budget = club.budget.saturating_sub(bonus);
+        }
+        Ok(format!(
+            "{} renovado por {years} años · sueldo {wage} · prima {bonus}",
+            footballer.name
+        ))
+    }
+
+    /// Renueva al técnico por dos temporadas con aumento.
+    pub fn renew_manager_contract(&mut self) -> Result<String, String> {
+        if self.manager_years > 1 {
+            return Err(format!(
+                "todavía te quedan {} años de contrato",
+                self.manager_years
+            ));
+        }
+        self.manager_years = 2;
+        self.manager_wage = self.manager_wage.saturating_add(50);
+        Ok(format!(
+            "contrato renovado: 2 años · sueldo {}",
+            self.manager_wage
+        ))
+    }
+
+    // -- ofertas de trabajo ----------------------------------------------
+
+    /// Acepta una oferta de otro club en la pretemporada.
+    ///
+    /// Cambia de club, rearma el calendario con el nuevo equipo y reinicia el
+    /// plantel contratado. El historial y la reputación se conservan.
+    pub fn accept_job_offer(&mut self, world: &mut World, index: usize) -> Result<String, String> {
+        if self.round != 0 || !self.results.is_empty() {
+            return Err("solo se puede cambiar de club en la pretemporada".into());
+        }
+        let offer = *self
+            .job_offers
+            .get(index)
+            .ok_or("oferta de trabajo inexistente")?;
+        if world.team(offer.club).is_none() {
+            return Err("el club de la oferta ya no existe".into());
+        }
+        self.team = offer.club;
+        self.competition = offer.competition;
+        self.manager_years = offer.years;
+        self.manager_wage = offer.wage;
+        self.contracts = initial_contracts(world, self.team, self.seed ^ offer.club.0 as u64);
+        self.status.clear_season();
+        self.job_offers.clear();
+        self.objectives = board_objectives(world, self.team, self.competition);
+        let config = self.season_state.config.clone();
+        self.season_state = Season::from_world(world, self.season, config)?;
+        Ok(format!(
+            "fichado como técnico de {} · sueldo {}",
+            crate::text::team_name(world, self.team),
+            self.manager_wage
+        ))
+    }
+
+    /// Descarta las ofertas de trabajo y sigue en el club.
+    pub fn decline_job_offers(&mut self) {
+        self.job_offers.clear();
+    }
+
+    // -- historial, palmarés y récords ------------------------------------
+
+    pub fn trophies(&self) -> &[CareerTrophy] {
+        &self.trophies
+    }
+
+    /// Récords históricos, recalculados del historial (nunca se desactualizan).
+    pub fn records(&self) -> CareerRecords {
+        let mut records = CareerRecords {
+            titles: self.trophies.len(),
+            ..CareerRecords::default()
+        };
+        for summary in &self.history {
+            if records
+                .best_position
+                .map(|(_, position)| summary.position < position)
+                .unwrap_or(true)
+            {
+                records.best_position = Some((summary.season, summary.position));
+            }
+            if records
+                .most_points
+                .map(|(_, points)| summary.points > points)
+                .unwrap_or(true)
+            {
+                records.most_points = Some((summary.season, summary.points));
+            }
+            if let Some(scorer) = summary.awards.top_scorer {
+                let better = records
+                    .top_scorer
+                    .map(|(player, goals, _)| {
+                        scorer.goals > goals
+                            || (scorer.goals == goals && scorer.player.0 < player.0)
+                    })
+                    .unwrap_or(true);
+                if better {
+                    records.top_scorer = Some((scorer.player, scorer.goals, summary.season));
+                }
+            }
+        }
+        records
+    }
+
+    /// Líneas de palmarés: títulos del club y campeones por temporada.
+    pub fn palmares_lines(&self, world: &World) -> Vec<String> {
+        let mut lines = vec![format!(
+            "Títulos del club en la carrera: {} · temporadas dirigidas: {}",
+            self.trophies.len(),
+            self.history.len()
+        )];
+        if self.trophies.is_empty() {
+            lines.push("Todavía no ganaste ningún título.".into());
+        } else {
+            for trophy in self.trophies.iter().rev().take(8) {
+                lines.push(format!("· {}", trophy.label()));
+            }
+        }
+        for summary in self.history.iter().rev().take(8) {
+            lines.push(format!(
+                "· T{}: {}º · {} pts · liga {} · copa {}",
+                summary.season,
+                summary.position,
+                summary.points,
+                crate::text::team_short(world, summary.champion),
+                summary
+                    .cup_champion
+                    .map(|team| crate::text::team_short(world, team))
+                    .unwrap_or_else(|| "s/d".into())
+            ));
+        }
+        lines
+    }
+
+    /// Líneas de récords históricos.
+    pub fn records_lines(&self, world: &World) -> Vec<String> {
+        let records = self.records();
+        let mut lines = vec![format!("Títulos como técnico: {}", records.titles)];
+        match records.best_position {
+            Some((season, position)) => {
+                lines.push(format!("Mejor puesto: {position}º en T{season}"))
+            }
+            None => lines.push("Mejor puesto: sin temporadas cerradas".into()),
+        }
+        match records.most_points {
+            Some((season, points)) => {
+                lines.push(format!("Máxima puntuación: {points} pts en T{season}"))
+            }
+            None => lines.push("Máxima puntuación: sin temporadas cerradas".into()),
+        }
+        match records.top_scorer {
+            Some((player, goals, season)) => lines.push(format!(
+                "Máximo goleador de la carrera: {} · {goals} goles en T{season}",
+                world
+                    .player(player)
+                    .map(|footballer| footballer.name.clone())
+                    .unwrap_or_else(|| format!("jugador {}", player.0))
+            )),
+            None => lines.push("Máximo goleador de la carrera: sin datos".into()),
+        }
+        lines
+    }
+
+    /// Lesionados y sancionados del plantel, con el motivo.
+    pub fn unavailable_players(&self, world: &World) -> Vec<(PlayerId, String)> {
+        self.status.unavailable(&self.squad_players(world))
+    }
+
+    // -- mercado de pases -------------------------------------------------
+
+    /// Agentes libres ordenados por nivel (los mejores primero).
+    pub fn free_agents(&self, world: &World) -> Vec<PlayerId> {
+        let mut agents: Vec<&Player> = world
+            .players
+            .values()
+            .filter(|player| player.team.is_none())
+            .collect();
+        agents.sort_by(|a, b| b.overall().cmp(&a.overall()).then(a.id.cmp(&b.id)));
+        agents.into_iter().map(|player| player.id).collect()
+    }
+
+    /// Mercado completo: primero los agentes libres y después los jugadores de
+    /// otros clubes que valga la pena fichar (hasta [`CAREER_MARKET_LIMIT`]).
+    pub fn market_entries(&self, world: &World) -> Vec<MarketEntry> {
+        let mut entries: Vec<MarketEntry> = world
+            .players
+            .values()
+            .filter(|player| player.team != Some(self.team))
+            .filter(|player| player.team.is_none() || (player.overall() >= 60 && player.age <= 33))
+            .map(|player| MarketEntry {
+                player: player.id,
+                club: player.team,
+                cost: signing_cost(player),
+                free_agent: player.team.is_none(),
+            })
+            .collect();
+        entries.sort_by(|a, b| {
+            let overall_a = world.player(a.player).map(|p| p.overall()).unwrap_or(0);
+            let overall_b = world.player(b.player).map(|p| p.overall()).unwrap_or(0);
+            b.free_agent
+                .cmp(&a.free_agent)
+                .then(overall_b.cmp(&overall_a))
+                .then(a.player.cmp(&b.player))
+        });
+        entries.truncate(CAREER_MARKET_LIMIT);
+        entries
+    }
+
+    /// Jugadores fichables (atajo histórico sobre [`Career::market_entries`]).
+    pub fn market_candidates(&self, world: &World) -> Vec<PlayerId> {
+        self.market_entries(world)
+            .into_iter()
+            .map(|entry| entry.player)
+            .collect()
+    }
+
+    /// Ficha un jugador (o agente libre) respetando presupuesto y plantel.
+    pub fn sign_player(&mut self, world: &mut World, player: PlayerId) -> Result<String, String> {
+        let target = world.player(player).cloned().ok_or("jugador inexistente")?;
+        if target.team == Some(self.team) {
+            return Err("ese jugador ya está en tu equipo".into());
+        }
+        let max_squad = self.max_squad(world);
+        let squad_size = self.squad_size(world);
+        if squad_size >= max_squad {
+            return Err(format!("plantel completo: {squad_size}/{max_squad}"));
+        }
+        let cost = signing_cost(&target);
+        let budget = self.budget(world);
+        if budget < cost {
+            return Err(format!(
+                "presupuesto insuficiente: cuesta {cost} y tenés {budget}"
+            ));
+        }
+        let seller = target.team;
+        world.transfer_player(player, Some(self.team))?;
+        self.contracts.set(
+            player,
+            Contract::new(CAREER_SIGNING_YEARS, player_wage(&target)),
+        );
+        if let Some(club) = world.team_mut(self.team) {
+            club.budget = club.budget.saturating_sub(cost);
+        }
+        if let Some(seller) = seller {
+            if let Some(club) = world.team_mut(seller) {
+                club.budget = club.budget.saturating_add(cost * 3 / 4);
+            }
+        }
+        Ok(format!(
+            "{} fichado por {cost} · presupuesto restante {}",
+            target.name,
+            budget.saturating_sub(cost)
+        ))
+    }
+
+    /// Vende un jugador del plantel al mejor comprador posible.
+    ///
+    /// El comprador es determinista: el club con más presupuesto que pueda
+    /// pagar la operación y tenga lugar en el plantel. Si no hay comprador, el
+    /// jugador queda libre y el club no recibe dinero.
+    pub fn sell_player(&mut self, world: &mut World, player: PlayerId) -> Result<String, String> {
+        let target = world.player(player).cloned().ok_or("jugador inexistente")?;
+        if target.team != Some(self.team) {
+            return Err("ese jugador no está en tu plantel".into());
+        }
+        let squad_size = self.squad_size(world);
+        if squad_size <= CAREER_MIN_SQUAD {
+            return Err(format!(
+                "plantel mínimo: no podés vender con {squad_size} jugadores"
+            ));
+        }
+        let fee = player_value(&target) * SELL_FEE_PERCENT / 100;
+
+        let mut buyers: Vec<TeamId> = world
+            .teams
+            .values()
+            .filter(|club| club.id != self.team)
+            .filter(|club| club.budget >= fee && club.squad.len() < 32)
+            .map(|club| club.id)
+            .collect();
+        buyers.sort_by_key(|id| {
+            (
+                std::cmp::Reverse(world.team(*id).map(|club| club.budget).unwrap_or(0)),
+                id.0,
+            )
+        });
+
+        match buyers.first().copied() {
+            Some(buyer) => {
+                world.transfer_player(player, Some(buyer))?;
+                self.contracts.remove(player);
+                self.status.retain_players(&self.squad_players(world));
+                if let Some(club) = world.team_mut(self.team) {
+                    club.budget = club.budget.saturating_add(fee);
+                }
+                if let Some(club) = world.team_mut(buyer) {
+                    club.budget = club.budget.saturating_sub(fee);
+                }
+                Ok(format!(
+                    "{} vendido por {fee} · presupuesto {}",
+                    target.name,
+                    self.budget(world)
+                ))
+            }
+            None => {
+                world.transfer_player(player, None)?;
+                self.contracts.remove(player);
+                self.status.retain_players(&self.squad_players(world));
+                Ok(format!(
+                    "{} quedó libre: ningún club pudo pagar {fee}",
+                    target.name
+                ))
+            }
+        }
+    }
+
+    // -- historial --------------------------------------------------------
+
+    /// Última temporada cerrada, si hay.
+    pub fn last_summary(&self) -> Option<CareerSeasonSummary> {
+        self.history.last().copied()
+    }
+
+    /// Última evaluación de la dirigencia, si hay.
+    pub fn last_review(&self) -> Option<&BoardReview> {
+        self.reviews.last()
+    }
+
+    // -- persistencia -----------------------------------------------------
+
+    /// Estado completo de la carrera en JSON legible.
+    ///
+    /// La semilla se guarda como texto para no perder precisión: un `u64` no
+    /// entra en un número JSON sin redondearse por encima de 2^53.
+    pub fn to_json(&self) -> Json {
+        jobj(vec![
+            ("version", jnum(2.0)),
+            ("team", jnum(self.team.0 as f64)),
+            ("competition", jnum(self.competition.0 as f64)),
+            ("season", jnum(self.season as f64)),
+            ("round", jnum(self.round as f64)),
+            (
+                "results",
+                jarr(self.results.iter().map(CareerMatch::to_json).collect()),
+            ),
+            ("finished", jbool(self.finished)),
+            (
+                "history",
+                jarr(
+                    self.history
+                        .iter()
+                        .map(CareerSeasonSummary::to_json)
+                        .collect(),
+                ),
+            ),
+            (
+                "reviews",
+                jarr(self.reviews.iter().map(BoardReview::to_json).collect()),
+            ),
+            (
+                "objectives",
+                jarr(
+                    self.objectives
+                        .iter()
+                        .map(|objective| objective_to_json(*objective))
+                        .collect(),
+                ),
+            ),
+            ("reputation", jnum(self.reputation as f64)),
+            (
+                "cup",
+                self.cup.map(|cup| jnum(cup.0 as f64)).unwrap_or(Json::Null),
+            ),
+            ("qualified_for_cup", jbool(self.qualified_for_cup)),
+            ("contracts", self.contracts.to_json()),
+            ("manager_years", jnum(self.manager_years as f64)),
+            ("manager_wage", jnum(self.manager_wage as f64)),
+            ("status", self.status.to_json()),
+            (
+                "trophies",
+                jarr(self.trophies.iter().map(CareerTrophy::to_json).collect()),
+            ),
+            (
+                "job_offers",
+                jarr(self.job_offers.iter().map(JobOffer::to_json).collect()),
+            ),
+            (
+                "last_news",
+                jarr(self.last_news.iter().cloned().map(Json::Str).collect()),
+            ),
+            ("seed", jstr(self.seed.to_string())),
+            ("season_state", self.season_state.to_json()),
+        ])
+    }
+
+    pub fn from_json(j: &Json) -> Result<Self, String> {
+        Ok(Self {
+            team: TeamId(ju32_of(j, "team")?),
+            competition: CompetitionId(ju32_of(j, "competition")?),
+            season: ji32_of(j, "season")?,
+            round: jusize_of(j, "round")?,
+            results: jarr_field(j, "results")?
+                .iter()
+                .map(CareerMatch::from_json)
+                .collect::<Result<_, _>>()?,
+            finished: jbool_of(j, "finished")?,
+            history: jarr_field(j, "history")?
+                .iter()
+                .map(CareerSeasonSummary::from_json)
+                .collect::<Result<_, _>>()?,
+            reviews: jarr_field(j, "reviews")?
+                .iter()
+                .map(BoardReview::from_json)
+                .collect::<Result<_, _>>()?,
+            objectives: jarr_field(j, "objectives")?
+                .iter()
+                .map(objective_from_json)
+                .collect::<Result<_, _>>()?,
+            reputation: ju8_of(j, "reputation")?,
+            cup: opt_u32(j, "cup")?.map(CompetitionId),
+            qualified_for_cup: jbool_of(j, "qualified_for_cup")?,
+            contracts: match j.get("contracts") {
+                None | Some(Json::Null) => ContractBook::new(),
+                Some(value) => ContractBook::from_json(value)?,
+            },
+            manager_years: j
+                .get("manager_years")
+                .and_then(|value| value.as_f64())
+                .unwrap_or(CAREER_MANAGER_START_YEARS as f64) as u8,
+            manager_wage: j
+                .get("manager_wage")
+                .and_then(|value| value.as_f64())
+                .unwrap_or(200.0) as u32,
+            status: match j.get("status") {
+                None | Some(Json::Null) => SquadStatus::new(),
+                Some(value) => SquadStatus::from_json(value)?,
+            },
+            trophies: jarr_field(j, "trophies")?
+                .iter()
+                .map(CareerTrophy::from_json)
+                .collect::<Result<_, _>>()?,
+            job_offers: match j.get("job_offers") {
+                None | Some(Json::Null) => Vec::new(),
+                Some(value) => value
+                    .as_arr()
+                    .ok_or("'job_offers' no es una lista")?
+                    .iter()
+                    .map(JobOffer::from_json)
+                    .collect::<Result<_, _>>()?,
+            },
+            last_news: match j.get("last_news") {
+                None | Some(Json::Null) => Vec::new(),
+                Some(value) => value
+                    .as_arr()
+                    .ok_or("'last_news' no es una lista")?
+                    .iter()
+                    .map(|item| {
+                        item.as_str()
+                            .map(|text| text.to_string())
+                            .ok_or("noticia sin texto")
+                    })
+                    .collect::<Result<_, _>>()?,
+            },
+            seed: u64_text(j, "seed")?,
+            season_state: Season::from_json(jfield(j, "season_state")?)?,
+        })
+    }
+
+    pub fn save(&self, path: impl AsRef<Path>) -> Result<(), String> {
+        let path = path.as_ref();
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent)
+                    .map_err(|e| format!("no se pudo crear {}: {e}", parent.display()))?;
+            }
+        }
+        std::fs::write(path, self.to_json().to_string_pretty())
+            .map_err(|e| format!("no se pudo escribir {}: {e}", path.display()))
+    }
+
+    pub fn load(path: impl AsRef<Path>) -> Result<Self, String> {
+        let path = path.as_ref();
+        let contents = std::fs::read_to_string(path)
+            .map_err(|e| format!("no se pudo leer {}: {e}", path.display()))?;
+        let json = rb_core::json::parse(&contents)
+            .map_err(|e| format!("JSON inválido en {}: {e}", path.display()))?;
+        Self::from_json(&json)
+    }
+
+    /// Guarda la carrera en `dir/<nombre>.json`.
+    pub fn save_named(&self, dir: &Path, name: &str) -> Result<PathBuf, String> {
+        let path = dir.join(format!("{}.json", sanitize_name(name)));
+        self.save(&path)?;
+        Ok(path)
+    }
+}
+
+/// Directorio de carreras guardadas dentro del directorio de partidas.
+pub fn careers_dir(base: &Path) -> PathBuf {
+    base.join(CAREER_SAVE_SUBDIR)
+}
+
+/// Partida de carrera completa: el mundo y la carrera en un solo JSON.
+///
+/// Se guardan juntos para que cargar una carrera restaure exactamente el mismo
+/// mundo (planteles, presupuestos y competiciones) con el que se jugó.
+#[derive(Debug, Clone)]
+pub struct CareerSave {
+    pub world: World,
+    pub career: Career,
+}
+
+impl CareerSave {
+    pub fn to_json(&self) -> Json {
+        jobj(vec![
+            ("version", jnum(1.0)),
+            ("world", self.world.to_json()),
+            ("career", self.career.to_json()),
+        ])
+    }
+
+    pub fn from_json(j: &Json) -> Result<Self, String> {
+        Ok(Self {
+            world: World::from_json(jfield(j, "world")?)?,
+            career: Career::from_json(jfield(j, "career")?)?,
+        })
+    }
+
+    pub fn save(&self, path: impl AsRef<Path>) -> Result<(), String> {
+        let path = path.as_ref();
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent)
+                    .map_err(|e| format!("no se pudo crear {}: {e}", parent.display()))?;
+            }
+        }
+        std::fs::write(path, self.to_json().to_string_pretty())
+            .map_err(|e| format!("no se pudo escribir {}: {e}", path.display()))
+    }
+
+    pub fn load(path: impl AsRef<Path>) -> Result<Self, String> {
+        let path = path.as_ref();
+        let contents = std::fs::read_to_string(path)
+            .map_err(|e| format!("no se pudo leer {}: {e}", path.display()))?;
+        let json = rb_core::json::parse(&contents)
+            .map_err(|e| format!("JSON inválido en {}: {e}", path.display()))?;
+        Self::from_json(&json)
+    }
+
+    /// Guarda la partida en `dir/<nombre>.json`.
+    pub fn save_named(&self, dir: &Path, name: &str) -> Result<PathBuf, String> {
+        let path = dir.join(format!("{}.json", sanitize_name(name)));
+        self.save(&path)?;
+        Ok(path)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Mercado
+// ---------------------------------------------------------------------------
+
+/// Valor de mercado aproximado: overall² ajustado por edad.
+pub fn player_value(player: &Player) -> u32 {
+    let overall = player.overall() as u32;
+    let age_factor: u32 = match player.age {
+        0..=23 => 140,
+        24..=28 => 120,
+        29..=31 => 90,
+        32..=34 => 60,
+        _ => 35,
+    };
+    (overall * overall / 4) * age_factor / 100
+}
+
+/// Costo de fichar a un jugador: valor de mercado o prima de agente libre.
+pub fn signing_cost(player: &Player) -> u32 {
+    let value = player_value(player);
+    let cost = if player.team.is_none() {
+        value * FREE_AGENT_FEE_PERCENT / 100
+    } else {
+        value
+    };
+    cost.max(1)
+}
+
+// ---------------------------------------------------------------------------
+// Dirigencia
+// ---------------------------------------------------------------------------
+
+/// Objetivos que fija la dirigencia según la jerarquía del club en su liga.
+///
+/// El club se ubica por reputación (1 = el más reputado); si se espera que
+/// pelee arriba se le pide un top N, si se espera que pelee abajo solo se le
+/// pide no descender. Los tres mejores también juegan por la copa.
+pub fn board_objectives(
+    world: &World,
+    team: TeamId,
+    competition: CompetitionId,
+) -> Vec<BoardObjective> {
+    let Some(league) = world.competition(competition) else {
+        return vec![BoardObjective::AvoidRelegation];
+    };
+    let team_count = league.teams.len().max(2);
+    let reputation = world.team(team).map(|club| club.reputation).unwrap_or(50);
+    let expected = 1 + league
+        .teams
+        .iter()
+        .filter(|other| world.team(**other).map(|club| club.reputation).unwrap_or(0) > reputation)
+        .count();
+    let expected = expected.min(team_count);
+
+    let mut objectives = Vec::new();
+    if expected <= (team_count / 2).max(1) {
+        let target = expected.saturating_sub(2).max(1);
+        objectives.push(BoardObjective::FinishTop(target));
+    } else {
+        objectives.push(BoardObjective::AvoidRelegation);
+    }
+    if expected <= 3 {
+        objectives.push(BoardObjective::WinCup);
+    }
+    objectives
+}
+
+/// ¿Se cumplió `objective`? `relegated` indica descenso y `cup_won` la copa.
+pub fn evaluate_objective(
+    objective: BoardObjective,
+    position: usize,
+    relegated: bool,
+    cup_won: bool,
+) -> bool {
+    match objective {
+        BoardObjective::FinishTop(limit) => position >= 1 && position <= limit,
+        BoardObjective::AvoidRelegation => !relegated,
+        BoardObjective::WinCup => cup_won,
+    }
+}
+
+/// Premio de la dirigencia: siempre paga algo por temporada jugada, y suma por
+/// posición, objetivos, copa y ascenso; descuenta reputación si hubo descenso.
+pub fn board_award(
+    position: usize,
+    team_count: usize,
+    objectives_met: usize,
+    objectives_total: usize,
+    cup_won: bool,
+    promoted: bool,
+    relegated: bool,
+) -> BoardAward {
+    let team_count = team_count.max(1);
+    let position = position.clamp(1, team_count);
+    let mut budget: u32 = 800 + (team_count + 1 - position) as u32 * 300;
+    if cup_won {
+        budget = budget.saturating_add(2_000);
+    }
+    if promoted {
+        budget = budget.saturating_add(1_500);
+    }
+    if relegated {
+        budget = budget.saturating_sub(500);
+    }
+
+    let mut reputation: i8 = 0;
+    if objectives_total > 0 {
+        if objectives_met == objectives_total {
+            budget = budget.saturating_add(1_500);
+            reputation += 4;
+        } else if objectives_met == 0 {
+            reputation -= 4;
+        } else {
+            reputation += 1;
+        }
+    }
+    if position == 1 {
+        reputation += 2;
+    }
+    if promoted {
+        reputation += 2;
+    }
+    if relegated {
+        reputation -= 3;
+    }
+    BoardAward {
+        budget,
+        reputation: reputation.clamp(-9, 9),
+    }
+}
+
+/// Reacción textual de la dirigencia al cierre de temporada.
+///
+/// Refleja el cumplimiento de objetivos en el mensaje que ve el jugador; el
+/// premio económico sigue saliendo de [`board_award`].
+pub fn board_reaction(
+    objectives_met: usize,
+    objectives_total: usize,
+    position: usize,
+    team_count: usize,
+    cup_won: bool,
+    relegated: bool,
+    award: &BoardAward,
+) -> String {
+    let mut parts = Vec::new();
+    if relegated {
+        parts.push("La dirigencia está muy disconforme con el descenso.".to_string());
+    } else if objectives_total > 0 && objectives_met == objectives_total {
+        parts.push("La dirigencia está satisfecha: todos los objetivos cumplidos.".to_string());
+    } else if objectives_total > 0 && objectives_met == 0 {
+        parts.push("La dirigencia está decepcionada: ningún objetivo cumplido.".to_string());
+    } else {
+        parts.push(format!(
+            "La dirigencia esperaba más: {objectives_met}/{objectives_total} objetivos."
+        ));
+    }
+    if cup_won {
+        parts.push("El título de copa fortalece tu posición.".to_string());
+    }
+    if position == 1 && team_count > 0 {
+        parts.push("El título de liga es un golpe de autoridad.".to_string());
+    }
+    parts.push(format!(
+        "Premio {} · reputación {:+}.",
+        award.budget, award.reputation
+    ));
+    parts.join(" ")
+}
+
+/// Contratos iniciales del plantel: años y sueldo deterministas por semilla.
+pub fn initial_contracts(world: &World, team: TeamId, seed: u64) -> ContractBook {
+    let mut book = ContractBook::new();
+    let Some(club) = world.team(team) else {
+        return book;
+    };
+    for player in &club.squad {
+        let Some(footballer) = world.player(*player) else {
+            continue;
+        };
+        let mut rng = Rng::from_parts(seed, player.0 as u64 ^ 0xC0A7_2017);
+        let years = rng.range_u32(1, CONTRACT_MAX_YEARS as u32) as u8;
+        book.set(*player, Contract::new(years, player_wage(footballer)));
+    }
+    book
+}
+
+// ---------------------------------------------------------------------------
+// Serialización de la carrera
+// ---------------------------------------------------------------------------
+
+impl CareerMatch {
+    fn to_json(&self) -> Json {
+        jobj(vec![
+            ("round", jnum(self.round as f64)),
+            ("home", jnum(self.home.0 as f64)),
+            ("away", jnum(self.away.0 as f64)),
+            ("home_goals", jnum(self.home_goals as f64)),
+            ("away_goals", jnum(self.away_goals as f64)),
+        ])
+    }
+
+    fn from_json(j: &Json) -> Result<Self, String> {
+        Ok(Self {
+            round: jusize_of(j, "round")?,
+            home: TeamId(ju32_of(j, "home")?),
+            away: TeamId(ju32_of(j, "away")?),
+            home_goals: ju8_of(j, "home_goals")?,
+            away_goals: ju8_of(j, "away_goals")?,
+        })
+    }
+}
+
+impl CareerSeasonSummary {
+    fn to_json(&self) -> Json {
+        jobj(vec![
+            ("season", jnum(self.season as f64)),
+            ("position", jnum(self.position as f64)),
+            ("champion", jnum(self.champion.0 as f64)),
+            (
+                "cup_champion",
+                self.cup_champion
+                    .map(|team| jnum(team.0 as f64))
+                    .unwrap_or(Json::Null),
+            ),
+            ("points", jnum(self.points as f64)),
+            ("played", jnum(self.played as f64)),
+            ("awards", self.awards.to_json()),
+        ])
+    }
+
+    fn from_json(j: &Json) -> Result<Self, String> {
+        Ok(Self {
+            season: ji32_of(j, "season")?,
+            position: jusize_of(j, "position")?,
+            champion: TeamId(ju32_of(j, "champion")?),
+            cup_champion: opt_u32(j, "cup_champion")?.map(TeamId),
+            points: ju32_of(j, "points")?,
+            played: ju32_of(j, "played")?,
+            awards: match j.get("awards") {
+                None | Some(Json::Null) => SeasonAwards::default(),
+                Some(value) => SeasonAwards::from_json(value)?,
+            },
+        })
+    }
+}
+
+impl BoardReview {
+    fn to_json(&self) -> Json {
+        jobj(vec![
+            ("season", jnum(self.season as f64)),
+            ("position", jnum(self.position as f64)),
+            ("champion", jnum(self.champion.0 as f64)),
+            (
+                "cup_champion",
+                self.cup_champion
+                    .map(|team| jnum(team.0 as f64))
+                    .unwrap_or(Json::Null),
+            ),
+            (
+                "objectives",
+                jarr(
+                    self.objectives
+                        .iter()
+                        .map(|objective| objective_to_json(*objective))
+                        .collect(),
+                ),
+            ),
+            (
+                "met",
+                jarr(self.met.iter().map(|met| jbool(*met)).collect()),
+            ),
+            ("promoted", jbool(self.promoted)),
+            ("relegated", jbool(self.relegated)),
+            ("cup_qualified", jbool(self.cup_qualified)),
+            ("budget_award", jnum(self.budget_award as f64)),
+            ("reputation_change", jnum(self.reputation_change as f64)),
+            ("wage_bill", jnum(self.wage_bill as f64)),
+            ("season_income", jnum(self.season_income as f64)),
+            ("board_message", jstr(self.board_message.clone())),
+        ])
+    }
+
+    fn from_json(j: &Json) -> Result<Self, String> {
+        Ok(Self {
+            season: ji32_of(j, "season")?,
+            position: jusize_of(j, "position")?,
+            champion: TeamId(ju32_of(j, "champion")?),
+            cup_champion: opt_u32(j, "cup_champion")?.map(TeamId),
+            objectives: jarr_field(j, "objectives")?
+                .iter()
+                .map(objective_from_json)
+                .collect::<Result<_, _>>()?,
+            met: jarr_field(j, "met")?
+                .iter()
+                .map(|value| value.as_bool().ok_or("objetivo sin booleano"))
+                .collect::<Result<_, _>>()?,
+            promoted: jbool_of(j, "promoted")?,
+            relegated: jbool_of(j, "relegated")?,
+            cup_qualified: jbool_of(j, "cup_qualified")?,
+            budget_award: ju32_of(j, "budget_award")?,
+            reputation_change: ji32_of(j, "reputation_change")? as i8,
+            wage_bill: j.get("wage_bill").and_then(|v| v.as_f64()).unwrap_or(0.0) as u32,
+            season_income: j
+                .get("season_income")
+                .and_then(|v| v.as_f64())
+                .unwrap_or(0.0) as u32,
+            board_message: j
+                .get("board_message")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string(),
+        })
+    }
+}
+
+impl CareerTrophy {
+    fn to_json(&self) -> Json {
+        jobj(vec![
+            ("season", jnum(self.season as f64)),
+            ("competition", jnum(self.competition.0 as f64)),
+            ("name", jstr(self.name.clone())),
+        ])
+    }
+
+    fn from_json(j: &Json) -> Result<Self, String> {
+        Ok(Self {
+            season: ji32_of(j, "season")?,
+            competition: CompetitionId(ju32_of(j, "competition")?),
+            name: jstr_of(j, "name")?,
+        })
+    }
+}
+
+impl JobOffer {
+    fn to_json(&self) -> Json {
+        jobj(vec![
+            ("club", jnum(self.club.0 as f64)),
+            ("competition", jnum(self.competition.0 as f64)),
+            ("wage", jnum(self.wage as f64)),
+            ("years", jnum(self.years as f64)),
+            ("prestige", jnum(self.prestige as f64)),
+        ])
+    }
+
+    fn from_json(j: &Json) -> Result<Self, String> {
+        Ok(Self {
+            club: TeamId(ju32_of(j, "club")?),
+            competition: CompetitionId(ju32_of(j, "competition")?),
+            wage: ju32_of(j, "wage")?,
+            years: ju8_of(j, "years")?,
+            prestige: ju8_of(j, "prestige")?,
+        })
+    }
+}
+
+fn objective_to_json(objective: BoardObjective) -> Json {
+    match objective {
+        BoardObjective::FinishTop(limit) => jobj(vec![
+            ("kind", jstr("finish_top")),
+            ("limit", jnum(limit as f64)),
+        ]),
+        BoardObjective::AvoidRelegation => jobj(vec![("kind", jstr("avoid_relegation"))]),
+        BoardObjective::WinCup => jobj(vec![("kind", jstr("win_cup"))]),
+    }
+}
+
+fn objective_from_json(j: &Json) -> Result<BoardObjective, String> {
+    match jstr_of(j, "kind")?.as_str() {
+        "finish_top" => Ok(BoardObjective::FinishTop(ju32_of(j, "limit")? as usize)),
+        "avoid_relegation" => Ok(BoardObjective::AvoidRelegation),
+        "win_cup" => Ok(BoardObjective::WinCup),
+        other => Err(format!("objetivo desconocido '{other}'")),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Ascensos y descensos
+// ---------------------------------------------------------------------------
+
+/// Aplica el reporte de fin de temporada a las ligas del mundo: cada equipo
+/// descendido baja una división y cada ascendido sube una. Los tamaños de las
+/// ligas no cambian (se intercambian los equipos).
+fn apply_division_changes(world: &mut World, report: &SeasonReport) {
+    let mut leagues: Vec<CompetitionId> = world
+        .competitions
+        .values()
+        .filter(|competition| competition.kind == CompetitionKind::League)
+        .map(|competition| competition.id)
+        .collect();
+    if leagues.len() < 2 {
+        return;
+    }
+    leagues.sort_by_key(|id| {
+        (
+            world
+                .competition(*id)
+                .map(|competition| competition.level)
+                .unwrap_or(1),
+            id.0,
+        )
+    });
+
+    let mut moves: Vec<(TeamId, CompetitionId, CompetitionId)> = Vec::new();
+    for team in &report.relegated {
+        if let Some(pair) = division_pair(world, &leagues, *team, true) {
+            moves.push((*team, pair.0, pair.1));
+        }
+    }
+    for team in &report.promoted {
+        if let Some(pair) = division_pair(world, &leagues, *team, false) {
+            moves.push((*team, pair.0, pair.1));
+        }
+    }
+
+    for (team, from, to) in moves {
+        if let Some(competition) = world.competition_mut(from) {
+            competition.teams.retain(|other| *other != team);
+        }
+        if let Some(competition) = world.competition_mut(to) {
+            if !competition.teams.contains(&team) {
+                competition.teams.push(team);
+            }
+        }
+    }
+}
+
+/// Competición actual del equipo y vecina en la dirección pedida.
+fn division_pair(
+    world: &World,
+    leagues: &[CompetitionId],
+    team: TeamId,
+    down: bool,
+) -> Option<(CompetitionId, CompetitionId)> {
+    let index = leagues.iter().position(|id| {
+        world
+            .competition(*id)
+            .map(|competition| competition.teams.contains(&team))
+            .unwrap_or(false)
+    })?;
+    let target = if down {
+        index + 1
+    } else {
+        index.checked_sub(1)?
+    };
+    Some((*leagues.get(index)?, *leagues.get(target)?))
+}
+
+// ---------------------------------------------------------------------------
+// Helpers
+// ---------------------------------------------------------------------------
+
+/// Semilla estable de un partido: depende de la semilla, la jornada y el
+/// partido, nunca del orden de iteración de un `HashMap`.
+fn match_seed(
+    seed: u64,
+    round: usize,
+    competition: CompetitionId,
+    index: usize,
+    ordinal: usize,
+) -> u64 {
+    let mut value = seed.wrapping_add((round as u64 + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15));
+    value ^= (competition.0 as u64) << 32;
+    value ^= (index as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    value ^= (ordinal as u64).wrapping_mul(0x94D0_49BB_1331_11EB);
+    value
+}
+
+// ---------------------------------------------------------------------------
+// JSON helpers
+// ---------------------------------------------------------------------------
+
+fn jnum(value: f64) -> Json {
+    Json::Num(value)
+}
+
+fn jstr(value: impl Into<String>) -> Json {
+    Json::Str(value.into())
+}
+
+fn jbool(value: bool) -> Json {
+    Json::Bool(value)
+}
+
+fn jobj(fields: Vec<(&str, Json)>) -> Json {
+    Json::Obj(
+        fields
+            .into_iter()
+            .map(|(key, value)| (key.to_string(), value))
+            .collect(),
+    )
+}
+
+fn jarr(items: Vec<Json>) -> Json {
+    Json::Arr(items)
+}
+
+fn jfield<'a>(j: &'a Json, key: &str) -> Result<&'a Json, String> {
+    j.get(key).ok_or_else(|| format!("falta el campo '{key}'"))
+}
+
+fn jarr_field<'a>(j: &'a Json, key: &str) -> Result<&'a [Json], String> {
+    jfield(j, key)?
+        .as_arr()
+        .ok_or_else(|| format!("'{key}' no es una lista"))
+}
+
+fn jstr_of(j: &Json, key: &str) -> Result<String, String> {
+    jfield(j, key)?
+        .as_str()
+        .map(|value| value.to_string())
+        .ok_or_else(|| format!("'{key}' no es texto"))
+}
+
+fn jbool_of(j: &Json, key: &str) -> Result<bool, String> {
+    jfield(j, key)?
+        .as_bool()
+        .ok_or_else(|| format!("'{key}' no es booleano"))
+}
+
+fn jnum_of(j: &Json, key: &str) -> Result<f64, String> {
+    jfield(j, key)?
+        .as_f64()
+        .ok_or_else(|| format!("'{key}' no es número"))
+}
+
+fn ju8_of(j: &Json, key: &str) -> Result<u8, String> {
+    Ok(jnum_of(j, key)? as u8)
+}
+
+fn ju32_of(j: &Json, key: &str) -> Result<u32, String> {
+    Ok(jnum_of(j, key)? as u32)
+}
+
+fn ji32_of(j: &Json, key: &str) -> Result<i32, String> {
+    Ok(jnum_of(j, key)? as i32)
+}
+
+fn jusize_of(j: &Json, key: &str) -> Result<usize, String> {
+    Ok(jnum_of(j, key)? as usize)
+}
+
+fn opt_u32(j: &Json, key: &str) -> Result<Option<u32>, String> {
+    match j.get(key) {
+        None | Some(Json::Null) => Ok(None),
+        Some(value) => value
+            .as_f64()
+            .map(|number| Some(number as u32))
+            .ok_or_else(|| format!("'{key}' no es número")),
+    }
+}
+
+/// Lee un `u64` guardado como texto (o número, por compatibilidad).
+fn u64_text(j: &Json, key: &str) -> Result<u64, String> {
+    let value = jfield(j, key)?;
+    if let Some(text) = value.as_str() {
+        return text
+            .parse::<u64>()
+            .map_err(|_| format!("'{key}' no es un entero"));
+    }
+    value
+        .as_f64()
+        .map(|number| number as u64)
+        .ok_or_else(|| format!("'{key}' no es número"))
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rb_data::{Competition, CompetitionFormat};
+
+    fn career_for_sample() -> (World, Career) {
+        let world = World::sample();
+        let team = *world.teams.keys().next().unwrap();
+        let career = Career::new(&world, team, 2017).unwrap();
+        (world, career)
+    }
+
+    /// Mundo con dos divisiones: primera de 6 y segunda de 4.
+    fn two_division_world() -> (World, CompetitionId, CompetitionId, TeamId) {
+        let mut world = World::sample();
+        let first = world
+            .competitions
+            .values()
+            .find(|competition| competition.kind == CompetitionKind::League)
+            .unwrap()
+            .id;
+        let teams = world.competition(first).unwrap().teams.clone();
+        let rules = world.competition(first).unwrap().rules.clone();
+        let format = world.competition(first).unwrap().format.clone();
+
+        let second_id = world.alloc_competition_id();
+        let mut second = Competition::empty(second_id);
+        second.name = "Segunda División".into();
+        second.short_name = "SD".into();
+        second.kind = CompetitionKind::League;
+        second.level = 2;
+        second.rules = rules;
+        second.format = CompetitionFormat { legs: 1, ..format };
+        second.teams = teams[6..].to_vec();
+        world.add_competition(second);
+
+        let first_competition = world.competition_mut(first).unwrap();
+        first_competition.teams.truncate(6);
+        first_competition.level = 1;
+
+        let team = teams[8]; // juega en segunda
+        (world, first, second_id, team)
+    }
+
+    #[test]
+    fn new_requires_team_in_competition() {
+        let world = World::sample();
+        assert!(Career::new(&world, TeamId(9_999), 1).is_err());
+        let team = *world.teams.keys().next().unwrap();
+        assert!(Career::new(&world, team, 1).is_ok());
+    }
+
+    #[test]
+    fn playing_a_matchday_updates_the_shared_table() {
+        let (mut world, mut career) = career_for_sample();
+        let first = career.play_next_round(&mut world, 5).unwrap();
+        assert!(!first.is_empty());
+        // La tabla sale de rb-comp: no hay una copia propia en la carrera.
+        let table = career.table(&world);
+        assert!(table.entries().iter().any(|entry| entry.played > 0));
+        assert!(career.position(&world) >= 1);
+        assert_eq!(career.round, 1);
+        assert_eq!(career.results.len(), first.len());
+        assert_eq!(career.season_state().played_count(), career.results.len());
+    }
+
+    #[test]
+    fn simulate_rest_finishes_the_season() {
+        let (mut world, mut career) = career_for_sample();
+        let played = career.simulate_rest(&mut world, 11).unwrap();
+        assert!(played > 0);
+        assert!(career.finished);
+        assert_eq!(played, career.season_state().played_count());
+        assert_eq!(
+            career.season_state().played_count(),
+            career.season_state().match_count()
+        );
+        assert!(career.play_next_round(&mut world, 1).is_err());
+        assert!(career
+            .season_state()
+            .competitions
+            .iter()
+            .all(|competition| competition.matches.iter().all(|m| m.result.is_some())));
+    }
+
+    #[test]
+    fn next_season_resets_records_history_and_awards_budget() {
+        let (mut world, mut career) = career_for_sample();
+        assert!(career.next_season(&mut world).is_err());
+        career.simulate_rest(&mut world, 3).unwrap();
+        let season = career.season;
+        let budget = world.team(career.team).unwrap().budget;
+        career.next_season(&mut world).unwrap();
+        assert_eq!(career.season, season + 1);
+        assert_eq!(career.round, 0);
+        assert!(career.results.is_empty());
+        assert!(!career.finished);
+        assert_eq!(career.history.len(), 1);
+        assert_eq!(career.last_summary().unwrap().season, season);
+        assert!(world.team(career.team).unwrap().budget > budget);
+        assert!(career.last_review().is_some());
+        assert!(!career.objectives.is_empty());
+    }
+
+    #[test]
+    fn full_season_uses_shared_engine_and_rolls_over() {
+        let mut world = World::sample();
+        let team = *world.teams.keys().next().unwrap();
+        let mut career = Career::new(&world, team, 2017).unwrap();
+        // Liga + copa + supercopa viven en la misma temporada compartida.
+        assert!(career.season_state().competitions.len() >= 3);
+        assert_eq!(career.season, world.meta.season);
+        assert_eq!(career.division(&world), 1);
+
+        let played = career.simulate_rest(&mut world, 11).unwrap();
+        assert!(career.finished);
+        assert_eq!(played, career.season_state().match_count());
+        assert!(career.total_rounds() > 0);
+
+        // Todos los equipos de la liga jugaron todos sus partidos.
+        let table = career.table(&world);
+        let teams = career.team_ids(&world).len() as u32;
+        assert!(table
+            .entries()
+            .iter()
+            .all(|entry| entry.played == (teams - 1) * 2));
+
+        let budget = world.team(team).unwrap().budget;
+        career.next_season(&mut world).unwrap();
+        assert_eq!(career.season, world.meta.season);
+        assert_eq!(career.history.len(), 1);
+        assert_eq!(career.reviews.len(), 1);
+        assert_eq!(career.round, 0);
+        assert!(world.team(team).unwrap().budget > budget);
+        assert!(career.season_state().competitions.len() >= 3);
+
+        // Segunda temporada seguida: la carrera sigue siendo coherente.
+        career.simulate_rest(&mut world, 12).unwrap();
+        assert!(career.finished);
+        career.next_season(&mut world).unwrap();
+        assert_eq!(career.history.len(), 2);
+        assert_eq!(career.reviews.len(), 2);
+        assert_eq!(career.round, 0);
+        assert!(!career.finished);
+        assert!(world
+            .competition(career.competition)
+            .unwrap()
+            .teams
+            .contains(&team));
+    }
+
+    #[test]
+    fn market_and_signing_respect_budget() {
+        let (mut world, mut career) = career_for_sample();
+        let candidates = career.market_candidates(&world);
+        assert!(!candidates.is_empty());
+        let player = candidates[0];
+
+        world.team_mut(career.team).unwrap().budget = 0;
+        assert!(career.sign_player(&mut world, player).is_err());
+
+        world.team_mut(career.team).unwrap().budget = 1_000_000;
+        let before = world.team(career.team).unwrap().budget;
+        career.sign_player(&mut world, player).unwrap();
+        assert_eq!(world.player(player).unwrap().team, Some(career.team));
+        assert!(world.team(career.team).unwrap().budget < before);
+        assert!(world.validate().is_empty());
+    }
+
+    #[test]
+    fn squad_limit_blocks_signings() {
+        let (mut world, mut career) = career_for_sample();
+        let size = world.team(career.team).unwrap().squad.len();
+        world
+            .competition_mut(career.competition)
+            .unwrap()
+            .rules
+            .max_squad = size as u16;
+        let player = career.market_candidates(&world)[0];
+        assert!(career.sign_player(&mut world, player).is_err());
+
+        world
+            .competition_mut(career.competition)
+            .unwrap()
+            .rules
+            .max_squad = (size + 5) as u16;
+        world.team_mut(career.team).unwrap().budget = 1_000_000;
+        career.sign_player(&mut world, player).unwrap();
+        assert_eq!(world.team(career.team).unwrap().squad.len(), size + 1);
+    }
+
+    #[test]
+    fn selling_credits_budget_and_requires_min_squad() {
+        let (mut world, mut career) = career_for_sample();
+        // Aseguramos un comprador con presupuesto de sobra.
+        let buyer = *world.teams.keys().find(|id| **id != career.team).unwrap();
+        world.team_mut(buyer).unwrap().budget = 1_000_000;
+        let budget = world.team(career.team).unwrap().budget;
+        let player = world.team(career.team).unwrap().squad[0];
+        career.sell_player(&mut world, player).unwrap();
+        assert!(!world.team(career.team).unwrap().squad.contains(&player));
+        assert!(world.team(career.team).unwrap().budget > budget);
+        assert!(world.validate().is_empty());
+
+        while world.team(career.team).unwrap().squad.len() > CAREER_MIN_SQUAD {
+            let player = world.team(career.team).unwrap().squad[0];
+            career.sell_player(&mut world, player).unwrap();
+        }
+        let player = world.team(career.team).unwrap().squad[0];
+        assert!(career.sell_player(&mut world, player).is_err());
+    }
+
+    #[test]
+    fn free_agents_are_marked_and_cheaper() {
+        let (mut world, mut career) = career_for_sample();
+        let target = world
+            .players
+            .values()
+            .filter(|player| player.team.is_some() && player.team != Some(career.team))
+            .max_by_key(|player| player.overall())
+            .unwrap()
+            .id;
+        world.transfer_player(target, None).unwrap();
+        assert!(career.free_agents(&world).contains(&target));
+
+        let entry = career
+            .market_entries(&world)
+            .into_iter()
+            .find(|entry| entry.player == target)
+            .unwrap();
+        assert!(entry.free_agent);
+        assert!(entry.club.is_none());
+        assert!(entry.cost < player_value(world.player(target).unwrap()));
+
+        world.team_mut(career.team).unwrap().budget = 100_000;
+        career.sign_player(&mut world, target).unwrap();
+        assert_eq!(world.player(target).unwrap().team, Some(career.team));
+        assert!(career.free_agents(&world).is_empty());
+    }
+
+    #[test]
+    fn objectives_depend_on_expectations() {
+        let world = World::sample();
+        let league = world
+            .competitions
+            .values()
+            .find(|competition| competition.kind == CompetitionKind::League)
+            .unwrap()
+            .id;
+        let teams = world.competition(league).unwrap().teams.clone();
+
+        let best = *teams
+            .iter()
+            .max_by_key(|team| world.team(**team).unwrap().reputation)
+            .unwrap();
+        let objectives = board_objectives(&world, best, league);
+        assert!(objectives
+            .iter()
+            .any(|objective| matches!(objective, BoardObjective::FinishTop(_))));
+        assert!(objectives.contains(&BoardObjective::WinCup));
+        assert!(objectives
+            .iter()
+            .all(|objective| !objective.label().is_empty()));
+
+        let worst = *teams
+            .iter()
+            .min_by_key(|team| world.team(**team).unwrap().reputation)
+            .unwrap();
+        let objectives = board_objectives(&world, worst, league);
+        assert!(objectives.contains(&BoardObjective::AvoidRelegation));
+        assert!(!objectives.contains(&BoardObjective::WinCup));
+    }
+
+    #[test]
+    fn objectives_are_evaluated() {
+        assert!(evaluate_objective(
+            BoardObjective::FinishTop(3),
+            2,
+            false,
+            false
+        ));
+        assert!(!evaluate_objective(
+            BoardObjective::FinishTop(3),
+            4,
+            false,
+            false
+        ));
+        assert!(evaluate_objective(
+            BoardObjective::AvoidRelegation,
+            8,
+            false,
+            false
+        ));
+        assert!(!evaluate_objective(
+            BoardObjective::AvoidRelegation,
+            8,
+            true,
+            false
+        ));
+        assert!(evaluate_objective(BoardObjective::WinCup, 8, false, true));
+        assert!(!evaluate_objective(BoardObjective::WinCup, 1, false, false));
+    }
+
+    #[test]
+    fn board_award_rewards_success() {
+        let good = board_award(1, 10, 2, 2, true, false, false);
+        let bad = board_award(10, 10, 0, 2, false, false, true);
+        assert!(good.budget > bad.budget);
+        assert!(good.reputation > 0);
+        assert!(bad.reputation < 0);
+        // Aun en la peor temporada la dirigencia gira dinero: el club no quiebra.
+        assert!(bad.budget > 0);
+    }
+
+    #[test]
+    fn promotion_and_relegation_update_divisions() {
+        let (mut world, first, second, team) = two_division_world();
+        let mut career = Career::new(&world, team, 3).unwrap();
+        assert_eq!(career.competition, second);
+        assert_eq!(career.division(&world), 2);
+
+        career.simulate_rest(&mut world, 9).unwrap();
+        assert!(career.finished);
+
+        let first_table = career.standings(first);
+        let second_table = career.standings(second);
+        assert_eq!(first_table.len(), 6);
+        assert_eq!(second_table.len(), 4);
+        let relegated: Vec<TeamId> = first_table[first_table.len() - 2..]
+            .iter()
+            .map(|entry| entry.team)
+            .collect();
+        let promoted: Vec<TeamId> = second_table[..2].iter().map(|entry| entry.team).collect();
+
+        career.next_season(&mut world).unwrap();
+
+        for team in &relegated {
+            assert!(world.competition(second).unwrap().teams.contains(team));
+            assert!(!world.competition(first).unwrap().teams.contains(team));
+        }
+        for team in &promoted {
+            assert!(world.competition(first).unwrap().teams.contains(team));
+            assert!(!world.competition(second).unwrap().teams.contains(team));
+        }
+        assert_eq!(world.competition(first).unwrap().teams.len(), 6);
+        assert_eq!(world.competition(second).unwrap().teams.len(), 4);
+
+        // La carrera sigue al equipo si cambió de división.
+        let expected = if promoted.contains(&career.team) {
+            first
+        } else {
+            second
+        };
+        assert_eq!(career.competition, expected);
+        assert!(world
+            .competition(career.competition)
+            .unwrap()
+            .teams
+            .contains(&career.team));
+    }
+
+    #[test]
+    fn same_seed_reproduces_the_same_career() {
+        let world = World::sample();
+        let team = *world.teams.keys().next().unwrap();
+        let mut world_a = world.clone();
+        let mut world_b = world.clone();
+        let mut career_a = Career::new(&world_a, team, 1234).unwrap();
+        let mut career_b = Career::new(&world_b, team, 1234).unwrap();
+
+        career_a.simulate_rest(&mut world_a, 77).unwrap();
+        career_b.simulate_rest(&mut world_b, 77).unwrap();
+        assert_eq!(career_a.results, career_b.results);
+        assert_eq!(career_a.table(&world_a), career_b.table(&world_b));
+
+        career_a.next_season(&mut world_a).unwrap();
+        career_b.next_season(&mut world_b).unwrap();
+        assert_eq!(career_a.season, career_b.season);
+        assert_eq!(career_a.history, career_b.history);
+        assert_eq!(career_a.reviews, career_b.reviews);
+        assert_eq!(career_a.table(&world_a), career_b.table(&world_b));
+        assert_eq!(
+            world_a.team(team).unwrap().budget,
+            world_b.team(team).unwrap().budget
+        );
+    }
+
+    #[test]
+    fn different_seed_changes_results() {
+        let world = World::sample();
+        let team = *world.teams.keys().next().unwrap();
+        let mut world_a = world.clone();
+        let mut world_b = world.clone();
+        let mut career_a = Career::new(&world_a, team, 1).unwrap();
+        let mut career_b = Career::new(&world_b, team, 2).unwrap();
+        let round_a = career_a.play_next_round(&mut world_a, 5).unwrap();
+        let round_b = career_b.play_next_round(&mut world_b, 5).unwrap();
+        assert_ne!(round_a, round_b);
+    }
+
+    #[test]
+    fn player_value_peaks_at_young_age() {
+        let world = World::sample();
+        let mut player = world.players.values().next().unwrap().clone();
+        player.age = 22;
+        let young = player_value(&player);
+        player.age = 35;
+        assert!(young > player_value(&player));
+    }
+
+    #[test]
+    fn contracts_start_for_every_squad_member() {
+        let (world, career) = career_for_sample();
+        let squad = world.team(career.team).unwrap().squad.len();
+        assert_eq!(career.contracts.len(), squad);
+        assert!(career.wage_bill() > 0);
+        assert!(career.season_income() > 0);
+        assert!(career
+            .squad_players(&world)
+            .iter()
+            .all(|player| career.contract_of(*player).is_some()));
+    }
+
+    #[test]
+    fn renewing_contract_extends_years_and_charges_budget() {
+        let (mut world, mut career) = career_for_sample();
+        world.team_mut(career.team).unwrap().budget = 100_000;
+        let player = career.squad_players(&world)[0];
+        let before = world.team(career.team).unwrap().budget;
+        let message = career.renew_contract(&mut world, player).unwrap();
+        assert!(!message.is_empty());
+        assert_eq!(
+            career.contract_of(player).unwrap().years,
+            CAREER_RENEWAL_YEARS
+        );
+        assert!(world.team(career.team).unwrap().budget < before);
+
+        let other = world
+            .players
+            .values()
+            .find(|player| player.team != Some(career.team))
+            .unwrap()
+            .id;
+        assert!(career.renew_contract(&mut world, other).is_err());
+    }
+
+    #[test]
+    fn manager_contract_renews_only_near_expiry() {
+        let (_world, mut career) = career_for_sample();
+        assert!(career.renew_manager_contract().is_err());
+        career.manager_years = 1;
+        career.renew_manager_contract().unwrap();
+        assert_eq!(career.manager_years, 2);
+    }
+
+    #[test]
+    fn next_season_settles_wages_and_reports_board_message() {
+        let (mut world, mut career) = career_for_sample();
+        career.simulate_rest(&mut world, 7).unwrap();
+        let budget = world.team(career.team).unwrap().budget;
+        career.next_season(&mut world).unwrap();
+        let review = career.last_review().unwrap();
+        assert!(review.wage_bill > 0);
+        assert!(review.season_income > 0);
+        assert!(!review.board_message.is_empty());
+        assert!(review.board_message.contains("dirigencia"));
+        // Ingresos + premio superan los sueldos en el mundo de ejemplo.
+        assert!(world.team(career.team).unwrap().budget > budget);
+    }
+
+    #[test]
+    fn availability_handicap_reduces_goals_only_with_bajas() {
+        let (world, mut career) = career_for_sample();
+        let squad = career.squad_players(&world);
+        for player in squad.iter().take(10) {
+            career.status.injuries.insert(
+                *player,
+                Injury {
+                    kind: crate::contracts::InjuryKind::Muscle,
+                    matches_out: 4,
+                },
+            );
+        }
+        let mut result = MatchResult::new(3, 0);
+        let mut news = Vec::new();
+        career.handicap_for_availability(
+            &world,
+            career.team,
+            TeamId(9_999),
+            &mut result,
+            &mut news,
+        );
+        assert!(result.home_goals < 3);
+        assert!(!news.is_empty());
+
+        let (healthy_world, healthy) = career_for_sample();
+        let mut result = MatchResult::new(3, 0);
+        let mut news = Vec::new();
+        healthy.handicap_for_availability(
+            &healthy_world,
+            healthy.team,
+            TeamId(9_999),
+            &mut result,
+            &mut news,
+        );
+        assert_eq!(result.home_goals, 3);
+        assert!(news.is_empty());
+    }
+
+    #[test]
+    fn squad_events_are_deterministic() {
+        let world = World::sample();
+        let team = *world.teams.keys().next().unwrap();
+        let mut first = Career::new(&world, team, 5).unwrap();
+        let mut second = Career::new(&world, team, 5).unwrap();
+        let news_first = first.roll_squad_events(&world, 99);
+        let news_second = second.roll_squad_events(&world, 99);
+        assert_eq!(news_first, news_second);
+        assert_eq!(first.status, second.status);
+    }
+
+    #[test]
+    fn job_offers_can_move_the_manager() {
+        let (mut world, mut career) = career_for_sample();
+        career.simulate_rest(&mut world, 4).unwrap();
+        career.next_season(&mut world).unwrap();
+        assert!(
+            !career.job_offers.is_empty(),
+            "un técnico con buena reputación debe recibir ofertas"
+        );
+        let offer = career.job_offers[0];
+        assert_ne!(offer.club, career.team);
+        career.accept_job_offer(&mut world, 0).unwrap();
+        assert_eq!(career.team, offer.club);
+        assert_eq!(career.round, 0);
+        assert!(career.job_offers.is_empty());
+        assert!(world
+            .competition(offer.competition)
+            .unwrap()
+            .teams
+            .contains(&offer.club));
+    }
+
+    #[test]
+    fn history_keeps_awards_and_records() {
+        let (mut world, mut career) = career_for_sample();
+        career.simulate_rest(&mut world, 8).unwrap();
+        career.next_season(&mut world).unwrap();
+        let summary = career.history[0];
+        assert!(summary.awards.mvp.is_some());
+        assert!(!summary.awards.lines(&world).is_empty());
+        let records = career.records();
+        assert_eq!(
+            records.best_position.map(|(_, position)| position),
+            Some(summary.position)
+        );
+        assert!(records.most_points.is_some());
+        assert!(records.top_scorer.is_some());
+        assert!(!career.palmares_lines(&world).is_empty());
+        assert!(!career.records_lines(&world).is_empty());
+    }
+
+    #[test]
+    fn career_json_roundtrip_continues_identically() {
+        let (mut world, mut career) = career_for_sample();
+        career.play_next_round(&mut world, 3).unwrap();
+        let text = career.to_json().to_string_pretty();
+        let parsed = rb_core::json::parse(&text).unwrap();
+        let mut loaded = Career::from_json(&parsed).unwrap();
+        assert_eq!(loaded.team, career.team);
+        assert_eq!(loaded.contracts, career.contracts);
+        assert_eq!(loaded.status, career.status);
+        assert_eq!(loaded.seed, career.seed);
+        assert_eq!(loaded.results, career.results);
+        assert_eq!(loaded.manager_years, career.manager_years);
+
+        let played = career.play_next_round(&mut world, 4).unwrap();
+        let loaded_played = loaded.play_next_round(&mut world, 4).unwrap();
+        assert_eq!(played, loaded_played);
+    }
+
+    #[test]
+    fn career_save_and_load_file() {
+        let (mut world, mut career) = career_for_sample();
+        career.play_next_round(&mut world, 1).unwrap();
+        let dir = std::env::temp_dir().join(format!(
+            "rustball-career-test-{}-{}",
+            std::process::id(),
+            career.season
+        ));
+        let path = career.save_named(&dir, "Mi Carrera").unwrap();
+        assert!(path.exists());
+        let loaded = Career::load(&path).unwrap();
+        assert_eq!(loaded.team, career.team);
+        assert_eq!(loaded.contracts, career.contracts);
+        assert_eq!(loaded.round, career.round);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn career_save_pack_roundtrip_keeps_world_and_career() {
+        let (mut world, mut career) = career_for_sample();
+        career.play_next_round(&mut world, 2).unwrap();
+        let pack = CareerSave {
+            world: world.clone(),
+            career: career.clone(),
+        };
+        let parsed = rb_core::json::parse(&pack.to_json().to_string_pretty()).unwrap();
+        let loaded = CareerSave::from_json(&parsed).unwrap();
+        assert_eq!(loaded.career.team, career.team);
+        assert_eq!(loaded.career.results, career.results);
+        assert_eq!(loaded.career.contracts, career.contracts);
+        assert_eq!(loaded.world.teams.len(), world.teams.len());
+        assert_eq!(
+            loaded.world.team(career.team).unwrap().budget,
+            world.team(career.team).unwrap().budget
+        );
+    }
+}

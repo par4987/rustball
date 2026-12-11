@@ -1,0 +1,39 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/rb-core",
+    "crates/rb-data",
+    "crates/rb-comp",
+    "crates/rb-sim",
+    "crates/rb-render",
+    "crates/rb-audio",
+    "crates/rb-ui",
+    "crates/rb-app",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+authors = ["Rustball contributors"]
+
+[workspace.dependencies]
+rb-core = { path = "crates/rb-core" }
+rb-data = { path = "crates/rb-data" }
+rb-comp = { path = "crates/rb-comp" }
+rb-sim = { path = "crates/rb-sim" }
+rb-render = { path = "crates/rb-render" }
+rb-audio = { path = "crates/rb-audio" }
+rb-ui = { path = "crates/rb-ui" }
+
+# Dependencias GPU desde crates.io. Para compilar sin red, el archivo local
+# .cargo/config.toml (no versionado) redirige crates.io a vendor_v2/.
+wgpu = "31"
+winit = "0.31.0-beta.5"
+glam = "0.34"
+
+[profile.dev]
+opt-level = 1
+
+[profile.dev.package."*"]
+opt-level = 3

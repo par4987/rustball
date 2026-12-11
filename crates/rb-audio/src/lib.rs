@@ -1,0 +1,750 @@
+//! Audio sintetizado del juego, sin crates externos.
+//!
+//! Contrato público:
+//! - [`AudioEngine`]: abre el dispositivo, reproduce efectos, ambiente
+//!   reactivo, ambiente climático y música de menú.
+//! - [`Sound`]: catálogo de efectos.
+//! - [`CrowdMood`]: intensidad de la tribuna (tranquilo / ataque / gol).
+//! - [`CrowdReaction`]: abucheo, ovación o murmullo sobre el humor existente.
+//! - [`AmbienceKind`]: lluvia o viento suave para el clima del partido.
+//! - [`render_sound`], [`render_crowd_loop_for`], [`render_ambience_loop`] y
+//!   [`render_menu_music`]: síntesis pura y determinista, testeable sin
+//!   dispositivo.
+//!
+//! En Windows el backend usa Win32 `waveOut` (winmm) por FFI directa con triple
+//! buffering; en otras plataformas el motor sigue funcionando pero sin salida.
+
+mod backend;
+mod mixer;
+mod synth;
+mod wav;
+
+pub use synth::{
+    render_ambience_loop, render_crowd_loop, render_crowd_loop_for, render_menu_music,
+    AMBIENCE_LOOP_SECONDS, CROWD_LOOP_SECONDS, MENU_MUSIC_LOOP_SECONDS,
+};
+pub use wav::encode_wav;
+
+use backend::Backend;
+use mixer::Mixer;
+
+/// Frecuencia de muestreo del motor (mono, PCM 16-bit).
+pub const SAMPLE_RATE: u32 = 44_100;
+
+/// Humor de la tribuna: define la intensidad del ambiente.
+///
+/// El mezclador tiene una capa de ambiente por humor y crossfadea entre ellas
+/// con rampas cortas, así que cambiar de humor nunca hace click.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum CrowdMood {
+    /// Estadio tranquilo, casi sin cánticos.
+    Calm,
+    /// Ataque: la hinchada se despierta.
+    Attack,
+    /// Gol: el pico de emoción.
+    Goal,
+}
+
+impl CrowdMood {
+    /// Cantidad de humores (y de capas de ambiente en el mezclador).
+    pub const COUNT: usize = 3;
+
+    /// Todos los humores, de menor a mayor intensidad.
+    pub const ALL: [CrowdMood; CrowdMood::COUNT] =
+        [CrowdMood::Calm, CrowdMood::Attack, CrowdMood::Goal];
+
+    /// Intensidad normalizada del humor, en [0, 1].
+    pub fn intensity(self) -> f32 {
+        match self {
+            CrowdMood::Calm => 0.0,
+            CrowdMood::Attack => 0.5,
+            CrowdMood::Goal => 1.0,
+        }
+    }
+
+    /// Nivel de cada capa de tribuna para este humor.
+    ///
+    /// La energía crece con la emoción (tranquilo < ataque < gol) sin que la
+    /// suma de capas sature.
+    pub fn levels(self) -> [f32; CrowdMood::COUNT] {
+        match self {
+            CrowdMood::Calm => [0.85, 0.0, 0.0],
+            CrowdMood::Attack => [0.15, 0.9, 0.0],
+            CrowdMood::Goal => [0.05, 0.3, 1.0],
+        }
+    }
+
+    /// Humor más cercano a una intensidad en [0, 1].
+    pub fn from_intensity(intensity: f32) -> Self {
+        let intensity = intensity.clamp(0.0, 1.0);
+        if intensity < 0.25 {
+            CrowdMood::Calm
+        } else if intensity < 0.75 {
+            CrowdMood::Attack
+        } else {
+            CrowdMood::Goal
+        }
+    }
+}
+
+/// Ambiente climático sintetizado.
+///
+/// Se elige desde [`AudioEngine::set_weather_ambience`]. Como rb-audio no
+/// depende de rb-core, el mapeo desde `Weather` lo hace quien llama:
+/// `Clear` -> `None`, `Rain` -> [`AmbienceKind::Rain`] y `Snow` ->
+/// [`AmbienceKind::Wind`] (viento suave).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum AmbienceKind {
+    /// Lluvia: ruido filtrado con gotas.
+    Rain,
+    /// Viento suave, compañía de la nieve.
+    Wind,
+}
+
+impl AmbienceKind {
+    /// Cantidad de ambientes disponibles.
+    pub const COUNT: usize = 2;
+
+    /// Todos los ambientes.
+    pub const ALL: [AmbienceKind; AmbienceKind::COUNT] = [AmbienceKind::Rain, AmbienceKind::Wind];
+
+    /// Texto para UI y logs.
+    pub fn label(self) -> &'static str {
+        match self {
+            AmbienceKind::Rain => "Lluvia",
+            AmbienceKind::Wind => "Viento",
+        }
+    }
+}
+
+/// Efectos de sonido del juego.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Sound {
+    UiMove,
+    UiSelect,
+    /// Confirmación de menú (campanita ascendente).
+    MenuConfirm,
+    Whistle,
+    FinalWhistle,
+    Kick,
+    Goal,
+    /// Bocina de gol (corneta de estadio).
+    GoalHorn,
+    Save,
+    /// Palo o travesaño.
+    Woodwork,
+    Card,
+    /// Tarjeta roja.
+    RedCard,
+    /// Silbato de penal: dos ráfagas, la segunda sostenida.
+    PenaltyWhistle,
+    Offside,
+    Substitution,
+    /// Abucheo de tribuna (gol en contra o jugada peligrosa del rival).
+    CrowdBoo,
+    /// Ovación de tribuna (gol propio).
+    CrowdCheer,
+    /// Murmullo expectante (antes de un penal).
+    CrowdMurmur,
+}
+
+impl Sound {
+    pub const ALL: [Sound; 18] = [
+        Sound::UiMove,
+        Sound::UiSelect,
+        Sound::MenuConfirm,
+        Sound::Whistle,
+        Sound::FinalWhistle,
+        Sound::Kick,
+        Sound::Goal,
+        Sound::GoalHorn,
+        Sound::Save,
+        Sound::Woodwork,
+        Sound::Card,
+        Sound::RedCard,
+        Sound::PenaltyWhistle,
+        Sound::Offside,
+        Sound::Substitution,
+        Sound::CrowdBoo,
+        Sound::CrowdCheer,
+        Sound::CrowdMurmur,
+    ];
+
+    pub fn duration_seconds(self) -> f32 {
+        match self {
+            Sound::UiMove => 0.05,
+            Sound::UiSelect => 0.12,
+            Sound::MenuConfirm => 0.18,
+            Sound::Whistle => 0.5,
+            Sound::FinalWhistle => 1.4,
+            Sound::Kick => 0.12,
+            Sound::Goal => 2.0,
+            Sound::GoalHorn => 0.9,
+            Sound::Save => 0.25,
+            Sound::Woodwork => 0.45,
+            Sound::Card => 0.3,
+            Sound::RedCard => 0.5,
+            Sound::PenaltyWhistle => 0.9,
+            Sound::Offside => 0.7,
+            Sound::Substitution => 0.55,
+            Sound::CrowdBoo => 1.2,
+            Sound::CrowdCheer => 1.6,
+            Sound::CrowdMurmur => 1.0,
+        }
+    }
+}
+
+/// Reacción de la tribuna a una jugada del partido.
+///
+/// Es una capa semántica sobre el modelo de humor existente: cada reacción
+/// fija una intensidad de [`CrowdMood`] y dispara un acento sonoro. La API
+/// completa es [`AudioEngine::react_crowd`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum CrowdReaction {
+    /// Abucheo: gol en contra o jugada peligrosa del rival.
+    Boo,
+    /// Ovación: gol propio.
+    Ovation,
+    /// Murmullo expectante: antes de un penal.
+    Murmur,
+}
+
+impl CrowdReaction {
+    /// Cantidad de reacciones.
+    pub const COUNT: usize = 3;
+
+    /// Todas las reacciones.
+    pub const ALL: [CrowdReaction; CrowdReaction::COUNT] = [
+        CrowdReaction::Boo,
+        CrowdReaction::Ovation,
+        CrowdReaction::Murmur,
+    ];
+
+    /// Intensidad de tribuna asociada, en [0, 1].
+    pub fn intensity(self) -> f32 {
+        match self {
+            // Indignación alta, pero por debajo del pico de un gol.
+            CrowdReaction::Boo => 0.6,
+            // El pico de emoción.
+            CrowdReaction::Ovation => 1.0,
+            // Silencio expectante: la hinchada contiene el aliento.
+            CrowdReaction::Murmur => 0.2,
+        }
+    }
+
+    /// Humor de tribuna equivalente (el modelo de humor ya existente).
+    pub fn mood(self) -> CrowdMood {
+        CrowdMood::from_intensity(self.intensity())
+    }
+
+    /// Acento sonoro que acompaña a la reacción.
+    pub fn accent(self) -> Sound {
+        match self {
+            CrowdReaction::Boo => Sound::CrowdBoo,
+            CrowdReaction::Ovation => Sound::CrowdCheer,
+            CrowdReaction::Murmur => Sound::CrowdMurmur,
+        }
+    }
+
+    /// Texto para UI y logs.
+    pub fn label(self) -> &'static str {
+        match self {
+            CrowdReaction::Boo => "Abucheo",
+            CrowdReaction::Ovation => "Ovación",
+            CrowdReaction::Murmur => "Murmullo",
+        }
+    }
+}
+
+/// Reproductor de audio. Es tolerante a que no haya dispositivo: el juego
+/// puede seguir sin audio.
+pub struct AudioEngine {
+    mixer: Mixer,
+    backend: Option<Backend>,
+}
+
+impl AudioEngine {
+    /// Abre el dispositivo. Si falla, el juego debe poder seguir sin audio
+    /// (por ejemplo con [`AudioEngine::silent`] o `Default`).
+    pub fn new() -> Result<Self, String> {
+        let backend = Backend::open(SAMPLE_RATE)?;
+        Ok(Self {
+            mixer: Mixer::new(SAMPLE_RATE),
+            backend: Some(backend),
+        })
+    }
+
+    /// Motor sin dispositivo: mezcla internamente pero no suena.
+    ///
+    /// Sirve para tests, QA y para correr el juego en entornos sin audio.
+    pub fn silent() -> Self {
+        Self {
+            mixer: Mixer::new(SAMPLE_RATE),
+            backend: None,
+        }
+    }
+
+    /// ¿Hay dispositivo de salida abierto?
+    pub fn is_available(&self) -> bool {
+        self.backend.is_some()
+    }
+
+    pub fn set_volume(&mut self, volume: f32) {
+        self.mixer.set_volume(volume);
+    }
+
+    pub fn volume(&self) -> f32 {
+        self.mixer.volume()
+    }
+
+    pub fn set_muted(&mut self, muted: bool) {
+        self.mixer.set_muted(muted);
+    }
+
+    pub fn is_muted(&self) -> bool {
+        self.mixer.is_muted()
+    }
+
+    /// Dispara un efecto (no bloqueante).
+    pub fn play(&mut self, sound: Sound) {
+        self.mixer.play(sound);
+    }
+
+    /// Arranca el ambiente de tribuna en loop.
+    pub fn start_crowd(&mut self) {
+        self.mixer.start_crowd();
+    }
+
+    /// Detiene el ambiente de tribuna (con una rampa corta).
+    pub fn stop_crowd(&mut self) {
+        self.mixer.stop_crowd();
+    }
+
+    /// Ajusta el humor de la tribuna; el cambio se mezcla con una rampa suave.
+    pub fn set_crowd_mood(&mut self, mood: CrowdMood) {
+        self.mixer.set_crowd_mood(mood);
+    }
+
+    /// Ajusta la intensidad del ambiente en [0, 1] (se recorta fuera de rango).
+    ///
+    /// Es la versión continua de [`AudioEngine::set_crowd_mood`]: 0 es
+    /// tranquilo, 0.5 ataque y 1 gol, con interpolación entre medio.
+    pub fn set_crowd_intensity(&mut self, intensity: f32) {
+        self.mixer.set_crowd_intensity(intensity);
+    }
+
+    /// Intensidad de tribuna pedida actualmente, en [0, 1].
+    pub fn crowd_intensity(&self) -> f32 {
+        self.mixer.crowd_intensity()
+    }
+
+    /// Dispara una reacción de tribuna (abucheo, ovación o murmullo).
+    ///
+    /// Reutiliza el modelo de humor existente: fija la intensidad de
+    /// [`CrowdMood`] que corresponde a la reacción y suma su acento sonoro.
+    /// Para que el ambiente se escuche, la tribuna debe estar arrancada con
+    /// [`AudioEngine::start_crowd`].
+    pub fn react_crowd(&mut self, reaction: CrowdReaction) {
+        self.mixer.set_crowd_intensity(reaction.intensity());
+        self.mixer.play(reaction.accent());
+    }
+
+    /// Ajusta el ambiente climático con fundidos suaves.
+    ///
+    /// - `None`: apaga el ambiente.
+    /// - `Some(AmbienceKind::Rain)`: lluvia (para `Weather::Rain`).
+    /// - `Some(AmbienceKind::Wind)`: viento suave (para `Weather::Snow`).
+    ///
+    /// Cambiar de un ambiente a otro hace un fundido de salida y otro de
+    /// entrada en vez de cortar en seco, así que nunca hace click. Como
+    /// rb-audio no depende de rb-core, el mapeo desde `Weather` lo hace quien
+    /// llama: `Clear` -> `None`, `Rain` -> `Rain`, `Snow` -> `Wind`.
+    pub fn set_weather_ambience(&mut self, kind: Option<AmbienceKind>) {
+        self.mixer.set_weather_ambience(kind);
+    }
+
+    /// Ambiente climático pedido actualmente.
+    pub fn weather_ambience(&self) -> Option<AmbienceKind> {
+        self.mixer.weather_ambience()
+    }
+
+    /// Arranca la música de menú en loop (con fundido de entrada).
+    pub fn start_menu_music(&mut self) {
+        self.mixer.start_menu_music();
+    }
+
+    /// Detiene la música de menú (con fundido de salida).
+    pub fn stop_menu_music(&mut self) {
+        self.mixer.stop_menu_music();
+    }
+
+    /// ¿La música de menú está pedida (aunque esté terminando el fundido)?
+    pub fn is_menu_music_playing(&self) -> bool {
+        self.mixer.is_menu_music_playing()
+    }
+
+    /// ¿Queda algo sonando o por sonar?
+    pub fn is_active(&self) -> bool {
+        self.mixer.is_active()
+    }
+
+    /// Bombea buffers pendientes; llamar una vez por frame.
+    pub fn update(&mut self) {
+        match &mut self.backend {
+            Some(backend) => backend.pump(&mut self.mixer),
+            None => {
+                // Sin dispositivo igualmente se avanza el mezclador: los
+                // one-shots terminan y el ambiente no se acumula.
+                let mut scratch = [0i16; backend::BLOCK_FRAMES];
+                self.mixer.mix_into(&mut scratch);
+            }
+        }
+    }
+}
+
+impl Default for AudioEngine {
+    fn default() -> Self {
+        Self::new().unwrap_or_else(|_| {
+            let mut engine = Self::silent();
+            engine.set_muted(true);
+            engine
+        })
+    }
+}
+
+impl std::fmt::Debug for AudioEngine {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AudioEngine")
+            .field("volume", &self.volume())
+            .field("muted", &self.is_muted())
+            .field("device", &self.is_available())
+            .finish()
+    }
+}
+
+/// Genera muestras mono en [-1, 1] para un efecto, de forma determinista.
+pub fn render_sound(sound: Sound, sample_rate: u32) -> Vec<f32> {
+    synth::render_sound(sound, sample_rate)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn zero_crossings(samples: &[f32]) -> usize {
+        samples
+            .windows(2)
+            .filter(|pair| (pair[0] >= 0.0) != (pair[1] >= 0.0))
+            .count()
+    }
+
+    #[test]
+    fn every_sound_renders_non_empty() {
+        for sound in Sound::ALL {
+            let samples = render_sound(sound, SAMPLE_RATE);
+            assert!(!samples.is_empty(), "{sound:?} no generó muestras");
+        }
+    }
+
+    #[test]
+    fn samples_stay_in_range() {
+        for sound in Sound::ALL {
+            for sample in render_sound(sound, SAMPLE_RATE) {
+                assert!(
+                    (-1.0..=1.0).contains(&sample),
+                    "{sound:?} fuera de rango: {sample}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn rendering_is_deterministic() {
+        for sound in Sound::ALL {
+            assert_eq!(
+                render_sound(sound, SAMPLE_RATE),
+                render_sound(sound, SAMPLE_RATE),
+                "{sound:?} no es determinista"
+            );
+        }
+    }
+
+    #[test]
+    fn duration_matches_contract() {
+        for sound in Sound::ALL {
+            let expected = sound.duration_seconds() * SAMPLE_RATE as f32;
+            let len = render_sound(sound, SAMPLE_RATE).len() as f32;
+            assert!(
+                (len - expected).abs() <= 1.0,
+                "{sound:?}: {len} != {expected}"
+            );
+        }
+    }
+
+    #[test]
+    fn renders_at_other_sample_rates_too() {
+        for sound in Sound::ALL {
+            let samples = render_sound(sound, 8_000);
+            let expected = sound.duration_seconds() * 8_000.0;
+            assert!(!samples.is_empty(), "{sound:?} no generó muestras a 8 kHz");
+            assert!(
+                (samples.len() as f32 - expected).abs() <= 1.0,
+                "{sound:?} a 8 kHz: {} != {expected}",
+                samples.len()
+            );
+        }
+    }
+
+    #[test]
+    fn whistle_has_more_zero_crossings_than_kick() {
+        let whistle = zero_crossings(&render_sound(Sound::Whistle, SAMPLE_RATE));
+        let kick = zero_crossings(&render_sound(Sound::Kick, SAMPLE_RATE));
+        assert!(
+            whistle > kick * 4,
+            "cruces por cero: silbato {whistle} vs golpe {kick}"
+        );
+    }
+
+    #[test]
+    fn final_whistle_is_longer_than_whistle() {
+        let final_whistle = render_sound(Sound::FinalWhistle, SAMPLE_RATE).len();
+        let whistle = render_sound(Sound::Whistle, SAMPLE_RATE).len();
+        assert!(final_whistle > whistle);
+    }
+
+    #[test]
+    fn crowd_loop_has_expected_length() {
+        let crowd = render_crowd_loop(SAMPLE_RATE);
+        assert_eq!(
+            crowd.len(),
+            (CROWD_LOOP_SECONDS * SAMPLE_RATE as f32) as usize
+        );
+        assert!(crowd.iter().all(|sample| sample.abs() <= 1.0));
+    }
+
+    #[test]
+    fn engine_can_be_created_or_falls_back() {
+        let engine = AudioEngine::default();
+        assert!((0.0..=1.0).contains(&engine.volume()));
+    }
+
+    #[test]
+    fn muted_engine_accepts_commands() {
+        let mut engine = AudioEngine::silent();
+        engine.set_muted(true);
+        assert!(engine.is_muted());
+        engine.play(Sound::Whistle);
+        engine.start_crowd();
+        engine.update();
+        engine.stop_crowd();
+    }
+
+    #[test]
+    fn volume_is_clamped() {
+        let mut engine = AudioEngine::silent();
+        engine.set_volume(2.0);
+        assert_eq!(engine.volume(), 1.0);
+        engine.set_volume(-1.0);
+        assert_eq!(engine.volume(), 0.0);
+    }
+
+    #[test]
+    fn silent_engine_keeps_mixer_advancing() {
+        let mut engine = AudioEngine::silent();
+        assert!(!engine.is_available());
+        engine.play(Sound::UiMove);
+        assert!(engine.is_active());
+        for _ in 0..16 {
+            engine.update();
+        }
+        assert!(!engine.is_active());
+    }
+
+    #[test]
+    fn crowd_mood_loops_are_periodic_and_distinct() {
+        let mut loops = Vec::new();
+        for mood in CrowdMood::ALL {
+            let crowd = render_crowd_loop_for(mood, SAMPLE_RATE);
+            assert_eq!(
+                crowd.len(),
+                (CROWD_LOOP_SECONDS * SAMPLE_RATE as f32) as usize,
+                "{mood:?}: largo inesperado"
+            );
+            assert!(crowd.iter().all(|sample| sample.abs() <= 1.0));
+            // La costura empalma: el último sample continúa en el primero.
+            let seam = (crowd[0] - crowd[crowd.len() - 1]).abs();
+            assert!(seam < 0.2, "{mood:?}: costura del loop {seam}");
+            let peak = crowd.iter().fold(0.0f32, |m, s| m.max(s.abs()));
+            assert!(peak > 0.4, "{mood:?}: loop casi mudo (pico {peak})");
+            assert_eq!(
+                crowd,
+                render_crowd_loop_for(mood, SAMPLE_RATE),
+                "{mood:?} no es determinista"
+            );
+            loops.push(crowd);
+        }
+        for i in 0..loops.len() {
+            for j in (i + 1)..loops.len() {
+                assert_ne!(loops[i], loops[j], "dos humores de tribuna suenan igual");
+            }
+        }
+    }
+
+    #[test]
+    fn crowd_mood_levels_raise_energy() {
+        let energy = |mood: CrowdMood| mood.levels().iter().sum::<f32>();
+        assert!(
+            energy(CrowdMood::Calm) < energy(CrowdMood::Attack),
+            "ataque debería sonar más que tranquilo"
+        );
+        assert!(
+            energy(CrowdMood::Attack) < energy(CrowdMood::Goal),
+            "gol debería sonar más que ataque"
+        );
+        assert_eq!(CrowdMood::from_intensity(0.1), CrowdMood::Calm);
+        assert_eq!(CrowdMood::from_intensity(0.5), CrowdMood::Attack);
+        assert_eq!(CrowdMood::from_intensity(0.9), CrowdMood::Goal);
+        assert_eq!(CrowdMood::from_intensity(-1.0), CrowdMood::Calm);
+        assert_eq!(CrowdMood::from_intensity(2.0), CrowdMood::Goal);
+    }
+
+    #[test]
+    fn every_sound_is_distinct() {
+        let rendered: Vec<Vec<f32>> = Sound::ALL
+            .iter()
+            .map(|sound| render_sound(*sound, SAMPLE_RATE))
+            .collect();
+        for i in 0..rendered.len() {
+            for j in (i + 1)..rendered.len() {
+                assert_ne!(
+                    rendered[i],
+                    rendered[j],
+                    "{:?} y {:?} suenan igual",
+                    Sound::ALL[i],
+                    Sound::ALL[j]
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn menu_music_loop_is_seamless() {
+        let music = render_menu_music(SAMPLE_RATE);
+        assert_eq!(
+            music.len(),
+            (MENU_MUSIC_LOOP_SECONDS * SAMPLE_RATE as f32) as usize
+        );
+        assert!(music.iter().all(|sample| sample.abs() <= 1.0));
+        // Sin click en la costura: el final empalma con el comienzo.
+        let seam = (music[0] - music[music.len() - 1]).abs();
+        assert!(seam < 0.02, "costura de la música: {seam}");
+        let peak = music.iter().fold(0.0f32, |m, s| m.max(s.abs()));
+        assert!(peak > 0.3, "música de menú casi muda (pico {peak})");
+        assert_eq!(
+            music,
+            render_menu_music(SAMPLE_RATE),
+            "la música no es determinista"
+        );
+    }
+
+    #[test]
+    fn engine_crowd_intensity_is_clamped() {
+        let mut engine = AudioEngine::silent();
+        engine.set_crowd_intensity(-3.0);
+        assert_eq!(engine.crowd_intensity(), 0.0);
+        engine.set_crowd_intensity(7.0);
+        assert_eq!(engine.crowd_intensity(), 1.0);
+        engine.set_crowd_mood(CrowdMood::Attack);
+        assert_eq!(engine.crowd_intensity(), 0.5);
+    }
+
+    #[test]
+    fn engine_accepts_crowd_moods() {
+        let mut engine = AudioEngine::silent();
+        engine.start_crowd();
+        for mood in CrowdMood::ALL {
+            engine.set_crowd_mood(mood);
+            engine.update();
+        }
+        engine.stop_crowd();
+        for _ in 0..32 {
+            engine.update();
+        }
+        assert!(!engine.is_active());
+    }
+
+    #[test]
+    fn engine_menu_music_starts_and_stops() {
+        let mut engine = AudioEngine::silent();
+        assert!(!engine.is_menu_music_playing());
+        engine.start_menu_music();
+        assert!(engine.is_menu_music_playing());
+        assert!(engine.is_active());
+        for _ in 0..8 {
+            engine.update();
+        }
+        engine.stop_menu_music();
+        assert!(!engine.is_menu_music_playing());
+        for _ in 0..32 {
+            engine.update();
+        }
+        assert!(!engine.is_active());
+    }
+
+    #[test]
+    fn engine_weather_ambience_works_without_device() {
+        let mut engine = AudioEngine::silent();
+        assert!(!engine.is_available());
+        assert_eq!(engine.weather_ambience(), None);
+        engine.set_weather_ambience(Some(AmbienceKind::Rain));
+        assert_eq!(engine.weather_ambience(), Some(AmbienceKind::Rain));
+        assert!(engine.is_active());
+        for _ in 0..64 {
+            engine.update();
+        }
+        engine.set_weather_ambience(Some(AmbienceKind::Wind));
+        assert_eq!(engine.weather_ambience(), Some(AmbienceKind::Wind));
+        for _ in 0..128 {
+            engine.update();
+        }
+        engine.set_weather_ambience(None);
+        for _ in 0..128 {
+            engine.update();
+        }
+        assert!(!engine.is_active());
+    }
+
+    #[test]
+    fn engine_crowd_reactions_work_without_device() {
+        let mut engine = AudioEngine::silent();
+        engine.start_crowd();
+        for reaction in CrowdReaction::ALL {
+            engine.react_crowd(reaction);
+            engine.update();
+        }
+        assert_eq!(engine.crowd_intensity(), CrowdReaction::Murmur.intensity());
+        engine.stop_crowd();
+        for _ in 0..128 {
+            engine.update();
+        }
+        assert!(!engine.is_active());
+    }
+
+    #[test]
+    fn crowd_reactions_are_ordered_and_distinct() {
+        assert!(CrowdReaction::Ovation.intensity() > CrowdReaction::Boo.intensity());
+        assert!(CrowdReaction::Boo.intensity() > CrowdReaction::Murmur.intensity());
+        let moods: Vec<CrowdMood> = CrowdReaction::ALL.iter().map(|r| r.mood()).collect();
+        for i in 0..moods.len() {
+            for j in (i + 1)..moods.len() {
+                assert_ne!(moods[i], moods[j], "dos reacciones comparten humor");
+            }
+        }
+        let accents: Vec<Sound> = CrowdReaction::ALL.iter().map(|r| r.accent()).collect();
+        for i in 0..accents.len() {
+            for j in (i + 1)..accents.len() {
+                assert_ne!(accents[i], accents[j], "dos reacciones comparten acento");
+            }
+        }
+    }
+}

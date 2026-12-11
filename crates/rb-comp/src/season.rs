@@ -1,0 +1,2095 @@
+//! Temporada: calendario, resultados y progresión de competiciones.
+//!
+//! [`Season`] reúne el estado de varias competiciones del [`World`] durante un
+//! año. El motor:
+//!
+//! - arma el calendario de cada competición con [`GameDate`]s sin que un equipo
+//!   juegue dos partidos el mismo día (aunque sean de competiciones distintas),
+//! - registra [`MatchResult`] ya jugados y actualiza tablas y llaves,
+//! - avanza solo las rondas eliminatorias y arma la llave cuando terminan los
+//!   grupos,
+//! - responde consultas (próximo partido, tabla, clasificados, campeón),
+//! - cierra la temporada con ascensos, descensos y clasificados a copas.
+//!
+//! Decisiones tomadas (el diseño no cierra estos puntos):
+//!
+//! - Una competición custom sin grupos se juega como liga; con grupos se juega
+//!   grupos + eliminación (igual que `CustomCompetitionSpec::to_competition`).
+//! - `legs >= 2` significa ida y vuelta, tanto en la fase de grupos como en la
+//!   llave.
+//! - El motor no simula partidos ni aplica sanciones/sustituciones: solo
+//!   contabiliza resultados. Las reglas de puntos salen de `CompetitionRules`.
+//! - Es determinista: mismo `World` + misma configuración => mismo calendario.
+//! - `Season::to_json` guarda configuración y partidos; las tablas y llaves se
+//!   reconstruyen al cargar re-jugando los resultados, así no se duplica estado.
+
+use std::collections::BTreeSet;
+
+use rb_core::json::Json;
+use rb_data::{Competition, CompetitionKind, CompetitionRules, World};
+
+use crate::custom::CustomCompetitionSpec;
+use crate::fixtures::{round_robin, Fixture};
+use crate::knockout::KnockoutBracket;
+use crate::result::MatchResult;
+use crate::table::{LeagueTable, TableEntry};
+
+pub use rb_core::time::GameDate;
+pub use rb_data::{CompetitionId, TeamId};
+
+// ---------------------------------------------------------------------------
+// Tipos de datos
+// ---------------------------------------------------------------------------
+
+/// Fase de un partido dentro de una competición de temporada.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum MatchPhase {
+    /// Liga o fase de grupos.
+    League,
+    /// Llave eliminatoria.
+    Knockout,
+    /// Partido por el tercer puesto.
+    ThirdPlace,
+}
+
+impl MatchPhase {
+    fn name(self) -> &'static str {
+        match self {
+            MatchPhase::League => "League",
+            MatchPhase::Knockout => "Knockout",
+            MatchPhase::ThirdPlace => "ThirdPlace",
+        }
+    }
+
+    fn from_name(name: &str) -> Result<Self, String> {
+        match name {
+            "League" => Ok(MatchPhase::League),
+            "Knockout" => Ok(MatchPhase::Knockout),
+            "ThirdPlace" => Ok(MatchPhase::ThirdPlace),
+            other => Err(format!("fase de partido desconocida '{other}'")),
+        }
+    }
+}
+
+/// Partido programado del calendario de una competición.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SeasonMatch {
+    /// Ronda del calendario (0-based). En la llave coincide con la ronda.
+    pub round: u32,
+    pub phase: MatchPhase,
+    /// Grupo de la fase de grupos (0-based); `None` en liga pura y llave.
+    pub group: Option<u8>,
+    /// Ronda de la llave (solo eliminación).
+    pub bracket_round: Option<usize>,
+    /// Serie dentro de la ronda (solo eliminación).
+    pub tie: Option<usize>,
+    /// 0 = ida, 1 = vuelta.
+    pub leg: u8,
+    pub home: TeamId,
+    pub away: TeamId,
+    pub date: GameDate,
+    pub result: Option<MatchResult>,
+}
+
+impl SeasonMatch {
+    pub fn is_played(&self) -> bool {
+        self.result.is_some()
+    }
+
+    pub fn involves(&self, team: TeamId) -> bool {
+        self.home == team || self.away == team
+    }
+
+    /// Ganador del partido, si se puede determinar (penales incluidos).
+    pub fn winner(&self) -> Option<TeamId> {
+        self.result.and_then(|result| result.winner(self.home, self.away))
+    }
+}
+
+/// Puntos que otorga cada resultado. Es lo único que la tabla necesita de las
+/// reglas de competición, así que se guarda aparte para poder reconstruirla.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CompetitionPoints {
+    pub win: u8,
+    pub draw: u8,
+    pub loss: u8,
+}
+
+impl Default for CompetitionPoints {
+    fn default() -> Self {
+        Self {
+            win: 3,
+            draw: 1,
+            loss: 0,
+        }
+    }
+}
+
+impl CompetitionPoints {
+    pub fn from_rules(rules: &CompetitionRules) -> Self {
+        Self {
+            win: rules.points_win,
+            draw: rules.points_draw,
+            loss: rules.points_loss,
+        }
+    }
+
+    /// Reglas mínimas para instanciar una [`LeagueTable`].
+    pub fn rules(self) -> CompetitionRules {
+        CompetitionRules {
+            points_win: self.win,
+            points_draw: self.draw,
+            points_loss: self.loss,
+            ..CompetitionRules::default()
+        }
+    }
+}
+
+/// Parámetros del calendario y del cierre de temporada.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SeasonConfig {
+    /// Fecha de la primera jornada.
+    pub start: GameDate,
+    /// Días entre jornadas de liga/grupos.
+    pub league_round_days: i64,
+    /// Días entre rondas de la llave.
+    pub cup_round_days: i64,
+    /// Días entre la ida y la vuelta de una serie.
+    pub cup_leg_days: i64,
+    /// Ascensos desde la división inferior.
+    pub promotion_slots: usize,
+    /// Descensos desde la división superior.
+    pub relegation_slots: usize,
+    /// Cupos a copas continentales que otorga la liga.
+    pub continental_slots: usize,
+}
+
+impl Default for SeasonConfig {
+    fn default() -> Self {
+        Self {
+            start: GameDate::new(2026, 7, 1),
+            league_round_days: 7,
+            cup_round_days: 7,
+            cup_leg_days: 3,
+            promotion_slots: 2,
+            relegation_slots: 2,
+            continental_slots: 3,
+        }
+    }
+}
+
+/// Estado completo de una competición dentro de la temporada.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CompetitionSeason {
+    pub id: CompetitionId,
+    pub name: String,
+    pub kind: CompetitionKind,
+    /// División (1 = primera). Las custom quedan en 1.
+    pub level: u8,
+    /// Partidos de cada serie eliminatoria (1 o 2).
+    pub legs: u8,
+    /// Regla de goles de visitante en la llave.
+    pub away_goals: bool,
+    pub third_place_match: bool,
+    pub neutral_final: bool,
+    /// Cantidad de grupos; 0 = liga pura o copa directa.
+    pub group_count: u8,
+    /// Clasificados por grupo a la llave.
+    pub qualify_per_group: u8,
+    pub points: CompetitionPoints,
+    /// Equipos por grupo. En liga/copa hay un único "grupo" con todos.
+    pub groups: Vec<Vec<TeamId>>,
+    /// Tabla de cada grupo, actualizada con cada resultado.
+    pub tables: Vec<LeagueTable>,
+    /// Llave eliminatoria, si la competición la tiene (se arma al terminar los
+    /// grupos en los formatos con grupos).
+    pub knockout: Option<KnockoutBracket>,
+    pub matches: Vec<SeasonMatch>,
+    /// Equipos que entraron a la llave (o participantes, en copa directa).
+    pub qualifiers: Vec<TeamId>,
+    pub champion: Option<TeamId>,
+}
+
+impl CompetitionSeason {
+    /// Una competición terminó cuando se jugó todo y, si hay llave, la final.
+    pub fn is_complete(&self) -> bool {
+        if self.matches.is_empty() || self.matches.iter().any(|m| m.result.is_none()) {
+            return false;
+        }
+        match &self.knockout {
+            Some(bracket) => bracket.is_complete(),
+            None => true,
+        }
+    }
+
+    pub fn table(&self, group: usize) -> Option<&LeagueTable> {
+        self.tables.get(group)
+    }
+
+    /// Tabla ordenada del grupo (vacía si no existe).
+    pub fn standings(&self, group: usize) -> Vec<&TableEntry> {
+        self.tables
+            .get(group)
+            .map(|table| table.sorted())
+            .unwrap_or_default()
+    }
+}
+
+/// Temporada completa: año, configuración y competiciones.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Season {
+    pub year: i32,
+    pub config: SeasonConfig,
+    pub competitions: Vec<CompetitionSeason>,
+}
+
+/// Campeón de una competición de la temporada.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CompetitionChampion {
+    pub competition: CompetitionId,
+    pub team: TeamId,
+}
+
+/// Resultado del cierre de temporada.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct SeasonReport {
+    pub champions: Vec<CompetitionChampion>,
+    pub promoted: Vec<TeamId>,
+    pub relegated: Vec<TeamId>,
+    /// Clasificados a copas: cupos de la liga + campeones de copa.
+    pub cup_qualifiers: Vec<TeamId>,
+}
+
+// ---------------------------------------------------------------------------
+// Construcción y calendario
+// ---------------------------------------------------------------------------
+
+impl Season {
+    pub fn new(year: i32, config: SeasonConfig) -> Self {
+        Self {
+            year,
+            config,
+            competitions: Vec::new(),
+        }
+    }
+
+    /// Arma una temporada con todas las competiciones jugables del [`World`].
+    ///
+    /// Se omiten los amistosos y las competiciones con menos de 2 equipos
+    /// (no se pueden jugar). El orden de alta es el orden del `BTreeMap` de
+    /// competiciones, así que el calendario es determinista.
+    pub fn from_world(world: &World, year: i32, config: SeasonConfig) -> Result<Self, String> {
+        let mut season = Self::new(year, config);
+        let ids: Vec<CompetitionId> = world.competitions.keys().copied().collect();
+        for id in ids {
+            let competition = world
+                .competition(id)
+                .ok_or_else(|| format!("competición {id} inexistente"))?;
+            if competition.kind == CompetitionKind::Friendly {
+                continue;
+            }
+            if unique_teams(&competition.teams).len() < 2 {
+                continue;
+            }
+            season.add_competition(world, id)?;
+        }
+        Ok(season)
+    }
+
+    /// Agrega una competición del mundo a la temporada y programa su calendario.
+    /// Devuelve el índice interno de la competición dentro de `self.competitions`.
+    pub fn add_competition(&mut self, world: &World, id: CompetitionId) -> Result<usize, String> {
+        let competition = world
+            .competition(id)
+            .ok_or_else(|| format!("competición {id} inexistente"))?
+            .clone();
+        self.add_competition_state(&competition, None)
+    }
+
+    /// Agrega una competición personalizada definida por el usuario.
+    ///
+    /// Con `group_count > 0` se juega grupos + eliminación; sin grupos se juega
+    /// como liga (ida y/o vuelta según `spec.legs`).
+    pub fn add_custom(
+        &mut self,
+        spec: &CustomCompetitionSpec,
+        id: CompetitionId,
+    ) -> Result<usize, String> {
+        let problems = spec.validate();
+        if !problems.is_empty() {
+            return Err(format!(
+                "competición custom inválida: {}",
+                problems.join("; ")
+            ));
+        }
+        let competition = spec.to_competition(id);
+        let groups = if spec.group_count > 0 {
+            Some(spec.build_groups())
+        } else {
+            None
+        };
+        self.add_competition_state(&competition, groups)
+    }
+
+    fn add_competition_state(
+        &mut self,
+        competition: &Competition,
+        groups_override: Option<Vec<Vec<TeamId>>>,
+    ) -> Result<usize, String> {
+        if self.competitions.iter().any(|c| c.id == competition.id) {
+            return Err(format!(
+                "la competición {} ya está en la temporada",
+                competition.id
+            ));
+        }
+
+        let teams = unique_teams(&competition.teams);
+        if teams.len() < 2 {
+            return Err(format!(
+                "la competición {} necesita al menos 2 equipos",
+                competition.id
+            ));
+        }
+
+        let format = &competition.format;
+        let legs = format.legs.max(1);
+        let direct_knockout = matches!(
+            competition.kind,
+            CompetitionKind::Cup | CompetitionKind::SuperCup
+        );
+
+        // Cantidad efectiva de grupos: nunca más de un grupo por cada 2 equipos.
+        let group_count = if direct_knockout {
+            0
+        } else if competition.has_groups() {
+            format
+                .group_count
+                .max(1)
+                .min((teams.len() / 2).max(1) as u8)
+        } else {
+            0
+        };
+
+        let groups = match groups_override {
+            Some(groups) if !groups.is_empty() => groups,
+            _ => {
+                if group_count > 1 {
+                    split_groups(&teams, group_count)
+                } else {
+                    vec![teams.clone()]
+                }
+            }
+        };
+        if groups.iter().any(|group| group.is_empty()) {
+            return Err(format!("la competición {} tiene grupos vacíos", competition.id));
+        }
+
+        let min_group_size = groups.iter().map(|g| g.len()).min().unwrap_or(0);
+        let qualify_per_group = if group_count > 0 {
+            // Al menos 2 clasificados en total para poder armar una llave.
+            let mut qualify = format.qualify_per_group.max(1).min(min_group_size as u8);
+            if groups.len() as u8 * qualify < 2 {
+                qualify = 2.min(min_group_size as u8).max(1);
+            }
+            qualify
+        } else {
+            0
+        };
+
+        let points = CompetitionPoints::from_rules(&competition.rules);
+        let rules = competition.rules.clone();
+        let tables = groups
+            .iter()
+            .map(|group| LeagueTable::new(group, &rules))
+            .collect();
+
+        self.competitions.push(CompetitionSeason {
+            id: competition.id,
+            name: competition.name.clone(),
+            kind: competition.kind,
+            level: competition.level.max(1),
+            legs,
+            away_goals: competition.rules.away_goals,
+            third_place_match: format.third_place_match,
+            neutral_final: format.neutral_final,
+            group_count,
+            qualify_per_group,
+            points,
+            groups,
+            tables,
+            knockout: None,
+            matches: Vec::new(),
+            qualifiers: Vec::new(),
+            champion: None,
+        });
+        let index = self.competitions.len() - 1;
+
+        if direct_knockout {
+            self.start_knockout_with_seeds(index, teams)?;
+        } else {
+            self.schedule_group_stage(index);
+        }
+        Ok(index)
+    }
+
+    /// Programa la liga o la fase de grupos usando `fixtures::round_robin`.
+    fn schedule_group_stage(&mut self, index: usize) {
+        let (groups, double) = {
+            let competition = &self.competitions[index];
+            (competition.groups.clone(), competition.legs >= 2)
+        };
+        let rounds_per_group: Vec<Vec<Vec<Fixture>>> = groups
+            .iter()
+            .map(|group| round_robin(group, double))
+            .collect();
+        let max_rounds = rounds_per_group.iter().map(|rounds| rounds.len()).max().unwrap_or(0);
+
+        let round_days = self.config.league_round_days.max(1);
+        let mut last_date: Option<GameDate> = None;
+        let mut matches = Vec::new();
+        for round in 0..max_rounds {
+            let mut round_fixtures: Vec<(u8, TeamId, TeamId)> = Vec::new();
+            for (group_index, rounds) in rounds_per_group.iter().enumerate() {
+                if let Some(fixtures) = rounds.get(round) {
+                    for fixture in fixtures {
+                        round_fixtures.push((group_index as u8, fixture.home, fixture.away));
+                    }
+                }
+            }
+            if round_fixtures.is_empty() {
+                continue;
+            }
+            let teams_in_round: Vec<TeamId> = round_fixtures
+                .iter()
+                .flat_map(|(_, home, away)| [*home, *away])
+                .collect();
+            let mut candidate = self.config.start.add_days(round_days * round as i64);
+            if let Some(last) = last_date {
+                // Nunca programar una jornada antes que la anterior aunque la
+                // cancha esté congestionada.
+                if candidate <= last {
+                    candidate = last.add_days(1);
+                }
+            }
+            let date = self.pick_free_date(&teams_in_round, candidate);
+            last_date = Some(date);
+            for (group, home, away) in round_fixtures {
+                matches.push(SeasonMatch {
+                    round: round as u32,
+                    phase: MatchPhase::League,
+                    group: Some(group),
+                    bracket_round: None,
+                    tie: None,
+                    leg: 0,
+                    home,
+                    away,
+                    date,
+                    result: None,
+                });
+            }
+        }
+        self.competitions[index].matches.extend(matches);
+    }
+
+    /// Primera fecha libre (a partir de `candidate`) en la que ninguno de los
+    /// equipos indicados ya juega ese día. Avanza de a un día.
+    fn pick_free_date(&self, teams: &[TeamId], mut candidate: GameDate) -> GameDate {
+        // Cota de seguridad: con partidos finitos siempre hay un día libre.
+        for _ in 0..(366 * 10) {
+            let busy = self.competitions.iter().any(|competition| {
+                competition.matches.iter().any(|m| {
+                    m.date == candidate && teams.iter().any(|team| m.involves(*team))
+                })
+            });
+            if !busy {
+                return candidate;
+            }
+            candidate = candidate.add_days(1);
+        }
+        candidate
+    }
+
+    /// Crea la llave con los equipos ya sembrados y programa sus partidos.
+    fn start_knockout_with_seeds(
+        &mut self,
+        index: usize,
+        seeded: Vec<TeamId>,
+    ) -> Result<(), String> {
+        if seeded.len() < 2 {
+            return Err("la llave necesita al menos 2 equipos".into());
+        }
+        let (legs, away_goals, third_place_match) = {
+            let competition = &self.competitions[index];
+            (
+                competition.legs,
+                competition.away_goals,
+                competition.third_place_match,
+            )
+        };
+        let bracket = KnockoutBracket::new(&seeded, legs, away_goals, third_place_match)?;
+        self.competitions[index].qualifiers = seeded;
+        self.competitions[index].knockout = Some(bracket);
+        self.ensure_knockout_matches(index);
+        self.update_knockout_champion(index);
+        Ok(())
+    }
+
+    /// Fecha base de la próxima ronda de llave: después del último partido de
+    /// esta competición (o el inicio de temporada si todavía no jugó).
+    fn knockout_base_date(&self, index: usize) -> GameDate {
+        let competition = &self.competitions[index];
+        match competition.matches.iter().map(|m| m.date).max() {
+            Some(last) => last.add_days(self.config.cup_round_days.max(1)),
+            None => self.config.start,
+        }
+    }
+
+    /// Programa los partidos que falten de la llave (ida y vuelta de cada serie
+    /// lista, más el tercer puesto si está habilitado). Es idempotente.
+    fn ensure_knockout_matches(&mut self, index: usize) {
+        let base = self.knockout_base_date(index);
+        let round_days = self.config.cup_round_days.max(1);
+        let leg_days = self.config.cup_leg_days.max(1);
+        // (ronda, serie, partido, fase, local, visitante, fecha candidata)
+        let mut pending: Vec<(usize, usize, u8, MatchPhase, TeamId, TeamId, GameDate)> = Vec::new();
+
+        {
+            let competition = &self.competitions[index];
+            let Some(bracket) = &competition.knockout else {
+                return;
+            };
+            for (round_index, round) in bracket.rounds.iter().enumerate() {
+                for (tie_index, tie) in round.ties.iter().enumerate() {
+                    let (Some(team_a), Some(team_b)) = (tie.team_a, tie.team_b) else {
+                        continue;
+                    };
+                    if tie.winner.is_some() {
+                        continue;
+                    }
+                    for leg in 0..tie.expected_legs {
+                        let already_scheduled = competition.matches.iter().any(|m| {
+                            m.phase == MatchPhase::Knockout
+                                && m.bracket_round == Some(round_index)
+                                && m.tie == Some(tie_index)
+                                && m.leg == leg
+                        });
+                        if already_scheduled {
+                            continue;
+                        }
+                        let (home, away) = if leg % 2 == 0 {
+                            (team_a, team_b)
+                        } else {
+                            (team_b, team_a)
+                        };
+                        let date = base
+                            .add_days(round_index as i64 * round_days + leg as i64 * leg_days);
+                        pending.push((
+                            round_index,
+                            tie_index,
+                            leg,
+                            MatchPhase::Knockout,
+                            home,
+                            away,
+                            date,
+                        ));
+                    }
+                }
+            }
+            if competition.third_place_match {
+                if let Some(tie) = &bracket.third_place {
+                    if tie.winner.is_none() {
+                        if let (Some(team_a), Some(team_b)) = (tie.team_a, tie.team_b) {
+                            let already_scheduled = competition
+                                .matches
+                                .iter()
+                                .any(|m| m.phase == MatchPhase::ThirdPlace);
+                            if !already_scheduled {
+                                // El tercer puesto se juega en la misma fecha
+                                // que la final (equipos distintos).
+                                let round = bracket.rounds.len().saturating_sub(1);
+                                let date = base.add_days(round as i64 * round_days);
+                                pending.push((
+                                    round,
+                                    0,
+                                    0,
+                                    MatchPhase::ThirdPlace,
+                                    team_a,
+                                    team_b,
+                                    date,
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        for (round, tie, leg, phase, home, away, candidate) in pending {
+            let date = self.pick_free_date(&[home, away], candidate);
+            self.competitions[index].matches.push(SeasonMatch {
+                round: round as u32,
+                phase,
+                group: None,
+                bracket_round: Some(round),
+                tie: Some(tie),
+                leg,
+                home,
+                away,
+                date,
+                result: None,
+            });
+        }
+    }
+
+    fn update_knockout_champion(&mut self, index: usize) {
+        let champion = self.competitions[index]
+            .knockout
+            .as_ref()
+            .and_then(|bracket| bracket.champion());
+        if champion.is_some() {
+            self.competitions[index].champion = champion;
+        }
+    }
+
+    /// Siembra de la llave a partir de las tablas de grupo: primero los
+    /// primeros de cada grupo, después los segundos, etc.
+    fn group_qualified_seeds(&self, index: usize) -> Vec<TeamId> {
+        let competition = &self.competitions[index];
+        let mut seeded = Vec::new();
+        for position in 0..competition.qualify_per_group as usize {
+            for table in &competition.tables {
+                let sorted = table.sorted();
+                if let Some(entry) = sorted.get(position) {
+                    if !seeded.contains(&entry.team) {
+                        seeded.push(entry.team);
+                    }
+                }
+            }
+        }
+        seeded
+    }
+
+    /// Llamado después de cada resultado de liga/grupos.
+    fn after_group_match(&mut self, index: usize) -> Result<(), String> {
+        let (group_stage_done, needs_knockout) = {
+            let competition = &self.competitions[index];
+            let league_matches: Vec<&SeasonMatch> = competition
+                .matches
+                .iter()
+                .filter(|m| m.phase == MatchPhase::League)
+                .collect();
+            let done = !league_matches.is_empty()
+                && league_matches.iter().all(|m| m.result.is_some());
+            let needs_knockout = done
+                && competition.knockout.is_none()
+                && competition.group_count > 0
+                && competition.qualify_per_group > 0;
+            (done, needs_knockout)
+        };
+        if !group_stage_done {
+            return Ok(());
+        }
+        if needs_knockout {
+            let seeded = self.group_qualified_seeds(index);
+            self.start_knockout_with_seeds(index, seeded)?;
+        } else if self.competitions[index].knockout.is_none() {
+            // Liga pura: el campeón es el líder de la tabla.
+            let champion = self.competitions[index]
+                .tables
+                .first()
+                .and_then(|table| table.sorted().first().map(|entry| entry.team));
+            self.competitions[index].champion = champion;
+        }
+        Ok(())
+    }
+
+    /// Llamado después de cada resultado de llave.
+    fn after_knockout_match(&mut self, index: usize) {
+        self.ensure_knockout_matches(index);
+        self.update_knockout_champion(index);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Resultados y consultas
+// ---------------------------------------------------------------------------
+
+impl Season {
+    /// Registra el resultado de un partido programado y actualiza tabla/llave.
+    ///
+    /// En series de ida y vuelta hay que respetar el orden de los partidos.
+    /// Si la serie queda empatada hace falta una definición por penales en el
+    /// último partido (o goles de visitante, si la competición lo habilita).
+    pub fn record_result(
+        &mut self,
+        competition: CompetitionId,
+        match_index: usize,
+        result: MatchResult,
+    ) -> Result<(), String> {
+        let index = self
+            .competition_index(competition)
+            .ok_or_else(|| format!("la competición {competition} no está en la temporada"))?;
+        let (phase, group, bracket_round, tie, leg, home, away) = {
+            let m = self.competitions[index]
+                .matches
+                .get(match_index)
+                .ok_or_else(|| format!("partido {match_index} inexistente"))?;
+            if m.result.is_some() {
+                return Err("ese partido ya tiene resultado".into());
+            }
+            (m.phase, m.group, m.bracket_round, m.tie, m.leg, m.home, m.away)
+        };
+
+        match phase {
+            MatchPhase::League => {
+                let group_index = group.unwrap_or(0) as usize;
+                let table = self.competitions[index]
+                    .tables
+                    .get_mut(group_index)
+                    .ok_or_else(|| format!("grupo {group_index} inexistente"))?;
+                table.record(home, away, result.home_goals, result.away_goals)?;
+                self.competitions[index].matches[match_index].result = Some(result);
+                self.after_group_match(index)?;
+            }
+            MatchPhase::Knockout => {
+                let round = bracket_round.ok_or("el partido no pertenece a una ronda de llave")?;
+                let tie_index = tie.ok_or("el partido no pertenece a una serie")?;
+                let bracket = self.competitions[index]
+                    .knockout
+                    .as_ref()
+                    .ok_or("la competición no tiene llave")?;
+                // Se resuelve sobre una copia: si la serie no se puede resolver
+                // (por ejemplo, empate sin penales) no queda estado a medias.
+                let mut trial = bracket.clone();
+                {
+                    let current = trial
+                        .rounds
+                        .get(round)
+                        .and_then(|r| r.ties.get(tie_index))
+                        .ok_or("serie inexistente")?;
+                    if current.legs.len() != leg as usize {
+                        return Err(format!(
+                            "hay que jugar los partidos de la serie en orden (ronda {round}, serie {tie_index}, partido {leg}, jugados {})",
+                            current.legs.len()
+                        ));
+                    }
+                }
+                trial.record_leg(round, tie_index, result).map_err(|e| {
+                    format!("{e} (ronda {round}, serie {tie_index}, partido {leg})")
+                })?;
+                self.competitions[index].knockout = Some(trial);
+                self.competitions[index].matches[match_index].result = Some(result);
+                self.after_knockout_match(index);
+            }
+            MatchPhase::ThirdPlace => {
+                let bracket = self.competitions[index]
+                    .knockout
+                    .as_ref()
+                    .ok_or("la competición no tiene llave")?;
+                let mut trial = bracket.clone();
+                trial.record_third_place(result)?;
+                self.competitions[index].knockout = Some(trial);
+                self.competitions[index].matches[match_index].result = Some(result);
+                self.after_knockout_match(index);
+            }
+        }
+        Ok(())
+    }
+
+    /// Atajo para registrar un marcador sin penales.
+    pub fn record_score(
+        &mut self,
+        competition: CompetitionId,
+        match_index: usize,
+        home_goals: u8,
+        away_goals: u8,
+    ) -> Result<(), String> {
+        self.record_result(
+            competition,
+            match_index,
+            MatchResult::new(home_goals, away_goals),
+        )
+    }
+
+    pub fn competition_index(&self, id: CompetitionId) -> Option<usize> {
+        self.competitions.iter().position(|c| c.id == id)
+    }
+
+    pub fn competition(&self, id: CompetitionId) -> Option<&CompetitionSeason> {
+        self.competitions.iter().find(|c| c.id == id)
+    }
+
+    pub fn competition_mut(&mut self, id: CompetitionId) -> Option<&mut CompetitionSeason> {
+        self.competitions.iter_mut().find(|c| c.id == id)
+    }
+
+    pub fn match_at(
+        &self,
+        competition: CompetitionId,
+        index: usize,
+    ) -> Option<&SeasonMatch> {
+        self.competition(competition)
+            .and_then(|c| c.matches.get(index))
+    }
+
+    /// Próximo partido pendiente de un equipo (el más cercano por fecha).
+    pub fn next_match(&self, team: TeamId) -> Option<&SeasonMatch> {
+        self.competitions
+            .iter()
+            .flat_map(|competition| competition.matches.iter())
+            .filter(|m| m.result.is_none() && m.involves(team))
+            .min_by_key(|m| m.date)
+    }
+
+    /// Todos los partidos de un equipo, ordenados por fecha y ronda.
+    pub fn matches_of(&self, team: TeamId) -> Vec<&SeasonMatch> {
+        let mut matches: Vec<&SeasonMatch> = self
+            .competitions
+            .iter()
+            .flat_map(|competition| competition.matches.iter())
+            .filter(|m| m.involves(team))
+            .collect();
+        matches.sort_by_key(|m| (m.date, m.round));
+        matches
+    }
+
+    /// Tabla de posiciones de un grupo (0 en liga pura).
+    pub fn table(&self, competition: CompetitionId, group: usize) -> Option<&LeagueTable> {
+        self.competition(competition)
+            .and_then(|c| c.tables.get(group))
+    }
+
+    /// Tabla ordenada de un grupo.
+    pub fn standings(
+        &self,
+        competition: CompetitionId,
+        group: usize,
+    ) -> Option<Vec<&TableEntry>> {
+        self.table(competition, group).map(|table| table.sorted())
+    }
+
+    /// Clasificados a la llave (o participantes de una copa directa).
+    pub fn qualifiers(&self, competition: CompetitionId) -> Vec<TeamId> {
+        self.competition(competition)
+            .map(|c| c.qualifiers.clone())
+            .unwrap_or_default()
+    }
+
+    pub fn champion(&self, competition: CompetitionId) -> Option<TeamId> {
+        self.competition(competition).and_then(|c| c.champion)
+    }
+
+    /// ¿Se jugó todo? (incluye el tercer puesto si estaba programado).
+    pub fn is_complete(&self) -> bool {
+        !self.competitions.is_empty() && self.competitions.iter().all(|c| c.is_complete())
+    }
+
+    pub fn match_count(&self) -> usize {
+        self.competitions.iter().map(|c| c.matches.len()).sum()
+    }
+
+    pub fn played_count(&self) -> usize {
+        self.competitions
+            .iter()
+            .map(|c| c.matches.iter().filter(|m| m.result.is_some()).count())
+            .sum()
+    }
+
+    /// Primera y última fecha programadas.
+    pub fn date_range(&self) -> Option<(GameDate, GameDate)> {
+        let mut dates = self
+            .competitions
+            .iter()
+            .flat_map(|competition| competition.matches.iter().map(|m| m.date));
+        let first = dates.next()?;
+        let mut min = first;
+        let mut max = first;
+        for date in dates {
+            if date < min {
+                min = date;
+            }
+            if date > max {
+                max = date;
+            }
+        }
+        Some((min, max))
+    }
+
+    /// Cierra la temporada: campeones, ascensos/descensos y clasificados a copas.
+    ///
+    /// Solo participan las competiciones de tipo [`CompetitionKind::League`]:
+    /// se ordenan por división y cada par consecutivo genera descensos de la
+    /// superior y ascensos de la inferior. Los cupos de copa salen de la primera
+    /// división más el campeón de cada copa.
+    pub fn finish(&self) -> Result<SeasonReport, String> {
+        if !self.is_complete() {
+            return Err("la temporada todavía tiene partidos pendientes".into());
+        }
+        let mut champions = Vec::new();
+        for competition in &self.competitions {
+            if let Some(team) = competition.champion {
+                champions.push(CompetitionChampion {
+                    competition: competition.id,
+                    team,
+                });
+            }
+        }
+
+        let mut leagues: Vec<&CompetitionSeason> = self
+            .competitions
+            .iter()
+            .filter(|c| c.kind == CompetitionKind::League)
+            .collect();
+        leagues.sort_by_key(|c| c.level);
+
+        let mut promoted = Vec::new();
+        let mut relegated = Vec::new();
+        for pair in leagues.windows(2) {
+            let higher = pair[0];
+            let lower = pair[1];
+            if let Some(table) = higher.tables.first() {
+                relegated.extend(table.bottom(self.config.relegation_slots));
+            }
+            if let Some(table) = lower.tables.first() {
+                promoted.extend(table.qualifiers(self.config.promotion_slots));
+            }
+        }
+
+        let mut cup_qualifiers = Vec::new();
+        if let Some(top) = leagues.first().and_then(|league| league.tables.first()) {
+            push_unique(
+                &mut cup_qualifiers,
+                top.qualifiers(self.config.continental_slots),
+            );
+        }
+        for competition in &self.competitions {
+            if competition.kind == CompetitionKind::Cup {
+                if let Some(team) = competition.champion {
+                    push_unique(&mut cup_qualifiers, vec![team]);
+                }
+            }
+        }
+
+        Ok(SeasonReport {
+            champions,
+            promoted,
+            relegated,
+            cup_qualifiers,
+        })
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Serialización JSON (rb_core::json)
+// ---------------------------------------------------------------------------
+
+impl Season {
+    pub fn to_json(&self) -> Json {
+        Json::Obj(vec![
+            ("year".into(), Json::Num(self.year as f64)),
+            ("config".into(), self.config.to_json()),
+            (
+                "competitions".into(),
+                Json::Arr(self.competitions.iter().map(|c| c.to_json()).collect()),
+            ),
+        ])
+    }
+
+    pub fn from_json(j: &Json) -> Result<Self, String> {
+        let year = json_i32(json_field(j, "year")?)?;
+        let config = SeasonConfig::from_json(json_field(j, "config")?)?;
+        let competitions: Vec<CompetitionSeason> =
+            json_array(json_field(j, "competitions")?)?
+                .iter()
+                .map(CompetitionSeason::from_json)
+                .collect::<Result<_, _>>()?;
+        let mut seen = BTreeSet::new();
+        for competition in &competitions {
+            if !seen.insert(competition.id) {
+                return Err(format!("competición repetida en la temporada: {}", competition.id));
+            }
+        }
+        Ok(Self {
+            year,
+            config,
+            competitions,
+        })
+    }
+
+    pub fn save(&self, path: impl AsRef<std::path::Path>) -> Result<(), String> {
+        let path = path.as_ref();
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent)
+                    .map_err(|e| format!("no se pudo crear {}: {e}", parent.display()))?;
+            }
+        }
+        std::fs::write(path, self.to_json().to_string_pretty())
+            .map_err(|e| format!("no se pudo escribir {}: {e}", path.display()))
+    }
+
+    pub fn load(path: impl AsRef<std::path::Path>) -> Result<Self, String> {
+        let path = path.as_ref();
+        let text = std::fs::read_to_string(path)
+            .map_err(|e| format!("no se pudo leer {}: {e}", path.display()))?;
+        let json = rb_core::json::parse(&text)
+            .map_err(|e| format!("JSON inválido en {}: {e}", path.display()))?;
+        Self::from_json(&json)
+    }
+}
+
+impl SeasonConfig {
+    fn to_json(&self) -> Json {
+        Json::Obj(vec![
+            ("start".into(), date_to_json(self.start)),
+            (
+                "league_round_days".into(),
+                Json::Num(self.league_round_days as f64),
+            ),
+            (
+                "cup_round_days".into(),
+                Json::Num(self.cup_round_days as f64),
+            ),
+            ("cup_leg_days".into(), Json::Num(self.cup_leg_days as f64)),
+            (
+                "promotion_slots".into(),
+                Json::Num(self.promotion_slots as f64),
+            ),
+            (
+                "relegation_slots".into(),
+                Json::Num(self.relegation_slots as f64),
+            ),
+            (
+                "continental_slots".into(),
+                Json::Num(self.continental_slots as f64),
+            ),
+        ])
+    }
+
+    fn from_json(j: &Json) -> Result<Self, String> {
+        Ok(Self {
+            start: date_from_json(json_field(j, "start")?)?,
+            league_round_days: json_i64(json_field(j, "league_round_days")?)?,
+            cup_round_days: json_i64(json_field(j, "cup_round_days")?)?,
+            cup_leg_days: json_i64(json_field(j, "cup_leg_days")?)?,
+            promotion_slots: json_usize(json_field(j, "promotion_slots")?)?,
+            relegation_slots: json_usize(json_field(j, "relegation_slots")?)?,
+            continental_slots: json_usize(json_field(j, "continental_slots")?)?,
+        })
+    }
+}
+
+impl CompetitionSeason {
+    fn to_json(&self) -> Json {
+        Json::Obj(vec![
+            ("id".into(), Json::Num(self.id.0 as f64)),
+            ("name".into(), Json::Str(self.name.clone())),
+            ("kind".into(), Json::Str(kind_name(self.kind).into())),
+            ("level".into(), Json::Num(self.level as f64)),
+            ("legs".into(), Json::Num(self.legs as f64)),
+            ("away_goals".into(), Json::Bool(self.away_goals)),
+            (
+                "third_place_match".into(),
+                Json::Bool(self.third_place_match),
+            ),
+            ("neutral_final".into(), Json::Bool(self.neutral_final)),
+            ("group_count".into(), Json::Num(self.group_count as f64)),
+            (
+                "qualify_per_group".into(),
+                Json::Num(self.qualify_per_group as f64),
+            ),
+            (
+                "points".into(),
+                Json::Obj(vec![
+                    ("win".into(), Json::Num(self.points.win as f64)),
+                    ("draw".into(), Json::Num(self.points.draw as f64)),
+                    ("loss".into(), Json::Num(self.points.loss as f64)),
+                ]),
+            ),
+            ("groups".into(), groups_to_json(&self.groups)),
+            (
+                "matches".into(),
+                Json::Arr(self.matches.iter().map(SeasonMatch::to_json).collect()),
+            ),
+            ("qualifiers".into(), teams_to_json(&self.qualifiers)),
+            (
+                "champion".into(),
+                self.champion
+                    .map(|team| Json::Num(team.0 as f64))
+                    .unwrap_or(Json::Null),
+            ),
+        ])
+    }
+
+    fn from_json(j: &Json) -> Result<Self, String> {
+        let id = CompetitionId(json_u32(json_field(j, "id")?)?);
+        let name = json_str(json_field(j, "name")?)?.to_string();
+        let kind = kind_from_name(json_str(json_field(j, "kind")?)?)?;
+        let level = json_u8(json_field(j, "level")?)?;
+        let legs = json_u8(json_field(j, "legs")?)?;
+        let away_goals = json_bool(json_field(j, "away_goals")?)?;
+        let third_place_match = json_bool(json_field(j, "third_place_match")?)?;
+        let neutral_final = json_bool(json_field(j, "neutral_final")?)?;
+        let group_count = json_u8(json_field(j, "group_count")?)?;
+        let qualify_per_group = json_u8(json_field(j, "qualify_per_group")?)?;
+        let points_json = json_field(j, "points")?;
+        let points = CompetitionPoints {
+            win: json_u8(json_field(points_json, "win")?)?,
+            draw: json_u8(json_field(points_json, "draw")?)?,
+            loss: json_u8(json_field(points_json, "loss")?)?,
+        };
+        let groups = groups_from_json(json_field(j, "groups")?)?;
+        let matches: Vec<SeasonMatch> = json_array(json_field(j, "matches")?)?
+            .iter()
+            .map(SeasonMatch::from_json)
+            .collect::<Result<_, _>>()?;
+        let qualifiers = teams_from_json(json_field(j, "qualifiers")?)?;
+        let champion_json = json_field(j, "champion")?;
+        let champion = if champion_json.is_null() {
+            None
+        } else {
+            Some(TeamId(json_u32(champion_json)?))
+        };
+
+        // Reconstrucción de tablas: se re-juegan los resultados de liga/grupos.
+        let rules = points.rules();
+        let mut tables: Vec<LeagueTable> = groups
+            .iter()
+            .map(|group| LeagueTable::new(group, &rules))
+            .collect();
+        for m in &matches {
+            if m.phase == MatchPhase::League {
+                if let Some(result) = m.result {
+                    let group = m.group.unwrap_or(0) as usize;
+                    let table = tables
+                        .get_mut(group)
+                        .ok_or_else(|| format!("grupo {group} inexistente en {id}"))?;
+                    table.record(m.home, m.away, result.home_goals, result.away_goals)?;
+                }
+            }
+        }
+
+        // Reconstrucción de la llave: se re-juegan las series en orden.
+        let mut knockout = None;
+        if matches.iter().any(|m| m.phase != MatchPhase::League) {
+            let seeded = if !qualifiers.is_empty() {
+                qualifiers.clone()
+            } else {
+                groups.first().cloned().unwrap_or_default()
+            };
+            let mut bracket = KnockoutBracket::new(&seeded, legs, away_goals, third_place_match)?;
+            let mut played_legs: Vec<&SeasonMatch> = matches
+                .iter()
+                .filter(|m| m.phase == MatchPhase::Knockout && m.result.is_some())
+                .collect();
+            played_legs.sort_by_key(|m| {
+                (
+                    m.bracket_round.unwrap_or(0),
+                    m.tie.unwrap_or(0),
+                    m.leg,
+                )
+            });
+            for m in played_legs {
+                let result = m.result.ok_or("partido de llave sin resultado")?;
+                bracket.record_leg(
+                    m.bracket_round.unwrap_or(0),
+                    m.tie.unwrap_or(0),
+                    result,
+                )?;
+            }
+            for m in matches
+                .iter()
+                .filter(|m| m.phase == MatchPhase::ThirdPlace)
+            {
+                if let Some(result) = m.result {
+                    bracket.record_third_place(result)?;
+                }
+            }
+            knockout = Some(bracket);
+        }
+
+        Ok(Self {
+            id,
+            name,
+            kind,
+            level,
+            legs,
+            away_goals,
+            third_place_match,
+            neutral_final,
+            group_count,
+            qualify_per_group,
+            points,
+            groups,
+            tables,
+            knockout,
+            matches,
+            qualifiers,
+            champion,
+        })
+    }
+}
+
+impl SeasonMatch {
+    fn to_json(&self) -> Json {
+        Json::Obj(vec![
+            ("round".into(), Json::Num(self.round as f64)),
+            ("phase".into(), Json::Str(self.phase.name().into())),
+            (
+                "group".into(),
+                self.group.map(|g| Json::Num(g as f64)).unwrap_or(Json::Null),
+            ),
+            (
+                "bracket_round".into(),
+                self.bracket_round
+                    .map(|r| Json::Num(r as f64))
+                    .unwrap_or(Json::Null),
+            ),
+            (
+                "tie".into(),
+                self.tie.map(|t| Json::Num(t as f64)).unwrap_or(Json::Null),
+            ),
+            ("leg".into(), Json::Num(self.leg as f64)),
+            ("home".into(), Json::Num(self.home.0 as f64)),
+            ("away".into(), Json::Num(self.away.0 as f64)),
+            ("date".into(), date_to_json(self.date)),
+            (
+                "result".into(),
+                self.result
+                    .map(match_result_to_json)
+                    .unwrap_or(Json::Null),
+            ),
+        ])
+    }
+
+    fn from_json(j: &Json) -> Result<Self, String> {
+        Ok(Self {
+            round: json_u32(json_field(j, "round")?)?,
+            phase: MatchPhase::from_name(json_str(json_field(j, "phase")?)?)?,
+            group: json_opt_u8(json_field(j, "group")?)?,
+            bracket_round: json_opt_usize(json_field(j, "bracket_round")?)?,
+            tie: json_opt_usize(json_field(j, "tie")?)?,
+            leg: json_u8(json_field(j, "leg")?)?,
+            home: TeamId(json_u32(json_field(j, "home")?)?),
+            away: TeamId(json_u32(json_field(j, "away")?)?),
+            date: date_from_json(json_field(j, "date")?)?,
+            result: match_result_opt_from_json(json_field(j, "result")?)?,
+        })
+    }
+}
+
+fn match_result_to_json(result: MatchResult) -> Json {
+    Json::Obj(vec![
+        ("home_goals".into(), Json::Num(result.home_goals as f64)),
+        ("away_goals".into(), Json::Num(result.away_goals as f64)),
+        (
+            "home_penalties".into(),
+            result
+                .home_penalties
+                .map(|p| Json::Num(p as f64))
+                .unwrap_or(Json::Null),
+        ),
+        (
+            "away_penalties".into(),
+            result
+                .away_penalties
+                .map(|p| Json::Num(p as f64))
+                .unwrap_or(Json::Null),
+        ),
+    ])
+}
+
+fn match_result_from_json(j: &Json) -> Result<MatchResult, String> {
+    Ok(MatchResult {
+        home_goals: json_u8(json_field(j, "home_goals")?)?,
+        away_goals: json_u8(json_field(j, "away_goals")?)?,
+        home_penalties: json_opt_u8(json_field(j, "home_penalties")?)?,
+        away_penalties: json_opt_u8(json_field(j, "away_penalties")?)?,
+    })
+}
+
+fn match_result_opt_from_json(j: &Json) -> Result<Option<MatchResult>, String> {
+    if j.is_null() {
+        Ok(None)
+    } else {
+        Ok(Some(match_result_from_json(j)?))
+    }
+}
+
+fn kind_name(kind: CompetitionKind) -> &'static str {
+    match kind {
+        CompetitionKind::League => "League",
+        CompetitionKind::Cup => "Cup",
+        CompetitionKind::GroupsAndKnockout => "GroupsAndKnockout",
+        CompetitionKind::SuperCup => "SuperCup",
+        CompetitionKind::Friendly => "Friendly",
+        CompetitionKind::Custom => "Custom",
+    }
+}
+
+fn kind_from_name(name: &str) -> Result<CompetitionKind, String> {
+    match name {
+        "League" => Ok(CompetitionKind::League),
+        "Cup" => Ok(CompetitionKind::Cup),
+        "GroupsAndKnockout" => Ok(CompetitionKind::GroupsAndKnockout),
+        "SuperCup" => Ok(CompetitionKind::SuperCup),
+        "Friendly" => Ok(CompetitionKind::Friendly),
+        "Custom" => Ok(CompetitionKind::Custom),
+        other => Err(format!("tipo de competición desconocido '{other}'")),
+    }
+}
+
+fn teams_to_json(teams: &[TeamId]) -> Json {
+    Json::Arr(teams.iter().map(|team| Json::Num(team.0 as f64)).collect())
+}
+
+fn teams_from_json(j: &Json) -> Result<Vec<TeamId>, String> {
+    json_array(j)?
+        .iter()
+        .map(|team| Ok(TeamId(json_u32(team)?)))
+        .collect()
+}
+
+fn groups_to_json(groups: &[Vec<TeamId>]) -> Json {
+    Json::Arr(groups.iter().map(|group| teams_to_json(group)).collect())
+}
+
+fn groups_from_json(j: &Json) -> Result<Vec<Vec<TeamId>>, String> {
+    json_array(j)?.iter().map(teams_from_json).collect()
+}
+
+fn date_to_json(date: GameDate) -> Json {
+    Json::Str(date.to_string())
+}
+
+fn date_from_json(j: &Json) -> Result<GameDate, String> {
+    let text = json_str(j)?;
+    let mut parts = text.split('-');
+    let year = parts.next().and_then(|p| p.parse::<i32>().ok());
+    let month = parts.next().and_then(|p| p.parse::<u8>().ok());
+    let day = parts.next().and_then(|p| p.parse::<u8>().ok());
+    match (year, month, day) {
+        (Some(year), Some(month), Some(day)) => GameDate::from_ymd(year, month, day)
+            .ok_or_else(|| format!("fecha inválida '{text}'")),
+        _ => Err(format!("fecha inválida '{text}' (formato YYYY-MM-DD)")),
+    }
+}
+
+fn json_field<'a>(j: &'a Json, key: &str) -> Result<&'a Json, String> {
+    j.get(key)
+        .ok_or_else(|| format!("campo faltante: '{key}' en el JSON de temporada"))
+}
+
+fn json_array(j: &Json) -> Result<&[Json], String> {
+    j.as_arr().ok_or_else(|| "se esperaba un array JSON".to_string())
+}
+
+fn json_str(j: &Json) -> Result<&str, String> {
+    j.as_str()
+        .ok_or_else(|| "se esperaba un string JSON".to_string())
+}
+
+fn json_bool(j: &Json) -> Result<bool, String> {
+    j.as_bool()
+        .ok_or_else(|| "se esperaba un booleano JSON".to_string())
+}
+
+fn json_num(j: &Json) -> Result<f64, String> {
+    j.as_f64()
+        .ok_or_else(|| "se esperaba un número JSON".to_string())
+}
+
+fn json_u8(j: &Json) -> Result<u8, String> {
+    Ok(json_num(j)? as u8)
+}
+
+fn json_u32(j: &Json) -> Result<u32, String> {
+    Ok(json_num(j)? as u32)
+}
+
+fn json_usize(j: &Json) -> Result<usize, String> {
+    Ok(json_num(j)? as usize)
+}
+
+fn json_i32(j: &Json) -> Result<i32, String> {
+    Ok(json_num(j)? as i32)
+}
+
+fn json_i64(j: &Json) -> Result<i64, String> {
+    Ok(json_num(j)? as i64)
+}
+
+fn json_opt_u8(j: &Json) -> Result<Option<u8>, String> {
+    if j.is_null() {
+        Ok(None)
+    } else {
+        Ok(Some(json_u8(j)?))
+    }
+}
+
+fn json_opt_usize(j: &Json) -> Result<Option<usize>, String> {
+    if j.is_null() {
+        Ok(None)
+    } else {
+        Ok(Some(json_usize(j)?))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Helpers
+// ---------------------------------------------------------------------------
+
+fn unique_teams(teams: &[TeamId]) -> Vec<TeamId> {
+    let mut seen = BTreeSet::new();
+    teams
+        .iter()
+        .copied()
+        .filter(|team| seen.insert(*team))
+        .collect()
+}
+
+/// Reparte equipos en grupos en serpentina (misma idea que
+/// `CustomCompetitionSpec::build_groups`).
+fn split_groups(teams: &[TeamId], group_count: u8) -> Vec<Vec<TeamId>> {
+    let groups = group_count.max(1) as usize;
+    let mut out: Vec<Vec<TeamId>> = vec![Vec::new(); groups];
+    for (i, team) in teams.iter().enumerate() {
+        let row = i / groups;
+        let col = if row.is_multiple_of(2) {
+            i % groups
+        } else {
+            groups - 1 - (i % groups)
+        };
+        out[col].push(*team);
+    }
+    out.retain(|group| !group.is_empty());
+    out
+}
+
+fn push_unique(target: &mut Vec<TeamId>, teams: impl IntoIterator<Item = TeamId>) {
+    for team in teams {
+        if !target.contains(&team) {
+            target.push(team);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeMap;
+
+    use rb_data::Team;
+
+    // --- helpers ---------------------------------------------------------
+
+    fn world_with_teams(count: u32) -> World {
+        let mut world = World::empty();
+        for i in 1..=count {
+            world.add_team(Team::empty(TeamId(i)));
+        }
+        world
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn add_world_competition(
+        world: &mut World,
+        kind: CompetitionKind,
+        teams: &[u32],
+        legs: u8,
+        groups: u8,
+        qualify: u8,
+        third_place: bool,
+    ) -> CompetitionId {
+        let id = world.alloc_competition_id();
+        let mut competition = Competition::empty(id);
+        competition.kind = kind;
+        competition.teams = teams.iter().map(|t| TeamId(*t)).collect();
+        competition.format.legs = legs;
+        competition.format.group_count = groups;
+        competition.format.qualify_per_group = qualify;
+        competition.format.third_place_match = third_place;
+        world.add_competition(competition)
+    }
+
+    /// Resultado determinista; en llaves siempre define ganador por penales
+    /// para poder resolver series empatadas.
+    fn test_result(m: &SeasonMatch) -> MatchResult {
+        let home_goals = ((m.home.0 + m.round) % 3) as u8;
+        let away_goals = ((m.away.0 + m.leg as u32) % 3) as u8;
+        let mut result = MatchResult::new(home_goals, away_goals);
+        if m.phase != MatchPhase::League {
+            let (home_penalties, away_penalties) = if m.home.0 <= m.away.0 {
+                (5, 4)
+            } else {
+                (4, 5)
+            };
+            result = result.with_penalties(home_penalties, away_penalties);
+        }
+        result
+    }
+
+    fn play_next(season: &mut Season) -> bool {
+        let next = season.competitions.iter().find_map(|competition| {
+            competition
+                .matches
+                .iter()
+                .position(|m| m.result.is_none())
+                .map(|index| (competition.id, index))
+        });
+        match next {
+            Some((id, index)) => {
+                let result = test_result(&season.competition(id).unwrap().matches[index]);
+                season.record_result(id, index, result).unwrap();
+                true
+            }
+            None => false,
+        }
+    }
+
+    fn play_all(season: &mut Season) {
+        let mut guard = 0;
+        while play_next(season) {
+            guard += 1;
+            assert!(guard < 10_000, "la temporada no termina");
+        }
+        assert!(season.is_complete(), "la temporada quedó incompleta");
+    }
+
+    fn play_group_stage(season: &mut Season) {
+        loop {
+            let next = season.competitions.iter().find_map(|competition| {
+                competition
+                    .matches
+                    .iter()
+                    .position(|m| m.phase == MatchPhase::League && m.result.is_none())
+                    .map(|index| (competition.id, index))
+            });
+            let Some((id, index)) = next else {
+                break;
+            };
+            let result = test_result(&season.competition(id).unwrap().matches[index]);
+            season.record_result(id, index, result).unwrap();
+        }
+    }
+
+    fn assert_no_same_day_collisions(season: &Season) {
+        let mut by_date: BTreeMap<GameDate, Vec<TeamId>> = BTreeMap::new();
+        for competition in &season.competitions {
+            for m in &competition.matches {
+                by_date.entry(m.date).or_default().extend([m.home, m.away]);
+            }
+        }
+        for (date, teams) in by_date {
+            let mut unique = teams.clone();
+            unique.sort();
+            unique.dedup();
+            assert_eq!(unique.len(), teams.len(), "un equipo juega dos veces el {date}");
+        }
+    }
+
+    // --- liga ------------------------------------------------------------
+
+    #[test]
+    fn full_league_season_has_champion_and_complete_table() {
+        let mut world = world_with_teams(6);
+        add_world_competition(
+            &mut world,
+            CompetitionKind::League,
+            &[1, 2, 3, 4, 5, 6],
+            2,
+            0,
+            0,
+            false,
+        );
+        let mut season = Season::from_world(&world, 2026, SeasonConfig::default()).unwrap();
+        assert_eq!(season.match_count(), 30); // 6 equipos, ida y vuelta
+
+        play_all(&mut season);
+
+        let id = season.competitions[0].id;
+        let champion = season.champion(id).expect("la liga debe tener campeón");
+        let standings = season.standings(id, 0).unwrap();
+        assert_eq!(standings.len(), 6);
+        assert_eq!(standings[0].team, champion);
+        assert!(standings.iter().all(|entry| entry.played == 10));
+        assert_eq!(
+            standings.iter().map(|entry| entry.played).sum::<u32>(),
+            60 // cada partido suma 2 "jugados"
+        );
+    }
+
+    #[test]
+    fn two_leagues_do_not_share_players_on_the_same_day() {
+        let mut world = world_with_teams(8);
+        for _ in 0..2 {
+            add_world_competition(
+                &mut world,
+                CompetitionKind::League,
+                &[1, 2, 3, 4, 5, 6, 7, 8],
+                1,
+                0,
+                0,
+                false,
+            );
+        }
+        let season = Season::from_world(&world, 2026, SeasonConfig::default()).unwrap();
+        assert_no_same_day_collisions(&season);
+
+        let mut season = season;
+        play_all(&mut season);
+        assert_no_same_day_collisions(&season);
+    }
+
+    #[test]
+    fn league_uses_custom_points_rules() {
+        let mut world = world_with_teams(4);
+        let id = add_world_competition(
+            &mut world,
+            CompetitionKind::League,
+            &[1, 2, 3, 4],
+            1,
+            0,
+            0,
+            false,
+        );
+        world.competition_mut(id).unwrap().rules = CompetitionRules {
+            points_win: 2,
+            points_draw: 1,
+            points_loss: 0,
+            ..CompetitionRules::default()
+        };
+        let mut season = Season::from_world(&world, 2026, SeasonConfig::default()).unwrap();
+        let competition = season.competitions[0].id;
+        season.record_score(competition, 0, 1, 0).unwrap();
+
+        let winner = season.match_at(competition, 0).unwrap().home;
+        let standings = season.standings(competition, 0).unwrap();
+        let entry = standings.iter().find(|e| e.team == winner).unwrap();
+        // Con victoria de 2 puntos (y 0 de derrota) el ganador tiene 2.
+        assert_eq!(entry.points, 2);
+    }
+
+    // --- copa ------------------------------------------------------------
+
+    #[test]
+    fn full_cup_season_resolves_champion_and_third_place() {
+        let mut world = world_with_teams(8);
+        add_world_competition(
+            &mut world,
+            CompetitionKind::Cup,
+            &[1, 2, 3, 4, 5, 6, 7, 8],
+            1,
+            0,
+            0,
+            true,
+        );
+        let mut season = Season::from_world(&world, 2026, SeasonConfig::default()).unwrap();
+        play_all(&mut season);
+
+        let id = season.competitions[0].id;
+        assert!(season.champion(id).is_some());
+        assert_eq!(
+            season.competitions[0]
+                .matches
+                .iter()
+                .filter(|m| m.phase == MatchPhase::ThirdPlace)
+                .count(),
+            1
+        );
+        assert!(season.competitions[0].matches.iter().all(|m| m.result.is_some()));
+    }
+
+    #[test]
+    fn cup_with_byes_and_two_legs_completes() {
+        let mut world = world_with_teams(5);
+        add_world_competition(
+            &mut world,
+            CompetitionKind::Cup,
+            &[1, 2, 3, 4, 5],
+            2,
+            0,
+            0,
+            false,
+        );
+        let mut season = Season::from_world(&world, 2026, SeasonConfig::default()).unwrap();
+        assert_no_same_day_collisions(&season);
+        play_all(&mut season);
+
+        let id = season.competitions[0].id;
+        assert!(season.champion(id).is_some());
+        assert_no_same_day_collisions(&season);
+    }
+
+    #[test]
+    fn knockout_rejects_out_of_order_legs() {
+        let mut world = world_with_teams(2);
+        add_world_competition(
+            &mut world,
+            CompetitionKind::Cup,
+            &[1, 2],
+            2,
+            0,
+            0,
+            false,
+        );
+        let mut season = Season::from_world(&world, 2026, SeasonConfig::default()).unwrap();
+        let id = season.competitions[0].id;
+        // El partido 1 es la vuelta: no se puede jugar antes que la ida.
+        let err = season.record_result(id, 1, MatchResult::new(1, 0));
+        assert!(err.is_err());
+        season.record_result(id, 0, MatchResult::new(1, 0)).unwrap();
+    }
+
+    #[test]
+    fn unresolved_knockout_tie_does_not_record_partial_state() {
+        let mut world = world_with_teams(2);
+        let cup = add_world_competition(
+            &mut world,
+            CompetitionKind::Cup,
+            &[1, 2],
+            1,
+            0,
+            0,
+            false,
+        );
+        // Sin regla de goles de visitante, un empate exige penales.
+        world.competition_mut(cup).unwrap().rules.away_goals = false;
+        let mut season = Season::from_world(&world, 2026, SeasonConfig::default()).unwrap();
+        let id = season.competitions[0].id;
+
+        // Empate sin penales: la serie no se puede resolver.
+        assert!(season
+            .record_result(id, 0, MatchResult::new(1, 1))
+            .is_err());
+        assert!(season.match_at(id, 0).unwrap().result.is_none());
+        assert!(season.competitions[0].knockout.as_ref().unwrap().rounds[0].ties[0]
+            .legs
+            .is_empty());
+
+        // Con penales sí se resuelve.
+        season
+            .record_result(id, 0, MatchResult::new(1, 1).with_penalties(4, 3))
+            .unwrap();
+        assert!(season.champion(id).is_some());
+    }
+
+    // --- grupos + llave ---------------------------------------------------
+
+    #[test]
+    fn groups_then_knockout_advances_qualifiers() {
+        let mut world = world_with_teams(8);
+        add_world_competition(
+            &mut world,
+            CompetitionKind::GroupsAndKnockout,
+            &[1, 2, 3, 4, 5, 6, 7, 8],
+            1,
+            2,
+            2,
+            true,
+        );
+        let mut season = Season::from_world(&world, 2026, SeasonConfig::default()).unwrap();
+        let id = season.competitions[0].id;
+        assert_eq!(
+            season.competitions[0]
+                .matches
+                .iter()
+                .filter(|m| m.phase == MatchPhase::League)
+                .count(),
+            12 // 2 grupos de 4, una rueda
+        );
+
+        play_group_stage(&mut season);
+
+        assert!(season.competitions[0].knockout.is_some());
+        assert_eq!(season.qualifiers(id).len(), 4);
+        // La llave arranca con dos semifinales.
+        assert_eq!(season.competitions[0].knockout.as_ref().unwrap().rounds[0].ties.len(), 2);
+
+        play_all(&mut season);
+        assert!(season.is_complete());
+        assert!(season.champion(id).is_some());
+    }
+
+    #[test]
+    fn group_seeds_put_group_winners_first() {
+        let mut world = world_with_teams(8);
+        add_world_competition(
+            &mut world,
+            CompetitionKind::GroupsAndKnockout,
+            &[1, 2, 3, 4, 5, 6, 7, 8],
+            1,
+            2,
+            1,
+            false,
+        );
+        let mut season = Season::from_world(&world, 2026, SeasonConfig::default()).unwrap();
+        play_group_stage(&mut season);
+        let qualifiers = season.qualifiers(season.competitions[0].id);
+        assert_eq!(qualifiers.len(), 2);
+        // Cada clasificado es el primero de su grupo.
+        for (group, table) in season.competitions[0].tables.iter().enumerate() {
+            let leader = table.sorted()[0].team;
+            assert_eq!(qualifiers[group], leader);
+        }
+    }
+
+    // --- calendario y consultas ------------------------------------------
+
+    #[test]
+    fn calendar_is_monotonic_and_collision_free() {
+        let mut world = world_with_teams(8);
+        add_world_competition(
+            &mut world,
+            CompetitionKind::League,
+            &[1, 2, 3, 4, 5, 6, 7, 8],
+            2,
+            0,
+            0,
+            false,
+        );
+        add_world_competition(
+            &mut world,
+            CompetitionKind::Cup,
+            &[1, 2, 3, 4, 5, 6, 7, 8],
+            1,
+            0,
+            0,
+            false,
+        );
+        let season = Season::from_world(&world, 2026, SeasonConfig::default()).unwrap();
+        assert_no_same_day_collisions(&season);
+
+        for competition in &season.competitions {
+            // Las rondas de liga/grupos no retroceden en el calendario.
+            let mut last: Option<(u32, GameDate)> = None;
+            for m in competition.matches.iter().filter(|m| m.phase == MatchPhase::League) {
+                let date = m.date;
+                if let Some((round, previous)) = last {
+                    if m.round == round {
+                        assert_eq!(date, previous, "una jornada debe jugarse el mismo día");
+                    } else {
+                        assert!(date > previous, "las jornadas deben avanzar en el tiempo");
+                    }
+                }
+                last = Some((m.round, date));
+            }
+        }
+
+        let (first, last) = season.date_range().unwrap();
+        assert!(first <= last);
+    }
+
+    #[test]
+    fn queries_return_next_match_and_team_schedule() {
+        let mut world = world_with_teams(4);
+        add_world_competition(
+            &mut world,
+            CompetitionKind::League,
+            &[1, 2, 3, 4],
+            1,
+            0,
+            0,
+            false,
+        );
+        let season = Season::from_world(&world, 2026, SeasonConfig::default()).unwrap();
+        let team = TeamId(1);
+        let next = season.next_match(team).expect("hay próximo partido");
+        assert!(next.involves(team));
+        assert!(next.result.is_none());
+
+        let matches = season.matches_of(team);
+        assert_eq!(matches.len(), 3); // 4 equipos, una rueda
+        assert!(matches.windows(2).all(|pair| pair[0].date <= pair[1].date));
+        assert!(matches.iter().all(|m| m.involves(team)));
+    }
+
+    // --- cierre de temporada ---------------------------------------------
+
+    #[test]
+    fn season_end_reports_promotions_relegations_and_cup_slots() {
+        let mut world = world_with_teams(8);
+        let first = add_world_competition(
+            &mut world,
+            CompetitionKind::League,
+            &[1, 2, 3, 4],
+            1,
+            0,
+            0,
+            false,
+        );
+        world.competition_mut(first).unwrap().level = 1;
+        let second = add_world_competition(
+            &mut world,
+            CompetitionKind::League,
+            &[5, 6, 7, 8],
+            1,
+            0,
+            0,
+            false,
+        );
+        world.competition_mut(second).unwrap().level = 2;
+        add_world_competition(
+            &mut world,
+            CompetitionKind::Cup,
+            &[1, 2, 3, 4],
+            1,
+            0,
+            0,
+            false,
+        );
+
+        let config = SeasonConfig {
+            continental_slots: 2,
+            relegation_slots: 1,
+            promotion_slots: 1,
+            ..SeasonConfig::default()
+        };
+        let mut season = Season::from_world(&world, 2026, config).unwrap();
+        play_all(&mut season);
+        let report = season.finish().unwrap();
+
+        assert_eq!(report.champions.len(), 3);
+        assert_eq!(report.relegated.len(), 1);
+        assert_eq!(report.promoted.len(), 1);
+        assert!(report.relegated.iter().all(|team| team.0 <= 4));
+        assert!(report.promoted.iter().all(|team| (5..=8).contains(&team.0)));
+        assert!(report.cup_qualifiers.len() >= 2);
+        assert!(report.cup_qualifiers.len() <= 3); // 2 cupos + campeón de copa
+    }
+
+    #[test]
+    fn finish_rejects_incomplete_season() {
+        let mut world = world_with_teams(4);
+        add_world_competition(
+            &mut world,
+            CompetitionKind::League,
+            &[1, 2, 3, 4],
+            1,
+            0,
+            0,
+            false,
+        );
+        let season = Season::from_world(&world, 2026, SeasonConfig::default()).unwrap();
+        assert!(season.finish().is_err());
+    }
+
+    // --- custom y JSON ----------------------------------------------------
+
+    #[test]
+    fn custom_competition_with_groups_works() {
+        let spec = CustomCompetitionSpec {
+            teams: (1..=8).map(TeamId).collect(),
+            group_count: 2,
+            qualify_per_group: 2,
+            legs: 1,
+            ..CustomCompetitionSpec::default()
+        };
+        let mut season = Season::new(2026, SeasonConfig::default());
+        season.add_custom(&spec, CompetitionId(9)).unwrap();
+
+        play_all(&mut season);
+        assert!(season.is_complete());
+        assert!(season.champion(CompetitionId(9)).is_some());
+    }
+
+    #[test]
+    fn custom_competition_without_groups_is_a_league() {
+        let spec = CustomCompetitionSpec {
+            teams: (1..=4).map(TeamId).collect(),
+            legs: 2,
+            ..CustomCompetitionSpec::default()
+        };
+        let mut season = Season::new(2026, SeasonConfig::default());
+        season.add_custom(&spec, CompetitionId(3)).unwrap();
+        assert_eq!(season.match_count(), 12); // 4 equipos ida y vuelta
+        play_all(&mut season);
+        assert!(season.champion(CompetitionId(3)).is_some());
+    }
+
+    #[test]
+    fn json_roundtrip_keeps_state() {
+        let mut world = world_with_teams(8);
+        add_world_competition(
+            &mut world,
+            CompetitionKind::League,
+            &[1, 2, 3, 4, 5, 6],
+            2,
+            0,
+            0,
+            false,
+        );
+        add_world_competition(
+            &mut world,
+            CompetitionKind::Cup,
+            &[1, 2, 3, 4, 5, 6, 7, 8],
+            1,
+            0,
+            0,
+            true,
+        );
+        let mut season = Season::from_world(&world, 2026, SeasonConfig::default()).unwrap();
+
+        // A mitad de temporada: hay resultados jugados y partidos pendientes.
+        for _ in 0..10 {
+            assert!(play_next(&mut season));
+        }
+        let text = season.to_json().to_string_pretty();
+        let parsed = rb_core::json::parse(&text).unwrap();
+        let back = Season::from_json(&parsed).unwrap();
+        assert_eq!(season, back);
+
+        // Temporada terminada: la llave también debe reconstruirse igual.
+        play_all(&mut season);
+        let text = season.to_json().to_string_compact();
+        let parsed = rb_core::json::parse(&text).unwrap();
+        let back = Season::from_json(&parsed).unwrap();
+        assert_eq!(season, back);
+    }
+
+    #[test]
+    fn construction_is_deterministic() {
+        let mut world = world_with_teams(8);
+        add_world_competition(
+            &mut world,
+            CompetitionKind::League,
+            &[1, 2, 3, 4, 5, 6, 7, 8],
+            2,
+            0,
+            0,
+            false,
+        );
+        add_world_competition(
+            &mut world,
+            CompetitionKind::Cup,
+            &[1, 2, 3, 4, 5, 6, 7, 8],
+            1,
+            0,
+            0,
+            false,
+        );
+        let a = Season::from_world(&world, 2026, SeasonConfig::default()).unwrap();
+        let b = Season::from_world(&world, 2026, SeasonConfig::default()).unwrap();
+        assert_eq!(a, b);
+    }
+
+    #[test]
+    fn duplicate_competition_is_rejected() {
+        let mut world = world_with_teams(4);
+        let id = add_world_competition(
+            &mut world,
+            CompetitionKind::League,
+            &[1, 2, 3, 4],
+            1,
+            0,
+            0,
+            false,
+        );
+        let mut season = Season::from_world(&world, 2026, SeasonConfig::default()).unwrap();
+        assert!(season.add_competition(&world, id).is_err());
+    }
+}

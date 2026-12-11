@@ -1,0 +1,74 @@
+//! Pantallas, modos offline y editor de Rustball.
+//!
+//! Este crate es lógica pura: no dibuja nada. [`AppState`] mantiene el mundo,
+//! la pantalla actual y los borradores del editor; [`ScreenView`] describe qué
+//! mostrar y el frontend (consola hoy, ventana mañana) decide cómo pintarlo.
+
+pub mod awards;
+pub mod career;
+pub mod competition_editor;
+pub mod competition_mode;
+pub mod contracts;
+pub mod edit_fields;
+pub mod editor;
+pub mod fields;
+pub mod legend;
+pub mod match_mode;
+pub mod picker;
+pub mod save;
+pub mod screen;
+pub mod settings;
+pub mod text;
+pub mod training;
+pub mod view;
+
+pub use awards::{
+    league_awards, league_scorers, legend_awards, season_seed, AwardWinner, LegendAwards,
+    SeasonAwards,
+};
+pub use career::{
+    board_award, board_objectives, board_reaction, careers_dir, evaluate_objective,
+    initial_contracts, player_value, signing_cost, BoardAward, BoardObjective, BoardReview, Career,
+    CareerMatch, CareerRecords, CareerSave, CareerSeasonSummary, CareerTrophy, JobOffer,
+    MarketEntry, CAREER_MARKET_LIMIT, CAREER_MIN_SQUAD, CAREER_SAVE_SUBDIR,
+};
+pub use competition_editor::{team_options, CustomCompetitionDraft, CustomField, CUSTOM_FIELDS};
+pub use competition_mode::{play_competition, snake_groups, CompetitionOutcome};
+pub use contracts::{
+    availability_penalty, player_wage, renewal_wage, Contract, ContractBook, Injury, InjuryKind,
+    SquadStatus,
+};
+pub use edit_fields::{
+    apply_attribute, attribute_current, CompetitionField, CompetitionRuleField, PlayerField,
+    TeamField, COMPETITION_FIELDS, COMPETITION_RULE_FIELDS, PLAYER_FIELDS, TEAM_FIELDS,
+};
+pub use editor::{
+    competition_kind_options, competition_kinds, foot_from_index, foot_index, foot_options,
+    parse_color, position_options, AttributeKind, Editor, ATTRIBUTES, POSITIONS,
+};
+pub use fields::{parse_bool, parse_choice, parse_integer, require_text, ValueKind};
+pub use legend::{
+    legends_dir, LegendCareer, LegendField, LegendMatch, LegendPlayer, LegendSeasonRecord,
+    LegendSetup, LegendStats, LegendSummary, NationalCallup, NationalCareer, TransferOffer,
+    LEGEND_FIELDS, LEGEND_FORCED_RETIRE_AGE, LEGEND_MARKET_LIMIT, LEGEND_RETIRE_AGE,
+    LEGEND_SAVE_SUBDIR,
+};
+pub use match_mode::{
+    shootout, simulate_match, simulate_match_with_penalties, team_strength, MatchReport,
+};
+pub use picker::{PickerFilter, PickerSort};
+pub use save::{
+    delete_save, list_saves, load_world, save_world, saves_dir, SaveSlot, DEFAULT_SAVE_DIR,
+};
+pub use screen::{
+    Action, AppState, Command, MenuItem, Message, Mode, Outcome, PickTarget, Prompt, PromptTarget,
+    Screen, ALL_SCREENS,
+};
+pub use settings::{difficulties, difficulty_options, SettingsField, SETTINGS_FIELDS};
+pub use text::{
+    bar, divider, header, ordinal, pad_right, table_lines, team_name, team_short, wrap,
+};
+pub use training::{
+    attempt_lines, TrainingAttempt, TrainingDrill, TrainingSession, TRAINING_DRILLS,
+};
+pub use view::{build as build_view, PromptView, ScreenView};

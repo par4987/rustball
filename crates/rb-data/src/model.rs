@@ -1,0 +1,986 @@
+//! Modelo de dominio del juego.
+
+use std::fmt;
+
+macro_rules! define_id {
+    ($name:ident) => {
+        #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+        pub struct $name(pub u32);
+
+        impl $name {
+            pub const INVALID: $name = $name(u32::MAX);
+            pub fn raw(self) -> u32 {
+                self.0
+            }
+            pub fn is_valid(self) -> bool {
+                self != Self::INVALID
+            }
+        }
+
+        impl fmt::Display for $name {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                write!(f, "{}#{}", stringify!($name), self.0)
+            }
+        }
+    };
+}
+
+define_id!(TeamId);
+define_id!(PlayerId);
+define_id!(CompetitionId);
+
+crate::impl_json_id!(TeamId);
+crate::impl_json_id!(PlayerId);
+crate::impl_json_id!(CompetitionId);
+
+/// Posición específica en la cancha.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Position {
+    Gk,
+    Cb,
+    Lb,
+    Rb,
+    Dmf,
+    Cmf,
+    Lmf,
+    Rmf,
+    Amf,
+    Lwf,
+    Rwf,
+    Ss,
+    Cf,
+}
+
+crate::impl_json_enum!(Position {
+    Gk, Cb, Lb, Rb, Dmf, Cmf, Lmf, Rmf, Amf, Lwf, Rwf, Ss, Cf
+});
+
+impl Position {
+    /// Todas las posiciones en el orden de los códigos del editor (0..12).
+    pub const ALL: [Position; 13] = [
+        Position::Gk,
+        Position::Cb,
+        Position::Lb,
+        Position::Rb,
+        Position::Dmf,
+        Position::Cmf,
+        Position::Lmf,
+        Position::Rmf,
+        Position::Amf,
+        Position::Lwf,
+        Position::Rwf,
+        Position::Ss,
+        Position::Cf,
+    ];
+
+    /// Código numérico usado por el editor y por los archivos de datos.
+    pub fn index(self) -> u8 {
+        Self::ALL
+            .iter()
+            .position(|position| *position == self)
+            .unwrap_or(5) as u8
+    }
+
+    pub fn from_index(index: u8) -> Position {
+        Self::ALL[(index as usize).min(Self::ALL.len() - 1)]
+    }
+
+    pub fn short(self) -> &'static str {
+        match self {
+            Position::Gk => "GK",
+            Position::Cb => "CB",
+            Position::Lb => "LB",
+            Position::Rb => "RB",
+            Position::Dmf => "DMF",
+            Position::Cmf => "CMF",
+            Position::Lmf => "LMF",
+            Position::Rmf => "RMF",
+            Position::Amf => "AMF",
+            Position::Lwf => "LWF",
+            Position::Rwf => "RWF",
+            Position::Ss => "SS",
+            Position::Cf => "CF",
+        }
+    }
+
+    pub fn is_goalkeeper(self) -> bool {
+        self == Position::Gk
+    }
+
+    pub fn is_defender(self) -> bool {
+        matches!(self, Position::Cb | Position::Lb | Position::Rb)
+    }
+
+    pub fn is_midfielder(self) -> bool {
+        matches!(
+            self,
+            Position::Dmf | Position::Cmf | Position::Lmf | Position::Rmf | Position::Amf
+        )
+    }
+
+    pub fn is_forward(self) -> bool {
+        matches!(
+            self,
+            Position::Lwf | Position::Rwf | Position::Ss | Position::Cf
+        )
+    }
+
+    pub fn line(self) -> PositionLine {
+        if self.is_goalkeeper() {
+            PositionLine::Goalkeeper
+        } else if self.is_defender() {
+            PositionLine::Defense
+        } else if self.is_midfielder() {
+            PositionLine::Midfield
+        } else {
+            PositionLine::Attack
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PositionLine {
+    Goalkeeper,
+    Defense,
+    Midfield,
+    Attack,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Foot {
+    Left,
+    Right,
+    Both,
+}
+
+crate::impl_json_enum!(Foot { Left, Right, Both });
+
+/// Atributos 1..99. Cualquiera se puede editar desde el editor del juego.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Attributes {
+    pub pace: u8,
+    pub acceleration: u8,
+    pub shooting: u8,
+    pub finishing: u8,
+    pub passing: u8,
+    pub vision: u8,
+    pub dribbling: u8,
+    pub ball_control: u8,
+    pub defending: u8,
+    pub tackling: u8,
+    pub physical: u8,
+    pub stamina: u8,
+    pub gk_reflexes: u8,
+    pub gk_handling: u8,
+}
+
+crate::impl_json_struct!(Attributes {
+    pace,
+    acceleration,
+    shooting,
+    finishing,
+    passing,
+    vision,
+    dribbling,
+    ball_control,
+    defending,
+    tackling,
+    physical,
+    stamina,
+    gk_reflexes,
+    gk_handling,
+});
+
+impl Default for Attributes {
+    fn default() -> Self {
+        Self {
+            pace: 60,
+            acceleration: 60,
+            shooting: 60,
+            finishing: 60,
+            passing: 60,
+            vision: 60,
+            dribbling: 60,
+            ball_control: 60,
+            defending: 60,
+            tackling: 60,
+            physical: 60,
+            stamina: 60,
+            gk_reflexes: 60,
+            gk_handling: 60,
+        }
+    }
+}
+
+impl Attributes {
+    /// Suma (o resta) `delta` a todos los atributos, con tope 1..99.
+    pub fn adjust(&mut self, delta: i32) {
+        if delta == 0 {
+            return;
+        }
+        let a = |value: u8| (value as i32 + delta).clamp(1, 99) as u8;
+        self.pace = a(self.pace);
+        self.acceleration = a(self.acceleration);
+        self.shooting = a(self.shooting);
+        self.finishing = a(self.finishing);
+        self.passing = a(self.passing);
+        self.vision = a(self.vision);
+        self.dribbling = a(self.dribbling);
+        self.ball_control = a(self.ball_control);
+        self.defending = a(self.defending);
+        self.tackling = a(self.tackling);
+        self.physical = a(self.physical);
+        self.stamina = a(self.stamina);
+        self.gk_reflexes = a(self.gk_reflexes);
+        self.gk_handling = a(self.gk_handling);
+    }
+
+    pub fn weighted_overall(&self, position: Position) -> u8 {
+        let v = |x: u8| x as f32;
+        let score = match position {
+            Position::Gk => {
+                v(self.gk_reflexes) * 0.40
+                    + v(self.gk_handling) * 0.30
+                    + v(self.physical) * 0.10
+                    + v(self.vision) * 0.10
+                    + v(self.acceleration) * 0.10
+            }
+            p if p.is_defender() => {
+                v(self.defending) * 0.30
+                    + v(self.tackling) * 0.15
+                    + v(self.physical) * 0.15
+                    + v(self.pace) * 0.15
+                    + v(self.passing) * 0.10
+                    + v(self.stamina) * 0.10
+                    + v(self.ball_control) * 0.05
+            }
+            p if p.is_midfielder() => {
+                v(self.passing) * 0.25
+                    + v(self.vision) * 0.15
+                    + v(self.dribbling) * 0.15
+                    + v(self.ball_control) * 0.10
+                    + v(self.stamina) * 0.15
+                    + v(self.defending) * 0.10
+                    + v(self.physical) * 0.10
+            }
+            _ => {
+                v(self.shooting) * 0.25
+                    + v(self.finishing) * 0.20
+                    + v(self.dribbling) * 0.20
+                    + v(self.pace) * 0.15
+                    + v(self.acceleration) * 0.10
+                    + v(self.physical) * 0.05
+                    + v(self.vision) * 0.05
+            }
+        };
+        score.round().clamp(1.0, 99.0) as u8
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Player {
+    pub id: PlayerId,
+    pub name: String,
+    pub shirt_name: String,
+    pub number: u8,
+    pub position: Position,
+    pub secondary_positions: Vec<Position>,
+    pub age: u8,
+    pub nationality: String,
+    pub foot: Foot,
+    pub height_cm: u16,
+    pub weight_kg: u8,
+    pub attributes: Attributes,
+    pub team: Option<TeamId>,
+    /// 0..100
+    pub condition: u8,
+    /// -5..5
+    pub form: i8,
+}
+
+crate::impl_json_struct!(Player {
+    id,
+    name,
+    shirt_name,
+    number,
+    position,
+    secondary_positions,
+    age,
+    nationality,
+    foot,
+    height_cm,
+    weight_kg,
+    attributes,
+    team,
+    condition,
+    form,
+});
+
+impl Player {
+    pub fn overall(&self) -> u8 {
+        self.attributes.weighted_overall(self.position)
+    }
+
+    pub fn overall_at(&self, position: Position) -> u8 {
+        self.attributes.weighted_overall(position)
+    }
+
+    pub fn display_name(&self) -> &str {
+        if self.shirt_name.is_empty() {
+            &self.name
+        } else {
+            &self.shirt_name
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TeamColors {
+    pub primary: String,
+    pub secondary: String,
+    pub goalkeeper: String,
+    pub text: String,
+}
+
+crate::impl_json_struct!(TeamColors {
+    primary,
+    secondary,
+    goalkeeper,
+    text,
+});
+
+impl Default for TeamColors {
+    fn default() -> Self {
+        Self {
+            primary: "#FFFFFF".into(),
+            secondary: "#000000".into(),
+            goalkeeper: "#00AA00".into(),
+            text: "#000000".into(),
+        }
+    }
+}
+
+/// Una posición de la formación en coordenadas normalizadas.
+/// `x` = 0 arco propio .. 1 arco rival; `y` = 0 banda izquierda .. 1 derecha.
+#[derive(Debug, Clone, PartialEq)]
+pub struct FormationSlot {
+    pub position: Position,
+    pub x: f32,
+    pub y: f32,
+}
+
+crate::impl_json_struct!(FormationSlot { position, x, y });
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Formation {
+    pub name: String,
+    pub slots: Vec<FormationSlot>,
+}
+
+crate::impl_json_struct!(Formation { name, slots });
+
+impl Formation {
+    pub fn from_preset(name: &str, rows: &[(u8, Position)]) -> Self {
+        // rows: (cantidad de jugadores, posición), de atrás hacia adelante.
+        let mut slots = Vec::new();
+        slots.push(FormationSlot {
+            position: Position::Gk,
+            x: 0.04,
+            y: 0.5,
+        });
+        let line_count = rows.iter().filter(|(n, _)| *n > 0).count() as u8;
+        let mut line_index: u8 = 0;
+        for (count, position) in rows {
+            if *count == 0 {
+                continue;
+            }
+            line_index += 1;
+            let x = 0.04 + (line_index as f32 / (line_count as f32 + 1.0)) * 0.88;
+            for i in 0..*count {
+                let y = (i as f32 + 1.0) / (*count as f32 + 1.0);
+                slots.push(FormationSlot {
+                    position: *position,
+                    x,
+                    y,
+                });
+            }
+        }
+        Self {
+            name: name.to_string(),
+            slots,
+        }
+    }
+
+    pub fn preset(name: &str) -> Option<Self> {
+        let rows: &[&[Position]] = match name {
+            "4-3-3" => &[
+                &[Position::Lb, Position::Cb, Position::Cb, Position::Rb],
+                &[Position::Dmf, Position::Cmf, Position::Amf],
+                &[Position::Lwf, Position::Cf, Position::Rwf],
+            ],
+            "4-4-2" => &[
+                &[Position::Lb, Position::Cb, Position::Cb, Position::Rb],
+                &[Position::Lmf, Position::Cmf, Position::Cmf, Position::Rmf],
+                &[Position::Cf, Position::Cf],
+            ],
+            "4-2-3-1" => &[
+                &[Position::Lb, Position::Cb, Position::Cb, Position::Rb],
+                &[Position::Dmf, Position::Dmf],
+                &[Position::Lmf, Position::Amf, Position::Rmf],
+                &[Position::Cf],
+            ],
+            "3-5-2" => &[
+                &[Position::Cb, Position::Cb, Position::Cb],
+                &[
+                    Position::Lmf,
+                    Position::Dmf,
+                    Position::Cmf,
+                    Position::Cmf,
+                    Position::Rmf,
+                ],
+                &[Position::Cf, Position::Cf],
+            ],
+            "5-3-2" => &[
+                &[
+                    Position::Lb,
+                    Position::Cb,
+                    Position::Cb,
+                    Position::Cb,
+                    Position::Rb,
+                ],
+                &[Position::Cmf, Position::Cmf, Position::Amf],
+                &[Position::Cf, Position::Cf],
+            ],
+            "4-1-4-1" => &[
+                &[Position::Lb, Position::Cb, Position::Cb, Position::Rb],
+                &[Position::Dmf],
+                &[Position::Lmf, Position::Cmf, Position::Cmf, Position::Rmf],
+                &[Position::Cf],
+            ],
+            _ => return None,
+        };
+
+        let mut slots = vec![FormationSlot {
+            position: Position::Gk,
+            x: 0.04,
+            y: 0.5,
+        }];
+        let line_count = rows.len();
+        for (line_index, row) in rows.iter().enumerate() {
+            let x = 0.04 + ((line_index + 1) as f32 / (line_count as f32 + 1.0)) * 0.88;
+            for (i, position) in row.iter().enumerate() {
+                slots.push(FormationSlot {
+                    position: *position,
+                    x,
+                    y: (i as f32 + 1.0) / (row.len() as f32 + 1.0),
+                });
+            }
+        }
+        Some(Self {
+            name: name.to_string(),
+            slots,
+        })
+    }
+
+    pub fn preset_names() -> &'static [&'static str] {
+        &["4-3-3", "4-4-2", "4-2-3-1", "3-5-2", "5-3-2", "4-1-4-1"]
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Tactics {
+    /// 0 = ultra defensivo, 100 = todo al ataque.
+    pub attacking: u8,
+    pub pressing: u8,
+    pub tempo: u8,
+    pub width: u8,
+    /// Altura de la línea defensiva.
+    pub defensive_line: u8,
+    pub offside_trap: bool,
+    pub formation: Formation,
+}
+
+crate::impl_json_struct!(Tactics {
+    attacking,
+    pressing,
+    tempo,
+    width,
+    defensive_line,
+    offside_trap,
+    formation,
+});
+
+impl Default for Tactics {
+    fn default() -> Self {
+        Self {
+            attacking: 50,
+            pressing: 50,
+            tempo: 50,
+            width: 50,
+            defensive_line: 50,
+            offside_trap: false,
+            formation: Formation::preset("4-3-3").expect("preset válido"),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Team {
+    pub id: TeamId,
+    pub name: String,
+    pub short_name: String,
+    pub code: String,
+    pub country: String,
+    pub city: String,
+    pub stadium: String,
+    pub colors: TeamColors,
+    pub tactics: Tactics,
+    pub squad: Vec<PlayerId>,
+    /// Presupuesto en miles de moneda del juego.
+    pub budget: u32,
+    pub reputation: u8,
+}
+
+crate::impl_json_struct!(Team {
+    id,
+    name,
+    short_name,
+    code,
+    country,
+    city,
+    stadium,
+    colors,
+    tactics,
+    squad,
+    budget,
+    reputation,
+});
+
+impl Team {
+    pub fn empty(id: TeamId) -> Self {
+        Self {
+            id,
+            name: format!("Equipo {}", id.0),
+            short_name: format!("EQ{}", id.0),
+            code: "EQ.".into(),
+            country: "Sin país".into(),
+            city: String::new(),
+            stadium: String::new(),
+            colors: TeamColors::default(),
+            tactics: Tactics::default(),
+            squad: Vec::new(),
+            budget: 10_000,
+            reputation: 50,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CompetitionKind {
+    League,
+    Cup,
+    GroupsAndKnockout,
+    SuperCup,
+    Friendly,
+    /// El usuario define todo el formato.
+    Custom,
+}
+
+crate::impl_json_enum!(CompetitionKind {
+    League,
+    Cup,
+    GroupsAndKnockout,
+    SuperCup,
+    Friendly,
+    Custom
+});
+
+impl CompetitionKind {
+    pub fn label(self) -> &'static str {
+        match self {
+            CompetitionKind::League => "Liga",
+            CompetitionKind::Cup => "Copa",
+            CompetitionKind::GroupsAndKnockout => "Grupos + Eliminación",
+            CompetitionKind::SuperCup => "Supercopa",
+            CompetitionKind::Friendly => "Amistoso",
+            CompetitionKind::Custom => "Personalizada",
+        }
+    }
+}
+
+/// Reglas de un partido dentro de una competición.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CompetitionRules {
+    /// Cantidad máxima de sustituciones por partido.
+    pub substitutions: u8,
+    /// Jugadores en el banco.
+    pub bench_size: u8,
+    pub extra_time: bool,
+    pub penalties: bool,
+    pub away_goals: bool,
+    /// Minutos de cada partido (90 reales por defecto).
+    pub match_minutes: u8,
+    pub yellow_card_suspension: bool,
+    pub red_card_suspension_matches: u8,
+    pub points_win: u8,
+    pub points_draw: u8,
+    pub points_loss: u8,
+    /// Tamaño máximo de plantel.
+    pub max_squad: u16,
+}
+
+crate::impl_json_struct!(CompetitionRules {
+    substitutions,
+    bench_size,
+    extra_time,
+    penalties,
+    away_goals,
+    match_minutes,
+    yellow_card_suspension,
+    red_card_suspension_matches,
+    points_win,
+    points_draw,
+    points_loss,
+    max_squad,
+});
+
+impl Default for CompetitionRules {
+    fn default() -> Self {
+        Self {
+            substitutions: 3,
+            bench_size: 7,
+            extra_time: false,
+            penalties: false,
+            away_goals: true,
+            match_minutes: 90,
+            yellow_card_suspension: true,
+            red_card_suspension_matches: 1,
+            points_win: 3,
+            points_draw: 1,
+            points_loss: 0,
+            max_squad: 32,
+        }
+    }
+}
+
+impl CompetitionRules {
+    /// Reglas clásicas de fútbol: 3 cambios y banco de 7.
+    pub fn standard() -> Self {
+        Self {
+            substitutions: 3,
+            bench_size: 7,
+            ..Self::default()
+        }
+    }
+
+    /// Reglas modernas (5 cambios en 3 ventanas).
+    pub fn modern() -> Self {
+        Self {
+            substitutions: 5,
+            bench_size: 12,
+            ..Self::default()
+        }
+    }
+
+    /// Copa: agrega alargue y penales.
+    pub fn cup() -> Self {
+        Self {
+            extra_time: true,
+            penalties: true,
+            ..Self::default()
+        }
+    }
+}
+
+/// Formato de competición editable desde el editor.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CompetitionFormat {
+    /// 1 = una rueda, 2 = ida y vuelta.
+    pub legs: u8,
+    pub group_count: u8,
+    pub teams_per_group: u8,
+    pub qualify_per_group: u8,
+    /// 0 = se calcula automáticamente.
+    pub knockout_teams: u8,
+    pub third_place_match: bool,
+    pub neutral_final: bool,
+    pub random_draw: bool,
+}
+
+crate::impl_json_struct!(CompetitionFormat {
+    legs,
+    group_count,
+    teams_per_group,
+    qualify_per_group,
+    knockout_teams,
+    third_place_match,
+    neutral_final,
+    random_draw,
+});
+
+impl Default for CompetitionFormat {
+    fn default() -> Self {
+        Self {
+            legs: 2,
+            group_count: 0,
+            teams_per_group: 0,
+            qualify_per_group: 0,
+            knockout_teams: 0,
+            third_place_match: false,
+            neutral_final: true,
+            random_draw: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Competition {
+    pub id: CompetitionId,
+    pub name: String,
+    pub short_name: String,
+    pub kind: CompetitionKind,
+    pub country: String,
+    pub teams: Vec<TeamId>,
+    pub rules: CompetitionRules,
+    pub format: CompetitionFormat,
+    /// Nivel de división (1 = primera).
+    pub level: u8,
+    pub reputation: u8,
+}
+
+crate::impl_json_struct!(Competition {
+    id,
+    name,
+    short_name,
+    kind,
+    country,
+    teams,
+    rules,
+    format,
+    level,
+    reputation,
+});
+
+impl Competition {
+    pub fn empty(id: CompetitionId) -> Self {
+        Self {
+            id,
+            name: format!("Competición {}", id.0),
+            short_name: format!("CMP{}", id.0),
+            kind: CompetitionKind::League,
+            country: "Sin país".into(),
+            teams: Vec::new(),
+            rules: CompetitionRules::default(),
+            format: CompetitionFormat::default(),
+            level: 1,
+            reputation: 50,
+        }
+    }
+
+    pub fn is_league(&self) -> bool {
+        matches!(self.kind, CompetitionKind::League)
+    }
+
+    pub fn is_knockout(&self) -> bool {
+        matches!(
+            self.kind,
+            CompetitionKind::Cup | CompetitionKind::GroupsAndKnockout
+        )
+    }
+
+    pub fn has_groups(&self) -> bool {
+        matches!(self.kind, CompetitionKind::GroupsAndKnockout)
+            || (self.kind == CompetitionKind::Custom && self.format.group_count > 0)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Difficulty {
+    Beginner,
+    Amateur,
+    Regular,
+    Professional,
+    TopPlayer,
+    Superstar,
+}
+
+crate::impl_json_enum!(Difficulty {
+    Beginner,
+    Amateur,
+    Regular,
+    Professional,
+    TopPlayer,
+    Superstar
+});
+
+impl Difficulty {
+    pub fn label(self) -> &'static str {
+        match self {
+            Difficulty::Beginner => "Principiante",
+            Difficulty::Amateur => "Amateur",
+            Difficulty::Regular => "Normal",
+            Difficulty::Professional => "Profesional",
+            Difficulty::TopPlayer => "Top Player",
+            Difficulty::Superstar => "Superstar",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct GameSettings {
+    pub language: String,
+    pub difficulty: Difficulty,
+    pub half_minutes: u8,
+    pub sound_enabled: bool,
+    pub music_enabled: bool,
+    pub fullscreen: bool,
+    pub resolution_width: u32,
+    pub resolution_height: u32,
+    pub camera_height: f32,
+    pub auto_save: bool,
+}
+
+crate::impl_json_struct!(GameSettings {
+    language,
+    difficulty,
+    half_minutes,
+    sound_enabled,
+    music_enabled,
+    fullscreen,
+    resolution_width,
+    resolution_height,
+    camera_height,
+    auto_save,
+});
+
+impl Default for GameSettings {
+    fn default() -> Self {
+        Self {
+            language: "es".into(),
+            difficulty: Difficulty::Professional,
+            half_minutes: 45,
+            sound_enabled: true,
+            music_enabled: true,
+            fullscreen: false,
+            resolution_width: 1280,
+            resolution_height: 720,
+            camera_height: 20.0,
+            auto_save: true,
+        }
+    }
+}
+
+/// Parámetros físicos del partido, editables para tunear el feel.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PhysicsSettings {
+    pub ball_friction: f32,
+    pub ball_air_drag: f32,
+    pub gravity: f32,
+    pub player_acceleration: f32,
+    pub player_max_speed: f32,
+    pub shoot_power: f32,
+    pub pass_power: f32,
+    pub tackle_radius: f32,
+}
+
+crate::impl_json_struct!(PhysicsSettings {
+    ball_friction,
+    ball_air_drag,
+    gravity,
+    player_acceleration,
+    player_max_speed,
+    shoot_power,
+    pass_power,
+    tackle_radius,
+});
+
+impl Default for PhysicsSettings {
+    fn default() -> Self {
+        Self {
+            ball_friction: 0.42,
+            ball_air_drag: 0.18,
+            gravity: 9.81,
+            player_acceleration: 8.5,
+            player_max_speed: 7.6,
+            shoot_power: 30.0,
+            pass_power: 22.0,
+            tackle_radius: 1.1,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::jsonable::Jsonable;
+
+    #[test]
+    fn position_lines() {
+        assert!(Position::Gk.is_goalkeeper());
+        assert!(Position::Cb.is_defender());
+        assert!(Position::Amf.is_midfielder());
+        assert!(Position::Cf.is_forward());
+        assert_eq!(Position::Lwf.line(), PositionLine::Attack);
+    }
+
+    #[test]
+    fn overall_depends_on_position() {
+        let mut attrs = Attributes::default();
+        attrs.gk_reflexes = 95;
+        attrs.gk_handling = 95;
+        attrs.finishing = 50;
+        let gk = Player {
+            id: PlayerId(1),
+            name: "Test".into(),
+            shirt_name: "T".into(),
+            number: 1,
+            position: Position::Gk,
+            secondary_positions: vec![],
+            age: 25,
+            nationality: "AR".into(),
+            foot: Foot::Right,
+            height_cm: 190,
+            weight_kg: 85,
+            attributes: attrs,
+            team: None,
+            condition: 100,
+            form: 0,
+        };
+        let as_gk = gk.overall();
+        let as_cf = gk.overall_at(Position::Cf);
+        assert!(as_gk > as_cf);
+    }
+
+    #[test]
+    fn team_json_roundtrip() {
+        let team = Team::empty(TeamId(7));
+        let json = team.to_json();
+        let back = Team::from_json(&json).unwrap();
+        assert_eq!(team, back);
+    }
+
+    #[test]
+    fn rules_json_roundtrip() {
+        let rules = CompetitionRules::modern();
+        let back = CompetitionRules::from_json(&rules.to_json()).unwrap();
+        assert_eq!(rules, back);
+    }
+
+    #[test]
+    fn formation_presets_have_eleven() {
+        for name in Formation::preset_names() {
+            let f = Formation::preset(name).unwrap();
+            assert_eq!(f.slots.len(), 11, "formación {name}");
+            assert!(f.slots.iter().any(|s| s.position == Position::Gk));
+        }
+    }
+
+    #[test]
+    fn position_codes_roundtrip() {
+        for (index, position) in Position::ALL.iter().enumerate() {
+            assert_eq!(position.index() as usize, index);
+            assert_eq!(Position::from_index(index as u8), *position);
+        }
+        assert_eq!(Position::from_index(99), Position::Cf);
+    }
+}

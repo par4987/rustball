@@ -1,0 +1,64 @@
+//! Carrera completa usando solo la API pública de `rb-ui`.
+//!
+//! Recorre el mismo camino que un frontend: menús, activación de ítems y
+//! comandos expuestos, sin tocar internos del crate.
+
+use rb_ui::{AppState, Screen};
+
+/// Activa el primer ítem del menú actual cuyo texto contiene `needle`.
+fn activate_label(state: &mut AppState, needle: &str) {
+    let index = state
+        .menu_items()
+        .iter()
+        .position(|item| item.label.contains(needle))
+        .unwrap_or_else(|| panic!("no hay ítem de menú con '{needle}'"));
+    state.set_cursor(index);
+    state.activate();
+}
+
+#[test]
+fn career_season_market_and_rollover_through_public_api() {
+    let mut state = AppState::sample();
+    state.navigate(Screen::CareerSetup);
+    activate_label(&mut state, "Iniciar carrera");
+    assert_eq!(state.screen, Screen::CareerHub);
+    {
+        let career = state.career.as_ref().expect("carrera iniciada");
+        assert!(career.total_rounds() > 0);
+        assert!(!career.objectives.is_empty());
+    }
+
+    // Temporada completa (liga + copa) con el motor compartido.
+    activate_label(&mut state, "Simular resto de la temporada");
+    assert!(state.career.as_ref().unwrap().finished);
+
+    // Cierre y nueva temporada: se registra historial y se acredita premio.
+    let team = state.career.as_ref().unwrap().team;
+    let budget = state.world.team(team).unwrap().budget;
+    activate_label(&mut state, "Nueva temporada");
+    {
+        let career = state.career.as_ref().unwrap();
+        assert!(!career.finished);
+        assert_eq!(career.round, 0);
+        assert_eq!(career.history.len(), 1);
+        assert!(career.last_review().is_some());
+    }
+    assert!(state.world.team(team).unwrap().budget > budget);
+
+    // Mercado: fichar un candidato con presupuesto disponible.
+    state.world.team_mut(team).unwrap().budget = 1_000_000;
+    let candidate = state
+        .career
+        .as_ref()
+        .unwrap()
+        .market_candidates(&state.world)[0];
+    let name = state.world.player(candidate).unwrap().name.clone();
+    state.navigate(Screen::CareerMarket);
+    activate_label(&mut state, &name);
+    assert_eq!(state.world.player(candidate).unwrap().team, Some(team));
+
+    // Plantel: vender un jugador mantiene el mundo íntegro.
+    state.navigate(Screen::CareerSquad);
+    activate_label(&mut state, "Vender");
+    assert!(state.world.validate().is_empty());
+}

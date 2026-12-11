@@ -1,0 +1,265 @@
+//! Simulación rápida y estadística para temporadas y resultados instantáneos.
+//!
+//! No reemplaza al motor detallado: usa la fuerza de los planteles para generar
+//! un marcador plausible de forma determinista y barata (ideal para simular
+//! cientos de partidos de una temporada).
+
+use rb_core::rng::Rng;
+use rb_data::{CompetitionRules, TeamId, World};
+
+use crate::engine::MatchScore;
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TeamStrength {
+    pub overall: f32,
+    pub attack: f32,
+    pub midfield: f32,
+    pub defence: f32,
+}
+
+impl TeamStrength {
+    pub fn from_ratings(overall: f32) -> Self {
+        Self {
+            overall,
+            attack: overall,
+            midfield: overall,
+            defence: overall,
+        }
+    }
+}
+
+/// Fuerza del equipo a partir de sus 11 mejores jugadores.
+pub fn team_strength(world: &World, team: TeamId) -> TeamStrength {
+    let mut squad: Vec<&rb_data::Player> = world.players_of(team);
+    if squad.is_empty() {
+        let rep = world.team(team).map(|t| t.reputation as f32).unwrap_or(55.0);
+        return TeamStrength::from_ratings(rep);
+    }
+    squad.sort_by(|a, b| b.overall().cmp(&a.overall()));
+    let starters = &squad[..squad.len().min(11)];
+
+    let mean = |vals: &[f32]| {
+        if vals.is_empty() {
+            55.0
+        } else {
+            vals.iter().sum::<f32>() / vals.len() as f32
+        }
+    };
+
+    let overall = mean(&starters.iter().map(|p| p.overall() as f32).collect::<Vec<_>>());
+
+    let attack = {
+        let mut vals: Vec<f32> = starters
+            .iter()
+            .filter(|p| p.position.is_forward() || p.position.is_midfielder())
+            .map(|p| {
+                let a = &p.attributes;
+                (a.shooting as f32 + a.finishing as f32 + a.dribbling as f32 + a.passing as f32) / 4.0
+            })
+            .collect();
+        vals.sort_by(|a, b| b.partial_cmp(a).unwrap_or(std::cmp::Ordering::Equal));
+        mean(&vals[..vals.len().min(6)])
+    };
+
+    let midfield = mean(
+        &starters
+            .iter()
+            .filter(|p| p.position.is_midfielder())
+            .map(|p| {
+                let a = &p.attributes;
+                (a.passing as f32 + a.vision as f32 + a.ball_control as f32 + a.stamina as f32) / 4.0
+            })
+            .collect::<Vec<_>>(),
+    );
+
+    let defence = {
+        let mut vals: Vec<f32> = starters
+            .iter()
+            .filter(|p| p.position.is_defender() || p.position.is_goalkeeper())
+            .map(|p| {
+                let a = &p.attributes;
+                if p.position.is_goalkeeper() {
+                    (a.gk_reflexes as f32 + a.gk_handling as f32) / 2.0
+                } else {
+                    (a.defending as f32 + a.tackling as f32 + a.physical as f32) / 3.0
+                }
+            })
+            .collect();
+        vals.sort_by(|a, b| b.partial_cmp(a).unwrap_or(std::cmp::Ordering::Equal));
+        mean(&vals[..vals.len().min(5)])
+    };
+
+    TeamStrength {
+        overall,
+        attack,
+        midfield,
+        defence,
+    }
+}
+
+/// Marcador rápido y determinista de un partido.
+pub fn quick_simulate(
+    world: &World,
+    home: TeamId,
+    away: TeamId,
+    rules: &CompetitionRules,
+    seed: u64,
+) -> MatchScore {
+    let mut rng = Rng::new(seed);
+    let h = team_strength(world, home);
+    let a = team_strength(world, away);
+
+    let attack_diff = (h.attack - a.defence) / 26.0;
+    let midfield_diff = (h.midfield - a.midfield) / 40.0;
+    let home_edge = 0.18;
+
+    let mut lambda_home = (1.35 + attack_diff * 0.45 + midfield_diff * 0.25 + home_edge).clamp(0.15, 4.5);
+    let mut lambda_away = (1.10 - attack_diff * 0.35 - midfield_diff * 0.20).clamp(0.12, 4.0);
+
+    let mut home_goals = poisson(&mut rng, lambda_home);
+    let mut away_goals = poisson(&mut rng, lambda_away);
+
+    // Alargue: 30 minutos extra con la mitad del ritmo.
+    if home_goals == away_goals && rules.extra_time {
+        lambda_home *= 0.5;
+        lambda_away *= 0.5;
+        home_goals = home_goals.saturating_add(poisson(&mut rng, lambda_home).min(2));
+        away_goals = away_goals.saturating_add(poisson(&mut rng, lambda_away).min(2));
+    }
+
+    let mut home_penalties = None;
+    let mut away_penalties = None;
+    if home_goals == away_goals && rules.penalties {
+        let (hp, ap) = quick_shootout(&mut rng, h.overall, a.overall);
+        home_penalties = Some(hp);
+        away_penalties = Some(ap);
+    }
+
+    MatchScore {
+        home_goals,
+        away_goals,
+        home_penalties,
+        away_penalties,
+    }
+}
+
+fn poisson(rng: &mut Rng, lambda: f32) -> u8 {
+    let limit = (-lambda.max(0.0)).exp();
+    let mut k = 0u8;
+    let mut p = 1.0f32;
+    loop {
+        k = k.saturating_add(1);
+        p *= rng.next_f32();
+        if p <= limit || k >= 15 {
+            return k - 1;
+        }
+    }
+}
+
+fn quick_shootout(rng: &mut Rng, home: f32, away: f32) -> (u8, u8) {
+    let h_prob = (0.76 + (home - away) / 400.0).clamp(0.55, 0.9);
+    let a_prob = (0.76 + (away - home) / 400.0).clamp(0.55, 0.9);
+    let mut h = 0u8;
+    let mut a = 0u8;
+    let mut h_att = 0u8;
+    let mut a_att = 0u8;
+    loop {
+        if h_att <= a_att && h_att < 5 || h_att >= 5 && h_att == a_att {
+            h_att += 1;
+            if rng.chance(h_prob) {
+                h += 1;
+            }
+        } else {
+            a_att += 1;
+            if rng.chance(a_prob) {
+                a += 1;
+            }
+        }
+        let h_rem = 5u8.saturating_sub(h_att);
+        let a_rem = 5u8.saturating_sub(a_att);
+        let decided = h > a + a_rem
+            || a > h + h_rem
+            || (h_att >= 5 && a_att >= 5 && h_att == a_att && h != a);
+        if decided {
+            if h == a {
+                // no debería pasar, pero evitamos penales empatados
+                h += 1;
+            }
+            return (h, a);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn setup() -> (World, TeamId, TeamId) {
+        let world = World::sample();
+        let mut ids: Vec<TeamId> = world.teams.keys().copied().collect();
+        ids.sort();
+        (world, ids[0], ids[1])
+    }
+
+    #[test]
+    fn deterministic() {
+        let (world, a, b) = setup();
+        let rules = CompetitionRules::standard();
+        let r1 = quick_simulate(&world, a, b, &rules, 123);
+        let r2 = quick_simulate(&world, a, b, &rules, 123);
+        let r3 = quick_simulate(&world, a, b, &rules, 124);
+        assert_eq!(r1, r2);
+        assert_ne!(r1, r3);
+    }
+
+    #[test]
+    fn plausible_average_goals() {
+        let (world, a, b) = setup();
+        let rules = CompetitionRules::standard();
+        let mut total = 0u32;
+        let n = 400;
+        for seed in 0..n {
+            let r = quick_simulate(&world, a, b, &rules, seed as u64);
+            total += r.home_goals as u32 + r.away_goals as u32;
+        }
+        let avg = total as f32 / n as f32;
+        assert!(avg > 1.5 && avg < 4.5, "promedio de goles raro: {avg}");
+    }
+
+    #[test]
+    fn penalties_only_in_knockout_ties() {
+        let (world, a, b) = setup();
+        let league = CompetitionRules::standard();
+        let cup = CompetitionRules::cup();
+        for seed in 0..100 {
+            let r = quick_simulate(&world, a, b, &league, seed);
+            assert!(r.home_penalties.is_none());
+            let c = quick_simulate(&world, a, b, &cup, seed);
+            if c.home_goals == c.away_goals {
+                assert!(c.home_penalties.is_some());
+                assert_ne!(c.home_penalties, c.away_penalties);
+            }
+        }
+    }
+
+    #[test]
+    fn stronger_team_wins_more() {
+        let world = World::sample();
+        let mut ids: Vec<TeamId> = world.teams.keys().copied().collect();
+        ids.sort();
+        let strong = ids[0];
+        let weak = *ids.last().unwrap();
+        let rules = CompetitionRules::standard();
+        let mut strong_wins = 0;
+        let mut weak_wins = 0;
+        for seed in 0..300 {
+            let r = quick_simulate(&world, strong, weak, &rules, seed);
+            if r.home_goals > r.away_goals {
+                strong_wins += 1;
+            } else if r.away_goals > r.home_goals {
+                weak_wins += 1;
+            }
+        }
+        assert!(strong_wins > weak_wins, "{strong_wins} vs {weak_wins}");
+    }
+}
