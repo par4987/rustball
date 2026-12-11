@@ -136,6 +136,8 @@ continua con la suite de tests del workspace.
 
 ![Partido](docs/media/match_play.png)
 
+![Demo animada](docs/media/demo.gif)
+
 ## Créditos
 
 Hecho desde **DeepSeek Harness** con **SubQ Savant**.

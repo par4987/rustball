@@ -14,6 +14,7 @@ Contenido 100% propio: equipos, jugadores, escudos y ligas generados por código
 - Repo: https://github.com/par4987/rustball
 - Crates: `rb-core`, `rb-data`, `rb-comp`, `rb-sim`, `rb-render`, `rb-audio`, `rb-ui`, `rb-app`.
 - Capturas: `docs/media/` (partido, ataque, pelota parada, tanda, festejo, resumen, entrenamiento).
+- Demo animada: `docs/media/demo.gif`.
 
 ## Por qué encaja en "uso de contexto largo"
 

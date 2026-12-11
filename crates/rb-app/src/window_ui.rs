@@ -559,6 +559,31 @@ pub fn snapshot(world: World, dir: &str) -> io::Result<()> {
             write_bmp(&match_fb, &format!("{dir}/{name}.bmp"))?;
         }
 
+        // Secuencia animada corta para la demo (el GIF se arma fuera del juego).
+        let motion_dir = format!("{dir}/motion");
+        std::fs::create_dir_all(&motion_dir)?;
+        for frame in 0..40u32 {
+            for _ in 0..3 {
+                engine.step(1.0 / 60.0);
+            }
+            render_match(
+                &mut match_fb,
+                &engine,
+                &engine.teams[0].name,
+                &engine.teams[1].name,
+                Color::rgb(200, 48, 48),
+                Color::rgb(48, 96, 200),
+                Color::rgb(0, 170, 0),
+                Color::rgb(255, 136, 0),
+                CameraMode::Broadcast,
+                world.settings.camera_height,
+                frame as f32 * 0.12,
+                &[],
+                None,
+            );
+            write_bmp(&match_fb, &format!("{motion_dir}/frame_{frame:03}.bmp"))?;
+        }
+
         // Pantallas de presentación del partido.
         draw_match_intro(
             &mut match_fb,
