@@ -110,10 +110,12 @@ está en [STATUS.md](STATUS.md).
 
 ## Contenido y datos
 
-El juego arranca con una liga de ejemplo generada por código: equipos, jugadores,
-escudos y colores ficticios creados por el propio proyecto. El mundo completo es
-JSON legible (`World::save` / `World::load`) y se puede editar desde el juego o con
-herramientas externas.
+El juego arranca con un mundo de ejemplo generado por código: **262 equipos,
+4.716 jugadores y 31 competiciones** (ligas y copas inspiradas en la estructura
+de Argentina, Brasil, Inglaterra, España, Italia, Alemania y Francia, con
+divisiones y selecciones), todos con nombres, escudos y colores ficticios creados
+por el propio proyecto. El mundo completo es JSON legible (`World::save` /
+`World::load`) y se puede editar desde el juego o con herramientas externas.
 
 Para usar datos reales de clubes y planteles, las fuentes, licencias y riesgos
 están documentados en [docs/DATOS_REALES.md](docs/DATOS_REALES.md): por defecto

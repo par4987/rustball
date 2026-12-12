@@ -2,6 +2,7 @@
 
 mod cli;
 mod console;
+mod controls;
 mod window_ui;
 
 fn main() {

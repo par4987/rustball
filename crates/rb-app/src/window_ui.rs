@@ -30,6 +30,8 @@ use rb_ui::{
     Action, AppState, Command, MatchReport, Message, PromptTarget, Screen, TeamField,
 };
 
+use crate::controls::{ControlProfile, PadState};
+
 /// Opciones de lanzamiento de un partido desde los menús.
 #[derive(Debug, Clone, Copy, Default)]
 struct LaunchOptions {
@@ -552,6 +554,7 @@ pub fn snapshot(world: World, dir: &str) -> io::Result<()> {
                 Color::rgb(255, 136, 0),
                 CameraMode::Broadcast,
                 world.settings.camera_height,
+                ControlProfile::default(),
                 elapsed as f32 * 0.6,
                 &[],
                 None,
@@ -577,6 +580,7 @@ pub fn snapshot(world: World, dir: &str) -> io::Result<()> {
                 Color::rgb(255, 136, 0),
                 CameraMode::Broadcast,
                 world.settings.camera_height,
+                ControlProfile::default(),
                 frame as f32 * 0.12,
                 &[],
                 None,
@@ -700,6 +704,7 @@ pub fn snapshot(world: World, dir: &str) -> io::Result<()> {
                 Color::rgb(255, 136, 0),
                 CameraMode::Broadcast,
                 world.settings.camera_height,
+                ControlProfile::default(),
                 0.0,
                 &[],
                 None,
@@ -1084,7 +1089,13 @@ impl PauseMenu {
     }
 }
 
-fn draw_pause_menu(fb: &mut Framebuffer, engine: &MatchEngine, menu: &PauseMenu, theme: &Theme) {
+fn draw_pause_menu(
+    fb: &mut Framebuffer,
+    engine: &MatchEngine,
+    menu: &PauseMenu,
+    theme: &Theme,
+    profile: ControlProfile,
+) {
     let w = (fb.width() as i32 * 7) / 10;
     let h = (fb.height() as i32 * 7) / 10;
     let x = (fb.width() as i32 - w) / 2;
@@ -1277,10 +1288,16 @@ fn draw_pause_menu(fb: &mut Framebuffer, engine: &MatchEngine, menu: &PauseMenu,
         text::draw_text(fb, content_x, y + h - 64, message, theme.success, 2);
     }
     let footer = match menu.view {
-        PauseView::Tactics => "W/S elegir · A/D ajustar · Esc volver",
-        _ => "W/S mover · Enter elegir · Esc volver",
+        PauseView::Tactics => format!(
+            "Perfil {} (P/Back cambia) · W/S elegir · A/D ajustar · Esc volver",
+            profile.label()
+        ),
+        _ => format!(
+            "Perfil {} (P/Back cambia) · W/S mover · Enter elegir · Esc volver",
+            profile.label()
+        ),
     };
-    text::draw_text(fb, content_x, y + h - 36, footer, theme.dim, 1);
+    text::draw_text(fb, content_x, y + h - 36, &footer, theme.dim, 1);
 }
 
 /// Traduce el estado del gamepad a acciones del menú de pausa.
@@ -1370,7 +1387,9 @@ fn play_match(
     let mut shoot_hold2 = 0.0f32;
     let mut shootout_aim = Vec2::ZERO;
     let mut shootout_dive = Vec2::ZERO;
-    let mut pad_buttons = [GamepadButtons::NONE; 2];
+    let mut pad_states = [PadState::NEUTRAL; 2];
+    // Perfil de control activo del partido (se rota con `P` o `Back`).
+    let mut profile = ControlProfile::default();
     let mut pad_shoot_hold = [0.0f32; 2];
     let two_player = human_teams[1].is_some();
     let mut event_index = 0usize;
@@ -1455,6 +1474,10 @@ fn play_match(
                             audio.set_muted(!audio.is_muted());
                             PauseAction::Redraw
                         }
+                        Key::P => {
+                            profile = profile.next();
+                            PauseAction::Redraw
+                        }
                         _ => PauseAction::Redraw,
                     });
                     if let Some(action) = pause_action {
@@ -1485,26 +1508,10 @@ fn play_match(
                             camera_mode = camera_mode.next();
                             banner = Some((format!("Cámara: {}", camera_mode.label()), 1.2));
                         }
-                        Key::Tab => engine.apply_input_slot(0, PlayerInput {
-                            switch: true,
-                            ..Default::default()
-                        }),
-                        Key::Space => engine.apply_input_slot(0, PlayerInput {
-                            pass: true,
-                            ..Default::default()
-                        }),
-                        Key::L => engine.apply_input_slot(0, PlayerInput {
-                            through: true,
-                            ..Default::default()
-                        }),
-                        Key::K => engine.apply_input_slot(0, PlayerInput {
-                            tackle: true,
-                            ..Default::default()
-                        }),
-                        Key::I => engine.apply_input_slot(0, PlayerInput {
-                            skill: true,
-                            ..Default::default()
-                        }),
+                        Key::P => {
+                            profile = profile.next();
+                            banner = Some((format!("Perfil de control: {}", profile.label()), 1.6));
+                        }
                         Key::Num0 => engine.apply_input_slot(1, PlayerInput {
                             pass: true,
                             ..Default::default()
@@ -1525,7 +1532,20 @@ fn play_match(
                             skill: true,
                             ..Default::default()
                         }),
-                        _ => {}
+                        other => {
+                            // Mapeo del jugador 1 según el perfil activo.
+                            let actions = profile.key_actions(other);
+                            if !actions.is_empty() {
+                                engine.apply_input_slot(0, PlayerInput {
+                                    pass: actions.pass,
+                                    through: actions.through,
+                                    tackle: actions.tackle,
+                                    switch: actions.switch,
+                                    skill: actions.skill,
+                                    ..Default::default()
+                                });
+                            }
+                        }
                     }
                 }
                 InputEvent::KeyUp(key) => {
@@ -1542,12 +1562,17 @@ fn play_match(
         if pause.is_some() {
             let pads = window.poll_gamepads();
             if let Some(pad) = pads[0].as_ref() {
-                let previous = pad_buttons[0];
+                let previous = pad_states[0];
                 let action = {
                     let menu = pause.as_mut().unwrap();
-                    pause_pad_action(menu, &mut engine, pad, previous)
+                    pause_pad_action(menu, &mut engine, pad, previous.buttons)
                 };
-                pad_buttons[0] = pad.buttons;
+                let now = PadState::from_gamepad(pad);
+                // `Back` rota el perfil de control desde la pausa.
+                if now.buttons.back && !previous.buttons.back {
+                    profile = profile.next();
+                }
+                pad_states[0] = now;
                 match action {
                     PauseAction::Resume => pause = None,
                     PauseAction::Quit => {
@@ -1629,7 +1654,7 @@ fn play_match(
             let pad_sprint = |slot: usize| {
                 pads[slot]
                     .as_ref()
-                    .map(|pad| pad.right_trigger > 0.5)
+                    .map(|pad| profile.pad_sprint(PadState::from_gamepad(pad)))
                     .unwrap_or(false)
             };
             if engine.phase == rb_sim::MatchPhase::Shootout {
@@ -1688,18 +1713,12 @@ fn play_match(
             ) + pad_dir(0))
                 .clamp_length(1.0);
 
-            // Remate con carga: mantener J y soltar.
-            if pressed.contains(&Key::J) {
+            // Remate con carga: mantener la tecla de tiro del perfil y soltar.
+            if profile.key_shoot_held(&pressed) {
                 shoot_hold = (shoot_hold + dt).min(1.0);
             } else if shoot_hold > 0.0 {
                 let power = (shoot_hold / 0.8).clamp(0.15, 1.0);
-                let shot_kind = if pressed.contains(&Key::Ctrl) {
-                    rb_sim::ShotKind::Chip
-                } else if pressed.contains(&Key::Shift) {
-                    rb_sim::ShotKind::Low
-                } else {
-                    rb_sim::ShotKind::Normal
-                };
+                let shot_kind = profile.key_shot_kind(&pressed);
                 engine.apply_input_slot(
                     0,
                     PlayerInput {
@@ -1753,30 +1772,34 @@ fn play_match(
                 );
             }
 
-            // Acciones del gamepad (A pasar, B rematar, X quitar, Y filtrado, LB cambiar).
+            // Acciones del gamepad según el perfil activo.
             for slot in 0..2 {
                 let Some(pad) = pads[slot].as_ref() else {
                     continue;
                 };
-                let previous = pad_buttons[slot];
-                let buttons = pad.buttons;
+                let previous = pad_states[slot];
+                let now = PadState::from_gamepad(pad);
+                let actions = profile.pad_actions(now, previous);
                 let mut action = PlayerInput::default();
-                if buttons.a && !previous.a {
+                if actions.pass {
                     action.pass = true;
                 }
-                if buttons.y && !previous.y {
+                if actions.through {
                     action.through = true;
                 }
-                if buttons.x && !previous.x {
+                if actions.tackle {
                     action.tackle = true;
                 }
-                if buttons.left_shoulder && !previous.left_shoulder {
+                if actions.switch {
                     action.switch = true;
+                }
+                if actions.skill {
+                    action.skill = true;
                 }
                 if action != PlayerInput::default() {
                     engine.apply_input_slot(slot, action);
                 }
-                if buttons.b {
+                if profile.pad_shoot_held(now) {
                     pad_shoot_hold[slot] = (pad_shoot_hold[slot] + dt).min(1.0);
                 } else if pad_shoot_hold[slot] > 0.0 {
                     engine.apply_input_slot(
@@ -1784,12 +1807,18 @@ fn play_match(
                         PlayerInput {
                             shoot: true,
                             shot_power: (pad_shoot_hold[slot] / 0.8).clamp(0.15, 1.0),
+                            shot_kind: profile.pad_shot_kind(now),
                             ..Default::default()
                         },
                     );
                     pad_shoot_hold[slot] = 0.0;
                 }
-                pad_buttons[slot] = buttons;
+                // `Back` rota el perfil de control durante el partido.
+                if slot == 0 && now.buttons.back && !previous.buttons.back {
+                    profile = profile.next();
+                    banner = Some((format!("Perfil de control: {}", profile.label()), 1.6));
+                }
+                pad_states[slot] = now;
             }
 
             }
@@ -1998,6 +2027,7 @@ fn play_match(
                 away_gk,
                 camera_mode,
                 world.settings.camera_height,
+                profile,
                 visual_time,
                 &trail,
                 if collect_gpu {
@@ -2114,7 +2144,7 @@ fn play_match(
         }
 
         if let Some(menu) = &pause {
-            draw_pause_menu(fb, &engine, menu, &theme);
+            draw_pause_menu(fb, &engine, menu, &theme, profile);
         } else if engine.finished() {
             draw_match_summary(
                 fb,
@@ -2742,6 +2772,7 @@ fn render_match(
     away_gk: Color,
     camera_mode: CameraMode,
     camera_height: f32,
+    profile: ControlProfile,
     time: f32,
     trail: &[Vec2],
     mut gpu_meshes: Option<&mut Vec<rb_render::gpu::GpuVertex>>,
@@ -3023,20 +3054,35 @@ fn render_match(
     hud.attack_direction = if engine.teams[0].attacking_dir > 0.0 { 1 } else { -1 };
     draw_hud(fb, &hud, &sprites, Some(engine.ball.pos));
 
-    let hint = if engine.human_count() > 1 {
-        "P1: WASD · Espacio pasar · J rematar · K quitar · Tab cambiar  |  P2: flechas · Num0 pasar · Num1 rematar · Num3 quitar · Num5 cambiar · Esc pausa"
-    } else if engine.fixed_human_player(0).is_some() {
-        "Modo jugador: un solo jugador · WASD mover · Espacio pasar · J rematar (mantener) · K quitar · C cámara · Esc pausa"
-    } else if engine.set_piece_state().is_some() {
-        "Set piece: WASD apuntar · Espacio pasar · J rematar (mantener) · Esc pausa"
-    } else {
-        "WASD mover · Espacio pasar · L filtrado · J rematar (mantener; Shift+J bajo, Ctrl+J bombeado) · I gambeta · K quitar · Tab cambiar · C cámara · Esc pausa"
+    // Ayuda del HUD: mapeo del perfil activo (se rota con P).
+    let profile_keys = match profile {
+        ControlProfile::Classic => {
+            "Espacio pasar · L filtrado · J rematar (mantener; Shift+J bajo, Ctrl+J bombeado) · I gambeta · K quitar · Tab cambiar"
+        }
+        ControlProfile::Pes => {
+            "Espacio pasar · L filtrado · J rematar/quitar (mantener; V raso, B bombeado) · Q gambeta · Tab cambiar"
+        }
     };
+    let hint = if engine.human_count() > 1 {
+        format!(
+            "P1: WASD · {profile_keys}  |  P2: flechas · Num0 pasar · Num1 rematar · Num3 quitar · Num5 cambiar · Esc pausa"
+        )
+    } else if engine.fixed_human_player(0).is_some() {
+        format!(
+            "Modo jugador: un solo jugador · WASD mover · {profile_keys} · C cámara · P perfil · Esc pausa"
+        )
+    } else if engine.set_piece_state().is_some() {
+        "Set piece: WASD apuntar · Espacio pasar · J rematar (mantener) · P perfil · Esc pausa"
+            .to_string()
+    } else {
+        format!("WASD mover · {profile_keys} · C cámara · P perfil · Esc pausa")
+    };
+    let hint = format!("[Perfil {}] {hint}", profile.label());
     text::draw_text(
         fb,
         16,
         fb.height() as i32 - 19,
-        hint,
+        &hint,
         Color::rgb(230, 240, 235),
         1,
     );

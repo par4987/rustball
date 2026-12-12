@@ -10,6 +10,10 @@
 //! - 10 clubes fundadores (ids 1..10, en orden estable) en la Liga Nacional.
 //! - Segunda y Tercera División con clubes inventados y `level` propio para
 //!   que el cierre de temporada de `rb-comp` conecte ascensos y descensos.
+//! - Ligas nacionales inspiradas en Argentina (tres categorías), Brasil
+//!   (Serie A y B) y Europa (Inglaterra, España, Italia, Alemania y Francia con
+//!   primera, segunda y copa nacional cada una). Ver [`crate::league_data`]:
+//!   los clubes se generan de forma procedural y determinista.
 //! - Copa del Interior, Supercopa, Copa de Ascenso y los torneos de
 //!   selecciones que arma [`crate::international::build_international`].
 //!
@@ -23,28 +27,33 @@
 //!   sobre el mundo de ejemplo esperan ser la única liga de nivel 2.
 //!   La pirámide sigue conectada: el cierre de temporada empareja ligas
 //!   consecutivas por `level` y mueve equipos entre ellas.
+//! - Las ligas nacionales agregadas usan niveles 3 (primera), 4 (segunda) y
+//!   5 (tercera por el mismo motivo: nunca el nivel 2).
 
 use rb_core::rng::Rng;
 
 use crate::model::*;
 use crate::world::World;
 
-struct ClubSeed {
-    name: &'static str,
-    short: &'static str,
-    city: &'static str,
-    country: &'static str,
-    strength: u8,
-    primary: &'static str,
-    secondary: &'static str,
-    stadium: &'static str,
+/// Datos mínimos para crear un club. El lifetime permite reusar el mismo
+/// generador con los clubes fijos de este módulo y con los nombres procedurales
+/// de [`crate::league_data`].
+pub(crate) struct ClubSeed<'a> {
+    pub name: &'a str,
+    pub short: &'a str,
+    pub city: &'a str,
+    pub country: &'a str,
+    pub strength: u8,
+    pub primary: &'a str,
+    pub secondary: &'a str,
+    pub stadium: &'a str,
 }
 
 /// Primera División: los 10 clubes fundadores del ejemplo.
 ///
 /// **No modificar**: sus ids (1..10) y su orden son parte del contrato con los
 /// tests de otros crates.
-const CLUBS: &[ClubSeed] = &[
+const CLUBS: &[ClubSeed<'static>] = &[
     ClubSeed { name: "Atlético del Sur", short: "SUR", city: "Buenos Aires", country: "Argentina", strength: 78, primary: "#E30613", secondary: "#FFFFFF", stadium: "El Fortín del Sur" },
     ClubSeed { name: "Deportivo Ribera", short: "RIB", city: "Rosario", country: "Argentina", strength: 76, primary: "#0055A4", secondary: "#FFD700", stadium: "La Ribera" },
     ClubSeed { name: "Racing de la Ría", short: "RIA", city: "Avellaneda", country: "Argentina", strength: 75, primary: "#001F5C", secondary: "#FFFFFF", stadium: "Estadio de la Ría" },
@@ -58,7 +67,7 @@ const CLUBS: &[ClubSeed] = &[
 ];
 
 /// Segunda División: 8 clubes inventados, un escalón abajo de Primera.
-const SEGUNDA_CLUBS: &[ClubSeed] = &[
+const SEGUNDA_CLUBS: &[ClubSeed<'static>] = &[
     ClubSeed { name: "Pampero Unido", short: "PUN", city: "Santa Rosa", country: "Argentina", strength: 60, primary: "#1B5E20", secondary: "#FFFFFF", stadium: "El Vendaval" },
     ClubSeed { name: "Deportivo Ladera", short: "LAD", city: "San Rafael", country: "Argentina", strength: 58, primary: "#4A148C", secondary: "#FFD600", stadium: "La Ladera" },
     ClubSeed { name: "Náutico del Plata", short: "NAP", city: "Necochea", country: "Argentina", strength: 56, primary: "#01579B", secondary: "#FFFFFF", stadium: "Parque del Puerto" },
@@ -69,11 +78,13 @@ const SEGUNDA_CLUBS: &[ClubSeed] = &[
     ClubSeed { name: "Club Altiplano", short: "ALT", city: "San Salvador de Jujuy", country: "Argentina", strength: 48, primary: "#6D4C41", secondary: "#FFE0B2", stadium: "Altitud" },
 ];
 
-/// Tercera División: 8 clubes inventados, el fondo de la pirámide.
+/// Tercera División: 8 clubes inventados, el fondo de la pirámide de ejemplo.
 ///
-/// Se generan al final del mundo para que el último equipo sea siempre uno de
-/// los más débiles (algunos tests comparan el primero contra el último id).
-const TERCERA_CLUBS: &[ClubSeed] = &[
+/// Se generan después de la Segunda para que las divisiones de ejemplo queden
+/// juntas; las ligas nacionales se agregan más tarde y su último club sigue
+/// siendo más débil que el primero (algunos tests comparan el primero contra el
+/// último id).
+const TERCERA_CLUBS: &[ClubSeed<'static>] = &[
     ClubSeed { name: "Club Barranca", short: "BAR", city: "Olavarría", country: "Argentina", strength: 46, primary: "#BF360C", secondary: "#FFFFFF", stadium: "La Barranca" },
     ClubSeed { name: "Deportivo Zonda", short: "ZON", city: "San Juan", country: "Argentina", strength: 44, primary: "#F57F17", secondary: "#212121", stadium: "El Zonda" },
     ClubSeed { name: "Unión Campesina", short: "UCA", city: "Santiago del Estero", country: "Argentina", strength: 43, primary: "#33691E", secondary: "#FFF9C4", stadium: "El Arado" },
@@ -154,22 +165,22 @@ const SQUAD_POSITIONS: &[Position] = &[
 const FORMATIONS: &[&str] = &["4-3-3", "4-4-2", "4-2-3-1", "3-5-2", "4-1-4-1"];
 
 /// Formaciones para divisiones inferiores y selecciones: suma 5-3-2 y rota.
-const VARIED_FORMATIONS: &[&str] = &[
+pub(crate) const VARIED_FORMATIONS: &[&str] = &[
     "4-3-3", "4-4-2", "4-2-3-1", "3-5-2", "5-3-2", "4-1-4-1",
 ];
 
 /// Perfil de plantel de cada categoría: edades, ajuste de atributos y
 /// presupuesto. Todo se aplica con el RNG del mundo (determinista).
 #[derive(Clone, Copy)]
-struct SquadProfile {
-    age_min: u32,
-    age_max: u32,
+pub(crate) struct SquadProfile {
+    pub age_min: u32,
+    pub age_max: u32,
     /// Ajuste fijo a todos los atributos (canteras más flojas que Primera).
-    attribute_bias: i32,
+    pub attribute_bias: i32,
     /// Probabilidad de destacar un atributo (0 = nunca y no consume RNG).
-    specialty_chance: f32,
-    budget_base: u32,
-    budget_per_strength: u32,
+    pub specialty_chance: f32,
+    pub budget_base: u32,
+    pub budget_per_strength: u32,
 }
 
 const SEGUNDA_PROFILE: SquadProfile = SquadProfile {
@@ -251,7 +262,7 @@ pub fn build_sample_world() -> World {
     // --- Selecciones: entre las divisiones para dejar la Tercera al final ---
     spawn_selections(&mut world, &mut rng);
 
-    // --- Tercera División: los equipos más humildes cierran el mundo ---
+    // --- Tercera División: el fondo de la pirámide doméstica de ejemplo ---
     let tercera_ids = spawn_division(&mut world, &mut rng, TERCERA_CLUBS, &TERCERA_PROFILE);
 
     // Liga: todos contra todos, ida y vuelta, 3 sustituciones.
@@ -347,6 +358,13 @@ pub fn build_sample_world() -> World {
     // --- Torneos de selecciones (Mundial, Copa América y amistosos) ---
     crate::international::build_international(&mut world);
 
+    // --- Ligas nacionales inspiradas en Argentina, Brasil y Europa ---
+    // Van al final a propósito: así el RNG del resto del mundo no cambia y todo
+    // lo anterior queda idéntico. El último equipo generado es el más débil de
+    // la última liga (Ligue 2), todavía muy por debajo del primero: hay tests
+    // de otros crates que comparan el primer id contra el último.
+    crate::league_data::spawn_national_leagues(&mut world, &mut rng);
+
     world
 }
 
@@ -354,7 +372,7 @@ pub fn build_sample_world() -> World {
 fn spawn_division(
     world: &mut World,
     rng: &mut Rng,
-    clubs: &[ClubSeed],
+    clubs: &[ClubSeed<'_>],
     profile: &SquadProfile,
 ) -> Vec<TeamId> {
     let mut ids = Vec::with_capacity(clubs.len());
@@ -413,10 +431,10 @@ fn spawn_selections(world: &mut World, rng: &mut Rng) -> Vec<TeamId> {
 }
 
 /// Crea un equipo con táctica, colores y 18 jugadores generados.
-fn spawn_team(
+pub(crate) fn spawn_team(
     world: &mut World,
     rng: &mut Rng,
-    club: &ClubSeed,
+    club: &ClubSeed<'_>,
     index: usize,
     formation_name: &str,
     profile: SquadProfile,
@@ -708,5 +726,130 @@ mod tests {
     fn sample_world_is_valid() {
         let world = build_sample_world();
         assert!(world.validate().is_empty(), "{:?}", world.validate());
+    }
+
+    #[test]
+    fn national_leagues_and_cups_are_present() {
+        let world = build_sample_world();
+        let league = |name: &str| {
+            world
+                .competitions
+                .values()
+                .find(|competition| competition.name == name)
+                .unwrap_or_else(|| panic!("falta la liga {name}"))
+        };
+        // Argentina: tres categorías; Brasil: dos series; Europa: primera y segunda.
+        for (name, min_teams, level) in [
+            ("Liga Profesional Argentina", 16, 3),
+            ("Primera Nacional", 14, 4),
+            ("Torneo Federal A", 12, 5),
+            ("Brasileirão Série A", 14, 3),
+            ("Brasileirão Série B", 12, 4),
+            ("Premier League de Inglaterra", 14, 3),
+            ("Championship de Inglaterra", 12, 4),
+            ("La Liga de España", 14, 3),
+            ("La Liga 2 de España", 12, 4),
+            ("Serie A de Italia", 14, 3),
+            ("Serie B de Italia", 12, 4),
+            ("Bundesliga de Alemania", 14, 3),
+            ("2. Bundesliga de Alemania", 12, 4),
+            ("Ligue 1 de Francia", 14, 3),
+            ("Ligue 2 de Francia", 12, 4),
+        ] {
+            let competition = league(name);
+            assert_eq!(competition.kind, CompetitionKind::League, "{name}");
+            assert_eq!(competition.level, level, "{name}");
+            assert!(
+                competition.teams.len() >= min_teams,
+                "{name}: {} equipos",
+                competition.teams.len()
+            );
+            let unique: BTreeSet<TeamId> = competition.teams.iter().copied().collect();
+            assert_eq!(unique.len(), competition.teams.len(), "{name} repite equipos");
+            assert!(
+                competition.teams.iter().all(|team| world.team(*team).is_some()),
+                "{name} tiene equipos inexistentes"
+            );
+        }
+
+        for name in [
+            "Copa de Argentina",
+            "Copa de Brasil",
+            "Copa de Inglaterra",
+            "Copa de España",
+            "Copa de Italia",
+            "Copa de Alemania",
+            "Copa de Francia",
+        ] {
+            let cup = world
+                .competitions
+                .values()
+                .find(|competition| competition.name == name)
+                .unwrap_or_else(|| panic!("falta la copa {name}"));
+            assert_eq!(cup.kind, CompetitionKind::Cup, "{name}");
+            assert!(cup.teams.len() >= 16, "{name}: {} equipos", cup.teams.len());
+            assert!(cup.rules.extra_time && cup.rules.penalties, "{name}");
+        }
+
+        // El nivel 2 sigue libre: hay mundos de prueba que arman ahí su liga.
+        assert!(world.competitions.values().all(|competition| {
+            competition.kind != CompetitionKind::League || competition.level != 2
+        }));
+    }
+
+    #[test]
+    fn national_divisions_respect_their_competitive_level() {
+        let world = build_sample_world();
+        let mean_strength = |name: &str| {
+            let competition = world
+                .competitions
+                .values()
+                .find(|competition| competition.name == name)
+                .unwrap_or_else(|| panic!("falta {name}"));
+            let total: u32 = competition
+                .teams
+                .iter()
+                .map(|team| world.team(*team).map(|team| team.reputation as u32).unwrap_or(0))
+                .sum();
+            total as f32 / competition.teams.len() as f32
+        };
+        // Argentina: primera > segunda > tercera.
+        let argentina = [
+            mean_strength("Liga Profesional Argentina"),
+            mean_strength("Primera Nacional"),
+            mean_strength("Torneo Federal A"),
+        ];
+        assert!(argentina[0] > argentina[1], "{argentina:?}");
+        assert!(argentina[1] > argentina[2], "{argentina:?}");
+        // Europa: cada primera supera a su segunda.
+        for (top, second) in [
+            ("Premier League de Inglaterra", "Championship de Inglaterra"),
+            ("La Liga de España", "La Liga 2 de España"),
+            ("Serie A de Italia", "Serie B de Italia"),
+            ("Bundesliga de Alemania", "2. Bundesliga de Alemania"),
+            ("Ligue 1 de Francia", "Ligue 2 de Francia"),
+        ] {
+            assert!(mean_strength(top) > mean_strength(second), "{top} vs {second}");
+        }
+        // Y una primera europea es más fuerte que una segunda sudamericana.
+        assert!(
+            mean_strength("Premier League de Inglaterra") > mean_strength("Brasileirão Série B")
+        );
+    }
+
+    #[test]
+    fn national_league_clubs_are_unique_and_have_squads() {
+        let world = build_sample_world();
+        let names: BTreeSet<&str> = world.teams.values().map(|team| team.name.as_str()).collect();
+        assert_eq!(names.len(), world.teams.len(), "nombres de club repetidos");
+        let mut seen = BTreeSet::new();
+        let duplicates: Vec<&str> = world
+            .teams
+            .values()
+            .map(|team| team.short_name.as_str())
+            .filter(|short| !seen.insert(*short))
+            .collect();
+        assert!(duplicates.is_empty(), "siglas repetidas: {duplicates:?}");
+        assert!(world.teams.values().all(|team| team.squad.len() == 18));
     }
 }

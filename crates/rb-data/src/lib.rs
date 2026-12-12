@@ -6,6 +6,7 @@
 pub mod import;
 pub mod international;
 pub mod jsonable;
+mod league_data;
 pub mod model;
 pub mod modern;
 pub mod presets;

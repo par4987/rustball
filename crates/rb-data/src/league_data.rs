@@ -1,0 +1,1327 @@
+//! Ligas nacionales del mundo de ejemplo, inspiradas en Argentina, Brasil y
+//! las principales ligas de Europa.
+//!
+//! Todo es **propio**: los clubes no existen. Los nombres se combinan de forma
+//! procedural con las listas de este módulo (prefijo + sufijo), las ciudades son
+//! ciudades plausibles del país, los colores salen de una paleta fija y los
+//! planteles los genera [`spawn_national_leagues`] con el RNG del mundo. Nada
+//! sale de PES, Transfermarkt ni de clubes o jugadores reales.
+//!
+//! Niveles: 3 = primera de un país, 4 = segunda, 5 = tercera. Es el único rango
+//! disponible: el mundo de ejemplo reserva el nivel 1 para su Liga Nacional y
+//! el nivel 2 para los mundos de prueba que arman su propia segunda división
+//! (hay tests de otros crates que dependen de eso). Compartir niveles entre
+//! pirámides es a propósito: `rb-comp` empareja ligas consecutivas por nivel,
+//! así que cada división queda conectada con la de al lado.
+
+use std::collections::BTreeSet;
+
+use rb_core::rng::Rng;
+
+use crate::model::{Competition, CompetitionFormat, CompetitionKind, CompetitionRules, TeamId};
+use crate::sample::{spawn_team, ClubSeed, SquadProfile, VARIED_FORMATIONS};
+use crate::world::World;
+
+/// Perfil de plantel de una división (se convierte en `SquadProfile`).
+#[derive(Clone, Copy)]
+pub(crate) struct ProfileSeed {
+    pub age_min: u32,
+    pub age_max: u32,
+    pub attribute_bias: i32,
+    pub specialty_chance: f32,
+    pub budget_base: u32,
+    pub budget_per_strength: u32,
+}
+
+/// Primera división: plantel experimentado y buen presupuesto.
+const TOP_PROFILE: ProfileSeed = ProfileSeed {
+    age_min: 18,
+    age_max: 34,
+    attribute_bias: 0,
+    specialty_chance: 0.40,
+    budget_base: 8_000,
+    budget_per_strength: 400,
+};
+
+/// Segunda división: un escalón abajo en atributos y dinero.
+const SECOND_PROFILE: ProfileSeed = ProfileSeed {
+    age_min: 17,
+    age_max: 33,
+    attribute_bias: -3,
+    specialty_chance: 0.30,
+    budget_base: 3_000,
+    budget_per_strength: 250,
+};
+
+/// Tercera división: canteras, planteles cortos y presupuesto mínimo.
+const THIRD_PROFILE: ProfileSeed = ProfileSeed {
+    age_min: 16,
+    age_max: 31,
+    attribute_bias: -7,
+    specialty_chance: 0.35,
+    budget_base: 1_200,
+    budget_per_strength: 120,
+};
+
+/// Una liga nacional generada de forma procedural.
+pub(crate) struct LeagueSeed {
+    pub name: &'static str,
+    pub short_name: &'static str,
+    pub country: &'static str,
+    pub level: u8,
+    pub reputation: u8,
+    pub teams: usize,
+    /// Fuerza del club más fuerte y del más débil de la división.
+    pub strength_top: u8,
+    pub strength_bottom: u8,
+    /// Ruedas de la liga (2 = ida y vuelta).
+    pub legs: u8,
+    pub profile: ProfileSeed,
+    pub prefixes: &'static [&'static str],
+    pub suffixes: &'static [&'static str],
+    pub cities: &'static [&'static str],
+    pub first_names: &'static [&'static str],
+    pub last_names: &'static [&'static str],
+}
+
+/// Copa nacional de un país.
+pub(crate) struct CupSeed {
+    pub name: &'static str,
+    pub short_name: &'static str,
+    pub country: &'static str,
+    pub reputation: u8,
+    /// Tope de participantes (se toman de las ligas del país, de primera abajo).
+    pub max_teams: usize,
+}
+
+// ---------------------------------------------------------------------------
+// Paleta y nombres de estadio (compartidos)
+// ---------------------------------------------------------------------------
+
+/// Pares (primario, secundario) para los escudos procedurales.
+const COLORS: &[(&str, &str)] = &[
+    ("#C8102E", "#FFFFFF"),
+    ("#003087", "#FFFFFF"),
+    ("#111111", "#F2C300"),
+    ("#00A650", "#FFFFFF"),
+    ("#7A1FA2", "#FFD100"),
+    ("#E30613", "#111111"),
+    ("#0055A4", "#E30613"),
+    ("#F57F17", "#1A1A1A"),
+    ("#0B6E4F", "#FFFFFF"),
+    ("#8D6E63", "#212121"),
+    ("#283593", "#FFD600"),
+    ("#B71C1C", "#FFD600"),
+    ("#00838F", "#FFFFFF"),
+    ("#4A148C", "#FFFFFF"),
+    ("#FF6B00", "#1A1A1A"),
+    ("#1B5E20", "#FFEB3B"),
+];
+
+const STADIUM_PREFIXES: &[&str] = &["Estadio", "Arena", "Parque", "Coliseo", "Campo"];
+
+const STADIUM_SUFFIXES: &[&str] = &[
+    "del Norte",
+    "del Sur",
+    "del Este",
+    "del Oeste",
+    "de la Ribera",
+    "de la Cumbre",
+    "del Puerto",
+    "de la Llanura",
+    "del Roble",
+    "de los Pinos",
+    "del Mirador",
+    "de la Caldera",
+    "del Alba",
+    "de la Estrella",
+    "del Molino",
+    "de la Fuente",
+    "del Horizonte",
+    "de la Bahía",
+    "del Valle",
+    "de la Costa",
+    "del Encuentro",
+    "de la Ría",
+    "del Robledal",
+    "de la Arena",
+];
+
+// ---------------------------------------------------------------------------
+// Argentina
+// ---------------------------------------------------------------------------
+
+const ARG_PREFIXES: &[&str] = &[
+    "Deportivo",
+    "Sportivo",
+    "Unión",
+    "Ferroviario",
+    "Defensores",
+    "Náutico",
+    "Estudiantes",
+    "Central",
+    "Independiente",
+    "Alianza",
+    "Argentino",
+    "Racing",
+];
+
+const ARG_SUFFIXES: &[&str] = &[
+    "del Norte",
+    "del Oeste",
+    "del Este",
+    "de la Pampa",
+    "del Litoral",
+    "de la Montaña",
+    "del Puerto",
+    "de la Estación",
+    "del Parque",
+    "de la Costa",
+    "del Valle",
+    "de la Frontera",
+    "del Llano",
+    "de los Andes",
+    "del Río",
+    "de la Llanura",
+];
+
+const ARG_CITIES: &[&str] = &[
+    "Buenos Aires",
+    "Rosario",
+    "Mendoza",
+    "La Plata",
+    "Mar del Plata",
+    "Salta",
+    "San Miguel de Tucumán",
+    "Santa Fe",
+    "Paraná",
+    "Bahía Blanca",
+    "Neuquén",
+    "San Juan",
+    "Resistencia",
+    "Santiago del Estero",
+    "San Salvador de Jujuy",
+    "Río Cuarto",
+    "Comodoro Rivadavia",
+    "Tandil",
+    "Olavarría",
+    "Posadas",
+    "San Luis",
+    "Rafaela",
+    "Pergamino",
+    "Villa María",
+];
+
+const ARG_FIRST_NAMES: &[&str] = &[
+    "Agustín",
+    "Bautista",
+    "Ciro",
+    "Dante",
+    "Emanuel",
+    "Facundo",
+    "Gonzalo",
+    "Hernán",
+    "Ignacio",
+    "Joaquín",
+    "Lisandro",
+    "Matías",
+    "Nahuel",
+    "Octavio",
+    "Pablo",
+    "Ramiro",
+    "Santiago",
+    "Tomás",
+    "Ulises",
+    "Valentín",
+    "Wenceslao",
+    "Yamil",
+    "Zacarías",
+    "Emiliano",
+];
+
+const ARG_LAST_NAMES: &[&str] = &[
+    "Aguirre", "Barrios", "Carrizo", "Díaz", "Escobar", "Ferreyra", "Gómez", "Herrera", "Ibarra",
+    "Juárez", "Ledesma", "Molina", "Navarro", "Ortiz", "Pereyra", "Quiroga", "Ramírez", "Sosa",
+    "Torres", "Urquiza", "Vega", "Wagner", "Yáñez", "Zárate",
+];
+
+// ---------------------------------------------------------------------------
+// Brasil
+// ---------------------------------------------------------------------------
+
+const BRA_PREFIXES: &[&str] = &[
+    "Sport",
+    "Náutico",
+    "União",
+    "Fluvial",
+    "Serrano",
+    "Portuário",
+    "Tropical",
+    "Real",
+];
+
+const BRA_SUFFIXES: &[&str] = &[
+    "do Sul",
+    "da Serra",
+    "do Litoral",
+    "das Palmeiras",
+    "do Cerrado",
+    "da Baía",
+    "do Vale",
+    "da Mata",
+    "do Rio",
+    "do Planalto",
+    "das Dunas",
+    "da Costa",
+];
+
+const BRA_CITIES: &[&str] = &[
+    "São Paulo",
+    "Rio de Janeiro",
+    "Belo Horizonte",
+    "Porto Alegre",
+    "Curitiba",
+    "Salvador",
+    "Recife",
+    "Fortaleza",
+    "Goiânia",
+    "Manaus",
+    "Natal",
+    "Florianópolis",
+    "Campinas",
+    "Santos",
+    "Vitória",
+    "Uberlândia",
+    "Londrina",
+    "Joinville",
+];
+
+const BRA_FIRST_NAMES: &[&str] = &[
+    "João",
+    "Pedro",
+    "Lucas",
+    "Gabriel",
+    "Rafael",
+    "Bruno",
+    "Thiago",
+    "Matheus",
+    "Felipe",
+    "Gustavo",
+    "Henrique",
+    "Igor",
+    "Jonas",
+    "Kauã",
+    "Leandro",
+    "Murilo",
+    "Nícolas",
+    "Otávio",
+    "Paulo",
+    "Renan",
+    "Samuel",
+    "Vinícius",
+    "Wesley",
+    "Caio",
+];
+
+const BRA_LAST_NAMES: &[&str] = &[
+    "Almeida",
+    "Barbosa",
+    "Cardoso",
+    "Duarte",
+    "Ferreira",
+    "Gomes",
+    "Lima",
+    "Machado",
+    "Nascimento",
+    "Oliveira",
+    "Pereira",
+    "Ribeiro",
+    "Santos",
+    "Teixeira",
+    "Vieira",
+    "Rocha",
+    "Mendes",
+    "Araújo",
+    "Costa",
+    "Souza",
+    "Batista",
+    "Moreira",
+    "Nunes",
+    "Camargo",
+];
+
+// ---------------------------------------------------------------------------
+// Inglaterra
+// ---------------------------------------------------------------------------
+
+const ENG_PREFIXES: &[&str] = &[
+    "Valebrook",
+    "Thornfield",
+    "Ashwater",
+    "Brayford",
+    "Caldermoor",
+    "Elmhurst",
+    "Stanwick",
+    "Kestrelwood",
+];
+
+const ENG_SUFFIXES: &[&str] = &[
+    "United",
+    "City",
+    "Rovers",
+    "Town",
+    "Athletic",
+    "Wanderers",
+    "Albion",
+    "Forest",
+    "County",
+    "Park",
+];
+
+const ENG_CITIES: &[&str] = &[
+    "Londres",
+    "Manchester",
+    "Birmingham",
+    "Liverpool",
+    "Leeds",
+    "Sheffield",
+    "Bristol",
+    "Newcastle",
+    "Nottingham",
+    "Leicester",
+    "Southampton",
+    "Brighton",
+    "Coventry",
+    "Sunderland",
+    "Reading",
+    "Oxford",
+    "Cambridge",
+    "Norwich",
+    "Derby",
+    "Hull",
+];
+
+const ENG_FIRST_NAMES: &[&str] = &[
+    "Oliver", "Harry", "Jack", "George", "Charlie", "Thomas", "Jacob", "Alfie", "Freddie", "Oscar",
+    "Leo", "Arthur", "Joseph", "Edward", "Samuel", "Henry", "William", "James", "Daniel", "Lewis",
+    "Ethan", "Noah", "Callum", "Reece",
+];
+
+const ENG_LAST_NAMES: &[&str] = &[
+    "Smith", "Walker", "Taylor", "Brown", "Wilson", "Evans", "Thomas", "Roberts", "Johnson",
+    "White", "Wright", "Green", "Hall", "Wood", "Clarke", "Jackson", "Turner", "Hill", "Baker",
+    "Ward", "Cooper", "Hughes", "Bennett", "Foster",
+];
+
+// ---------------------------------------------------------------------------
+// España
+// ---------------------------------------------------------------------------
+
+const ESP_PREFIXES: &[&str] = &[
+    "CD",
+    "Real",
+    "Unión",
+    "Racing",
+    "Sporting",
+    "Deportivo",
+    "Club",
+    "AD",
+];
+
+const ESP_SUFFIXES: &[&str] = &[
+    "Valdoro",
+    "Monteverde",
+    "Peñalta",
+    "Riahonda",
+    "Castroflor",
+    "Torreluz",
+    "Almendral",
+    "Sierrablanca",
+    "Bocanegra",
+    "Cantalobos",
+];
+
+const ESP_CITIES: &[&str] = &[
+    "Madrid",
+    "Barcelona",
+    "Valencia",
+    "Sevilla",
+    "Bilbao",
+    "Zaragoza",
+    "Málaga",
+    "Murcia",
+    "Palma",
+    "Vigo",
+    "La Coruña",
+    "Gijón",
+    "Granada",
+    "Valladolid",
+    "San Sebastián",
+    "Santander",
+    "Oviedo",
+    "Almería",
+    "Cádiz",
+    "Salamanca",
+];
+
+const ESP_FIRST_NAMES: &[&str] = &[
+    "Álvaro", "Iker", "Pablo", "Sergio", "Adrián", "Bruno", "Carlos", "Diego", "Eduardo",
+    "Fernando", "Gonzalo", "Hugo", "Ignacio", "Javier", "Luis", "Marcos", "Nicolás", "Óscar",
+    "Raúl", "Rubén", "Santiago", "Tomás", "Víctor", "Mateo",
+];
+
+const ESP_LAST_NAMES: &[&str] = &[
+    "García",
+    "Martínez",
+    "López",
+    "Sánchez",
+    "Pérez",
+    "Gómez",
+    "Fernández",
+    "Ruiz",
+    "Díaz",
+    "Moreno",
+    "Álvarez",
+    "Romero",
+    "Alonso",
+    "Gutiérrez",
+    "Navarro",
+    "Torres",
+    "Domínguez",
+    "Vázquez",
+    "Ramos",
+    "Gil",
+    "Serrano",
+    "Molina",
+    "Castro",
+    "Ortega",
+];
+
+// ---------------------------------------------------------------------------
+// Italia
+// ---------------------------------------------------------------------------
+
+const ITA_PREFIXES: &[&str] = &["AC", "US", "Calcio", "SS", "FC", "AS"];
+
+const ITA_SUFFIXES: &[&str] = &[
+    "Valnera",
+    "Montedoro",
+    "Riosalda",
+    "Roccanera",
+    "Pievesalda",
+    "Torrabbia",
+    "Castelbruno",
+    "Valverde",
+    "Montealto",
+    "Rivabella",
+];
+
+const ITA_CITIES: &[&str] = &[
+    "Roma",
+    "Milán",
+    "Turín",
+    "Nápoles",
+    "Florencia",
+    "Bolonia",
+    "Génova",
+    "Palermo",
+    "Bari",
+    "Verona",
+    "Catania",
+    "Cagliari",
+    "Parma",
+    "Údine",
+    "Lecce",
+    "Brescia",
+    "Perugia",
+    "Ancona",
+    "Salerno",
+    "Pescara",
+];
+
+const ITA_FIRST_NAMES: &[&str] = &[
+    "Lorenzo",
+    "Matteo",
+    "Alessandro",
+    "Marco",
+    "Davide",
+    "Federico",
+    "Gabriele",
+    "Luca",
+    "Simone",
+    "Tommaso",
+    "Andrea",
+    "Riccardo",
+    "Stefano",
+    "Nicolò",
+    "Pietro",
+    "Enrico",
+    "Fabio",
+    "Giulio",
+    "Leonardo",
+    "Massimo",
+    "Paolo",
+    "Salvatore",
+    "Vincenzo",
+    "Edoardo",
+];
+
+const ITA_LAST_NAMES: &[&str] = &[
+    "Rossi", "Russo", "Ferrari", "Esposito", "Bianchi", "Romano", "Colombo", "Ricci", "Marino",
+    "Greco", "Bruno", "Gallo", "Conti", "De Luca", "Mancini", "Costa", "Giordano", "Rizzo",
+    "Lombardi", "Moretti", "Barone", "Fontana", "Santoro", "Mariani",
+];
+
+// ---------------------------------------------------------------------------
+// Alemania
+// ---------------------------------------------------------------------------
+
+const ALE_PREFIXES: &[&str] = &["FC", "SV", "TSV", "VfB", "SC", "SpVgg"];
+
+const ALE_SUFFIXES: &[&str] = &[
+    "Bergental",
+    "Moorbach",
+    "Felsenau",
+    "Lindenhof",
+    "Sonnenberg",
+    "Eichwald",
+    "Talheim",
+    "Wolkenstein",
+    "Rheinfeld",
+    "Hohenbrunn",
+];
+
+const ALE_CITIES: &[&str] = &[
+    "Berlín",
+    "Múnich",
+    "Hamburgo",
+    "Colonia",
+    "Fráncfort",
+    "Stuttgart",
+    "Düsseldorf",
+    "Leipzig",
+    "Dortmund",
+    "Essen",
+    "Bremen",
+    "Dresde",
+    "Hanóver",
+    "Núremberg",
+    "Bochum",
+    "Bielefeld",
+    "Maguncia",
+    "Kiel",
+    "Augsburgo",
+    "Friburgo",
+];
+
+const ALE_FIRST_NAMES: &[&str] = &[
+    "Lukas",
+    "Jonas",
+    "Leon",
+    "Felix",
+    "Maximilian",
+    "Paul",
+    "Elias",
+    "Noah",
+    "Ben",
+    "Finn",
+    "Julian",
+    "Moritz",
+    "Niklas",
+    "Tim",
+    "Jan",
+    "Florian",
+    "Dominik",
+    "Sebastian",
+    "Tobias",
+    "Marvin",
+    "Erik",
+    "Simon",
+    "Kai",
+    "Nico",
+];
+
+const ALE_LAST_NAMES: &[&str] = &[
+    "Müller",
+    "Schmidt",
+    "Schneider",
+    "Fischer",
+    "Weber",
+    "Meyer",
+    "Wagner",
+    "Becker",
+    "Schulz",
+    "Hoffmann",
+    "Koch",
+    "Bauer",
+    "Richter",
+    "Klein",
+    "Wolf",
+    "Schröder",
+    "Neumann",
+    "Braun",
+    "Krüger",
+    "Hartmann",
+    "Lange",
+    "Werner",
+    "Krause",
+    "Lehmann",
+];
+
+// ---------------------------------------------------------------------------
+// Francia
+// ---------------------------------------------------------------------------
+
+const FRA_PREFIXES: &[&str] = &["AS", "FC", "Olympique", "US", "Stade", "AC"];
+
+const FRA_SUFFIXES: &[&str] = &[
+    "Valmure",
+    "Roqueblanc",
+    "Montfleur",
+    "Aubemer",
+    "Clairval",
+    "Vergerive",
+    "Beaupré",
+    "Sainte-Rive",
+    "Verdier",
+    "Fontmerle",
+];
+
+const FRA_CITIES: &[&str] = &[
+    "París",
+    "Marsella",
+    "Lyon",
+    "Toulouse",
+    "Niza",
+    "Nantes",
+    "Estrasburgo",
+    "Montpellier",
+    "Burdeos",
+    "Lille",
+    "Rennes",
+    "Reims",
+    "Saint-Étienne",
+    "Toulon",
+    "Grenoble",
+    "Dijon",
+    "Angers",
+    "Nîmes",
+    "El Havre",
+    "Clermont-Ferrand",
+];
+
+const FRA_FIRST_NAMES: &[&str] = &[
+    "Hugo", "Lucas", "Nathan", "Théo", "Louis", "Jules", "Gabriel", "Raphaël", "Arthur", "Ethan",
+    "Enzo", "Maxime", "Antoine", "Clément", "Baptiste", "Julien", "Mathis", "Noé", "Thibault",
+    "Alexis", "Romain", "Quentin", "Yanis", "Sacha",
+];
+
+const FRA_LAST_NAMES: &[&str] = &[
+    "Dubois", "Martin", "Bernard", "Petit", "Robert", "Richard", "Durand", "Moreau", "Laurent",
+    "Simon", "Lefèvre", "Michel", "Garcia", "David", "Bertrand", "Roux", "Thomas", "Fournier",
+    "Girard", "Lambert", "Bonnet", "Fontaine", "Rousseau", "Vincent",
+];
+
+// ---------------------------------------------------------------------------
+// Ligas (nivel 3 = primera, 4 = segunda, 5 = tercera)
+// ---------------------------------------------------------------------------
+
+/// Ligas agregadas al mundo de ejemplo.
+///
+/// La fuerza de los clubes queda por debajo del club más fuerte del ejemplo
+/// (Atlético del Sur, 78): las ligas nuevas amplían el mundo sin cambiar quién
+/// es el más prestigioso. Dentro de cada país la primera división siempre
+/// promedia más que la segunda (y la tercera, en Argentina). Los niveles 3, 4 y
+/// 5 son los únicos libres (ver la nota del módulo).
+pub(crate) const LEAGUES: &[LeagueSeed] = &[
+    // ---- Argentina ----
+    LeagueSeed {
+        name: "Liga Profesional Argentina",
+        short_name: "LPA",
+        country: "Argentina",
+        level: 3,
+        reputation: 84,
+        teams: 18,
+        strength_top: 71,
+        strength_bottom: 59,
+        legs: 2,
+        profile: TOP_PROFILE,
+        prefixes: ARG_PREFIXES,
+        suffixes: ARG_SUFFIXES,
+        cities: ARG_CITIES,
+        first_names: ARG_FIRST_NAMES,
+        last_names: ARG_LAST_NAMES,
+    },
+    LeagueSeed {
+        name: "Primera Nacional",
+        short_name: "PNA",
+        country: "Argentina",
+        level: 4,
+        reputation: 68,
+        teams: 16,
+        strength_top: 57,
+        strength_bottom: 45,
+        legs: 1,
+        profile: SECOND_PROFILE,
+        prefixes: ARG_PREFIXES,
+        suffixes: ARG_SUFFIXES,
+        cities: ARG_CITIES,
+        first_names: ARG_FIRST_NAMES,
+        last_names: ARG_LAST_NAMES,
+    },
+    LeagueSeed {
+        name: "Torneo Federal A",
+        short_name: "TFA",
+        country: "Argentina",
+        level: 5,
+        reputation: 52,
+        teams: 14,
+        strength_top: 48,
+        strength_bottom: 38,
+        legs: 1,
+        profile: THIRD_PROFILE,
+        prefixes: ARG_PREFIXES,
+        suffixes: ARG_SUFFIXES,
+        cities: ARG_CITIES,
+        first_names: ARG_FIRST_NAMES,
+        last_names: ARG_LAST_NAMES,
+    },
+    // ---- Brasil ----
+    LeagueSeed {
+        name: "Brasileirão Série A",
+        short_name: "BSA",
+        country: "Brasil",
+        level: 3,
+        reputation: 85,
+        teams: 16,
+        strength_top: 72,
+        strength_bottom: 60,
+        legs: 2,
+        profile: TOP_PROFILE,
+        prefixes: BRA_PREFIXES,
+        suffixes: BRA_SUFFIXES,
+        cities: BRA_CITIES,
+        first_names: BRA_FIRST_NAMES,
+        last_names: BRA_LAST_NAMES,
+    },
+    LeagueSeed {
+        name: "Brasileirão Série B",
+        short_name: "BSB",
+        country: "Brasil",
+        level: 4,
+        reputation: 70,
+        teams: 14,
+        strength_top: 58,
+        strength_bottom: 46,
+        legs: 1,
+        profile: SECOND_PROFILE,
+        prefixes: BRA_PREFIXES,
+        suffixes: BRA_SUFFIXES,
+        cities: BRA_CITIES,
+        first_names: BRA_FIRST_NAMES,
+        last_names: BRA_LAST_NAMES,
+    },
+    // ---- Inglaterra ----
+    LeagueSeed {
+        name: "Premier League de Inglaterra",
+        short_name: "PLI",
+        country: "Inglaterra",
+        level: 3,
+        reputation: 92,
+        teams: 16,
+        strength_top: 76,
+        strength_bottom: 64,
+        legs: 2,
+        profile: TOP_PROFILE,
+        prefixes: ENG_PREFIXES,
+        suffixes: ENG_SUFFIXES,
+        cities: ENG_CITIES,
+        first_names: ENG_FIRST_NAMES,
+        last_names: ENG_LAST_NAMES,
+    },
+    LeagueSeed {
+        name: "Championship de Inglaterra",
+        short_name: "CHI",
+        country: "Inglaterra",
+        level: 4,
+        reputation: 76,
+        teams: 14,
+        strength_top: 62,
+        strength_bottom: 50,
+        legs: 1,
+        profile: SECOND_PROFILE,
+        prefixes: ENG_PREFIXES,
+        suffixes: ENG_SUFFIXES,
+        cities: ENG_CITIES,
+        first_names: ENG_FIRST_NAMES,
+        last_names: ENG_LAST_NAMES,
+    },
+    // ---- España ----
+    LeagueSeed {
+        name: "La Liga de España",
+        short_name: "LLE",
+        country: "España",
+        level: 3,
+        reputation: 91,
+        teams: 16,
+        strength_top: 75,
+        strength_bottom: 63,
+        legs: 2,
+        profile: TOP_PROFILE,
+        prefixes: ESP_PREFIXES,
+        suffixes: ESP_SUFFIXES,
+        cities: ESP_CITIES,
+        first_names: ESP_FIRST_NAMES,
+        last_names: ESP_LAST_NAMES,
+    },
+    LeagueSeed {
+        name: "La Liga 2 de España",
+        short_name: "LL2",
+        country: "España",
+        level: 4,
+        reputation: 74,
+        teams: 14,
+        strength_top: 61,
+        strength_bottom: 49,
+        legs: 1,
+        profile: SECOND_PROFILE,
+        prefixes: ESP_PREFIXES,
+        suffixes: ESP_SUFFIXES,
+        cities: ESP_CITIES,
+        first_names: ESP_FIRST_NAMES,
+        last_names: ESP_LAST_NAMES,
+    },
+    // ---- Italia ----
+    LeagueSeed {
+        name: "Serie A de Italia",
+        short_name: "SAI",
+        country: "Italia",
+        level: 3,
+        reputation: 90,
+        teams: 16,
+        strength_top: 74,
+        strength_bottom: 62,
+        legs: 2,
+        profile: TOP_PROFILE,
+        prefixes: ITA_PREFIXES,
+        suffixes: ITA_SUFFIXES,
+        cities: ITA_CITIES,
+        first_names: ITA_FIRST_NAMES,
+        last_names: ITA_LAST_NAMES,
+    },
+    LeagueSeed {
+        name: "Serie B de Italia",
+        short_name: "SBI",
+        country: "Italia",
+        level: 4,
+        reputation: 72,
+        teams: 14,
+        strength_top: 60,
+        strength_bottom: 48,
+        legs: 1,
+        profile: SECOND_PROFILE,
+        prefixes: ITA_PREFIXES,
+        suffixes: ITA_SUFFIXES,
+        cities: ITA_CITIES,
+        first_names: ITA_FIRST_NAMES,
+        last_names: ITA_LAST_NAMES,
+    },
+    // ---- Alemania ----
+    LeagueSeed {
+        name: "Bundesliga de Alemania",
+        short_name: "BLA",
+        country: "Alemania",
+        level: 3,
+        reputation: 89,
+        teams: 16,
+        strength_top: 74,
+        strength_bottom: 62,
+        legs: 2,
+        profile: TOP_PROFILE,
+        prefixes: ALE_PREFIXES,
+        suffixes: ALE_SUFFIXES,
+        cities: ALE_CITIES,
+        first_names: ALE_FIRST_NAMES,
+        last_names: ALE_LAST_NAMES,
+    },
+    LeagueSeed {
+        name: "2. Bundesliga de Alemania",
+        short_name: "BL2",
+        country: "Alemania",
+        level: 4,
+        reputation: 71,
+        teams: 14,
+        strength_top: 60,
+        strength_bottom: 48,
+        legs: 1,
+        profile: SECOND_PROFILE,
+        prefixes: ALE_PREFIXES,
+        suffixes: ALE_SUFFIXES,
+        cities: ALE_CITIES,
+        first_names: ALE_FIRST_NAMES,
+        last_names: ALE_LAST_NAMES,
+    },
+    // ---- Francia ----
+    LeagueSeed {
+        name: "Ligue 1 de Francia",
+        short_name: "LI1",
+        country: "Francia",
+        level: 3,
+        reputation: 88,
+        teams: 16,
+        strength_top: 73,
+        strength_bottom: 61,
+        legs: 2,
+        profile: TOP_PROFILE,
+        prefixes: FRA_PREFIXES,
+        suffixes: FRA_SUFFIXES,
+        cities: FRA_CITIES,
+        first_names: FRA_FIRST_NAMES,
+        last_names: FRA_LAST_NAMES,
+    },
+    LeagueSeed {
+        name: "Ligue 2 de Francia",
+        short_name: "LI2",
+        country: "Francia",
+        level: 4,
+        reputation: 70,
+        teams: 14,
+        strength_top: 59,
+        strength_bottom: 47,
+        legs: 1,
+        profile: SECOND_PROFILE,
+        prefixes: FRA_PREFIXES,
+        suffixes: FRA_SUFFIXES,
+        cities: FRA_CITIES,
+        first_names: FRA_FIRST_NAMES,
+        last_names: FRA_LAST_NAMES,
+    },
+];
+
+// ---------------------------------------------------------------------------
+// Copas nacionales
+// ---------------------------------------------------------------------------
+
+pub(crate) const CUPS: &[CupSeed] = &[
+    CupSeed {
+        name: "Copa de Argentina",
+        short_name: "CAR",
+        country: "Argentina",
+        reputation: 78,
+        max_teams: 32,
+    },
+    CupSeed {
+        name: "Copa de Brasil",
+        short_name: "CDB",
+        country: "Brasil",
+        reputation: 80,
+        max_teams: 30,
+    },
+    CupSeed {
+        name: "Copa de Inglaterra",
+        short_name: "CIN",
+        country: "Inglaterra",
+        reputation: 88,
+        max_teams: 30,
+    },
+    CupSeed {
+        name: "Copa de España",
+        short_name: "CES",
+        country: "España",
+        reputation: 86,
+        max_teams: 30,
+    },
+    CupSeed {
+        name: "Copa de Italia",
+        short_name: "CIT",
+        country: "Italia",
+        reputation: 85,
+        max_teams: 30,
+    },
+    CupSeed {
+        name: "Copa de Alemania",
+        short_name: "CAL",
+        country: "Alemania",
+        reputation: 84,
+        max_teams: 30,
+    },
+    CupSeed {
+        name: "Copa de Francia",
+        short_name: "CFR",
+        country: "Francia",
+        reputation: 83,
+        max_teams: 30,
+    },
+];
+
+// ---------------------------------------------------------------------------
+// Generación
+// ---------------------------------------------------------------------------
+
+/// Agrega al mundo las ligas nacionales y sus copas. Determinista.
+pub(crate) fn spawn_national_leagues(world: &mut World, rng: &mut Rng) {
+    // Se arranca con lo que ya existe para no repetir nombres ni siglas de los
+    // clubes del ejemplo.
+    let mut used_names: BTreeSet<String> =
+        world.teams.values().map(|team| team.name.clone()).collect();
+    let mut used_shorts: BTreeSet<String> = world
+        .teams
+        .values()
+        .map(|team| team.short_name.clone())
+        .collect();
+
+    let mut country_teams: Vec<(&'static str, Vec<TeamId>)> = Vec::new();
+    for (league_index, seed) in LEAGUES.iter().enumerate() {
+        let ids = spawn_league(
+            world,
+            rng,
+            seed,
+            league_index,
+            &mut used_names,
+            &mut used_shorts,
+        );
+        add_league_competition(world, seed, &ids);
+        match country_teams
+            .iter_mut()
+            .find(|(country, _)| *country == seed.country)
+        {
+            Some((_, teams)) => teams.extend(ids),
+            None => country_teams.push((seed.country, ids)),
+        }
+    }
+
+    for cup in CUPS {
+        if let Some((_, teams)) = country_teams
+            .iter()
+            .find(|(country, _)| *country == cup.country)
+        {
+            spawn_cup(world, cup, teams);
+        }
+    }
+}
+
+/// Crea una liga completa (equipos + planteles) y devuelve sus ids.
+fn spawn_league(
+    world: &mut World,
+    rng: &mut Rng,
+    seed: &LeagueSeed,
+    league_index: usize,
+    used_names: &mut BTreeSet<String>,
+    used_shorts: &mut BTreeSet<String>,
+) -> Vec<TeamId> {
+    let profile = SquadProfile {
+        age_min: seed.profile.age_min,
+        age_max: seed.profile.age_max,
+        attribute_bias: seed.profile.attribute_bias,
+        specialty_chance: seed.profile.specialty_chance,
+        budget_base: seed.profile.budget_base,
+        budget_per_strength: seed.profile.budget_per_strength,
+    };
+    let mut ids = Vec::with_capacity(seed.teams);
+    for index in 0..seed.teams {
+        let strength = division_strength(seed, index);
+        let name = unique_club_name(used_names, seed, index);
+        let short = unique_short_name(&name, used_shorts);
+        let city = seed.cities[index % seed.cities.len()];
+        let stadium = stadium_name(index + league_index * 7);
+        let (primary, secondary) = COLORS[(index + league_index * 3) % COLORS.len()];
+        let formation = VARIED_FORMATIONS[(index + league_index) % VARIED_FORMATIONS.len()];
+
+        let club = ClubSeed {
+            name: &name,
+            short: &short,
+            city,
+            country: seed.country,
+            strength,
+            primary,
+            secondary,
+            stadium: &stadium,
+        };
+        let team_id = spawn_team(
+            world,
+            rng,
+            &club,
+            index,
+            formation,
+            profile,
+            Some((seed.first_names, seed.last_names)),
+        );
+
+        // Los jugadores del club son del país de la liga.
+        if let Some(team) = world.team(team_id) {
+            let squad = team.squad.clone();
+            for player in squad {
+                if let Some(player) = world.player_mut(player) {
+                    player.nationality = seed.country.to_string();
+                }
+            }
+        }
+        ids.push(team_id);
+    }
+    ids
+}
+
+/// Crea la competición de la liga con sus reglas y formato.
+fn add_league_competition(world: &mut World, seed: &LeagueSeed, teams: &[TeamId]) {
+    let id = world.alloc_competition_id();
+    let mut competition = Competition::empty(id);
+    competition.name = seed.name.into();
+    competition.short_name = seed.short_name.into();
+    competition.kind = CompetitionKind::League;
+    competition.country = seed.country.into();
+    competition.teams = teams.to_vec();
+    competition.rules = CompetitionRules {
+        substitutions: 5,
+        bench_size: 9,
+        ..CompetitionRules::modern()
+    };
+    competition.format = CompetitionFormat {
+        legs: seed.legs,
+        random_draw: false,
+        ..Default::default()
+    };
+    competition.level = seed.level;
+    competition.reputation = seed.reputation;
+    world.add_competition(competition);
+}
+
+/// Crea la copa nacional de `country` con los equipos de sus ligas.
+fn spawn_cup(world: &mut World, cup: &CupSeed, country_teams: &[TeamId]) {
+    let teams: Vec<TeamId> = country_teams.iter().copied().take(cup.max_teams).collect();
+    if teams.len() < 2 {
+        return;
+    }
+    let id = world.alloc_competition_id();
+    let mut competition = Competition::empty(id);
+    competition.name = cup.name.into();
+    competition.short_name = cup.short_name.into();
+    competition.kind = CompetitionKind::Cup;
+    competition.country = cup.country.into();
+    competition.teams = teams;
+    competition.rules = CompetitionRules {
+        substitutions: 5,
+        bench_size: 9,
+        ..CompetitionRules::cup()
+    };
+    competition.format = CompetitionFormat {
+        legs: 1,
+        third_place_match: false,
+        neutral_final: true,
+        random_draw: false,
+        ..Default::default()
+    };
+    competition.level = 0;
+    competition.reputation = cup.reputation;
+    world.add_competition(competition);
+}
+
+/// Fuerza de un club según su lugar en la división: interpolada entre el tope y
+/// el piso con un pequeño zigzag determinista.
+fn division_strength(seed: &LeagueSeed, index: usize) -> u8 {
+    let teams = seed.teams.max(1);
+    let span = seed.strength_top.saturating_sub(seed.strength_bottom) as u32;
+    let base =
+        seed.strength_bottom as u32 + span * (teams - 1 - index) as u32 / (teams - 1).max(1) as u32;
+    let jitter = ((index * 7 + 1) % 5) as i32 - 2;
+    (base as i32 + jitter).clamp(seed.strength_bottom as i32, seed.strength_top as i32) as u8
+}
+
+/// Nombre de club único: combina prefijo y sufijo recorriendo todas las
+/// combinaciones posibles a partir del índice del equipo.
+fn unique_club_name(used: &mut BTreeSet<String>, seed: &LeagueSeed, index: usize) -> String {
+    let prefix_count = seed.prefixes.len().max(1);
+    let suffix_count = seed.suffixes.len().max(1);
+    let total = prefix_count * suffix_count;
+    for offset in 0..total {
+        let combination = (index * 7 + offset) % total;
+        let candidate = format!(
+            "{} {}",
+            seed.prefixes[combination % prefix_count],
+            seed.suffixes[combination / prefix_count]
+        );
+        if used.insert(candidate.clone()) {
+            return candidate;
+        }
+    }
+    // Reserva: no debería llegar acá con las listas actuales.
+    let mut serial = 2;
+    loop {
+        let candidate = format!(
+            "{} {} {serial}",
+            seed.prefixes[index % prefix_count],
+            seed.suffixes[index % suffix_count]
+        );
+        if used.insert(candidate.clone()) {
+            return candidate;
+        }
+        serial += 1;
+    }
+}
+
+/// Sigla de tres letras única para el club.
+///
+/// Empieza por las iniciales del nombre y, si ya existe, prueba variantes con
+/// las letras del propio nombre antes de caer en un número.
+fn unique_short_name(name: &str, used: &mut BTreeSet<String>) -> String {
+    let letters: Vec<char> = name
+        .chars()
+        .filter(|letter| letter.is_ascii_alphabetic())
+        .map(|letter| letter.to_ascii_uppercase())
+        .collect();
+    let mut base: Vec<char> = name
+        .split_whitespace()
+        .filter_map(|word| word.chars().next())
+        .map(|letter| letter.to_ascii_uppercase())
+        .collect();
+    for letter in &letters {
+        if base.len() >= 3 {
+            break;
+        }
+        if !base.contains(letter) {
+            base.push(*letter);
+        }
+    }
+    while base.len() < 3 {
+        base.push('X');
+    }
+    base.truncate(3);
+
+    let candidate: String = base.iter().collect();
+    if used.insert(candidate.clone()) {
+        return candidate;
+    }
+    // Variantes: cambia la última o la segunda letra por letras del nombre.
+    for letter in &letters {
+        let candidate = format!("{}{}{}", base[0], base[1], letter);
+        if used.insert(candidate.clone()) {
+            return candidate;
+        }
+    }
+    for letter in &letters {
+        let candidate = format!("{}{}{}", base[0], letter, base[2]);
+        if used.insert(candidate.clone()) {
+            return candidate;
+        }
+    }
+    // Último recurso: número (no debería hacer falta con estos pools).
+    let first: String = base.iter().take(1).collect();
+    for number in 0..100 {
+        let candidate = format!("{first}{number:02}");
+        if used.insert(candidate.clone()) {
+            return candidate;
+        }
+    }
+    let candidate = format!("{first}{}", used.len() % 100);
+    used.insert(candidate.clone());
+    candidate
+}
+
+/// Nombre de estadio: combina prefijo y sufijo. El desfasaje por liga y el
+/// tamaño del pool hacen que dos divisiones casi no compartan nombres.
+fn stadium_name(index: usize) -> String {
+    format!(
+        "{} {}",
+        STADIUM_PREFIXES[index % STADIUM_PREFIXES.len()],
+        STADIUM_SUFFIXES[(index * 3) % STADIUM_SUFFIXES.len()]
+    )
+}
