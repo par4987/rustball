@@ -268,6 +268,194 @@ impl Framebuffer {
     }
 
     // -----------------------------------------------------------------
+    // Primitivas anti-aliased: la cobertura fraccional del píxel se mezcla
+    // con el fondo. Son la base de las líneas de cancha, los bordes del HUD
+    // y los detalles finos (red, radar, clima).
+    // -----------------------------------------------------------------
+
+    /// Línea anti-aliased con núcleo sólido.
+    ///
+    /// El píxel más cercano a la recta conserva el color exacto y el vecino se
+    /// mezcla con la cobertura fraccional. Así las diagonales no se ven
+    /// escalonadas y los colores exactos siguen presentes (importante para las
+    /// marcas de la cancha y para los tests que comparan píxeles).
+    pub fn draw_line_aa(&mut self, x0: f32, y0: f32, x1: f32, y1: f32, color: Color) {
+        self.line_aa(x0, y0, x1, y1, color, 1.0, true);
+    }
+
+    /// Línea anti-aliased semitransparente, sin núcleo forzado: sólo cobertura.
+    pub fn blend_line_aa(&mut self, x0: f32, y0: f32, x1: f32, y1: f32, color: Color, alpha: f32) {
+        if alpha.is_nan() || alpha <= 0.0 {
+            return;
+        }
+        self.line_aa(x0, y0, x1, y1, color, alpha.clamp(0.0, 1.0), false);
+    }
+
+    /// Núcleo común de las líneas anti-aliased.
+    ///
+    /// Recorre el eje dominante en pasos de un píxel y reparte la cobertura
+    /// vertical entre los dos píxeles que toca la recta. Con `solid_core` el
+    /// píxel más cercano se escribe opaco y el vecino recibe la cobertura
+    /// restante; sin él, ambos se mezclan con su cobertura exacta.
+    #[allow(clippy::too_many_arguments)]
+    fn line_aa(
+        &mut self,
+        x0: f32,
+        y0: f32,
+        x1: f32,
+        y1: f32,
+        color: Color,
+        alpha: f32,
+        solid_core: bool,
+    ) {
+        if ![x0, y0, x1, y1, alpha].iter().all(|v| v.is_finite()) || alpha <= 0.0 {
+            return;
+        }
+        let steep = (y1 - y0).abs() > (x1 - x0).abs();
+        let (mut x0, mut y0, mut x1, mut y1) = if steep {
+            (y0, x0, y1, x1)
+        } else {
+            (x0, y0, x1, y1)
+        };
+        if x0 > x1 {
+            std::mem::swap(&mut x0, &mut x1);
+            std::mem::swap(&mut y0, &mut y1);
+        }
+        let dx = x1 - x0;
+        let dy = y1 - y0;
+        let gradient = if dx.abs() < 1e-6 { 1.0 } else { dy / dx };
+        let x_start = x0.round() as i32;
+        let x_end = x1.round() as i32;
+        let mut y = y0 + gradient * (x_start as f32 - x0);
+        for x in x_start..=x_end {
+            let y_floor = y.floor();
+            let frac = (y - y_floor).clamp(0.0, 1.0);
+            let iy = y_floor as i32;
+            let (px, py) = if steep { (iy, x) } else { (x, iy) };
+            let (nx, ny) = if steep { (iy + 1, x) } else { (x, iy + 1) };
+            if solid_core {
+                // Píxel dominante opaco y vecino con la cobertura restante.
+                let (cx, cy, ox, oy, cover) = if frac < 0.5 {
+                    (px, py, nx, ny, frac)
+                } else {
+                    (nx, ny, px, py, 1.0 - frac)
+                };
+                self.put_pixel(cx, cy, color);
+                if cover > 0.004 {
+                    self.blend_pixel(ox, oy, color, cover * alpha);
+                }
+            } else {
+                self.blend_pixel(px, py, color, (1.0 - frac) * alpha);
+                if frac > 0.004 {
+                    self.blend_pixel(nx, ny, color, frac * alpha);
+                }
+            }
+            y += gradient;
+        }
+    }
+
+    /// Línea gruesa anti-aliased: varias líneas paralelas con perfil de
+    /// cobertura suave (el núcleo es sólido y los bordes se desvanecen).
+    pub fn draw_line_thick_aa(
+        &mut self,
+        x0: f32,
+        y0: f32,
+        x1: f32,
+        y1: f32,
+        thickness: i32,
+        color: Color,
+    ) {
+        if ![x0, y0, x1, y1].iter().all(|v| v.is_finite()) {
+            return;
+        }
+        let thickness = thickness.max(1);
+        if thickness == 1 {
+            self.draw_line_aa(x0, y0, x1, y1, color);
+            return;
+        }
+        let (dx, dy) = (x1 - x0, y1 - y0);
+        let length = (dx * dx + dy * dy).sqrt();
+        if length < 1e-6 {
+            self.fill_circle(x0.round() as i32, y0.round() as i32, thickness / 2, color);
+            return;
+        }
+        let (nx, ny) = (-dy / length, dx / length);
+        let half = (thickness - 1) as f32 * 0.5;
+        let mut offset = -half;
+        while offset <= half + 1e-3 {
+            let t = if half > 0.0 {
+                (offset.abs() / half).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            // Perfil suave: el centro queda opaco y los bordes a media luz.
+            let weight = 1.0 - 0.7 * t * t;
+            let (ox, oy) = (nx * offset, ny * offset);
+            if weight >= 0.999 {
+                self.draw_line_aa(x0 + ox, y0 + oy, x1 + ox, y1 + oy, color);
+            } else {
+                self.blend_line_aa(x0 + ox, y0 + oy, x1 + ox, y1 + oy, color, weight);
+            }
+            offset += 1.0;
+        }
+    }
+
+    /// Disco relleno con borde suave (cobertura fraccional en el contorno).
+    ///
+    /// Para radios grandes delega en [`Framebuffer::fill_circle`]: el costo es
+    /// cuadrático y este primitivo está pensado para puntos y detalles chicos
+    /// (balón, viñetas del radar, copos de nieve).
+    pub fn fill_circle_aa(&mut self, cx: i32, cy: i32, radius: i32, color: Color) {
+        if radius <= 0 {
+            self.blend_pixel(cx, cy, color, 0.85);
+            return;
+        }
+        if radius > 64 {
+            self.fill_circle(cx, cy, radius, color);
+            return;
+        }
+        let r = radius as f32;
+        let outer = radius + 1;
+        for dy in -outer..=outer {
+            for dx in -outer..=outer {
+                let dist = ((dx * dx + dy * dy) as f32).sqrt();
+                let cover = (r + 0.5 - dist).clamp(0.0, 1.0);
+                if cover > 0.02 {
+                    if cover >= 0.999 {
+                        self.put_pixel(cx + dx, cy + dy, color);
+                    } else {
+                        self.blend_pixel(cx + dx, cy + dy, color, cover);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Circunferencia anti-aliased: mezcla los píxeles cercanos al anillo con
+    /// su cobertura. Costosa sólo en radios chicos (HUD, radar, detalles).
+    pub fn draw_circle_aa(&mut self, cx: i32, cy: i32, radius: i32, color: Color) {
+        if radius <= 0 {
+            self.blend_pixel(cx, cy, color, 0.85);
+            return;
+        }
+        if radius > 64 {
+            self.draw_circle(cx, cy, radius, color);
+            return;
+        }
+        let r = radius as f32;
+        let outer = radius + 1;
+        for dy in -outer..=outer {
+            for dx in -outer..=outer {
+                let dist = ((dx * dx + dy * dy) as f32).sqrt();
+                let cover = 1.0 - (dist - r).abs().clamp(0.0, 1.0);
+                if cover > 0.02 {
+                    self.blend_pixel(cx + dx, cy + dy, color, cover * 0.9);
+                }
+            }
+        }
+    }
+
+    // -----------------------------------------------------------------
     // Primitivas semitransparentes: mezclan con lo que ya hay dibujado.
     // Son la base de los efectos (agua, estelas, polvillo, penumbras).
     // -----------------------------------------------------------------
@@ -482,5 +670,78 @@ mod tests {
         let inside = poly.get_pixel(4, 4).unwrap();
         assert!(inside.g() > 0);
         assert_eq!(poly.get_pixel(0, 0), Some(Color(0)));
+    }
+
+    #[test]
+    fn aa_line_keeps_solid_core_and_blends_fringe() {
+        let mut fb = Framebuffer::new(40, 40);
+        fb.clear(Color::BLACK);
+        fb.draw_line_aa(2.0, 3.0, 37.0, 21.0, Color::WHITE);
+        // Núcleo exacto: hay píxeles del color pedido.
+        let exact = fb.pixels().iter().filter(|p| **p == Color::WHITE.0).count();
+        assert!(exact > 20, "núcleo sólido: {exact}");
+        // Franja anti-aliased: grises intermedios junto a la línea.
+        let mut blended = 0;
+        for p in fb.pixels() {
+            let c = Color(*p);
+            if c != Color::BLACK && c != Color::WHITE && c.r() == c.g() && c.g() == c.b() {
+                blended += 1;
+            }
+        }
+        assert!(blended > 10, "cobertura mezclada: {blended}");
+    }
+
+    #[test]
+    fn aa_line_handles_steep_horizontal_and_degenerate() {
+        for (x0, y0, x1, y1) in [
+            (5.0, 0.0, 5.0, 30.0),
+            (0.0, 12.0, 30.0, 12.0),
+            (4.0, 4.0, 4.0, 4.0),
+            (30.0, 2.0, 2.0, 20.0),
+        ] {
+            let mut fb = Framebuffer::new(32, 32);
+            fb.draw_line_aa(x0, y0, x1, y1, Color::WHITE);
+            let painted = fb.pixels().iter().filter(|p| **p != 0).count();
+            assert!(painted > 0, "línea {x0},{y0}->{x1},{y1} sin pintar");
+        }
+    }
+
+    #[test]
+    fn aa_line_ignores_non_finite_points() {
+        let mut fb = Framebuffer::new(16, 16);
+        fb.draw_line_aa(f32::NAN, 0.0, 10.0, 10.0, Color::WHITE);
+        fb.draw_line_aa(0.0, f32::INFINITY, 10.0, 10.0, Color::WHITE);
+        fb.blend_line_aa(0.0, 0.0, 10.0, 10.0, Color::WHITE, f32::NAN);
+        assert!(fb.pixels().iter().all(|p| *p == 0));
+    }
+
+    #[test]
+    fn thick_aa_line_has_soft_edges() {
+        let mut fb = Framebuffer::new(40, 20);
+        fb.clear(Color::BLACK);
+        fb.draw_line_thick_aa(4.0, 10.0, 36.0, 10.0, 3, Color::WHITE);
+        // Centro opaco y borde superior/inferior atenuado.
+        assert_eq!(fb.get_pixel(20, 10), Some(Color::WHITE));
+        let above = fb.get_pixel(20, 9).unwrap();
+        let below = fb.get_pixel(20, 11).unwrap();
+        assert!(above != Color::BLACK && above != Color::WHITE, "{above:?}");
+        assert!(below != Color::BLACK && below != Color::WHITE, "{below:?}");
+        assert_eq!(fb.get_pixel(20, 12), Some(Color::BLACK));
+    }
+
+    #[test]
+    fn aa_circles_are_soft_and_bounded() {
+        let mut fb = Framebuffer::new(31, 31);
+        fb.fill_circle_aa(15, 15, 6, Color::RED);
+        assert_eq!(fb.get_pixel(15, 15), Some(Color::RED));
+        // El borde exterior queda mezclado, no duro.
+        let rim = fb.get_pixel(15, 21).unwrap();
+        assert!(rim != Color(0) && rim != Color::RED, "borde: {rim:?}");
+        assert_eq!(fb.get_pixel(15, 24), Some(Color(0)));
+
+        let mut ring = Framebuffer::new(31, 31);
+        ring.draw_circle_aa(15, 15, 8, Color::WHITE);
+        assert!(ring.get_pixel(15, 7).unwrap() != Color(0));
+        assert!(ring.get_pixel(15, 15).unwrap() == Color(0));
     }
 }

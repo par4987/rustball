@@ -571,22 +571,16 @@ pub fn draw_world_line(
     thickness: i32,
 ) {
     if let Some(((x0, y0), (x1, y1))) = camera.project_segment(a, b, viewport(fb)) {
-        fb.draw_line_thick(
-            x0.round() as i32,
-            y0.round() as i32,
-            x1.round() as i32,
-            y1.round() as i32,
-            thickness,
-            color,
-        );
+        fb.draw_line_thick_aa(x0, y0, x1, y1, thickness, color);
     }
 }
 
-/// Línea de marca con borde suavizado: un halo tenue a cada lado del núcleo.
+/// Línea de marca con borde suavizado: núcleo nítido y cobertura fraccional.
 ///
 /// El núcleo conserva el color exacto de la línea (nítido en capturas y tests),
-/// mientras que los píxeles vecinos se mezclan para que la marca no se vea
-/// escalonada cuando la cancha está en perspectiva.
+/// mientras que los píxeles vecinos se mezclan con su cobertura real: la marca
+/// deja de verse escalonada cuando la cancha está en perspectiva, sin engordar
+/// como un halo de offset entero.
 fn draw_marking_soft(
     fb: &mut Framebuffer,
     camera: &Camera,
@@ -598,29 +592,9 @@ fn draw_marking_soft(
     let Some(((x0, y0), (x1, y1))) = camera.project_segment(a, b, viewport(fb)) else {
         return;
     };
-    let (x0, y0, x1, y1) = (
-        x0.round() as i32,
-        y0.round() as i32,
-        x1.round() as i32,
-        y1.round() as i32,
-    );
-    let (dx, dy) = ((x1 - x0) as f32, (y1 - y0) as f32);
-    let length = (dx * dx + dy * dy).sqrt().max(1.0);
-    // Normal en pantalla del segmento: los vecinos se corren perpendicular.
-    let (ox, oy) = ((-dy / length).round() as i32, (dx / length).round() as i32);
-    for (offset, alpha) in [(1, 0.30), (2, 0.12)] {
-        for side in [-1, 1] {
-            fb.blend_line(
-                x0 + side * offset * ox,
-                y0 + side * offset * oy,
-                x1 + side * offset * ox,
-                y1 + side * offset * oy,
-                color,
-                alpha,
-            );
-        }
-    }
-    fb.draw_line_thick(x0, y0, x1, y1, thickness, color);
+    // Halo apenas visible: separa la línea del césped sin cambiar su color.
+    fb.blend_line_aa(x0, y0, x1, y1, color, 0.12);
+    fb.draw_line_thick_aa(x0, y0, x1, y1, thickness, color);
 }
 
 /// Dibuja una línea 3D (por ejemplo los postes del arco).
@@ -633,14 +607,22 @@ pub fn draw_world_line3(
     thickness: i32,
 ) {
     if let Some(((x0, y0), (x1, y1))) = camera.project_segment3(a, b, viewport(fb)) {
-        fb.draw_line_thick(
-            x0.round() as i32,
-            y0.round() as i32,
-            x1.round() as i32,
-            y1.round() as i32,
-            thickness,
-            color,
-        );
+        fb.draw_line_thick_aa(x0, y0, x1, y1, thickness, color);
+    }
+}
+
+/// Como [`draw_world_line3`] pero mezclando con el fondo: detalles finos
+/// (malla de la red, cables, banderines) que no deben tapar la escena.
+pub fn draw_world_line3_soft(
+    fb: &mut Framebuffer,
+    camera: &Camera,
+    a: Vec3,
+    b: Vec3,
+    color: Color,
+    alpha: f32,
+) {
+    if let Some(((x0, y0), (x1, y1))) = camera.project_segment3(a, b, viewport(fb)) {
+        fb.blend_line_aa(x0, y0, x1, y1, color, alpha);
     }
 }
 
@@ -904,22 +886,36 @@ pub fn goal_net_segments(line_x: f32, inward: f32) -> Vec<(Vec3, Vec3)> {
     let y1 = goal_y1();
     let front_top = GOAL_POST_HEIGHT;
     let back_top = GOAL_NET_BACK_HEIGHT;
-    let mut lines = Vec::with_capacity(64);
+    let mut lines = Vec::with_capacity(96);
 
-    // Fondo: parrilla vertical y horizontal.
-    const BACK_COLS: usize = 14;
+    // Fondo: parrilla vertical y horizontal. La malla se hunde apenas en el
+    // centro (la red cuelga entre los postes) para que no se vea como un vidrio.
+    const BACK_COLS: usize = 18;
+    const BACK_ROWS: usize = 9;
+    let sag = |t: usize, total: usize| -> f32 {
+        let x = t as f32 / total as f32;
+        (x * PI).sin() * 0.05
+    };
     for i in 0..=BACK_COLS {
         let y = y0 + (y1 - y0) * i as f32 / BACK_COLS as f32;
-        lines.push((Vec3::new(back_x, y, 0.0), Vec3::new(back_x, y, back_top)));
+        let droop = sag(i, BACK_COLS);
+        lines.push((
+            Vec3::new(back_x + inward * droop, y, 0.0),
+            Vec3::new(back_x + inward * droop, y, back_top - droop),
+        ));
     }
-    const BACK_ROWS: usize = 7;
     for i in 0..=BACK_ROWS {
         let z = back_top * i as f32 / BACK_ROWS as f32;
-        lines.push((Vec3::new(back_x, y0, z), Vec3::new(back_x, y1, z)));
+        // Las cuerdas horizontales bajas cuelgan más: la red se abre abajo.
+        let droop = sag(i, BACK_ROWS) * (1.2 - 0.4 * z / back_top);
+        lines.push((
+            Vec3::new(back_x, y0, z),
+            Vec3::new(back_x, y1, (z - droop).max(0.0)),
+        ));
     }
 
     // Laterales: la malla baja desde los postes hasta el fondo.
-    const SIDE_STEPS: usize = 7;
+    const SIDE_STEPS: usize = 9;
     for y_side in [y0, y1] {
         for i in 0..=SIDE_STEPS {
             let t = i as f32 / SIDE_STEPS as f32;
@@ -937,7 +933,7 @@ pub fn goal_net_segments(line_x: f32, inward: f32) -> Vec<(Vec3, Vec3)> {
     }
 
     // Techo en pendiente desde el travesaño hasta el fondo.
-    const TOP_COLS: usize = 14;
+    const TOP_COLS: usize = 18;
     for i in 0..=TOP_COLS {
         let y = y0 + (y1 - y0) * i as f32 / TOP_COLS as f32;
         lines.push((
@@ -945,7 +941,7 @@ pub fn goal_net_segments(line_x: f32, inward: f32) -> Vec<(Vec3, Vec3)> {
             Vec3::new(back_x, y, back_top),
         ));
     }
-    const TOP_ROWS: usize = 5;
+    const TOP_ROWS: usize = 7;
     for i in 0..=TOP_ROWS {
         let t = i as f32 / TOP_ROWS as f32;
         let x = line_x + (back_x - line_x) * t;
@@ -1681,7 +1677,7 @@ fn radar_rect(
     for i in 0..4 {
         let a = corners[i];
         let b = corners[(i + 1) % 4];
-        fb.draw_line(a.0, a.1, b.0, b.1, color);
+        fb.draw_line_aa(a.0 as f32, a.1 as f32, b.0 as f32, b.1 as f32, color);
     }
 }
 
@@ -1693,16 +1689,51 @@ fn draw_radar(
     attack_direction: i8,
 ) {
     let (x, y, w, h) = rect;
-    fb.fill_rounded_rect(x, y, w, h, 4, Color::rgb(10, 30, 16));
+    // Panel: marco oscuro, filo claro y fondo verde profundo.
+    fb.fill_rounded_rect(x, y, w, h, 4, Color::rgb(6, 16, 10));
+    fb.fill_rounded_rect(x + 1, y + 1, w - 2, h - 2, 3, Color::rgb(10, 30, 16));
     let (ox, oy, pw, ph) = radar_geometry(rect);
-    let grid = Color::rgb(120, 150, 120);
-    let border = Color::rgb(200, 220, 200);
-    fb.draw_rect(ox, oy, pw, ph, border);
-    fb.draw_line(ox + pw / 2, oy, ox + pw / 2, oy + ph, grid);
-    fb.draw_circle(ox + pw / 2, oy + ph / 2, (ph as f32 * 0.12) as i32, grid);
+
+    // Césped del radar con franjas de corte: se lee como una cancha en miniatura.
+    let stripes = 10;
+    for i in 0..stripes {
+        let sx = ox + i * pw / stripes;
+        let ex = ox + (i + 1) * pw / stripes;
+        let base = if i % 2 == 0 {
+            Color::rgb(26, 68, 36)
+        } else {
+            Color::rgb(21, 58, 30)
+        };
+        fb.fill_rect(sx, oy, (ex - sx).max(1), ph, base);
+    }
+
+    let line = Color::rgb(150, 195, 155);
+    let faint = Color::rgb(92, 132, 96);
+    let perimeter = [
+        ((ox, oy), (ox + pw, oy)),
+        ((ox + pw, oy), (ox + pw, oy + ph)),
+        ((ox + pw, oy + ph), (ox, oy + ph)),
+        ((ox, oy + ph), (ox, oy)),
+    ];
+    for (a, b) in perimeter {
+        fb.draw_line_aa(a.0 as f32, a.1 as f32, b.0 as f32, b.1 as f32, line);
+    }
+
+    // Línea media, círculo central a escala real y punto del medio.
+    fb.draw_line_aa(
+        (ox + pw / 2) as f32,
+        oy as f32,
+        (ox + pw / 2) as f32,
+        (oy + ph) as f32,
+        faint,
+    );
+    let scale = pw as f32 / PITCH_LENGTH;
+    let center_r = (9.15 * scale).round().max(1.0) as i32;
+    fb.draw_circle_aa(ox + pw / 2, oy + ph / 2, center_r, faint);
+    fb.fill_circle_aa(ox + pw / 2, oy + ph / 2, 1, faint);
 
     // Áreas y arcos chicos: la silueta de la cancha se reconoce de un vistazo.
-    let detail = grid.shade(0.65);
+    let detail = faint.shade(0.9);
     let penalty_y0 = (PITCH_WIDTH - 40.32) * 0.5;
     let penalty_y1 = (PITCH_WIDTH + 40.32) * 0.5;
     let goal_y0 = (PITCH_WIDTH - 18.32) * 0.5;
@@ -1720,16 +1751,38 @@ fn draw_radar(
         radar_rect(fb, rect, goal_x0, goal_x1, goal_y0, goal_y1, detail);
     }
 
+    // Puntos penales.
+    for spot in [
+        Vec2::new(11.0, PITCH_WIDTH * 0.5),
+        Vec2::new(PITCH_LENGTH - 11.0, PITCH_WIDTH * 0.5),
+    ] {
+        let (px, py) = radar_point_oriented(spot, rect);
+        fb.fill_circle_aa(px, py, 1, faint);
+    }
+
     // Orientación del ataque del local: chevron sobre la línea media.
     let dir = if attack_direction < 0 { -1 } else { 1 };
     let ax = ox + pw / 2;
     let ay = oy + ph / 2 - ((ph as f32) * 0.16) as i32;
     let arm = ((w.min(h) as f32) * 0.03).round().max(2.0) as i32;
     let accent = Color::rgb(240, 210, 90);
-    fb.draw_line(ax - dir * arm, ay - arm, ax + dir * arm, ay, accent);
-    fb.draw_line(ax - dir * arm, ay + arm, ax + dir * arm, ay, accent);
+    fb.draw_line_aa(
+        (ax - dir * arm) as f32,
+        (ay - arm) as f32,
+        (ax + dir * arm) as f32,
+        ay as f32,
+        accent,
+    );
+    fb.draw_line_aa(
+        (ax - dir * arm) as f32,
+        (ay + arm) as f32,
+        (ax + dir * arm) as f32,
+        ay as f32,
+        accent,
+    );
 
     let dot = ((w.min(h) as f32) * 0.012).round().max(1.0) as i32;
+    let halo = Color::rgb(6, 14, 8);
     for player in players {
         let (px, py) = radar_point_oriented(player.position, rect);
         // Tick de orientación: hacia dónde mira el jugador, con el mismo
@@ -1737,19 +1790,16 @@ fn draw_radar(
         let facing =
             Vec2::new(player.facing.x, -player.facing.y).normalized_or(Vec2::new(0.0, -1.0));
         let tip = Vec2::new(px as f32, py as f32) + facing * (dot as f32 + 2.0);
-        fb.draw_line(
-            px,
-            py,
-            tip.x.round() as i32,
-            tip.y.round() as i32,
-            player.kit.shade(1.5),
-        );
-        fb.fill_circle(px, py, dot, player.kit);
+        fb.draw_line_aa(px as f32, py as f32, tip.x, tip.y, player.kit.shade(1.5));
+        // Halo oscuro + relleno del kit: la viñeta se despega del fondo.
+        fb.fill_circle_aa(px, py, dot + 1, halo);
+        fb.fill_circle_aa(px, py, dot, player.kit);
     }
     if let Some(ball) = ball {
         let (bx, by) = radar_point_oriented(ball, rect);
-        fb.draw_circle(bx, by, dot + 2, Color::WHITE);
-        fb.fill_circle(bx, by, dot, Color::WHITE);
+        fb.fill_circle_aa(bx, by, dot + 2, halo);
+        fb.draw_circle_aa(bx, by, dot + 1, Color::WHITE);
+        fb.fill_circle_aa(bx, by, dot, Color::WHITE);
     }
 }
 
@@ -1834,7 +1884,7 @@ pub fn draw_hud(
     let name_max = (board_w / 2 - unit * 14).max(unit * 4);
     let home = text::truncate(&hud.home_name.to_uppercase(), name_max, text_scale);
     let away = text::truncate(&hud.away_name.to_uppercase(), name_max, text_scale);
-    text::draw_text(
+    text::draw_text_shadowed(
         fb,
         bx + unit * 4 + crest_size + unit * 2,
         by + unit * 4,
@@ -1843,7 +1893,7 @@ pub fn draw_hud(
         text_scale,
     );
     let away_w = text::text_width(&away, text_scale);
-    text::draw_text(
+    text::draw_text_shadowed(
         fb,
         bx + board_w - unit * 4 - crest_size - unit * 2 - away_w,
         by + unit * 4,
@@ -1865,13 +1915,33 @@ pub fn draw_hud(
     let score = format!("{} - {}", hud.home_score, hud.away_score);
     let score_scale = unit.max(1);
     let score_w = text::text_width(&score, score_scale);
-    text::draw_text(
+    text::draw_text_shadowed(
         fb,
         bx + board_w / 2 - score_w / 2,
         by + unit * 9,
         &score,
         Color::WHITE,
         score_scale,
+    );
+
+    // Barra partida con los colores de cada equipo al pie del marcador: el
+    // panel gana identidad sin sumar texto.
+    let bar_y = by + board_h - unit * 2;
+    fb.blend_rect(
+        bx + unit * 2,
+        bar_y,
+        board_w / 2 - unit * 2,
+        unit / 2,
+        hud.home_color,
+        0.85,
+    );
+    fb.blend_rect(
+        bx + board_w / 2,
+        bar_y,
+        board_w / 2 - unit * 2,
+        unit / 2,
+        hud.away_color,
+        0.85,
     );
 
     // ---- Reloj ----
@@ -1907,7 +1977,18 @@ pub fn draw_hud(
     let minute = format_match_minute(hud.clock_seconds, hud.half);
     let minute_scale = (unit * 2 / 3).max(1);
     let minute_w = text::text_width(&minute, minute_scale);
-    text::draw_text(
+    // Etiqueta de la mitad a la izquierda del reloj (1T, 2T, ...).
+    let half_label = format!("{}T", hud.half.clamp(1, 4));
+    text::draw_text_blended(
+        fb,
+        clock_x + unit,
+        clock_y + unit * 2,
+        &half_label,
+        Color::rgb(150, 168, 190),
+        0.9,
+        text_scale,
+    );
+    text::draw_text_shadowed(
         fb,
         clock_x + (clock_w - minute_w) / 2,
         clock_y + unit * 2,
@@ -1922,7 +2003,7 @@ pub fn draw_hud(
     if hud.stoppage_seconds > 0 && near_stoppage {
         let badge = format!("+{}", hud.stoppage_seconds.div_ceil(60));
         let badge_w = text::text_width(&badge, text_scale);
-        text::draw_text(
+        text::draw_text_shadowed(
             fb,
             clock_x + clock_w - badge_w - unit,
             clock_y + unit * 3,

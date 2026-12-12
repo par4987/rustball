@@ -92,10 +92,11 @@ pub(crate) fn sprite_radius(projected_scale: f32, base: f32, min: f32, max: f32)
 
 /// Sombra de contacto suave de una figura sobre el césped.
 ///
-/// Tres capas concéntricas (penumbra ancha, cuerpo y núcleo oscuro) achatadas
-/// por la perspectiva. Cuanto más alto está el objeto (`lift` 0..1), más ancha
-/// y tenue queda la sombra: es la diferencia entre un jugador apoyado y uno
-/// en el aire.
+/// Seis capas concéntricas de baja opacidad (penumbra ancha → núcleo oscuro)
+/// achatadas por la perspectiva. Cuanto más alto está el objeto (`lift` 0..1),
+/// más ancha, larga y tenue queda la sombra: es la diferencia entre un jugador
+/// apoyado y uno en el aire. La sombra se corre en la dirección opuesta a la luz
+/// del estadio, que llega desde la tribuna (arriba y al frente).
 pub(crate) fn draw_contact_shadow(fb: &mut Framebuffer, cx: i32, cy: i32, radius: i32, lift: f32) {
     let lift = if lift.is_finite() {
         lift.clamp(0.0, 1.0)
@@ -103,13 +104,33 @@ pub(crate) fn draw_contact_shadow(fb: &mut Framebuffer, cx: i32, cy: i32, radius
         0.0
     };
     let core = radius.max(1);
-    let spread = 1.0 + lift * 0.55;
-    let fade = 1.0 - lift * 0.5;
-    // De la capa más ancha a la más oscura.
-    for (factor, alpha) in [(1.5f32, 0.14f32), (1.05, 0.24), (0.65, 0.40)] {
+    let spread = 1.0 + lift * 0.6;
+    let fade = 1.0 - lift * 0.42;
+    // Dirección de fuga de la sombra en pantalla (el mundo +y es hacia arriba).
+    let dir = Vec2::new(0.35, -0.5).normalized_or(Vec2::new(0.0, -1.0));
+    let reach = core as f32 * (0.18 + lift * 0.85);
+    // De la capa más ancha y tenue a la más chica y oscura: el perfil se parece
+    // a una gaussiana, así el borde no se ve como un óvalo recortado.
+    for (factor, alpha) in [
+        (2.4f32, 0.045f32),
+        (1.9, 0.06),
+        (1.45, 0.085),
+        (1.05, 0.12),
+        (0.72, 0.17),
+        (0.42, 0.22),
+    ] {
         let rx = ((core as f32 * factor * spread).round() as i32).max(1);
         let ry = ((rx as f32 * 0.42).round() as i32).max(1);
-        fb.blend_ellipse(cx + core / 2, cy + core / 2, rx, ry, SHADOW, alpha * fade);
+        let ox = (dir.x * reach * (1.0 + factor * 0.2)).round() as i32;
+        let oy = (dir.y * reach * (1.0 + factor * 0.2)).round() as i32;
+        fb.blend_ellipse(
+            cx + core / 2 + ox,
+            cy + core / 2 + oy,
+            rx,
+            ry,
+            SHADOW,
+            alpha * fade,
+        );
     }
 }
 
@@ -337,7 +358,7 @@ pub(crate) fn draw_ball(
     let lift = ((ground_y - ball_y) as f32 / (radius.max(1) as f32 * 3.0)).clamp(0.0, 1.0);
     draw_contact_shadow(fb, cx, ground_y, radius, lift);
 
-    fb.fill_circle(cx, ball_y, radius, Color::WHITE);
+    fb.fill_circle_aa(cx, ball_y, radius, Color::WHITE);
 
     // Parches: pentágono que gira con el balón. Se rota el patrón unitario una
     // sola vez por parche, sin trigonometría dentro del bucle.
@@ -367,13 +388,13 @@ pub(crate) fn draw_ball(
 
     // Brillo fijo y contorno: la luz no gira con el balón.
     if radius >= 3 {
-        fb.fill_circle(
+        fb.fill_circle_aa(
             cx - radius / 3,
             ball_y - radius / 3,
             (radius / 4).max(1),
             BALL_HIGHLIGHT,
         );
-        fb.draw_circle(cx, ball_y, radius, OUTLINE);
+        fb.draw_circle_aa(cx, ball_y, radius, OUTLINE);
     }
 }
 

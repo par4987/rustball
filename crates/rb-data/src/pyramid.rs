@@ -629,17 +629,20 @@ mod tests {
     }
 
     #[test]
-    fn small_world_keeps_all_teams_in_primera() {
-        // El mundo de ejemplo tiene 10 equipos: no alcanza para Segunda.
+    fn sample_world_gets_a_full_pyramid() {
+        // El mundo de ejemplo ya trae varias divisiones y selecciones: la
+        // pirámide generada cubre a todos los equipos.
         let mut world = World::sample();
         let report = build_pyramid(&mut world);
         let primera = world.competition(report.primera.unwrap()).unwrap();
+        let segunda = world.competition(report.segunda.unwrap()).unwrap();
 
-        assert_eq!(primera.teams.len(), 10);
-        assert!(report.segunda.is_none());
-        assert!(report.segunda_cup.is_none());
-        assert!(report.continental.is_none());
-        assert!(!report.warnings.is_empty());
+        assert_eq!(report.strongest.len(), world.teams.len());
+        assert_eq!(primera.teams.len(), PRIMERA_TEAMS);
+        assert_eq!(primera.teams.len() + segunda.teams.len(), world.teams.len());
+        assert!(report.segunda_cup.is_some());
+        assert!(report.continental.is_some());
+        assert!(report.warnings.is_empty(), "{:?}", report.warnings);
         assert!(world.validate().is_empty(), "{:?}", world.validate());
     }
 }

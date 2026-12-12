@@ -177,15 +177,19 @@ fn wind_of(style: &WeatherStyle) -> Vec2 {
 // ---------------------------------------------------------------------------
 
 /// Salpicadura mínima en el borde inferior para una gota que llega al suelo.
+///
+/// Corona de 3-4 píxeles: centro brillante, gotas laterales y un par de
+/// partículas levantadas. Semitransparente para no manchar el césped.
 fn draw_splash(fb: &mut Framebuffer, x: f32, bottom: f32, color: Color, tint: f32) {
     let px = x.round() as i32;
     let py = (bottom - 1.0).round().max(0.0) as i32;
     let spread = 2 + (tint * 3.0) as i32;
-    fb.put_pixel(px, py, color);
-    fb.put_pixel(px - spread, py, color.shade(0.75));
-    fb.put_pixel(px + spread, py, color.shade(0.75));
-    fb.put_pixel(px - spread + 1, py - 1, color);
-    fb.put_pixel(px + spread - 1, py - 1, color);
+    fb.blend_pixel(px, py, color, 0.85);
+    for d in [-spread, spread] {
+        fb.blend_pixel(px + d, py, color, 0.55);
+        fb.blend_pixel(px + d + d.signum(), py - 1, color, 0.40);
+        fb.blend_pixel(px + d / 2, py - 1, color, 0.28);
+    }
 }
 
 fn draw_rain(fb: &mut Framebuffer, style: &WeatherStyle, count: u32, time: f32) {
@@ -202,7 +206,9 @@ fn draw_rain(fb: &mut Framebuffer, style: &WeatherStyle, count: u32, time: f32) 
         let variation = hash_unit(style.seed, i, 2, 3);
         let tint = hash_unit(style.seed, i, 3, 4);
 
-        let fall = speed * (0.75 + 0.6 * variation);
+        // Ráfaga: la velocidad de caída respira con el tiempo (determinista).
+        let gust = 0.88 + 0.12 * (time * 0.9 + variation * std::f32::consts::TAU).sin();
+        let fall = speed * (0.75 + 0.6 * variation) * gust;
         // Módulo del tamaño de pantalla: la gota reaparece al salir.
         let x = wrap(base_x * w + wind.x * time, w);
         let y = wrap(base_y * h + (fall + wind.y) * time, h);
@@ -213,16 +219,14 @@ fn draw_rain(fb: &mut Framebuffer, style: &WeatherStyle, count: u32, time: f32) 
         let drop_length = length * (0.55 + 0.9 * variation);
         let tail = Vec2::new(x, y) - dir * drop_length;
         let color = style.rain_color.shade(0.7 + 0.5 * tint);
-        // Semitransparente: la lluvia no debe tapar la escena.
-        let alpha = 0.35 + 0.35 * tint;
-        fb.blend_line(
-            tail.x.round() as i32,
-            tail.y.round() as i32,
-            x.round() as i32,
-            y.round() as i32,
-            color,
-            alpha,
-        );
+        // Semitransparente: la lluvia no debe tapar la escena. Las gotas
+        // cercanas (más claras) pesan más que las lejanas.
+        let alpha = (0.30 + 0.38 * tint) * (0.8 + 0.2 * variation);
+        fb.blend_line_aa(tail.x, tail.y, x, y, color, alpha);
+        // Gotas cercanas: segundo trazo paralelo que les da grosor.
+        if variation > 0.86 {
+            fb.blend_line_aa(tail.x + 1.0, tail.y, x + 1.0, y, color, alpha * 0.45);
+        }
         // Cabeza de la gota, un poco más brillante.
         fb.blend_pixel(
             x.round() as i32,
@@ -265,13 +269,22 @@ fn draw_snow(fb: &mut Framebuffer, style: &WeatherStyle, count: u32, time: f32) 
         let y = wrap(base_y * h + (fall + wind.y) * time, h);
 
         let r = if big { radius + 1 } else { radius };
-        let color = style.snow_color.shade(0.78 + 0.35 * tint);
+        let color = style.snow_color.shade(0.72 + 0.38 * tint);
         let px = x.round() as i32;
         let py = y.round() as i32;
-        fb.fill_circle(px, py, r, color);
+        // Copos con borde suave; los chicos son un punto mezclado.
+        if r <= 1 {
+            fb.blend_pixel(px, py, color, 0.75 + 0.25 * tint);
+        } else {
+            fb.fill_circle_aa(px, py, r, color);
+        }
         if big && r > 0 {
             // Núcleo brillante del copo grande.
-            fb.put_pixel(px, py, style.snow_color);
+            fb.blend_pixel(px, py, style.snow_color, 0.9);
+            // Destello ocasional: el copo gira y atrapa la luz.
+            if tint > 0.8 {
+                fb.blend_pixel(px + 1, py - 1, style.snow_color, 0.5);
+            }
         }
     }
 }

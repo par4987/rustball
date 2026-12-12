@@ -425,6 +425,82 @@ pub fn draw_text(fb: &mut Framebuffer, x: i32, y: i32, text: &str, color: Color,
     }
 }
 
+/// Dibuja un carácter mezclando con el fondo (sombras y rótulos suaves).
+pub fn draw_char_blended(
+    fb: &mut Framebuffer,
+    x: i32,
+    y: i32,
+    ch: char,
+    color: Color,
+    alpha: f32,
+    scale: i32,
+) {
+    if alpha.is_nan() || alpha <= 0.0 {
+        return;
+    }
+    let scale = effective_scale(scale);
+    let Some(glyph) = glyph(ch) else {
+        return;
+    };
+    let alpha = alpha.clamp(0.0, 1.0);
+    for (row, bits) in glyph.iter().enumerate() {
+        for col in 0..GLYPH_WIDTH {
+            let bit = (bits >> (GLYPH_WIDTH - 1 - col)) & 1;
+            if bit == 1 {
+                fb.blend_rect(
+                    x + col as i32 * scale,
+                    y + row as i32 * scale,
+                    scale,
+                    scale,
+                    color,
+                    alpha,
+                );
+            }
+        }
+    }
+}
+
+/// Texto semitransparente con la misma disposición que [`draw_text`].
+pub fn draw_text_blended(
+    fb: &mut Framebuffer,
+    x: i32,
+    y: i32,
+    text: &str,
+    color: Color,
+    alpha: f32,
+    scale: i32,
+) {
+    let scale = effective_scale(scale);
+    let line_height = (GLYPH_HEIGHT as i32 + 2) * scale;
+    let origin_x = x;
+    let mut cursor_x = x;
+    let mut cursor_y = y;
+    for ch in text.chars() {
+        if ch == '\n' {
+            cursor_x = origin_x;
+            cursor_y += line_height;
+            continue;
+        }
+        draw_char_blended(fb, cursor_x, cursor_y, ch, color, alpha, scale);
+        cursor_x += GLYPH_ADVANCE as i32 * scale;
+    }
+}
+
+/// Texto con sombra desplazada: mejora la legibilidad sobre césped, tribunas
+/// y paneles claros sin cambiar el tamaño ni el color del glifo.
+pub fn draw_text_shadowed(
+    fb: &mut Framebuffer,
+    x: i32,
+    y: i32,
+    text: &str,
+    color: Color,
+    scale: i32,
+) {
+    let offset = effective_scale(scale).min(2);
+    draw_text_blended(fb, x + offset, y + offset, text, Color::BLACK, 0.55, scale);
+    draw_text(fb, x, y, text, color, scale);
+}
+
 /// Dibuja texto centrado horizontalmente en `cx`.
 pub fn draw_text_centered(
     fb: &mut Framebuffer,

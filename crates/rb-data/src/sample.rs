@@ -1,5 +1,28 @@
 //! Genera un mundo de ejemplo determinista para poder jugar y testear sin
 //! depender de datos externos. Todo es editable después desde el editor.
+//!
+//! El mundo es 100% propio: clubes, ciudades, estadios, selecciones y
+//! jugadores son inventados por el proyecto (nada de PES, Transfermarkt ni
+//! clubes o planteles reales). Los nombres de países de las selecciones son
+//! sólo eso, nombres de países: sus planteles también son generados.
+//!
+//! Contenido:
+//! - 10 clubes fundadores (ids 1..10, en orden estable) en la Liga Nacional.
+//! - Segunda y Tercera División con clubes inventados y `level` propio para
+//!   que el cierre de temporada de `rb-comp` conecte ascensos y descensos.
+//! - Copa del Interior, Supercopa, Copa de Ascenso y los torneos de
+//!   selecciones que arma [`crate::international::build_international`].
+//!
+//! Decisiones:
+//! - Los primeros 10 clubes, sus ids y su orden no se tocan: hay tests de
+//!   otros crates que dependen de ellos. Se generan exactamente igual que
+//!   antes para no cambiar sus planteles.
+//! - Todo es determinista: mismo binario, mismo mundo (mismo JSON).
+//! - Las divisiones inferiores usan `level` 3 y 4 (no 2) para dejar libre el
+//!   nivel 2: los mundos de prueba que arman una segunda división propia
+//!   sobre el mundo de ejemplo esperan ser la única liga de nivel 2.
+//!   La pirámide sigue conectada: el cierre de temporada empareja ligas
+//!   consecutivas por `level` y mueve equipos entre ellas.
 
 use rb_core::rng::Rng;
 
@@ -17,6 +40,10 @@ struct ClubSeed {
     stadium: &'static str,
 }
 
+/// Primera División: los 10 clubes fundadores del ejemplo.
+///
+/// **No modificar**: sus ids (1..10) y su orden son parte del contrato con los
+/// tests de otros crates.
 const CLUBS: &[ClubSeed] = &[
     ClubSeed { name: "Atlético del Sur", short: "SUR", city: "Buenos Aires", country: "Argentina", strength: 78, primary: "#E30613", secondary: "#FFFFFF", stadium: "El Fortín del Sur" },
     ClubSeed { name: "Deportivo Ribera", short: "RIB", city: "Rosario", country: "Argentina", strength: 76, primary: "#0055A4", secondary: "#FFD700", stadium: "La Ribera" },
@@ -28,6 +55,60 @@ const CLUBS: &[ClubSeed] = &[
     ClubSeed { name: "Unión Portuaria", short: "POR", city: "Mar del Plata", country: "Argentina", strength: 66, primary: "#00A3E0", secondary: "#003057", stadium: "El Puerto" },
     ClubSeed { name: "Defensores del Oeste", short: "OES", city: "Morón", country: "Argentina", strength: 64, primary: "#FF6B00", secondary: "#1A1A1A", stadium: "El Oeste" },
     ClubSeed { name: "Estudiantes del Valle", short: "VAL", city: "Tucumán", country: "Argentina", strength: 62, primary: "#FFD100", secondary: "#00573F", stadium: "Valle Verde" },
+];
+
+/// Segunda División: 8 clubes inventados, un escalón abajo de Primera.
+const SEGUNDA_CLUBS: &[ClubSeed] = &[
+    ClubSeed { name: "Pampero Unido", short: "PUN", city: "Santa Rosa", country: "Argentina", strength: 60, primary: "#1B5E20", secondary: "#FFFFFF", stadium: "El Vendaval" },
+    ClubSeed { name: "Deportivo Ladera", short: "LAD", city: "San Rafael", country: "Argentina", strength: 58, primary: "#4A148C", secondary: "#FFD600", stadium: "La Ladera" },
+    ClubSeed { name: "Náutico del Plata", short: "NAP", city: "Necochea", country: "Argentina", strength: 56, primary: "#01579B", secondary: "#FFFFFF", stadium: "Parque del Puerto" },
+    ClubSeed { name: "Sportivo Quebracho", short: "QUE", city: "Resistencia", country: "Argentina", strength: 55, primary: "#7B1F1F", secondary: "#F5E6C8", stadium: "El Quebrachal" },
+    ClubSeed { name: "Ferroviario del Norte", short: "FNO", city: "Salta", country: "Argentina", strength: 53, primary: "#37474F", secondary: "#FFAB00", stadium: "Talleres del Norte" },
+    ClubSeed { name: "Unión Serrana", short: "USE", city: "Tandil", country: "Argentina", strength: 52, primary: "#00695C", secondary: "#FFFFFF", stadium: "La Serranía" },
+    ClubSeed { name: "Defensores del Río", short: "DRI", city: "Paraná", country: "Argentina", strength: 50, primary: "#0D47A1", secondary: "#BBDEFB", stadium: "El Río" },
+    ClubSeed { name: "Club Altiplano", short: "ALT", city: "San Salvador de Jujuy", country: "Argentina", strength: 48, primary: "#6D4C41", secondary: "#FFE0B2", stadium: "Altitud" },
+];
+
+/// Tercera División: 8 clubes inventados, el fondo de la pirámide.
+///
+/// Se generan al final del mundo para que el último equipo sea siempre uno de
+/// los más débiles (algunos tests comparan el primero contra el último id).
+const TERCERA_CLUBS: &[ClubSeed] = &[
+    ClubSeed { name: "Club Barranca", short: "BAR", city: "Olavarría", country: "Argentina", strength: 46, primary: "#BF360C", secondary: "#FFFFFF", stadium: "La Barranca" },
+    ClubSeed { name: "Deportivo Zonda", short: "ZON", city: "San Juan", country: "Argentina", strength: 44, primary: "#F57F17", secondary: "#212121", stadium: "El Zonda" },
+    ClubSeed { name: "Unión Campesina", short: "UCA", city: "Santiago del Estero", country: "Argentina", strength: 43, primary: "#33691E", secondary: "#FFF9C4", stadium: "El Arado" },
+    ClubSeed { name: "Club Malón", short: "MAL", city: "Neuquén", country: "Argentina", strength: 42, primary: "#283593", secondary: "#E8EAF6", stadium: "La Maloca" },
+    ClubSeed { name: "Sportivo Talar", short: "TAL", city: "Pergamino", country: "Argentina", strength: 41, primary: "#006064", secondary: "#B2EBF2", stadium: "El Talar" },
+    ClubSeed { name: "Defensores del Bosque", short: "DBO", city: "Villa Mercedes", country: "Argentina", strength: 40, primary: "#2E7D32", secondary: "#C8E6C9", stadium: "El Bosque" },
+    ClubSeed { name: "Deportivo Médano", short: "MED", city: "Río Gallegos", country: "Argentina", strength: 38, primary: "#8D6E63", secondary: "#EFEBE9", stadium: "El Médano" },
+    ClubSeed { name: "Club Ombú", short: "OMB", city: "Concordia", country: "Argentina", strength: 36, primary: "#F9A825", secondary: "#3E2723", stadium: "La Sombrilla" },
+];
+
+/// Selección nacional del ejemplo.
+struct SelectionSeed {
+    /// Nombre exacto del país: `international` detecta selecciones por nombre.
+    name: &'static str,
+    short: &'static str,
+    city: &'static str,
+    strength: u8,
+    primary: &'static str,
+    secondary: &'static str,
+    stadium: &'static str,
+}
+
+/// Selecciones inventadas (planteles generados, sin datos reales).
+///
+/// Hay 4 sudamericanas para que `build_international` arme la Copa América,
+/// y 8 en total para que el Mundial tenga fase de grupos.
+const SELECTIONS: &[SelectionSeed] = &[
+    SelectionSeed { name: "Argentina", short: "ARG", city: "Buenos Aires", strength: 82, primary: "#75AADB", secondary: "#FFFFFF", stadium: "Arena de la Patria" },
+    SelectionSeed { name: "Brasil", short: "BRA", city: "Brasilia", strength: 84, primary: "#FFDF00", secondary: "#009C3B", stadium: "Estadio de la Selva" },
+    SelectionSeed { name: "Uruguay", short: "URU", city: "Montevideo", strength: 76, primary: "#5CBFEB", secondary: "#000000", stadium: "Parque del Este" },
+    SelectionSeed { name: "Chile", short: "CHI", city: "Santiago", strength: 74, primary: "#D52B1E", secondary: "#0039A6", stadium: "La Cordillera" },
+    SelectionSeed { name: "España", short: "ESP", city: "Madrid", strength: 85, primary: "#AA151B", secondary: "#F1BF00", stadium: "Coliseo Ibérico" },
+    SelectionSeed { name: "Francia", short: "FRA", city: "París", strength: 83, primary: "#002395", secondary: "#ED2939", stadium: "Arena del Sena" },
+    SelectionSeed { name: "Alemania", short: "ALE", city: "Berlín", strength: 80, primary: "#FFFFFF", secondary: "#000000", stadium: "Estadio de la Línea" },
+    SelectionSeed { name: "Japón", short: "JPN", city: "Tokio", strength: 72, primary: "#0033A0", secondary: "#FFFFFF", stadium: "Arena del Sol Naciente" },
 ];
 
 const FIRST_NAMES: &[&str] = &[
@@ -44,6 +125,22 @@ const LAST_NAMES: &[&str] = &[
     "Acosta", "Bustos", "Carrizo", "Díaz", "Figueroa", "Gutiérrez",
 ];
 
+/// Nombres adicionales para las selecciones: más variedad sin tocar los pools
+/// de los clubes fundadores (que deben quedar idénticos).
+const INTL_FIRST_NAMES: &[&str] = &[
+    "Aarón", "Aitor", "Álvaro", "Andrés", "Ariel", "Baltasar", "Camilo", "César",
+    "Dante", "Eduardo", "Elías", "Fabián", "Gael", "Gaspar", "Hugo", "Iker",
+    "Iván", "Javier", "Kevin", "Lorenzo", "Lucas", "Marcos", "Mateo", "Mauro",
+    "Óscar", "Rafael", "Renato", "Rodrigo", "Samuel", "Teo", "Ulises", "Vicente",
+];
+
+const INTL_LAST_NAMES: &[&str] = &[
+    "Almeida", "Andrade", "Arce", "Brito", "Cáceres", "Cardoso", "Castro", "Duarte",
+    "Estrada", "Falcón", "Ferreira", "Gallo", "García", "Iriarte", "Lagos", "León",
+    "Machado", "Marín", "Mendes", "Montoya", "Oliveira", "Paz", "Peralta", "Pineda",
+    "Rojas", "Salas", "Silva", "Suárez", "Tapia", "Valdés", "Vargas", "Zúñiga",
+];
+
 /// Plantilla base: 18 jugadores con posiciones razonables.
 const SQUAD_POSITIONS: &[Position] = &[
     Position::Gk, Position::Gk,
@@ -53,14 +150,64 @@ const SQUAD_POSITIONS: &[Position] = &[
     Position::Ss, Position::Cf, Position::Cf,
 ];
 
+/// Formaciones de la Primera División (orden histórico: no cambiar).
 const FORMATIONS: &[&str] = &["4-3-3", "4-4-2", "4-2-3-1", "3-5-2", "4-1-4-1"];
+
+/// Formaciones para divisiones inferiores y selecciones: suma 5-3-2 y rota.
+const VARIED_FORMATIONS: &[&str] = &[
+    "4-3-3", "4-4-2", "4-2-3-1", "3-5-2", "5-3-2", "4-1-4-1",
+];
+
+/// Perfil de plantel de cada categoría: edades, ajuste de atributos y
+/// presupuesto. Todo se aplica con el RNG del mundo (determinista).
+#[derive(Clone, Copy)]
+struct SquadProfile {
+    age_min: u32,
+    age_max: u32,
+    /// Ajuste fijo a todos los atributos (canteras más flojas que Primera).
+    attribute_bias: i32,
+    /// Probabilidad de destacar un atributo (0 = nunca y no consume RNG).
+    specialty_chance: f32,
+    budget_base: u32,
+    budget_per_strength: u32,
+}
+
+const SEGUNDA_PROFILE: SquadProfile = SquadProfile {
+    age_min: 17,
+    age_max: 34,
+    attribute_bias: -3,
+    specialty_chance: 0.30,
+    budget_base: 3_000,
+    budget_per_strength: 250,
+};
+
+const TERCERA_PROFILE: SquadProfile = SquadProfile {
+    age_min: 16,
+    age_max: 31,
+    attribute_bias: -7,
+    specialty_chance: 0.35,
+    budget_base: 1_200,
+    budget_per_strength: 120,
+};
+
+const SELECTION_PROFILE: SquadProfile = SquadProfile {
+    age_min: 20,
+    age_max: 34,
+    attribute_bias: 3,
+    specialty_chance: 0.45,
+    budget_base: 20_000,
+    budget_per_strength: 500,
+};
 
 pub fn build_sample_world() -> World {
     let mut world = World::empty();
-    world.meta.name = "Rustball · Liga de Ejemplo".into();
+    world.meta.name = "Rustball · Mundo de Ejemplo".into();
     world.meta.season = 2026;
     let mut rng = Rng::new(0x2017_0001);
 
+    // --- Primera División: los 10 clubes fundadores, sin cambios ---
+    // Este bloque se mantiene idéntico al original a propósito: mismos ids,
+    // mismo orden e incluso mismos planteles (mismo consumo del RNG).
     let mut team_ids = Vec::new();
     for (index, club) in CLUBS.iter().enumerate() {
         let team_id = world.create_team(club.name);
@@ -97,6 +244,15 @@ pub fn build_sample_world() -> World {
         }
         team_ids.push(team_id);
     }
+
+    // --- Segunda División: clubes inventados con perfil propio ---
+    let segunda_ids = spawn_division(&mut world, &mut rng, SEGUNDA_CLUBS, &SEGUNDA_PROFILE);
+
+    // --- Selecciones: entre las divisiones para dejar la Tercera al final ---
+    spawn_selections(&mut world, &mut rng);
+
+    // --- Tercera División: los equipos más humildes cierran el mundo ---
+    let tercera_ids = spawn_division(&mut world, &mut rng, TERCERA_CLUBS, &TERCERA_PROFILE);
 
     // Liga: todos contra todos, ida y vuelta, 3 sustituciones.
     let league_id = world.alloc_competition_id();
@@ -143,7 +299,235 @@ pub fn build_sample_world() -> World {
     sup.reputation = 60;
     world.add_competition(sup);
 
+    // --- Segunda y Tercera División ---
+    //
+    // `level` 3 y 4 dejan libre el nivel 2 (ver la nota del módulo). El cierre
+    // de temporada empareja ligas consecutivas por nivel, así que igual hay
+    // ascensos y descensos entre Primera ↔ Segunda ↔ Tercera.
+    add_league(
+        &mut world,
+        "Segunda División de Ejemplo",
+        "SDE",
+        &segunda_ids,
+        3,
+        55,
+        CompetitionRules { substitutions: 5, bench_size: 9, ..CompetitionRules::modern() },
+        1,
+    );
+    add_league(
+        &mut world,
+        "Tercera División de Ejemplo",
+        "TDE",
+        &tercera_ids,
+        4,
+        40,
+        CompetitionRules { substitutions: 5, bench_size: 7, ..CompetitionRules::modern() },
+        1,
+    );
+
+    // Copa de Ascenso: cruce directo entre Segunda y Tercera.
+    let mut ascenso_teams: Vec<TeamId> = segunda_ids.clone();
+    ascenso_teams.extend(tercera_ids.iter().copied());
+    let ascenso_id = world.alloc_competition_id();
+    let mut ascenso = Competition::empty(ascenso_id);
+    ascenso.name = "Copa de Ascenso".into();
+    ascenso.short_name = "CAS".into();
+    ascenso.kind = CompetitionKind::Cup;
+    ascenso.country = "Argentina".into();
+    ascenso.teams = ascenso_teams;
+    ascenso.rules = CompetitionRules { substitutions: 5, bench_size: 9, ..CompetitionRules::cup() };
+    ascenso.format = CompetitionFormat {
+        legs: 1,
+        neutral_final: true,
+        ..Default::default()
+    };
+    ascenso.reputation = 45;
+    world.add_competition(ascenso);
+
+    // --- Torneos de selecciones (Mundial, Copa América y amistosos) ---
+    crate::international::build_international(&mut world);
+
     world
+}
+
+/// Agrega una división completa (equipos + jugadores) y devuelve sus ids.
+fn spawn_division(
+    world: &mut World,
+    rng: &mut Rng,
+    clubs: &[ClubSeed],
+    profile: &SquadProfile,
+) -> Vec<TeamId> {
+    let mut ids = Vec::with_capacity(clubs.len());
+    for (index, club) in clubs.iter().enumerate() {
+        let formation = VARIED_FORMATIONS[index % VARIED_FORMATIONS.len()];
+        let team_id = spawn_team(
+            world,
+            rng,
+            club,
+            index,
+            formation,
+            *profile,
+            None,
+        );
+        ids.push(team_id);
+    }
+    ids
+}
+
+/// Agrega las selecciones nacionales del ejemplo.
+fn spawn_selections(world: &mut World, rng: &mut Rng) -> Vec<TeamId> {
+    let mut ids = Vec::with_capacity(SELECTIONS.len());
+    for (index, selection) in SELECTIONS.iter().enumerate() {
+        let seed = ClubSeed {
+            name: selection.name,
+            short: selection.short,
+            city: selection.city,
+            country: selection.name,
+            strength: selection.strength,
+            primary: selection.primary,
+            secondary: selection.secondary,
+            stadium: selection.stadium,
+        };
+        let formation = VARIED_FORMATIONS[(index + 2) % VARIED_FORMATIONS.len()];
+        let team_id = spawn_team(
+            world,
+            rng,
+            &seed,
+            index,
+            formation,
+            SELECTION_PROFILE,
+            Some((INTL_FIRST_NAMES, INTL_LAST_NAMES)),
+        );
+        // La nacionalidad del plantel es la del país de la selección.
+        if let Some(team) = world.team(team_id) {
+            let squad = team.squad.clone();
+            for player in squad {
+                if let Some(player) = world.player_mut(player) {
+                    player.nationality = selection.name.to_string();
+                }
+            }
+        }
+        ids.push(team_id);
+    }
+    ids
+}
+
+/// Crea un equipo con táctica, colores y 18 jugadores generados.
+fn spawn_team(
+    world: &mut World,
+    rng: &mut Rng,
+    club: &ClubSeed,
+    index: usize,
+    formation_name: &str,
+    profile: SquadProfile,
+    names: Option<(&[&str], &[&str])>,
+) -> TeamId {
+    let team_id = world.create_team(club.name);
+    {
+        let team = world.team_mut(team_id).expect("equipo recién creado");
+        team.short_name = club.short.into();
+        team.code = club.short.chars().take(3).collect::<String>();
+        team.country = club.country.into();
+        team.city = club.city.into();
+        team.stadium = club.stadium.into();
+        team.colors = TeamColors {
+            primary: club.primary.into(),
+            secondary: club.secondary.into(),
+            goalkeeper: if (index % 2) == 0 { "#00AA00".into() } else { "#FF8800".into() },
+            text: "#FFFFFF".into(),
+        };
+        team.reputation = club.strength;
+        team.budget = profile.budget_base + club.strength as u32 * profile.budget_per_strength;
+        team.tactics = varied_tactics(rng, formation_name, index);
+    }
+
+    for (slot, position) in SQUAD_POSITIONS.iter().enumerate() {
+        let mut player = generate_player(rng, team_id, (*position, slot as u8 + 1), club.strength);
+        if let Some((first_names, last_names)) = names {
+            let first = first_names[rng.range_usize(0, first_names.len() - 1)];
+            let last = last_names[rng.range_usize(0, last_names.len() - 1)];
+            player.name = format!("{first} {last}");
+            player.shirt_name = last.to_uppercase();
+        }
+        shape_player(rng, &mut player, profile);
+        world.add_player(player);
+    }
+    team_id
+}
+
+/// Táctica variada pero determinista: cada equipo recibe un estilo propio.
+fn varied_tactics(rng: &mut Rng, formation_name: &str, index: usize) -> Tactics {
+    Tactics {
+        attacking: rng.range_u32(30, 80) as u8,
+        pressing: rng.range_u32(30, 80) as u8,
+        tempo: rng.range_u32(35, 85) as u8,
+        width: rng.range_u32(30, 85) as u8,
+        defensive_line: rng.range_u32(25, 75) as u8,
+        offside_trap: (index % 4) == 1,
+        formation: Formation::preset(formation_name).expect("formación válida"),
+    }
+}
+
+/// Ajusta un jugador recién generado al perfil de su categoría.
+fn shape_player(rng: &mut Rng, player: &mut Player, profile: SquadProfile) {
+    player.age = rng.range_u32(profile.age_min, profile.age_max) as u8;
+    player.attributes.adjust(profile.attribute_bias);
+    if profile.specialty_chance > 0.0 && rng.chance(profile.specialty_chance) {
+        match rng.range_u32(0, 3) {
+            // Velocista.
+            0 => {
+                player.attributes.pace = bump(player.attributes.pace, 6);
+                player.attributes.acceleration = bump(player.attributes.acceleration, 6);
+            }
+            // Definidor.
+            1 => {
+                player.attributes.shooting = bump(player.attributes.shooting, 6);
+                player.attributes.finishing = bump(player.attributes.finishing, 7);
+            }
+            // Cerebro.
+            2 => {
+                player.attributes.passing = bump(player.attributes.passing, 6);
+                player.attributes.vision = bump(player.attributes.vision, 7);
+            }
+            // Muro.
+            _ => {
+                player.attributes.defending = bump(player.attributes.defending, 6);
+                player.attributes.tackling = bump(player.attributes.tackling, 6);
+                player.attributes.physical = bump(player.attributes.physical, 4);
+            }
+        }
+    }
+}
+
+fn bump(value: u8, delta: i32) -> u8 {
+    (value as i32 + delta).clamp(1, 99) as u8
+}
+
+/// Agrega una liga con sus reglas y formato.
+#[allow(clippy::too_many_arguments)]
+fn add_league(
+    world: &mut World,
+    name: &str,
+    short_name: &str,
+    teams: &[TeamId],
+    level: u8,
+    reputation: u8,
+    rules: CompetitionRules,
+    legs: u8,
+) -> CompetitionId {
+    let id = world.alloc_competition_id();
+    let mut league = Competition::empty(id);
+    league.name = name.into();
+    league.short_name = short_name.into();
+    league.kind = CompetitionKind::League;
+    league.country = "Argentina".into();
+    league.teams = teams.to_vec();
+    league.rules = rules;
+    league.format = CompetitionFormat { legs, ..Default::default() };
+    league.level = level;
+    league.reputation = reputation;
+    world.add_competition(league);
+    id
 }
 
 fn generate_player(rng: &mut Rng, team: TeamId, (position, number): (Position, u8), strength: u8) -> Player {
@@ -208,16 +592,24 @@ fn generate_player(rng: &mut Rng, team: TeamId, (position, number): (Position, u
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeSet;
+
     use super::*;
+    use crate::international::national_teams;
 
     #[test]
     fn deterministic_sample() {
         let a = build_sample_world();
         let b = build_sample_world();
         assert_eq!(a.teams.len(), b.teams.len());
+        assert_eq!(a.competitions.len(), b.competitions.len());
         let pa: Vec<_> = a.players.values().map(|p| p.name.clone()).collect();
         let pb: Vec<_> = b.players.values().map(|p| p.name.clone()).collect();
         assert_eq!(pa, pb);
+        assert_eq!(
+            a.to_json().to_string_pretty(),
+            b.to_json().to_string_pretty()
+        );
     }
 
     #[test]
@@ -227,5 +619,94 @@ mod tests {
             .teams
             .values()
             .all(|t| t.squad.len() >= 11 && t.squad.len() == 18));
+    }
+
+    #[test]
+    fn founding_clubs_keep_their_ids_and_order() {
+        let world = build_sample_world();
+        let names: Vec<&str> = world
+            .teams
+            .values()
+            .take(CLUBS.len())
+            .map(|team| team.name.as_str())
+            .collect();
+        let expected: Vec<&str> = CLUBS.iter().map(|club| club.name).collect();
+        assert_eq!(names, expected);
+        for (index, club) in CLUBS.iter().enumerate() {
+            let team = world.team(TeamId(index as u32 + 1)).expect("club fundador");
+            assert_eq!(team.name, club.name);
+            assert_eq!(team.city, club.city);
+            assert_eq!(team.stadium, club.stadium);
+        }
+    }
+
+    #[test]
+    fn world_has_three_divisions_with_levels() {
+        let world = build_sample_world();
+        let mut levels: Vec<u8> = world
+            .competitions
+            .values()
+            .filter(|competition| competition.kind == CompetitionKind::League && competition.name.contains("División"))
+            .map(|competition| competition.level)
+            .collect();
+        levels.sort_unstable();
+        assert_eq!(levels, vec![3, 4]);
+        // Cada división tiene equipos y son disjuntas.
+        let segunda = world
+            .competitions
+            .values()
+            .find(|competition| competition.name == "Segunda División de Ejemplo")
+            .unwrap();
+        let tercera = world
+            .competitions
+            .values()
+            .find(|competition| competition.name == "Tercera División de Ejemplo")
+            .unwrap();
+        assert_eq!(segunda.teams.len(), SEGUNDA_CLUBS.len());
+        assert_eq!(tercera.teams.len(), TERCERA_CLUBS.len());
+        let segunda_set: BTreeSet<TeamId> = segunda.teams.iter().copied().collect();
+        assert!(tercera.teams.iter().all(|team| !segunda_set.contains(team)));
+        assert!(segunda.teams.iter().all(|team| world.team(*team).is_some()));
+    }
+
+    #[test]
+    fn national_teams_are_detected_with_own_squads() {
+        let world = build_sample_world();
+        let selections = national_teams(&world);
+        assert_eq!(selections.len(), SELECTIONS.len());
+        for selection in &selections {
+            let team = world.team(selection.team).unwrap();
+            assert_eq!(team.squad.len(), 18);
+            assert!(team
+                .squad
+                .iter()
+                .filter_map(|id| world.player(*id))
+                .all(|player| player.nationality == selection.country.name));
+        }
+        // El Mundial y la Copa América existen como competiciones.
+        assert!(world.competitions.values().any(|c| c.name == "Mundial"));
+        assert!(world.competitions.values().any(|c| c.name == "Copa América"));
+    }
+
+    #[test]
+    fn sample_has_variety_of_formations_ages_and_attributes() {
+        let world = build_sample_world();
+        let formations: BTreeSet<String> = world
+            .teams
+            .values()
+            .map(|team| team.tactics.formation.name.clone())
+            .collect();
+        assert!(formations.len() >= 6, "formaciones: {formations:?}");
+
+        let ages: BTreeSet<u8> = world.players.values().map(|player| player.age).collect();
+        assert!(ages.len() >= 10, "edades distintas: {}", ages.len());
+        assert!(ages.iter().min().copied().unwrap() >= 16);
+        assert!(ages.iter().max().copied().unwrap() <= 36);
+    }
+
+    #[test]
+    fn sample_world_is_valid() {
+        let world = build_sample_world();
+        assert!(world.validate().is_empty(), "{:?}", world.validate());
     }
 }

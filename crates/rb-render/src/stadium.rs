@@ -270,6 +270,78 @@ fn draw_sky_fallback(fb: &mut Framebuffer, style: &StadiumStyle) {
     }
 }
 
+/// Nubosidad tenue del cielo nocturno: bandas horizontales con alpha por fila
+/// más algunos jirones alargados. Todo sale de hashes estables, así el cielo es
+/// idéntico en cada cuadro y no cuesta memoria ni estado.
+fn draw_sky_clouds(fb: &mut Framebuffer, horizon: i32, style: &StadiumStyle) {
+    if horizon <= 6 {
+        return;
+    }
+    let w = fb.width() as i32;
+    let cloud = style.sky_horizon.lerp(Color::rgb(150, 164, 192), 0.55);
+    // Bandas: dos senos de frecuencia distinta modulan el brillo por fila.
+    for y in 0..horizon {
+        let t = y as f32 / horizon as f32;
+        let slow = ((t * 7.0 + 0.6).sin() * 0.5 + 0.5).powi(2);
+        let fast = ((t * 19.0 + 2.1).sin() * 0.5 + 0.5).powi(3);
+        let alpha = (slow * 0.55 + fast * 0.25) * (1.0 - t).powf(1.4) * 0.20;
+        if alpha < 0.004 {
+            continue;
+        }
+        fb.blend_rect(0, y, w, 1, cloud, alpha);
+    }
+    // Jirones: elipses anchas y chatas que rompen la regularidad de las bandas.
+    let blobs = 7;
+    for i in 0..blobs {
+        let cx = (hash_unit(style.seed, i, 1, 21) * w as f32) as i32;
+        let cy = (hash_unit(style.seed, i, 2, 22) * horizon as f32 * 0.6) as i32;
+        let rx = (w as f32 * (0.06 + 0.10 * hash_unit(style.seed, i, 3, 23))).max(4.0) as i32;
+        let ry =
+            ((horizon as f32 * 0.018) * (0.6 + hash_unit(style.seed, i, 4, 24))).max(1.0) as i32;
+        if cy + ry >= horizon {
+            continue;
+        }
+        let alpha = 0.03 + 0.05 * hash_unit(style.seed, i, 5, 25);
+        fb.blend_ellipse(cx, cy, rx, ry, cloud, alpha);
+    }
+}
+
+/// Luna tenue con halo sobre la tribuna: un ancla visual para el cielo.
+///
+/// Es puramente decorativa y determinista (posición por hash de la semilla),
+/// siempre por encima del horizonte.
+fn draw_sky_moon(fb: &mut Framebuffer, horizon: i32, style: &StadiumStyle) {
+    if horizon <= 24 {
+        return;
+    }
+    let w = fb.width() as i32;
+    let x = (w as f32 * (0.12 + 0.76 * hash_unit(style.seed, 7, 3, 41))) as i32;
+    let y = (horizon as f32 * (0.14 + 0.22 * hash_unit(style.seed, 8, 4, 42))) as i32;
+    let r = ((horizon as f32) * 0.022).round().max(2.0) as i32;
+    if y - r * 4 < 0 {
+        return;
+    }
+    // Halo: discos cada vez más grandes y tenues.
+    for (factor, alpha) in [(4.0f32, 0.02f32), (2.6, 0.035), (1.7, 0.05)] {
+        fb.blend_ellipse(
+            x,
+            y,
+            (r as f32 * factor) as i32,
+            (r as f32 * factor * 0.9) as i32,
+            Color::rgb(198, 210, 232),
+            alpha,
+        );
+    }
+    fb.fill_circle_aa(x, y, r, Color::rgb(238, 242, 248));
+    // Cráteres apenas insinuados, con la misma semilla.
+    for i in 0..3 {
+        let cx = x + ((hash_unit(style.seed, i, 6, 43) - 0.5) * r as f32 * 1.2) as i32;
+        let cy = y + ((hash_unit(style.seed, i, 7, 44) - 0.5) * r as f32 * 1.2) as i32;
+        let cr = (r / 3).max(1);
+        fb.blend_ellipse(cx, cy, cr, cr, Color::rgb(196, 202, 214), 0.35);
+    }
+}
+
 fn draw_stand_backdrop(fb: &mut Framebuffer, horizon: i32, cutoff: i32, style: &StadiumStyle) {
     let rows = cutoff - horizon;
     if rows <= 0 {
@@ -327,11 +399,11 @@ fn draw_stands(
         if let Some(poly) = project_quad_px(camera, quad, vp, max_y) {
             fb.fill_polygon(&poly, color);
             // Borde de la grada para que se lean los anillos.
-            fb.draw_line(
-                poly[0].0,
-                poly[0].1,
-                poly[1].0,
-                poly[1].1,
+            fb.draw_line_aa(
+                poly[0].0 as f32,
+                poly[0].1 as f32,
+                poly[1].0 as f32,
+                poly[1].1 as f32,
                 color.shade(1.35),
             );
             // Baranda iluminada sobre el borde delantero.
@@ -386,7 +458,7 @@ fn draw_crowd(
     // bandejas laterales no quedan vacías cuando la cámara se abre.
     let stand_span = STAND_X1 - STAND_X0;
     let seats = (stand_span / 1.4).round().max(1.0) as u32;
-    let rows = 4u32;
+    let rows = 6u32;
     let palette = style.crowd_colors.len();
     // La animación sale del tiempo y de hashes estables, sin RNG con estado:
     // el mismo tiempo siempre produce el mismo cuadro. El color cambia por
@@ -401,11 +473,17 @@ fn draw_crowd(
         let t = (row as f32 + 0.5) / rows as f32;
         let y = y0 + (y1 - y0) * t;
         let z = z0 + (z1 - z0) * t;
+        // Perspectiva aérea: las filas del fondo reciben menos luz.
+        let depth = 1.0 - 0.30 * t;
         for seat in 0..seats {
             if hash_unit(style.seed, tier * 131 + row, seat, 17) > density {
                 continue;
             }
             let x = STAND_X0 + (seat as f32 + 0.5) * stand_span / seats as f32;
+            // Pasillos: coinciden con las escaleras dibujadas sobre la grada.
+            if (x - (STAND_X0 + 6.0)).rem_euclid(12.0) < 1.0 {
+                continue;
+            }
             let Some(p) = camera.project_point(Vec3::new(x, y, z), vp) else {
                 continue;
             };
@@ -435,17 +513,32 @@ fn draw_crowd(
             } else {
                 random
             };
-            let color = style.crowd_colors[color_index].shade(0.78 + 0.5 * wave);
+            let color = style.crowd_colors[color_index].shade((0.78 + 0.5 * wave) * depth);
             fb.put_pixel(px, py, color);
-            // Con escala suficiente, la persona ocupa un par de píxeles.
-            if p.scale > 5.0 {
-                fb.put_pixel(px + 1, py, color.shade(0.8));
-                let top = if wave > 0.8 {
-                    color.shade(1.3)
+            // Con escala suficiente, la persona ocupa un par de píxeles: torso,
+            // cabeza y hombros. El brillo sube con la ola.
+            if p.scale > 4.5 {
+                let body = color.shade(0.82);
+                fb.put_pixel(px + 1, py, body);
+                let head = if wave > 0.8 {
+                    color.shade(1.35)
                 } else {
-                    color.shade(1.15)
+                    color.shade(1.18)
                 };
-                fb.put_pixel(px, py - 1, top);
+                fb.put_pixel(px, py - 1, head);
+                fb.put_pixel(px + 1, py - 1, head.shade(0.9));
+                if p.scale > 9.0 {
+                    fb.put_pixel(px - 1, py, body.shade(0.85));
+                    fb.put_pixel(px, py - 2, head.shade(1.1));
+                    // Banderitas y bufandas: manchas de color que rompen la
+                    // textura uniforme del público.
+                    if hash_unit(style.seed, tier, seat, row.wrapping_add(77)) > 0.972 {
+                        let flag = style.crowd_colors
+                            [hash_index(style.seed, seat, row, 8, palette)]
+                        .shade(1.2 + 0.2 * wave);
+                        fb.fill_rect(px - 1, py - 4, 2, 2, flag);
+                    }
+                }
             }
         }
     }
@@ -549,7 +642,13 @@ fn draw_upper_deck(
         ];
         if let Some(poly) = project_quad_px(camera, quad, vp, max_y) {
             fb.fill_polygon(&poly, color);
-            fb.draw_line(poly[0].0, poly[0].1, poly[1].0, poly[1].1, color.shade(1.4));
+            fb.draw_line_aa(
+                poly[0].0 as f32,
+                poly[0].1 as f32,
+                poly[1].0 as f32,
+                poly[1].1 as f32,
+                color.shade(1.4),
+            );
         }
         draw_crowd(
             fb,
@@ -602,11 +701,11 @@ fn draw_upper_deck(
             fb.fill_polygon(&strip, Color::rgb(10, 12, 18).shade(*shade));
         }
         // Filo iluminado del alero.
-        fb.draw_line(
-            poly[0].0,
-            poly[0].1,
-            poly[1].0,
-            poly[1].1,
+        fb.draw_line_aa(
+            poly[0].0 as f32,
+            poly[0].1 as f32,
+            poly[1].0 as f32,
+            poly[1].1 as f32,
             Color::rgb(96, 106, 128),
         );
     }
@@ -738,11 +837,11 @@ fn draw_banners(
             fb.fill_polygon(&sp, secondary);
         }
         // Borde inferior colgante.
-        fb.draw_line(
-            poly[0].0,
-            poly[0].1,
-            poly[1].0,
-            poly[1].1,
+        fb.draw_line_aa(
+            poly[0].0 as f32,
+            poly[0].1 as f32,
+            poly[1].0 as f32,
+            poly[1].1 as f32,
             primary.shade(0.6),
         );
     }
@@ -962,7 +1061,9 @@ pub fn draw_stadium_at(
         return;
     };
     draw_sky(fb, horizon, style);
+    draw_sky_clouds(fb, horizon, style);
     draw_sky_stars(fb, horizon, style);
+    draw_sky_moon(fb, horizon, style);
     draw_stand_backdrop(fb, horizon, cutoff, style);
     draw_upper_deck(fb, camera, vp, cutoff, style, time_seconds);
     draw_stands(fb, camera, vp, cutoff, style, time_seconds);
