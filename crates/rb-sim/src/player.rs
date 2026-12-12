@@ -27,6 +27,8 @@ pub struct MatchPlayer {
     pub formation_slot: usize,
     pub action_cooldown: f32,
     pub tackle_cooldown: f32,
+    /// Espera de reacción de la IA: hasta que llega a 0 no re-evalúa su objetivo.
+    pub decision_timer: f32,
     pub yellow_cards: u8,
     pub minutes_played: f32,
     pub touches: u32,
@@ -77,6 +79,7 @@ impl MatchPlayer {
             formation_slot,
             action_cooldown: 0.0,
             tackle_cooldown: 0.0,
+            decision_timer: 0.0,
             yellow_cards: 0,
             minutes_played: 0.0,
             touches: 0,

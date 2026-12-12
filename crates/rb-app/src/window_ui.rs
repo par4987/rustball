@@ -554,12 +554,36 @@ pub fn snapshot(world: World, dir: &str) -> io::Result<()> {
                 Color::rgb(255, 136, 0),
                 CameraMode::Broadcast,
                 world.settings.camera_height,
+                engine.ball.pos,
                 ControlProfile::default(),
                 elapsed as f32 * 0.6,
                 &[],
                 None,
             );
             write_bmp(&match_fb, &format!("{dir}/{name}.bmp"))?;
+        }
+
+        // Un mismo momento del partido visto con cada cámara, para comparar
+        // encuadres (jugadores en pantalla, horizonte, cancha visible).
+        for mode in CameraMode::ALL {
+            render_match(
+                &mut match_fb,
+                &engine,
+                &engine.teams[0].name,
+                &engine.teams[1].name,
+                Color::rgb(200, 48, 48),
+                Color::rgb(48, 96, 200),
+                Color::rgb(0, 170, 0),
+                Color::rgb(255, 136, 0),
+                mode,
+                world.settings.camera_height,
+                engine.ball.pos,
+                ControlProfile::default(),
+                elapsed as f32 * 0.6,
+                &[],
+                None,
+            );
+            write_bmp(&match_fb, &format!("{dir}/camera_{}.bmp", mode.slug()))?;
         }
 
         // Secuencia animada corta para la demo (el GIF se arma fuera del juego).
@@ -580,6 +604,7 @@ pub fn snapshot(world: World, dir: &str) -> io::Result<()> {
                 Color::rgb(255, 136, 0),
                 CameraMode::Broadcast,
                 world.settings.camera_height,
+                engine.ball.pos,
                 ControlProfile::default(),
                 frame as f32 * 0.12,
                 &[],
@@ -704,6 +729,7 @@ pub fn snapshot(world: World, dir: &str) -> io::Result<()> {
                 Color::rgb(255, 136, 0),
                 CameraMode::Broadcast,
                 world.settings.camera_height,
+                set_piece_engine.ball.pos,
                 ControlProfile::default(),
                 0.0,
                 &[],
@@ -714,10 +740,10 @@ pub fn snapshot(world: World, dir: &str) -> io::Result<()> {
         // Jugadores 3D sobre la cancha (QA del rasterizador).
         let mut players3d = Framebuffer::new(1280, 720);
         let mut depth3d = rb_render::DepthBuffer::new(1280, 720);
-        let camera3d = rb_render::Camera::new(
-            rb_render::Vec3::new(52.5, -24.0, 13.0),
-            rb_render::Vec3::new(52.5, 34.0, 0.0),
-            42f32.to_radians(),
+        let camera3d = match_camera(
+            CameraMode::Close,
+            Vec2::new(PITCH_LENGTH * 0.5, PITCH_WIDTH * 0.5),
+            world.settings.camera_height,
         );
         rb_render::draw_match_view_at(&mut players3d, &camera3d, &StadiumStyle::default(), 0.0);
         let poses3d = [
@@ -1382,6 +1408,8 @@ fn play_match(
     } else {
         CameraMode::Broadcast
     };
+    // Foco suavizado de la cámara; arranca en el balón.
+    let mut camera_rig = CameraRig::new(engine.ball.pos);
     let mut last = Instant::now();
     let mut shoot_hold = 0.0f32;
     let mut shoot_hold2 = 0.0f32;
@@ -1968,6 +1996,19 @@ fn play_match(
         }
         audio.update();
 
+        // Foco de cámara suavizado: persigue al balón (o al jugador
+        // controlado) sin saltos entre fotogramas.
+        let controlled = engine.human_team().and_then(|team| {
+            engine
+                .controlled_index()
+                .map(|index| engine.teams[team].players[index].pos)
+        });
+        camera_rig.update(
+            camera_focus(camera_mode, engine.ball.pos, controlled),
+            frame_dt,
+        );
+        let view_focus = camera_rig.focus;
+
         // Mallas 3D del partido para el pipeline GPU (si la ventana la usa).
         let mut gpu_meshes: Vec<rb_render::gpu::GpuVertex> = Vec::new();
         let collect_gpu = window.gpu_active();
@@ -2027,6 +2068,7 @@ fn play_match(
                 away_gk,
                 camera_mode,
                 world.settings.camera_height,
+                view_focus,
                 profile,
                 visual_time,
                 &trail,
@@ -2038,17 +2080,7 @@ fn play_match(
             );
             // Polvo de las barridas encima de la cancha.
             if !dust.is_empty() {
-                let controlled = engine.human_team().and_then(|team| {
-                    engine
-                        .controlled_index()
-                        .map(|index| engine.teams[team].players[index].pos)
-                });
-                let camera = match_camera(
-                    camera_mode,
-                    engine.ball.pos,
-                    controlled,
-                    world.settings.camera_height,
-                );
+                let camera = match_camera(camera_mode, view_focus, world.settings.camera_height);
                 for (origin, direction, age) in &dust {
                     let amount = (1.0 - age / 0.6).clamp(0.0, 1.0);
                     rb_render::draw_grass_dust(
@@ -2059,17 +2091,7 @@ fn play_match(
         }
 
         if let Some((kind, age)) = card_overlay {
-            let controlled = engine.human_team().and_then(|team| {
-                engine
-                    .controlled_index()
-                    .map(|index| engine.teams[team].players[index].pos)
-            });
-            let camera = match_camera(
-                camera_mode,
-                engine.ball.pos,
-                controlled,
-                world.settings.camera_height,
-            );
+            let camera = match_camera(camera_mode, view_focus, world.settings.camera_height);
             let progress = (age / 1.5).clamp(0.0, 1.0);
             let color = if kind == 0 {
                 Color::rgb(250, 210, 40)
@@ -2280,7 +2302,7 @@ fn render_replay(
     time: f32,
 ) {
     fb.clear(Color::rgb(18, 70, 34));
-    let camera = match_camera(camera_mode, frame.ball, None, camera_height);
+    let camera = match_camera(camera_mode, frame.ball, camera_height);
     draw_match_view_at(fb, &camera, &StadiumStyle::default(), time);
 
     let sprites: Vec<PlayerSprite> = frame
@@ -2772,25 +2794,21 @@ fn render_match(
     away_gk: Color,
     camera_mode: CameraMode,
     camera_height: f32,
+    view_focus: Vec2,
     profile: ControlProfile,
     time: f32,
     trail: &[Vec2],
     mut gpu_meshes: Option<&mut Vec<rb_render::gpu::GpuVertex>>,
 ) {
     fb.clear(Color::rgb(18, 70, 34));
-    let controlled = engine.human_team().and_then(|team| {
-        engine
-            .controlled_index()
-            .map(|index| engine.teams[team].players[index].pos)
-    });
     // En pelota parada, encuadre dedicado (se mezcla con la cámara normal).
     let camera = match engine.set_piece_kind() {
         Some(kind) => {
-            let base = match_camera(camera_mode, engine.ball.pos, controlled, camera_height);
+            let base = match_camera(camera_mode, view_focus, camera_height);
             let close = Camera::set_piece(engine.ball.pos, set_piece_kind(kind));
             base.lerp(&close, 0.85)
         }
-        None => match_camera(camera_mode, engine.ball.pos, controlled, camera_height),
+        None => match_camera(camera_mode, view_focus, camera_height),
     };
     let weather = engine.weather();
     draw_match_view_full(
@@ -3601,10 +3619,13 @@ fn render_training(
     } else {
         engine.ball.pos
     };
+    // Mismo encuadre bajo y cercano que el partido, acotado a la cancha.
+    let fx = focus.x.clamp(0.0, PITCH_LENGTH);
+    let fy = focus.y.clamp(-2.0, PITCH_WIDTH + 2.0);
     let camera = Camera::new(
-        rb_render::Vec3::new(focus.x.clamp(20.0, 85.0), -20.0, 11.0),
-        rb_render::Vec3::new(focus.x.clamp(20.0, 85.0), focus.y.max(15.0), 0.0),
-        48f32.to_radians(),
+        rb_render::Vec3::new(fx, -9.0, 7.0),
+        rb_render::Vec3::new(fx, fy, 0.0),
+        34f32.to_radians(),
     );
     draw_match_view(fb, &camera, &StadiumStyle::default());
 
@@ -3765,9 +3786,14 @@ fn render_training(
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum CameraMode {
+    /// Plano general de transmisión, bajo y cercano al césped.
     Broadcast,
+    /// Plano cerrado, pegado a la línea de banda.
     Close,
+    /// Sigue al jugador controlado.
     FollowPlayer,
+    /// Plano ancho que acompaña al balón con seguimiento suave.
+    Dynamic,
 }
 
 impl CameraMode {
@@ -3775,7 +3801,8 @@ impl CameraMode {
         match self {
             CameraMode::Broadcast => CameraMode::Close,
             CameraMode::Close => CameraMode::FollowPlayer,
-            CameraMode::FollowPlayer => CameraMode::Broadcast,
+            CameraMode::FollowPlayer => CameraMode::Dynamic,
+            CameraMode::Dynamic => CameraMode::Broadcast,
         }
     }
 
@@ -3784,7 +3811,114 @@ impl CameraMode {
             CameraMode::Broadcast => "Transmisión",
             CameraMode::Close => "Cercana",
             CameraMode::FollowPlayer => "Seguir jugador",
+            CameraMode::Dynamic => "Dinámica",
         }
+    }
+
+    /// Nombre estable en ASCII (para archivos de captura y tests).
+    fn slug(self) -> &'static str {
+        match self {
+            CameraMode::Broadcast => "broadcast",
+            CameraMode::Close => "close",
+            CameraMode::FollowPlayer => "follow",
+            CameraMode::Dynamic => "dynamic",
+        }
+    }
+
+    /// Todas las cámaras del partido, en el orden del ciclo de la tecla `C`.
+    const ALL: [CameraMode; 4] = [
+        CameraMode::Broadcast,
+        CameraMode::Close,
+        CameraMode::FollowPlayer,
+        CameraMode::Dynamic,
+    ];
+}
+
+/// Altura del ojo de cámara en metros para el ajuste del editor.
+///
+/// El ajuste (6..30, por defecto 20) se comprime a un rango bajo (5..10 m):
+/// todas las cámaras del partido quedan a ras del césped, como en PES.
+fn camera_height_meters(camera_height: f32) -> f32 {
+    (5.0 + (camera_height.clamp(6.0, 30.0) - 10.0) * 0.25).clamp(5.0, 11.0)
+}
+
+/// Foco al que apunta cada cámara antes del suavizado.
+fn camera_focus(mode: CameraMode, ball: Vec2, controlled: Option<Vec2>) -> Vec2 {
+    match mode {
+        CameraMode::FollowPlayer => controlled.unwrap_or(ball),
+        _ => ball,
+    }
+}
+
+/// Acota un punto al rectángulo de la cancha.
+fn clamp_to_pitch(point: Vec2) -> Vec2 {
+    Vec2::new(
+        point.x.clamp(0.0, PITCH_LENGTH),
+        point.y.clamp(0.0, PITCH_WIDTH),
+    )
+}
+
+/// Seguimiento suave del foco de cámara entre fotogramas.
+///
+/// El foco persigue al objetivo con amortiguación exponencial: los cambios
+/// bruscos (saques, reinicios, cambios de jugador) se suavizan y el plano se
+/// siente continuo, sin saltos.
+#[derive(Debug, Clone, Copy)]
+struct CameraRig {
+    focus: Vec2,
+}
+
+impl CameraRig {
+    /// Tiempo característico de respuesta, en segundos.
+    const RESPONSE: f32 = 0.12;
+
+    fn new(focus: Vec2) -> Self {
+        Self {
+            focus: clamp_to_pitch(focus),
+        }
+    }
+
+    /// Acerca el foco al objetivo `dt` segundos después del paso anterior.
+    fn update(&mut self, target: Vec2, dt: f32) {
+        let target = clamp_to_pitch(target);
+        let t = 1.0 - (-dt.max(0.0) / Self::RESPONSE).exp();
+        self.focus = self.focus.lerp(target, t);
+    }
+}
+
+/// Cámara del partido: arma la vista según el modo con el foco ya suavizado.
+///
+/// El foco se acota a la cancha (con un margen mínimo) y el objetivo es el
+/// propio foco, así el balón queda siempre dentro del cuadro.
+fn match_camera(mode: CameraMode, focus: Vec2, camera_height: f32) -> Camera {
+    let fx = focus.x.clamp(0.0, PITCH_LENGTH);
+    let fy = focus.y.clamp(-2.0, PITCH_WIDTH + 2.0);
+    let height = camera_height_meters(camera_height);
+    // Desplazamiento lateral: la cámara acompaña al balón hacia su banda sin
+    // meterse en la cancha.
+    let lateral = (fy - PITCH_WIDTH * 0.5) * 0.35;
+    let target = rb_render::Vec3::new(fx, fy, 0.0);
+    match mode {
+        CameraMode::Broadcast => Camera::new(
+            rb_render::Vec3::new(fx, -11.0, height),
+            target,
+            32f32.to_radians(),
+        ),
+        CameraMode::Close => Camera::new(
+            rb_render::Vec3::new(fx, -6.0, height * 0.70),
+            target,
+            28f32.to_radians(),
+        ),
+        CameraMode::FollowPlayer => Camera::new(
+            rb_render::Vec3::new(fx, -8.0, height * 0.80),
+            target,
+            30f32.to_radians(),
+        ),
+        CameraMode::Dynamic => Camera::new(
+            rb_render::Vec3::new(fx, (-12.0 + lateral).clamp(-19.0, -4.0), height * 0.85),
+            target,
+            36f32.to_radians(),
+        ),
     }
 }
 
@@ -3824,39 +3958,6 @@ fn set_piece_kind(kind: rb_sim::RestartKind) -> rb_render::SetPieceKind {
         RestartKind::GoalKick => rb_render::SetPieceKind::GoalKick,
         RestartKind::FreeKick => rb_render::SetPieceKind::FreeKick,
         RestartKind::Penalty => rb_render::SetPieceKind::Penalty,
-    }
-}
-
-fn match_camera(
-    mode: CameraMode,
-    ball: Vec2,
-    controlled: Option<Vec2>,
-    camera_height: f32,
-) -> Camera {
-    let focus = match mode {
-        CameraMode::FollowPlayer => controlled.unwrap_or(ball),
-        _ => ball,
-    };
-    let fx = focus.x.clamp(20.0, 85.0);
-    let fy = focus.y.max(18.0);
-    // 20 (valor por defecto del editor) equivale a la altura clásica de 13 m.
-    let height = (8.0 + (camera_height.clamp(6.0, 30.0) - 10.0) * 0.5).clamp(8.0, 24.0);
-    match mode {
-        CameraMode::Broadcast => Camera::new(
-            rb_render::Vec3::new(fx, -24.0, height),
-            rb_render::Vec3::new(fx, fy, 0.0),
-            42f32.to_radians(),
-        ),
-        CameraMode::Close => Camera::new(
-            rb_render::Vec3::new(fx, -14.0, height * 0.62),
-            rb_render::Vec3::new(fx, fy, 0.0),
-            52f32.to_radians(),
-        ),
-        CameraMode::FollowPlayer => Camera::new(
-            rb_render::Vec3::new(fx, -20.0, height * 0.85),
-            rb_render::Vec3::new(fx, fy, 0.0),
-            46f32.to_radians(),
-        ),
     }
 }
 
@@ -4658,6 +4759,9 @@ fn key_char(key: Key, shift: bool) -> Option<char> {
 mod tests {
     use super::*;
 
+    /// Resolución de referencia para los tests de proyección de cámara.
+    const VIEWPORT: (u32, u32) = (1280, 720);
+
     #[test]
     fn key_to_char_maps_letters_and_symbols() {
         assert_eq!(key_char(Key::A, false), Some('a'));
@@ -4890,27 +4994,150 @@ mod tests {
     }
 
     #[test]
-    fn camera_modes_cycle_and_project() {
-        assert_eq!(CameraMode::Broadcast.next(), CameraMode::Close);
-        assert_eq!(CameraMode::Close.next(), CameraMode::FollowPlayer);
-        assert_eq!(CameraMode::FollowPlayer.next(), CameraMode::Broadcast);
-        let ball = Vec2::new(52.5, 34.0);
-        let a = match_camera(CameraMode::Broadcast, ball, None, 20.0);
-        let b = match_camera(CameraMode::Close, ball, None, 20.0);
-        let c = match_camera(
-            CameraMode::FollowPlayer,
-            ball,
-            Some(Vec2::new(80.0, 20.0)),
-            20.0,
-        );
-        assert_ne!(a, b);
-        assert_ne!(a, c);
-        // Más altura de cámara cambia la vista.
-        assert_ne!(a, match_camera(CameraMode::Broadcast, ball, None, 30.0));
-        // Todos proyectan el centro de la cancha.
-        for camera in [a, b] {
-            assert!(camera.project(ball, (1280, 720)).is_some());
+    fn camera_modes_cycle_through_all_views() {
+        let mut mode = CameraMode::Broadcast;
+        let mut seen = Vec::new();
+        for _ in 0..CameraMode::ALL.len() {
+            seen.push(mode);
+            mode = mode.next();
         }
+        assert_eq!(seen, CameraMode::ALL);
+        assert_eq!(mode, CameraMode::Broadcast);
+        // Etiquetas y slugs distintos para cada cámara.
+        let mut labels: Vec<&str> = CameraMode::ALL.iter().map(|m| m.label()).collect();
+        labels.sort_unstable();
+        labels.dedup();
+        assert_eq!(labels.len(), CameraMode::ALL.len());
+        let mut slugs: Vec<&str> = CameraMode::ALL.iter().map(|m| m.slug()).collect();
+        slugs.sort_unstable();
+        slugs.dedup();
+        assert_eq!(slugs.len(), CameraMode::ALL.len());
+    }
+
+    /// Alto aparente de un jugador de 1.8 m en el punto `at`, como fracción de
+    /// la pantalla: mide qué tan grande se ve la acción.
+    fn player_fraction(camera: &Camera, at: Vec2) -> f32 {
+        let projected = camera
+            .project(at, VIEWPORT)
+            .unwrap_or_else(|| panic!("el jugador en {at:?} debe estar en pantalla"));
+        1.8 * projected.scale / VIEWPORT.1 as f32
+    }
+
+    #[test]
+    fn cameras_show_players_at_pes_scale() {
+        let center = Vec2::new(PITCH_LENGTH * 0.5, PITCH_WIDTH * 0.5);
+        for mode in CameraMode::ALL {
+            let camera = match_camera(mode, center, 20.0);
+            let fraction = player_fraction(&camera, center);
+            // Un jugador en el centro ocupa entre 5% y 12% del alto de la
+            // pantalla: se lee la equipación sin que tape la cancha.
+            assert!(
+                (0.05..=0.12).contains(&fraction),
+                "{mode:?}: fracción de pantalla {fraction:.3}"
+            );
+            // El foco queda proyectado en el centro del cuadro.
+            let projected = camera.project(center, VIEWPORT).unwrap();
+            assert!((projected.x - VIEWPORT.0 as f32 * 0.5).abs() < 1.0);
+            assert!((projected.y - VIEWPORT.1 as f32 * 0.5).abs() < 1.0);
+        }
+        // La cámara cercana agranda al jugador respecto de la de transmisión,
+        // y la de transmisión respecto de la dinámica (más ancha).
+        let close = player_fraction(&match_camera(CameraMode::Close, center, 20.0), center);
+        let broadcast =
+            player_fraction(&match_camera(CameraMode::Broadcast, center, 20.0), center);
+        let dynamic = player_fraction(&match_camera(CameraMode::Dynamic, center, 20.0), center);
+        assert!(close > broadcast, "cercana {close} vs transmisión {broadcast}");
+        assert!(broadcast > dynamic, "transmisión {broadcast} vs dinámica {dynamic}");
+    }
+
+    #[test]
+    fn every_camera_keeps_the_ball_on_screen() {
+        for mode in CameraMode::ALL {
+            for x in [0.0, 20.0, 52.5, 85.0, 105.0] {
+                for y in [0.0, 17.0, 34.0, 51.0, 68.0] {
+                    let focus = Vec2::new(x, y);
+                    let camera = match_camera(mode, focus, 20.0);
+                    let projected = camera
+                        .project(focus, VIEWPORT)
+                        .unwrap_or_else(|| panic!("{mode:?} pierde el balón en {focus:?}"));
+                    assert!(
+                        projected.x >= 0.0
+                            && projected.x <= VIEWPORT.0 as f32
+                            && projected.y >= 0.0
+                            && projected.y <= VIEWPORT.1 as f32,
+                        "{mode:?} deja el balón fuera en {focus:?}: {projected:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn every_camera_frames_the_goal_in_the_attacking_third() {
+        for mode in CameraMode::ALL {
+            for (focus_x, goal_x) in [
+                (5.0, 0.0),
+                (12.0, 0.0),
+                (93.0, PITCH_LENGTH),
+                (100.0, PITCH_LENGTH),
+            ] {
+                let camera = match_camera(mode, Vec2::new(focus_x, 34.0), 20.0);
+                // Boca del arco: postes en el césped y esquinas del travesaño.
+                let mouth = [
+                    rb_render::Vec3::new(goal_x, 34.0 - 3.66, 0.0),
+                    rb_render::Vec3::new(goal_x, 34.0 + 3.66, 0.0),
+                    rb_render::Vec3::new(goal_x, 34.0 - 3.66, 2.44),
+                    rb_render::Vec3::new(goal_x, 34.0 + 3.66, 2.44),
+                    rb_render::Vec3::new(goal_x, 34.0, 0.0),
+                ];
+                for point in mouth {
+                    let projected = camera.project_point(point, VIEWPORT).unwrap_or_else(|| {
+                        panic!("{mode:?} no ve el arco en x={goal_x}: {point:?}")
+                    });
+                    assert!(
+                        projected.x >= 0.0
+                            && projected.x <= VIEWPORT.0 as f32
+                            && projected.y >= 0.0
+                            && projected.y <= VIEWPORT.1 as f32,
+                        "{mode:?} deja el arco fuera en x={goal_x}: {projected:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn camera_height_setting_is_monotonic_and_bounded() {
+        let low = camera_height_meters(6.0);
+        let default = camera_height_meters(20.0);
+        let high = camera_height_meters(30.0);
+        assert_eq!(low, 5.0);
+        assert!(default > low && high > default);
+        assert_eq!(high, 10.0);
+        // Valores fuera de rango no rompen la cámara.
+        assert_eq!(camera_height_meters(-100.0), low);
+        assert_eq!(camera_height_meters(1_000.0), high);
+    }
+
+    #[test]
+    fn camera_rig_smooths_towards_target() {
+        let start = Vec2::new(52.5, 34.0);
+        let goal = Vec2::new(92.5, 34.0);
+        let mut rig = CameraRig::new(start);
+        rig.update(goal, 1.0 / 60.0);
+        // Avanza hacia el objetivo pero sin saltar de golpe.
+        assert!(rig.focus.x > start.x && rig.focus.x < goal.x);
+        for _ in 0..600 {
+            rig.update(goal, 1.0 / 60.0);
+        }
+        assert!((rig.focus.x - goal.x).abs() < 0.1, "{:?}", rig.focus);
+        // Un dt enorme no se pasa del objetivo ni sale de la cancha.
+        rig.update(Vec2::new(-500.0, 500.0), 10.0);
+        assert!(rig.focus.x >= 0.0 && rig.focus.x <= PITCH_LENGTH);
+        assert!(rig.focus.y >= 0.0 && rig.focus.y <= PITCH_WIDTH);
+        // Un foco inicial fuera de la cancha se acota.
+        let clamped = CameraRig::new(Vec2::new(-20.0, 200.0));
+        assert_eq!(clamped.focus, Vec2::new(0.0, PITCH_WIDTH));
     }
 
     #[test]
