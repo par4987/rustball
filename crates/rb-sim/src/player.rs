@@ -54,6 +54,11 @@ pub struct MatchPlayer {
     pub sprint: bool,
     /// Segundos restantes de desmarque después de un pase.
     pub run_timer: f32,
+    /// Ventana de arranque al espacio (0..): el delantero rompe la línea.
+    pub break_timer: f32,
+    /// Adelantamiento de la corrida respecto de la línea de offside (m):
+    /// positivo es pasarse (riesgo de offside), negativo esperar atrás.
+    pub break_line: f32,
     /// Animación de remate en curso (0..0.3 s).
     pub kick_timer: f32,
     /// Impulso de gambeta en curso (0..0.5 s).
@@ -108,6 +113,8 @@ impl MatchPlayer {
             touches: 0,
             sprint: false,
             run_timer: 0.0,
+            break_timer: 0.0,
+            break_line: 0.0,
             kick_timer: 0.0,
             burst_timer: 0.0,
             jump_timer: 0.0,

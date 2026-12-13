@@ -12,6 +12,7 @@ pub mod geometry;
 pub mod input;
 pub mod player;
 pub mod quick;
+pub mod rules;
 pub mod training;
 
 pub use ball::*;
