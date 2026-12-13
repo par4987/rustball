@@ -220,6 +220,38 @@ struct SetPieceState {
     aim: Vec2,
 }
 
+/// Vida máxima (en segundos de juego) de una jugada de offside sin que nadie
+/// toque el balón: pasado ese tiempo no tiene sentido cobrar nada.
+const OFFSIDE_PHASE_SECONDS: f32 = 8.0;
+
+/// Ventana de la ley de la ventaja (segundos reales): si el agredido sigue
+/// jugando, la falta se perdona; si pierde la pelota, se vuelve al tiro libre.
+const ADVANTAGE_SECONDS: f32 = 3.0;
+
+/// Ley de la ventaja en curso: se puede volver a la falta si no se concreta.
+#[derive(Debug, Clone)]
+struct Advantage {
+    /// Equipo agredido (el que sacaría el tiro libre).
+    team: usize,
+    /// Lugar de la falta.
+    spot: Vec2,
+    /// Segundos reales restantes para decidir.
+    timer: f32,
+}
+
+/// Foto del ataque en el instante del toque de un compañero, para juzgar el
+/// offside más tarde: la posición se mide al momento del pase, no cuando llega
+/// el balón.
+#[derive(Debug, Clone)]
+struct OffsidePending {
+    /// Equipo atacante que tocó el balón.
+    team: usize,
+    /// Instante de juego del toque (para caducar la jugada).
+    at: f32,
+    /// Jugadores de ese equipo en posición adelantada en ese instante.
+    players: Vec<usize>,
+}
+
 pub struct MatchEngine {
     pub config: MatchConfig,
     weather: Weather,
@@ -241,7 +273,12 @@ pub struct MatchEngine {
     half_time_timer: f32,
     extra_break_timer: f32,
     sub_check_timer: f32,
-    offside_pending: Option<(usize, usize)>,
+    offside_pending: Option<OffsidePending>,
+    /// El próximo toque es un reinicio exento de offside (saque de arco,
+    /// lateral o córner). Se consume en [`MatchEngine::kick_ball`].
+    offside_exempt_kick: bool,
+    /// Ventaja en curso: si no se concreta, se vuelve al tiro libre.
+    advantage: Option<Advantage>,
     shootout: Option<Shootout>,
     humans: [Option<HumanControl>; 2],
     pending_inputs: [PlayerInput; 2],
@@ -293,6 +330,8 @@ impl MatchEngine {
             extra_break_timer: 0.0,
             sub_check_timer: 20.0,
             offside_pending: None,
+            offside_exempt_kick: false,
+            advantage: None,
             shootout: None,
             humans: [None, None],
             pending_inputs: [PlayerInput::default(), PlayerInput::default()],
@@ -974,6 +1013,8 @@ impl MatchEngine {
             | MatchPhase::Restart { .. }
             | MatchPhase::Penalty { .. } => {
                 self.restart_timer -= game_dt;
+                // El árbitro también se reubica para el reinicio.
+                self.update_referee(dt);
                 self.move_players(dt, game_dt);
                 if self.restart_timer <= 0.0 {
                     self.execute_restart();
@@ -994,6 +1035,7 @@ impl MatchEngine {
             self.ball.step(dt, &physics);
         }
         self.update_possession();
+        self.update_advantage(dt);
         // Primero las reglas del balón: si ya cruzó la línea es gol o salida y el
         // arquero no puede embolsarlo después. Su atajada se evalúa antes de la
         // línea, en check_goalkeeper_save.
@@ -1020,6 +1062,7 @@ impl MatchEngine {
         self.ball.vertical_velocity = 0.0;
         self.ball.owner = None;
         self.offside_pending = None;
+        self.advantage = None;
         self.restart_kind = kind;
         self.restart_team = team.min(1);
         self.restart_spot = spot;
@@ -1045,6 +1088,7 @@ impl MatchEngine {
         if kind == RestartKind::Penalty {
             self.setup_penalty(team);
         }
+        self.enforce_restart_distance(kind, team);
     }
 
     fn setup_kickoff(&mut self, kicking: usize) {
@@ -1078,10 +1122,97 @@ impl MatchEngine {
             }
         }
         // Un delantero del equipo que saca, cerca de la pelota.
-        if let Some(i) = self.pick_player(kicking, |p| !p.is_goalkeeper()) {
+        let taker = self.pick_player(kicking, |p| !p.is_goalkeeper());
+        if let Some(i) = taker {
             self.teams[kicking].players[i].pos =
                 geometry::CENTER - Vec2::new(self.teams[kicking].attacking_dir * 0.6, 0.0);
             self.teams[kicking].players[i].target = self.teams[kicking].players[i].pos;
+        }
+        // Ley 8: salvo el que saca, nadie puede estar dentro del círculo
+        // central (9.15 m del balón) ni cruzado de mitad al saque inicial.
+        for t in 0..2 {
+            let dir = self.teams[t].attacking_dir;
+            let count = self.teams[t].players.len();
+            for i in 0..count {
+                if t == kicking && taker == Some(i) {
+                    continue;
+                }
+                let p = &mut self.teams[t].players[i];
+                if !p.on_pitch || p.sent_off {
+                    continue;
+                }
+                let delta = p.pos - geometry::CENTER;
+                if delta.length() < geometry::CENTER_CIRCLE_RADIUS {
+                    let away = delta.normalized_or(Vec2::new(-dir, 0.0));
+                    p.pos = geometry::CENTER + away * (geometry::CENTER_CIRCLE_RADIUS + 0.2);
+                }
+                // Cada equipo en su propia mitad.
+                if dir > 0.0 {
+                    p.pos.x = p.pos.x.min(geometry::CENTER.x - 0.5);
+                } else {
+                    p.pos.x = p.pos.x.max(geometry::CENTER.x + 0.5);
+                }
+                p.pos = geometry::clamp_to_pitch(p.pos);
+                p.target = p.pos;
+            }
+        }
+    }
+
+    /// Corre a un jugador hasta que esté a `min` metros de `spot` sin salirse
+    /// de la cancha: si el borde lo devuelve, lo empuja hacia adentro.
+    fn push_to_distance(pos: Vec2, spot: Vec2, min: f32, fallback: Vec2) -> Vec2 {
+        let delta = pos - spot;
+        if delta.length() >= min {
+            return pos;
+        }
+        let away = delta.normalized_or(fallback);
+        let pushed = geometry::clamp_to_pitch(spot + away * min);
+        if pushed.distance(spot) >= min - 0.01 {
+            return pushed;
+        }
+        let inward = (geometry::CENTER - spot).normalized_or(Vec2::X);
+        geometry::clamp_to_pitch(spot + inward * min)
+    }
+
+    /// Distancias mínimas que deben respetar los rivales en cada reinicio
+    /// (Leyes 13 a 17). No mueve al ejecutor ni a sus compañeros.
+    fn enforce_restart_distance(&mut self, kind: RestartKind, team: usize) {
+        let spot = self.ball.pos;
+        let rival = 1 - team;
+        let fallback = Vec2::new(-self.teams[rival].attacking_dir, 0.0);
+        let min_distance = match kind {
+            RestartKind::FreeKick | RestartKind::Corner => Some(geometry::CENTER_CIRCLE_RADIUS + 0.3),
+            RestartKind::ThrowIn => Some(2.2),
+            _ => None,
+        };
+        if let Some(min) = min_distance {
+            for i in 0..self.teams[rival].players.len() {
+                let p = &mut self.teams[rival].players[i];
+                if !p.on_pitch || p.sent_off {
+                    continue;
+                }
+                p.pos = MatchEngine::push_to_distance(p.pos, spot, min, fallback);
+                p.target = p.pos;
+            }
+        }
+        if kind == RestartKind::GoalKick {
+            let side = self.defending_goal_side(team);
+            for i in 0..self.teams[rival].players.len() {
+                let p = &mut self.teams[rival].players[i];
+                if !p.on_pitch || p.sent_off {
+                    continue;
+                }
+                if geometry::in_penalty_area(p.pos, side) {
+                    p.pos.x = match side {
+                        GoalSide::Left => geometry::PENALTY_AREA_DEPTH + 0.5,
+                        GoalSide::Right => {
+                            geometry::PITCH_LENGTH - geometry::PENALTY_AREA_DEPTH - 0.5
+                        }
+                    };
+                    p.pos = geometry::clamp_to_pitch(p.pos);
+                    p.target = p.pos;
+                }
+            }
         }
     }
 
@@ -1112,14 +1243,16 @@ impl MatchEngine {
                     self.teams[t].players[i].pos =
                         Vec2::new(side.x(), geometry::CENTER.y);
                 } else {
-                    // Afuera del área: detrás de la línea del área grande.
+                    // Fuera del área y además fuera del semicírculo de 9.15 m
+                    // del punto penal (el arco del área chica no alcanza).
                     let mut pos = self.teams[t].players[i].pos;
                     pos.y = pos.y.clamp(8.0, geometry::PITCH_WIDTH - 8.0);
+                    let limit = geometry::PENALTY_SPOT_DISTANCE
+                        + geometry::CENTER_CIRCLE_RADIUS
+                        + 0.5;
                     match side {
-                        GoalSide::Left => pos.x = pos.x.max(geometry::PENALTY_AREA_DEPTH + 2.0),
-                        GoalSide::Right => {
-                            pos.x = pos.x.min(geometry::PITCH_LENGTH - geometry::PENALTY_AREA_DEPTH - 2.0)
-                        }
+                        GoalSide::Left => pos.x = pos.x.max(limit),
+                        GoalSide::Right => pos.x = pos.x.min(geometry::PITCH_LENGTH - limit),
                     }
                     self.teams[t].players[i].pos = pos;
                 }
@@ -1166,9 +1299,14 @@ impl MatchEngine {
                 };
                 if let Some(i) = taker {
                     let spot = self.restart_spot;
-                    self.teams[team].players[i].pos = geometry::clamp_to_pitch(
-                        spot + Vec2::new(self.teams[team].attacking_dir * -0.4, 0.0),
-                    );
+                    // El que saca de banda se para en la línea; el resto, un
+                    // paso detrás del balón.
+                    let behind = if self.restart_kind == RestartKind::ThrowIn {
+                        Vec2::ZERO
+                    } else {
+                        Vec2::new(self.teams[team].attacking_dir * -0.4, 0.0)
+                    };
+                    self.teams[team].players[i].pos = geometry::clamp_to_pitch(spot + behind);
                     self.give_ball_to(team, i);
                 }
                 self.phase = MatchPhase::Playing;
@@ -1313,6 +1451,11 @@ impl MatchEngine {
         power: f32,
         is_pass: bool,
     ) {
+        // Saque de arco, lateral y córner: no hay offside directo del reinicio.
+        self.offside_exempt_kick = matches!(
+            kind,
+            RestartKind::ThrowIn | RestartKind::GoalKick | RestartKind::Corner
+        );
         let owner = PlayerRef {
             team,
             player: taker,
@@ -1376,6 +1519,8 @@ impl MatchEngine {
             }
             _ => {}
         }
+        // La exención vale sólo para el toque del reinicio.
+        self.offside_exempt_kick = false;
     }
 
     fn auto_take_set_piece(&mut self) {
@@ -2284,7 +2429,9 @@ impl MatchEngine {
         power: f32,
         lift: f32,
         is_pass: bool,
-        receiver: Option<usize>,
+        // El receptor elegido por la IA ya no decide el offside: se juzga con
+        // la foto de todos los compañeros adelantados al momento del toque.
+        _receiver: Option<usize>,
     ) {
         let from = self.teams[owner.team].players[owner.player].pos;
         let dir = (target - from).normalized_or(Vec2::X);
@@ -2311,17 +2458,13 @@ impl MatchEngine {
             self.teams[owner.team].players[owner.player].passes += 1;
             self.teams[owner.team].players[owner.player].run_timer = 1.2;
             self.last_passer = Some((owner, self.clock.elapsed));
-            if let Some(r) = receiver {
-                if self.is_offside_position(owner.team, r) {
-                    self.offside_pending = Some((owner.team, r));
-                } else {
-                    self.offside_pending = None;
-                }
-            }
         } else {
             self.last_passer = None;
-            self.offside_pending = None;
         }
+        // La foto del offside se toma en el instante del toque, sea pase,
+        // remate o despeje: el jugador que reciba después se juzga con las
+        // posiciones de ahora.
+        self.record_offside_snapshot(owner);
     }
 
     /// Remate neutro hacia el centro del arco (lo usan los tests del motor y
@@ -2364,6 +2507,10 @@ impl MatchEngine {
         kind: ShotKind,
     ) {
         let team = owner.team;
+        // Un remate corona la ventaja: ya no se vuelve a la falta.
+        if self.advantage.as_ref().map(|a| a.team) == Some(team) {
+            self.advantage = None;
+        }
         let goal = self.attacking_goal(team);
         let finishing = self.teams[team].players[owner.player].attributes.finishing as f32;
         let shooting = self.teams[team].players[owner.player].attributes.shooting as f32;
@@ -2559,6 +2706,11 @@ impl MatchEngine {
         let Some((team, index, distance)) = best else {
             return;
         };
+        // Un cabezazo es un toque: si el que llega estaba adelantado en la
+        // jugada, se cobra offside antes de que juegue el balón.
+        if self.resolve_offside_touch(PlayerRef { team, player: index }) {
+            return;
+        }
         let physical = self.teams[team].players[index].attributes.physical as f32;
         let mut chance = (0.32 + physical / 240.0).clamp(0.32, 0.8);
         // Duelo aéreo: si un rival llega casi igual, pesa la fuerza de cada uno.
@@ -2621,6 +2773,7 @@ impl MatchEngine {
         self.teams[team].players[index].touches += 1;
         self.teams[team].players[index].jump_timer = 0.35;
         self.teams[team].players[index].kick_timer = 0.25;
+        self.record_offside_snapshot(owner);
 
         if is_shot {
             self.stats.shots[team] += 1;
@@ -2820,7 +2973,7 @@ impl MatchEngine {
                     team,
                     player: tackler,
                 });
-                self.offside_pending = None;
+                self.offside_deliberate_play();
                 self.teams[team].players[tackler].action_cooldown = 0.2;
             } else {
                 // Pique: la pelota queda dividida y hay que ir a buscarla. El
@@ -2836,6 +2989,8 @@ impl MatchEngine {
                 self.ball.kick(dir * speed, 0.2, toucher);
                 self.teams[owner.team].players[owner.player].kick_timer = 0.35;
                 self.teams[team].players[tackler].action_cooldown = 0.25;
+                // El defensor jugó el balón: el atacante adelantado queda habilitado.
+                self.offside_deliberate_play();
             }
         } else {
             // Sólo hay falta si el intento fue malo y hubo contacto real.
@@ -2870,6 +3025,29 @@ impl MatchEngine {
         }
         let victim_has_ball = self.ball.owner.map(|o| o.team != fouling_team).unwrap_or(false);
         victim_has_ball && roll < self.teams[1 - fouling_team].tactics.tempo as f32 / 250.0
+    }
+
+    /// Resuelve la ventaja en curso: si el agredido conserva la pelota, la
+    /// ventaja se concreta; si la pierde antes de tiempo, se vuelve a la falta.
+    fn update_advantage(&mut self, dt: f32) {
+        let Some(mut advantage) = self.advantage.take() else {
+            return;
+        };
+        advantage.timer -= dt;
+        let possession = self
+            .ball
+            .owner
+            .map(|o| o.team)
+            .or_else(|| self.ball.last_touch.map(|t| t.team));
+        if possession != Some(advantage.team) {
+            // La ventaja no se concretó: se cobra la falta.
+            self.begin_restart(RestartKind::FreeKick, advantage.team, advantage.spot);
+            return;
+        }
+        if advantage.timer > 0.0 {
+            self.advantage = Some(advantage);
+        }
+        // Si expira con el agredido en posesión, la ventaja quedó concedida.
     }
 
     fn commit_foul(&mut self, team: usize, player: usize) {
@@ -2927,6 +3105,13 @@ impl MatchEngine {
         let in_box = geometry::in_penalty_area(self.ball.pos, defending_side);
         let roll = self.rng.next_f32();
         if self.advantage_applies(team, in_box, roll) {
+            // Se deja seguir, pero la falta queda en el bolsillo: si el
+            // agredido pierde la pelota enseguida, se vuelve al tiro libre.
+            self.advantage = Some(Advantage {
+                team: 1 - team,
+                spot: self.ball.pos,
+                timer: ADVANTAGE_SECONDS,
+            });
             return;
         }
         if geometry::in_penalty_area(self.ball.pos, defending_side) {
@@ -2958,6 +3143,7 @@ impl MatchEngine {
         // Cubrir el hueco: el compañero más cercano toma el slot del expulsado.
         let slot = self.teams[team].players[player].formation_slot;
         let where_left = self.teams[team].players[player].pos;
+        let was_keeper = self.teams[team].players[player].is_goalkeeper();
         if let Some(cover) = self.teams[team]
             .players
             .iter()
@@ -2968,6 +3154,10 @@ impl MatchEngine {
             .map(|(i, _)| i)
         {
             self.teams[team].players[cover].formation_slot = slot;
+            // Sin arquero no se puede jugar: el más cercano se pone los guantes.
+            if was_keeper {
+                self.teams[team].players[cover].position = rb_data::Position::Gk;
+            }
         }
         let _ = direct;
     }
@@ -3211,15 +3401,17 @@ impl MatchEngine {
                             self.rng.range_f32(-4.0, 4.0),
                         );
                     self.ball.last_touch = Some(PlayerRef { team: t, player: i });
+                    // Un toque (aunque sea defectuoso) resuelve la jugada de
+                    // offside: el rival habilita con su error, el adelantado se
+                    // cobra si tocó el balón.
+                    self.resolve_offside_touch(PlayerRef { team: t, player: i });
                     return;
                 }
             }
             self.ball.owner = Some(PlayerRef { team: t, player: i });
             self.ball.last_touch = Some(PlayerRef { team: t, player: i });
-            if let Some((ot, oi)) = self.offside_pending {
-                if ot == t && oi == i {
-                    self.call_offside(t, i);
-                }
+            if self.resolve_offside_touch(PlayerRef { team: t, player: i }) {
+                return;
             }
         }
     }
@@ -3257,6 +3449,19 @@ impl MatchEngine {
         if (p.pos.x - geometry::CENTER.x) * dir <= 0.0 {
             return false;
         }
+        let line = self.offside_line(team);
+        if dir > 0.0 {
+            p.pos.x > line + 0.2
+        } else {
+            p.pos.x < line - 0.2
+        }
+    }
+
+    /// Línea de offside (x) para el equipo que ataca en `dir`: la que marca el
+    /// segundo último defensor rival, el balón o la mitad de la cancha, la que
+    /// esté más cerca del arco rival.
+    fn offside_line(&self, team: usize) -> f32 {
+        let dir = self.teams[team].attacking_dir;
         let second_last = self.opponent_offside_line(team);
         let line = if dir > 0.0 {
             second_last.max(self.ball.pos.x)
@@ -3264,10 +3469,71 @@ impl MatchEngine {
             second_last.min(self.ball.pos.x)
         };
         if dir > 0.0 {
-            p.pos.x > line + 0.2
+            line.max(geometry::CENTER.x)
         } else {
-            p.pos.x < line - 0.2
+            line.min(geometry::CENTER.x)
         }
+    }
+
+    /// Foto del ataque en el instante del toque: guarda a todos los compañeros
+    /// del que juega el balón que están en posición adelantada. El offside se
+    /// juzga con esta foto, no con dónde están cuando llega el balón.
+    fn record_offside_snapshot(&mut self, kicker: PlayerRef) {
+        if self.offside_exempt_kick {
+            self.offside_pending = None;
+            return;
+        }
+        let team = kicker.team;
+        let mut players = Vec::new();
+        for i in 0..self.teams[team].players.len() {
+            if i == kicker.player {
+                continue;
+            }
+            if !self.teams[team].players[i].on_pitch || self.teams[team].players[i].sent_off {
+                continue;
+            }
+            if self.is_offside_position(team, i) {
+                players.push(i);
+            }
+        }
+
+        self.offside_pending = if players.is_empty() {
+            None
+        } else {
+            Some(OffsidePending {
+                team,
+                at: self.clock.elapsed,
+                players,
+            })
+        };
+    }
+
+    /// Un jugador controla el balón: cobra el offside si venía adelantado en la
+    /// jugada. Devuelve true si se cobró (el juego ya se reinició).
+    fn resolve_offside_touch(&mut self, toucher: PlayerRef) -> bool {
+        let Some(pending) = self.offside_pending.take() else {
+            return false;
+        };
+        // Una jugada vieja ya no es offside: mejor no cobrar nada.
+        if self.clock.elapsed - pending.at > OFFSIDE_PHASE_SECONDS {
+            return false;
+        }
+        if toucher.team != pending.team {
+            // Un rival controló el balón: la jugada terminó.
+            return false;
+        }
+        if pending.players.contains(&toucher.player) {
+            self.call_offside(toucher.team, toucher.player);
+            return true;
+        }
+        false
+    }
+
+    /// Un rival jugó el balón deliberadamente (quite, cabezazo, despeje): el
+    /// atacante adelantado queda habilitado. No se llama en una atajada
+    /// deliberada: de un rebote del arquero sí puede venir el offside.
+    fn offside_deliberate_play(&mut self) {
+        self.offside_pending = None;
     }
 
     /// Línea del segundo último defensor rival en la dirección de ataque.
@@ -3339,6 +3605,8 @@ impl MatchEngine {
                         self.ball.owner = Some(PlayerRef { team: t, player: gk });
                         self.ball.last_touch = Some(PlayerRef { team: t, player: gk });
                         self.teams[t].players[gk].touches += 1;
+                        // El arquero se queda con la pelota: la jugada terminó.
+                        self.offside_deliberate_play();
                         return;
                     }
                 }
@@ -3400,6 +3668,8 @@ impl MatchEngine {
                 self.ball.vertical_velocity = 3.0;
                 self.ball.height = 0.4;
                 self.ball.last_touch = Some(PlayerRef { team: t, player: gk });
+                // Atajada deliberada: NO habilita al atacante adelantado. Si el
+                // rebote le queda al que estaba en offside, se cobra offside.
                 return;
             }
         }
@@ -3576,12 +3846,21 @@ impl MatchEngine {
         let ball = self.ball.pos;
         let toward = self.teams[0].attacking_dir;
         // Anticipa la trayectoria del balón: si solo persigue el punto actual
-        // queda siempre atrás de la jugada.
-        let speed: f32 = if self.referee.distance(ball) > 14.0 { 10.5 } else { 6.5 };
+        // queda siempre atrás de la jugada. Apura el paso cuando la jugada se
+        // le escapa para no quedar descolgado.
+        let gap = self.referee.distance(ball);
+        let speed: f32 = (6.5 + (gap - 10.0).max(0.0) * 0.4).clamp(6.5, 13.0);
         let focus = self.intercept_point(self.referee, speed);
+        // Lejos de la jugada va derecho; cerca se abre en diagonal para tener
+        // ángulo de visión (como un árbitro de verdad).
+        let chase = (gap / 18.0).clamp(0.0, 1.0);
+        let diagonal = 1.0 - chase;
         let target = geometry::clamp_to_pitch(
-            focus - Vec2::new(toward * 7.0, 0.0)
-                + Vec2::new(0.0, if focus.y > geometry::CENTER.y { -10.0 } else { 10.0 }),
+            focus - Vec2::new(toward * 7.0 * diagonal, 0.0)
+                + Vec2::new(
+                    0.0,
+                    if focus.y > geometry::CENTER.y { -10.0 } else { 10.0 } * diagonal,
+                ),
         );
         let delta = target - self.referee;
         let distance = delta.length();
@@ -3699,6 +3978,14 @@ impl MatchEngine {
         if self.clock.elapsed < end {
             return;
         }
+        // Un reinicio pendiente se ejecuta antes de terminar la mitad: un penal
+        // otorgado sobre el final se patea sí o sí (Ley 7 / Ley 14).
+        if matches!(
+            self.phase,
+            MatchPhase::Kickoff { .. } | MatchPhase::Restart { .. } | MatchPhase::Penalty { .. }
+        ) {
+            return;
+        }
 
         match half {
             1 => {
@@ -3716,7 +4003,9 @@ impl MatchEngine {
             }
             2 => {
                 let tied = self.teams[0].score == self.teams[1].score;
-                if tied && (self.config.rules.extra_time || self.config.rules.penalties) {
+                // El alargue sólo se juega si la competición lo tiene configurado;
+                // si no, un empate en copa va directo a los penales.
+                if tied && self.config.rules.extra_time {
                     self.clock.half = 3;
                     self.phase = MatchPhase::ExtraTimeBreak;
                     self.extra_break_timer = 1.2;
@@ -3724,6 +4013,8 @@ impl MatchEngine {
                     for t in 0..2 {
                         self.teams[t].attacking_dir *= -1.0;
                     }
+                } else if tied && self.config.rules.penalties {
+                    self.start_shootout();
                 } else {
                     self.finish_match();
                 }
@@ -4138,6 +4429,265 @@ mod tests {
         assert!(e.is_offside_position(0, 0));
         e.teams[0].players[0].pos = Vec2::new(55.0, 34.0);
         assert!(!e.is_offside_position(0, 0));
+    }
+
+    /// Escena mínima de offside: el equipo 0 ataca +x con un pasador en x=40 y
+    /// dos atacantes; el rival tiene arquero en x=100 y dos defensores en x=80
+    /// y x=70. El arquero cuenta para la línea: el segundo último defensor es
+    /// el de x=80.
+    fn offside_scene(seed: u64) -> MatchEngine {
+        let mut e = engine(CompetitionRules::standard(), seed);
+        e.phase = MatchPhase::Playing;
+        for p in e.teams[0].players.iter_mut() {
+            p.on_pitch = false;
+        }
+        for p in e.teams[1].players.iter_mut() {
+            p.on_pitch = false;
+        }
+        e.teams[1].players[0].on_pitch = true;
+        e.teams[1].players[0].position = rb_data::Position::Gk;
+        e.teams[1].players[0].pos = Vec2::new(100.0, 34.0);
+        e.teams[1].players[1].on_pitch = true;
+        e.teams[1].players[1].pos = Vec2::new(80.0, 34.0);
+        e.teams[1].players[2].on_pitch = true;
+        e.teams[1].players[2].pos = Vec2::new(70.0, 30.0);
+        e.teams[0].players[0].on_pitch = true;
+        e.teams[0].players[0].pos = Vec2::new(40.0, 34.0);
+        e.teams[0].players[1].on_pitch = true;
+        e.teams[0].players[1].pos = Vec2::new(75.0, 34.0);
+        e.teams[0].players[2].on_pitch = true;
+        e.teams[0].players[2].pos = Vec2::new(30.0, 20.0);
+        e.ball.pos = Vec2::new(40.0, 34.0);
+        e.ball.owner = Some(PlayerRef { team: 0, player: 0 });
+        e
+    }
+
+    #[test]
+    fn offside_is_judged_at_the_moment_of_the_pass() {
+        let passer = PlayerRef { team: 0, player: 0 };
+        let runner = PlayerRef { team: 0, player: 1 };
+        // Adelantado al momento del pase: aunque vuelva, se cobra.
+        let mut e = offside_scene(90);
+        e.teams[0].players[1].pos = Vec2::new(85.0, 34.0);
+        e.record_offside_snapshot(passer);
+        assert!(e.offside_pending.is_some(), "debía registrarlo adelantado");
+        e.teams[0].players[1].pos = Vec2::new(60.0, 34.0);
+        assert!(e.resolve_offside_touch(runner));
+        assert_eq!(e.stats.offsides[0], 1);
+        assert!(matches!(
+            e.phase,
+            MatchPhase::Restart {
+                kind: RestartKind::FreeKick,
+                team: 1
+            }
+        ));
+        // Habilitado al momento del pase: aunque se escape después, no hay offside.
+        let mut e = offside_scene(91);
+        e.teams[0].players[1].pos = Vec2::new(75.0, 34.0);
+        e.record_offside_snapshot(passer);
+        assert!(e.offside_pending.is_none());
+        e.teams[0].players[1].pos = Vec2::new(95.0, 34.0);
+        assert!(!e.resolve_offside_touch(runner));
+        assert_eq!(e.stats.offsides[0], 0);
+    }
+
+    #[test]
+    fn a_player_behind_the_ball_is_onside() {
+        let mut e = offside_scene(92);
+        // El balón va por delante del atacante: aunque pase la línea de los
+        // defensores, viene de atrás del balón.
+        e.ball.pos = Vec2::new(90.0, 34.0);
+        e.teams[0].players[0].pos = Vec2::new(90.0, 34.0);
+        e.teams[0].players[1].pos = Vec2::new(85.0, 34.0);
+        assert!(!e.is_offside_position(0, 1));
+        e.record_offside_snapshot(PlayerRef { team: 0, player: 0 });
+        assert!(e.offside_pending.is_none());
+    }
+
+    #[test]
+    fn level_with_the_second_last_defender_is_onside() {
+        let mut e = offside_scene(93);
+        e.teams[0].players[1].pos = Vec2::new(80.0, 34.0);
+        assert!(!e.is_offside_position(0, 1), "a la altura del defensor es onside");
+        e.teams[0].players[1].pos = Vec2::new(80.5, 34.0);
+        assert!(e.is_offside_position(0, 1));
+    }
+
+    #[test]
+    fn the_goalkeeper_counts_for_the_offside_line() {
+        let mut e = offside_scene(94);
+        // El segundo último defensor es el de x=80 (el arquero está en 100).
+        // Un atacante en 75 sigue habilitado; si el arquero no contara, la
+        // línea sería x=70 y estaría adelantado.
+        e.teams[0].players[1].pos = Vec2::new(75.0, 34.0);
+        assert!(!e.is_offside_position(0, 1));
+        assert!(
+            (e.offside_line(0) - 80.0).abs() < 0.01,
+            "línea de offside: {}",
+            e.offside_line(0)
+        );
+    }
+
+    #[test]
+    fn a_player_in_his_own_half_is_onside() {
+        let mut e = offside_scene(95);
+        // Defensores muy atrás, pero el atacante está en su propia mitad.
+        e.teams[1].players[1].pos = Vec2::new(20.0, 34.0);
+        e.teams[1].players[2].pos = Vec2::new(10.0, 30.0);
+        e.ball.pos = Vec2::new(15.0, 34.0);
+        e.teams[0].players[1].pos = Vec2::new(40.0, 34.0);
+        assert!(!e.is_offside_position(0, 1), "en campo propio no hay offside");
+    }
+
+    #[test]
+    fn no_offside_directly_from_throw_in_goal_kick_or_corner() {
+        for kind in [
+            RestartKind::ThrowIn,
+            RestartKind::GoalKick,
+            RestartKind::Corner,
+        ] {
+            let mut e = offside_scene(96);
+            e.teams[0].players[1].pos = Vec2::new(85.0, 34.0);
+            e.take_set_piece(kind, 0, 0, Vec2::new(100.0, 34.0), 0.6, false);
+            assert!(e.offside_pending.is_none(), "{kind:?} no tiene offside");
+        }
+        // El tiro libre no está exento.
+        let mut e = offside_scene(97);
+        e.teams[0].players[1].pos = Vec2::new(85.0, 34.0);
+        e.take_set_piece(
+            RestartKind::FreeKick,
+            0,
+            0,
+            Vec2::new(100.0, 34.0),
+            0.6,
+            false,
+        );
+        assert!(e.offside_pending.is_some(), "el tiro libre sí tiene offside");
+    }
+
+    #[test]
+    fn a_goalkeeper_parry_does_not_reset_offside() {
+        // Atajada deliberada: el rebote NO habilita al atacante adelantado.
+        let mut found = false;
+        for seed in 0..40u64 {
+            let mut e = offside_scene(seed);
+            // El atacante adelantado espera el rebote más allá del balón.
+            e.teams[0].players[1].pos = Vec2::new(99.6, 34.0);
+            e.ball.owner = None;
+            e.ball.pos = Vec2::new(99.0, 34.0);
+            e.ball.velocity = Vec2::new(12.0, 0.0);
+            e.ball.height = 0.5;
+            e.ball.last_touch = Some(PlayerRef { team: 0, player: 2 });
+            e.record_offside_snapshot(PlayerRef { team: 0, player: 2 });
+            assert!(e.offside_pending.is_some());
+            let before = e.stats.saves[1];
+            e.check_goalkeeper_save(FIXED_DT);
+            if e.stats.saves[1] > before
+                && !matches!(
+                    e.phase,
+                    MatchPhase::Restart {
+                        kind: RestartKind::Corner,
+                        ..
+                    }
+                )
+            {
+                assert!(
+                    e.offside_pending.is_some(),
+                    "semilla {seed}: el rebote de la atajada no habilita"
+                );
+                found = true;
+                break;
+            }
+        }
+        assert!(found, "alguna semilla debe dar una atajada con rebote en juego");
+    }
+
+    #[test]
+    fn a_defenders_deliberate_play_enables_the_attacker() {
+        // Despeje/error del rival: la jugada queda habilitada.
+        let mut e = offside_scene(98);
+        e.teams[0].players[1].pos = Vec2::new(85.0, 34.0);
+        e.record_offside_snapshot(PlayerRef { team: 0, player: 0 });
+        assert!(e.offside_pending.is_some());
+        e.offside_deliberate_play();
+        assert!(!e.resolve_offside_touch(PlayerRef { team: 0, player: 1 }));
+        assert_eq!(e.stats.offsides[0], 0);
+    }
+
+    #[test]
+    fn opponent_control_ends_the_offside_phase() {
+        let mut e = offside_scene(99);
+        e.teams[0].players[1].pos = Vec2::new(85.0, 34.0);
+        e.record_offside_snapshot(PlayerRef { team: 0, player: 0 });
+        assert!(!e.resolve_offside_touch(PlayerRef { team: 1, player: 1 }));
+        assert!(e.offside_pending.is_none());
+        assert_eq!(e.stats.offsides[0], 0);
+    }
+
+    #[test]
+    fn offside_does_not_cancel_a_goal_by_another_player() {
+        let mut e = offside_scene(100);
+        // El 1 está adelantado al pase, pero el que juega el balón es el 2.
+        e.teams[0].players[1].pos = Vec2::new(85.0, 34.0);
+        e.record_offside_snapshot(PlayerRef { team: 0, player: 0 });
+        assert!(e.offside_pending.is_some());
+        assert!(!e.resolve_offside_touch(PlayerRef { team: 0, player: 2 }));
+        e.ball.owner = Some(PlayerRef { team: 0, player: 2 });
+        e.ball.pos = Vec2::new(geometry::PITCH_LENGTH + 0.2, 34.0);
+        e.ball.height = 0.2;
+        e.ball.last_touch = Some(PlayerRef { team: 0, player: 2 });
+        assert!(e.check_ball_rules());
+        assert_eq!(e.teams[0].score, 1, "el gol de otro jugador vale");
+        assert_eq!(e.stats.offsides[0], 0);
+    }
+
+    #[test]
+    fn an_offside_player_heading_the_ball_is_called_offside() {
+        let mut e = offside_scene(101);
+        e.teams[0].players[1].pos = Vec2::new(85.0, 34.0);
+        e.record_offside_snapshot(PlayerRef { team: 0, player: 0 });
+        e.ball.owner = None;
+        e.ball.pos = Vec2::new(85.0, 34.0);
+        e.ball.height = 1.8;
+        e.ball.velocity = Vec2::new(1.0, 0.0);
+        for p in e.teams[1].players.iter_mut() {
+            p.pos = Vec2::new(100.0, 60.0);
+        }
+        e.try_header();
+        assert_eq!(e.stats.offsides[0], 1, "el cabezazo del adelantado es offside");
+        assert!(
+            !e.events()
+                .iter()
+                .any(|ev| matches!(ev.kind, MatchEventKind::Shot { .. })),
+            "no debe registrarse remate"
+        );
+    }
+
+    #[test]
+    fn a_pass_to_an_offside_teammate_is_called() {
+        let mut e = offside_scene(103);
+        e.teams[0].players[1].pos = Vec2::new(85.0, 34.0);
+        e.kick_ball(
+            PlayerRef { team: 0, player: 0 },
+            Vec2::new(85.0, 34.0),
+            8.0,
+            0.0,
+            true,
+            Some(1),
+        );
+        assert!(e.offside_pending.is_some());
+        // El balón llega al compañero adelantado y lo controla.
+        e.ball.pos = e.teams[0].players[1].pos;
+        e.ball.height = 0.0;
+        e.update_possession();
+        assert_eq!(e.stats.offsides[0], 1, "debía cobrarse offside");
+        assert!(matches!(
+            e.phase,
+            MatchPhase::Restart {
+                kind: RestartKind::FreeKick,
+                ..
+            }
+        ));
     }
 
     #[test]
@@ -5165,6 +5715,239 @@ mod tests {
         e.execute_restart();
         assert_eq!(e.phase, MatchPhase::Playing);
         assert!(e.ball.owner.is_some());
+    }
+
+    #[test]
+    fn a_penalty_at_the_end_of_the_half_is_taken() {
+        let mut e = engine(CompetitionRules::standard(), 120);
+        e.set_time_scale(1.0);
+        e.phase = MatchPhase::Playing;
+        e.clock.half = 1;
+        e.clock.elapsed = e.half_end(1) + e.added_time() + 1.0;
+        e.begin_restart(RestartKind::Penalty, 0, geometry::penalty_spot(GoalSide::Right));
+        // La mitad no termina hasta que se patea el penal.
+        for _ in 0..40 {
+            e.fixed_update();
+            assert!(
+                matches!(e.phase, MatchPhase::Penalty { .. }),
+                "no debe terminar la mitad antes del penal: {:?}",
+                e.phase
+            );
+        }
+        let mut taken = false;
+        for _ in 0..120 {
+            e.fixed_update();
+            if e.events().iter().any(|ev| {
+                matches!(
+                    ev.kind,
+                    MatchEventKind::PenaltyGoal { .. } | MatchEventKind::PenaltyMiss { .. }
+                )
+            }) {
+                taken = true;
+                break;
+            }
+        }
+        assert!(taken, "el penal se debe patear");
+    }
+
+    #[test]
+    fn kickoff_respects_the_centre_circle_and_halves() {
+        let mut e = engine(CompetitionRules::standard(), 110);
+        e.begin_restart(RestartKind::Kickoff, 0, geometry::CENTER);
+        let mut inside = 0;
+        for t in 0..2 {
+            for p in e.teams[t].players.iter().filter(|p| p.on_pitch && !p.sent_off) {
+                if p.pos.distance(geometry::CENTER) < geometry::CENTER_CIRCLE_RADIUS - 0.01 {
+                    inside += 1;
+                }
+                if t == 0 {
+                    assert!(
+                        p.pos.x <= geometry::CENTER.x,
+                        "el local debe estar en su mitad: {:?}",
+                        p.pos
+                    );
+                } else {
+                    assert!(
+                        p.pos.x >= geometry::CENTER.x,
+                        "el visitante debe estar en su mitad: {:?}",
+                        p.pos
+                    );
+                }
+            }
+        }
+        assert_eq!(inside, 1, "sólo el que saca puede estar dentro del círculo");
+    }
+
+    #[test]
+    fn restarts_keep_rivals_at_legal_distance() {
+        // Tiro libre: 9.15 m.
+        let mut e = engine(CompetitionRules::standard(), 111);
+        e.begin_restart(RestartKind::FreeKick, 0, Vec2::new(60.0, 34.0));
+        for p in e.teams[1].players.iter().filter(|p| p.on_pitch && !p.sent_off) {
+            assert!(
+                p.pos.distance(e.ball.pos) >= geometry::CENTER_CIRCLE_RADIUS - 0.01,
+                "tiro libre: rival a {:?}",
+                p.pos
+            );
+        }
+        // Córner: 9.15 m, incluso pegado a la esquina.
+        let mut e = engine(CompetitionRules::standard(), 112);
+        e.begin_restart(RestartKind::Corner, 0, Vec2::new(0.0, 0.0));
+        for p in e.teams[1].players.iter().filter(|p| p.on_pitch && !p.sent_off) {
+            assert!(
+                p.pos.distance(e.ball.pos) >= geometry::CENTER_CIRCLE_RADIUS - 0.01,
+                "córner: rival a {:?}",
+                p.pos
+            );
+        }
+        // Lateral: 2 m.
+        let mut e = engine(CompetitionRules::standard(), 113);
+        e.begin_restart(RestartKind::ThrowIn, 0, Vec2::new(50.0, 0.0));
+        for p in e.teams[1].players.iter().filter(|p| p.on_pitch && !p.sent_off) {
+            assert!(p.pos.distance(e.ball.pos) >= 2.0, "lateral: rival a {:?}", p.pos);
+        }
+        // Saque de arco: rivales afuera del área.
+        let mut e = engine(CompetitionRules::standard(), 114);
+        e.begin_restart(RestartKind::GoalKick, 0, Vec2::new(5.5, 34.0));
+        for p in e.teams[1].players.iter().filter(|p| p.on_pitch && !p.sent_off) {
+            assert!(
+                !geometry::in_penalty_area(p.pos, GoalSide::Left),
+                "saque de arco: rival dentro del área en {:?}",
+                p.pos
+            );
+        }
+        // Penal: todos afuera del área y a más de 9.15 m del punto.
+        let mut e = engine(CompetitionRules::standard(), 115);
+        let spot = geometry::penalty_spot(GoalSide::Right);
+        e.begin_restart(RestartKind::Penalty, 0, spot);
+        let shooter = e.teams[0]
+            .players
+            .iter()
+            .enumerate()
+            .filter(|(_, p)| p.on_pitch && !p.is_goalkeeper())
+            .min_by(|(_, a), (_, b)| {
+                a.pos
+                    .distance(spot)
+                    .partial_cmp(&b.pos.distance(spot))
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            })
+            .map(|(i, _)| i)
+            .expect("hay ejecutor");
+        for t in 0..2 {
+            for (i, p) in e.teams[t].players.iter().enumerate() {
+                if !p.on_pitch || p.sent_off || p.is_goalkeeper() || (t == 0 && i == shooter) {
+                    continue;
+                }
+                assert!(
+                    p.pos.distance(spot) >= geometry::CENTER_CIRCLE_RADIUS,
+                    "penal: jugador a {:?}",
+                    p.pos
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_tie_goes_to_penalties_without_extra_time_when_not_configured() {
+        let mut rules = CompetitionRules::cup();
+        rules.match_minutes = 90;
+        rules.extra_time = false;
+        rules.penalties = true;
+        let mut e = engine(rules, 116);
+        e.phase = MatchPhase::Playing;
+        e.teams[0].score = 1;
+        e.teams[1].score = 1;
+        e.clock.half = 2;
+        e.clock.elapsed = e.half_end(2) + e.added_time() + 1.0;
+        e.check_clock();
+        assert!(
+            matches!(e.phase, MatchPhase::Shootout),
+            "sin alargue se va directo a penales: {:?}",
+            e.phase
+        );
+
+        let mut rules = CompetitionRules::cup();
+        rules.match_minutes = 90;
+        rules.extra_time = true;
+        let mut e = engine(rules, 116);
+        e.phase = MatchPhase::Playing;
+        e.teams[0].score = 1;
+        e.teams[1].score = 1;
+        e.clock.half = 2;
+        e.clock.elapsed = e.half_end(2) + e.added_time() + 1.0;
+        e.check_clock();
+        assert!(
+            matches!(e.phase, MatchPhase::ExtraTimeBreak),
+            "con alargue configurado se juega: {:?}",
+            e.phase
+        );
+    }
+
+    #[test]
+    fn a_sent_off_goalkeeper_is_replaced_by_a_teammate() {
+        let mut e = engine(CompetitionRules::standard(), 117);
+        e.phase = MatchPhase::Playing;
+        let gk = e.teams[0].goalkeeper_index().expect("hay arquero");
+        e.send_off(0, gk, true);
+        assert!(!e.teams[0].players[gk].on_pitch);
+        let new_gk = e
+            .teams[0]
+            .goalkeeper_index()
+            .expect("el equipo no puede quedar sin arquero");
+        assert_ne!(new_gk, gk);
+        assert!(e.teams[0].players[new_gk].on_pitch);
+        assert!(!e.teams[0].players[new_gk].sent_off);
+    }
+
+    #[test]
+    fn advantage_is_pulled_back_when_the_victim_loses_the_ball() {
+        let mut e = engine(CompetitionRules::standard(), 118);
+        e.phase = MatchPhase::Playing;
+        e.advantage = Some(Advantage {
+            team: 1,
+            spot: Vec2::new(50.0, 34.0),
+            timer: ADVANTAGE_SECONDS,
+        });
+        e.ball.owner = Some(PlayerRef { team: 1, player: 0 });
+        e.ball.last_touch = Some(PlayerRef { team: 1, player: 0 });
+        e.update_advantage(0.1);
+        assert!(e.advantage.is_some(), "mientras el agredido juega, hay ventaja");
+        // Un rival se lleva la pelota: se vuelve a la falta.
+        e.ball.owner = Some(PlayerRef { team: 0, player: 0 });
+        e.ball.last_touch = Some(PlayerRef { team: 0, player: 0 });
+        e.update_advantage(0.1);
+        assert!(e.advantage.is_none());
+        assert!(
+            matches!(
+                e.phase,
+                MatchPhase::Restart {
+                    kind: RestartKind::FreeKick,
+                    team: 1
+                }
+            ),
+            "debe cobrarse el tiro libre del agredido: {:?}",
+            e.phase
+        );
+    }
+
+    #[test]
+    fn advantage_expires_once_the_victim_keeps_the_ball() {
+        let mut e = engine(CompetitionRules::standard(), 119);
+        e.phase = MatchPhase::Playing;
+        e.advantage = Some(Advantage {
+            team: 1,
+            spot: Vec2::new(50.0, 34.0),
+            timer: 0.05,
+        });
+        e.ball.owner = Some(PlayerRef { team: 1, player: 0 });
+        e.ball.last_touch = Some(PlayerRef { team: 1, player: 0 });
+        e.update_advantage(0.1);
+        assert!(e.advantage.is_none());
+        assert!(
+            !matches!(e.phase, MatchPhase::Restart { .. }),
+            "con ventaja concretada no se vuelve a la falta: {:?}",
+            e.phase
+        );
     }
 
     #[test]

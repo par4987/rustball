@@ -13,6 +13,8 @@ use rb_core::math::Vec2;
 use rb_render::{PlayerPose as RenderPose, PlayerSprite};
 use rb_sim::{MatchPlayer, PlayerPose as SimPose};
 
+use crate::player_rig::{PlayerRig, RigAnimator};
+
 /// Radianes de ciclo de zancada por metro recorrido: la zancada se sincroniza
 /// con la distancia real y no con el reloj, así que no patina al acelerar.
 const STRIDE_RADIANS_PER_METER: f32 = 1.6;
@@ -33,10 +35,16 @@ pub struct PoseContext {
     pub max_speed: f32,
     /// Inclinación lateral por giro o inercia (-1 izquierda, 1 derecha).
     pub lateral: f32,
+    /// Dirección de movimiento en el espacio del modelo (`x` adelante, `y`
+    /// lateral): al girar o correr de espaldas los pasos van hacia ahí.
+    pub move_dir: Vec2,
     /// Lado de la barrida/estirada (-1 izquierda, 1 derecha).
     pub dive_side: f32,
     /// Progreso 0..1 de la acción en curso (remate, salto, barrida, estirada).
     pub action: f32,
+    /// El jugador es arquero: su pose base es distinta a la de un jugador de
+    /// campo (agachado y con las manos abiertas).
+    pub keeper: bool,
 }
 
 impl PoseContext {
@@ -66,12 +74,20 @@ impl PoseContext {
         };
         // El modelo local mira hacia +x: su eje lateral es `perp(facing)`.
         let dive_side = facing.perp().dot(dive_world).clamp(-1.0, 1.0);
+        // Movimiento visto desde el jugador: al girar los pasos se ubican en la
+        // dirección real de avance y no en la de la mirada.
+        let move_dir = Vec2::new(
+            facing.dot(velocity_dir),
+            facing.perp().dot(velocity_dir),
+        );
         Self {
             speed,
             max_speed: player.max_speed().max(0.1),
             lateral,
+            move_dir,
             dive_side,
             action,
+            keeper: player.is_goalkeeper(),
         }
     }
 
@@ -183,11 +199,15 @@ struct PoseState {
 #[derive(Debug, Default)]
 pub struct PoseAnimator {
     states: HashMap<u32, PoseState>,
+    rigs: RigAnimator,
 }
 
 impl PoseAnimator {
     pub fn new() -> Self {
-        Self::default()
+        Self {
+            states: HashMap::new(),
+            rigs: RigAnimator::new(),
+        }
     }
 
     /// Avanza `dt` segundos la animación del jugador `key` y devuelve la pose
@@ -234,6 +254,21 @@ impl PoseAnimator {
         }
         state.pose.normalized()
     }
+
+    /// Avanza `dt` segundos el rig esquelético del jugador `key` y devuelve las
+    /// articulaciones listas para armar la malla 3D.
+    ///
+    /// Comparte el contexto con [`PoseAnimator::sample`], pero lleva su propio
+    /// estado de marcha: fase por pierna, contacto y balanceo del cuerpo.
+    pub fn sample_rig(
+        &mut self,
+        key: u32,
+        pose: SimPose,
+        context: PoseContext,
+        dt: f32,
+    ) -> PlayerRig {
+        self.rigs.sample(key, pose, context, dt)
+    }
 }
 
 fn smoothing(rate: f32, dt: f32) -> f32 {
@@ -275,8 +310,10 @@ mod tests {
             speed: 5.0,
             max_speed: 8.0,
             lateral: 0.6,
+            move_dir: Vec2::new(1.0, 0.0),
             dive_side: 0.8,
             action: 0.8,
+            keeper: false,
         }
     }
 
