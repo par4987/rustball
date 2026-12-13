@@ -3,6 +3,7 @@
 mod cli;
 mod console;
 mod controls;
+mod player_anim;
 mod window_ui;
 
 fn main() {

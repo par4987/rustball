@@ -1,0 +1,507 @@
+//! Animación de jugadores: de la pose de simulación a la pose de render.
+//!
+//! `rb-sim` decide *qué* está haciendo un jugador (correr, frenar, girar,
+//! rematar, cabecear, barrerse, estirarse) y `rb-render` dibuja una pose
+//! continua (zancada, remate, salto, estirada, inclinación, brazos). Acá se
+//! traduce una en la otra y se suaviza en el tiempo para que el movimiento no
+//! salte entre poses.
+
+use std::collections::HashMap;
+use std::f32::consts::TAU;
+
+use rb_core::math::Vec2;
+use rb_render::{PlayerPose as RenderPose, PlayerSprite};
+use rb_sim::{MatchPlayer, PlayerPose as SimPose};
+
+/// Radianes de ciclo de zancada por metro recorrido: la zancada se sincroniza
+/// con la distancia real y no con el reloj, así que no patina al acelerar.
+const STRIDE_RADIANS_PER_METER: f32 = 1.6;
+/// Velocidad de suavizado de la pose (1/s).
+const POSE_SMOOTHING: f32 = 16.0;
+/// Velocidad de suavizado del envoltorio de zancada (1/s).
+const SPEED_SMOOTHING: f32 = 7.0;
+/// Paso máximo aceptado como `dt`: una pausa larga no debe dar un salto.
+const MAX_DT: f32 = 0.05;
+
+/// Estado continuo del jugador que modula la pose: velocidad, inercia lateral,
+/// lado de la estirada y progreso de la acción en curso.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct PoseContext {
+    /// Velocidad actual en m/s.
+    pub speed: f32,
+    /// Velocidad máxima del jugador en m/s (normaliza la zancada).
+    pub max_speed: f32,
+    /// Inclinación lateral por giro o inercia (-1 izquierda, 1 derecha).
+    pub lateral: f32,
+    /// Lado de la barrida/estirada (-1 izquierda, 1 derecha).
+    pub dive_side: f32,
+    /// Progreso 0..1 de la acción en curso (remate, salto, barrida, estirada).
+    pub action: f32,
+}
+
+impl PoseContext {
+    /// Arma el contexto de un jugador de partido o entrenamiento; `ball` es la
+    /// posición del balón en la cancha (decide hacia dónde se estira el arquero).
+    pub fn from_player(player: &MatchPlayer, ball: Vec2) -> Self {
+        let pose = player.pose();
+        let facing = player.facing.normalized_or(Vec2::X);
+        let speed = player.vel.length();
+        let velocity_dir = player.vel.normalized_or(facing);
+        let desired_dir = (player.target - player.pos).normalized_or(facing);
+        // Al girar manda la intención (hacia dónde quiere ir); al correr recto
+        // inclina la inercia. La mezcla evita que una recta marque lean.
+        let lateral =
+            (facing.cross(desired_dir) * 0.7 + facing.cross(velocity_dir) * 0.3).clamp(-1.0, 1.0);
+        let action = match pose {
+            SimPose::Kick => (player.kick_timer / 0.3).clamp(0.0, 1.0),
+            SimPose::Header => (player.jump_timer / 0.35).clamp(0.0, 1.0),
+            SimPose::Slide => (player.slide_timer / 0.6).clamp(0.0, 1.0),
+            SimPose::Dive => (player.dive_timer / 0.4).clamp(0.0, 1.0),
+            _ => 0.0,
+        };
+        let dive_world = match pose {
+            SimPose::Slide => player.slide_dir.normalized_or(facing),
+            SimPose::Dive => (ball - player.pos).normalized_or(facing),
+            _ => Vec2::ZERO,
+        };
+        // El modelo local mira hacia +x: su eje lateral es `perp(facing)`.
+        let dive_side = facing.perp().dot(dive_world).clamp(-1.0, 1.0);
+        Self {
+            speed,
+            max_speed: player.max_speed().max(0.1),
+            lateral,
+            dive_side,
+            action,
+        }
+    }
+
+    /// Velocidad normalizada 0..1.
+    pub fn speed_fraction(&self) -> f32 {
+        (self.speed / self.max_speed.max(0.1)).clamp(0.0, 1.0)
+    }
+}
+
+/// Traduce la pose de simulación a la pose que entiende el render.
+///
+/// `stride_phase` es la fase acumulada de la zancada en radianes (avanza con la
+/// distancia recorrida): el mismo estado da una zancada distinta según la fase.
+pub fn sim_pose_to_render(pose: SimPose, context: PoseContext, stride_phase: f32) -> RenderPose {
+    let speed = context.speed_fraction();
+    let swing = stride_phase.sin().abs();
+    // Amplitud del ciclo: se apaga al detenerse y respira con la fase.
+    let cycle = speed * (0.4 + 0.6 * swing);
+    let lateral = context.lateral.clamp(-1.0, 1.0);
+    let dive_side = context.dive_side.clamp(-1.0, 1.0);
+    let action = context.action.clamp(0.0, 1.0);
+    let mut out = RenderPose::IDLE;
+
+    match pose {
+        SimPose::Idle => {
+            // Respiración mínima: el torso sube y baja muy despacio.
+            out.stride = 0.02 * (0.5 + 0.5 * (stride_phase * 0.35).sin()) * (1.0 - speed);
+        }
+        SimPose::Jog => {
+            out.stride = 0.55 * cycle;
+            out.lean = lateral * 0.2 + 0.05 * stride_phase.sin();
+        }
+        SimPose::Run => {
+            out.stride = 0.8 * cycle;
+            out.lean = lateral * 0.25 + 0.06 * stride_phase.sin();
+        }
+        SimPose::Sprint => {
+            out.stride = cycle;
+            out.lean = lateral * 0.3 + 0.08 * stride_phase.sin();
+            out.arm_raise = 0.05 * speed;
+        }
+        SimPose::Brake => {
+            // Piernas plantadas y torso retrasado: la zancada sigue viva pero
+            // el cuerpo se inclina hacia el lado de la inercia.
+            out.stride = 0.7 * cycle;
+            out.lean = lateral * 0.7;
+            out.kick = 0.15 * speed;
+        }
+        SimPose::Turn => {
+            out.stride = 0.45 * cycle;
+            out.lean = lateral * 0.9;
+        }
+        SimPose::Kick => {
+            // Pierna de remate extendida, torso atrás y brazo de equilibrio.
+            out.kick = action.max(0.15);
+            out.stride = 0.12;
+            out.lean = -0.15 * action;
+            out.arm_raise = 0.05;
+        }
+        SimPose::Header => {
+            // Salto con rodillas recogidas y brazos arriba para impulsarse.
+            out.lift = action.max(0.1);
+            out.arm_raise = 0.3 + 0.45 * action;
+            out.stride = 0.08;
+            out.kick = 0.05 * action;
+        }
+        SimPose::Slide => {
+            // Barrida: pierna extendida al frente, cuerpo inclinado al costado
+            // de la dirección de la barrida.
+            out.kick = 0.6 + 0.4 * action;
+            out.dive = dive_side * 0.45;
+            out.stride = 0.1;
+            out.lean = dive_side * 0.6;
+            out.lift = 0.05 * action;
+        }
+        SimPose::Dive => {
+            // Estirada del arquero: cuerpo y manos bien abiertos hacia el palo.
+            out.dive = dive_side * (0.6 + 0.4 * action);
+            out.arm_raise = 0.6 + 0.4 * action;
+            out.lift = 0.2 * action;
+            out.stride = 0.05;
+            out.lean = dive_side * 0.3;
+        }
+    }
+    out.normalized()
+}
+
+/// Copia una pose de render sobre un sprite (dibujo 2D y sombras).
+pub fn apply_pose(sprite: PlayerSprite, pose: RenderPose) -> PlayerSprite {
+    sprite
+        .with_stride(pose.stride)
+        .with_kick(pose.kick)
+        .with_lift(pose.lift)
+        .with_dive(pose.dive)
+        .with_lean(pose.lean)
+        .with_arm_raise(pose.arm_raise)
+}
+
+#[derive(Debug, Clone, Copy)]
+struct PoseState {
+    pose: RenderPose,
+    speed_fraction: f32,
+    phase: f32,
+    initialized: bool,
+}
+
+/// Suavizador temporal de poses por jugador. Se conserva entre fotogramas para
+/// que las transiciones (correr → remate → barrida) sean continuas.
+#[derive(Debug, Default)]
+pub struct PoseAnimator {
+    states: HashMap<u32, PoseState>,
+}
+
+impl PoseAnimator {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Avanza `dt` segundos la animación del jugador `key` y devuelve la pose
+    /// lista para dibujar.
+    ///
+    /// La fase de zancada avanza con la velocidad real y la pose se interpola
+    /// hacia la de destino: no hay saltos aunque la simulación cambie de pose
+    /// de un fotograma al otro.
+    pub fn sample(&mut self, key: u32, pose: SimPose, context: PoseContext, dt: f32) -> RenderPose {
+        let dt = if dt.is_finite() {
+            dt.clamp(0.0, MAX_DT)
+        } else {
+            0.0
+        };
+        let state = self.states.entry(key).or_insert_with(|| PoseState {
+            pose: RenderPose::IDLE,
+            speed_fraction: 0.0,
+            // Desfase determinista por jugador para que no todos muevan la
+            // misma pierna al mismo tiempo.
+            phase: (key % 97) as f32 / 97.0 * TAU,
+            initialized: false,
+        });
+
+        let speed_target = context.speed_fraction();
+        if state.initialized {
+            state.speed_fraction +=
+                (speed_target - state.speed_fraction) * smoothing(SPEED_SMOOTHING, dt);
+        } else {
+            state.speed_fraction = speed_target;
+        }
+        // Fase por distancia recorrida: cadencia proporcional a la velocidad.
+        state.phase = (state.phase + context.speed.max(0.0) * STRIDE_RADIANS_PER_METER * dt) % TAU;
+
+        let smoothed = PoseContext {
+            speed: state.speed_fraction * context.max_speed,
+            ..context
+        };
+        let target = sim_pose_to_render(pose, smoothed, state.phase);
+        if state.initialized {
+            state.pose = lerp_pose(state.pose, target, smoothing(POSE_SMOOTHING, dt));
+        } else {
+            state.pose = target;
+            state.initialized = true;
+        }
+        state.pose.normalized()
+    }
+}
+
+fn smoothing(rate: f32, dt: f32) -> f32 {
+    1.0 - (-rate * dt).exp()
+}
+
+fn lerp_pose(from: RenderPose, to: RenderPose, t: f32) -> RenderPose {
+    let mix = |a: f32, b: f32| a + (b - a) * t;
+    RenderPose {
+        stride: mix(from.stride, to.stride),
+        kick: mix(from.kick, to.kick),
+        lift: mix(from.lift, to.lift),
+        dive: mix(from.dive, to.dive),
+        lean: mix(from.lean, to.lean),
+        arm_raise: mix(from.arm_raise, to.arm_raise),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rb_render::Color;
+
+    const ALL_POSES: [SimPose; 10] = [
+        SimPose::Idle,
+        SimPose::Jog,
+        SimPose::Run,
+        SimPose::Sprint,
+        SimPose::Brake,
+        SimPose::Turn,
+        SimPose::Kick,
+        SimPose::Header,
+        SimPose::Slide,
+        SimPose::Dive,
+    ];
+
+    fn moving_context() -> PoseContext {
+        PoseContext {
+            speed: 5.0,
+            max_speed: 8.0,
+            lateral: 0.6,
+            dive_side: 0.8,
+            action: 0.8,
+        }
+    }
+
+    #[test]
+    fn every_sim_pose_maps_to_a_distinct_render_pose() {
+        let mapped: Vec<RenderPose> = ALL_POSES
+            .iter()
+            .map(|pose| sim_pose_to_render(*pose, moving_context(), 1.1))
+            .collect();
+        for i in 0..mapped.len() {
+            for j in (i + 1)..mapped.len() {
+                assert_ne!(
+                    mapped[i], mapped[j],
+                    "{:?} y {:?} se ven iguales",
+                    ALL_POSES[i], ALL_POSES[j]
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn pose_features_match_their_intent() {
+        let context = moving_context();
+        let map = |pose| sim_pose_to_render(pose, context, 1.1);
+        // Remate: pierna extendida y sin salto.
+        assert!(map(SimPose::Kick).kick > 0.5);
+        assert_eq!(map(SimPose::Kick).lift, 0.0);
+        // Cabezazo: salto y brazos arriba.
+        assert!(map(SimPose::Header).lift > 0.5);
+        assert!(map(SimPose::Header).arm_raise > 0.4);
+        // Barrida: inclinada al costado y con la pierna estirada.
+        assert!(map(SimPose::Slide).dive.abs() > 0.3);
+        assert!(map(SimPose::Slide).kick > 0.4);
+        // Estirada: brazos bien abiertos hacia el palo.
+        assert!(map(SimPose::Dive).dive.abs() > 0.5);
+        assert!(map(SimPose::Dive).arm_raise > 0.7);
+        // Barrida y estirada no se confunden: la barrida extiende la pierna y
+        // la estirada abre el cuerpo al costado.
+        assert!(map(SimPose::Slide).kick > map(SimPose::Dive).kick + 0.3);
+        assert!(map(SimPose::Dive).dive.abs() > map(SimPose::Slide).dive.abs());
+        // Cabezazo y estirada tampoco: uno salta, el otro se tira al costado.
+        assert!(map(SimPose::Header).lift > map(SimPose::Dive).lift);
+        assert!(map(SimPose::Dive).dive.abs() > map(SimPose::Header).dive.abs());
+        // Giros y frenadas inclinan el torso; quieto no tiene zancada.
+        assert!(map(SimPose::Turn).lean.abs() > map(SimPose::Run).lean.abs());
+        assert!(map(SimPose::Brake).lean.abs() > map(SimPose::Run).lean.abs());
+        assert!(map(SimPose::Idle).stride < 0.02);
+        // Todo queda dentro de los rangos que acepta el render.
+        for pose in ALL_POSES {
+            let mapped = map(pose);
+            assert_eq!(mapped, mapped.normalized(), "{pose:?} fuera de rango");
+        }
+    }
+
+    #[test]
+    fn stride_grows_with_speed_and_follows_the_phase() {
+        let context = |speed| PoseContext {
+            speed,
+            max_speed: 8.0,
+            ..PoseContext::default()
+        };
+        // Misma fase, más velocidad: más zancada.
+        let jog = sim_pose_to_render(SimPose::Run, context(2.0), 1.1).stride;
+        let run = sim_pose_to_render(SimPose::Run, context(5.0), 1.1).stride;
+        let sprint = sim_pose_to_render(SimPose::Run, context(8.0), 1.1).stride;
+        assert!(jog < run && run < sprint, "{jog} {run} {sprint}");
+        // La fase mueve el ciclo: en el pico hay más zancada que en el cruce.
+        let peak = sim_pose_to_render(SimPose::Run, context(8.0), std::f32::consts::FRAC_PI_2);
+        let cross = sim_pose_to_render(SimPose::Run, context(8.0), 0.0);
+        assert!(peak.stride > cross.stride, "{peak:?} vs {cross:?}");
+    }
+
+    #[test]
+    fn animator_snaps_on_first_sample_and_then_eases() {
+        let kick = PoseContext {
+            speed: 4.0,
+            max_speed: 8.0,
+            action: 1.0,
+            ..PoseContext::default()
+        };
+        let idle = PoseContext {
+            speed: 0.0,
+            max_speed: 8.0,
+            ..PoseContext::default()
+        };
+        let mut animator = PoseAnimator::new();
+        let first = animator.sample(7, SimPose::Kick, kick, 0.0);
+        assert_eq!(
+            first,
+            sim_pose_to_render(SimPose::Kick, kick, animator.states[&7].phase)
+        );
+        // Al cambiar a quieto la pose baja de a poco, no de golpe.
+        let next = animator.sample(7, SimPose::Idle, idle, 1.0 / 60.0);
+        assert!(next.kick < first.kick);
+        assert!(
+            next.kick > 0.5,
+            "un frame no debe borrar el remate: {}",
+            next.kick
+        );
+        // Varios frames después converge.
+        let mut last = next;
+        for _ in 0..60 {
+            last = animator.sample(7, SimPose::Idle, idle, 1.0 / 60.0);
+        }
+        assert!(last.kick < 0.05, "no convergió: {}", last.kick);
+    }
+
+    #[test]
+    fn animator_never_jumps_between_frames() {
+        let poses = [
+            SimPose::Idle,
+            SimPose::Sprint,
+            SimPose::Kick,
+            SimPose::Slide,
+            SimPose::Dive,
+        ];
+        let mut animator = PoseAnimator::new();
+        let mut previous = animator.sample(3, SimPose::Idle, moving_context(), 1.0 / 60.0);
+        for frame in 0..240u32 {
+            let pose = poses[(frame / 12) as usize % poses.len()];
+            let context = PoseContext {
+                action: (frame % 30) as f32 / 30.0,
+                ..moving_context()
+            };
+            let current = animator.sample(3, pose, context, 1.0 / 60.0);
+            for (a, b) in [
+                (previous.stride, current.stride),
+                (previous.kick, current.kick),
+                (previous.lift, current.lift),
+                (previous.dive, current.dive),
+                (previous.lean, current.lean),
+                (previous.arm_raise, current.arm_raise),
+            ] {
+                assert!(
+                    (b - a).abs() < 0.35,
+                    "salto de {a} a {b} en el frame {frame}"
+                );
+            }
+            previous = current;
+        }
+    }
+
+    #[test]
+    fn stride_phase_advances_with_real_speed() {
+        let sample_phase = |speed: f32| {
+            let mut animator = PoseAnimator::new();
+            let context = PoseContext {
+                speed,
+                max_speed: 8.0,
+                ..PoseContext::default()
+            };
+            for _ in 0..10 {
+                animator.sample(1, SimPose::Run, context, 1.0 / 60.0);
+            }
+            animator.states[&1].phase
+        };
+        assert!(sample_phase(8.0) > sample_phase(2.0));
+        assert!(sample_phase(2.0) > 0.0);
+    }
+
+    #[test]
+    fn context_reads_timers_and_ball_side() {
+        let world = rb_data::World::sample();
+        let team_id = *world.teams.keys().next().unwrap();
+        let mut team = rb_sim::build_match_team(&world, team_id, 1.0, 7);
+        let player = &mut team.players[0];
+        player.vel = Vec2::new(4.0, 0.0);
+        player.facing = Vec2::X;
+        player.target = player.pos + Vec2::new(10.0, 0.0);
+        player.kick_timer = 0.15;
+        assert_eq!(player.pose(), SimPose::Kick);
+        let ball = Vec2::new(player.pos.x, player.pos.y + 5.0);
+        let context = PoseContext::from_player(player, ball);
+        assert!(
+            (context.action - 0.5).abs() < 0.01,
+            "acción {}",
+            context.action
+        );
+        assert!((context.speed_fraction() - 4.0 / player.max_speed()).abs() < 0.01);
+        // Estirada: el balón al costado del jugador que mira a +x marca el lado.
+        player.kick_timer = 0.0;
+        player.dive_timer = 0.2;
+        assert_eq!(player.pose(), SimPose::Dive);
+        let context = PoseContext::from_player(player, ball);
+        assert!(context.dive_side > 0.9, "lado {}", context.dive_side);
+        assert!(
+            (context.action - 0.5).abs() < 0.01,
+            "acción {}",
+            context.action
+        );
+    }
+
+    #[test]
+    fn every_sim_pose_produces_a_non_empty_player_mesh() {
+        let context = moving_context();
+        for pose in ALL_POSES {
+            for phase in [0.0f32, 1.3, 2.7, 4.1] {
+                let render_pose = sim_pose_to_render(pose, context, phase);
+                let mesh = rb_render::model3d::player_mesh(
+                    &render_pose,
+                    Color::RED,
+                    rb_render::DEFAULT_SKIN_TONE,
+                );
+                assert!(!mesh.is_empty(), "{pose:?} fase {phase} sin malla");
+                assert!(mesh.is_valid(), "{pose:?} fase {phase} malla inválida");
+            }
+        }
+    }
+
+    #[test]
+    fn apply_pose_copies_every_field() {
+        let pose = RenderPose {
+            stride: 0.25,
+            kick: 0.5,
+            lift: 0.75,
+            dive: -0.4,
+            lean: 0.3,
+            arm_raise: 0.9,
+        };
+        let sprite = apply_pose(PlayerSprite::new(Vec2::new(1.0, 2.0), 9, Color::BLUE), pose);
+        assert_eq!(sprite.stride, pose.stride);
+        assert_eq!(sprite.kick, pose.kick);
+        assert_eq!(sprite.lift, pose.lift);
+        assert_eq!(sprite.dive, pose.dive);
+        assert_eq!(sprite.lean, pose.lean);
+        assert_eq!(sprite.arm_raise, pose.arm_raise);
+    }
+}

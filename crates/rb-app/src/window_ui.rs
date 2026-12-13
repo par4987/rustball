@@ -31,6 +31,7 @@ use rb_ui::{
 };
 
 use crate::controls::{ControlProfile, PadState};
+use crate::player_anim::{apply_pose, sim_pose_to_render, PoseAnimator, PoseContext};
 
 /// Opciones de lanzamiento de un partido desde los menús.
 #[derive(Debug, Clone, Copy, Default)]
@@ -599,11 +600,14 @@ pub fn snapshot(world: World, dir: &str) -> io::Result<()> {
             training.step(1.0 / 60.0, PlayerInput::default());
         }
         let mut training_fb = Framebuffer::new(1280, 720);
+        let mut training_animator = PoseAnimator::new();
         render_training(
             &mut training_fb,
             &training,
             kit_color(&world, team, false),
             kit_color(&world, team, true),
+            0.0,
+            &mut training_animator,
             0.0,
             None,
         );
@@ -639,6 +643,7 @@ pub fn snapshot(world: World, dir: &str) -> io::Result<()> {
                 engine.step(1.0 / 60.0);
             }
             elapsed += frames;
+            let mut animator = PoseAnimator::new();
             render_match(
                 &mut match_fb,
                 &engine,
@@ -654,6 +659,8 @@ pub fn snapshot(world: World, dir: &str) -> io::Result<()> {
                 ControlProfile::default(),
                 elapsed as f32 * 0.6,
                 &[],
+                &mut animator,
+                0.0,
                 None,
             );
             write_bmp(&match_fb, &format!("{dir}/{name}.bmp"))?;
@@ -662,6 +669,7 @@ pub fn snapshot(world: World, dir: &str) -> io::Result<()> {
         // Un mismo momento del partido visto con cada cámara, para comparar
         // encuadres (jugadores en pantalla, horizonte, cancha visible).
         for mode in CameraMode::ALL {
+            let mut animator = PoseAnimator::new();
             render_match(
                 &mut match_fb,
                 &engine,
@@ -677,6 +685,8 @@ pub fn snapshot(world: World, dir: &str) -> io::Result<()> {
                 ControlProfile::default(),
                 elapsed as f32 * 0.6,
                 &[],
+                &mut animator,
+                0.0,
                 None,
             );
             write_bmp(&match_fb, &format!("{dir}/camera_{}.bmp", mode.slug()))?;
@@ -689,6 +699,7 @@ pub fn snapshot(world: World, dir: &str) -> io::Result<()> {
             for _ in 0..3 {
                 engine.step(1.0 / 60.0);
             }
+            let mut animator = PoseAnimator::new();
             render_match(
                 &mut match_fb,
                 &engine,
@@ -704,6 +715,8 @@ pub fn snapshot(world: World, dir: &str) -> io::Result<()> {
                 ControlProfile::default(),
                 frame as f32 * 0.12,
                 &[],
+                &mut animator,
+                0.0,
                 None,
             );
             write_bmp(&match_fb, &format!("{motion_dir}/frame_{frame:03}.bmp"))?;
@@ -748,6 +761,7 @@ pub fn snapshot(world: World, dir: &str) -> io::Result<()> {
         shootout_engine.step(1.0 / 60.0);
         if let Some(info) = shootout_engine.shootout_info() {
             let mut shootout_fb = Framebuffer::new(1280, 720);
+            let mut shootout_animator = PoseAnimator::new();
             render_shootout(
                 &mut shootout_fb,
                 &info,
@@ -760,6 +774,8 @@ pub fn snapshot(world: World, dir: &str) -> io::Result<()> {
                 Vec2::new(0.0, 0.35),
                 Vec2::ZERO,
                 Some(0),
+                &mut shootout_animator,
+                0.0,
                 None,
             );
             write_bmp(&shootout_fb, &format!("{dir}/shootout.bmp"))?;
@@ -814,6 +830,7 @@ pub fn snapshot(world: World, dir: &str) -> io::Result<()> {
         }
         if captured {
             let mut set_piece_fb = Framebuffer::new(1280, 720);
+            let mut set_piece_animator = PoseAnimator::new();
             render_match(
                 &mut set_piece_fb,
                 &set_piece_engine,
@@ -829,6 +846,8 @@ pub fn snapshot(world: World, dir: &str) -> io::Result<()> {
                 ControlProfile::default(),
                 0.0,
                 &[],
+                &mut set_piece_animator,
+                0.0,
                 None,
             );
             write_bmp(&set_piece_fb, &format!("{dir}/setpiece.bmp"))?;
@@ -842,12 +861,37 @@ pub fn snapshot(world: World, dir: &str) -> io::Result<()> {
             world.settings.camera_height,
         );
         rb_render::draw_match_view_at(&mut players3d, &camera3d, &StadiumStyle::default(), 0.0);
-        let poses3d = [
-            (52.0f32, 30.0f32, rb_render::PlayerPose::running(1.0), Color::rgb(200, 48, 48)),
-            (56.0, 34.0, rb_render::PlayerPose { kick: 1.0, ..rb_render::PlayerPose::IDLE }, Color::rgb(48, 96, 200)),
-            (60.0, 38.0, rb_render::PlayerPose { dive: 1.0, ..rb_render::PlayerPose::IDLE }, Color::rgb(0, 170, 0)),
+        // Todas las poses de simulación mapeadas al render, en una grilla para
+        // comparar visualmente que se distinguen entre sí.
+        let qa_context = PoseContext {
+            speed: 6.0,
+            max_speed: 8.0,
+            lateral: 0.7,
+            dive_side: 0.9,
+            action: 0.85,
+        };
+        let qa_poses = [
+            rb_sim::PlayerPose::Idle,
+            rb_sim::PlayerPose::Jog,
+            rb_sim::PlayerPose::Run,
+            rb_sim::PlayerPose::Sprint,
+            rb_sim::PlayerPose::Brake,
+            rb_sim::PlayerPose::Turn,
+            rb_sim::PlayerPose::Kick,
+            rb_sim::PlayerPose::Header,
+            rb_sim::PlayerPose::Slide,
+            rb_sim::PlayerPose::Dive,
         ];
-        for (px, py, pose, color) in poses3d {
+        for (index, sim_pose) in qa_poses.into_iter().enumerate() {
+            let px = 44.0 + (index % 5) as f32 * 4.0;
+            let py = 30.0 + (index / 5) as f32 * 7.0;
+            // Fase distinta por pose para ver el ciclo de zancada de cada una.
+            let pose = sim_pose_to_render(sim_pose, qa_context, index as f32 * 1.7);
+            let color = if index % 2 == 0 {
+                Color::rgb(200, 48, 48)
+            } else {
+                Color::rgb(48, 96, 200)
+            };
             let mesh = rb_render::model3d::player_mesh(&pose, color, rb_render::DEFAULT_SKIN_TONE);
             let transform = rb_render::Transform3::at(rb_render::Vec3::new(px, py, 0.0));
             rb_render::draw_mesh(
@@ -860,6 +904,58 @@ pub fn snapshot(world: World, dir: &str) -> io::Result<()> {
             );
         }
         write_bmp(&players3d, &format!("{dir}/players3d.bmp"))?;
+
+        // Hoja de poses: cada pose de simulación mapeada, de cerca y rotulada,
+        // para comparar visualmente que se distinguen entre sí.
+        let mut poses_fb = Framebuffer::new(1280, 720);
+        let mut poses_depth = rb_render::DepthBuffer::new(1280, 720);
+        let poses_camera = Camera::new(
+            rb_render::Vec3::new(PITCH_LENGTH * 0.5, 8.0, 5.5),
+            rb_render::Vec3::new(PITCH_LENGTH * 0.5, 34.0, 1.0),
+            32f32.to_radians(),
+        );
+        rb_render::draw_match_view_at(
+            &mut poses_fb,
+            &poses_camera,
+            &StadiumStyle::default(),
+            0.0,
+        );
+        let pose_labels = [
+            "Idle", "Jog", "Run", "Sprint", "Brake", "Turn", "Kick", "Header", "Slide", "Dive",
+        ];
+        let poses_viewport = (poses_fb.width() as u32, poses_fb.height() as u32);
+        for (index, sim_pose) in qa_poses.into_iter().enumerate() {
+            let px = 45.5 + (index % 5) as f32 * 3.5;
+            let py = 30.0 + (index / 5) as f32 * 6.0;
+            let pose = sim_pose_to_render(sim_pose, qa_context, index as f32 * 1.7);
+            let color = if index % 2 == 0 {
+                Color::rgb(200, 48, 48)
+            } else {
+                Color::rgb(48, 96, 200)
+            };
+            let mesh = rb_render::model3d::player_mesh(&pose, color, rb_render::DEFAULT_SKIN_TONE);
+            let transform = rb_render::Transform3::at(rb_render::Vec3::new(px, py, 0.0));
+            rb_render::draw_mesh(
+                &mut poses_fb,
+                &mut poses_depth,
+                &poses_camera,
+                &mesh,
+                &transform,
+                &rb_render::Lighting::default(),
+            );
+            if let Some(projected) = poses_camera.project(Vec2::new(px, py - 1.4), poses_viewport) {
+                let label = pose_labels[index];
+                text::draw_text(
+                    &mut poses_fb,
+                    projected.x as i32 - text::text_width(label, 1) / 2,
+                    projected.y as i32,
+                    label,
+                    Color::rgb(240, 240, 220),
+                    1,
+                );
+            }
+        }
+        write_bmp(&poses_fb, &format!("{dir}/poses3d.bmp"))?;
         }
     }
     Ok(())
@@ -2327,6 +2423,8 @@ fn play_match(
     };
     // Foco suavizado de la cámara; arranca en el balón.
     let mut camera_rig = CameraRig::new(engine.ball.pos);
+    // Poses suavizadas de los jugadores: se conservan entre fotogramas.
+    let mut pose_animator = PoseAnimator::new();
     let mut last = Instant::now();
     let mut shoot_hold = 0.0f32;
     let mut shoot_hold2 = 0.0f32;
@@ -2942,6 +3040,8 @@ fn play_match(
                 shootout_aim,
                 shootout_dive,
                 engine.human_team(),
+                &mut pose_animator,
+                frame_dt,
                 if collect_gpu {
                     Some(&mut gpu_meshes)
                 } else {
@@ -2989,6 +3089,8 @@ fn play_match(
                 profile,
                 visual_time,
                 &trail,
+                &mut pose_animator,
+                frame_dt,
                 if collect_gpu {
                     Some(&mut gpu_meshes)
                 } else {
@@ -3639,6 +3741,8 @@ fn render_shootout(
     aim: Vec2,
     dive: Vec2,
     human_team: Option<usize>,
+    animator: &mut PoseAnimator,
+    dt: f32,
     mut gpu_meshes: Option<&mut Vec<rb_render::gpu::GpuVertex>>,
 ) {
     fb.clear(Color::rgb(18, 70, 34));
@@ -3660,12 +3764,50 @@ fn render_shootout(
     } else {
         home_gk
     };
-    let shooter = PlayerSprite::new(Vec2::new(94.0, 34.0), 10, shooter_kit)
-        .with_facing(Vec2::new(1.0, 0.0));
-    let keeper = PlayerSprite::new(Vec2::new(104.3, 34.0 + dive.y * 1.6), 1, keeper_kit)
-        .with_facing(Vec2::new(-1.0, 0.0))
-        .with_stride(0.3)
-        .with_kick(if dive.length_sq() > 0.1 { 1.0 } else { 0.0 });
+    // Poses de la tanda derivadas del estado real del penal: el pateador carga
+    // el remate y el arquero vuela hacia el palo elegido.
+    let shooter_pose = animator.sample(
+        0xFFFF_0001,
+        if info.power > 0.05 || info.result.is_some() {
+            rb_sim::PlayerPose::Kick
+        } else {
+            rb_sim::PlayerPose::Idle
+        },
+        PoseContext {
+            speed: info.power * 4.0,
+            max_speed: 8.0,
+            action: info.power.clamp(0.0, 1.0),
+            ..PoseContext::default()
+        },
+        dt,
+    );
+    let dive_amount = dive.length().clamp(0.0, 1.0);
+    let keeper_pose = animator.sample(
+        0xFFFF_0002,
+        if dive_amount > 0.1 {
+            rb_sim::PlayerPose::Dive
+        } else {
+            rb_sim::PlayerPose::Idle
+        },
+        PoseContext {
+            speed: dive_amount * 6.0,
+            max_speed: 8.0,
+            dive_side: dive.y.clamp(-1.0, 1.0),
+            action: dive_amount,
+            ..PoseContext::default()
+        },
+        dt,
+    );
+    let shooter = apply_pose(
+        PlayerSprite::new(Vec2::new(94.0, 34.0), 10, shooter_kit)
+            .with_facing(Vec2::new(1.0, 0.0)),
+        shooter_pose,
+    );
+    let keeper = apply_pose(
+        PlayerSprite::new(Vec2::new(104.3, 34.0 + dive.y * 1.6), 1, keeper_kit)
+            .with_facing(Vec2::new(-1.0, 0.0)),
+        keeper_pose,
+    );
     // Jugadores 3D en la tanda.
     let mut depth3d = rb_render::DepthBuffer::new(fb.width(), fb.height());
     let lighting3d = rb_render::Lighting::default();
@@ -3694,15 +3836,7 @@ fn render_shootout(
             }
         };
     }
-    for sprite in [shooter, keeper] {
-        let pose = rb_render::PlayerPose {
-            stride: sprite.stride,
-            kick: sprite.kick,
-            lift: sprite.lift,
-            dive: sprite.dive,
-            lean: sprite.lean,
-            arm_raise: sprite.arm_raise,
-        };
+    for (sprite, pose) in [(shooter, shooter_pose), (keeper, keeper_pose)] {
         let mesh = rb_render::model3d::player_mesh(&pose, sprite.kit, rb_render::DEFAULT_SKIN_TONE);
         let yaw = sprite.facing.y.atan2(sprite.facing.x);
         let transform = rb_render::Transform3::new(
@@ -3760,6 +3894,7 @@ fn render_shootout(
     text::draw_text(fb, 20, 72, instruction, Color::rgb(255, 230, 60), 2);
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_match(
     fb: &mut Framebuffer,
     engine: &MatchEngine,
@@ -3775,6 +3910,8 @@ fn render_match(
     profile: ControlProfile,
     time: f32,
     trail: &[Vec2],
+    animator: &mut PoseAnimator,
+    dt: f32,
     mut gpu_meshes: Option<&mut Vec<rb_render::gpu::GpuVertex>>,
 ) {
     fb.clear(Color::rgb(18, 70, 34));
@@ -3800,34 +3937,28 @@ fn render_match(
     );
 
     let mut sprites = Vec::with_capacity(22);
+    let mut poses = Vec::with_capacity(22);
     for t in 0..2 {
         let kit = if t == 0 { home_color } else { away_color };
         let gk_kit = if t == 0 { home_gk } else { away_gk };
         for player in engine.teams[t].players.iter() {
             if player.on_pitch && !player.sent_off {
                 let color = if player.is_goalkeeper() { gk_kit } else { kit };
-                let speed = (player.vel.length() / 8.0).clamp(0.0, 1.0);
-                let stride =
-                    ((time * 9.0 + player.number as f32).sin().abs()) * speed;
-                let dive_amount = (player.dive_timer / 0.4).clamp(0.0, 1.0);
-                let dive_side = if engine.ball.pos.y >= player.pos.y { 1.0 } else { -1.0 };
-                // Barrida: se reutiliza la estirada lateral del sprite.
-                let slide_amount = (player.slide_timer / 0.6).clamp(0.0, 1.0);
-                let dive = if slide_amount > 0.0 {
-                    player.slide_dir.y.signum() * slide_amount
-                } else {
-                    dive_side * dive_amount
-                };
-                let lean = (player.vel.dot(player.facing.perp()) / 8.0).clamp(-1.0, 1.0);
-                sprites.push(
-                    PlayerSprite::new(player.pos, player.number, color)
-                        .with_facing(player.facing)
-                        .with_stride(stride)
-                        .with_kick((player.kick_timer / 0.3).clamp(0.0, 1.0))
-                        .with_lift((player.jump_timer / 0.35).clamp(0.0, 1.0))
-                        .with_lean(lean)
-                        .with_dive(dive),
+                // Pose de simulación (correr, frenar, girar, rematar...) traducida
+                // a la pose continua del render y suavizada entre fotogramas.
+                let pose = animator.sample(
+                    player.player_id.0,
+                    player.pose(),
+                    PoseContext::from_player(player, engine.ball.pos),
+                    dt,
                 );
+                let sprite = apply_pose(
+                    PlayerSprite::new(player.pos, player.number, color)
+                        .with_facing(player.facing),
+                    pose,
+                );
+                sprites.push(sprite);
+                poses.push(pose);
             }
         }
     }
@@ -3860,22 +3991,14 @@ fn render_match(
             }
         };
     }
-    for sprite in &sprites {
-        let pose = rb_render::PlayerPose {
-            stride: sprite.stride,
-            kick: sprite.kick,
-            lift: sprite.lift,
-            dive: sprite.dive,
-            lean: sprite.lean,
-            arm_raise: sprite.arm_raise,
-        };
+    for (sprite, pose) in sprites.iter().zip(poses.iter()) {
         let skin = match sprite.number % 4 {
             0 => Color::rgb(214, 164, 124),
             1 => Color::rgb(160, 110, 74),
             2 => Color::rgb(110, 72, 46),
             _ => Color::rgb(240, 200, 170),
         };
-        let mesh = rb_render::model3d::player_mesh(&pose, sprite.kit, skin);
+        let mesh = rb_render::model3d::player_mesh(pose, sprite.kit, skin);
         let yaw = sprite.facing.y.atan2(sprite.facing.x);
         let transform = rb_render::Transform3::new(
             rb_render::Vec3::new(sprite.position.x, sprite.position.y, 0.0),
@@ -3888,7 +4011,7 @@ fn render_match(
             fb,
             &camera,
             sprite.position,
-            PLAYER_HEIGHT * 0.9 * (1.0 + sprite.lift * 0.8),
+            PLAYER_HEIGHT * 0.9 * (1.0 + pose.lift * 0.8),
             0.42,
             &lighting3d,
         );
@@ -5569,6 +5692,8 @@ fn run_training_window(
         .ok()
         .and_then(|value| value.parse().ok());
     let mut frames = 0u32;
+    // Poses suavizadas de los jugadores del ejercicio: se conservan entre frames.
+    let mut pose_animator = PoseAnimator::new();
 
     loop {
         frames += 1;
@@ -5655,6 +5780,8 @@ fn run_training_window(
             player_color,
             gk_color,
             shoot_hold,
+            &mut pose_animator,
+            dt,
             if collect_gpu {
                 Some(&mut gpu_meshes)
             } else {
@@ -5703,12 +5830,15 @@ fn run_training_window(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_training(
     fb: &mut Framebuffer,
     engine: &rb_sim::TrainingEngine,
     player_color: Color,
     gk_color: Color,
     shoot_hold: f32,
+    animator: &mut PoseAnimator,
+    dt: f32,
     mut gpu_meshes: Option<&mut Vec<rb_render::gpu::GpuVertex>>,
 ) {
     fb.clear(Color::rgb(18, 70, 34));
@@ -5745,31 +5875,51 @@ fn render_training(
     }
 
     let mut sprites = Vec::with_capacity(6);
+    let mut poses = Vec::with_capacity(6);
     let main_color = if engine.drill == rb_sim::TrainingDrill::Goalkeeping {
         gk_color
     } else {
         player_color
     };
-    sprites.push(
-        PlayerSprite::new(engine.player.pos, engine.player.number, main_color)
-            .with_facing(engine.player.facing)
-            .with_stride((engine.player.vel.length() / 8.0).clamp(0.0, 1.0))
-            .with_kick((engine.player.kick_timer / 0.3).clamp(0.0, 1.0))
-            .with_lift((engine.player.jump_timer / 0.35).clamp(0.0, 1.0)),
+    // Claves separadas por rol: el muro clona al jugador (mismo PlayerId).
+    let player_pose = animator.sample(
+        engine.player.player_id.0 * 8,
+        engine.player.pose(),
+        PoseContext::from_player(&engine.player, engine.ball.pos),
+        dt,
     );
+    sprites.push(apply_pose(
+        PlayerSprite::new(engine.player.pos, engine.player.number, main_color)
+            .with_facing(engine.player.facing),
+        player_pose,
+    ));
+    poses.push(player_pose);
     if let Some(gk) = &engine.goalkeeper {
-        sprites.push(
-            PlayerSprite::new(gk.pos, gk.number, gk_color)
-                .with_facing(gk.facing)
-                .with_stride((gk.vel.length() / 8.0).clamp(0.0, 1.0)),
+        let gk_pose = animator.sample(
+            gk.player_id.0 * 8 + 1,
+            gk.pose(),
+            PoseContext::from_player(gk, engine.ball.pos),
+            dt,
         );
-    }
-    for defender in &engine.wall {
-        sprites.push(PlayerSprite::new(
-            defender.pos,
-            defender.number,
-            Color::rgb(70, 90, 130),
+        sprites.push(apply_pose(
+            PlayerSprite::new(gk.pos, gk.number, gk_color).with_facing(gk.facing),
+            gk_pose,
         ));
+        poses.push(gk_pose);
+    }
+    for (index, defender) in engine.wall.iter().enumerate() {
+        let pose = animator.sample(
+            defender.player_id.0 * 8 + 2 + index as u32,
+            defender.pose(),
+            PoseContext::from_player(defender, engine.ball.pos),
+            dt,
+        );
+        sprites.push(apply_pose(
+            PlayerSprite::new(defender.pos, defender.number, Color::rgb(70, 90, 130))
+                .with_facing(defender.facing),
+            pose,
+        ));
+        poses.push(pose);
     }
     // Jugadores 3D también en el entrenamiento.
     let mut depth3d = rb_render::DepthBuffer::new(fb.width(), fb.height());
@@ -5799,16 +5949,8 @@ fn render_training(
             }
         };
     }
-    for sprite in &sprites {
-        let pose = rb_render::PlayerPose {
-            stride: sprite.stride,
-            kick: sprite.kick,
-            lift: sprite.lift,
-            dive: sprite.dive,
-            lean: sprite.lean,
-            arm_raise: sprite.arm_raise,
-        };
-        let mesh = rb_render::model3d::player_mesh(&pose, sprite.kit, rb_render::DEFAULT_SKIN_TONE);
+    for (sprite, pose) in sprites.iter().zip(poses.iter()) {
+        let mesh = rb_render::model3d::player_mesh(pose, sprite.kit, rb_render::DEFAULT_SKIN_TONE);
         let yaw = sprite.facing.y.atan2(sprite.facing.x);
         let transform = rb_render::Transform3::new(
             rb_render::Vec3::new(sprite.position.x, sprite.position.y, 0.0),
