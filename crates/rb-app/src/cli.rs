@@ -334,6 +334,7 @@ fn watch(
         hud.away_score = engine.teams[1].score;
         hud.clock_seconds = engine.clock.elapsed as u32;
         hud.half = engine.clock.half;
+        hud.stoppage_seconds = super::hud_rules::clock_added_time(&engine);
         draw_hud(&mut fb, &hud, &sprites, Some(engine.ball.pos));
 
         window.present(&fb);

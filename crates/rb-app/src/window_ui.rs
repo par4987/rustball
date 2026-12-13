@@ -31,6 +31,10 @@ use rb_ui::{
 };
 
 use crate::controls::{ControlProfile, PadState};
+use crate::hud_rules::{
+    added_time_banner, clock_added_time, draw_event_banner, draw_event_feed,
+    goal_disallowed_reason_label, FEED_LIFETIME, FEED_LINES,
+};
 use crate::player_anim::{apply_pose, PoseAnimator, PoseContext};
 
 /// Opciones de lanzamiento de un partido desde los menús.
@@ -728,6 +732,50 @@ pub fn snapshot(world: World, dir: &str) -> io::Result<()> {
             );
             write_bmp(&match_fb, &format!("{motion_dir}/frame_{frame:03}.bmp"))?;
         }
+
+        // Indicadores de reglas en el HUD: el reloj con el tiempo añadido
+        // estilo PES, el cartel del 4º árbitro y el feed de eventos nuevos.
+        // Se avanza el partido hasta el descuento de la primera mitad para que
+        // el reloj ya muestre la indicación.
+        let mut guard = 0;
+        while engine.clock.elapsed < 45.0 * 60.0 + 1.0 && guard < 20_000 {
+            engine.step(1.0 / 60.0);
+            guard += 1;
+        }
+        let mut rules_animator = PoseAnimator::new();
+        warm_up_animator(&mut rules_animator, &engine, 45);
+        render_match(
+            &mut match_fb,
+            &engine,
+            &engine.teams[0].name,
+            &engine.teams[1].name,
+            Color::rgb(200, 48, 48),
+            Color::rgb(48, 96, 200),
+            Color::rgb(0, 170, 0),
+            Color::rgb(255, 136, 0),
+            CameraMode::Broadcast,
+            world.settings.camera_height,
+            engine.ball.pos,
+            ControlProfile::default(),
+            elapsed as f32 * 0.6,
+            &[],
+            &mut rules_animator,
+            1.0 / 60.0,
+            None,
+        );
+        let added = engine.added_time_seconds();
+        draw_event_banner(&mut match_fb, &added_time_banner(added));
+        draw_event_feed(
+            &mut match_fb,
+            &[
+                ("Balón a tierra: NORTE".to_string(), 5.4),
+                ("Amarilla: J. Pérez".to_string(), 4.2),
+                ("Penal repetido: SUR".to_string(), 3.0),
+                ("Gol anulado: SUR (mano)".to_string(), 1.8),
+                (added_time_banner(added), 0.3),
+            ],
+        );
+        write_bmp(&match_fb, &format!("{dir}/hud_rules.bmp"))?;
 
         // Pantallas de presentación del partido.
         draw_match_intro(
@@ -3068,6 +3116,15 @@ fn play_match(
                         audio.react_crowd(CrowdReaction::Murmur);
                         mood_timer = mood_timer.max(2.0);
                     }
+                    MatchEventKind::GoalDisallowed { .. }
+                    | MatchEventKind::DroppedBall { .. }
+                    | MatchEventKind::DoubleTouch { .. }
+                    | MatchEventKind::Handball { .. } => audio.play(Sound::Whistle),
+                    MatchEventKind::PenaltyRetake { .. } => {
+                        audio.play(Sound::PenaltyWhistle);
+                        audio.react_crowd(CrowdReaction::Murmur);
+                        mood_timer = mood_timer.max(1.5);
+                    }
                     _ => {}
                 }
                 if let Some((description, important)) = describe_event(&engine, &event.kind) {
@@ -3088,8 +3145,8 @@ fn play_match(
                     CrowdMood::Calm
                 });
             }
-            if feed.len() > 10 {
-                let excess = feed.len() - 10;
+            if feed.len() > FEED_LINES * 2 {
+                let excess = feed.len() - FEED_LINES * 2;
                 feed.drain(0..excess);
             }
         } else {
@@ -3102,7 +3159,7 @@ fn play_match(
         for entry in feed.iter_mut() {
             entry.1 += frame_dt;
         }
-        feed.retain(|(_, age)| *age < 9.0);
+        feed.retain(|(_, age)| *age < FEED_LIFETIME);
         if let Some((_, remaining)) = banner.as_mut() {
             *remaining -= frame_dt;
             if *remaining <= 0.0 {
@@ -3222,27 +3279,9 @@ fn play_match(
 
         // Cartel de gol/tarjeta y feed de eventos.
         if let Some((text_value, _)) = &banner {
-            let scale = 3;
-            let tw = text::text_width(text_value, scale);
-            let bx = (fb.width() as i32 - tw) / 2;
-            let by = 108;
-            fb.fill_rounded_rect(
-                bx - 18,
-                by - 10,
-                tw + 36,
-                text::text_height(scale) + 20,
-                8,
-                Color::rgb(8, 14, 18),
-            );
-            text::draw_text(fb, bx, by, text_value, Color::rgb(255, 220, 60), scale);
+            draw_event_banner(fb, text_value);
         }
-        let mut feed_y = fb.height() as i32 - 48;
-        for (text_value, age) in feed.iter().rev().take(5) {
-            let fade = (1.0 - (age / 9.0)).clamp(0.0, 1.0);
-            let color = Color::rgb(40, 70, 55).lerp(Color::rgb(235, 244, 240), fade);
-            text::draw_text(fb, 16, feed_y, text_value, color, 1);
-            feed_y -= 14;
-        }
+        draw_event_feed(fb, &feed);
 
         // Barras de potencia de remate (jugador 1 y 2).
         if pause.is_none() {
@@ -3458,6 +3497,7 @@ fn render_replay(
     hud.away_score = engine.teams[1].score;
     hud.clock_seconds = engine.clock.elapsed as u32;
     hud.half = engine.clock.half;
+    hud.stoppage_seconds = clock_added_time(engine);
     draw_hud(fb, &hud, &sprites, Some(frame.ball));
 
     text::draw_text(fb, 16, 22, "REPETICIÓN", Color::rgb(255, 230, 60), 2);
@@ -4307,7 +4347,7 @@ fn render_match(
     hud.away_score = engine.teams[1].score;
     hud.clock_seconds = engine.clock.elapsed as u32;
     hud.half = engine.clock.half;
-    hud.stoppage_seconds = engine.stoppage_seconds().max(0.0) as u32;
+    hud.stoppage_seconds = clock_added_time(engine);
     hud.attack_direction = if engine.teams[0].attacking_dir > 0.0 { 1 } else { -1 };
     // Post-proceso de la escena, antes del HUD.
     apply_post(fb, &PostStyle::default());
@@ -4415,6 +4455,32 @@ fn describe_event(engine: &MatchEngine, kind: &MatchEventKind) -> Option<(String
             ),
             true,
         )),
+        MatchEventKind::AddedTime { seconds } => {
+            Some((added_time_banner(*seconds), true))
+        }
+        MatchEventKind::GoalDisallowed { team, reason } => Some((
+            format!(
+                "Gol anulado: {} ({})",
+                team_name(*team),
+                goal_disallowed_reason_label(*reason)
+            ),
+            true,
+        )),
+        MatchEventKind::PenaltyAwarded { team } => {
+            Some((format!("Penal para {}", team_name(*team)), true))
+        }
+        MatchEventKind::PenaltyRetake { team } => {
+            Some((format!("Penal repetido: {}", team_name(*team)), true))
+        }
+        MatchEventKind::DroppedBall { team } => {
+            Some((format!("Balón a tierra: {}", team_name(*team)), false))
+        }
+        MatchEventKind::DoubleTouch { team } => {
+            Some((format!("Doble toque: {}", team_name(*team)), false))
+        }
+        MatchEventKind::Handball { player, .. } => {
+            Some((format!("Mano: {}", player_name(*player)), true))
+        }
         _ => None,
     }
 }
@@ -8138,6 +8204,51 @@ mod tests {
         assert_eq!(frame.players.len(), 22);
         assert_eq!(frame.ball, engine.ball.pos);
         assert!(frame.players.iter().filter(|p| p.3).count() == 2);
+    }
+
+    #[test]
+    fn describe_event_covers_rule_events() {
+        let engine = engine_for_pause();
+        let team = engine.teams[0].team_id;
+        let player = engine.teams[0].players[0].player_id;
+
+        let (text_value, important) =
+            describe_event(&engine, &MatchEventKind::AddedTime { seconds: 120 }).unwrap();
+        assert!(text_value.contains("Tiempo añadido"), "{text_value}");
+        assert!(text_value.contains("+2"), "{text_value}");
+        assert!(important, "el anuncio del 4º árbitro merece cartel");
+
+        for (reason, expected) in [
+            (rb_sim::GoalDisallowedReason::Handball, "mano"),
+            (rb_sim::GoalDisallowedReason::Foul, "falta"),
+            (
+                rb_sim::GoalDisallowedReason::IndirectFreeKick,
+                "tiro libre indirecto",
+            ),
+        ] {
+            let (text_value, important) = describe_event(
+                &engine,
+                &MatchEventKind::GoalDisallowed { team, reason },
+            )
+            .unwrap();
+            assert!(text_value.starts_with("Gol anulado"), "{text_value}");
+            assert!(text_value.contains(expected), "{text_value}");
+            assert!(important);
+        }
+
+        let (text_value, _) =
+            describe_event(&engine, &MatchEventKind::PenaltyRetake { team }).unwrap();
+        assert!(text_value.contains("Penal repetido"), "{text_value}");
+        let (text_value, _) =
+            describe_event(&engine, &MatchEventKind::DroppedBall { team }).unwrap();
+        assert!(text_value.contains("Balón a tierra"), "{text_value}");
+        let (text_value, _) =
+            describe_event(&engine, &MatchEventKind::DoubleTouch { team }).unwrap();
+        assert!(text_value.contains("Doble toque"), "{text_value}");
+        let (text_value, important) =
+            describe_event(&engine, &MatchEventKind::Handball { team, player }).unwrap();
+        assert!(text_value.starts_with("Mano:"), "{text_value}");
+        assert!(important);
     }
 
     fn engine_for_pause() -> MatchEngine {

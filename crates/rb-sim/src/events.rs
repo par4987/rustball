@@ -42,6 +42,32 @@ pub enum MatchEventKind {
     Corner { team: TeamId },
     ThrowIn { team: TeamId },
     GoalKick { team: TeamId },
+    /// Mano (deliberada o no) del jugador de campo o del arquero fuera de su área.
+    Handball { team: TeamId, player: PlayerId },
+    /// Tiempo añadido al final de la mitad, en segundos.
+    AddedTime { seconds: u16 },
+    /// Gol anulado por una infracción previa del mismo equipo.
+    GoalDisallowed {
+        team: TeamId,
+        reason: GoalDisallowedReason,
+    },
+    /// Retoma del penal por invasión del área o adelantamiento del arquero.
+    PenaltyRetake { team: TeamId },
+    /// Balón a tierra: se reanuda sin infracción.
+    DroppedBall { team: TeamId },
+    /// Doble toque del ejecutor de un reinicio.
+    DoubleTouch { team: TeamId },
+}
+
+/// Motivo por el que se anula un gol.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GoalDisallowedReason {
+    /// Mano previa del atacante.
+    Handball,
+    /// Falta previa del atacante.
+    Foul,
+    /// Gol directo de un tiro libre indirecto.
+    IndirectFreeKick,
 }
 
 #[derive(Debug, Clone, PartialEq)]
