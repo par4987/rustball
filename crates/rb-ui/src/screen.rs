@@ -19,6 +19,7 @@ use crate::edit_fields::{
 use crate::editor::{AttributeKind, Editor, ATTRIBUTES};
 use crate::fields::ValueKind;
 use crate::legend::{self, LegendCareer, LegendField, LegendSetup, LEGEND_FIELDS};
+use crate::lineup::{player_by_number, Lineup, LineupBook};
 use crate::match_mode::{simulate_match, MatchReport};
 use crate::picker::{self, PickerFilter, PickerSort};
 use crate::save::{self, SaveSlot};
@@ -315,6 +316,9 @@ pub enum PromptTarget {
     Save,
     /// Texto del filtro de los selectores de equipo/jugador.
     PickerSearch,
+    /// Alineación de un equipo: la ventana abre el editor visual y la consola
+    /// acepta `auto`, `cap <dorsal>` o una lista de dorsales.
+    Lineup(TeamId),
 }
 
 impl PromptTarget {
@@ -334,6 +338,7 @@ impl PromptTarget {
             PromptTarget::CareerSave => "Nombre de la carrera guardada".into(),
             PromptTarget::PickerSearch => "Buscar en la lista".into(),
             PromptTarget::Save => "Nombre del guardado".into(),
+            PromptTarget::Lineup(_) => "Alineación".into(),
         }
     }
 
@@ -352,6 +357,7 @@ impl PromptTarget {
             | PromptTarget::LegendSave
             | PromptTarget::CareerSave
             | PromptTarget::PickerSearch
+            | PromptTarget::Lineup(_)
             | PromptTarget::Save => ValueKind::Text,
         }
     }
@@ -373,6 +379,7 @@ impl PromptTarget {
             | PromptTarget::LegendSave
             | PromptTarget::CareerSave
             | PromptTarget::PickerSearch
+            | PromptTarget::Lineup(_)
             | PromptTarget::Save => String::new(),
         }
     }
@@ -531,6 +538,8 @@ pub struct AppState {
     pub picker: PickerFilter,
     pub friendly_home: Option<TeamId>,
     pub friendly_away: Option<TeamId>,
+    /// Alineaciones elegidas por el usuario (once, banco y capitán).
+    pub lineups: LineupBook,
     pub career_team: Option<TeamId>,
     pub last_match: Option<MatchReport>,
     pub last_competition: Option<CompetitionOutcome>,
@@ -563,6 +572,7 @@ impl AppState {
             picker: PickerFilter::new(),
             friendly_home: None,
             friendly_away: None,
+            lineups: LineupBook::new(),
             career_team: None,
             last_match: None,
             last_competition: None,
@@ -761,6 +771,20 @@ impl AppState {
                         items.push(item(
                             format!("{label}: {formation}"),
                             Action::Prompt(PromptTarget::Team(team, TeamField::Formation)),
+                        ));
+                    }
+                }
+                // Alineación: once titular, banco y capitán. La ventana la
+                // gestiona en una cancha con mouse; la consola acepta texto.
+                for (label, team) in [
+                    ("Alineación local", self.friendly_home),
+                    ("Alineación visitante", self.friendly_away),
+                ] {
+                    if let Some(team) = team {
+                        let lineup = self.lineups.get_or_auto(&self.world, team);
+                        items.push(item(
+                            format!("{label}: {}", lineup.summary(&self.world)),
+                            Action::Prompt(PromptTarget::Lineup(team)),
                         ));
                     }
                 }
@@ -1266,6 +1290,11 @@ impl AppState {
                 items.push(item(
                     format!("Plantilla ({squad} jugadores)"),
                     Action::Navigate(Screen::TeamSquad),
+                ));
+                let lineup = self.lineups.get_or_auto(&self.world, team);
+                items.push(item(
+                    format!("Alineación: XI {}", lineup.overall(&self.world)),
+                    Action::Prompt(PromptTarget::Lineup(team)),
                 ));
                 items.push(item(
                     "Eliminar equipo",
@@ -1905,6 +1934,131 @@ impl AppState {
         }
     }
 
+    // -- alineaciones ------------------------------------------------------
+
+    /// Alineación vigente de un equipo: la guardada o una automática.
+    pub fn lineup(&self, team: TeamId) -> Lineup {
+        self.lineups.get_or_auto(&self.world, team)
+    }
+
+    /// Guarda la alineación de un equipo, reparándola contra el plantel.
+    pub fn set_lineup(&mut self, team: TeamId, mut lineup: Lineup) {
+        let formation = crate::lineup::formation_of(&self.world, team);
+        lineup.fix(&self.world, team, &formation);
+        self.lineups.set(team, lineup);
+    }
+
+    /// Recalcula la alineación automática (mejor once por overall y puesto).
+    pub fn auto_lineup(&mut self, team: TeamId) -> Lineup {
+        self.lineups.auto(&self.world, team).clone()
+    }
+
+    /// Intercambia dos jugadores de la alineación de `team`.
+    pub fn swap_lineup(&mut self, team: TeamId, a: PlayerId, b: PlayerId) -> bool {
+        let formation = crate::lineup::formation_of(&self.world, team);
+        let mut lineup = self.lineups.get_or_auto(&self.world, team);
+        if !lineup.swap(a, b) {
+            return false;
+        }
+        lineup.fix(&self.world, team, &formation);
+        self.lineups.set(team, lineup);
+        true
+    }
+
+    /// Designa capitán dentro del once titular.
+    pub fn set_lineup_captain(&mut self, team: TeamId, player: PlayerId) -> bool {
+        let mut lineup = self.lineups.get_or_auto(&self.world, team);
+        if !lineup.set_captain(player) {
+            return false;
+        }
+        self.lineups.set(team, lineup);
+        true
+    }
+
+    /// Texto del prompt de alineación: `auto`, `cap <dorsal>` o dorsales
+    /// separados por coma. La ventana intercepta esta acción y abre el editor
+    /// visual; esto es lo que queda para la consola y los tests.
+    fn apply_lineup_prompt(&mut self, team: TeamId, raw: &str) -> Result<String, String> {
+        let text_value = raw.trim();
+        let lower = text_value.to_lowercase();
+        if lower == "auto" || lower == "automatica" || lower == "automática" {
+            let lineup = self.auto_lineup(team);
+            return Ok(format!("alineación automática: {}", lineup.summary(&self.world)));
+        }
+        if let Some(rest) = lower.strip_prefix("cap ") {
+            let number: u32 = rest
+                .trim()
+                .parse()
+                .map_err(|_| "el dorsal del capitán debe ser un número".to_string())?;
+            let player = player_by_number(&self.world, team, number)
+                .ok_or_else(|| format!("no hay dorsal {number} en el equipo"))?;
+            self.set_lineup_captain(team, player);
+            let lineup = self.lineup(team);
+            return Ok(format!("capitán: {}", lineup.summary(&self.world)));
+        }
+        let numbers: Vec<u32> = text_value
+            .split(|ch: char| ch == ',' || ch == ';' || ch.is_whitespace())
+            .filter(|part| !part.is_empty())
+            .map(|part| {
+                part.parse::<u32>()
+                    .map_err(|_| format!("«{part}» no es un dorsal"))
+            })
+            .collect::<Result<_, _>>()?;
+        if numbers.is_empty() {
+            return Err("escribí dorsales, «auto» o «cap <dorsal>»".into());
+        }
+        let mut ids = Vec::with_capacity(numbers.len());
+        for number in numbers {
+            let player = player_by_number(&self.world, team, number)
+                .ok_or_else(|| format!("no hay dorsal {number} en el equipo"))?;
+            ids.push(player);
+        }
+        if ids.len() >= 11 {
+            // Lista completa: define el once en orden de puestos.
+            let mut lineup = self.lineup(team);
+            lineup.starters = ids.into_iter().take(11).collect();
+            self.set_lineup(team, lineup);
+        } else {
+            // Lista parcial: cada dorsal entra al once en lugar del titular más
+            // débil que no sea arquero (salvo que el que entra sea arquero).
+            for id in ids {
+                let lineup_now = self.lineup(team);
+                if lineup_now.starters.contains(&id) {
+                    continue;
+                }
+                let new_is_gk = self
+                    .world
+                    .player(id)
+                    .map(|player| player.position.is_goalkeeper())
+                    .unwrap_or(false);
+                let target = lineup_now
+                    .starters
+                    .iter()
+                    .copied()
+                    .filter(|starter| {
+                        new_is_gk
+                            || !self
+                                .world
+                                .player(*starter)
+                                .map(|player| player.position.is_goalkeeper())
+                                .unwrap_or(false)
+                    })
+                    .min_by_key(|starter| {
+                        self.world
+                            .player(*starter)
+                            .map(|player| player.overall())
+                            .unwrap_or(0)
+                    })
+                    .or_else(|| lineup_now.starters.last().copied());
+                if let Some(target) = target {
+                    self.swap_lineup(team, target, id);
+                }
+            }
+        }
+        let lineup = self.lineup(team);
+        Ok(format!("alineación: {}", lineup.summary(&self.world)))
+    }
+
     // -- prompts -----------------------------------------------------------
 
     pub fn begin_prompt(&mut self, target: PromptTarget) -> Outcome {
@@ -1912,6 +2066,7 @@ impl AppState {
             PromptTarget::Custom(field) => self.custom.current(*field),
             PromptTarget::Legend(field) => field.current(&self.legend_setup),
             PromptTarget::PickerSearch => self.picker.query().to_string(),
+            PromptTarget::Lineup(team) => self.lineup(*team).summary(&self.world),
             _ => target.current(&self.world),
         };
         let prompt = Prompt {
@@ -2033,6 +2188,7 @@ impl AppState {
                     self.picker.summary()
                 ))
             }
+            PromptTarget::Lineup(team) => self.apply_lineup_prompt(*team, raw),
             PromptTarget::Save => {
                 let path = save::save_world(&self.world, &self.save_dir, raw)?;
                 self.refresh_saves();
@@ -3319,6 +3475,49 @@ mod tests {
         let engine = rb_sim::MatchEngine::new(&state.world, config);
         assert_eq!(engine.teams[0].formation.name, "4-4-2");
         assert_eq!(engine.teams[1].formation.name, "3-5-2");
+    }
+
+    #[test]
+    fn friendly_setup_manages_lineup_before_playing() {
+        let mut state = AppState::sample();
+        state.navigate(Screen::FriendlySetup);
+        let home = state.friendly_home.expect("local elegido");
+
+        let index = state
+            .menu_items()
+            .iter()
+            .position(|item| item.label.starts_with("Alineación local"))
+            .expect("ítem de alineación");
+        state.set_cursor(index);
+        state.activate();
+        let prompt = state.pending_prompt.clone().expect("prompt de alineación");
+        assert_eq!(prompt.target, PromptTarget::Lineup(home));
+        state.submit_prompt("auto").unwrap();
+        let lineup = state.lineup(home);
+        assert!(lineup.is_complete());
+        assert_eq!(lineup.starters.len(), crate::lineup::STARTERS);
+        assert!(state.lineups.get(home).is_some());
+
+        // Cambiar capitán por dorsal.
+        let captain = lineup.captain.expect("capitán");
+        let other = lineup
+            .starters
+            .iter()
+            .copied()
+            .find(|id| *id != captain)
+            .unwrap();
+        let other_number = state.world.player(other).unwrap().number;
+        state.begin_prompt(PromptTarget::Lineup(home));
+        state
+            .submit_prompt(&format!("cap {other_number}"))
+            .unwrap();
+        assert_eq!(state.lineup(home).captain, Some(other));
+
+        // Dorsal inválido: el prompt queda pendiente para reintentar.
+        state.begin_prompt(PromptTarget::Lineup(home));
+        assert!(state.submit_prompt("9999").is_err());
+        assert!(state.pending_prompt.is_some());
+        state.cancel_prompt();
     }
 
     #[test]

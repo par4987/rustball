@@ -32,6 +32,7 @@ widgets sin conocer la lógica del juego.
 | `competition_mode` | jugar una competición completa (liga, copa, grupos + llave) |
 | `career` | carrera multi-temporada: `rb_comp::Season`, mercado, dirigencia y ascensos |
 | `legend` | modo «Ser leyenda»: carrera de un jugador, progresión, mercado, selección y retiro |
+| `lineup` | alineaciones: once titular, banco, capitán, auto-alineación y persistencia |
 | `match_mode` | simulación de partidos con `rb-sim` y respaldo determinista |
 | `picker` | búsqueda incremental y orden de los selectores de equipo/jugador |
 | `training` | ejercicios de entrenamiento |
@@ -89,6 +90,12 @@ los datos de equipos, jugadores, transferencias y altas/bajas.
 - **Guardado**: JSON legible de `World` (`saves/<nombre>.json`), con nombres
   saneados. La carrera es estado de sesión; el mundo (equipos, dinero,
   competiciones) se puede guardar desde la pantalla Guardar/Cargar.
+- **Alineación**: `Lineup` guarda el once en orden de puesto, el banco y el
+  capitán. `LineupBook` persiste en `saves/lineups/book.json`. La alineación no vive
+  en `rb-data` (es estado de sesión que cambia antes de cada partido) y el
+  frontend de ventana la aplica sobre `MatchEngine` antes del primer paso.
+  Auto-alineación por overall/posición, intercambio titular↔banco, capitán y
+  reasignación al cambiar de formación.
 - **Determinismo**: semillas que avanzan con cada partido; misma semilla ⇒ mismo
   resultado. La carrera no usa azar escondido: mismo mundo y semilla reproducen
   la misma temporada.

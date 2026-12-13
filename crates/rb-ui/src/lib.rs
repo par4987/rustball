@@ -13,6 +13,7 @@ pub mod edit_fields;
 pub mod editor;
 pub mod fields;
 pub mod legend;
+pub mod lineup;
 pub mod match_mode;
 pub mod picker;
 pub mod save;
@@ -52,6 +53,10 @@ pub use legend::{
     LegendSetup, LegendStats, LegendSummary, NationalCallup, NationalCareer, TransferOffer,
     LEGEND_FIELDS, LEGEND_FORCED_RETIRE_AGE, LEGEND_MARKET_LIMIT, LEGEND_RETIRE_AGE,
     LEGEND_SAVE_SUBDIR,
+};
+pub use lineup::{
+    formation_of, player_by_number, squad_players, Lineup, LineupBook, LINEUP_FILE,
+    LINEUP_SUBDIR, STARTERS,
 };
 pub use match_mode::{
     shootout, simulate_match, simulate_match_with_penalties, team_strength, MatchReport,

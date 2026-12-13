@@ -158,32 +158,41 @@ fn detail_lines(state: &AppState) -> Vec<String> {
         crate::screen::Screen::FriendlySetup => {
             let mut lines = Vec::new();
             if let Some(team) = state.friendly_home {
+                let lineup = state.lineup(team);
                 lines.push(format!(
-                    "Local: {} · fuerza {} · formación {}",
+                    "Local: {} · fuerza {} · formación {} · XI {}",
                     text::team_name(&state.world, team),
                     team_strength(&state.world, team),
                     state
                         .world
                         .team(team)
                         .map(|t| t.tactics.formation.name.clone())
-                        .unwrap_or_else(|| "-".into())
+                        .unwrap_or_else(|| "-".into()),
+                    lineup.overall(&state.world)
                 ));
             }
             if let Some(team) = state.friendly_away {
+                let lineup = state.lineup(team);
                 lines.push(format!(
-                    "Visitante: {} · fuerza {} · formación {}",
+                    "Visitante: {} · fuerza {} · formación {} · XI {}",
                     text::team_name(&state.world, team),
                     team_strength(&state.world, team),
                     state
                         .world
                         .team(team)
                         .map(|t| t.tactics.formation.name.clone())
-                        .unwrap_or_else(|| "-".into())
+                        .unwrap_or_else(|| "-".into()),
+                    lineup.overall(&state.world)
                 ));
             }
             lines.push("Reglas de amistoso: 3 cambios, banco de 7.".into());
             lines.push(
-                "La formación de cada equipo se edita antes de jugar, desde este menú.".into(),
+                "La formación y la alineación (once, banco y capitán) se editan antes de jugar."
+                    .into(),
+            );
+            lines.push(
+                "Alineación por texto: «auto», «cap <dorsal>» o dorsales separados por coma."
+                    .into(),
             );
             lines
         }
