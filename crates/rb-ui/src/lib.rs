@@ -56,7 +56,9 @@ pub use legend::{
 pub use match_mode::{
     shootout, simulate_match, simulate_match_with_penalties, team_strength, MatchReport,
 };
-pub use picker::{PickerFilter, PickerSort};
+pub use picker::{
+    team_division, team_groups, PickerFilter, PickerSort, TeamGroup,
+};
 pub use save::{
     delete_save, list_saves, load_world, save_world, saves_dir, SaveSlot, DEFAULT_SAVE_DIR,
 };

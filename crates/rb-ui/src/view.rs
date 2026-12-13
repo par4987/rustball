@@ -159,19 +159,32 @@ fn detail_lines(state: &AppState) -> Vec<String> {
             let mut lines = Vec::new();
             if let Some(team) = state.friendly_home {
                 lines.push(format!(
-                    "Local: {} · fuerza {}",
+                    "Local: {} · fuerza {} · formación {}",
                     text::team_name(&state.world, team),
-                    team_strength(&state.world, team)
+                    team_strength(&state.world, team),
+                    state
+                        .world
+                        .team(team)
+                        .map(|t| t.tactics.formation.name.clone())
+                        .unwrap_or_else(|| "-".into())
                 ));
             }
             if let Some(team) = state.friendly_away {
                 lines.push(format!(
-                    "Visitante: {} · fuerza {}",
+                    "Visitante: {} · fuerza {} · formación {}",
                     text::team_name(&state.world, team),
-                    team_strength(&state.world, team)
+                    team_strength(&state.world, team),
+                    state
+                        .world
+                        .team(team)
+                        .map(|t| t.tactics.formation.name.clone())
+                        .unwrap_or_else(|| "-".into())
                 ));
             }
             lines.push("Reglas de amistoso: 3 cambios, banco de 7.".into());
+            lines.push(
+                "La formación de cada equipo se edita antes de jugar, desde este menú.".into(),
+            );
             lines
         }
         crate::screen::Screen::MatchResult => match &state.last_match {
@@ -637,6 +650,7 @@ fn picker_lines(state: &AppState) -> Vec<String> {
         state.pick_target.label().to_string(),
         format!("{count} · {}", state.picker.summary()),
         "Buscá por nombre, ciudad, país o liga: no distingue mayúsculas ni acentos.".into(),
+        "Agrupados por país y división; las selecciones nacionales van aparte.".into(),
     ];
     if shown == 0 {
         lines.push("⚠ Sin resultados. Limpiá la búsqueda o probá con otro texto.".into());

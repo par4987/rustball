@@ -60,7 +60,7 @@ pub fn run(world: World, max_frames: Option<u32>) -> io::Result<()> {
     let mut frames = 0u32;
     let mut launch = LaunchOptions::default();
     let mut pad_buttons = [GamepadButtons::NONE; 2];
-    let mut menu_hits: Vec<rb_render::MenuHit> = Vec::new();
+    let mut menu_hits: Vec<MenuHit> = Vec::new();
     let mut audio = AudioEngine::default();
     audio.set_muted(max_frames.is_some() || !sound_enabled);
     if music_enabled {
@@ -329,7 +329,18 @@ fn activate_current(
 ) -> io::Result<()> {
     let action = state.menu_items().get(state.cursor).map(|item| item.action.clone());
     if let Some(Action::Prompt(PromptTarget::Team(team, TeamField::Formation))) = &action {
-        formation_editor(window, fb, &mut state.world, *team, theme, audio)?;
+        let team = *team;
+        if formation_editor(window, fb, &mut state.world, team, theme, audio)? {
+            let team_name = team_name(&state.world, team);
+            let formation = state
+                .world
+                .team(team)
+                .map(|team| team.tactics.formation.name.clone())
+                .unwrap_or_default();
+            state.message = Some(Message::info(format!(
+                "formación de {team_name}: {formation}"
+            )));
+        }
         return Ok(());
     }
     if let Some(Action::Run(Command::RunTraining(drill))) = &action {
@@ -815,8 +826,8 @@ fn render_screen(
     theme: &Theme,
     prompt_buffer: &str,
     launch: LaunchOptions,
-) -> Vec<rb_render::MenuHit> {
-    let mut menu_hits: Vec<rb_render::MenuHit> = Vec::new();
+) -> Vec<MenuHit> {
+    let mut menu_hits: Vec<MenuHit> = Vec::new();
     let view = state.view();
     draw_background(fb, theme);
     let width = fb.width() as i32;
@@ -848,6 +859,7 @@ fn render_screen(
     let reserved = prompt_height + message_height + 16;
     let bottom = panel_y + panel_h - 16;
     let max_visible = ((bottom - reserved - y) / line_height).clamp(1, 14) as usize;
+    let start = menu_window_start(view.menu.len(), state.cursor, max_visible);
     let layout = draw_menu_layout(
         fb,
         theme,
@@ -860,7 +872,20 @@ fn render_screen(
         max_visible,
         body_scale,
     );
-    menu_hits.extend(layout.hits);
+    // Las zonas clickeables se indexan por ítem absoluto del menú y no incluyen
+    // encabezados: clickear un encabezado no elige el equipo que sigue.
+    let actions: Vec<Action> = state
+        .menu_items()
+        .into_iter()
+        .map(|item| item.action)
+        .collect();
+    for (row, rect) in layout.hits.into_iter().enumerate() {
+        let index = start + row;
+        if matches!(actions.get(index), Some(Action::Heading)) {
+            continue;
+        }
+        menu_hits.push(MenuHit { index, rect });
+    }
 
     let mut cursor_bottom = bottom;
     if let Some(message) = &view.message {
@@ -914,10 +939,21 @@ fn render_screen(
     menu_hits
 }
 
+/// Zona clickeable de un ítem del menú: índice absoluto del ítem y rectángulo.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct MenuHit {
+    index: usize,
+    rect: rb_render::MenuHit,
+}
+
 /// Índice del ítem de menú bajo el puntero.
-fn menu_hit_test(hits: &[(i32, i32, i32, i32)], x: i32, y: i32) -> Option<usize> {
+fn menu_hit_test(hits: &[MenuHit], x: i32, y: i32) -> Option<usize> {
     hits.iter()
-        .position(|(rx, ry, rw, rh)| x >= *rx && x < rx + rw && y >= *ry && y < ry + rh)
+        .find(|hit| {
+            let (rx, ry, rw, rh) = hit.rect;
+            x >= rx && x < rx + rw && y >= ry && y < ry + rh
+        })
+        .map(|hit| hit.index)
 }
 
 // ---------------------------------------------------------------------------
@@ -3165,6 +3201,10 @@ fn describe_event(engine: &MatchEngine, kind: &MatchEventKind) -> Option<(String
 // Editor visual de formación
 // ---------------------------------------------------------------------------
 
+/// Abre el editor visual de formación de `team`.
+///
+/// Devuelve `true` si el usuario guardó los cambios (Enter/A) y `false` si
+/// canceló (Esc/B) o cerró la ventana.
 fn formation_editor(
     window: &mut Window,
     fb: &mut Framebuffer,
@@ -3172,16 +3212,14 @@ fn formation_editor(
     team: TeamId,
     theme: &Theme,
     audio: &mut AudioEngine,
-) -> io::Result<()> {
+) -> io::Result<bool> {
     let Some(team_data) = world.team(team) else {
-        return Ok(());
+        return Ok(false);
     };
     let team_name = team_data.name.clone();
-    let mut formation = team_data.tactics.formation.clone();
-    if formation.slots.len() < 11 {
-        formation = rb_data::Formation::preset("4-3-3").unwrap_or(formation);
-    }
+    let mut formation = formation_for_editor(&team_data.tactics.formation);
     let mut selected = 0usize;
+    let mut pad_buttons = GamepadButtons::NONE;
 
     loop {
         let kit = world
@@ -3191,11 +3229,13 @@ fn formation_editor(
         render_formation_editor(fb, &formation, selected, &team_name, kit, theme);
         window.present(fb);
 
+        let mut save = false;
+        let mut cancel = false;
         for event in window.poll_events() {
             match event {
                 InputEvent::Close => {
                     window.close();
-                    return Ok(());
+                    return Ok(false);
                 }
                 InputEvent::Resize { width, height } => fb.resize(width, height),
                 InputEvent::KeyDown(key) => match key {
@@ -3203,22 +3243,10 @@ fn formation_editor(
                         selected = (selected + 1) % formation.slots.len();
                         audio.play(Sound::UiMove);
                     }
-                    Key::W | Key::Up => {
-                        let y = &mut formation.slots[selected].y;
-                        *y = (*y - 0.02).clamp(0.02, 0.98);
-                    }
-                    Key::S | Key::Down => {
-                        let y = &mut formation.slots[selected].y;
-                        *y = (*y + 0.02).clamp(0.02, 0.98);
-                    }
-                    Key::A | Key::Left => {
-                        let x = &mut formation.slots[selected].x;
-                        *x = (*x - 0.02).clamp(0.02, 0.98);
-                    }
-                    Key::D | Key::Right => {
-                        let x = &mut formation.slots[selected].x;
-                        *x = (*x + 0.02).clamp(0.02, 0.98);
-                    }
+                    Key::W | Key::Up => shift_formation_slot(&mut formation, selected, 0.0, -0.02),
+                    Key::S | Key::Down => shift_formation_slot(&mut formation, selected, 0.0, 0.02),
+                    Key::A | Key::Left => shift_formation_slot(&mut formation, selected, -0.02, 0.0),
+                    Key::D | Key::Right => shift_formation_slot(&mut formation, selected, 0.02, 0.0),
                     Key::Num1 | Key::Num2 | Key::Num3 | Key::Num4 | Key::Num5 | Key::Num6 => {
                         let preset_index = match key {
                             Key::Num1 => 0,
@@ -3228,33 +3256,119 @@ fn formation_editor(
                             Key::Num5 => 4,
                             _ => 5,
                         };
-                        let presets = rb_data::Formation::preset_names();
-                        if let Some(preset) = presets
-                            .get(preset_index)
-                            .and_then(|name| rb_data::Formation::preset(name))
-                        {
-                            formation = preset;
-                            selected = selected.min(formation.slots.len() - 1);
+                        if apply_formation_preset(&mut formation, &mut selected, preset_index) {
                             audio.play(Sound::UiSelect);
                         }
                     }
-                    Key::Enter => {
-                        if let Some(team_data) = world.team_mut(team) {
-                            let mut saved = formation.clone();
-                            saved.name = format!("{} (editada)", saved.name);
-                            team_data.tactics.formation = saved;
-                        }
-                        audio.play(Sound::UiSelect);
-                        return Ok(());
-                    }
-                    Key::Escape => return Ok(()),
+                    Key::Enter => save = true,
+                    Key::Escape => cancel = true,
                     _ => {}
                 },
                 _ => {}
             }
         }
+
+        // Gamepad: cruceta mueve el puesto, LB/RB cambia de puesto,
+        // A guarda y B cancela.
+        if let Some(pad) = window.poll_gamepads()[0] {
+            let buttons = pad.buttons;
+            let edge = |now: bool, before: bool| now && !before;
+            if edge(buttons.right_shoulder, pad_buttons.right_shoulder) {
+                selected = (selected + 1) % formation.slots.len();
+                audio.play(Sound::UiMove);
+            }
+            if edge(buttons.left_shoulder, pad_buttons.left_shoulder) {
+                selected = if selected == 0 {
+                    formation.slots.len() - 1
+                } else {
+                    selected - 1
+                };
+                audio.play(Sound::UiMove);
+            }
+            if edge(buttons.dpad_up, pad_buttons.dpad_up) {
+                shift_formation_slot(&mut formation, selected, 0.0, -0.02);
+            }
+            if edge(buttons.dpad_down, pad_buttons.dpad_down) {
+                shift_formation_slot(&mut formation, selected, 0.0, 0.02);
+            }
+            if edge(buttons.dpad_left, pad_buttons.dpad_left) {
+                shift_formation_slot(&mut formation, selected, -0.02, 0.0);
+            }
+            if edge(buttons.dpad_right, pad_buttons.dpad_right) {
+                shift_formation_slot(&mut formation, selected, 0.02, 0.0);
+            }
+            if edge(buttons.a, pad_buttons.a) {
+                save = true;
+            }
+            if edge(buttons.b, pad_buttons.b) {
+                cancel = true;
+            }
+            pad_buttons = buttons;
+        }
+
+        if save {
+            if let Some(team_data) = world.team_mut(team) {
+                team_data.tactics.formation = edited_formation(&formation);
+            }
+            audio.play(Sound::UiSelect);
+            return Ok(true);
+        }
+        if cancel {
+            return Ok(false);
+        }
         std::thread::sleep(Duration::from_millis(16));
     }
+}
+
+/// Formación lista para editar: si viene incompleta se usa el preset 4-3-3.
+fn formation_for_editor(formation: &rb_data::Formation) -> rb_data::Formation {
+    if formation.slots.len() >= 11 {
+        formation.clone()
+    } else {
+        rb_data::Formation::preset("4-3-3").unwrap_or_else(|| formation.clone())
+    }
+}
+
+/// Copia de la formación marcada como editada, sin acumular el sufijo.
+fn edited_formation(formation: &rb_data::Formation) -> rb_data::Formation {
+    let mut saved = formation.clone();
+    let base = saved
+        .name
+        .trim_end_matches(" (editada)")
+        .trim()
+        .to_string();
+    saved.name = format!("{base} (editada)");
+    saved
+}
+
+/// Mueve un puesto de la formación dentro de los límites de la cancha.
+fn shift_formation_slot(
+    formation: &mut rb_data::Formation,
+    selected: usize,
+    dx: f32,
+    dy: f32,
+) {
+    if let Some(slot) = formation.slots.get_mut(selected) {
+        slot.x = (slot.x + dx).clamp(0.02, 0.98);
+        slot.y = (slot.y + dy).clamp(0.02, 0.98);
+    }
+}
+
+/// Reemplaza la formación por el preset `index`. Devuelve `false` si no existe.
+fn apply_formation_preset(
+    formation: &mut rb_data::Formation,
+    selected: &mut usize,
+    index: usize,
+) -> bool {
+    let Some(preset) = rb_data::Formation::preset_names()
+        .get(index)
+        .and_then(|name| rb_data::Formation::preset(name))
+    else {
+        return false;
+    };
+    *formation = preset;
+    *selected = (*selected).min(formation.slots.len().saturating_sub(1));
+    true
 }
 
 fn render_formation_editor(
@@ -3325,11 +3439,11 @@ fn render_formation_editor(
         fb,
         panel_x + 24,
         panel_y + panel_h - 40,
-        "WASD/flechas mover · Tab siguiente · 1-6 preset · Enter guardar · Esc cancelar",
+        "WASD/flechas mover · Tab puesto · 1-6 preset · Enter guardar · Esc cancelar · pad: cruceta, LB/RB, A/B",
         theme.dim,
         1,
     );
-    draw_footer(fb, theme, "Enter guardar · Esc cancelar", 1);
+    draw_footer(fb, theme, "Enter guardar · Esc cancelar · A/B con gamepad", 1);
 }
 
 fn draw_formation_pitch(fb: &mut Framebuffer, x: i32, y: i32, w: i32, h: i32) {
@@ -4314,6 +4428,57 @@ fn play_competition_mode(
     }
 }
 
+/// Fila del selector de equipos: un encabezado de grupo o un equipo.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum TeamPickRow {
+    Heading(String),
+    Team(TeamId),
+}
+
+impl TeamPickRow {
+    fn is_heading(&self) -> bool {
+        matches!(self, TeamPickRow::Heading(_))
+    }
+}
+
+/// Filas del selector de equipos agrupadas por país y división, con las
+/// selecciones aparte. El orden lo fija [`rb_ui::team_groups`].
+fn team_pick_rows(world: &World, teams: &[TeamId]) -> Vec<TeamPickRow> {
+    let mut rows = Vec::new();
+    for group in rb_ui::team_groups(world, teams) {
+        rows.push(TeamPickRow::Heading(group.heading()));
+        rows.extend(group.teams.into_iter().map(TeamPickRow::Team));
+    }
+    rows
+}
+
+/// Índice navegable `dir` pasos desde `cursor`, salteando encabezados y con
+/// vuelta al principio/fin.
+fn step_team_row(rows: &[TeamPickRow], cursor: usize, dir: isize) -> usize {
+    let len = rows.len();
+    if len == 0 {
+        return 0;
+    }
+    let mut index = cursor.min(len - 1) as isize;
+    for _ in 0..len {
+        index = (index + dir).rem_euclid(len as isize);
+        if !rows[index as usize].is_heading() {
+            return index as usize;
+        }
+    }
+    cursor.min(len - 1)
+}
+
+/// Primera fila de la ventana visible del menú (misma fórmula que el renderer).
+fn menu_window_start(items: usize, cursor: usize, max_visible: usize) -> usize {
+    let visible = max_visible.clamp(1, items.max(1));
+    if items <= visible {
+        0
+    } else {
+        cursor.saturating_sub(visible / 2).min(items - visible)
+    }
+}
+
 fn pick_team(
     window: &mut Window,
     fb: &mut Framebuffer,
@@ -4322,7 +4487,9 @@ fn pick_team(
     theme: &Theme,
     audio: &mut AudioEngine,
 ) -> io::Result<Option<TeamId>> {
-    let mut cursor = 0usize;
+    let rows = team_pick_rows(world, teams);
+    let mut cursor = rows.iter().position(|row| !row.is_heading()).unwrap_or(0);
+    let mut pad_buttons = GamepadButtons::NONE;
     loop {
         draw_background(fb, theme);
         let width = fb.width() as i32;
@@ -4334,10 +4501,16 @@ fn pick_team(
         let panel_h = height - panel_y - 56;
         draw_panel(fb, theme, panel_x, panel_y, panel_w, panel_h);
 
-        let items: Vec<String> = teams.iter().map(|t| team_name(world, *t)).collect();
+        let items: Vec<String> = rows
+            .iter()
+            .map(|row| match row {
+                TeamPickRow::Heading(text) => text.clone(),
+                TeamPickRow::Team(team) => team_name(world, *team),
+            })
+            .collect();
         let line_height = 30;
         let max_visible = ((panel_h - 40) / line_height).clamp(1, 14) as usize;
-        draw_menu(
+        let layout = draw_menu_layout(
             fb,
             theme,
             panel_x + 30,
@@ -4349,24 +4522,43 @@ fn pick_team(
             max_visible,
             2,
         );
-        draw_footer(fb, theme, "W/S mover · Enter elegir · Esc cancelar", 2);
+        draw_footer(
+            fb,
+            theme,
+            "W/S/flechas mover · Enter elegir · Esc cancelar · pad: cruceta, A, B",
+            2,
+        );
 
         // Escudo del equipo resaltado.
-        if let Some(team) = teams.get(cursor).and_then(|id| world.team(*id)) {
-            let primary = Color::from_hex(&team.colors.primary).unwrap_or(theme.accent);
-            let secondary = Color::from_hex(&team.colors.secondary).unwrap_or(Color::WHITE);
-            rb_render::draw_team_crest(
-                fb,
-                panel_x + panel_w - 140,
-                panel_y + 24,
-                96,
-                &team.name,
-                primary,
-                secondary,
-            );
+        if let Some(TeamPickRow::Team(team)) = rows.get(cursor) {
+            if let Some(team) = world.team(*team) {
+                let primary = Color::from_hex(&team.colors.primary).unwrap_or(theme.accent);
+                let secondary =
+                    Color::from_hex(&team.colors.secondary).unwrap_or(Color::WHITE);
+                rb_render::draw_team_crest(
+                    fb,
+                    panel_x + panel_w - 140,
+                    panel_y + 24,
+                    96,
+                    &team.name,
+                    primary,
+                    secondary,
+                );
+            }
         }
         window.present(fb);
 
+        let mut chosen: Option<Option<TeamId>> = None;
+        let start = menu_window_start(items.len(), cursor, max_visible);
+        let hits: Vec<MenuHit> = layout
+            .hits
+            .iter()
+            .enumerate()
+            .map(|(row, rect)| MenuHit {
+                index: start + row,
+                rect: *rect,
+            })
+            .collect();
         for event in window.poll_events() {
             match event {
                 InputEvent::Close => {
@@ -4375,22 +4567,69 @@ fn pick_team(
                 }
                 InputEvent::Resize { width, height } => fb.resize(width, height),
                 InputEvent::KeyDown(Key::Up) | InputEvent::KeyDown(Key::W) => {
-                    cursor = cursor.saturating_sub(1);
+                    cursor = step_team_row(&rows, cursor, -1);
                     audio.play(Sound::UiMove);
                 }
                 InputEvent::KeyDown(Key::Down) | InputEvent::KeyDown(Key::S) => {
-                    if cursor + 1 < teams.len() {
-                        cursor += 1;
-                        audio.play(Sound::UiMove);
-                    }
+                    cursor = step_team_row(&rows, cursor, 1);
+                    audio.play(Sound::UiMove);
                 }
                 InputEvent::KeyDown(Key::Enter) => {
-                    audio.play(Sound::UiSelect);
-                    return Ok(Some(teams[cursor]));
+                    if let Some(TeamPickRow::Team(team)) = rows.get(cursor) {
+                        audio.play(Sound::UiSelect);
+                        chosen = Some(Some(*team));
+                    }
                 }
-                InputEvent::KeyDown(Key::Escape) => return Ok(None),
+                InputEvent::KeyDown(Key::Escape) => chosen = Some(None),
+                InputEvent::MouseMove { x, y } => {
+                    if let Some(index) = menu_hit_test(&hits, x, y) {
+                        if matches!(rows.get(index), Some(TeamPickRow::Team(_))) {
+                            cursor = index;
+                        }
+                    }
+                }
+                InputEvent::MouseDown {
+                    button: rb_render::MouseButton::Left,
+                    x,
+                    y,
+                } => {
+                    if let Some(index) = menu_hit_test(&hits, x, y) {
+                        if let Some(TeamPickRow::Team(team)) = rows.get(index) {
+                            audio.play(Sound::UiSelect);
+                            chosen = Some(Some(*team));
+                        }
+                    }
+                }
                 _ => {}
             }
+        }
+
+        // Gamepad: cruceta para moverse, A elegir, B cancelar.
+        if let Some(pad) = window.poll_gamepads()[0] {
+            let buttons = pad.buttons;
+            let edge = |now: bool, before: bool| now && !before;
+            if edge(buttons.dpad_up, pad_buttons.dpad_up) {
+                cursor = step_team_row(&rows, cursor, -1);
+                audio.play(Sound::UiMove);
+            }
+            if edge(buttons.dpad_down, pad_buttons.dpad_down) {
+                cursor = step_team_row(&rows, cursor, 1);
+                audio.play(Sound::UiMove);
+            }
+            if edge(buttons.a, pad_buttons.a) {
+                if let Some(TeamPickRow::Team(team)) = rows.get(cursor) {
+                    audio.play(Sound::UiSelect);
+                    chosen = Some(Some(*team));
+                }
+            }
+            if edge(buttons.b, pad_buttons.b) {
+                chosen = Some(None);
+            }
+            pad_buttons = buttons;
+        }
+
+        if let Some(choice) = chosen {
+            return Ok(choice);
         }
         std::thread::sleep(Duration::from_millis(16));
     }
@@ -4757,6 +4996,83 @@ mod tests {
         assert_eq!(key_char(Key::Num3, true), Some('#'));
         assert_eq!(key_char(Key::Space, false), Some(' '));
         assert_eq!(key_char(Key::Enter, false), None);
+    }
+
+    #[test]
+    fn edited_formation_marks_once_and_keeps_base_name() {
+        let formation = rb_data::Formation::preset("4-4-2").unwrap();
+        let first = edited_formation(&formation);
+        assert_eq!(first.name, "4-4-2 (editada)");
+        assert_eq!(first.slots, formation.slots);
+        // Volver a editar no acumula el sufijo.
+        let second = edited_formation(&first);
+        assert_eq!(second.name, "4-4-2 (editada)");
+    }
+
+    #[test]
+    fn formation_for_editor_completes_short_formations() {
+        let mut short = rb_data::Formation::preset("4-3-3").unwrap();
+        short.slots.truncate(5);
+        let completed = formation_for_editor(&short);
+        assert_eq!(completed.slots.len(), 11);
+        // Una formación válida se respeta tal cual.
+        let full = rb_data::Formation::preset("3-5-2").unwrap();
+        assert_eq!(formation_for_editor(&full), full);
+    }
+
+    #[test]
+    fn formation_slot_moves_are_clamped() {
+        let mut formation = rb_data::Formation::preset("4-3-3").unwrap();
+        shift_formation_slot(&mut formation, 0, 5.0, 5.0);
+        assert_eq!(formation.slots[0].x, 0.98);
+        assert_eq!(formation.slots[0].y, 0.98);
+        shift_formation_slot(&mut formation, 0, -5.0, -5.0);
+        assert_eq!(formation.slots[0].x, 0.02);
+        assert_eq!(formation.slots[0].y, 0.02);
+        // Un índice inválido no rompe.
+        shift_formation_slot(&mut formation, 999, 0.1, 0.1);
+    }
+
+    #[test]
+    fn formation_presets_replace_slots_and_clamp_selection() {
+        let mut formation = rb_data::Formation::preset("4-3-3").unwrap();
+        let mut selected = 10;
+        assert!(apply_formation_preset(&mut formation, &mut selected, 1));
+        assert_eq!(formation.name, "4-4-2");
+        assert_eq!(formation.slots.len(), 11);
+        assert!(selected < formation.slots.len());
+        assert!(!apply_formation_preset(&mut formation, &mut selected, 99));
+    }
+
+    #[test]
+    fn team_pick_rows_group_and_skip_headings() {
+        let world = World::sample();
+        let ids: Vec<TeamId> = world.teams.keys().copied().collect();
+        let rows = team_pick_rows(&world, &ids);
+        assert!(rows.iter().any(|row| matches!(row, TeamPickRow::Heading(_))));
+        let first = rows
+            .iter()
+            .position(|row| !row.is_heading())
+            .expect("hay equipos");
+
+        let mut cursor = first;
+        for _ in 0..rows.len() * 2 {
+            cursor = step_team_row(&rows, cursor, 1);
+            assert!(!rows[cursor].is_heading());
+            cursor = step_team_row(&rows, cursor, -1);
+            assert!(!rows[cursor].is_heading());
+        }
+
+        // También desde un encabezado se sale al equipo siguiente.
+        let heading = rows.iter().position(TeamPickRow::is_heading).unwrap();
+        assert!(!rows[step_team_row(&rows, heading, 1)].is_heading());
+    }
+
+    #[test]
+    fn menu_window_start_centers_cursor() {
+        assert_eq!(menu_window_start(5, 2, 10), 0);
+        assert_eq!(menu_window_start(100, 50, 10), 45);
+        assert_eq!(menu_window_start(100, 99, 10), 90);
     }
 
     fn season_with_league() -> (World, Season, CompetitionId, TeamId) {
@@ -5142,9 +5458,18 @@ mod tests {
 
     #[test]
     fn menu_hit_test_maps_points_to_items() {
-        let hits = [(10, 10, 100, 20), (10, 40, 100, 20)];
-        assert_eq!(menu_hit_test(&hits, 50, 15), Some(0));
-        assert_eq!(menu_hit_test(&hits, 50, 45), Some(1));
+        let hits = [
+            MenuHit {
+                index: 3,
+                rect: (10, 10, 100, 20),
+            },
+            MenuHit {
+                index: 7,
+                rect: (10, 40, 100, 20),
+            },
+        ];
+        assert_eq!(menu_hit_test(&hits, 50, 15), Some(3));
+        assert_eq!(menu_hit_test(&hits, 50, 45), Some(7));
         assert_eq!(menu_hit_test(&hits, 5, 15), None);
         assert_eq!(menu_hit_test(&hits, 50, 100), None);
     }

@@ -2,7 +2,8 @@
 //!
 //! Sirve como contrato para futuros frontends: ventana, consola o tests.
 
-use rb_ui::{AppState, PromptTarget, Screen, TeamField};
+use rb_sim::{MatchConfig, MatchEngine};
+use rb_ui::{Action, AppState, PromptTarget, Screen, TeamField};
 
 #[test]
 fn friendly_flow_through_public_api() {
@@ -40,6 +41,100 @@ fn friendly_flow_through_public_api() {
     let view = state.view();
     assert!(view.title.contains("Resultado"));
     assert!(view.to_text().contains(" - "));
+}
+
+#[test]
+fn choose_teams_edit_formations_then_play() {
+    let mut state = AppState::sample();
+    state.navigate(Screen::FriendlySetup);
+
+    // Local: activar «Local» y elegir el primer equipo del selector agrupado.
+    state.set_cursor(0);
+    state.activate();
+    assert_eq!(state.screen, Screen::TeamPicker);
+    let first_team = state
+        .menu_items()
+        .iter()
+        .position(|item| matches!(item.action, Action::PickTeam(_)))
+        .expect("hay equipos en el selector");
+    state.set_cursor(first_team);
+    state.activate();
+    let home = state.friendly_home.expect("local elegido");
+
+    // Visitante: un equipo distinto del local.
+    let away_item = state
+        .menu_items()
+        .iter()
+        .position(|item| item.label.starts_with("Visitante"))
+        .expect("ítem visitante");
+    state.set_cursor(away_item);
+    state.activate();
+    let other_team = state
+        .menu_items()
+        .iter()
+        .position(|item| matches!(&item.action, Action::PickTeam(id) if *id != home))
+        .expect("hay otro equipo");
+    state.set_cursor(other_team);
+    state.activate();
+    let away = state.friendly_away.expect("visitante elegido");
+    assert_ne!(home, away);
+
+    // Formación de ambos equipos antes de jugar.
+    for (label, formation) in [
+        ("Formación local", "4-4-2"),
+        ("Formación visitante", "3-5-2"),
+    ] {
+        let index = state
+            .menu_items()
+            .iter()
+            .position(|item| item.label.starts_with(label))
+            .unwrap_or_else(|| panic!("falta {label}"));
+        state.set_cursor(index);
+        state.activate();
+        assert!(state.pending_prompt.is_some(), "{label} abre el editor");
+        state.submit_prompt(formation).unwrap();
+    }
+    assert_eq!(state.world.team(home).unwrap().tactics.formation.name, "4-4-2");
+    assert_eq!(state.world.team(away).unwrap().tactics.formation.name, "3-5-2");
+
+    // Iniciar el partido usa las formaciones editadas.
+    let play = state
+        .menu_items()
+        .iter()
+        .position(|item| item.label.contains("Jugar amistoso"))
+        .expect("ítem jugar");
+    state.set_cursor(play);
+    state.activate();
+    assert_eq!(state.screen, Screen::MatchResult);
+    let report = state.last_match.as_ref().expect("partido jugado");
+    assert_eq!((report.home, report.away), (home, away));
+
+    let engine = MatchEngine::new(
+        &state.world,
+        MatchConfig::friendly(&state.world, home, away, 7),
+    );
+    assert_eq!(engine.teams[0].formation.name, "4-4-2");
+    assert_eq!(engine.teams[1].formation.name, "3-5-2");
+}
+
+#[test]
+fn team_picker_shows_group_headings() {
+    let mut state = AppState::sample();
+    state.navigate(Screen::FriendlySetup);
+    state.set_cursor(0);
+    state.activate();
+    assert_eq!(state.screen, Screen::TeamPicker);
+
+    let items = state.menu_items();
+    let headings = items
+        .iter()
+        .filter(|item| item.action == Action::Heading)
+        .count();
+    assert!(headings >= 8, "encabezados por país y división: {headings}");
+    assert!(
+        items.last().unwrap().action == Action::Back,
+        "el menú cierra con Volver"
+    );
 }
 
 #[test]

@@ -10,8 +10,13 @@
 //! La comparación normaliza mayúsculas y acentos y exige que *todos* los
 //! términos de la consulta aparezcan en el texto buscado: «sur bue» encuentra
 //! «Atlético del Sur» por nombre y ciudad.
+//!
+//! Para elegir entre cientos de equipos la lista se agrupa por país y división
+//! con [`team_groups`], dejando las selecciones nacionales en su propio grupo.
 
-use rb_data::{CompetitionKind, TeamId, World};
+use std::collections::BTreeMap;
+
+use rb_data::{Competition, CompetitionKind, TeamId, World};
 
 /// Criterio de orden de la lista filtrada.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -105,25 +110,143 @@ pub fn matches(haystack: &str, query: &str) -> bool {
     tokens.all(|token| haystack.contains(token))
 }
 
+/// Liga/división principal de un equipo: la liga de menor nivel que lo contiene.
+///
+/// Ante empate de nivel gana la liga del país del equipo (si existe) y después
+/// la que se llama primero alfabéticamente, para que el resultado no dependa
+/// del orden de inserción de las competiciones.
+pub fn team_division<'a>(world: &'a World, team: TeamId) -> Option<&'a Competition> {
+    let country = world.team(team).map(|t| t.country.trim()).unwrap_or("");
+    world
+        .competitions
+        .values()
+        .filter(|competition| {
+            competition.kind == CompetitionKind::League && competition.teams.contains(&team)
+        })
+        .min_by_key(|competition| {
+            (
+                competition.country != country,
+                competition.level,
+                normalize(&competition.name),
+            )
+        })
+}
+
 /// Liga principal de un equipo: la primera competición de liga que lo contiene.
 ///
 /// Si no juega ninguna liga se usa la primera competición que lo incluya (copa,
 /// supercopa, etc.) para que el orden por liga no quede vacío; si no está
 /// inscripto en nada, se devuelve un texto vacío.
 pub fn team_league(world: &World, team: TeamId) -> String {
-    let mut fallback = String::new();
-    for competition in world.competitions.values() {
-        if !competition.teams.contains(&team) {
-            continue;
-        }
-        if competition.kind == CompetitionKind::League {
-            return competition.name.clone();
-        }
-        if fallback.is_empty() {
-            fallback = competition.name.clone();
+    if let Some(division) = team_division(world, team) {
+        return division.name.clone();
+    }
+    world
+        .competitions
+        .values()
+        .find(|competition| competition.teams.contains(&team))
+        .map(|competition| competition.name.clone())
+        .unwrap_or_default()
+}
+
+/// Grupo de equipos del selector: un país con una división, o las selecciones.
+///
+/// Los grupos son la unidad de navegación de la lista: cada uno lleva su
+/// encabezado ([`TeamGroup::heading`]) y los equipos que lo integran en el
+/// orden en que los recibió [`team_groups`] (el orden que fijó el filtro).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TeamGroup {
+    /// País del grupo (vacío en el grupo de selecciones).
+    pub country: String,
+    /// Liga/división del grupo (vacía si el club no juega ninguna).
+    pub division: String,
+    /// Nivel de la división: 0 en selecciones y `u8::MAX` sin liga.
+    pub level: u8,
+    /// ¿Es el grupo de selecciones nacionales?
+    pub national: bool,
+    /// Equipos del grupo.
+    pub teams: Vec<TeamId>,
+}
+
+impl TeamGroup {
+    /// Encabezado del grupo para el menú, con la cantidad de equipos.
+    ///
+    /// El texto es ASCII salvo los acentos del país a propósito: el renderer de
+    /// la ventana solo tiene glifos ASCII imprimibles y descarta el resto.
+    pub fn heading(&self) -> String {
+        if self.national {
+            format!("SELECCIONES NACIONALES ({})", self.teams.len())
+        } else if self.division.is_empty() {
+            format!(
+                "{} | Sin liga ({})",
+                self.country.to_uppercase(),
+                self.teams.len()
+            )
+        } else {
+            format!(
+                "{} | {} ({})",
+                self.country.to_uppercase(),
+                self.division,
+                self.teams.len()
+            )
         }
     }
-    fallback
+}
+
+/// Agrupa los equipos por país y división, con las selecciones en su propio
+/// grupo al final.
+///
+/// El orden de los grupos es estable e independiente del orden recibido:
+/// clubes por país (alfabético sin acentos), nivel de división y nombre de
+/// liga; después las selecciones nacionales. Dentro de cada grupo se respeta
+/// el orden de `teams`, que es el que produce el filtro/orden del selector.
+/// Los ids repetidos o inexistentes no duplican equipos: se ignoran.
+pub fn team_groups(world: &World, teams: &[TeamId]) -> Vec<TeamGroup> {
+    // Clave de orden: (selecciones?, país, nivel, división) normalizada.
+    let mut groups: BTreeMap<(u8, String, u8, String), TeamGroup> = BTreeMap::new();
+    let mut seen: Vec<TeamId> = Vec::new();
+    for id in teams {
+        if seen.contains(id) {
+            continue;
+        }
+        let Some(team) = world.team(*id) else {
+            continue;
+        };
+        seen.push(*id);
+        let (key, group) = if rb_data::international::country_of_name(&team.name).is_some() {
+            (
+                (1, String::new(), 0, String::new()),
+                TeamGroup {
+                    country: String::new(),
+                    division: String::new(),
+                    level: 0,
+                    national: true,
+                    teams: Vec::new(),
+                },
+            )
+        } else {
+            let country = match team.country.trim() {
+                "" => "Sin país".to_string(),
+                name => name.to_string(),
+            };
+            let (division, level) = match team_division(world, *id) {
+                Some(competition) => (competition.name.clone(), competition.level),
+                None => (String::new(), u8::MAX),
+            };
+            (
+                (0, normalize(&country), level, normalize(&division)),
+                TeamGroup {
+                    country,
+                    division,
+                    level,
+                    national: false,
+                    teams: Vec::new(),
+                },
+            )
+        };
+        groups.entry(key).or_insert(group).teams.push(*id);
+    }
+    groups.into_values().collect()
 }
 
 /// Filtro incremental + criterio de orden del selector.
@@ -330,5 +453,141 @@ mod tests {
         let mut world = World::sample();
         let id = world.create_team("Sin Liga FC");
         assert_eq!(team_league(&world, id), "");
+    }
+
+    #[test]
+    fn team_division_prefers_lowest_level_league() {
+        let mut world = World::empty();
+        let team = world.create_team("Test FC");
+        world.team_mut(team).unwrap().country = "Argentina".into();
+
+        let mut segunda = Competition::empty(world.alloc_competition_id());
+        segunda.name = "Segunda".into();
+        segunda.kind = CompetitionKind::League;
+        segunda.level = 4;
+        segunda.teams = vec![team];
+        world.add_competition(segunda);
+
+        let mut primera = Competition::empty(world.alloc_competition_id());
+        primera.name = "Primera".into();
+        primera.kind = CompetitionKind::League;
+        primera.level = 3;
+        primera.teams = vec![team];
+        world.add_competition(primera);
+
+        assert_eq!(team_division(&world, team).unwrap().name, "Primera");
+        assert_eq!(team_league(&world, team), "Primera");
+    }
+
+    #[test]
+    fn groups_cover_every_team_once() {
+        let world = World::sample();
+        let ids: Vec<TeamId> = world.teams.keys().copied().collect();
+        let groups = team_groups(&world, &ids);
+
+        let mut flattened: Vec<TeamId> =
+            groups.iter().flat_map(|g| g.teams.iter().copied()).collect();
+        flattened.sort();
+        let mut expected = ids.clone();
+        expected.sort();
+        assert_eq!(flattened, expected, "cada equipo aparece una sola vez");
+
+        // Los ids repetidos o inexistentes no duplican entradas.
+        let with_noise: Vec<TeamId> = ids
+            .iter()
+            .copied()
+            .chain(ids.iter().copied())
+            .chain([TeamId(999_999)])
+            .collect();
+        let noisy = team_groups(&world, &with_noise);
+        assert_eq!(noisy, groups);
+    }
+
+    #[test]
+    fn selections_have_their_own_group_at_the_end() {
+        let world = World::sample();
+        let selections: Vec<TeamId> = rb_data::international::national_teams(&world)
+            .iter()
+            .map(|national| national.team)
+            .collect();
+        assert!(selections.len() >= 2, "el mundo de ejemplo trae selecciones");
+
+        let ids: Vec<TeamId> = world.teams.keys().copied().collect();
+        let groups = team_groups(&world, &ids);
+        assert_eq!(
+            groups.iter().filter(|group| group.national).count(),
+            1,
+            "un solo grupo de selecciones"
+        );
+        let national = groups.last().unwrap();
+        assert!(national.national, "las selecciones van al final");
+        let mut in_group = national.teams.clone();
+        in_group.sort();
+        let mut expected = selections.clone();
+        expected.sort();
+        assert_eq!(in_group, expected);
+        assert_eq!(
+            national.heading(),
+            format!("SELECCIONES NACIONALES ({})", selections.len())
+        );
+        assert!(groups
+            .iter()
+            .take(groups.len() - 1)
+            .all(|group| !group.national));
+    }
+
+    #[test]
+    fn groups_are_ordered_by_country_and_division() {
+        let world = World::sample();
+        let ids: Vec<TeamId> = world.teams.keys().copied().collect();
+        let groups = team_groups(&world, &ids);
+        let clubs: Vec<&TeamGroup> = groups.iter().filter(|group| !group.national).collect();
+
+        let keys: Vec<(String, u8, String)> = clubs
+            .iter()
+            .map(|group| {
+                (
+                    normalize(&group.country),
+                    group.level,
+                    normalize(&group.division),
+                )
+            })
+            .collect();
+        let mut sorted = keys.clone();
+        sorted.sort();
+        assert_eq!(keys, sorted, "clubes ordenados por país, nivel y liga");
+
+        // Cada grupo es homogéneo: todos sus equipos comparten división.
+        for group in &clubs {
+            for team in &group.teams {
+                let division = team_division(&world, *team);
+                assert_eq!(
+                    division.map(|c| c.name.as_str()).unwrap_or(""),
+                    group.division.as_str()
+                );
+                assert_eq!(division.map(|c| c.level).unwrap_or(u8::MAX), group.level);
+                assert_eq!(world.team(*team).unwrap().country.trim(), group.country);
+            }
+        }
+
+        // Estable: el orden de los grupos no depende del orden de entrada.
+        let mut reversed = ids.clone();
+        reversed.reverse();
+        let reversed_groups = team_groups(&world, &reversed);
+        let headings: Vec<String> = groups.iter().map(TeamGroup::heading).collect();
+        let reversed_headings: Vec<String> =
+            reversed_groups.iter().map(TeamGroup::heading).collect();
+        assert_eq!(headings, reversed_headings);
+    }
+
+    #[test]
+    fn group_heading_for_team_without_league() {
+        let mut world = World::empty();
+        let team = world.create_team("Suelto FC");
+        let groups = team_groups(&world, &[team]);
+        assert_eq!(groups.len(), 1);
+        assert!(!groups[0].national);
+        assert_eq!(groups[0].division, "");
+        assert_eq!(groups[0].heading(), "SIN PAÍS | Sin liga (1)");
     }
 }

@@ -183,7 +183,7 @@ impl Screen {
     pub fn help(self) -> &'static str {
         match self {
             Screen::MainMenu => "Elegí un modo offline para empezar.",
-            Screen::FriendlySetup => "Elegí dos equipos y jugá un amistoso.",
+            Screen::FriendlySetup => "Elegí dos equipos, ajustá la formación y jugá un amistoso.",
             Screen::MatchResult => "Resumen del último partido simulado.",
             Screen::CompetitionMenu => "Ligas, copas y competiciones personalizadas.",
             Screen::CompetitionDetail => "Equipos, reglas y simulación de la competición.",
@@ -215,7 +215,7 @@ impl Screen {
             Screen::CompetitionEditor => "Creá competiciones o editá las existentes.",
             Screen::Settings => "Preferencias generales del juego.",
             Screen::SaveLoad => "Guardá o cargá partidas del directorio saves/.",
-            Screen::TeamPicker => "Elegí un equipo de la lista.",
+            Screen::TeamPicker => "Elegí un equipo: la lista está agrupada por país y división.",
             Screen::PlayerPicker => "Elegí un jugador de la lista.",
         }
     }
@@ -401,6 +401,9 @@ pub enum Action {
     OpenCompetition(CompetitionId),
     PickTeam(TeamId),
     PickPlayer(PlayerId),
+    /// Encabezado de grupo de una lista: se muestra pero no se activa ni se
+    /// recorre con el cursor.
+    Heading,
     Run(Command),
 }
 
@@ -649,36 +652,62 @@ impl AppState {
         self.pending_prompt = None;
     }
 
-    pub fn cursor_up(&mut self) {
-        let len = self.menu_items().len();
+    /// ¿El ítem en `index` es un encabezado de grupo (no activable)?
+    fn is_heading(items: &[MenuItem], index: usize) -> bool {
+        matches!(
+            items.get(index).map(|item| &item.action),
+            Some(Action::Heading)
+        )
+    }
+
+    /// Mueve el cursor `dir` posiciones (con vuelta) salteando encabezados.
+    fn step_cursor(&mut self, dir: isize) {
+        let items = self.menu_items();
+        let len = items.len();
         if len == 0 {
             self.cursor = 0;
             return;
         }
-        self.cursor = if self.cursor == 0 {
-            len - 1
-        } else {
-            self.cursor - 1
-        };
+        let mut index = self.cursor.min(len - 1) as isize;
+        for _ in 0..len {
+            index = (index + dir).rem_euclid(len as isize);
+            if !Self::is_heading(&items, index as usize) {
+                self.cursor = index as usize;
+                return;
+            }
+        }
+    }
+
+    pub fn cursor_up(&mut self) {
+        self.step_cursor(-1);
     }
 
     pub fn cursor_down(&mut self) {
-        let len = self.menu_items().len();
-        if len == 0 {
-            self.cursor = 0;
-            return;
-        }
-        self.cursor = if self.cursor + 1 >= len {
-            0
-        } else {
-            self.cursor + 1
-        };
+        self.step_cursor(1);
     }
 
+    /// Coloca el cursor en `index`; si cae en un encabezado se mueve al ítem
+    /// navegable más cercano (primero hacia abajo, después hacia arriba).
     pub fn set_cursor(&mut self, index: usize) {
-        if index < self.menu_items().len() {
-            self.cursor = index;
+        let items = self.menu_items();
+        let len = items.len();
+        if index >= len {
+            return;
         }
+        let mut target = index;
+        while target < len && Self::is_heading(&items, target) {
+            target += 1;
+        }
+        if target >= len {
+            target = index;
+            while Self::is_heading(&items, target) {
+                if target == 0 {
+                    return;
+                }
+                target -= 1;
+            }
+        }
+        self.cursor = target;
     }
 
     fn next_seed(&mut self) -> u64 {
@@ -707,7 +736,7 @@ impl AppState {
             Screen::FriendlySetup => {
                 let home = self.friendly_home.map(|t| text_name(&self.world, t));
                 let away = self.friendly_away.map(|t| text_name(&self.world, t));
-                vec![
+                let mut items = vec![
                     item(
                         format!("Local: {}", home.unwrap_or_else(|| "elegir".into())),
                         Action::Pick(PickTarget::FriendlyHome),
@@ -716,9 +745,28 @@ impl AppState {
                         format!("Visitante: {}", away.unwrap_or_else(|| "elegir".into())),
                         Action::Pick(PickTarget::FriendlyAway),
                     ),
-                    item("Jugar amistoso", Action::Run(Command::PlayFriendly)),
-                    item("Volver", Action::Back),
-                ]
+                ];
+                // La formación se edita acá, antes de jugar: la ventana abre el
+                // editor visual y la consola pide el preset por texto.
+                for (label, team) in [
+                    ("Formación local", self.friendly_home),
+                    ("Formación visitante", self.friendly_away),
+                ] {
+                    if let Some(team) = team {
+                        let formation = self
+                            .world
+                            .team(team)
+                            .map(|t| t.tactics.formation.name.clone())
+                            .unwrap_or_else(|| "-".into());
+                        items.push(item(
+                            format!("{label}: {formation}"),
+                            Action::Prompt(PromptTarget::Team(team, TeamField::Formation)),
+                        ));
+                    }
+                }
+                items.push(item("Jugar amistoso", Action::Run(Command::PlayFriendly)));
+                items.push(item("Volver", Action::Back));
+                items
             }
             Screen::MatchResult => vec![
                 item(
@@ -1392,18 +1440,27 @@ impl AppState {
                 // Los controles de búsqueda van primero: con cientos de equipos
                 // filtrar es la acción principal, no un extra al final de la lista.
                 let mut items = self.picker_controls();
-                for team in self.sorted_teams() {
-                    let marker = if self.pick_target == PickTarget::CustomTeam
-                        && self.custom.has_team(team.id)
-                    {
-                        "[x] "
-                    } else {
-                        ""
-                    };
-                    items.push(item(
-                        format!("{marker}{}", team.name),
-                        Action::PickTeam(team.id),
-                    ));
+                let ids = self.sorted_team_ids();
+                // Encabezados por país y división (selecciones aparte): el
+                // orden lo fija `team_groups` y el filtro/orden de la lista se
+                // respeta dentro de cada grupo.
+                for group in picker::team_groups(&self.world, &ids) {
+                    items.push(MenuItem::new(group.heading(), Action::Heading));
+                    for team in &group.teams {
+                        let marker = if self.pick_target == PickTarget::CustomTeam
+                            && self.custom.has_team(*team)
+                        {
+                            "[x] "
+                        } else {
+                            ""
+                        };
+                        let name = self
+                            .world
+                            .team(*team)
+                            .map(|team| team.name.as_str())
+                            .unwrap_or("equipo");
+                        items.push(item(format!("{marker}{name}"), Action::PickTeam(*team)));
+                    }
                 }
                 items.push(item("Volver", Action::Back));
                 items
@@ -1489,6 +1546,14 @@ impl AppState {
             }),
         }
         teams
+    }
+
+    /// Equipos visibles en el selector, ya filtrados y ordenados.
+    ///
+    /// Es la lista plana de la que salen los grupos del menú: se expone para
+    /// tests y para frontends que quieran mostrar la lista sin encabezados.
+    pub fn sorted_team_ids(&self) -> Vec<TeamId> {
+        self.sorted_teams().iter().map(|team| team.id).collect()
     }
 
     /// Jugadores visibles para el objetivo actual, filtrados y ordenados.
@@ -1727,6 +1792,7 @@ impl AppState {
             }
             Action::PickTeam(team) => self.pick_team(team),
             Action::PickPlayer(player) => self.pick_player(player),
+            Action::Heading => Outcome::Redraw,
             Action::Run(command) => self.run_command(command),
         }
     }
@@ -2921,6 +2987,16 @@ mod tests {
             .collect()
     }
 
+    /// Nombres en el orden plano del selector, sin encabezados de grupo.
+    fn picker_sorted_names(state: &AppState) -> Vec<String> {
+        state
+            .sorted_team_ids()
+            .iter()
+            .filter_map(|id| state.world.team(*id))
+            .map(|team| team.name.clone())
+            .collect()
+    }
+
     #[test]
     fn team_picker_filters_by_case_and_accent() {
         let mut state = AppState::sample();
@@ -3111,7 +3187,7 @@ mod tests {
 
         // Orden por defecto: nombre.
         assert_eq!(
-            picker_team_names(&state),
+            picker_sorted_names(&state),
             vec!["Alfa FC", "Beta Sporting", "Zeta United"]
         );
 
@@ -3119,16 +3195,130 @@ mod tests {
         state.picker_cycle_sort();
         assert_eq!(state.picker.sort(), PickerSort::League);
         assert_eq!(
-            picker_team_names(&state),
+            picker_sorted_names(&state),
             vec!["Beta Sporting", "Alfa FC", "Zeta United"]
         );
 
         // País: Argentina (Beta, Zeta) antes que Brasil (Alfa).
         state.picker_cycle_sort();
         assert_eq!(
-            picker_team_names(&state),
+            picker_sorted_names(&state),
             vec!["Beta Sporting", "Zeta United", "Alfa FC"]
         );
+    }
+
+    #[test]
+    fn team_picker_menu_is_grouped_by_country_and_division() {
+        let mut state = AppState::sample();
+        state.open_picker(PickTarget::FriendlyHome);
+
+        let items = state.menu_items();
+        let headings: Vec<&str> = items
+            .iter()
+            .filter(|item| item.action == Action::Heading)
+            .map(|item| item.label.as_str())
+            .collect();
+        assert!(headings.len() >= 8, "hay un encabezado por país y división");
+        assert!(
+            headings.last().unwrap().starts_with("SELECCIONES NACIONALES"),
+            "las selecciones van en su propio grupo al final: {headings:?}"
+        );
+
+        // Cada encabezado va seguido por al menos un equipo.
+        for (index, item) in items.iter().enumerate() {
+            if item.action == Action::Heading {
+                assert!(
+                    matches!(
+                        items.get(index + 1).map(|next| &next.action),
+                        Some(Action::PickTeam(_))
+                    ),
+                    "encabezado sin equipos: {}",
+                    item.label
+                );
+            }
+        }
+
+        // Los equipos de un mismo grupo quedan juntos: la lista de PickTeam de
+        // cada grupo coincide con la de `team_groups`.
+        let ids = state.sorted_team_ids();
+        let groups = crate::team_groups(&state.world, &ids);
+        let mut cursor = items
+            .iter()
+            .position(|item| item.action == Action::Heading)
+            .expect("primer encabezado");
+        for group in groups {
+            assert_eq!(items[cursor].label, group.heading());
+            assert_eq!(items[cursor].action, Action::Heading);
+            for team in group.teams {
+                cursor += 1;
+                assert_eq!(items[cursor].action, Action::PickTeam(team));
+            }
+            cursor += 1;
+        }
+        assert_eq!(items[cursor].action, Action::Back);
+    }
+
+    #[test]
+    fn cursor_skips_group_headings() {
+        let mut state = AppState::sample();
+        state.open_picker(PickTarget::FriendlyHome);
+        let items = state.menu_items();
+
+        // set_cursor sobre un encabezado cae en el equipo siguiente.
+        let heading = items
+            .iter()
+            .position(|item| item.action == Action::Heading)
+            .expect("hay encabezados");
+        state.set_cursor(heading);
+        assert_ne!(state.menu_items()[state.cursor].action, Action::Heading);
+
+        // cursor_down/up nunca se detienen en un encabezado.
+        for _ in 0..items.len() * 2 {
+            state.cursor_down();
+            assert_ne!(state.menu_items()[state.cursor].action, Action::Heading);
+            state.cursor_up();
+            assert_ne!(state.menu_items()[state.cursor].action, Action::Heading);
+        }
+
+        // Activar un encabezado no hace nada (no navega ni rompe).
+        state.cursor = heading;
+        let screen = state.screen;
+        assert_eq!(state.activate(), Outcome::Redraw);
+        assert_eq!(state.screen, screen);
+    }
+
+    #[test]
+    fn friendly_setup_edits_formations_before_playing() {
+        let mut state = AppState::sample();
+        state.navigate(Screen::FriendlySetup);
+        let home = state.friendly_home.expect("local elegido");
+        let away = state.friendly_away.expect("visitante elegido");
+
+        for (label, team, formation) in [
+            ("Formación local", home, "4-4-2"),
+            ("Formación visitante", away, "3-5-2"),
+        ] {
+            let index = state
+                .menu_items()
+                .iter()
+                .position(|item| item.label.starts_with(label))
+                .unwrap_or_else(|| panic!("falta el ítem {label}"));
+            state.set_cursor(index);
+            state.activate();
+            let prompt = state.pending_prompt.clone().expect("prompt de formación");
+            assert_eq!(prompt.target, PromptTarget::Team(team, TeamField::Formation));
+            state.submit_prompt(formation).unwrap();
+            assert_eq!(
+                state.world.team(team).unwrap().tactics.formation.name,
+                formation
+            );
+        }
+
+        // El motor del partido arma los equipos con la formación editada.
+        let config = rb_sim::MatchConfig::friendly(&state.world, home, away, 7);
+        let engine = rb_sim::MatchEngine::new(&state.world, config);
+        assert_eq!(engine.teams[0].formation.name, "4-4-2");
+        assert_eq!(engine.teams[1].formation.name, "3-5-2");
     }
 
     #[test]
