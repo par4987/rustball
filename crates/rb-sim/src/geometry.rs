@@ -129,6 +129,27 @@ pub fn point_segment_distance(p: Vec2, a: Vec2, b: Vec2) -> f32 {
     p.distance(a + ab * t)
 }
 
+/// Gira `current` hacia `target` como máximo `max_delta` radianes.
+///
+/// Sirve para que el cuerpo de un jugador no salte de dirección de un paso al
+/// otro: el giro es continuo y acotado, como el de una persona.
+pub fn rotate_towards(current: Vec2, target: Vec2, max_delta: f32) -> Vec2 {
+    let current = current.normalized_or(Vec2::X);
+    let target = target.normalized_or(current);
+    let a = current.y.atan2(current.x);
+    let b = target.y.atan2(target.x);
+    let mut diff = b - a;
+    while diff > std::f32::consts::PI {
+        diff -= std::f32::consts::TAU;
+    }
+    while diff < -std::f32::consts::PI {
+        diff += std::f32::consts::TAU;
+    }
+    let step = diff.clamp(-max_delta.abs(), max_delta.abs());
+    let angle = a + step;
+    Vec2::new(angle.cos(), angle.sin())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -162,5 +183,22 @@ mod tests {
         let b = Vec2::new(10.0, 0.0);
         assert!((point_segment_distance(Vec2::new(5.0, 3.0), a, b) - 3.0).abs() < 1e-5);
         assert!((point_segment_distance(Vec2::new(-4.0, 0.0), a, b) - 4.0).abs() < 1e-5);
+    }
+
+    #[test]
+    fn rotate_towards_is_smooth_and_bounded() {
+        // Desde +x hacia +y en pasos chicos: nunca supera el giro máximo.
+        let mut facing = Vec2::X;
+        for _ in 0..30 {
+            let next = rotate_towards(facing, Vec2::Y, 0.1);
+            let turned = facing.dot(next).clamp(-1.0, 1.0).acos();
+            assert!(turned <= 0.1 + 1e-4, "giro de {turned}");
+            facing = next;
+        }
+        assert!((facing - Vec2::Y).length() < 0.05, "debería llegar a +y: {facing:?}");
+        // Un giro de 180° tampoco salta: elige un lado y avanza acotado.
+        let half = rotate_towards(Vec2::X, -Vec2::X, 0.2);
+        assert!((half.length() - 1.0).abs() < 1e-4);
+        assert!(half.y.abs() > 0.15, "debe empezar a girar: {half:?}");
     }
 }

@@ -8,6 +8,24 @@ use rb_data::{
 use crate::ai::AiRole;
 use crate::geometry;
 
+/// Pose coherente del jugador en un instante, derivada de su movimiento y de
+/// las animaciones en curso. La usa el render para elegir el sprite o el clip.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PlayerPose {
+    Idle,
+    Jog,
+    Run,
+    Sprint,
+    /// Frenando: el objetivo ya está cerca pero todavía lleva velocidad.
+    Brake,
+    /// Girando en contra de su inercia.
+    Turn,
+    Kick,
+    Header,
+    Slide,
+    Dive,
+}
+
 #[derive(Debug, Clone)]
 pub struct MatchPlayer {
     pub player_id: PlayerId,
@@ -50,6 +68,11 @@ pub struct MatchPlayer {
     pub slide_timer: f32,
     /// Dirección de la barrida.
     pub slide_dir: Vec2,
+    /// Fase del ciclo de toques al llevar la pelota (radianes): evita que el
+    /// balón vaya pegado al pie como si fuera un imán.
+    pub dribble_phase: f32,
+    /// Está cubriendo la pelota con el cuerpo entre el balón y un rival.
+    pub shielding: bool,
     // -- estadísticas del partido --
     pub goals: u8,
     pub assists: u8,
@@ -92,6 +115,8 @@ impl MatchPlayer {
             injury: 0,
             slide_timer: 0.0,
             slide_dir: Vec2::ZERO,
+            dribble_phase: 0.0,
+            shielding: false,
             goals: 0,
             assists: 0,
             shots: 0,
@@ -103,6 +128,43 @@ impl MatchPlayer {
 
     pub fn is_goalkeeper(&self) -> bool {
         self.position.is_goalkeeper()
+    }
+
+    /// Pose actual: primero las acciones en curso (barrida, estirada, salto,
+    /// remate) y después el estado del movimiento.
+    pub fn pose(&self) -> PlayerPose {
+        if self.slide_timer > 0.0 {
+            return PlayerPose::Slide;
+        }
+        if self.dive_timer > 0.0 {
+            return PlayerPose::Dive;
+        }
+        if self.jump_timer > 0.0 {
+            return PlayerPose::Header;
+        }
+        if self.kick_timer > 0.0 {
+            return PlayerPose::Kick;
+        }
+        let speed = self.vel.length();
+        if speed < 0.25 {
+            return PlayerPose::Idle;
+        }
+        let direction = self.vel.normalized_or(self.facing);
+        let forward = self.facing.dot(direction);
+        if forward < 0.35 {
+            return PlayerPose::Turn;
+        }
+        let target_close = self.target.distance(self.pos) < 1.0;
+        if target_close && speed > 1.5 {
+            return PlayerPose::Brake;
+        }
+        if self.sprint {
+            PlayerPose::Sprint
+        } else if speed > 3.2 {
+            PlayerPose::Run
+        } else {
+            PlayerPose::Jog
+        }
     }
 
     pub fn overall(&self) -> u8 {
@@ -510,5 +572,38 @@ mod tests {
         let emergency = team.goalkeeper_index().expect("debe haber un reemplazo");
         assert_ne!(emergency, gk);
         assert!(team.players[emergency].on_pitch);
+    }
+
+    #[test]
+    fn pose_follows_movement_and_actions() {
+        let world = World::sample();
+        let team_id = *world.teams.keys().next().unwrap();
+        let mut team = build_match_team(&world, team_id, 1.0, 7);
+        let p = &mut team.players[0];
+        p.vel = Vec2::ZERO;
+        p.facing = Vec2::X;
+        p.target = p.pos;
+        assert_eq!(p.pose(), PlayerPose::Idle);
+        // Corriendo hacia donde mira.
+        p.vel = Vec2::new(5.0, 0.0);
+        p.target = p.pos + Vec2::new(20.0, 0.0);
+        assert_eq!(p.pose(), PlayerPose::Run);
+        p.sprint = true;
+        assert_eq!(p.pose(), PlayerPose::Sprint);
+        // Llega al objetivo pero todavía lleva velocidad: frena.
+        p.target = p.pos;
+        assert_eq!(p.pose(), PlayerPose::Brake);
+        // Inercia en contra de la mirada: gira.
+        p.vel = Vec2::new(-5.0, 0.0);
+        assert_eq!(p.pose(), PlayerPose::Turn);
+        // Acciones puntuales mandan sobre el movimiento.
+        p.kick_timer = 0.2;
+        assert_eq!(p.pose(), PlayerPose::Kick);
+        p.kick_timer = 0.0;
+        p.jump_timer = 0.2;
+        assert_eq!(p.pose(), PlayerPose::Header);
+        p.jump_timer = 0.0;
+        p.slide_timer = 0.3;
+        assert_eq!(p.pose(), PlayerPose::Slide);
     }
 }

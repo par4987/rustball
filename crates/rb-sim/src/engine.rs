@@ -21,6 +21,13 @@ pub const FIXED_DT: f32 = 1.0 / 60.0;
 /// unos 2 minutos y medio de simulación (ritmo comprimido).
 pub const DEFAULT_TIME_SCALE: f32 = 9.0;
 
+/// Alcance máximo de un quite de pie (m).
+const TACKLE_REACH: f32 = 1.9;
+/// Alcance máximo de una barrida (m).
+const SLIDE_REACH: f32 = 2.6;
+/// Distancia a la que un quite exitoso se queda con la pelota (si no, pica).
+const CLEAN_TACKLE_DISTANCE: f32 = 1.25;
+
 #[derive(Debug, Clone)]
 pub struct MatchConfig {
     pub home: TeamId,
@@ -68,6 +75,8 @@ pub struct MatchStats {
     pub shots_on_target: [u32; 2],
     pub passes: [u32; 2],
     pub tackles: [u32; 2],
+    /// Intentos de quite (ganados o no): mide cuánto se disputa.
+    pub tackle_attempts: [u32; 2],
     pub fouls: [u32; 2],
     pub corners: [u32; 2],
     pub offsides: [u32; 2],
@@ -790,30 +799,33 @@ impl MatchEngine {
                 if let Some(receiver) = receiver {
                     let mate = &self.teams[team].players[receiver];
                     let mate_pos = geometry::clamp_to_pitch(mate.pos + mate.vel * 0.35);
-                    let distance = pos.distance(mate_pos);
-                    let power = (distance * 0.75).clamp(9.0, 26.0);
-                    let lift = if distance > 24.0 { 4.0 } else { 0.6 };
-                    self.kick_ball(owner, mate_pos, power, lift, true, Some(receiver));
+                    self.pass_to(owner, mate_pos, Some(receiver), true);
                 }
             }
         } else if input.tackle {
-            // Barrida: arranca el deslizamiento en la dirección de movimiento.
             let direction = if input.move_dir.length_sq() > 0.01 {
                 input.move_dir.normalized_or_zero()
             } else {
                 self.teams[team].players[controlled].facing
             };
-            if self.teams[team].players[controlled].slide_timer <= 0.0 {
+            let opponent = self.ball.owner.filter(|o| o.team != team);
+            let controlled_pos = self.teams[team].players[controlled].pos;
+            let rival_pos = opponent
+                .map(|o| self.teams[o.team].players[o.player].pos)
+                .unwrap_or(controlled_pos);
+            let distance = controlled_pos.distance(rival_pos);
+            // De cerca se entra de pie; lejos (o sin rival con la pelota), la
+            // barrida es el último recurso.
+            let close = opponent.is_some() && distance < TACKLE_REACH;
+            if !close && self.teams[team].players[controlled].slide_timer <= 0.0 {
                 self.teams[team].players[controlled].slide_timer = 0.6;
                 self.teams[team].players[controlled].slide_dir = direction;
             }
-            if let Some(opponent) = self.ball.owner {
-                if opponent.team != team {
-                    let controlled_pos = self.teams[team].players[controlled].pos;
-                    let rival_pos = self.teams[opponent.team].players[opponent.player].pos;
-                    if controlled_pos.distance(rival_pos) < 3.2 {
-                        self.try_tackle_committed(team, controlled, opponent, true);
-                    }
+            if let Some(opponent) = opponent {
+                let sliding = self.teams[team].players[controlled].slide_timer > 0.0;
+                let reach = if sliding { SLIDE_REACH } else { TACKLE_REACH };
+                if distance < reach {
+                    self.try_tackle_committed(team, controlled, opponent, close);
                 }
             }
         }
@@ -1324,29 +1336,14 @@ impl MatchEngine {
                         .clamp(8.0, geometry::PITCH_WIDTH - 8.0),
                 );
                 let distance = pos.distance(target);
-                self.kick_ball(
-                    owner,
-                    target,
-                    (10.0 + distance * 0.45).clamp(12.0, 22.0),
-                    6.0,
-                    true,
-                    None,
-                );
+                self.arc_kick(owner, target, (3.6 + distance * 0.05).clamp(4.0, 5.5), true, None);
             }
             RestartKind::FreeKick => {
                 let distance = pos.distance(goal);
                 if is_pass {
                     if let Some(receiver) = self.best_pass_option(team, taker, true) {
                         let mate_pos = self.teams[team].players[receiver].pos;
-                        let d = pos.distance(mate_pos);
-                        self.kick_ball(
-                            owner,
-                            mate_pos,
-                            (d * 0.75).clamp(9.0, 24.0),
-                            0.5,
-                            true,
-                            Some(receiver),
-                        );
+                        self.pass_to(owner, mate_pos, Some(receiver), true);
                     }
                 } else if distance < 32.0 {
                     self.shoot_aimed(owner, distance, power, aim.y.clamp(-1.0, 1.0));
@@ -1359,38 +1356,22 @@ impl MatchEngine {
                         (geometry::PITCH_WIDTH / 2.0 + aim.y.clamp(-1.0, 1.0) * 8.0)
                             .clamp(8.0, geometry::PITCH_WIDTH - 8.0),
                     );
-                    let distance = pos.distance(target);
-                    self.kick_ball(
-                        owner,
-                        target,
-                        (10.0 + distance * 0.4).clamp(12.0, 24.0),
-                        5.5,
-                        true,
-                        None,
-                    );
+                    self.arc_kick(owner, target, 5.5, true, None);
                 }
             }
             RestartKind::ThrowIn => {
                 let target = geometry::clamp_to_pitch(pos + aim * (14.0 + power * 16.0));
-                self.kick_ball(owner, target, 10.0 + power * 10.0, 4.5, true, None);
+                self.arc_kick(owner, target, 2.6 + power * 1.2, true, None);
             }
             RestartKind::GoalKick => {
                 if is_pass {
                     if let Some(receiver) = self.best_pass_option(team, taker, true) {
                         let mate_pos = self.teams[team].players[receiver].pos;
-                        let distance = pos.distance(mate_pos);
-                        self.kick_ball(
-                            owner,
-                            mate_pos,
-                            (distance * 0.8).clamp(10.0, 26.0),
-                            1.0,
-                            true,
-                            Some(receiver),
-                        );
+                        self.pass_to(owner, mate_pos, Some(receiver), true);
                     }
                 } else {
                     let target = geometry::clamp_to_pitch(pos + aim * 55.0);
-                    self.kick_ball(owner, target, 30.0, 7.0, true, None);
+                    self.arc_kick(owner, target, 7.0, false, None);
                 }
             }
             _ => {}
@@ -1561,8 +1542,9 @@ impl MatchEngine {
                     self.try_tackle_committed(t, i, owner, true);
                 }
             }
-            // Presión: los dos rivales más cercanos al que lleva la pelota van
-            // al quite; el resto cubre. La agresividad la fija la dificultad.
+            // Presión: el rival más cercano al que lleva la pelota va al quite;
+            // el segundo cubre y no roba por mera proximidad. La agresividad la
+            // fija la dificultad.
             for t in 0..2 {
                 let Some(owner) = self.ball.owner else { break };
                 if owner.team == t {
@@ -1578,21 +1560,15 @@ impl MatchEngine {
                     if is_keeper && !in_box {
                         continue;
                     }
-                    let reach = (self.config.physics.tackle_radius
-                        + 0.5
-                        + params.aggression * 0.4)
-                        .max(1.2);
-                    if distance <= reach {
-                        // Entrada: el más cercano va siempre, el segundo ayuda.
-                        let chance = ((0.35 + params.aggression * 0.55)
-                            * if rank == 0 { 1.0 } else { 0.5 })
-                            .min(1.0);
-                        if self.rng.chance(chance) {
-                            self.try_tackle_committed(t, index, owner, distance < 1.4);
+                    if rank == 0 && distance <= TACKLE_REACH {
+                        // Intento de quite: probabilidad por segundo, no por paso.
+                        let rate = 0.9 + params.aggression * 1.1;
+                        if self.rng.chance(rate * dt) {
+                            self.try_tackle_committed(t, index, owner, distance < 1.3);
                         }
-                    } else if rank == 0 && distance < 5.5 {
+                    } else if rank == 0 && distance > 2.0 && distance < 5.5 && !in_box {
                         // Barrida cuando el rival se escapa y no se llega de pie.
-                        let slide_rate = 0.25 * params.aggression;
+                        let slide_rate = 0.15 * params.aggression;
                         let ready = self.teams[t].players[index].slide_timer <= 0.0
                             && self.teams[t].players[index].tackle_cooldown <= 0.0;
                         if ready && self.rng.chance(slide_rate * dt) {
@@ -1600,7 +1576,7 @@ impl MatchEngine {
                                 .normalized_or(Vec2::X);
                             self.teams[t].players[index].slide_timer = 0.55;
                             self.teams[t].players[index].slide_dir = direction;
-                            self.teams[t].players[index].tackle_cooldown = 0.7;
+                            self.teams[t].players[index].tackle_cooldown = 0.8;
                         }
                     }
                 }
@@ -2005,16 +1981,13 @@ impl MatchEngine {
             });
         if let Some(receiver) = receiver {
             let mate_pos = self.teams[team].players[receiver].pos;
-            let distance = pos.distance(mate_pos);
-            let power = (distance * 0.8).clamp(10.0, 26.0);
-            let lift = if distance > 22.0 { 4.0 } else { 0.8 };
-            self.kick_ball(owner, mate_pos, power, lift, true, Some(receiver));
+            self.pass_to(owner, mate_pos, Some(receiver), true);
         } else {
             let target = Vec2::new(
                 geometry::CENTER.x + dir * 25.0,
                 self.rng.range_f32(10.0, geometry::PITCH_WIDTH - 10.0),
             );
-            self.kick_ball(owner, target, 30.0, 7.0, false, None);
+            self.arc_kick(owner, target, 6.0, false, None);
         }
         self.teams[team].players[keeper].action_cooldown = 0.6;
     }
@@ -2041,7 +2014,7 @@ impl MatchEngine {
                 geometry::CENTER.x + dir * 30.0,
                 self.rng.range_f32(8.0, geometry::PITCH_WIDTH - 8.0),
             );
-            self.kick_ball(owner, target, 30.0, 6.0, false, None);
+            self.arc_kick(owner, target, 6.5, false, None);
             self.teams[team].players[index].action_cooldown = 0.5;
             return;
         }
@@ -2113,10 +2086,7 @@ impl MatchEngine {
                 // Pase con ventaja: se apunta a donde va el compañero, no a
                 // donde está.
                 let mate_pos = geometry::clamp_to_pitch(mate.pos + mate.vel * 0.35);
-                let d = pos.distance(mate_pos);
-                let power = (d * 0.75).clamp(9.0, 26.0);
-                let lift = if d > 24.0 { 4.0 } else { 0.6 };
-                self.kick_ball(owner, mate_pos, power, lift, true, Some(receiver));
+                self.pass_to(owner, mate_pos, Some(receiver), true);
                 return;
             }
         }
@@ -2265,6 +2235,48 @@ impl MatchEngine {
         true
     }
 
+    /// Patea con un arco: el balón sube hasta `apex` metros y cae sobre
+    /// `target`. La velocidad horizontal sale del tiempo de vuelo, así que el
+    /// pase llega a destino en vez de quedar corto o largo.
+    fn arc_kick(
+        &mut self,
+        owner: PlayerRef,
+        target: Vec2,
+        apex: f32,
+        is_pass: bool,
+        receiver: Option<usize>,
+    ) {
+        let from = self.teams[owner.team].players[owner.player].pos;
+        let gravity = self.effective_physics().gravity;
+        let lift = MatchBall::lift_for_apex(apex, gravity);
+        let time = MatchBall::air_time(lift, gravity).max(0.25);
+        let distance = from.distance(target);
+        // 0.92 compensa la resistencia del aire: sin esto el balón queda corto.
+        let power = (distance / (time * 0.92)).clamp(5.0, 33.0);
+        self.kick_ball(owner, target, power, lift, is_pass, receiver);
+    }
+
+    /// Pase a un punto: raso y fuerte si el destino está cerca, elevado si es
+    /// largo. La mayoría de los pases van por el piso; el balón sólo se levanta
+    /// cuando la distancia lo justifica.
+    fn pass_to(
+        &mut self,
+        owner: PlayerRef,
+        target: Vec2,
+        receiver: Option<usize>,
+        is_pass: bool,
+    ) {
+        let from = self.teams[owner.team].players[owner.player].pos;
+        let distance = from.distance(target);
+        if distance > 26.0 {
+            let apex = (1.2 + distance * 0.06).clamp(1.8, 4.2);
+            self.arc_kick(owner, target, apex, is_pass, receiver);
+        } else {
+            let power = (distance * 0.48 + 2.5).clamp(7.0, 26.0);
+            self.kick_ball(owner, target, power, 0.0, is_pass, receiver);
+        }
+    }
+
     fn kick_ball(
         &mut self,
         owner: PlayerRef,
@@ -2291,6 +2303,8 @@ impl MatchEngine {
             let kicker = &mut self.teams[owner.team].players[owner.player];
             kicker.touches += 1;
             kicker.kick_timer = 0.3;
+            // El cuerpo acompaña el gesto técnico: se patea hacia donde va.
+            kicker.facing = dir;
         }
         if is_pass {
             self.stats.passes[owner.team] += 1;
@@ -2354,18 +2368,27 @@ impl MatchEngine {
         let finishing = self.teams[team].players[owner.player].attributes.finishing as f32;
         let shooting = self.teams[team].players[owner.player].attributes.shooting as f32;
         let power = power.clamp(0.1, 1.0);
-        let (lift, speed_mult, aim_scale) = match kind {
+        let gravity = self.effective_physics().gravity;
+        let (lift, speed, aim_scale) = match kind {
             ShotKind::Normal => (
                 if distance > 16.0 {
                     0.8 + power * 1.2
                 } else {
                     0.2 + power * 0.4
                 },
-                1.0,
+                16.0 + power * 18.0,
                 1.0,
             ),
-            ShotKind::Low => (0.05, 1.12, 0.8),
-            ShotKind::Chip => (4.5, 0.7, 0.9),
+            ShotKind::Low => (0.05, (16.0 + power * 18.0) * 1.12, 0.8),
+            // El bombeado tiene que pasar por arriba del arquero y bajar dentro
+            // del arco: se calcula el arco y la velocidad para llegar al palo.
+            ShotKind::Chip => {
+                let apex = (2.0 + distance * 0.05).clamp(2.4, 4.2);
+                let lift = MatchBall::lift_for_apex(apex, gravity);
+                let time = MatchBall::air_time(lift, gravity).max(0.3);
+                let speed = (distance / (time * 0.85)).clamp(8.0, 26.0);
+                (lift, speed, 0.9)
+            }
         };
         let spread = ((1.0 - (finishing + shooting) / 198.0) * 7.0 + distance * 0.08)
             * (1.25 - power * 0.5)
@@ -2377,7 +2400,6 @@ impl MatchEngine {
             + self.rng.range_f32(-spread, spread))
             .clamp(goal.y - 14.0, goal.y + 14.0);
         let aim = Vec2::new(goal.x, aim_y);
-        let speed = (16.0 + power * 18.0) * speed_mult;
         let spin = -aim_offset * (4.0 + power * 6.0) + self.rng.range_f32(-1.0, 1.0);
         let on_target = (aim_y - goal.y).abs() <= geometry::GOAL_WIDTH / 2.0;
         self.stats.shots[team] += 1;
@@ -2505,17 +2527,22 @@ impl MatchEngine {
             None => box_center,
         };
         let distance = pos.distance(target);
-        let power = (distance * 0.55).clamp(13.0, 24.0);
+        let apex = (2.6 + distance * 0.08).clamp(3.2, 6.0);
         let receiver = best.map(|(i, _)| i);
-        self.kick_ball(owner, target, power, 7.0, true, receiver);
+        self.arc_kick(owner, target, apex, true, receiver);
+        // Centro con comba: el balón se cierra hacia el arco desde la banda.
+        self.ball.spin = if pos.y < target.y { 5.5 } else { -5.5 };
     }
 
     /// Duelo aéreo: cabezazo de ataque al arco o despeje defensivo.
     fn try_header(&mut self) {
-        if self.ball.height > 2.8 || self.ball.speed() > 30.0 {
+        if self.ball.height > 3.0 || self.ball.speed() > 30.0 {
             return;
         }
         let ball_pos = self.ball.pos;
+        let ball_height = self.ball.height;
+        // Alcance de cabeza: cuanto más alto viene el balón, más salto hace
+        // falta y menos margen hay para llegar.
         let mut best: Option<(usize, usize, f32)> = None;
         for t in 0..2 {
             for (i, p) in self.teams[t].players.iter().enumerate() {
@@ -2523,16 +2550,30 @@ impl MatchEngine {
                     continue;
                 }
                 let d = p.pos.distance(ball_pos);
-                if d < 1.5 && best.map(|(_, _, bd)| d < bd).unwrap_or(true) {
+                let reach = 1.15 + (ball_height - 1.0).max(0.0) * 0.35;
+                if d <= reach && best.map(|(_, _, bd)| d < bd).unwrap_or(true) {
                     best = Some((t, i, d));
                 }
             }
         }
-        let Some((team, index, _)) = best else {
+        let Some((team, index, distance)) = best else {
             return;
         };
         let physical = self.teams[team].players[index].attributes.physical as f32;
-        let chance = (0.30 + physical / 250.0).clamp(0.3, 0.8);
+        let mut chance = (0.32 + physical / 240.0).clamp(0.32, 0.8);
+        // Duelo aéreo: si un rival llega casi igual, pesa la fuerza de cada uno.
+        if let Some((other_team, other_index, other_d)) = self.closest_players(1 - team, ball_pos, 1)
+            .first()
+            .map(|(i, d)| (1 - team, *i, *d))
+        {
+            if other_d < distance + 0.7 {
+                let other_physical =
+                    self.teams[other_team].players[other_index].attributes.physical as f32;
+                chance *= physical / (physical + other_physical).max(1.0);
+                self.teams[other_team].players[other_index].jump_timer = 0.35;
+            }
+        }
+        chance *= (1.0 - (ball_height - 1.2).max(0.0) * 0.18).clamp(0.35, 1.0);
         if !self.rng.chance(chance) {
             return;
         }
@@ -2564,7 +2605,7 @@ impl MatchEngine {
                         + Vec2::new(0.0, self.rng.range_f32(-15.0, 15.0)),
                 ),
                 18.0 + physical / 8.0,
-                4.0,
+                4.5,
                 false,
             )
         };
@@ -2572,9 +2613,14 @@ impl MatchEngine {
         let owner = PlayerRef { team, player: index };
         let direction = (target - ball_pos).normalized_or(Vec2::new(dir, 0.0));
         self.ball.kick(direction * power, lift, owner);
-        self.ball.height = 1.5;
+        self.ball.height = ball_height.max(1.4);
+        if attacking {
+            // Cabezazo hacia abajo: baja rápido y entra bajo el travesaño.
+            self.ball.vertical_velocity = -1.5;
+        }
         self.teams[team].players[index].touches += 1;
         self.teams[team].players[index].jump_timer = 0.35;
+        self.teams[team].players[index].kick_timer = 0.25;
 
         if is_shot {
             self.stats.shots[team] += 1;
@@ -2624,8 +2670,8 @@ impl MatchEngine {
         };
         let mate_pos = self.teams[team].players[receiver].pos;
         let distance = pos.distance(mate_pos);
-        let power = (distance * 0.55).clamp(16.0, 30.0);
-        self.kick_ball(owner, mate_pos, power, 5.0, true, Some(receiver));
+        let apex = (2.2 + distance * 0.06).clamp(2.6, 5.0);
+        self.arc_kick(owner, mate_pos, apex, true, Some(receiver));
         true
     }
 
@@ -2677,17 +2723,17 @@ impl MatchEngine {
             let mate = &self.teams[team].players[receiver];
             let lead = mate.vel * 0.5 + Vec2::new(dir * 6.0, 0.0);
             let target = geometry::clamp_to_pitch(mate.pos + lead);
-            let distance = pos.distance(target);
-            let power = (10.0 + distance * 0.55).clamp(10.0, 26.0);
             let lane = self.pass_lane_clear(team, pos, mate.pos);
-            let lift = if lane { 0.8 } else { 5.0 };
-            self.kick_ball(owner, target, power, lift, true, Some(receiver));
+            if lane {
+                let distance = pos.distance(target);
+                let power = (10.0 + distance * 0.55).clamp(10.0, 26.0);
+                self.kick_ball(owner, target, power, 0.0, true, Some(receiver));
+            } else {
+                self.arc_kick(owner, target, 3.2, true, Some(receiver));
+            }
         } else if let Some(receiver) = self.best_pass_option(team, owner.player, true) {
             let mate_pos = self.teams[team].players[receiver].pos;
-            let distance = pos.distance(mate_pos);
-            let power = (distance * 0.75).clamp(9.0, 26.0);
-            let lift = if distance > 24.0 { 4.0 } else { 0.6 };
-            self.kick_ball(owner, mate_pos, power, lift, true, Some(receiver));
+            self.pass_to(owner, mate_pos, Some(receiver), true);
         }
     }
 
@@ -2698,59 +2744,119 @@ impl MatchEngine {
         owner: PlayerRef,
         committed: bool,
     ) {
-        if self.teams[team].players[tackler].tackle_cooldown > 0.0 {
+        // No se le quita la pelota a un compañero y un quite en frío no existe.
+        if owner.team == team || self.teams[team].players[tackler].tackle_cooldown > 0.0 {
             return;
         }
-        self.teams[team].players[tackler].tackle_cooldown = if committed { 0.8 } else { 1.2 };
-        // En el área propia se jockeya: entrar a robar genera penales.
+        let tackler_pos = self.teams[team].players[tackler].pos;
         let owner_pos = self.teams[owner.team].players[owner.player].pos;
+        let distance = tackler_pos.distance(owner_pos);
+        let sliding = self.teams[team].players[tackler].slide_timer > 0.0;
+        // Alcance real: no se roba a distancia. Una barrida llega más lejos.
+        let reach = if sliding {
+            SLIDE_REACH
+        } else {
+            TACKLE_REACH
+        };
+        if distance > reach {
+            self.teams[team].players[tackler].tackle_cooldown = 0.35;
+            return;
+        }
+        self.teams[team].players[tackler].tackle_cooldown = if committed { 1.1 } else { 1.5 };
+        self.stats.tackle_attempts[team] += 1;
+
+        // En el área propia se jockeya: entrar a robar regala penales.
         let owner_in_box =
             geometry::in_penalty_area(owner_pos, self.defending_goal_side(team));
         if owner_in_box && !self.rng.chance(if committed { 0.5 } else { 0.06 }) {
             return;
         }
+
         let tackler_def = self.teams[team].players[tackler].attributes.tackling as f32
             + self.teams[team].players[tackler].attributes.defending as f32 * 0.5;
         let dribbler = self.teams[owner.team].players[owner.player].attributes.dribbling as f32
             + self.teams[owner.team].players[owner.player].attributes.ball_control as f32 * 0.5;
         // Temporización: entrar de frente (del lado del arco) es mucho mejor que
-        // perseguir por detrás; desde atrás es más probable cometer falta.
-        let tackler_pos = self.teams[team].players[tackler].pos;
+        // perseguir por detrás.
         let own_goal = geometry::goal_center(self.defending_goal_side(team));
         let goal_side = (own_goal - owner_pos).normalized_or(Vec2::new(-1.0, 0.0));
-        let well_timed = (tackler_pos - owner_pos).dot(goal_side) > -0.3;
-        let timing = if well_timed { 0.08 } else { -0.08 };
-        let success_p = (0.45 + (tackler_def - dribbler) / 200.0
-            + if committed { 0.10 } else { 0.0 }
-            + (self.ai_skill(team) - 0.5) * 0.1
-            + timing
-            + self.difficulty_params(team).tackle_skill)
-            .clamp(0.12, 0.9);
+        let well_timed = (tackler_pos - owner_pos).dot(goal_side) > -0.5;
+        // El que lleva la pelota puede cubrirla con el cuerpo: el quite de
+        // atrás choca contra él y casi no llega.
+        let shielding = {
+            let carrier = &self.teams[owner.team].players[owner.player];
+            carrier.shielding
+                || carrier.facing.dot((owner_pos - tackler_pos).normalized_or(Vec2::X)) > 0.3
+        };
+        let approach = self.teams[team].players[tackler].vel
+            .dot((owner_pos - tackler_pos).normalized_or(Vec2::X))
+            .max(0.0);
+        let carrier_speed = self.teams[owner.team].players[owner.player].vel.length();
+        let tackler_speed = self.teams[team].players[tackler].vel.length();
+
+        let success_p = (0.32 + (tackler_def - dribbler) / 240.0
+            + if committed { 0.05 } else { 0.0 }
+            + (self.ai_skill(team) - 0.5) * 0.08
+            + if well_timed { 0.07 } else { -0.08 }
+            - if shielding { 0.10 } else { 0.0 }
+            + (approach * 0.012).min(0.08)
+            + if sliding { 0.05 } else { 0.0 }
+            + self.difficulty_params(team).tackle_skill * 0.8)
+            .clamp(0.04, 0.7);
+
         if self.rng.chance(success_p) {
             self.stats.tackles[team] += 1;
             self.teams[team].players[tackler].tackles += 1;
-            self.ball.owner = Some(PlayerRef {
-                team,
-                player: tackler,
-            });
-            self.ball.last_touch = Some(PlayerRef {
-                team,
-                player: tackler,
-            });
-            self.offside_pending = None;
-            self.teams[team].players[tackler].action_cooldown = 0.2;
+            let clean = distance <= CLEAN_TACKLE_DISTANCE
+                && self.ball.height < 0.9
+                && (!shielding || distance < 0.85);
+            if clean {
+                // Quite limpio: se queda con la pelota.
+                self.ball.owner = Some(PlayerRef {
+                    team,
+                    player: tackler,
+                });
+                self.ball.last_touch = Some(PlayerRef {
+                    team,
+                    player: tackler,
+                });
+                self.offside_pending = None;
+                self.teams[team].players[tackler].action_cooldown = 0.2;
+            } else {
+                // Pique: la pelota queda dividida y hay que ir a buscarla. El
+                // que la llevaba queda desacomodado y no la retoma al instante.
+                let dir = (tackler_pos - owner_pos)
+                    .normalized_or(Vec2::X)
+                    .rotate(self.rng.range_f32(-0.6, 0.6));
+                let speed = self.rng.range_f32(3.0, 6.5);
+                let toucher = PlayerRef {
+                    team,
+                    player: tackler,
+                };
+                self.ball.kick(dir * speed, 0.2, toucher);
+                self.teams[owner.team].players[owner.player].kick_timer = 0.35;
+                self.teams[team].players[tackler].action_cooldown = 0.25;
+            }
         } else {
-            let mut foul_p = 0.10 + (99.0 - tackler_def.min(99.0)) / 900.0;
-            if owner_in_box {
-                foul_p *= 0.4;
+            // Sólo hay falta si el intento fue malo y hubo contacto real.
+            let mut foul_p = 0.08;
+            if !well_timed {
+                foul_p += 0.14;
+            }
+            if sliding {
+                foul_p += 0.10;
             }
             if committed {
-                foul_p *= 1.8;
+                foul_p *= 1.5;
             }
-            if !well_timed {
-                foul_p *= 1.4;
+            if shielding {
+                foul_p *= 0.7;
             }
-            if self.rng.chance(foul_p) {
+            if owner_in_box {
+                foul_p *= 0.45;
+            }
+            foul_p += ((tackler_speed - carrier_speed).max(0.0) * 0.006).min(0.05);
+            if self.rng.chance(foul_p.clamp(0.0, 0.3)) {
                 self.commit_foul(team, tackler);
             }
         }
@@ -2896,18 +3002,36 @@ impl MatchEngine {
                     * if p.burst_timer > 0.0 { 1.25 } else { 1.0 }
                     * weather_speed
                     * (1.0 + momentum[t] * 0.02);
+                // Al girar en contra de la inercia hay que frenar: nadie cambia
+                // de dirección a velocidad máxima en un paso.
                 let desired = if dist > 0.2 {
-                    delta.normalized_or_zero() * speed_cap.min(dist * 5.0)
+                    let direction = delta.normalized_or_zero();
+                    let alignment = if p.vel.length() > 0.4 {
+                        direction.dot(p.vel.normalized_or(direction)).clamp(-1.0, 1.0)
+                    } else {
+                        1.0
+                    };
+                    let turn_factor = (0.55 + 0.45 * (alignment + 1.0) * 0.5).clamp(0.55, 1.0);
+                    direction * (speed_cap.min(dist * 5.0) * turn_factor)
                 } else {
                     Vec2::ZERO
                 };
                 let accel = p.acceleration();
                 let dv = desired - p.vel;
-                p.vel += dv.clamp_length(accel * dt);
+                // Frenar es más efectivo que acelerar.
+                let accel_limit = if desired.length_sq() < p.vel.length_sq() * 0.5 {
+                    accel * 1.55
+                } else {
+                    accel
+                };
+                p.vel += dv.clamp_length(accel_limit * dt);
                 p.pos += p.vel * dt;
                 p.pos = geometry::clamp_to_pitch(p.pos);
+                // Giro suave del cuerpo hacia la dirección de carrera.
                 if p.vel.length() > 0.15 {
-                    p.facing = p.vel.normalized_or(p.facing);
+                    let target_facing = p.vel.normalized_or(p.facing);
+                    let max_turn = (11.0 - p.vel.length() * 0.7).clamp(4.0, 11.0) * dt;
+                    p.facing = geometry::rotate_towards(p.facing, target_facing, max_turn);
                 }
                 let effort = (p.vel.length() / p.max_speed().max(0.1)).clamp(0.0, 1.0);
                 p.stamina = (p.stamina - effort * effort * 0.00016 * game_dt).clamp(0.0, 1.0);
@@ -2967,24 +3091,65 @@ impl MatchEngine {
                 self.ball.owner = None;
                 return;
             }
-            let p = &self.teams[owner.team].players[owner.player];
-            let mut ball_pos = p.pos + p.facing * 0.5;
+            let owner_pos = self.teams[owner.team].players[owner.player].pos;
+            let rival_pos = self.nearest_opponent_pos(owner.team, owner_pos);
+            let rival_distance = rival_pos.distance(owner_pos);
+
+            let dt = FIXED_DT;
+            let p = &mut self.teams[owner.team].players[owner.player];
+            // Ciclo de toques: la pelota se adelanta y se frena con cada paso en
+            // vez de quedar soldada al pie.
+            let cadence = 5.0 + p.vel.length() * 0.9;
+            p.dribble_phase = (p.dribble_phase + dt * cadence) % std::f32::consts::TAU;
+            let touch = p.dribble_phase.sin();
+            let facing = p.facing.normalized_or(Vec2::X);
+            let mut offset =
+                facing * (0.42 + touch * 0.10) + facing.perp() * (touch * 0.05);
+            // Cubrir la pelota: con un rival encima, el balón va del lado
+            // opuesto y el cuerpo queda entre los dos.
+            let mut shielding = false;
+            if rival_distance < 2.2 {
+                let toward = (rival_pos - owner_pos).normalized_or(facing);
+                let facing_rival = facing.dot(toward);
+                if facing_rival > 0.15 {
+                    // Encarando al rival: se gira el balón al otro lado.
+                    shielding = true;
+                    offset = -toward * 0.42 + facing.perp() * (touch * 0.04);
+                } else if facing_rival < -0.3 && p.vel.length() > 0.8 {
+                    // Huyendo con el cuerpo de por medio: ya está cubierta.
+                    shielding = true;
+                }
+            }
+            p.shielding = shielding;
+            let mut ball_pos = p.pos + offset;
             // Un arquero con el balón en las manos no lo lleva fuera de la cancha:
             // su posesión nunca debe convertirse en gol en contra.
             if p.is_goalkeeper() {
                 ball_pos = geometry::clamp_to_pitch(ball_pos);
             }
+            let velocity = p.vel;
             self.ball.pos = ball_pos;
-            self.ball.velocity = p.vel;
+            self.ball.velocity = velocity;
             self.ball.height = 0.0;
             self.ball.vertical_velocity = 0.0;
             return;
         }
-        if self.ball.height > 1.2 {
+        let height = self.ball.height;
+        if height > 2.9 {
+            return;
+        }
+        // A la altura de la cabeza se dispute de arriba: cabezazo, no control.
+        if height > 1.1 {
             self.try_header();
             return;
         }
         if self.ball.speed() > 22.0 {
+            return;
+        }
+        // Un balón a media altura se controla con el pecho: más difícil y sólo
+        // si viene lento.
+        let airborne = height > 0.35;
+        if airborne && self.ball.speed() > 15.0 {
             return;
         }
         let mut best: Option<(usize, usize, f32)> = None;
@@ -2999,18 +3164,45 @@ impl MatchEngine {
                 if p.kick_timer > 0.0 {
                     continue;
                 }
+                let radius = if airborne {
+                    p.control_radius() * 0.7
+                } else {
+                    p.control_radius()
+                };
                 let d = p.pos.distance(self.ball.pos);
-                if d <= p.control_radius() && best.map(|(_, _, bd)| d < bd).unwrap_or(true) {
+                if d <= radius && best.map(|(_, _, bd)| d < bd).unwrap_or(true) {
                     best = Some((t, i, d));
                 }
             }
         }
-        if let Some((t, i, _)) = best {
+        // Duelo por un balón suelto: si un rival llega casi igual, pesa el
+        // control y la fuerza, no sólo quién está unos centímetros más cerca.
+        let mut winner = best;
+        if let Some((t, i, d)) = best {
+            if let Some((oi, od)) = self
+                .closest_players(1 - t, self.ball.pos, 1)
+                .first()
+                .copied()
+            {
+                if od < d + 0.6 && od < 1.6 {
+                    let mine = self.teams[t].players[i].attributes.physical as f32 * 0.5
+                        + self.teams[t].players[i].attributes.ball_control as f32;
+                    let theirs = self.teams[1 - t].players[oi].attributes.physical as f32 * 0.5
+                        + self.teams[1 - t].players[oi].attributes.ball_control as f32;
+                    let share = (mine / (mine + theirs).max(1.0)).clamp(0.2, 0.8);
+                    if !self.rng.chance(share) {
+                        winner = Some((1 - t, oi, od));
+                    }
+                }
+            }
+        }
+        if let Some((t, i, _)) = winner {
             // Primer toque: una pelota rápida puede rebotar.
             let speed = self.ball.speed();
-            if speed > 17.0 {
-                let control = self.teams[t].players[i].attributes.ball_control as f32;
-                let keep = (0.35 + control / 160.0).clamp(0.3, 0.9);
+            let control = self.teams[t].players[i].attributes.ball_control as f32;
+            let keep = (0.35 + control / 160.0).clamp(0.3, 0.9)
+                * if airborne { 0.75 } else { 1.0 };
+            if speed > 17.0 || airborne {
                 if !self.rng.chance(keep) {
                     let away = self.ball.velocity.normalized_or(Vec2::X);
                     self.ball.velocity = away * speed * 0.3
@@ -5577,7 +5769,7 @@ mod tests {
     #[test]
     fn difficulty_scales_defensive_pressure() {
         let average = |difficulty: Difficulty| {
-            let seeds = 6;
+            let seeds = 12;
             let total: u32 = (0..seeds).map(|s| dispossession_steps(difficulty, s)).sum();
             total / seeds as u32
         };
@@ -5798,7 +5990,9 @@ mod tests {
                 seed,
             };
             let mut e = MatchEngine::new(&world, config);
-            e.set_time_scale(120.0);
+            // 30x mantiene el partido corto en tiempo de test pero deja
+            // suficiente juego real para que haya disputas de verdad.
+            e.set_time_scale(30.0);
             let mut prev_team: Option<usize> = None;
             let mut changes = 0;
             while !e.finished() {
@@ -5825,5 +6019,381 @@ mod tests {
             assert!(possession > 0.0, "semilla {seed}: sin posesión");
         }
         assert!(total_goals >= 1, "8 partidos sin goles ({total_goals})");
+    }
+
+    // ------------------------------------------------------------------
+    // Física aérea, posesión bajo presión y quites
+    // ------------------------------------------------------------------
+
+    #[test]
+    fn chip_shot_lifts_the_ball_over_the_keeper() {
+        use crate::input::{PlayerInput, ShotKind};
+        let mut e = engine(CompetitionRules::standard(), 132);
+        e.set_human_team(Some(0));
+        e.phase = MatchPhase::Playing;
+        let ci = e.controlled_index().unwrap();
+        e.teams[0].players[ci].pos = Vec2::new(80.0, 34.0);
+        e.ball.owner = Some(PlayerRef {
+            team: 0,
+            player: ci,
+        });
+        e.ball.pos = e.teams[0].players[ci].pos;
+        e.apply_input(PlayerInput {
+            shoot: true,
+            shot_power: 0.8,
+            shot_kind: ShotKind::Chip,
+            ..Default::default()
+        });
+        e.apply_human(0.0);
+        assert!(
+            e.ball.vertical_velocity > 5.0,
+            "un bombeado debe subir de verdad: {}",
+            e.ball.vertical_velocity
+        );
+        let physics = e.effective_physics();
+        let mut max_height = 0f32;
+        for _ in 0..180 {
+            e.ball.step(1.0 / 60.0, &physics);
+            max_height = max_height.max(e.ball.height);
+        }
+        assert!(
+            max_height > 1.8,
+            "debe pasar por arriba del arquero: {max_height}"
+        );
+    }
+
+    #[test]
+    fn lofted_pass_clears_the_lane_and_lands_near_the_target() {
+        let mut e = engine(CompetitionRules::standard(), 131);
+        e.phase = MatchPhase::Playing;
+        let passer = outfield_index(&e, 0);
+        let receiver = e.teams[0]
+            .on_pitch_indices()
+            .into_iter()
+            .find(|i| *i != passer && !e.teams[0].players[*i].is_goalkeeper())
+            .unwrap();
+        e.teams[0].players[passer].pos = Vec2::new(30.0, 34.0);
+        e.teams[0].players[receiver].pos = Vec2::new(85.0, 34.0);
+        e.ball.pos = e.teams[0].players[passer].pos;
+        let target = e.teams[0].players[receiver].pos;
+        let owner = PlayerRef {
+            team: 0,
+            player: passer,
+        };
+        e.pass_to(owner, target, Some(receiver), true);
+        let physics = e.effective_physics();
+        let mut max_height = 0f32;
+        let mut landing = Vec2::ZERO;
+        let mut landed = false;
+        for _ in 0..360 {
+            e.ball.step(1.0 / 60.0, &physics);
+            max_height = max_height.max(e.ball.height);
+            if !landed && max_height > 1.0 && e.ball.height <= 0.01 {
+                landing = e.ball.pos;
+                landed = true;
+            }
+        }
+        assert!(
+            max_height > 1.5,
+            "el pase largo debe pasar por arriba: {max_height}"
+        );
+        assert!(landed, "el pase debe caer");
+        assert!(
+            landing.distance(target) < 10.0,
+            "debe caer cerca del receptor: {landing:?} vs {target:?}"
+        );
+    }
+
+    #[test]
+    fn proximity_alone_does_not_dispossess() {
+        let mut e = engine(CompetitionRules::standard(), 133);
+        e.phase = MatchPhase::Playing;
+        let carrier = outfield_index(&e, 0);
+        let rival = outfield_index(&e, 1);
+        e.teams[0].players[carrier].pos = geometry::CENTER;
+        e.teams[1].players[rival].pos = geometry::CENTER + Vec2::new(0.8, 0.0);
+        e.give_ball_to(0, carrier);
+        for _ in 0..120 {
+            // Nadie intenta un quite: la mera cercanía no cambia el dueño.
+            e.update_possession();
+        }
+        assert_eq!(
+            e.ball.owner,
+            Some(PlayerRef {
+                team: 0,
+                player: carrier
+            })
+        );
+    }
+
+    #[test]
+    fn aerial_ball_is_not_magnetized() {
+        let mut e = engine(CompetitionRules::standard(), 134);
+        e.phase = MatchPhase::Playing;
+        let p = outfield_index(&e, 0);
+        e.teams[0].players[p].pos = geometry::CENTER;
+        e.ball.owner = None;
+        e.ball.pos = geometry::CENTER;
+        e.ball.height = 0.85;
+        e.ball.velocity = Vec2::new(18.0, 0.0);
+        for _ in 0..20 {
+            e.update_possession();
+        }
+        assert!(
+            e.ball.owner.is_none(),
+            "no se controla un balón alto y rápido con el pie"
+        );
+        // Bajo y lento sí se controla.
+        e.ball.height = 0.05;
+        e.ball.velocity = Vec2::new(2.0, 0.0);
+        e.update_possession();
+        assert!(e.ball.owner.is_some(), "un balón bajo y lento se domina");
+    }
+
+    #[test]
+    fn tackles_out_of_reach_never_win_the_ball() {
+        let mut e = engine(CompetitionRules::standard(), 135);
+        e.phase = MatchPhase::Playing;
+        let carrier = outfield_index(&e, 0);
+        let tackler = outfield_index(&e, 1);
+        e.teams[0].players[carrier].pos = Vec2::new(50.0, 34.0);
+        e.teams[1].players[tackler].pos = Vec2::new(54.0, 34.0);
+        e.give_ball_to(0, carrier);
+        for _ in 0..50 {
+            e.teams[1].players[tackler].tackle_cooldown = 0.0;
+            e.ball.owner = Some(PlayerRef {
+                team: 0,
+                player: carrier,
+            });
+            e.try_tackle_committed(
+                1,
+                tackler,
+                PlayerRef {
+                    team: 0,
+                    player: carrier,
+                },
+                true,
+            );
+        }
+        assert_eq!(e.ball.owner.map(|o| o.team), Some(0));
+        assert_eq!(e.stats.tackles[1], 0);
+    }
+
+    /// Cuenta cuántos quites gana el defensor en `trials` intentos con la misma
+    /// geometría (la semilla fija hace el resultado reproducible).
+    fn tackle_wins(e: &mut MatchEngine, front: bool, shielding: bool, trials: u32) -> u32 {
+        let carrier = outfield_index(e, 0);
+        let tackler = outfield_index(e, 1);
+        let carrier_pos = geometry::CENTER;
+        let side = if front { 1.0 } else { -1.0 };
+        let mut wins = 0;
+        for _ in 0..trials {
+            e.phase = MatchPhase::Playing;
+            e.teams[0].players[carrier].pos = carrier_pos;
+            e.teams[0].players[carrier].facing = Vec2::X;
+            e.teams[0].players[carrier].shielding = shielding;
+            e.teams[1].players[tackler].pos = carrier_pos + Vec2::new(1.0 * side, 0.0);
+            e.teams[1].players[tackler].tackle_cooldown = 0.0;
+            e.teams[1].players[tackler].slide_timer = 0.0;
+            e.ball.height = 0.0;
+            e.ball.pos = carrier_pos;
+            e.ball.owner = Some(PlayerRef {
+                team: 0,
+                player: carrier,
+            });
+            e.try_tackle_committed(
+                1,
+                tackler,
+                PlayerRef {
+                    team: 0,
+                    player: carrier,
+                },
+                true,
+            );
+            if e.ball.owner.is_some_and(|o| o.team == 1) {
+                wins += 1;
+            }
+        }
+        wins
+    }
+
+    #[test]
+    fn well_timed_tackle_beats_a_chase_from_behind() {
+        let mut e = engine(CompetitionRules::standard(), 136);
+        let front = tackle_wins(&mut e, true, false, 200);
+        let behind = tackle_wins(&mut e, false, false, 200);
+        assert!(
+            front > behind,
+            "entrar de frente debe ganar más que perseguir: {front} vs {behind}"
+        );
+        assert!(front > 0, "algún quite debe ganarse");
+    }
+
+    #[test]
+    fn shielding_makes_the_tackle_harder() {
+        let mut e = engine(CompetitionRules::standard(), 137);
+        let free = tackle_wins(&mut e, true, false, 200);
+        let shielded = tackle_wins(&mut e, true, true, 200);
+        assert!(
+            shielded < free,
+            "cubrir la pelota debe dificultar el quite: {shielded} vs {free}"
+        );
+    }
+
+    #[test]
+    fn failed_tackles_are_not_always_fouls() {
+        let mut e = engine(CompetitionRules::standard(), 138);
+        let carrier = outfield_index(&e, 0);
+        let tackler = outfield_index(&e, 1);
+        let mut attempts = 0u32;
+        for _ in 0..300 {
+            e.phase = MatchPhase::Playing;
+            e.teams[0].players[carrier].pos = geometry::CENTER;
+            e.teams[0].players[carrier].facing = Vec2::X;
+            e.teams[0].players[carrier].shielding = false;
+            e.teams[1].players[tackler].pos = geometry::CENTER + Vec2::new(-1.0, 0.0);
+            e.teams[1].players[tackler].tackle_cooldown = 0.0;
+            e.ball.height = 0.0;
+            e.ball.pos = geometry::CENTER;
+            e.ball.owner = Some(PlayerRef {
+                team: 0,
+                player: carrier,
+            });
+            let before = e.stats.fouls[1];
+            e.try_tackle_committed(
+                1,
+                tackler,
+                PlayerRef {
+                    team: 0,
+                    player: carrier,
+                },
+                true,
+            );
+            attempts += 1;
+            if e.stats.fouls[1] > before {
+                // La falta reinicia el juego: se vuelve a armar la escena.
+                e.phase = MatchPhase::Playing;
+            }
+        }
+        let fouls = e.stats.fouls[1];
+        assert!(fouls > 0, "alguna falta debe haber");
+        assert!(
+            fouls * 3 < attempts,
+            "no todo intento es falta: {fouls} de {attempts}"
+        );
+    }
+
+    #[test]
+    fn movement_accelerates_and_turns_smoothly() {
+        let mut e = engine(CompetitionRules::standard(), 139);
+        e.phase = MatchPhase::Playing;
+        let index = outfield_index(&e, 0);
+        for t in 0..2 {
+            for (i, p) in e.teams[t].players.iter_mut().enumerate() {
+                if t == 0 && i == index {
+                    continue;
+                }
+                p.pos = Vec2::new(4.0, 4.0 + i as f32);
+                p.target = p.pos;
+                p.vel = Vec2::ZERO;
+            }
+        }
+        let dt = 1.0 / 60.0;
+        {
+            let p = &mut e.teams[0].players[index];
+            p.pos = geometry::CENTER;
+            p.facing = -Vec2::X;
+            p.vel = Vec2::ZERO;
+            p.target = geometry::CENTER + Vec2::new(25.0, 0.0);
+            p.sprint = true;
+        }
+        e.move_players(dt, dt);
+        let speed_first = e.teams[0].players[index].vel.length();
+        let cap = e.teams[0].players[index].effective_speed() * 1.12;
+        assert!(
+            speed_first > 0.0 && speed_first < cap * 0.5,
+            "no acelera de golpe: {speed_first} de {cap}"
+        );
+        let facing_first = e.teams[0].players[index].facing;
+        assert!(
+            facing_first.dot(-Vec2::X) > 0.85 && facing_first.dot(-Vec2::X) < 1.0,
+            "el giro es gradual, no instantáneo: {facing_first:?}"
+        );
+        for _ in 0..40 {
+            e.move_players(dt, dt);
+        }
+        assert!(e.teams[0].players[index].vel.length() > speed_first);
+        assert!(
+            e.teams[0].players[index].facing.x > 0.5,
+            "ya encaró el objetivo: {:?}",
+            e.teams[0].players[index].facing
+        );
+    }
+
+    #[test]
+    fn physics_metrics_over_twenty_seeds() {
+        let world = World::sample();
+        let mut ids: Vec<TeamId> = world.teams.keys().copied().collect();
+        ids.sort();
+        let mut max_height = 0f32;
+        let mut fouls = 0u32;
+        let mut tackles = 0u32;
+        let mut changes = 0u32;
+        let mut goals = 0u32;
+        let seeds = 20u64;
+        for seed in 0..seeds {
+            let config = MatchConfig {
+                home: ids[(seed as usize) % ids.len()],
+                away: ids[(seed as usize + 1) % ids.len()],
+                rules: CompetitionRules::standard(),
+                physics: world.physics,
+                seed,
+            };
+            let mut e = MatchEngine::new(&world, config);
+            e.set_time_scale(30.0);
+            let mut prev_team: Option<usize> = None;
+            let mut match_max = 0f32;
+            while !e.finished() {
+                e.step(1.0 / 60.0);
+                match_max = match_max.max(e.ball.height);
+                let team = e.ball.owner.map(|o| o.team);
+                if let (Some(prev), Some(now)) = (prev_team, team) {
+                    if prev != now {
+                        changes += 1;
+                    }
+                }
+                if team.is_some() {
+                    prev_team = team;
+                }
+            }
+            max_height += match_max;
+            let stats = e.stats();
+            fouls += stats.fouls[0] + stats.fouls[1];
+            tackles += stats.tackles[0] + stats.tackles[1];
+            let result = e.result().unwrap();
+            goals += result.home_goals as u32 + result.away_goals as u32;
+        }
+        let n = seeds as f32;
+        assert!(
+            max_height / n > 2.5,
+            "el balón debe levantarse: {:.2} m",
+            max_height / n
+        );
+        assert!(
+            changes as f32 / n > 20.0,
+            "debe haber disputas y cambios de posesión: {:.1}",
+            changes as f32 / n
+        );
+        assert!(
+            tackles as f32 / n < 80.0,
+            "los quites no deben ser una segadora: {:.1}",
+            tackles as f32 / n
+        );
+        assert!(
+            fouls as f32 / n < 25.0,
+            "no todo contacto puede ser falta: {:.1}",
+            fouls as f32 / n
+        );
+        assert!(goals > 0, "20 partidos sin goles");
     }
 }
