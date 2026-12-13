@@ -754,8 +754,12 @@ fn draw_pitch_depth_gradient(fb: &mut Framebuffer, camera: &Camera) {
 }
 
 /// Textura fina de césped: briznas cortas deterministas sobre la franja de la
-/// cancha. Celdas de 6x4 píxeles para que sea barata en 1280x720 y no ensucie
-/// la lectura de las marcas.
+/// cancha, con variación en dos escalas.
+///
+/// La escala gruesa (parches) decide si el tramo está más claro o más oscuro y
+/// qué densidad de briznas tiene; la fina (celda de 6x4 píxeles) dibuja la
+/// brizna. Es una sola pasada por celda: el moteado no cuesta más que antes y
+/// el césped deja de ser un color plano.
 fn draw_grass_texture(fb: &mut Framebuffer, camera: &Camera) {
     let vp = viewport(fb);
     let Some(far) = camera.project(Vec2::new(PITCH_LENGTH * 0.5, PITCH_WIDTH), vp) else {
@@ -766,8 +770,9 @@ fn draw_grass_texture(fb: &mut Framebuffer, camera: &Camera) {
     };
     let y0 = far.y.round().max(0.0) as usize;
     let y1 = ((near.y.round() as usize) + fb.height() / 8).min(fb.height());
-    let light = Color::rgb(104, 178, 104);
-    let dark = Color::rgb(16, 62, 30);
+    let light = Color::rgb(118, 188, 108);
+    let dark = Color::rgb(12, 54, 26);
+    let dry = Color::rgb(150, 158, 88);
     let seed = 0x5EED_2017u32;
     let mut cell_y = 0u32;
     let mut y = y0;
@@ -775,13 +780,26 @@ fn draw_grass_texture(fb: &mut Framebuffer, camera: &Camera) {
         let mut cell_x = 0u32;
         let mut x = 0usize;
         while x < fb.width() {
-            let hash = mix32(seed ^ mix32(cell_x) ^ mix32(cell_y.rotate_left(11)));
+            // Parche de escala gruesa (8x6 celdas finas): un gradiente suave
+            // entre zonas más iluminadas y más sombreadas del césped.
+            let patch_hash = mix32(
+                seed ^ mix32(cell_x / 8) ^ mix32((cell_y / 6).rotate_left(11)),
+            );
+            let patch = (patch_hash >> 8 & 0xFF) as f32 / 255.0;
+            let hash = mix32(patch_hash ^ mix32(cell_x) ^ mix32(cell_y.rotate_left(11)));
             let pick = hash % 100;
-            if pick < 34 {
-                let (color, alpha) = if pick < 17 {
-                    (light, 0.04 + (hash >> 8 & 0x7) as f32 * 0.010)
+            // Densidad variable: los parches claros tienen más briznas.
+            let threshold = 22 + (patch * 34.0) as u32;
+            if pick < threshold {
+                let (color, alpha) = if patch > 0.55 {
+                    (light, 0.03 + (hash >> 8 & 0x7) as f32 * 0.009)
+                } else if patch < 0.28 {
+                    (dark, 0.05 + (hash >> 8 & 0x7) as f32 * 0.011)
+                } else if hash >> 5 & 0x3 == 0 {
+                    // Manchones secos dispersos: rompen el verde uniforme.
+                    (dry, 0.03 + (hash >> 8 & 0x3) as f32 * 0.008)
                 } else {
-                    (dark, 0.05 + (hash >> 8 & 0x7) as f32 * 0.010)
+                    (dark, 0.04 + (hash >> 8 & 0x7) as f32 * 0.010)
                 };
                 let len = 1 + (hash >> 12 & 0x3) as usize;
                 for dx in 0..len {
@@ -793,6 +811,64 @@ fn draw_grass_texture(fb: &mut Framebuffer, camera: &Camera) {
         }
         cell_y += 1;
         y += 4;
+    }
+}
+
+/// Desgaste del césped: zonas donde el pasto está más pisado y pelado.
+///
+/// Cada zona es una elipse del mundo que se proyecta y se rellena por anillos
+/// concéntricos de baja opacidad: el borde se desvanece en vez de cortar en
+/// seco. Son pocas y chicas, así el costo es marginal.
+fn draw_pitch_wear(fb: &mut Framebuffer, camera: &Camera) {
+    // (centro x, centro y, radio largo, radio corto, intensidad, color)
+    let goal_y = PITCH_WIDTH * 0.5;
+    let zones: [(f32, f32, f32, f32, f32, Color); 6] = [
+        // Boca de cada arco y área chica: el arquero y los delanteros la pisan.
+        (4.0, goal_y, 9.0, 12.0, 0.20, Color::rgb(122, 116, 74)),
+        (PITCH_LENGTH - 4.0, goal_y, 9.0, 12.0, 0.20, Color::rgb(122, 116, 74)),
+        // Punto penal de cada lado.
+        (11.0, goal_y, 5.5, 4.5, 0.12, Color::rgb(132, 128, 86)),
+        (PITCH_LENGTH - 11.0, goal_y, 5.5, 4.5, 0.12, Color::rgb(132, 128, 86)),
+        // Círculo central.
+        (PITCH_LENGTH * 0.5, PITCH_WIDTH * 0.5, 11.0, 8.0, 0.11, Color::rgb(104, 122, 70)),
+        // Corredor de la línea de banda cercana (donde corre el árbitro).
+        (PITCH_LENGTH * 0.5, 1.5, 30.0, 2.4, 0.08, Color::rgb(96, 116, 72)),
+    ];
+    let vp = viewport(fb);
+    const STEPS: usize = 20;
+    // Dos anillos por zona: un borde tenue y un núcleo más marcado. Con más
+    // anillos el degradado es más suave pero el relleno cuesta píxeles.
+    const RINGS: usize = 2;
+    for (cx, cy, rx, ry, strength, color) in zones {
+        for ring in 0..RINGS {
+            // De afuera hacia adentro: cada anillo más chico y más opaco.
+            let scale = 1.0 - ring as f32 * 0.32;
+            let alpha = strength * (0.30 + ring as f32 * 0.55);
+            let mut poly = Vec::with_capacity(STEPS);
+            let mut visible = true;
+            for i in 0..STEPS {
+                let angle = TAU * i as f32 / STEPS as f32;
+                // Contorno irregular y estable: dos armónicos suaves.
+                let wobble = 1.0 + 0.12 * (angle * 3.0 + cx).sin()
+                    + 0.06 * (angle * 5.0 - cy).sin();
+                let world = Vec2::new(
+                    cx + angle.cos() * rx * scale * wobble,
+                    cy + angle.sin() * ry * scale * wobble,
+                );
+                match camera.project(world, vp) {
+                    Some(p) if p.x.is_finite() && p.y.is_finite() => {
+                        poly.push((p.x.round() as i32, p.y.round() as i32));
+                    }
+                    _ => {
+                        visible = false;
+                        break;
+                    }
+                }
+            }
+            if visible && poly.len() >= 3 {
+                fb.blend_polygon(&poly, color, alpha);
+            }
+        }
     }
 }
 
@@ -829,6 +905,7 @@ pub fn draw_pitch_field_styled(fb: &mut Framebuffer, camera: &Camera, surface: &
     draw_pitch_depth_gradient(fb, camera);
     fx::draw_aerial_haze(fb, camera, 0.16);
     draw_grass_texture(fb, camera);
+    draw_pitch_wear(fb, camera);
     fx::draw_wet_sheen(fb, camera, surface);
 
     // Marcas: núcleo nítido con borde suavizado. A 720p el núcleo es de 1 px,
@@ -1205,9 +1282,22 @@ fn draw_dugout(fb: &mut Framebuffer, camera: &Camera, x0: f32, x1: f32, y_front:
     const BENCH_Z: f32 = 0.45;
     let vp = viewport(fb);
 
-    // Banco.
-    let bench_y0 = y_back + (y_front - y_back) * 0.25;
-    let bench_y1 = y_back + (y_front - y_back) * 0.8;
+    // Pared del fondo del refugio: da un interior cerrado detrás del banco.
+    fill_world_polygon3(
+        fb,
+        camera,
+        &[
+            Vec3::new(x0, y_back, 0.0),
+            Vec3::new(x1, y_back, 0.0),
+            Vec3::new(x1, y_back, ROOF_Z),
+            Vec3::new(x0, y_back, ROOF_Z),
+        ],
+        Color::rgb(18, 20, 26),
+    );
+
+    // Banco con respaldo.
+    let bench_y0 = y_back + (y_front - y_back) * 0.28;
+    let bench_y1 = y_back + (y_front - y_back) * 0.72;
     fill_world_polygon3(
         fb,
         camera,
@@ -1218,6 +1308,17 @@ fn draw_dugout(fb: &mut Framebuffer, camera: &Camera, x0: f32, x1: f32, y_front:
             Vec3::new(x0 + 0.4, bench_y1, BENCH_Z),
         ],
         DUGOUT_BENCH,
+    );
+    fill_world_polygon3(
+        fb,
+        camera,
+        &[
+            Vec3::new(x0 + 0.4, y_back + 0.2, BENCH_Z),
+            Vec3::new(x1 - 0.4, y_back + 0.2, BENCH_Z),
+            Vec3::new(x1 - 0.4, y_back + 0.2, BENCH_Z + 0.5),
+            Vec3::new(x0 + 0.4, y_back + 0.2, BENCH_Z + 0.5),
+        ],
+        DUGOUT_BENCH.shade(0.7),
     );
 
     // Cuerpo técnico sentado: torso y cabeza.
@@ -1239,7 +1340,7 @@ fn draw_dugout(fb: &mut Framebuffer, camera: &Camera, x0: f32, x1: f32, y_front:
         }
     }
 
-    // Postes.
+    // Postes en las esquinas del techo.
     for x in [x0, x1] {
         for y in [y_front, y_back] {
             draw_world_line3(
@@ -1253,27 +1354,19 @@ fn draw_dugout(fb: &mut Framebuffer, camera: &Camera, x0: f32, x1: f32, y_front:
         }
     }
 
-    // Techo: contorno y franja del borde para dar sombra sin tapar el banco.
+    // Techo: cara superior oscura (se ve desde arriba por la altura de la
+    // cámara) con el filo delantero iluminado.
     let roof = [
         Vec3::new(x0, y_front, ROOF_Z),
         Vec3::new(x1, y_front, ROOF_Z),
         Vec3::new(x1, y_back, ROOF_Z),
         Vec3::new(x0, y_back, ROOF_Z),
     ];
-    for i in 0..4 {
-        draw_world_line3(fb, camera, roof[i], roof[(i + 1) % 4], DUGOUT_ROOF, 2);
-    }
-    fill_world_polygon3(
-        fb,
-        camera,
-        &[
-            Vec3::new(x0, y_back, ROOF_Z),
-            Vec3::new(x1, y_back, ROOF_Z),
-            Vec3::new(x1, y_back + 0.35, ROOF_Z),
-            Vec3::new(x0, y_back + 0.35, ROOF_Z),
-        ],
-        DUGOUT_ROOF,
-    );
+    fill_world_polygon3(fb, camera, &roof, DUGOUT_ROOF);
+    draw_world_line3(fb, camera, roof[0], roof[1], DUGOUT_FRAME.shade(1.1), 2);
+    draw_world_line3(fb, camera, roof[1], roof[2], DUGOUT_ROOF.shade(1.4), 1);
+    draw_world_line3(fb, camera, roof[2], roof[3], DUGOUT_ROOF.shade(0.8), 1);
+    draw_world_line3(fb, camera, roof[3], roof[0], DUGOUT_ROOF.shade(1.2), 1);
 }
 
 /// Área técnica: dos refugios detrás de la línea de banda cercana.

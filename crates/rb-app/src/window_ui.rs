@@ -13,14 +13,15 @@ use rb_core::time::GameDate;
 use rb_core::weather::Weather;
 use rb_data::{CompetitionId, CompetitionKind, CompetitionRules, PlayerId, TeamId, World};
 use rb_render::{
-    draw_background, draw_ball, draw_ball_trail, draw_footer, draw_header, draw_hud, draw_lines,
+    apply_post, draw_background, draw_ball, draw_ball_trail, draw_footer, draw_header, draw_hud,
+    draw_lines,
     draw_match_view,
     draw_match_view_at, draw_match_view_full, draw_menu,
     draw_menu_layout,
     draw_message, draw_overlay, draw_panel,
     draw_players, draw_prompt, draw_weather, text, BallSprite, BallTrailStyle, Camera, Color,
     Framebuffer,
-    GamepadButtons, HudState, InputEvent, Key, PlayerSprite, StadiumStyle, Theme,
+    GamepadButtons, HudState, InputEvent, Key, PlayerSprite, PostStyle, StadiumStyle, Theme,
     WeatherStyle, Window,
 };
 use rb_render::model3d::{corner_flag_mesh, goal_frame_mesh, goal_net_mesh, PLAYER_HEIGHT};
@@ -2329,6 +2330,9 @@ fn render_replay(
     );
     draw_weather(fb, engine.weather(), &WeatherStyle::default(), time);
 
+    // Post-proceso de la escena (antes del HUD para no tocar texto ni paneles).
+    apply_post(fb, &PostStyle::default());
+
     let mut hud = HudState::new(home_name.to_string(), away_name.to_string());
     hud.home_color = home_color;
     hud.away_color = away_color;
@@ -2728,6 +2732,8 @@ fn render_shootout(
             kick: sprite.kick,
             lift: sprite.lift,
             dive: sprite.dive,
+            lean: sprite.lean,
+            arm_raise: sprite.arm_raise,
         };
         let mesh = rb_render::model3d::player_mesh(&pose, sprite.kit, rb_render::DEFAULT_SKIN_TONE);
         let yaw = sprite.facing.y.atan2(sprite.facing.x);
@@ -2754,6 +2760,9 @@ fn render_shootout(
         fb.draw_line(px - 20, py, px + 20, py, color);
         fb.draw_line(px, py - 20, px, py + 20, color);
     }
+
+    // Post-proceso de la escena, antes del marcador en texto.
+    apply_post(fb, &PostStyle::default());
 
     let score = format!(
         "{}  {} - {}  {}",
@@ -2889,6 +2898,8 @@ fn render_match(
             kick: sprite.kick,
             lift: sprite.lift,
             dive: sprite.dive,
+            lean: sprite.lean,
+            arm_raise: sprite.arm_raise,
         };
         let skin = match sprite.number % 4 {
             0 => Color::rgb(214, 164, 124),
@@ -2903,33 +2914,16 @@ fn render_match(
             yaw,
             1.0,
         );
-        if let Some(projected) = camera.project(sprite.position, (fb.width() as u32, fb.height() as u32)) {
-            let radius = (0.45 * projected.scale).clamp(2.0, 26.0) as i32;
-            fb.fill_ellipse(
-                projected.x as i32,
-                projected.y as i32,
-                radius,
-                (radius / 2).max(1),
-                Color::rgb(20, 60, 30),
-            );
-            // Sombra proyectada seg├║n la direcci├│n de la luz del estadio.
-            let light_dir = Vec2::new(-lighting3d.direction.x, -lighting3d.direction.y);
-            let light_len = light_dir.length();
-            if light_len > 0.001 {
-                let shadow_dir = light_dir / light_len;
-                let shadow_len = lighting3d.shadow_length(PLAYER_HEIGHT * 0.9) * projected.scale;
-                let sx = projected.x as f32 + shadow_dir.x * shadow_len;
-                let sy = projected.y as f32 + shadow_dir.y * shadow_len;
-                let sr = (radius as f32 * 0.7).max(2.0) as i32;
-                fb.fill_ellipse(
-                    sx as i32,
-                    sy as i32,
-                    sr,
-                    (sr / 2).max(1),
-                    Color::rgb(10, 30, 15),
-                );
-            }
-        }
+        // Sombra proyectada según la dirección de la luz del estadio, con la
+        // misma iluminación que sombrea la malla 3D.
+        rb_render::draw_projected_shadow(
+            fb,
+            &camera,
+            sprite.position,
+            PLAYER_HEIGHT * 0.9 * (1.0 + sprite.lift * 0.8),
+            0.42,
+            &lighting3d,
+        );
         emit_mesh!(&mesh, &transform);
     }
     // Arcos y banderines en 3D sobre las líneas de fondo y esquinas.
@@ -2965,7 +2959,7 @@ fn render_match(
         camera.project(engine.ball.pos, (fb.width() as u32, fb.height() as u32))
     {
         let radius = 0.11f32.max(3.0 / projected.scale.max(1.0));
-        let ball_mesh = rb_render::Mesh3::sphere(radius, 5, 8, Color::WHITE);
+        let ball_mesh = rb_render::model3d::ball_mesh(radius);
         let transform = rb_render::Transform3::at(rb_render::Vec3::new(
             engine.ball.pos.x,
             engine.ball.pos.y,
@@ -2973,27 +2967,14 @@ fn render_match(
         ));
         emit_mesh!(&ball_mesh, &transform);
         // Sombra proyectada del balón según la luz del estadio.
-        if let Some(projected_shadow) = camera.project(
-            Vec2::new(engine.ball.pos.x, engine.ball.pos.y),
-            (fb.width() as u32, fb.height() as u32),
-        ) {
-            let light_dir = Vec2::new(-lighting3d.direction.x, -lighting3d.direction.y);
-            let light_len = light_dir.length();
-            if light_len > 0.001 {
-                let shadow_dir = light_dir / light_len;
-                let shadow_len = lighting3d.shadow_length(engine.ball.height) * projected.scale;
-                let sx = projected_shadow.x as f32 + shadow_dir.x * shadow_len;
-                let sy = projected_shadow.y as f32 + shadow_dir.y * shadow_len;
-                let sr = (radius as f32 * 0.9).max(2.0) as i32;
-                fb.fill_ellipse(
-                    sx as i32,
-                    sy as i32,
-                    sr,
-                    (sr / 2).max(1),
-                    Color::rgb(10, 30, 15),
-                );
-            }
-        }
+        rb_render::draw_projected_shadow(
+            fb,
+            &camera,
+            engine.ball.pos,
+            engine.ball.height + radius,
+            0.12,
+            &lighting3d,
+        );
     }
     let weather_label = engine.weather().label();
     let weather_width = text::text_width(weather_label, 1);
@@ -3070,6 +3051,8 @@ fn render_match(
     hud.half = engine.clock.half;
     hud.stoppage_seconds = engine.stoppage_seconds().max(0.0) as u32;
     hud.attack_direction = if engine.teams[0].attacking_dir > 0.0 { 1 } else { -1 };
+    // Post-proceso de la escena, antes del HUD.
+    apply_post(fb, &PostStyle::default());
     draw_hud(fb, &hud, &sprites, Some(engine.ball.pos));
 
     // Ayuda del HUD: mapeo del perfil activo (se rota con P).
@@ -3707,6 +3690,8 @@ fn render_training(
             kick: sprite.kick,
             lift: sprite.lift,
             dive: sprite.dive,
+            lean: sprite.lean,
+            arm_raise: sprite.arm_raise,
         };
         let mesh = rb_render::model3d::player_mesh(&pose, sprite.kit, rb_render::DEFAULT_SKIN_TONE);
         let yaw = sprite.facing.y.atan2(sprite.facing.x);
@@ -3723,6 +3708,9 @@ fn render_training(
         &BallSprite::new(engine.ball.pos, engine.ball.height)
             .with_rotation(engine.ball.rotation),
     );
+
+    // Post-proceso de la escena, antes del HUD del ejercicio.
+    apply_post(fb, &PostStyle::default());
 
     // HUD.
     text::draw_text(

@@ -148,81 +148,75 @@ pub(crate) fn draw_player(
 ) {
     let radius = radius.max(1);
     let r = radius as f32;
-    let forward = screen_facing(player.facing);
-    let side = forward.perp();
+    // Ejes de pantalla: `up` siempre mira arriba (el cuerpo es vertical aunque
+    // el jugador mire hacia la cámara) y `facing` es hacia dónde mira.
+    let up = Vec2::new(0.0, -1.0);
+    let facing = screen_facing(player.facing);
+    let side = facing.perp();
 
     // Sombra de contacto: se difumina y se agranda cuando el jugador salta.
     let lift = unit_value(player.lift);
     draw_contact_shadow(fb, cx, cy, radius, lift);
 
-    // El salto levanta la figura en pantalla, no la sombra.
-    let cy = cy - (r * lift * 1.2) as i32;
-    // La estirada inclina el cuerpo de costado y lo levanta un poco.
     let dive = signed_unit(player.dive);
-    // Inclinación por giro: el tren superior se corre hacia un costado
-    // mientras los pies quedan plantados. Con `lean = 0` no cambia nada.
-    let lean = signed_unit(player.lean) * side * (r * 0.45);
-    // Brazos levantados (festejo): las manos suben por encima de la cabeza.
+    let lean = signed_unit(player.lean) * (r * 0.35);
     let arm_raise = unit_value(player.arm_raise);
-    let center = Vec2::new(
-        cx as f32 + side.x * dive * r * 0.9,
-        cy as f32 + side.y * dive * r * 0.9 - dive.abs() * r * 0.25,
-    );
-
-    // Proporciones de la figura, todas relativas al radio proyectado.
-    let torso_center = center - forward * (r * 0.16) + lean;
-    let chest = r * 0.46;
-    let shoulders = r * 0.74;
     let stride = unit_value(player.stride);
-    let step = r * 0.50 * stride;
-    // La cadera no hereda la inclinación: las piernas quedan donde pisan.
-    let hip = center - forward * (r * 0.16) - forward * (chest * 0.85);
-    let leg_lateral = r * 0.28;
+    let step = r * 0.45 * stride;
+    let kick = unit_value(player.kick);
+
+    // Punto de apoyo: los pies quedan en el suelo (el salto sube la figura).
+    let ground = Vec2::new(cx as f32, cy as f32 - r * lift * 1.2);
+    // La estirada corre la figura de costado.
+    let center = ground + side * (dive * r * 0.85);
+    let hip = Vec2::new(center.x + lean * 0.25, center.y - r * 0.52);
+    let shoulder = Vec2::new(center.x + lean, hip.y - r * 0.52);
+    let torso_center = Vec2::new((hip.x + shoulder.x) * 0.5, (hip.y + shoulder.y) * 0.5);
+
+    let shoulders = r * 0.78;
+    let leg_lateral = r * 0.22;
     let limb_thickness = ((r / 6.0).round() as i32).max(1);
-    let boot_radius = ((r * 0.15).round() as i32).max(1);
+    let boot_radius = ((r * 0.13).round() as i32).max(1);
 
     // Piernas: una adelante y otra atrás según la zancada, con botín oscuro.
     // En una estirada, ambas piernas se extienden hacia el lado del salto.
     for sign in [-1.0f32, 1.0] {
         let hip_point = hip + side * (leg_lateral * sign);
         let foot = if dive.abs() > 0.05 {
-            hip_point
-                + side * (dive.signum() * r * (0.7 + dive.abs() * 0.8))
-                + forward * (sign * r * 0.12)
+            ground
+                + side * (dive.signum() * r * (0.55 + dive.abs() * 0.65))
+                + side * (leg_lateral * sign * 0.4)
+        } else if sign > 0.0 && kick > 0.05 {
+            // Pierna de remate: se estira hacia adelante.
+            ground + facing * (r * (0.30 + kick * 0.75)) + side * (leg_lateral * 0.3)
         } else {
-            hip_point + forward * (step * sign)
+            ground + side * (leg_lateral * sign) - facing * (step * sign * 0.8)
         };
         let (hx, hy) = px(hip_point);
         let (fx, fy) = px(foot);
-        fb.draw_line_thick(hx, hy, fx, fy, limb_thickness, player.skin.shade(0.92));
-        // Media del kit sobre el tobillo y botín.
-        let ankle = hip_point + (foot - hip_point) * 0.72;
-        let (ax, ay) = px(ankle);
-        fb.draw_line_thick(ax, ay, fx, fy, limb_thickness, player.kit.shade(0.88));
+        // Rodilla: adelantada sobre la recta cadera-pie (la pierna se dobla).
+        let knee = hip_point + (foot - hip_point) * 0.52 + facing * (r * 0.07);
+        let (kx, ky) = px(knee);
+        // Muslo: short encima, piel debajo.
+        fb.draw_line_thick(hx, hy, kx, ky, limb_thickness, player.skin.shade(0.88));
+        fb.draw_line_thick(hx, hy, (hx + kx) / 2, (hy + ky) / 2, limb_thickness, player.kit.shade(0.62));
+        // Canilla, media del kit con banda clara y botín.
+        let sock_top = knee + (foot - knee) * 0.35;
+        let (sx, sy) = px(sock_top);
+        fb.draw_line_thick(kx, ky, sx, sy, limb_thickness, player.skin.shade(0.95));
+        fb.draw_line_thick(sx, sy, fx, fy, limb_thickness, player.kit.shade(1.05));
         fb.fill_circle(fx, fy, boot_radius, BOOT);
+        fb.fill_circle(fx, fy, (boot_radius / 2).max(1), BOOT.shade(1.6));
     }
 
-    // Pierna de remate: se estira hacia adelante según `kick`.
-    if player.kick > 0.05 {
-        let hip_point = hip + side * (leg_lateral * 0.2);
-        let foot = hip_point + forward * (r * (0.6 + player.kick * 0.9));
-        let (hx, hy) = px(hip_point);
-        let (fx, fy) = px(foot);
-        fb.draw_line_thick(hx, hy, fx, fy, limb_thickness, player.skin.shade(0.9));
-        fb.fill_circle(fx, fy, boot_radius, BOOT);
-    }
-
-    // Torso: hexágono orientado con los hombros más anchos que la cadera.
-    let front = torso_center + forward * chest;
-    let back = torso_center - forward * chest;
-    let shoulder_line = torso_center - forward * (chest * 0.15);
+    // Torso: camiseta trapezoidal, hombros arriba y cadera abajo.
+    let top = shoulder + up * (r * 0.06);
+    let bottom = hip + up * (r * 0.04);
     let torso = [
-        px(front + side * (shoulders * 0.42)),
-        px(shoulder_line + side * shoulders),
-        px(back + side * (shoulders * 0.62)),
-        px(back - side * (shoulders * 0.62)),
-        px(shoulder_line - side * shoulders),
-        px(front - side * (shoulders * 0.42)),
+        px(top + side * (shoulders * 0.86)),
+        px(top - side * (shoulders * 0.86)),
+        px(bottom - side * (shoulders * 0.55)),
+        px(bottom + side * (shoulders * 0.55)),
     ];
     fb.fill_polygon(&torso, player.kit);
     for i in 0..torso.len() {
@@ -231,25 +225,29 @@ pub(crate) fn draw_player(
         fb.draw_line(a.0, a.1, b.0, b.1, OUTLINE);
     }
 
-    // Detalles del kit: hombreras, cuello y una franja que da volumen al torso.
-    let (hip_x, hip_y) = px(hip);
-    fb.fill_circle(hip_x, hip_y, ((r * 0.34).round() as i32).max(1), player.kit.shade(0.66));
+    // Detalles del kit: short, hombreras, cuello y franja lateral.
+    let (hip_x, hip_y) = px(hip + up * (r * 0.05));
+    fb.fill_circle(
+        hip_x,
+        hip_y,
+        ((r * 0.36).round() as i32).max(1),
+        player.kit.shade(0.58),
+    );
     for sign in [-1.0f32, 1.0] {
-        let (sx, sy) = px(shoulder_line + side * (shoulders * 0.86 * sign));
-        fb.fill_circle(sx, sy, ((r * 0.17).round() as i32).max(1), player.kit.shade(1.12));
+        let (sx, sy) = px(top + side * (shoulders * 0.78 * sign));
+        fb.fill_circle(sx, sy, ((r * 0.18).round() as i32).max(1), player.kit.shade(1.12));
     }
-    let (collar_x, collar_y) = px(shoulder_line);
-    let (front_x, front_y) = px(front);
+    let collar = px(top);
     fb.draw_line(
-        collar_x,
-        collar_y,
-        front_x,
-        front_y,
+        collar.0,
+        collar.1,
+        px(torso_center).0,
+        px(torso_center).1,
         player.kit.shade(1.28),
     );
     let (stripe_a, stripe_b) = (
-        px(shoulder_line + side * (shoulders * 0.5)),
-        px(back + side * (shoulders * 0.3)),
+        px(top + side * (shoulders * 0.45)),
+        px(bottom + side * (shoulders * 0.3)),
     );
     fb.blend_line(
         stripe_a.0,
@@ -261,31 +259,50 @@ pub(crate) fn draw_player(
     );
 
     // Brazos: cuelgan del hombro y se balancean al contrario que las piernas.
-    // Con `arm_raise` suben por encima de la cabeza (festejo).
-    let arm_length = r * (0.15 + 0.30 * stride);
+    // La manga cubre el hombro y el resto es piel. Con `arm_raise` suben por
+    // encima de la cabeza (festejo).
     let hand_radius = ((r * 0.12).round() as i32).max(1);
     for sign in [-1.0f32, 1.0] {
-        let shoulder = shoulder_line + side * (shoulders * 0.92 * sign);
-        let rest = shoulder + forward * (arm_length * -sign) + side * (r * 0.14 * sign);
+        let shoulder_point = top + side * (shoulders * 0.80 * sign);
+        // Los brazos cuelgan hacia abajo (en pantalla, `-up`) y se balancean
+        // al contrario que la pierna del mismo lado.
+        let rest = shoulder_point - up * (r * 0.46) - facing * (step * 0.5 * sign)
+            + side * (r * 0.10 * sign);
         // Manos arriba: por encima de la cabeza y abiertas hacia los costados.
-        let raised = shoulder + Vec2::new(0.0, -r * 0.95) + side * (r * 0.24 * sign);
+        let raised = shoulder_point + up * (r * 0.55) + side * (r * 0.22 * sign);
         let hand = rest.lerp(raised, arm_raise);
-        let (sx, sy) = px(shoulder);
+        let elbow = shoulder_point + (hand - shoulder_point) * 0.5 + facing * (r * 0.05);
+        let (sx, sy) = px(shoulder_point);
+        let (ex, ey) = px(elbow);
         let (hx, hy) = px(hand);
-        fb.draw_line_thick(sx, sy, hx, hy, limb_thickness, player.skin.shade(0.98));
+        // Manga corta sobre el hombro.
+        fb.draw_line_thick(sx, sy, ex, ey, limb_thickness, player.kit.shade(1.06));
+        fb.draw_line_thick(ex, ey, hx, hy, limb_thickness, player.skin.shade(0.98));
         fb.fill_circle(hx, hy, hand_radius, player.skin);
     }
 
-    // Cabeza: círculo de piel desplazado hacia adelante, con pelo detrás. La
-    // inclinación por giro arrastra la cabeza más que el torso.
-    let head_radius = ((r * 0.30).round() as i32).max(1);
-    let head_center = center + forward * (r * 0.60) + lean * 1.6;
+    // Cabeza: círculo de piel con pelo arriba y atrás. La inclinación por giro
+    // arrastra la cabeza más que el torso.
+    let head_radius = ((r * 0.27).round() as i32).max(1);
+    let head_center = shoulder + up * (r * 0.40) + side * (lean * 0.3);
     let (head_x, head_y) = px(head_center);
     if head_radius >= 3 {
-        let hair_center = px(head_center - forward * (head_radius as f32 * 0.45));
+        let hair_center = px(
+            head_center + up * (head_radius as f32 * 0.20)
+                - facing * (head_radius as f32 * 0.35),
+        );
         fb.fill_circle(hair_center.0, hair_center.1, head_radius, HAIR);
     }
     fb.fill_circle(head_x, head_y, head_radius, player.skin);
+    if head_radius >= 3 {
+        // Gorro de pelo: sólo la franja superior de la cabeza.
+        fb.fill_circle(
+            head_x,
+            head_y - head_radius + (head_radius / 2).max(1),
+            (head_radius as f32 * 0.85) as i32,
+            HAIR,
+        );
+    }
     if head_radius >= 2 {
         fb.draw_circle(head_x, head_y, head_radius, OUTLINE);
     }
@@ -298,7 +315,7 @@ pub(crate) fn draw_player(
     let text_w = text::text_width(&label, scale);
     let text_h = text::text_height(scale);
     if (text_w as f32) <= shoulders * 1.5 && radius >= 4 {
-        let (tx, ty) = px(torso_center - forward * (r * 0.05));
+        let (tx, ty) = px(torso_center + up * (r * 0.05));
         text::draw_text(
             fb,
             tx - text_w / 2,

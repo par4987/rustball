@@ -17,6 +17,7 @@ use rb_core::math::Vec2;
 use crate::color::Color;
 use crate::framebuffer::Framebuffer;
 use crate::pitch::{Camera, Vec3, PITCH_LENGTH, PITCH_WIDTH};
+use crate::raster3d::Lighting;
 
 // ---------------------------------------------------------------------------
 // Determinismo
@@ -83,14 +84,14 @@ fn blend_disc(fb: &mut Framebuffer, cx: i32, cy: i32, radius: i32, color: Color,
 
 /// Tinte del césped empapado: más oscuro y más saturado que el seco.
 const WET_GRASS_TINT: Color = Color::rgb(16, 76, 52);
-/// Color del agua de los charcos (reflejo del cielo).
-const PUDDLE_WATER: Color = Color::rgb(124, 158, 186);
+/// Color del agua de los charcos (reflejo del cielo nocturno).
+const PUDDLE_WATER: Color = Color::rgb(52, 76, 96);
 /// Brillo interior de la lámina de agua.
-const PUDDLE_SHEEN: Color = Color::rgb(178, 206, 228);
+const PUDDLE_SHEEN: Color = Color::rgb(150, 180, 206);
 /// Brillo del borde de un charco.
-const PUDDLE_RIM: Color = Color::rgb(206, 228, 244);
+const PUDDLE_RIM: Color = Color::rgb(196, 218, 236);
 /// Color de los destellos especulares sobre el césped mojado.
-const WET_GLINT: Color = Color::rgb(148, 182, 208);
+const WET_GLINT: Color = Color::rgb(160, 192, 216);
 
 /// Estilo de superficie del césped.
 ///
@@ -203,7 +204,11 @@ pub fn draw_wet_sheen(fb: &mut Framebuffer, camera: &Camera, style: &SurfaceStyl
     draw_glints(fb, camera, vp, wetness, style.seed);
 }
 
-/// Reflejo de la tribuna/césped lejano: banda que se oscurece hacia el espectador.
+/// Reflejo de la tribuna/césped lejano: banda que se oscurece hacia el
+/// espectador.
+///
+/// Es apenas un tinte azulado que separa la línea de banda lejana del césped;
+/// demasiado contraste y se lee como una mancha gris sobre la cancha.
 fn draw_far_reflection(fb: &mut Framebuffer, camera: &Camera, vp: (u32, u32), wetness: f32) {
     let Some(far_mid) = camera.project(Vec2::new(PITCH_LENGTH * 0.5, PITCH_WIDTH), vp) else {
         return;
@@ -220,11 +225,12 @@ fn draw_far_reflection(fb: &mut Framebuffer, camera: &Camera, vp: (u32, u32), we
     if x1 <= x0 {
         return;
     }
-    let band = ((fb.height() as f32) * 0.08).round() as i32;
+    let band = ((fb.height() as f32) * 0.05).round() as i32;
+    // Reflejo oscuro del techo de tribuna: se apaga rápido hacia la cámara.
     for d in 0..band {
         let t = d as f32 / band.max(1) as f32;
-        let alpha = (1.0 - t) * (1.0 - t) * 0.20 * wetness;
-        fb.blend_rect(x0, base + d, x1 - x0, 1, Color::rgb(66, 90, 116), alpha);
+        let alpha = (1.0 - t) * (1.0 - t) * 0.12 * wetness;
+        fb.blend_rect(x0, base + d, x1 - x0, 1, Color::rgb(24, 34, 44), alpha);
     }
 }
 
@@ -281,8 +287,24 @@ fn draw_puddle(
         return; // charco fuera de cámara: no se dibuja parcial
     };
 
-    let alpha = 0.16 + 0.24 * wetness;
-    fb.blend_polygon(&poly, PUDDLE_WATER, alpha);
+    // Cuerpo del agua por anillos concéntricos: el borde se desvanece en vez
+    // de cortar en seco contra el césped.
+    let body_alpha = 0.07 + 0.13 * wetness;
+    for ring in 0..4 {
+        let scale = 1.0 - ring as f32 * 0.17;
+        let phase = puddle.phase + ring as f32 * 0.7;
+        if let Some(layer) = puddle_polygon(
+            camera,
+            vp,
+            puddle.center,
+            puddle.radius,
+            phase,
+            scale,
+            Vec2::ZERO,
+        ) {
+            fb.blend_polygon(&layer, PUDDLE_WATER, body_alpha * (0.6 + ring as f32 * 0.35));
+        }
+    }
 
     // Brillo interior: la lámina refleja el cielo en su mitad lejana.
     if let Some(sheen) = puddle_polygon(
@@ -291,10 +313,21 @@ fn draw_puddle(
         puddle.center,
         puddle.radius,
         puddle.phase + 1.3,
-        0.55,
-        Vec2::new(0.0, puddle.radius * 0.18),
+        0.48,
+        Vec2::new(0.0, puddle.radius * 0.20),
     ) {
-        fb.blend_polygon(&sheen, PUDDLE_SHEEN, 0.10 + 0.12 * wetness);
+        fb.blend_polygon(&sheen, PUDDLE_SHEEN, 0.06 + 0.10 * wetness);
+    }
+    if let Some(glint) = puddle_polygon(
+        camera,
+        vp,
+        puddle.center,
+        puddle.radius,
+        puddle.phase + 2.1,
+        0.24,
+        Vec2::new(0.0, puddle.radius * 0.26),
+    ) {
+        fb.blend_polygon(&glint, PUDDLE_SHEEN, 0.10 + 0.14 * wetness);
     }
 
     // Borde cercano iluminado: da la sensación de lámina de agua.
@@ -306,7 +339,7 @@ fn draw_puddle(
     }
     let prev = poly[(nearest + poly.len() - 1) % poly.len()];
     let next = poly[(nearest + 1) % poly.len()];
-    let rim_alpha = 0.30 + 0.35 * wetness;
+    let rim_alpha = 0.18 + 0.28 * wetness;
     fb.blend_line(
         prev.0,
         prev.1,
@@ -327,11 +360,11 @@ fn draw_puddle(
 
 /// Destellos largos y finos a lo largo de la cancha (reflejo especular).
 fn draw_glints(fb: &mut Framebuffer, camera: &Camera, vp: (u32, u32), wetness: f32, seed: u32) {
-    let count = (10.0 + 26.0 * wetness) as u32;
+    let count = (8.0 + 20.0 * wetness) as u32;
     for i in 0..count {
         let x0 = hash_unit(seed, i, 101, 1) * PITCH_LENGTH;
         let y = hash_unit(seed, i, 103, 2) * PITCH_WIDTH;
-        let len = 2.0 + hash_unit(seed, i, 107, 3) * 7.0;
+        let len = 1.2 + hash_unit(seed, i, 107, 3) * 3.6;
         let x1 = (x0 + len).min(PITCH_LENGTH);
         let Some(((sx0, sy0), (sx1, sy1))) =
             camera.project_segment(Vec2::new(x0, y), Vec2::new(x1, y), vp)
@@ -339,7 +372,7 @@ fn draw_glints(fb: &mut Framebuffer, camera: &Camera, vp: (u32, u32), wetness: f
             continue;
         };
         let tint = 0.4 + 0.6 * hash_unit(seed, i, 109, 4);
-        let alpha = (0.08 + 0.16 * wetness) * tint;
+        let alpha = (0.05 + 0.10 * wetness) * tint;
         fb.blend_line(
             sx0.round() as i32,
             sy0.round() as i32,
@@ -380,6 +413,85 @@ pub fn draw_aerial_haze(fb: &mut Framebuffer, camera: &Camera, strength: f32) {
         );
     }
 }
+
+// ---------------------------------------------------------------------------
+// Sombras proyectadas
+// ---------------------------------------------------------------------------
+
+/// Sombra blanda y coherente de una figura parada en el césped.
+///
+/// La sombra se estira desde los pies en la dirección opuesta a la luz del
+/// estadio (la misma [`Lighting`] que sombrea las mallas 3D), con la longitud
+/// que corresponde a la altura del objeto. Se dibuja como varias elipses
+/// alineadas con el segmento proyectado, cada una más ancha y tenue: el
+/// resultado es una penumbra continua en vez de un óvalo duro desconectado de
+/// los pies.
+///
+/// `position` es el punto de apoyo en el mundo, `height` la altura del objeto
+/// sobre el césped (metros) y `radius` su radio aproximado (metros).
+pub fn draw_projected_shadow(
+    fb: &mut Framebuffer,
+    camera: &Camera,
+    position: Vec2,
+    height: f32,
+    radius: f32,
+    lighting: &Lighting,
+) {
+    let vp = viewport(fb);
+    let Some(ground) = camera.project(position, vp) else {
+        return;
+    };
+    if !ground.x.is_finite() || !ground.y.is_finite() {
+        return;
+    }
+    let height = if height.is_finite() { height.max(0.0) } else { 0.0 };
+    let radius = if radius.is_finite() { radius.max(0.05) } else { 0.3 };
+    // La sombra cae del lado opuesto a la fuente de luz, sobre el plano del
+    // césped.
+    let light = Vec2::new(lighting.direction.x, lighting.direction.y);
+    let shadow_dir = light.normalized_or(Vec2::new(0.0, 1.0)) * -1.0;
+    let length = lighting.shadow_length(height);
+    let tip = position + shadow_dir * length;
+    let (tip_x, tip_y) = match camera.project(tip, vp) {
+        Some(p) if p.x.is_finite() && p.y.is_finite() => (p.x, p.y),
+        _ => (ground.x, ground.y),
+    };
+
+    let scale = ground.scale.max(0.5);
+    let base_rx = (radius * scale).max(1.0);
+    let layers = 4;
+    for layer in 0..layers {
+        let t = layer as f32 / (layers - 1).max(1) as f32;
+        let cx = ground.x + (tip_x - ground.x) * t * 0.9;
+        let cy = ground.y + (tip_y - ground.y) * t * 0.9;
+        // Se ensancha y se aclara a medida que se aleja de los pies.
+        let rx = (base_rx * (0.7 + 0.8 * t)).round() as i32;
+        let ry = ((rx as f32) * (0.34 + 0.12 * t)).round().max(1.0) as i32;
+        let alpha = 0.22 * (1.0 - t * 0.6);
+        fb.blend_ellipse(
+            cx.round() as i32,
+            cy.round() as i32,
+            rx.max(1),
+            ry,
+            SHADOW_GROUND,
+            alpha,
+        );
+    }
+    // Núcleo de contacto: pegado a los pies, más oscuro.
+    let contact_rx = base_rx.round().max(1.0) as i32;
+    let contact_ry = ((base_rx * 0.42).round() as i32).max(1);
+    fb.blend_ellipse(
+        ground.x.round() as i32,
+        ground.y.round() as i32,
+        contact_rx,
+        contact_ry,
+        SHADOW_GROUND,
+        0.30,
+    );
+}
+
+/// Color base de las sombras sobre el césped.
+const SHADOW_GROUND: Color = Color::rgb(8, 26, 14);
 
 // ---------------------------------------------------------------------------
 // Rastro del balón

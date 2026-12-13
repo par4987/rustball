@@ -20,10 +20,21 @@ pub struct PlayerPose {
     pub kick: f32,
     pub lift: f32,
     pub dive: f32,
+    /// Inclinación lateral del tren superior (-1 izquierda, 1 derecha).
+    pub lean: f32,
+    /// Brazos levantados (0 = abajo, 1 = manos sobre la cabeza).
+    pub arm_raise: f32,
 }
 
 impl PlayerPose {
-    pub const IDLE: PlayerPose = PlayerPose { stride: 0.0, kick: 0.0, lift: 0.0, dive: 0.0 };
+    pub const IDLE: PlayerPose = PlayerPose {
+        stride: 0.0,
+        kick: 0.0,
+        lift: 0.0,
+        dive: 0.0,
+        lean: 0.0,
+        arm_raise: 0.0,
+    };
 
     pub fn running(stride: f32) -> PlayerPose {
         PlayerPose { stride: clamp01(stride), ..PlayerPose::IDLE }
@@ -35,12 +46,14 @@ impl PlayerPose {
             kick: clamp01(self.kick),
             lift: clamp01(self.lift),
             dive: if self.dive.is_finite() { self.dive.clamp(-1.0, 1.0) } else { 0.0 },
+            lean: if self.lean.is_finite() { self.lean.clamp(-1.0, 1.0) } else { 0.0 },
+            arm_raise: clamp01(self.arm_raise),
         }
     }
 
     pub fn is_idle(self) -> bool {
         let p = self.normalized();
-        p.stride == 0.0 && p.kick == 0.0 && p.lift == 0.0 && p.dive == 0.0
+        p.stride == 0.0 && p.kick == 0.0 && p.lift == 0.0 && p.dive == 0.0 && p.lean == 0.0 && p.arm_raise == 0.0
     }
 }
 
@@ -71,158 +84,239 @@ fn limb(mesh: &mut Mesh3, from: Vec3, to: Vec3, steps: usize, thickness: f32, co
         let t = (i as f32 + 0.5) / steps as f32;
         let center = from + delta * t;
         let segment = delta * (1.0 / steps as f32);
-        let size = if segment.x.abs() >= segment.z.abs() {
-            Vec3::new(segment.x.abs() + thickness, thickness, thickness)
+        let (ax, ay, az) = (segment.x.abs(), segment.y.abs(), segment.z.abs());
+        let size = if ax >= ay && ax >= az {
+            Vec3::new(ax + thickness, thickness, thickness)
+        } else if ay >= az {
+            // Tramo lateral (estirada, brazos abiertos): la caja se estira en y.
+            Vec3::new(thickness, ay + thickness, thickness)
         } else {
-            Vec3::new(thickness, thickness, segment.z.abs() + thickness)
+            Vec3::new(thickness, thickness, az + thickness)
         };
         part(mesh, size, center, color);
     }
 }
 
-/// Malla del jugador: torso con kit, cabeza, cuello y extremidades con tono de piel.
+/// Malla del jugador: silueta humana con kit, cabeza con pelo, medias, botines y
+/// extremidades articuladas.
 ///
 /// El modelo mira hacia `+x` (igual que la convención de [`crate::Transform3`]:
 /// el `yaw` de la transformación apunta el eje local `x` hacia la dirección de
 /// mirada del jugador), con `z` hacia arriba y el origen entre los pies.
+///
+/// Las proporciones son de jugador adulto (~1.8 m): piernas largas, torso en
+/// dos tramos (pecho ancho, cintura angosta), hombros redondeados y cabeza
+/// chica. La pose anima cadera, rodillas, brazos y torso a la vez.
 pub fn player_mesh(pose: &PlayerPose, kit: Color, skin: Color) -> Mesh3 {
     let pose = pose.normalized();
-    let mut mesh = Mesh3::default();
     let stride = pose.stride;
     let kick = pose.kick;
     let lift = pose.lift;
     let dive = pose.dive;
     let dive_abs = dive.abs();
+    let lean = pose.lean;
+    let arm_raise = pose.arm_raise;
+    let mut mesh = Mesh3::default();
 
-    // Cadera: el punto de apoyo de la figura.
-    let hip_z = 0.94;
-    // La estirada corre el cuerpo de costado y lo baja un poco.
-    let dive_shift = dive * 0.35;
+    // Alturas base (metros).
+    let hip_z = 0.96;
+    let skin_leg = skin.shade(0.96);
+    let sock = kit.shade(1.02);
+    let boot = Color::rgb(24, 24, 28);
+    let sole = Color::rgb(12, 12, 14);
+    let hair = Color::rgb(40, 28, 20);
+    // Colores derivados del kit: canchas oscuras para el short, vivos claros
+    // para cuello y mangas.
+    let shorts = kit.shade(0.58);
+    let trim = kit.lerp(Color::WHITE, 0.55);
 
-    // --- Torso ---
-    // Shorts.
+    // Inclinación del torso: lateral por el giro, hacia atrás en el remate.
+    let torso_x = -kick * 0.06 + lift * 0.02;
+    let torso_side = lean * 0.13;
+    let hip_center = Vec3::new(torso_x * 0.35, torso_side * 0.30, hip_z);
+
+    // --- Cadera y short ---
     part(
         &mut mesh,
-        Vec3::new(0.28, 0.32, 0.24),
-        Vec3::new(-kick * 0.03, dive_shift * 0.25, hip_z),
-        kit.shade(0.62),
+        Vec3::new(0.27, 0.33, 0.20),
+        hip_center,
+        shorts,
     );
-    // Camiseta: se inclina hacia atrás en el remate y hacia el lado en la estirada.
-    let chest_z = hip_z + 0.25;
-    let chest_x = kick * 0.06 - dive_abs * 0.04;
-    part(
-        &mut mesh,
-        Vec3::new(0.30, 0.38, 0.36),
-        Vec3::new(chest_x, dive_shift * 0.5, chest_z),
-        kit,
-    );
-    // Mangas.
     for sign in [-1.0f32, 1.0] {
         part(
             &mut mesh,
-            Vec3::new(0.20, 0.10, 0.16),
-            Vec3::new(chest_x, sign * 0.21 + dive_shift * 0.5, chest_z + 0.09),
+            Vec3::new(0.23, 0.17, 0.15),
+            hip_center + Vec3::new(0.0, sign * 0.09, -0.10),
+            shorts.shade(0.92),
+        );
+    }
+    // Cintura y pecho: dos tramos para que la silueta no sea un ladrillo.
+    let waist = Vec3::new(
+        hip_center.x + torso_x * 0.4,
+        hip_center.y + torso_side * 0.55,
+        hip_z + 0.17,
+    );
+    part(&mut mesh, Vec3::new(0.23, 0.28, 0.16), waist, kit.shade(0.96));
+    let chest = Vec3::new(
+        hip_center.x + torso_x,
+        hip_center.y + torso_side,
+        hip_z + 0.34,
+    );
+    part(&mut mesh, Vec3::new(0.26, 0.36, 0.22), chest, kit);
+    // Hombros redondeados y mangas cortas.
+    let shoulder_z = chest.z + 0.10;
+    for sign in [-1.0f32, 1.0] {
+        let shoulder = Vec3::new(chest.x, chest.y + sign * 0.175, shoulder_z);
+        part(
+            &mut mesh,
+            Vec3::new(0.16, 0.12, 0.13),
+            shoulder,
             kit.shade(1.08),
         );
     }
-    // Cuello.
+    // Cuello corto.
     part(
         &mut mesh,
-        Vec3::new(0.10, 0.10, 0.13),
-        Vec3::new(chest_x * 0.8, dive_shift * 0.5, chest_z + 0.24),
-        skin.shade(0.9),
+        Vec3::new(0.09, 0.09, 0.09),
+        Vec3::new(chest.x * 0.9, chest.y, shoulder_z + 0.05),
+        skin.shade(0.86),
     );
-    // Cabeza y pelo.
+    // Número en la espalda: panel fino de color contrastante.
+    part(
+        &mut mesh,
+        Vec3::new(0.02, 0.13, 0.11),
+        Vec3::new(chest.x - 0.14, chest.y, chest.z),
+        crate::pitch::contrast_color(kit).shade(0.85),
+    );
+
+    // --- Cabeza, pelo y cara ---
     let head = Vec3::new(
-        chest_x * 0.9 + kick * 0.05,
-        dive_shift * 0.7,
-        chest_z + 0.37,
+        chest.x + 0.035 + kick * 0.04,
+        chest.y + torso_side * 0.55,
+        shoulder_z + 0.17,
     );
-    mesh.extend_translated(&Mesh3::sphere(0.125, 4, 8, skin), head);
-    part(
-        &mut mesh,
-        Vec3::new(0.16, 0.20, 0.08),
-        head + Vec3::new(-0.02, 0.0, 0.085),
-        skin.shade(0.30),
+    mesh.extend_translated(&Mesh3::sphere(0.115, 4, 8, skin), head);
+    // Casco de pelo: esfera achatada y corrida hacia atrás/arriba.
+    mesh.extend_translated(
+        &Mesh3::sphere(1.0, 3, 6, hair).scaled(Vec3::new(0.118, 0.120, 0.085)),
+        head + Vec3::new(-0.012, 0.0, 0.045),
     );
 
     // --- Piernas ---
     for sign in [-1.0f32, 1.0] {
-        let hip = Vec3::new(0.0, sign * 0.11, hip_z - 0.12);
-        let swing = stride * 0.32 * sign;
-        // La pierna derecha remata: se estira hacia adelante y arriba.
-        let kick_leg = if sign > 0.0 { kick } else { 0.0 };
-        let mut foot = Vec3::new(
-            swing + kick_leg * 0.52,
-            sign * 0.11,
-            (0.06 + kick_leg * 0.28 - stride.abs() * 0.02).max(0.04),
-        );
-        if dive_abs > 0.05 {
-            // Estirada: las piernas se extienden hacia el costado del salto.
-            foot = Vec3::new(
-                swing * 0.4,
-                sign * 0.11 + dive.signum() * (0.30 + dive_abs * 0.45),
-                0.12 + dive_abs * 0.18,
-            );
-        }
-        let knee = hip + (foot - hip) * 0.52 + Vec3::new(0.0, 0.0, 0.05);
-        // Muslo con short.
-        limb(&mut mesh, hip, knee, 2, 0.17, kit.shade(0.72));
-        // Canilla (piel) y media del kit.
-        let ankle = foot + Vec3::new(-0.02, 0.0, 0.05);
-        limb(&mut mesh, knee, ankle, 2, 0.13, skin.shade(0.95));
-        limb(
-            &mut mesh,
-            ankle + (knee - ankle) * 0.30,
-            ankle + Vec3::new(0.0, 0.0, 0.02),
-            1,
-            0.115,
-            kit,
-        );
-        // Botín.
+        let hip = Vec3::new(hip_center.x, hip_center.y + sign * 0.10, hip_z - 0.06);
+        // La pierna de signo +1 remata; en la estirada ambas van al costado.
+        let kicking = if sign > 0.0 { kick } else { 0.0 };
+        let foot = if dive_abs > 0.05 {
+            Vec3::new(
+                stride * 0.10 * sign,
+                hip.y + dive.signum() * (0.34 + 0.42 * dive_abs),
+                0.12 + dive_abs * 0.22,
+            )
+        } else if lift > 0.05 {
+            // Salto: rodillas recogidas.
+            Vec3::new(
+                0.10 + lift * 0.10 + stride * 0.18 * sign,
+                hip.y,
+                0.20 + lift * 0.30,
+            )
+        } else if kicking > 0.0 {
+            Vec3::new(0.20 + kicking * 0.62, hip.y, 0.08 + kicking * 0.40)
+        } else if sign > 0.0 {
+            // Pierna de atrás: el talón sube con la zancada.
+            Vec3::new(-stride * 0.26, hip.y, 0.08 + stride * 0.16)
+        } else {
+            Vec3::new(stride * 0.32, hip.y, 0.08)
+        };
+        // Rodilla: adelantada respecto de la recta cadera-pie cuando la pierna
+        // va atrás o remata (la articulación se dobla hacia adelante).
+        let bend = if dive_abs > 0.05 {
+            0.02
+        } else if kicking > 0.0 {
+            kicking * 0.10
+        } else if sign > 0.0 {
+            0.04 + stride * 0.16
+        } else {
+            0.03 + stride * 0.04
+        };
+        let knee = hip + (foot - hip) * 0.52 + Vec3::new(bend, 0.0, 0.03);
+        // Muslo: short arriba y piel abajo.
+        let thigh_mid = hip + (knee - hip) * 0.45;
+        limb(&mut mesh, hip, thigh_mid, 1, 0.155, shorts.shade(0.94));
+        limb(&mut mesh, thigh_mid, knee, 1, 0.135, skin_leg);
+        // Canilla, media y banda de la media.
+        let sock_top = knee + (foot - knee) * 0.42;
+        limb(&mut mesh, knee, sock_top, 1, 0.125, skin_leg);
+        limb(&mut mesh, sock_top, foot, 2, 0.115, sock);
         part(
             &mut mesh,
-            Vec3::new(0.20, 0.10, 0.09),
-            foot + Vec3::new(0.05, 0.0, 0.02),
-            Color::BLACK,
+            Vec3::new(0.13, 0.13, 0.035),
+            sock_top,
+            trim,
+        );
+        // Botín: caña, empeine y suela.
+        part(
+            &mut mesh,
+            Vec3::new(0.10, 0.10, 0.07),
+            foot + Vec3::new(0.0, 0.0, 0.02),
+            boot,
+        );
+        part(
+            &mut mesh,
+            Vec3::new(0.20, 0.09, 0.055),
+            foot + Vec3::new(0.06, 0.0, -0.015),
+            boot.shade(1.15),
+        );
+        part(
+            &mut mesh,
+            Vec3::new(0.23, 0.10, 0.022),
+            foot + Vec3::new(0.055, 0.0, -0.045),
+            sole,
         );
     }
 
     // --- Brazos ---
     for sign in [-1.0f32, 1.0] {
-        let shoulder = Vec3::new(chest_x, sign * 0.24 + dive_shift * 0.5, chest_z + 0.08);
-        // Balanceo contrario a la pierna del mismo lado.
-        let swing = -stride * 0.20 * sign;
+        let shoulder = Vec3::new(chest.x, chest.y + sign * 0.20, shoulder_z - 0.01);
+        // Balanceo contrario a la pierna del mismo lado, o brazos arriba.
+        let swing = -stride * 0.22 * sign;
         let hand = if dive_abs > 0.05 {
-            // Estirada: brazos abiertos hacia el lado del salto.
+            // Estirada: las manos van hacia el lado del salto.
             Vec3::new(
-                0.0,
-                sign * 0.30 + dive.signum() * 0.55,
-                chest_z + dive_abs * 0.18,
+                chest.x + 0.05,
+                chest.y + sign * 0.26 + dive.signum() * 0.62,
+                shoulder_z + 0.02 + dive_abs * 0.16,
             )
+        } else if arm_raise > 0.0 {
+            // Festejo: manos por encima de la cabeza.
+            let raised = Vec3::new(
+                chest.x + 0.02,
+                chest.y + sign * 0.22,
+                shoulder_z + 0.44,
+            );
+            let down = Vec3::new(swing, chest.y + sign * 0.27, shoulder_z - 0.40);
+            down + (raised - down) * arm_raise
         } else if lift > 0.05 {
             // Salto: brazos arriba para impulsarse.
-            Vec3::new(swing, sign * 0.30, chest_z + 0.22 + lift * 0.28)
-        } else {
+            Vec3::new(swing, chest.y + sign * 0.28, shoulder_z + 0.18 + lift * 0.24)
+        } else if kick > 0.05 {
+            // Remate: un brazo adelante y el otro atrás para equilibrar.
             Vec3::new(
-                swing + kick * 0.04,
-                sign * (0.30 + 0.05 * stride),
-                chest_z - 0.30 - kick * 0.05,
+                swing + kick * 0.16 * sign,
+                chest.y + sign * 0.28,
+                shoulder_z - 0.26 + kick * 0.10,
             )
+        } else {
+            Vec3::new(swing, chest.y + sign * 0.27, shoulder_z - 0.40)
         };
-        let elbow = shoulder + (hand - shoulder) * 0.5 + Vec3::new(0.0, 0.0, 0.05);
-        limb(&mut mesh, shoulder, elbow, 1, 0.115, skin);
-        limb(&mut mesh, elbow, hand, 1, 0.10, skin.shade(0.95));
-        part(
-            &mut mesh,
-            Vec3::new(0.07, 0.07, 0.07),
-            hand,
-            skin.shade(1.05),
-        );
+        let elbow = shoulder + (hand - shoulder) * 0.5 + Vec3::new(-0.02, 0.0, -0.03);
+        limb(&mut mesh, shoulder, elbow, 1, 0.105, skin);
+        limb(&mut mesh, elbow, hand, 1, 0.095, skin.shade(0.96));
+        part(&mut mesh, Vec3::new(0.07, 0.07, 0.07), hand, skin.shade(1.06));
     }
 
     if lift > 0.0 {
-        shift(&mut mesh, Vec3::new(0.0, 0.0, lift * 0.45));
+        shift(&mut mesh, Vec3::new(0.0, 0.0, lift * 0.42));
     }
 
     mesh
@@ -444,6 +538,8 @@ mod tests {
                 kick: 0.7,
                 lift: 0.3,
                 dive: 0.6,
+                lean: -0.5,
+                arm_raise: 0.4,
             },
         ];
         for pose in poses {

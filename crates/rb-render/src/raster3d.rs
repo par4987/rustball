@@ -60,10 +60,13 @@ fn finite(v: Vec3) -> bool {
 const CREASE_COS: f32 = 0.766;
 
 /// Fuerza del brillo especular suave (0 = sin brillo).
-const SPECULAR_STRENGTH: f32 = 0.18;
+const SPECULAR_STRENGTH: f32 = 0.20;
 
 /// Exponente del brillo especular: más alto = más concentrado.
-const SPECULAR_SHININESS: f32 = 16.0;
+const SPECULAR_SHININESS: f32 = 22.0;
+
+/// Fuerza del aro de luz en el borde de la silueta (rim light).
+const RIM_STRENGTH: f32 = 0.10;
 
 /// Interpola un color en coma flotante (canales 0..255).
 fn lerp_rgb(a: [f32; 3], b: [f32; 3], t: f32) -> [f32; 3] {
@@ -336,6 +339,19 @@ impl Mesh3 {
             );
         }
     }
+
+    /// Devuelve la malla con sus vértices escalados por eje.
+    ///
+    /// Sirve para reusar primitivas (una esfera achatada es un casco de pelo,
+    /// una estirada es un torso más ancho): los índices y colores no cambian.
+    pub fn scaled(mut self, scale: Vec3) -> Mesh3 {
+        for vertex in &mut self.vertices {
+            vertex.x *= scale.x;
+            vertex.y *= scale.y;
+            vertex.z *= scale.z;
+        }
+        self
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -464,7 +480,12 @@ impl Transform3 {
     }
 }
 
-/// Luz direccional con ambiente para el sombreado plano.
+/// Luz direccional con ambiente hemisférico para el sombreado.
+///
+/// El ambiente no es plano: las caras que miran al cielo reciben el azul del
+/// techo de luces y las que miran al suelo se quedan con el rebote del césped.
+/// El especular es Blinn-Phong con un aro de silueta, así las figuras ganan
+/// volumen sin brillar como plástico.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Lighting {
     /// Dirección desde donde viene la luz (se normaliza).
@@ -486,54 +507,74 @@ impl Default for Lighting {
             // leve sesgo hacia la cámara para que las figuras no queden a
             // contraluz.
             direction: Vec3::new(-0.30, -0.55, 1.0),
-            ambient: 0.52,
-            diffuse: 0.62,
-            fog_color: Color::rgb(20, 40, 30),
-            fog_start: 400.0,
-            fog_end: 800.0,
+            ambient: 0.50,
+            diffuse: 0.66,
+            // Niebla azulada de estadio nocturno: separa a los jugadores
+            // lejanos de la tribuna sin apagarlos.
+            fog_color: Color::rgb(44, 60, 78),
+            fog_start: 70.0,
+            fog_end: 260.0,
         }
     }
 }
 
 impl Lighting {
     /// Intensidad (0..1) según la normal de la cara.
+    ///
+    /// Suma el ambiente hemisférico (más luz en las caras que miran arriba) y
+    /// el difuso Lambert de la direccional.
     pub fn intensity(&self, normal: Vec3) -> f32 {
+        let normal = normalize(normal);
         let light = normalize(self.direction);
-        let lambert = dot(normalize(normal), light).max(0.0);
-        (self.ambient.clamp(0.0, 1.0) + self.diffuse.clamp(0.0, 2.0) * lambert).clamp(0.0, 1.6)
+        let lambert = dot(normal, light).max(0.0);
+        // Hemisferio: 0 abajo, 0.5 de costado, 1 arriba. El promedio queda en el
+        // ambiente nominal, sólo cambia el reparto.
+        let up = (normal.z * 0.5 + 0.5).clamp(0.0, 1.0);
+        let ambient = self.ambient.clamp(0.0, 1.0) * (0.82 + 0.36 * up);
+        (ambient + self.diffuse.clamp(0.0, 2.0) * lambert).clamp(0.0, 1.6)
     }
 
     pub fn shade(&self, normal: Vec3, base: Color) -> Color {
         base.shade(self.intensity(normal))
     }
 
-    /// Sombreado con brillo especular suave (Blinn-Phong).
+    /// Sombreado con brillo especular suave y aro de silueta.
     ///
     /// `view` es la dirección desde la superficie hacia la cámara. El especular
     /// se suma al color ya difuso en vez de reemplazarlo: un kit oscuro gana un
     /// reflejo tenue sin volverse blanco. Con `view` nulo se comporta como
     /// [`Lighting::shade`].
     pub fn shade_with_specular(&self, normal: Vec3, view: Vec3, base: Color) -> Color {
+        let normal = normalize(normal);
         let lit = self.shade(normal, base);
-        let half = normalize(normalize(self.direction) + normalize(view));
-        let specular =
-            dot(normalize(normal), half).max(0.0).powf(SPECULAR_SHININESS) * SPECULAR_STRENGTH;
-        if specular <= 0.0 {
+        let view = normalize(view);
+        let half = normalize(normalize(self.direction) + view);
+        let specular = dot(normal, half)
+            .max(0.0)
+            .powf(SPECULAR_SHININESS)
+            * SPECULAR_STRENGTH;
+        // Aro: máximo donde la normal es perpendicular a la mirada.
+        let rim = (1.0 - dot(normal, view).abs()).clamp(0.0, 1.0).powi(3) * RIM_STRENGTH;
+        let boost = (specular + rim) * 255.0;
+        if boost <= 0.5 {
             return lit;
         }
-        let boost = specular * 255.0;
         let channel = |v: u8| (v as f32 + boost).clamp(0.0, 255.0) as u8;
         Color::rgb(channel(lit.r()), channel(lit.g()), channel(lit.b()))
     }
 
     /// Factor de niebla (0..1) para una distancia en metros.
+    ///
+    /// Curva suave (smoothstep) entre `fog_start` y `fog_end`: la niebla entra
+    /// sin costura en vez de aparecer como una rampa lineal.
     pub fn fog_factor(&self, distance: f32) -> f32 {
         if !distance.is_finite() {
             return 0.0;
         }
         let start = self.fog_start.max(0.0);
         let end = self.fog_end.max(start + 1.0);
-        ((distance - start) / (end - start)).clamp(0.0, 1.0)
+        let t = ((distance - start) / (end - start)).clamp(0.0, 1.0);
+        t * t * (3.0 - 2.0 * t)
     }
 
     /// Longitud de la sombra proyectada para un objeto a `altura` sobre el suelo.
@@ -935,7 +976,13 @@ mod tests {
         let facing = light.intensity(towards);
         let away = light.intensity(Vec3::new(-towards.x, -towards.y, -towards.z));
         assert!(facing > away, "{facing} vs {away}");
-        assert!(away >= light.ambient - 1e-5);
+        // El ambiente ya no es plano: una cara que mira al piso recibe menos
+        // que una que mira al cielo, pero nunca queda a oscuras.
+        assert!(away > 0.0);
+        assert!(away < light.ambient);
+        let up = light.intensity(Vec3::new(0.0, 0.0, 1.0));
+        let down = light.intensity(Vec3::new(0.0, 0.0, -1.0));
+        assert!(up > down, "hemisferio: arriba {up} vs abajo {down}");
     }
 
     /// Tonos distintos (colores únicos) que quedaron pintados en el framebuffer.

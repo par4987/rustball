@@ -1476,6 +1476,59 @@ mod projection_tests {
             assert_eq!(vertex.color[3], 1.0);
         }
     }
+
+    #[test]
+    fn gpu_vertices_follow_the_shared_lighting_and_fog() {
+        // El camino GPU consume la misma `Lighting` que el rasterizador por
+        // software: si cambia el ambiente o la niebla, los colores cambian.
+        let camera = Camera::broadcast(rb_core::math::Vec2::new(52.5, 34.0));
+        let mesh = Mesh3::cuboid(Vec3::new(2.0, 2.0, 2.0), crate::color::Color::rgb(120, 120, 120));
+        let transform = Transform3::at(Vec3::new(52.5, 34.0, 1.0));
+        let brightness = |vertices: &[GpuVertex]| {
+            vertices
+                .iter()
+                .map(|v| v.color[0] + v.color[1] + v.color[2])
+                .sum::<f32>()
+        };
+        let base = mesh_to_gpu_vertices(
+            &mesh,
+            &transform,
+            &camera,
+            (1280, 720),
+            &Lighting::default(),
+        );
+        let brighter = mesh_to_gpu_vertices(
+            &mesh,
+            &transform,
+            &camera,
+            (1280, 720),
+            &Lighting {
+                ambient: 1.0,
+                ..Lighting::default()
+            },
+        );
+        assert!(brightness(&brighter) > brightness(&base), "más ambiente debe aclarar");
+
+        let fogged = mesh_to_gpu_vertices(
+            &mesh,
+            &transform,
+            &camera,
+            (1280, 720),
+            &Lighting {
+                fog_start: 0.0,
+                fog_end: 1.0,
+                ..Lighting::default()
+            },
+        );
+        assert_eq!(fogged.len(), base.len());
+        assert!(
+            fogged
+                .iter()
+                .zip(base.iter())
+                .any(|(a, b)| a.color != b.color),
+            "la niebla debe cambiar los colores del camino GPU"
+        );
+    }
 }
 
 
