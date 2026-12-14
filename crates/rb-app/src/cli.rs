@@ -123,7 +123,7 @@ fn sim(seed: Option<&str>, output: &mut impl Write) -> std::io::Result<i32> {
         seed,
     };
     let mut engine = rb_sim::MatchEngine::new(&world, config);
-    engine.set_time_scale(9.0);
+    engine.set_time_scale(rb_sim::DEFAULT_TIME_SCALE);
     engine.simulate_to_end();
     let result = engine.result().unwrap_or_default();
     let home = world.team(teams[0]).map(|t| t.name.as_str()).unwrap_or("LOCAL");
@@ -240,7 +240,9 @@ fn watch(
         seed: 2017,
     };
     let mut engine = rb_sim::MatchEngine::new(&world, config);
-    let time_scale: f32 = speed.and_then(|s| s.parse().ok()).unwrap_or(9.0);
+    let time_scale: f32 = speed
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(rb_sim::DEFAULT_TIME_SCALE);
     engine.set_time_scale(time_scale);
 
     let home_name = world.team(home).map(|t| t.name.clone()).unwrap_or_default();

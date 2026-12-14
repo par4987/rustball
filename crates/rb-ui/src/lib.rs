@@ -18,6 +18,7 @@ pub mod match_mode;
 pub mod picker;
 pub mod save;
 pub mod screen;
+pub mod setpiece;
 pub mod settings;
 pub mod text;
 pub mod training;
@@ -71,6 +72,14 @@ pub use save::{
 pub use screen::{
     Action, AppState, Command, MenuItem, Message, Mode, Outcome, PickTarget, Prompt, PromptTarget,
     Screen, ALL_SCREENS,
+};
+pub use setpiece::{
+    decision_seconds, dive_label, keeper_axis, kind_label, layout as set_piece_layout,
+    penalty_aim, penalty_result, power_from_hold, power_label, score_change, screen_lateral,
+    step_direction, step_lateral, timer_fraction, timer_label, world_lateral, zone_for_lateral,
+    zone_label,
+    PenaltyResultKind, SetPieceHit, SetPieceHud, SetPieceLayout, AIM_SPEED, DIVE_SPEED,
+    LATERAL_SPEED, POWER_FULL_SECONDS, POWER_MIN,
 };
 pub use settings::{difficulties, difficulty_options, SettingsField, SETTINGS_FIELDS};
 pub use text::{

@@ -914,6 +914,46 @@ impl ControlProfile {
         }
     }
 
+    /// Tecla de pase del jugador 1 de teclado.
+    pub fn key_pass(self) -> Key {
+        match self {
+            ControlProfile::Classic => Key::Space,
+            ControlProfile::Pes => pes::BUTTON_A,
+        }
+    }
+
+    /// Tecla de remate del jugador 1 de teclado.
+    pub fn key_shoot(self) -> Key {
+        match self {
+            ControlProfile::Classic => Key::J,
+            ControlProfile::Pes => pes::BUTTON_X,
+        }
+    }
+
+    /// Etiqueta de la tecla de pase para el HUD.
+    pub fn key_pass_label(self) -> &'static str {
+        match self {
+            ControlProfile::Classic => "Espacio",
+            ControlProfile::Pes => "S",
+        }
+    }
+
+    /// Etiqueta de la tecla de remate para el HUD.
+    pub fn key_shoot_label(self) -> &'static str {
+        match self {
+            ControlProfile::Classic => "J",
+            ControlProfile::Pes => "D",
+        }
+    }
+
+    /// Etiqueta de los botones del gamepad para el HUD.
+    pub fn pad_pass_shoot_label(self) -> &'static str {
+        match self {
+            ControlProfile::Classic => "A pasar · B rematar",
+            ControlProfile::Pes => "A pasar · X rematar",
+        }
+    }
+
     /// Tecla de pase que cuenta para el doble toque (centro raso).
     pub fn key_double_tap_key(self) -> Key {
         match self {
@@ -937,10 +977,7 @@ impl ControlProfile {
 
     /// Si alguna tecla apretada carga el remate (se mantiene para cargar).
     pub fn key_shoot_held(self, pressed: &HashSet<Key>) -> bool {
-        match self {
-            ControlProfile::Classic => pressed.contains(&Key::J),
-            ControlProfile::Pes => pressed.contains(&pes::BUTTON_X),
-        }
+        pressed.contains(&self.key_shoot())
     }
 
     /// Tipo de remate según los modificadores apretados en el teclado.
