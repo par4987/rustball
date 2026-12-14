@@ -21,9 +21,11 @@ pub const HIP_HEIGHT: f32 = 0.95;
 /// Largo de la pierna extendida (cadera a planta), en metros.
 pub const LEG_LENGTH: f32 = 0.93;
 
-/// Mitad del ancho entre caderas y hombros (metros).
-const HIP_HALF_WIDTH: f32 = 0.105;
-const SHOULDER_HALF_WIDTH: f32 = 0.21;
+/// Mitad del ancho entre caderas y hombros (metros). La cadera del futbolista
+/// es angosta y los hombros anchos: la silueta en V se apoya en estos valores
+/// además de en la malla.
+const HIP_HALF_WIDTH: f32 = 0.098;
+const SHOULDER_HALF_WIDTH: f32 = 0.22;
 /// Altura del centro del pecho sobre la cadera.
 const TORSO_HEIGHT: f32 = 0.33;
 /// Elevación de los hombros sobre el centro del pecho.

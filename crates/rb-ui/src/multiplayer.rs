@@ -1,0 +1,590 @@
+//! Modos multijugador local y asignación de controles por ranura.
+//!
+//! El motor (`rb-sim`) acepta hasta [`MAX_HUMAN_SLOTS`] ranuras humanas y
+//! varias pueden compartir equipo (co-op). Esta capa decide, antes del
+//! partido, cuántas ranuras juegan cada modo, con qué equipo y desde qué
+//! dispositivo (dos bloques de teclado y dos gamepads).
+//!
+//! Es lógica pura: no dibuja ni lee entradas. La app usa
+//! [`MultiplayerSetup::seats`] para configurar el motor y
+//! [`MultiplayerSetup::device`] para saber qué dispositivo alimenta cada
+//! ranura.
+
+use rb_sim::MAX_HUMAN_SLOTS;
+
+/// Cantidad de gamepads que se pueden conectar a la vez.
+pub const MAX_GAMEPADS: usize = 2;
+
+/// Bloque de teclas de un jugador de teclado.
+///
+/// `Main` es el bloque principal (WASD/flechas + teclas de acción del perfil);
+/// `Numpad` es el bloque numérico, pensado para el segundo jugador de teclado.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum KeyboardBlock {
+    Main,
+    Numpad,
+}
+
+impl KeyboardBlock {
+    pub const ALL: [KeyboardBlock; 2] = [KeyboardBlock::Main, KeyboardBlock::Numpad];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            KeyboardBlock::Main => "Teclado 1",
+            KeyboardBlock::Numpad => "Teclado 2 (numpad)",
+        }
+    }
+
+    pub fn short_label(self) -> &'static str {
+        match self {
+            KeyboardBlock::Main => "TECLADO 1",
+            KeyboardBlock::Numpad => "TECLADO 2",
+        }
+    }
+
+    /// Índice del bloque (0 = principal, 1 = numpad).
+    pub fn index(self) -> usize {
+        match self {
+            KeyboardBlock::Main => 0,
+            KeyboardBlock::Numpad => 1,
+        }
+    }
+
+    /// Movimiento de referencia del bloque, para la ayuda en pantalla.
+    pub fn move_hint(self) -> &'static str {
+        match self {
+            KeyboardBlock::Main => "WASD / flechas",
+            KeyboardBlock::Numpad => "numpad 8-4-6-2",
+        }
+    }
+}
+
+/// Dispositivo que controla una ranura humana.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SlotDevice {
+    Keyboard(KeyboardBlock),
+    Gamepad(usize),
+}
+
+impl SlotDevice {
+    /// Orden de asignación por defecto y de rotación: teclados primero.
+    pub const ALL: [SlotDevice; 4] = [
+        SlotDevice::Keyboard(KeyboardBlock::Main),
+        SlotDevice::Keyboard(KeyboardBlock::Numpad),
+        SlotDevice::Gamepad(0),
+        SlotDevice::Gamepad(1),
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            SlotDevice::Keyboard(block) => block.label(),
+            SlotDevice::Gamepad(index) => match index {
+                0 => "Gamepad 1",
+                _ => "Gamepad 2",
+            },
+        }
+    }
+
+    pub fn short_label(self) -> &'static str {
+        match self {
+            SlotDevice::Keyboard(block) => block.short_label(),
+            SlotDevice::Gamepad(index) => match index {
+                0 => "PAD 1",
+                _ => "PAD 2",
+            },
+        }
+    }
+
+    pub fn is_keyboard(self) -> bool {
+        matches!(self, SlotDevice::Keyboard(_))
+    }
+
+    pub fn keyboard_block(self) -> Option<KeyboardBlock> {
+        match self {
+            SlotDevice::Keyboard(block) => Some(block),
+            SlotDevice::Gamepad(_) => None,
+        }
+    }
+
+    pub fn gamepad_index(self) -> Option<usize> {
+        match self {
+            SlotDevice::Gamepad(index) if index < MAX_GAMEPADS => Some(index),
+            _ => None,
+        }
+    }
+
+    /// Siguiente dispositivo en la rotación (sin repetir el actual).
+    pub fn next(self) -> SlotDevice {
+        let index = Self::ALL.iter().position(|d| *d == self).unwrap_or(0);
+        Self::ALL[(index + 1) % Self::ALL.len()]
+    }
+
+    /// Ícono textual del dispositivo para el indicador del HUD.
+    pub fn indicator(self) -> &'static str {
+        match self {
+            SlotDevice::Keyboard(KeyboardBlock::Main) => "[T1]",
+            SlotDevice::Keyboard(KeyboardBlock::Numpad) => "[T2]",
+            SlotDevice::Gamepad(0) => "[P1]",
+            SlotDevice::Gamepad(_) => "[P2]",
+        }
+    }
+}
+
+impl Default for SlotDevice {
+    fn default() -> Self {
+        SlotDevice::Keyboard(KeyboardBlock::Main)
+    }
+}
+
+/// Lugar de un humano en el partido: ranura del motor y equipo (0 local, 1
+/// visitante).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Seat {
+    pub slot: usize,
+    pub team: usize,
+}
+
+impl Seat {
+    pub const fn new(slot: usize, team: usize) -> Self {
+        Self { slot, team }
+    }
+
+    /// Etiqueta del equipo que juega la ranura.
+    pub fn team_label(self) -> &'static str {
+        if self.team == 0 {
+            "LOCAL"
+        } else {
+            "VISITANTE"
+        }
+    }
+}
+
+/// Modo de partido elegido en el menú de amistoso.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum MatchMode {
+    /// Un humano contra la PC.
+    #[default]
+    OneVsCpu,
+    /// Dos humanos, uno por equipo (1v1).
+    TwoPlayers,
+    /// Dos humanos en el mismo equipo contra la PC (co-op).
+    Coop,
+    /// Dos humanos en un equipo contra un humano en el otro (2v1).
+    TwoVsOne,
+    /// Dos humanos por equipo (2v2).
+    TwoVsTwo,
+}
+
+/// Ranuras de cada modo (constantes para poder devolverlas por referencia).
+const ONE_VS_CPU_SEATS: [Seat; 1] = [Seat::new(0, 0)];
+const TWO_PLAYERS_SEATS: [Seat; 2] = [Seat::new(0, 0), Seat::new(1, 1)];
+const COOP_SEATS: [Seat; 2] = [Seat::new(0, 0), Seat::new(1, 0)];
+const TWO_VS_ONE_SEATS: [Seat; 3] = [Seat::new(0, 0), Seat::new(1, 0), Seat::new(2, 1)];
+const TWO_VS_TWO_SEATS: [Seat; 4] = [
+    Seat::new(0, 0),
+    Seat::new(1, 0),
+    Seat::new(2, 1),
+    Seat::new(3, 1),
+];
+
+impl MatchMode {
+    pub const ALL: [MatchMode; 5] = [
+        MatchMode::OneVsCpu,
+        MatchMode::TwoPlayers,
+        MatchMode::Coop,
+        MatchMode::TwoVsOne,
+        MatchMode::TwoVsTwo,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            MatchMode::OneVsCpu => "1P vs PC",
+            MatchMode::TwoPlayers => "2P (1v1)",
+            MatchMode::Coop => "Co-op (2 vs PC)",
+            MatchMode::TwoVsOne => "2v1",
+            MatchMode::TwoVsTwo => "2v2",
+        }
+    }
+
+    pub fn description(self) -> &'static str {
+        match self {
+            MatchMode::OneVsCpu => "Un jugador humano contra la máquina.",
+            MatchMode::TwoPlayers => "Dos humanos, uno por equipo.",
+            MatchMode::Coop => "Dos humanos en el mismo equipo contra la máquina.",
+            MatchMode::TwoVsOne => "Dos humanos en un equipo contra uno en el otro.",
+            MatchMode::TwoVsTwo => "Dos humanos por equipo.",
+        }
+    }
+
+    /// Ranuras humanas del modo, con su equipo, en orden de ranura.
+    pub fn seats(self) -> &'static [Seat] {
+        match self {
+            MatchMode::OneVsCpu => &ONE_VS_CPU_SEATS,
+            MatchMode::TwoPlayers => &TWO_PLAYERS_SEATS,
+            MatchMode::Coop => &COOP_SEATS,
+            MatchMode::TwoVsOne => &TWO_VS_ONE_SEATS,
+            MatchMode::TwoVsTwo => &TWO_VS_TWO_SEATS,
+        }
+    }
+
+    pub fn human_count(self) -> usize {
+        self.seats().len()
+    }
+
+    /// Siguiente modo en la rotación del menú.
+    pub fn next(self) -> MatchMode {
+        let index = Self::ALL.iter().position(|m| *m == self).unwrap_or(0);
+        Self::ALL[(index + 1) % Self::ALL.len()]
+    }
+}
+
+/// Configuración completa del partido multijugador: modo y dispositivos.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MultiplayerSetup {
+    mode: MatchMode,
+    devices: [Option<SlotDevice>; MAX_HUMAN_SLOTS],
+}
+
+impl Default for MultiplayerSetup {
+    fn default() -> Self {
+        Self::new(MatchMode::OneVsCpu)
+    }
+}
+
+impl MultiplayerSetup {
+    /// Configuración por defecto para un modo: teclados primero, pads después.
+    pub fn new(mode: MatchMode) -> Self {
+        let mut devices = [None; MAX_HUMAN_SLOTS];
+        for seat in mode.seats() {
+            devices[seat.slot] = Some(SlotDevice::ALL[seat.slot.min(SlotDevice::ALL.len() - 1)]);
+        }
+        Self { mode, devices }
+    }
+
+    pub fn mode(&self) -> MatchMode {
+        self.mode
+    }
+
+    /// Cambia el modo conservando los dispositivos ya asignados (las ranuras
+    /// nuevas reciben el primer dispositivo libre).
+    pub fn set_mode(&mut self, mode: MatchMode) {
+        if self.mode == mode {
+            return;
+        }
+        self.mode = mode;
+        for seat in mode.seats() {
+            if self.devices[seat.slot].is_none() {
+                self.devices[seat.slot] = self.first_free_device();
+            }
+        }
+    }
+
+    pub fn cycle_mode(&mut self) {
+        self.set_mode(self.mode.next());
+    }
+
+    pub fn device(&self, slot: usize) -> Option<SlotDevice> {
+        self.devices.get(slot).copied().flatten()
+    }
+
+    /// Asigna un dispositivo a una ranura. Si otro slot lo tenía, se
+    /// intercambian (nunca hay dos ranuras con el mismo dispositivo).
+    /// Devuelve false si la ranura no existe.
+    pub fn set_device(&mut self, slot: usize, device: SlotDevice) -> bool {
+        if slot >= MAX_HUMAN_SLOTS {
+            return false;
+        }
+        if let Some(other) = (0..MAX_HUMAN_SLOTS).find(|s| *s != slot && self.devices[*s] == Some(device)) {
+            self.devices[other] = self.devices[slot];
+        }
+        self.devices[slot] = Some(device);
+        true
+    }
+
+    /// Rota el dispositivo de la ranura entre los que no usa otra ranura.
+    pub fn cycle_device(&mut self, slot: usize) -> Option<SlotDevice> {
+        if slot >= MAX_HUMAN_SLOTS {
+            return None;
+        }
+        let current = self.devices[slot].unwrap_or_default();
+        let mut candidate = current.next();
+        for _ in 0..SlotDevice::ALL.len() {
+            let taken = (0..MAX_HUMAN_SLOTS)
+                .any(|s| s != slot && self.devices[s] == Some(candidate));
+            if !taken {
+                self.devices[slot] = Some(candidate);
+                return Some(candidate);
+            }
+            candidate = candidate.next();
+        }
+        None
+    }
+
+    /// Primer dispositivo que no usa ninguna ranura.
+    fn first_free_device(&self) -> Option<SlotDevice> {
+        SlotDevice::ALL
+            .iter()
+            .copied()
+            .find(|device| !self.devices.contains(&Some(*device)))
+    }
+
+    /// Ranuras activas del modo con su equipo y dispositivo, en orden.
+    pub fn active_slots(&self) -> Vec<(Seat, SlotDevice)> {
+        self.mode
+            .seats()
+            .iter()
+            .copied()
+            .map(|seat| {
+                let device = self.devices[seat.slot]
+                    .or_else(|| SlotDevice::ALL.get(seat.slot).copied())
+                    .unwrap_or_default();
+                (seat, device)
+            })
+            .collect()
+    }
+
+    /// Lugares humanos del modo (para configurar el motor).
+    pub fn seats(&self) -> &'static [Seat] {
+        self.mode.seats()
+    }
+
+    pub fn human_count(&self) -> usize {
+        self.mode.human_count()
+    }
+
+    /// Hay dos bloques de teclado activos: el bloque principal ya no puede
+    /// compartir las flechas con el segundo jugador.
+    pub fn two_keyboards(&self) -> bool {
+        self.active_slots()
+            .iter()
+            .filter(|(_, device)| device.is_keyboard())
+            .count()
+            > 1
+    }
+
+    /// Bloques de teclado en uso, en orden.
+    pub fn keyboard_blocks(&self) -> Vec<KeyboardBlock> {
+        let mut blocks: Vec<KeyboardBlock> = self
+            .active_slots()
+            .iter()
+            .filter_map(|(_, device)| device.keyboard_block())
+            .collect();
+        blocks.sort_by_key(|block| block.index());
+        blocks.dedup();
+        blocks
+    }
+
+    /// Dispositivo de cada ranura activa, indexado por slot del motor.
+    pub fn device_for_slot(&self, slot: usize) -> Option<SlotDevice> {
+        self.active_slots()
+            .into_iter()
+            .find(|(seat, _)| seat.slot == slot)
+            .map(|(_, device)| device)
+    }
+
+    /// Resumen de una línea para el menú: modo y dispositivos.
+    pub fn summary(&self) -> String {
+        let devices: Vec<String> = self
+            .active_slots()
+            .iter()
+            .map(|(seat, device)| {
+                format!("P{} {}", seat.slot + 1, device.short_label().to_lowercase())
+            })
+            .collect();
+        format!("{} · {}", self.mode.label(), devices.join(" · "))
+    }
+
+    /// Líneas de ayuda por ranura para el HUD y la pausa.
+    pub fn help_lines(&self) -> Vec<String> {
+        self.active_slots()
+            .iter()
+            .map(|(seat, device)| {
+                format!(
+                    "P{} ({}) · {} · {}",
+                    seat.slot + 1,
+                    seat.team_label(),
+                    device.label(),
+                    match device {
+                        SlotDevice::Keyboard(block) => block.move_hint(),
+                        SlotDevice::Gamepad(_) => "stick izquierdo",
+                    }
+                )
+            })
+            .collect()
+    }
+}
+
+/// Etiqueta corta de una ranura humana: `P1`..`P4`.
+pub fn slot_label(slot: usize) -> String {
+    format!("P{}", slot + 1)
+}
+
+/// Color identificatorio de cada ranura humana en el HUD.
+pub fn slot_color(slot: usize) -> (u8, u8, u8) {
+    match slot {
+        0 => (255, 220, 40),
+        1 => (80, 190, 255),
+        2 => (255, 150, 60),
+        _ => (200, 120, 255),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_mode_fits_the_engine_limits() {
+        for mode in MatchMode::ALL {
+            let seats = mode.seats();
+            assert_eq!(seats.len(), mode.human_count());
+            assert!(!seats.is_empty());
+            for seat in seats {
+                assert!(seat.slot < MAX_HUMAN_SLOTS, "{mode:?} ranura {}", seat.slot);
+                assert!(seat.team < 2);
+            }
+            // Ranuras únicas y en orden.
+            for pair in seats.windows(2) {
+                assert!(pair[0].slot < pair[1].slot);
+            }
+        }
+    }
+
+    #[test]
+    fn modes_cover_single_coop_and_versus_layouts() {
+        assert_eq!(MatchMode::OneVsCpu.seats(), &[Seat::new(0, 0)]);
+        assert_eq!(
+            MatchMode::TwoPlayers.seats(),
+            &[Seat::new(0, 0), Seat::new(1, 1)]
+        );
+        // Co-op: dos ranuras en el mismo equipo.
+        let coop = MatchMode::Coop.seats();
+        assert_eq!(coop.len(), 2);
+        assert!(coop.iter().all(|seat| seat.team == 0));
+        // 2v1: dos humanos juntos contra uno.
+        let two_v_one = MatchMode::TwoVsOne.seats();
+        assert_eq!(two_v_one.iter().filter(|s| s.team == 0).count(), 2);
+        assert_eq!(two_v_one.iter().filter(|s| s.team == 1).count(), 1);
+        // 2v2: dos por equipo.
+        let two_v_two = MatchMode::TwoVsTwo.seats();
+        assert_eq!(two_v_two.iter().filter(|s| s.team == 0).count(), 2);
+        assert_eq!(two_v_two.iter().filter(|s| s.team == 1).count(), 2);
+    }
+
+    #[test]
+    fn mode_rotation_visits_every_mode() {
+        let mut mode = MatchMode::default();
+        for _ in 0..MatchMode::ALL.len() {
+            mode = mode.next();
+        }
+        assert_eq!(mode, MatchMode::default());
+    }
+
+    #[test]
+    fn default_setup_assigns_unique_devices() {
+        for mode in MatchMode::ALL {
+            let setup = MultiplayerSetup::new(mode);
+            let devices: Vec<SlotDevice> =
+                setup.active_slots().iter().map(|(_, device)| *device).collect();
+            assert_eq!(devices.len(), mode.human_count());
+            for (index, device) in devices.iter().enumerate() {
+                assert!(
+                    !devices[index + 1..].contains(device),
+                    "{mode:?}: {device:?} repetido"
+                );
+            }
+            // El primer humano siempre juega con el teclado principal.
+            assert_eq!(devices[0], SlotDevice::Keyboard(KeyboardBlock::Main));
+        }
+    }
+
+    #[test]
+    fn changing_mode_keeps_devices_unique_and_fills_new_slots() {
+        let mut setup = MultiplayerSetup::default();
+        for _ in 0..MatchMode::ALL.len() * 2 {
+            setup.cycle_mode();
+            let devices: Vec<SlotDevice> = setup
+                .active_slots()
+                .iter()
+                .map(|(_, device)| *device)
+                .collect();
+            for (index, device) in devices.iter().enumerate() {
+                assert!(
+                    !devices[index + 1..].contains(device),
+                    "{:?}: repetido",
+                    setup.mode()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn device_assignment_swaps_instead_of_duplicating() {
+        let mut setup = MultiplayerSetup::new(MatchMode::TwoVsTwo);
+        let before_p3 = setup.device(2).unwrap();
+        let before_p1 = setup.device(0).unwrap();
+        assert!(setup.set_device(0, before_p3));
+        assert_eq!(setup.device(0), Some(before_p3));
+        assert_eq!(setup.device(2), Some(before_p1));
+        // Una ranura inexistente no se asigna.
+        assert!(!setup.set_device(MAX_HUMAN_SLOTS, SlotDevice::Gamepad(0)));
+    }
+
+    #[test]
+    fn cycling_a_device_never_collides() {
+        let mut setup = MultiplayerSetup::new(MatchMode::TwoVsTwo);
+        for _ in 0..12 {
+            let device = setup.cycle_device(1).expect("hay dispositivos libres");
+            let others: Vec<SlotDevice> = (0..MAX_HUMAN_SLOTS)
+                .filter(|slot| *slot != 1)
+                .filter_map(|slot| setup.device(slot))
+                .collect();
+            assert!(!others.contains(&device));
+        }
+    }
+
+    #[test]
+    fn two_keyboards_only_when_both_blocks_are_assigned() {
+        let mut setup = MultiplayerSetup::new(MatchMode::OneVsCpu);
+        assert!(!setup.two_keyboards());
+        setup.set_mode(MatchMode::TwoPlayers);
+        assert!(setup.two_keyboards());
+        assert_eq!(
+            setup.keyboard_blocks(),
+            vec![KeyboardBlock::Main, KeyboardBlock::Numpad]
+        );
+        // Con pads en su lugar queda un solo teclado.
+        setup.set_device(1, SlotDevice::Gamepad(0));
+        assert!(!setup.two_keyboards());
+    }
+
+    #[test]
+    fn labels_and_summary_are_human_readable() {
+        let setup = MultiplayerSetup::new(MatchMode::TwoVsOne);
+        let summary = setup.summary();
+        assert!(summary.starts_with("2v1"));
+        assert!(summary.contains("P1"));
+        assert!(summary.contains("P3"));
+        assert_eq!(SlotDevice::Gamepad(0).label(), "Gamepad 1");
+        assert_eq!(SlotDevice::Gamepad(1).indicator(), "[P2]");
+        assert_eq!(KeyboardBlock::Numpad.short_label(), "TECLADO 2");
+        let help = setup.help_lines();
+        assert_eq!(help.len(), 3);
+        assert!(help[0].contains("LOCAL"));
+        assert!(help[2].contains("VISITANTE"));
+    }
+
+    #[test]
+    fn slot_colors_are_distinct() {
+        let colors: Vec<(u8, u8, u8)> = (0..MAX_HUMAN_SLOTS).map(slot_color).collect();
+        for (index, color) in colors.iter().enumerate() {
+            assert!(!colors[index + 1..].contains(color));
+        }
+    }
+
+    #[test]
+    fn seat_team_labels_match_sides() {
+        assert_eq!(Seat::new(0, 0).team_label(), "LOCAL");
+        assert_eq!(Seat::new(2, 1).team_label(), "VISITANTE");
+    }
+}

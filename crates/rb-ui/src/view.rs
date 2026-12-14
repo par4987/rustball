@@ -191,12 +191,46 @@ fn detail_lines(state: &AppState) -> Vec<String> {
                 ));
             }
             lines.push("Reglas de amistoso: 3 cambios, banco de 7.".into());
+            lines.push(format!(
+                "Modo: {} · {}",
+                state.multiplayer.mode().label(),
+                state.multiplayer.mode().description()
+            ));
+            lines.push(format!(
+                "Controles: {}",
+                state.multiplayer.help_lines().join(" · ")
+            ));
             lines.push(
                 "La formación y la alineación (once, banco y capitán) se editan antes de jugar."
                     .into(),
             );
             lines.push(
                 "Alineación por texto: «auto», «cap <dorsal>» o dorsales separados por coma."
+                    .into(),
+            );
+            lines
+        }
+        crate::screen::Screen::ControlsSetup => {
+            let multiplayer = &state.multiplayer;
+            let mut lines = vec![
+                format!(
+                    "Modo: {} · {}",
+                    multiplayer.mode().label(),
+                    multiplayer.mode().description()
+                ),
+                format!(
+                    "Humanos: {} · ranuras del motor disponibles: {}",
+                    multiplayer.human_count(),
+                    rb_sim::MAX_HUMAN_SLOTS
+                ),
+            ];
+            lines.extend(multiplayer.help_lines());
+            lines.push(
+                "Enter en una ranura rota su dispositivo (teclados primero, después gamepads)."
+                    .into(),
+            );
+            lines.push(
+                "En co-op y 2v2 dos ranuras comparten equipo: cada una controla un jugador distinto."
                     .into(),
             );
             lines

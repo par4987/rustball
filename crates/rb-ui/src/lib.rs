@@ -15,6 +15,7 @@ pub mod fields;
 pub mod legend;
 pub mod lineup;
 pub mod match_mode;
+pub mod multiplayer;
 pub mod picker;
 pub mod save;
 pub mod screen;
@@ -61,6 +62,10 @@ pub use lineup::{
 };
 pub use match_mode::{
     shootout, simulate_match, simulate_match_with_penalties, team_strength, MatchReport,
+};
+pub use multiplayer::{
+    slot_color, slot_label, KeyboardBlock, MatchMode, MultiplayerSetup, Seat, SlotDevice,
+    MAX_GAMEPADS,
 };
 pub use picker::{
     country_entries, division_entries, scope_teams, team_division, team_groups, CountryEntry,

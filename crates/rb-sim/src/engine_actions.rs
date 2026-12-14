@@ -73,7 +73,7 @@ impl MatchEngine {
     /// arquero. Lo llama [`MatchEngine::update_ai`] en cada paso.
     pub(super) fn tick_action_state(&mut self, dt: f32) {
         self.update_one_two(dt);
-        for slot in 0..2 {
+        for slot in 0..MAX_HUMAN_SLOTS {
             if let Some(mut press) = self.second_press[slot] {
                 press.timer -= dt;
                 self.second_press[slot] = if press.timer > 0.0 { Some(press) } else { None };
@@ -137,15 +137,21 @@ impl MatchEngine {
         self.one_two = Some(pending);
     }
 
-    /// El segundo jugador pedido va a presionar al portador rival.
+    /// El segundo jugador pedido va a presionar al portador rival. Cada ranura
+    /// humana puede pedir el suyo; nunca se pisa a un jugador controlado por
+    /// otro humano.
     pub(super) fn apply_second_press(&mut self) {
         let point = self
             .ball
             .owner
             .map(|o| self.teams[o.team].players[o.player].pos)
             .unwrap_or(self.ball.pos);
-        for team in 0..2 {
-            let Some(press) = self.second_press[team] else {
+        for slot in 0..MAX_HUMAN_SLOTS {
+            let Some(press) = self.second_press[slot] else {
+                continue;
+            };
+            let Some(team) = self.human_team_slot(slot) else {
+                self.second_press[slot] = None;
                 continue;
             };
             let player = press.player;
@@ -153,7 +159,7 @@ impl MatchEngine {
                 || !self.teams[team].players[player].on_pitch
                 || self.teams[team].players[player].sent_off
             {
-                self.second_press[team] = None;
+                self.second_press[slot] = None;
                 continue;
             }
             let target = geometry::clamp_to_pitch(point);
@@ -611,7 +617,11 @@ impl MatchEngine {
             .iter()
             .enumerate()
             .filter(|(i, p)| {
-                p.on_pitch && !p.sent_off && !p.is_goalkeeper() && Some(*i) != controlled
+                p.on_pitch
+                    && !p.sent_off
+                    && !p.is_goalkeeper()
+                    && Some(*i) != controlled
+                    && !self.controlled_by_other(slot, team, *i)
             })
             .min_by(|(_, a), (_, b)| {
                 a.pos
@@ -620,7 +630,7 @@ impl MatchEngine {
                     .unwrap_or(std::cmp::Ordering::Equal)
             })
             .map(|(i, _)| i)?;
-        self.second_press[team] = Some(SecondPress {
+        self.second_press[slot] = Some(SecondPress {
             player: candidate,
             timer: 2.0,
         });
@@ -629,7 +639,7 @@ impl MatchEngine {
     }
 
     /// Cambio de jugador dirigido: elige al compañero más cercano al balón en
-    /// la dirección pedida desde el jugador actual.
+    /// la dirección pedida desde el jugador actual, sin pisar a otro humano.
     pub(super) fn switch_controlled_towards(&mut self, slot: usize, direction: Vec2) -> bool {
         let Some(team) = self.human_team_slot(slot) else {
             return false;
@@ -642,7 +652,11 @@ impl MatchEngine {
         let ball = self.ball.pos;
         let mut best: Option<(usize, f32)> = None;
         for (i, p) in self.teams[team].players.iter().enumerate() {
-            if !p.on_pitch || p.sent_off || Some(i) == current {
+            if !p.on_pitch
+                || p.sent_off
+                || Some(i) == current
+                || self.controlled_by_other(slot, team, i)
+            {
                 continue;
             }
             let delta = p.pos - origin;
@@ -668,12 +682,16 @@ impl MatchEngine {
     // Juego del arquero
     // -----------------------------------------------------------------
 
-    /// Acción de arquero pedida por el humano. Devuelve `true` si la ejecutó.
+    /// Acción de arquero pedida por el humano. `direction` y `power` son la
+    /// dirección y la potencia elegidas (0..1): el saque no sale solo, el
+    /// jugador decide a dónde y con cuánta fuerza. Devuelve `true` si la ejecutó.
     pub(super) fn keeper_action(
         &mut self,
         team: usize,
         index: usize,
         action: KeeperAction,
+        direction: Vec2,
+        power: f32,
     ) -> bool {
         let is_keeper = self.teams[team].players[index].is_goalkeeper()
             || self.teams[team].goalkeeper_index() == Some(index);
@@ -693,7 +711,7 @@ impl MatchEngine {
         match action {
             KeeperAction::Punt => {
                 if has_ball {
-                    self.keeper_punt(team, index);
+                    self.keeper_punt(team, index, direction, power);
                     true
                 } else {
                     false
@@ -701,7 +719,7 @@ impl MatchEngine {
             }
             KeeperAction::ThrowShort => {
                 if has_ball && hands_allowed {
-                    self.keeper_throw_short(team, index);
+                    self.keeper_throw_short(team, index, direction, power);
                     true
                 } else {
                     false
@@ -709,7 +727,7 @@ impl MatchEngine {
             }
             KeeperAction::ThrowThrough => {
                 if has_ball && hands_allowed {
-                    self.keeper_throw_through(team, index);
+                    self.keeper_throw_through(team, index, direction, power);
                     true
                 } else {
                     false
@@ -717,7 +735,7 @@ impl MatchEngine {
             }
             KeeperAction::Roll => {
                 if has_ball {
-                    self.keeper_roll(team, index);
+                    self.keeper_roll(team, index, direction, power);
                     true
                 } else {
                     false
@@ -735,41 +753,57 @@ impl MatchEngine {
     }
 
     /// Saque largo de volea: busca un compañero adelantado y le deja el balón
-    /// desde el aire.
-    fn keeper_punt(&mut self, team: usize, keeper: usize) {
+    /// desde el aire. Con dirección del humano apunta hacia allá y con la
+    /// potencia elegida regula la fuerza y la altura.
+    fn keeper_punt(&mut self, team: usize, keeper: usize, direction: Vec2, power: f32) {
         self.keeper_hold[team] = 0.0;
+        let power = power.clamp(0.1, 1.0);
         let pos = self.teams[team].players[keeper].pos;
         let dir = self.teams[team].attacking_dir;
-        let mut best: Option<(usize, f32)> = None;
-        for (i, mate) in self.teams[team].players.iter().enumerate() {
-            if i == keeper || !mate.on_pitch || mate.sent_off || mate.is_goalkeeper() {
-                continue;
+        let (target, receiver) = if direction.length_sq() > 0.01 {
+            let aim = direction.normalized_or(Vec2::new(dir, 0.0));
+            match self.best_pass_option_towards(team, keeper, aim, true) {
+                Some(i) => {
+                    let mate = &self.teams[team].players[i];
+                    (geometry::clamp_to_pitch(mate.pos + mate.vel * 0.8), Some(i))
+                }
+                None => (
+                    geometry::clamp_to_pitch(pos + aim * (28.0 + power * 30.0)),
+                    None,
+                ),
             }
-            let forward = (mate.pos.x - pos.x) * dir;
-            if forward < 5.0 {
-                continue;
+        } else {
+            let mut best: Option<(usize, f32)> = None;
+            for (i, mate) in self.teams[team].players.iter().enumerate() {
+                if i == keeper || !mate.on_pitch || mate.sent_off || mate.is_goalkeeper() {
+                    continue;
+                }
+                let forward = (mate.pos.x - pos.x) * dir;
+                if forward < 5.0 {
+                    continue;
+                }
+                let openness = self.nearest_opponent_distance(team, mate.pos).min(20.0);
+                let score = forward * 0.8 + openness;
+                if best.map(|(_, s)| score > s).unwrap_or(true) {
+                    best = Some((i, score));
+                }
             }
-            let openness = self.nearest_opponent_distance(team, mate.pos).min(20.0);
-            let score = forward * 0.8 + openness;
-            if best.map(|(_, s)| score > s).unwrap_or(true) {
-                best = Some((i, score));
+            match best {
+                Some((i, _)) => {
+                    let mate = &self.teams[team].players[i];
+                    (geometry::clamp_to_pitch(mate.pos + mate.vel * 0.8), Some(i))
+                }
+                None => (
+                    geometry::clamp_to_pitch(Vec2::new(
+                        geometry::CENTER.x + dir * 30.0,
+                        geometry::CENTER.y,
+                    )),
+                    None,
+                ),
             }
-        }
-        let (target, receiver) = match best {
-            Some((i, _)) => {
-                let mate = &self.teams[team].players[i];
-                (geometry::clamp_to_pitch(mate.pos + mate.vel * 0.8), Some(i))
-            }
-            None => (
-                geometry::clamp_to_pitch(Vec2::new(
-                    geometry::CENTER.x + dir * 30.0,
-                    geometry::CENTER.y,
-                )),
-                None,
-            ),
         };
         let distance = pos.distance(target);
-        let apex = (5.0 + distance * 0.09).clamp(6.0, 11.0);
+        let apex = ((3.5 + power * 4.5) + distance * 0.06).clamp(4.0, 11.0);
         self.arc_kick(
             PlayerRef {
                 team,
@@ -785,9 +819,27 @@ impl MatchEngine {
     }
 
     /// Saque raso con la mano al compañero más cercano con línea limpia.
-    fn keeper_throw_short(&mut self, team: usize, keeper: usize) {
+    fn keeper_throw_short(&mut self, team: usize, keeper: usize, direction: Vec2, power: f32) {
         self.keeper_hold[team] = 0.0;
+        let power = power.clamp(0.1, 1.0);
         let pos = self.teams[team].players[keeper].pos;
+        let aimed = if direction.length_sq() > 0.01 {
+            let aim = direction.normalized_or(Vec2::X);
+            self.teams[team]
+                .players
+                .iter()
+                .enumerate()
+                .filter(|(i, mate)| *i != keeper && mate.on_pitch && !mate.sent_off)
+                .map(|(i, mate)| {
+                    let delta = mate.pos - pos;
+                    (i, delta.normalized_or(aim).dot(aim) * 30.0 - delta.length() * 0.1)
+                })
+                .filter(|(_, score)| *score > 8.0)
+                .max_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal))
+                .map(|(i, _)| i)
+        } else {
+            None
+        };
         let mut best: Option<(usize, f32)> = None;
         for (i, mate) in self.teams[team].players.iter().enumerate() {
             if i == keeper || !mate.on_pitch || mate.sent_off {
@@ -801,25 +853,25 @@ impl MatchEngine {
                 continue;
             }
             let openness = self.nearest_opponent_distance(team, mate.pos).min(14.0);
-            let score = -dist + openness * 0.6;
+            let score = -dist + openness * 0.6 + if aimed == Some(i) { 40.0 } else { 0.0 };
             if best.map(|(_, s)| score > s).unwrap_or(true) {
                 best = Some((i, score));
             }
         }
         let Some((receiver, _)) = best else {
-            self.keeper_punt(team, keeper);
+            self.keeper_punt(team, keeper, direction, power);
             return;
         };
         let mate_pos = self.teams[team].players[receiver].pos;
         let distance = pos.distance(mate_pos);
-        let power = (distance * 0.55 + 4.0).clamp(8.0, 18.0);
+        let force = (distance * 0.55 + 4.0).clamp(8.0, 18.0) * (0.7 + power * 0.6);
         self.kick_ball(
             PlayerRef {
                 team,
                 player: keeper,
             },
             mate_pos,
-            power,
+            force,
             0.8,
             true,
             Some(receiver),
@@ -829,42 +881,55 @@ impl MatchEngine {
     }
 
     /// Saque al hueco: mano fuerte al espacio del compañero que arranca.
-    fn keeper_throw_through(&mut self, team: usize, keeper: usize) {
+    fn keeper_throw_through(&mut self, team: usize, keeper: usize, direction: Vec2, power: f32) {
         self.keeper_hold[team] = 0.0;
+        let power = power.clamp(0.1, 1.0);
         let pos = self.teams[team].players[keeper].pos;
         let dir = self.teams[team].attacking_dir;
+        let aim = if direction.length_sq() > 0.01 {
+            direction.normalized_or(Vec2::new(dir, 0.0))
+        } else {
+            Vec2::new(dir, 0.0)
+        };
         let mut best: Option<(usize, f32)> = None;
         for (i, mate) in self.teams[team].players.iter().enumerate() {
             if i == keeper || !mate.on_pitch || mate.sent_off || mate.is_goalkeeper() {
                 continue;
             }
-            let ahead = (mate.pos.x - pos.x) * dir;
+            let delta = mate.pos - pos;
+            let ahead = delta.x * dir;
             if ahead < 5.0 {
                 continue;
             }
+            let alignment = delta.normalized_or(aim).dot(aim).max(0.0);
             let openness = self.nearest_opponent_distance(team, mate.pos).min(15.0);
-            let score = ahead + openness + if mate.break_timer > 0.0 { 25.0 } else { 0.0 };
+            let score = ahead + openness + alignment * 20.0
+                + if mate.break_timer > 0.0 { 25.0 } else { 0.0 };
             if best.map(|(_, s)| score > s).unwrap_or(true) {
                 best = Some((i, score));
             }
         }
         let Some((receiver, _)) = best else {
-            self.keeper_punt(team, keeper);
+            self.keeper_punt(team, keeper, direction, power);
             return;
         };
         let mate_pos = self.teams[team].players[receiver].pos;
         let target = geometry::clamp_to_pitch(
-            mate_pos + Vec2::new(dir * 10.0, self.teams[team].players[receiver].vel.y * 0.5),
+            mate_pos
+                + Vec2::new(
+                    aim.x * (8.0 + power * 10.0),
+                    aim.y * (6.0 + power * 8.0) + self.teams[team].players[receiver].vel.y * 0.5,
+                ),
         );
         let distance = pos.distance(target);
-        let power = (12.0 + distance * 0.55).clamp(14.0, 26.0);
+        let force = (12.0 + distance * 0.55).clamp(14.0, 26.0) * (0.7 + power * 0.5);
         self.kick_ball(
             PlayerRef {
                 team,
                 player: keeper,
             },
             target,
-            power,
+            force,
             1.6,
             true,
             Some(receiver),
@@ -875,19 +940,25 @@ impl MatchEngine {
 
     /// Suelta el balón al piso: el arquero sigue jugando con el pie y no puede
     /// volver a tomarlo con las manos hasta que otro lo toque.
-    fn keeper_roll(&mut self, team: usize, keeper: usize) {
+    fn keeper_roll(&mut self, team: usize, keeper: usize, direction: Vec2, power: f32) {
         self.keeper_hold[team] = 0.0;
+        let power = power.clamp(0.1, 1.0);
         let pos = self.teams[team].players[keeper].pos;
         let facing = self.teams[team].players[keeper]
             .facing
             .normalized_or(Vec2::new(self.teams[team].attacking_dir, 0.0));
+        let aim = if direction.length_sq() > 0.01 {
+            direction.normalized_or(facing)
+        } else {
+            facing
+        };
         let owner = PlayerRef {
             team,
             player: keeper,
         };
         self.ball.owner = None;
-        self.ball.pos = geometry::clamp_to_pitch(pos + facing * 0.7);
-        self.ball.velocity = facing * 2.0;
+        self.ball.pos = geometry::clamp_to_pitch(pos + aim * 0.7);
+        self.ball.velocity = aim * (1.5 + power * 2.5);
         self.ball.height = 0.0;
         self.ball.vertical_velocity = 0.0;
         self.ball.spin = 0.0;
@@ -942,15 +1013,15 @@ impl MatchEngine {
         });
         let roll = self.rng.next_f32();
         if pressure < 1.2 && roll < 0.30 {
-            self.keeper_roll(team, keeper);
+            self.keeper_roll(team, keeper, Vec2::ZERO, 0.6);
             return true;
         }
         if breaking && roll < 0.60 {
-            self.keeper_throw_through(team, keeper);
+            self.keeper_throw_through(team, keeper, Vec2::ZERO, 0.6);
             return true;
         }
         if pressure < 2.5 && roll < 0.85 {
-            self.keeper_throw_short(team, keeper);
+            self.keeper_throw_short(team, keeper, Vec2::ZERO, 0.6);
             return true;
         }
         false
@@ -976,24 +1047,7 @@ impl MatchEngine {
         }
         let goal = self.attacking_goal(team);
         let power = power.clamp(0.1, 1.0);
-        let gravity = self.effective_physics().gravity;
-        let (lift, speed) = match kind {
-            ShotKind::Normal => (
-                if distance > 16.0 {
-                    0.8 + power * 1.2
-                } else {
-                    0.2 + power * 0.4
-                },
-                16.0 + power * 18.0,
-            ),
-            ShotKind::Low => (0.05, (16.0 + power * 18.0) * 1.12),
-            ShotKind::Chip => {
-                let apex = (2.0 + distance * 0.05).clamp(2.4, 4.2);
-                let lift = MatchBall::lift_for_apex(apex, gravity);
-                let time = MatchBall::air_time(lift, gravity).max(0.3);
-                (lift, (distance / (time * 0.85)).clamp(8.0, 26.0))
-            }
-        };
+        let (lift, speed) = self.shot_lift_and_speed(distance, power, kind);
         let aim_side = aim_dir.normalized_or(Vec2::X).y.clamp(-1.0, 1.0);
         // El apuntado manual casi no tiene dispersión: manda la dirección.
         let spread = 0.3 + distance * 0.008;
@@ -1005,6 +1059,10 @@ impl MatchEngine {
         let spin = -aim_side * (4.0 + power * 6.0);
         let on_target = (aim_y - goal.y).abs() <= geometry::GOAL_WIDTH / 2.0;
         self.stats.shots[team] += 1;
+        let gravity = self.effective_physics().gravity.max(0.1);
+        if lift * lift / (2.0 * gravity) > 0.5 {
+            self.stats.shots_lifted[team] += 1;
+        }
         self.teams[team].players[owner.player].shots += 1;
         if on_target {
             self.stats.shots_on_target[team] += 1;
@@ -1482,7 +1540,7 @@ mod tests {
     fn keeper_punt_goes_long_and_high() {
         let (mut e, gk) = keeper_setup(37);
         place(&mut e, 0, 1, Vec2::new(45.0, 30.0));
-        e.keeper_punt(0, gk);
+        e.keeper_punt(0, gk, Vec2::ZERO, 0.6);
         assert_eq!(e.stats.keeper_punts[0], 1);
         assert!(e.ball.owner.is_none());
         assert!(
@@ -1499,7 +1557,7 @@ mod tests {
         // Saque raso con la mano.
         let (mut e, gk) = keeper_setup(41);
         place(&mut e, 0, 1, Vec2::new(20.0, 34.0));
-        e.keeper_throw_short(0, gk);
+        e.keeper_throw_short(0, gk, Vec2::ZERO, 0.6);
         assert_eq!(e.stats.keeper_hand_distributions[0], 1);
         assert!(e.ball.owner.is_none());
         assert!(
@@ -1513,14 +1571,14 @@ mod tests {
         let (mut e, gk) = keeper_setup(43);
         place(&mut e, 0, 1, Vec2::new(40.0, 34.0));
         e.teams[0].players[1].break_timer = 1.0;
-        e.keeper_throw_through(0, gk);
+        e.keeper_throw_through(0, gk, Vec2::ZERO, 0.6);
         assert_eq!(e.stats.keeper_hand_distributions[0], 1);
         assert!(e.ball.velocity.x > 5.0);
 
         // Soltar el balón al piso: sigue en juego pero el arquero no puede
         // volver a tomarlo con las manos hasta que otro lo toque.
         let (mut e, gk) = keeper_setup(47);
-        e.keeper_roll(0, gk);
+        e.keeper_roll(0, gk, Vec2::ZERO, 0.6);
         assert!(e.ball.owner.is_none());
         assert_eq!(e.ball.height, 0.0);
         assert!(e.ball.velocity.length() < 4.0);
@@ -1561,6 +1619,32 @@ mod tests {
         });
         e.apply_human(0.0);
         assert_eq!(e.stats.keeper_punts[0], 1);
+    }
+
+    #[test]
+    fn keeper_punt_follows_the_human_direction_and_power() {
+        let punt = |power: f32| {
+            let (mut e, _gk) = keeper_setup(67);
+            e.set_human_team(Some(0));
+            place(&mut e, 0, 1, Vec2::new(10.0, 62.0));
+            place(&mut e, 0, 2, Vec2::new(10.0, 6.0));
+            e.apply_input(PlayerInput {
+                keeper_action: Some(KeeperAction::Punt),
+                move_dir: Vec2::Y,
+                shot_power: power,
+                ..Default::default()
+            });
+            e.apply_human(0.0);
+            (e.ball.velocity, e.ball.vertical_velocity)
+        };
+        let (velocity, lift) = punt(0.9);
+        assert!(
+            velocity.y > 0.0 && velocity.y > velocity.x.abs(),
+            "la dirección del stick manda en el saque: {velocity:?}"
+        );
+        assert!(lift > 5.0, "el saque es elevado: {lift}");
+        let (_, weak_lift) = punt(0.2);
+        assert!(lift > weak_lift, "más potencia, más altura: {weak_lift} vs {lift}");
     }
 
     // ------------------------------------------------------------------

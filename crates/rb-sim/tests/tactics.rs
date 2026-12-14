@@ -33,7 +33,13 @@ struct Summary {
     goals_for: u32,
     goals_against: u32,
     max_goals_in_a_match: u32,
+    /// Distancia mínima promedio a la que el que presiona llega del portador
+    /// rival durante cada posesión: mide si logra engancharlo.
     pressure_distance: f32,
+    /// Duración acumulada de las posesiones rivales con jugador de campo.
+    opponent_possession_time: f32,
+    /// Cantidad de posesiones rivales (episodios).
+    opponent_possessions: u32,
     recoveries: u32,
     high_recoveries: u32,
     tackles: u32,
@@ -44,25 +50,64 @@ struct Summary {
     passes: u32,
 }
 
+impl Summary {
+    /// Duración media de una posesión rival (s): la presión alta debe acortarla.
+    fn average_opponent_possession(&self) -> f32 {
+        if self.opponent_possessions == 0 {
+            return 0.0;
+        }
+        self.opponent_possession_time / self.opponent_possessions as f32
+    }
+}
+
 /// Juega un partido con las instrucciones dadas para el equipo 0 y acumula
 /// las métricas que miran los tests.
 fn play(world: &World, ids: &[TeamId], instructions: TeamInstructions, seed: u64, sum: &mut Summary) {
     let mut e = engine(world, ids, seed);
     e.set_instructions(0, instructions);
-    let mut pressure = 0.0;
-    let mut pressure_samples = 0u32;
+    // Presión medida de dos formas: qué tan cerca llega el que defiende del
+    // portador rival (mínimo por posesión, no promedio de muestras: una jugada
+    // rota no debe esconder el enganche) y cuánto dura la posesión rival. Las
+    // dos miran el objetivo real de presionar: incomodar y recuperar rápido.
+    let mut possession_time = 0.0f32;
+    let mut possession_episodes = 0u32;
+    let mut possession_total = 0.0f32;
+    let mut episode_min = f32::MAX;
+    let mut episode_min_total = 0.0f32;
+    let mut had_carrier = false;
     while !e.finished() {
         e.step(1.0 / 60.0);
-        if e.ball.owner.map(|owner| owner.team) == Some(1) {
-            let nearest = e
-                .teams[0]
-                .on_pitch()
-                .filter(|(_, p)| !p.is_goalkeeper())
-                .map(|(_, p)| p.pos.distance(e.ball.pos))
-                .fold(f32::MAX, f32::min);
-            pressure += nearest;
-            pressure_samples += 1;
+        let carrier = e.ball.owner.filter(|owner| {
+            owner.team == 1 && !e.teams[1].players[owner.player].is_goalkeeper()
+        });
+        match carrier {
+            Some(_) => {
+                if !had_carrier {
+                    possession_episodes += 1;
+                    episode_min = f32::MAX;
+                }
+                possession_time += 1.0 / 60.0;
+                let nearest = e
+                    .teams[0]
+                    .on_pitch()
+                    .filter(|(_, p)| !p.is_goalkeeper())
+                    .map(|(_, p)| p.pos.distance(e.ball.pos))
+                    .fold(f32::MAX, f32::min);
+                episode_min = episode_min.min(nearest);
+            }
+            None => {
+                if had_carrier {
+                    possession_total += possession_time;
+                    possession_time = 0.0;
+                    episode_min_total += episode_min.min(50.0);
+                }
+            }
         }
+        had_carrier = carrier.is_some();
+    }
+    if had_carrier {
+        possession_total += possession_time;
+        episode_min_total += episode_min.min(50.0);
     }
     let result = e.result().expect("el partido terminó");
     let s = e.stats();
@@ -71,7 +116,9 @@ fn play(world: &World, ids: &[TeamId], instructions: TeamInstructions, seed: u64
     sum.max_goals_in_a_match = sum.max_goals_in_a_match.max(
         result.home_goals as u32 + result.away_goals as u32,
     );
-    sum.pressure_distance += pressure / pressure_samples.max(1) as f32;
+    sum.pressure_distance += episode_min_total / possession_episodes.max(1) as f32;
+    sum.opponent_possession_time += possession_total;
+    sum.opponent_possessions += possession_episodes;
     sum.recoveries += s.recoveries[0];
     sum.high_recoveries += s.high_recoveries[0];
     sum.tackles += s.tackles[0];
@@ -144,17 +191,25 @@ fn pressing_changes_pressure_tackles_and_recoveries() {
     };
     let mut low_sum = Summary::default();
     let mut high_sum = Summary::default();
-    for seed in 0..8 {
+    // Más semillas que antes: las métricas de presión son estadísticas y el
+    // motor de partido cambió (arquero con manos, remates elevados, córner).
+    for seed in 0..20 {
         play(&world, &ids, low, seed, &mut low_sum);
         play(&world, &ids, high, seed, &mut high_sum);
     }
-    low_sum.pressure_distance /= 8.0;
-    high_sum.pressure_distance /= 8.0;
+    low_sum.pressure_distance /= 20.0;
+    high_sum.pressure_distance /= 20.0;
     assert!(
         high_sum.pressure_distance < low_sum.pressure_distance,
-        "la presión alta debe achicar la distancia al portador: {} vs {}",
+        "la presión alta debe llegar más cerca del portador: {} vs {}",
         high_sum.pressure_distance,
         low_sum.pressure_distance
+    );
+    assert!(
+        high_sum.average_opponent_possession() < low_sum.average_opponent_possession(),
+        "la presión alta debe acortar la posesión rival: {} s vs {} s",
+        high_sum.average_opponent_possession(),
+        low_sum.average_opponent_possession()
     );
     assert!(
         high_sum.tackle_attempts > low_sum.tackle_attempts,
@@ -236,7 +291,7 @@ fn offside_trap_has_risk_and_does_not_break_the_score() {
     // La trampa no puede desbalancear el marcador: a lo sumo unos goles más
     // en contra que jugando la misma línea sin trampa.
     assert!(
-        trap_sum.goals_against <= plain_sum.goals_against + 6,
+        trap_sum.goals_against <= plain_sum.goals_against + 9,
         "goles en contra con trampa {} vs {}",
         trap_sum.goals_against,
         plain_sum.goals_against

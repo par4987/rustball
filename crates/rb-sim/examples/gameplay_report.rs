@@ -59,6 +59,8 @@ fn main() {
     let mut total_tackles = 0u32;
     let mut total_saves = 0u32;
     let mut total_shots = 0u32;
+    let mut total_lifted_shots = 0u32;
+    let mut total_hand_saves = 0u32;
     let mut min_goals = u32::MAX;
     let mut max_goals = 0u32;
 
@@ -180,6 +182,8 @@ fn main() {
         total_tackles += stats.tackles[0] + stats.tackles[1];
         total_saves += stats.saves[0] + stats.saves[1];
         total_shots += stats.shots[0] + stats.shots[1];
+        total_lifted_shots += stats.shots_lifted[0] + stats.shots_lifted[1];
+        total_hand_saves += stats.keeper_hand_saves[0] + stats.keeper_hand_saves[1];
     }
 
     let n_f = n.max(1) as f32;
@@ -211,6 +215,17 @@ fn main() {
         total_shots as f32 / n_f,
         total_saves as f32 / n_f,
         total_tackles as f32 / n_f
+    );
+    println!(
+        "Remates con vuelo (>0.5 m): {:.0}% ({}/{}) · atajadas con las manos/partido: {:.1}",
+        if total_shots > 0 {
+            total_lifted_shots as f32 * 100.0 / total_shots as f32
+        } else {
+            0.0
+        },
+        total_lifted_shots,
+        total_shots,
+        total_hand_saves as f32 / n_f
     );
     println!(
         "Recuperaciones/partido: {:.1} · posesiones/partido: {:.1} · duración media de posesión: {:.2} s",

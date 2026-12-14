@@ -178,7 +178,8 @@ impl PlayerInput {
         if other.keeper_action.is_some() {
             self.keeper_action = other.keeper_action;
         }
-        if other.shoot {
+        if other.shoot || other.keeper_action.is_some() {
+            // El saque del arquero también se carga con potencia.
             self.shot_power = other.shot_power.clamp(0.0, 1.0);
             self.shot_kind = other.shot_kind;
         }

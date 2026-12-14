@@ -1,13 +1,14 @@
 //! Perfiles de control del partido: mapeo de teclado y gamepad.
 //!
 //! El perfil activo se cambia con `P` (teclado) o `Back` (gamepad, en pausa o
-//! durante el partido) y se muestra en el HUD y en el menú de pausa. El perfil
-//! se aplica al jugador 1 de teclado y a los dos gamepads; el teclado del
-//! jugador 2 usa el bloque numérico (`Num0` pasar, `Num1` rematar, `Num2`
-//! hueco, `Num3` quitar, `Num4` sprint, `Num5` cambiar, `Num6` gambeta, `Num7`
-//! pared, `Num8` amague, `Num9` freno, doble `Num0` centro raso) y con el
-//! arquero con balón `Num0`/`Num2`/`Num1`/`Num4` saca con la mano, al hueco,
-//! volea o suelta.
+//! durante el partido) y se muestra en el HUD y en el menú de pausa. En
+//! multijugador local (hasta 4 ranuras humanas) los dispositivos se reparten
+//! desde [`rb_ui::MultiplayerSetup`]: dos bloques de teclado y dos gamepads.
+//! El bloque principal usa las teclas del perfil; el segundo teclado usa el
+//! bloque numérico (`Num0` pasar, `Num1` rematar, `Num2` hueco, `Num3` quitar,
+//! `Num4` sprint, `Num5` cambiar, `Num6` gambeta, `Num7` pared, `Num8` amague,
+//! `Num9` freno, doble `Num0` centro raso) y con el arquero con balón
+//! `Num0`/`Num2`/`Num1`/`Num4` saca con la mano, al hueco, volea o suelta.
 //!
 //! El mapeo se arma en capas:
 //!
@@ -87,6 +88,7 @@ use std::collections::HashSet;
 
 use rb_render::{GamepadButtons, GamepadState, Key};
 use rb_sim::{KeeperAction, PassKind, ShotKind};
+use rb_ui::KeyboardBlock;
 
 /// Umbral a partir del cual un gatillo cuenta como apretado.
 pub const TRIGGER_THRESHOLD: f32 = 0.5;
@@ -644,6 +646,20 @@ impl ControlProfile {
                 ),
             },
         }
+    }
+
+    /// Ejes de movimiento del bloque de teclado `block`.
+    ///
+    /// El bloque principal es el jugador de teclado 1 y el numérico el 2; el
+    /// reparto de teclas de movimiento por perfil es el de [`Self::key_move`]
+    /// (Clásico: WASD y flechas; PES: flechas e IJKL).
+    pub fn key_move_block(
+        self,
+        pressed: &HashSet<Key>,
+        block: KeyboardBlock,
+        two_keyboards: bool,
+    ) -> MoveAxes {
+        self.key_move(pressed, block.index(), two_keyboards)
     }
 
     /// Si alguna tecla apretada acelera al jugador de teclado.
@@ -1272,6 +1288,69 @@ impl ControlProfile {
             }
         }
     }
+}
+
+// ---------------------------------------------------------------------------
+// Segundo bloque de teclado (numpad)
+// ---------------------------------------------------------------------------
+
+/// Tecla de sprint del bloque numérico.
+pub const NUMPAD_SPRINT: Key = Key::Num4;
+/// Tecla de remate (con carga) del bloque numérico.
+pub const NUMPAD_SHOOT: Key = Key::Num1;
+/// Tecla de pase del bloque numérico.
+pub const NUMPAD_PASS: Key = Key::Num0;
+
+/// Bloque de teclado al que pertenece una tecla de acción.
+///
+/// Las teclas del bloque numérico son del segundo teclado; el resto (acción,
+/// modificadores y stick) son del primero. Las teclas de movimiento se reparten
+/// aparte con [`ControlProfile::key_move_block`].
+pub fn action_key_block(key: Key) -> KeyboardBlock {
+    match key {
+        Key::Num0
+        | Key::Num1
+        | Key::Num2
+        | Key::Num3
+        | Key::Num4
+        | Key::Num5
+        | Key::Num6
+        | Key::Num7
+        | Key::Num8
+        | Key::Num9 => KeyboardBlock::Numpad,
+        _ => KeyboardBlock::Main,
+    }
+}
+
+/// Acciones del bloque numérico para una tecla, según el contexto.
+///
+/// Devuelve `None` si la tecla no pertenece al bloque. El sprint (`Num4`) se
+/// lee aparte con [`NUMPAD_SPRINT`] porque no es una acción discreta.
+pub fn numpad_actions(key: Key, context: KeyContext) -> Option<ActionSet> {
+    let mut set = ActionSet::NONE;
+    match key {
+        Key::Num0 => match context {
+            KeyContext::Keeper => set.set(ControlAction::KeeperThrowShort),
+            _ => set.set(ControlAction::Pass),
+        },
+        Key::Num1 => match context {
+            KeyContext::Keeper => set.set(ControlAction::KeeperPunt),
+            _ => set.set(ControlAction::Shoot),
+        },
+        Key::Num2 => match context {
+            KeyContext::Keeper => set.set(ControlAction::KeeperThrowThrough),
+            KeyContext::KeeperRush => set.set(ControlAction::KeeperRush),
+            _ => set.set(ControlAction::Through),
+        },
+        Key::Num3 => set.set(ControlAction::Tackle),
+        Key::Num5 => set.set(ControlAction::Switch),
+        Key::Num6 => set.set(ControlAction::Skill),
+        Key::Num7 => set.set(ControlAction::OneTwo),
+        Key::Num8 => set.set(ControlAction::Fake),
+        Key::Num9 => set.set(ControlAction::Stop),
+        _ => return None,
+    }
+    Some(set)
 }
 
 /// Detector de doble toque para una tecla o botón.
@@ -2207,5 +2286,81 @@ mod tests {
         assert_eq!(ControlProfile::Classic.next(), ControlProfile::Pes);
         assert_eq!(ControlProfile::Pes.next(), ControlProfile::Classic);
         assert_ne!(ControlProfile::Classic.label(), ControlProfile::Pes.label());
+    }
+
+    #[test]
+    fn keyboard_blocks_use_their_own_move_keys() {
+        // Clásico con dos teclados: bloque 1 WASD, bloque 2 flechas.
+        let pressed = keys(&[Key::D, Key::Left, Key::Up]);
+        assert_eq!(
+            ControlProfile::Classic.key_move_block(&pressed, KeyboardBlock::Main, true),
+            MoveAxes { x: 1, y: 0 }
+        );
+        assert_eq!(
+            ControlProfile::Classic.key_move_block(&pressed, KeyboardBlock::Numpad, true),
+            MoveAxes { x: -1, y: 1 }
+        );
+        // Un solo teclado: el bloque principal también acepta flechas (izquierda
+        // anula la D y queda el eje vertical).
+        assert_eq!(
+            ControlProfile::Classic.key_move_block(&pressed, KeyboardBlock::Main, false),
+            MoveAxes { x: 0, y: 1 }
+        );
+        // PES: bloque 1 flechas, bloque 2 IJKL.
+        let pressed = keys(&[Key::Right, Key::I, Key::K]);
+        assert_eq!(
+            ControlProfile::Pes.key_move_block(&pressed, KeyboardBlock::Main, true),
+            MoveAxes { x: 1, y: 0 }
+        );
+        assert_eq!(
+            ControlProfile::Pes.key_move_block(&pressed, KeyboardBlock::Numpad, true),
+            MoveAxes { x: 0, y: 0 }
+        );
+        let pressed = keys(&[Key::I, Key::J]);
+        assert_eq!(
+            ControlProfile::Pes.key_move_block(&pressed, KeyboardBlock::Numpad, true),
+            MoveAxes { x: -1, y: 1 }
+        );
+    }
+
+    #[test]
+    fn numpad_block_owns_its_keys_and_actions() {
+        for key in [
+            Key::Num0,
+            Key::Num1,
+            Key::Num2,
+            Key::Num3,
+            Key::Num4,
+            Key::Num5,
+            Key::Num6,
+            Key::Num7,
+            Key::Num8,
+            Key::Num9,
+        ] {
+            assert_eq!(action_key_block(key), KeyboardBlock::Numpad, "{key:?}");
+        }
+        assert_eq!(action_key_block(Key::Space), KeyboardBlock::Main);
+        assert_eq!(action_key_block(Key::J), KeyboardBlock::Main);
+
+        let set = numpad_actions(Key::Num3, KeyContext::Defending).unwrap();
+        assert!(set.tackle);
+        let set = numpad_actions(Key::Num0, KeyContext::Attacking).unwrap();
+        assert!(set.pass && set.pass_kind == PassKind::Auto);
+        let set = numpad_actions(Key::Num2, KeyContext::Defending).unwrap();
+        assert!(set.through);
+        let set = numpad_actions(Key::Num8, KeyContext::Attacking).unwrap();
+        assert!(set.fake);
+        // Con el arquero el mismo bloque saca con la mano, al hueco o sale.
+        let set = numpad_actions(Key::Num1, KeyContext::Keeper).unwrap();
+        assert_eq!(set.keeper, Some(KeeperAction::Punt));
+        let set = numpad_actions(Key::Num2, KeyContext::Keeper).unwrap();
+        assert_eq!(set.keeper, Some(KeeperAction::ThrowThrough));
+        let set = numpad_actions(Key::Num2, KeyContext::KeeperRush).unwrap();
+        assert_eq!(set.keeper, Some(KeeperAction::Rush));
+        // Teclas ajenas al bloque y lecturas aparte.
+        assert!(numpad_actions(Key::Space, KeyContext::Attacking).is_none());
+        assert_eq!(NUMPAD_SPRINT, Key::Num4);
+        assert_eq!(NUMPAD_SHOOT, Key::Num1);
+        assert_eq!(NUMPAD_PASS, Key::Num0);
     }
 }

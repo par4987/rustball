@@ -35,7 +35,8 @@ use rb_ui::{
 };
 
 use crate::controls::{
-    ActionSet, ControlAction, ControlProfile, KeyContext, MoveAxes, PadState, TapTracker,
+    action_key_block, numpad_actions, ActionSet, ControlAction, ControlProfile, KeyContext,
+    MoveAxes, PadState, TapTracker, NUMPAD_PASS, NUMPAD_SHOOT, NUMPAD_SPRINT,
 };
 use crate::display::{DisplayConfig, DisplayMenu};
 use crate::hud_rules::{
@@ -48,7 +49,6 @@ use crate::player_anim::{apply_pose, PoseAnimator, PoseContext};
 /// Opciones de lanzamiento de un partido desde los menús.
 #[derive(Debug, Clone, Copy, Default)]
 struct LaunchOptions {
-    two_player: bool,
     /// Bloquea el control a un solo jugador (estilo "Ser leyenda").
     player_lock: bool,
 }
@@ -94,6 +94,11 @@ pub fn run(world: World, max_frames: Option<u32>) -> io::Result<()> {
     let autoplay = std::env::var("RUSTBALL_AUTOPLAY").ok();
     if matches!(autoplay.as_deref(), Some("1") | Some("2")) {
         let two_player_match = autoplay.as_deref() == Some("2");
+        let setup = rb_ui::MultiplayerSetup::new(if two_player_match {
+            rb_ui::MatchMode::TwoPlayers
+        } else {
+            rb_ui::MatchMode::OneVsCpu
+        });
         let ids: Vec<TeamId> = state.world.teams.keys().copied().collect();
         if ids.len() >= 2 {
             let rules = CompetitionRules::standard();
@@ -106,7 +111,8 @@ pub fn run(world: World, max_frames: Option<u32>) -> io::Result<()> {
                 ids[1],
                 &rules,
                 7,
-                [Some(0), if two_player_match { Some(1) } else { None }],
+                setup.seats(),
+                &setup,
                 false,
                 &mut audio,
             );
@@ -397,7 +403,7 @@ fn handle_key(
         Key::Backspace | Key::B => state.back(),
         Key::H => state.home(),
         Key::M => audio.set_muted(!audio.is_muted()),
-        Key::F2 => launch.two_player = !launch.two_player,
+        Key::F2 => state.multiplayer.cycle_mode(),
         Key::F3 => launch.player_lock = !launch.player_lock,
         Key::Escape => {
             if state.screen == Screen::MainMenu {
@@ -538,7 +544,8 @@ fn play_legend_round(
         scheduled.away,
         &rules,
         seed,
-        [Some(human_side), None],
+        &[rb_ui::Seat::new(0, human_side)],
+        &rb_ui::MultiplayerSetup::default(),
         false,
         audio,
     )?;
@@ -567,11 +574,7 @@ fn launch_friendly(    state: &mut AppState,
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_nanos() as u64;
-    let human_teams = if launch.two_player {
-        [Some(0), Some(1)]
-    } else {
-        [Some(0), None]
-    };
+    let setup = state.multiplayer;
     let score = play_match(
         window,
         fb,
@@ -581,7 +584,8 @@ fn launch_friendly(    state: &mut AppState,
         away,
         &rules,
         seed,
-        human_teams,
+        setup.seats(),
+        &setup,
         launch.player_lock,
         audio,
     )?;
@@ -640,6 +644,13 @@ pub fn snapshot(world: World, dir: &str) -> io::Result<()> {
     state.navigate(Screen::FriendlySetup);
     let _ = render_screen(&mut fb, &state, &theme, "", LaunchOptions::default());
     write_bmp(&fb, &format!("{dir}/friendly.bmp"))?;
+
+    // Controles multijugador: 2v2 con dos teclados y dos gamepads.
+    state.navigate(Screen::ControlsSetup);
+    state.multiplayer.set_mode(rb_ui::MatchMode::TwoVsTwo);
+    let _ = render_screen(&mut fb, &state, &theme, "", LaunchOptions::default());
+    write_bmp(&fb, &format!("{dir}/controls_multiplayer.bmp"))?;
+    state.back();
 
     // Selector de equipos dentro del flujo del juego.
     state.set_cursor(0);
@@ -818,6 +829,7 @@ pub fn snapshot(world: World, dir: &str) -> io::Result<()> {
                 world.settings.camera_height,
                 engine.ball.pos,
                 ControlProfile::default(),
+                &rb_ui::MultiplayerSetup::default(),
                 elapsed as f32 * 0.6,
                 &[],
                 &mut animator,
@@ -846,6 +858,7 @@ pub fn snapshot(world: World, dir: &str) -> io::Result<()> {
                 world.settings.camera_height,
                 engine.ball.pos,
                 ControlProfile::default(),
+                &rb_ui::MultiplayerSetup::default(),
                 elapsed as f32 * 0.6,
                 &[],
                 &mut animator,
@@ -855,6 +868,50 @@ pub fn snapshot(world: World, dir: &str) -> io::Result<()> {
             );
             write_bmp(&match_fb, &format!("{dir}/camera_{}.bmp", mode.slug()))?;
         }
+
+        // Multijugador local: 2v2 con cuatro ranuras humanas y su HUD.
+        let mut multi_engine = MatchEngine::new(
+            &world,
+            MatchConfig {
+                home: ids[0],
+                away: ids[1],
+                rules: CompetitionRules::standard(),
+                physics: world.physics,
+                seed: 11,
+            },
+        );
+        let multiplayer = rb_ui::MultiplayerSetup::new(rb_ui::MatchMode::TwoVsTwo);
+        for seat in multiplayer.seats() {
+            multi_engine.set_human_slot(seat.slot, seat.team, None);
+        }
+        multi_engine.set_time_scale(20.0);
+        for _ in 0..120 {
+            multi_engine.step(1.0 / 60.0);
+        }
+        let mut multi_animator = PoseAnimator::new();
+        warm_up_animator(&mut multi_animator, &multi_engine, 45);
+        render_match(
+            &mut match_fb,
+            &multi_engine,
+            &multi_engine.teams[0].name,
+            &multi_engine.teams[1].name,
+            Color::rgb(200, 48, 48),
+            Color::rgb(48, 96, 200),
+            Color::rgb(0, 170, 0),
+            Color::rgb(255, 136, 0),
+            CameraMode::Broadcast,
+            world.settings.camera_height,
+            multi_engine.ball.pos,
+            ControlProfile::default(),
+            &multiplayer,
+            elapsed as f32 * 0.6,
+            &[],
+            &mut multi_animator,
+            1.0 / 60.0,
+            0.0,
+            None,
+        );
+        write_bmp(&match_fb, &format!("{dir}/multiplayer_hud.bmp"))?;
 
         // Secuencia animada corta para la demo (el GIF se arma fuera del juego).
         let motion_dir = format!("{dir}/motion");
@@ -880,6 +937,7 @@ pub fn snapshot(world: World, dir: &str) -> io::Result<()> {
                 world.settings.camera_height,
                 engine.ball.pos,
                 ControlProfile::default(),
+                &rb_ui::MultiplayerSetup::default(),
                 frame as f32 * 0.12,
                 &[],
                 &mut motion_animator,
@@ -914,6 +972,7 @@ pub fn snapshot(world: World, dir: &str) -> io::Result<()> {
             world.settings.camera_height,
             engine.ball.pos,
             ControlProfile::default(),
+            &rb_ui::MultiplayerSetup::default(),
             elapsed as f32 * 0.6,
             &[],
             &mut rules_animator,
@@ -1152,6 +1211,7 @@ pub fn snapshot(world: World, dir: &str) -> io::Result<()> {
                 world.settings.camera_height,
                 set_piece_engine.ball.pos,
                 ControlProfile::default(),
+                &rb_ui::MultiplayerSetup::default(),
                 0.0,
                 &[],
                 &mut set_piece_animator,
@@ -1292,6 +1352,81 @@ pub fn snapshot(world: World, dir: &str) -> io::Result<()> {
             }
         }
         write_bmp(&poses_fb, &format!("{dir}/poses3d.bmp"))?;
+
+        // Hoja de cuerpos en primer plano: jugadores de campo de distintas
+        // contexturas, perfil, espalda y arquero con guantes, para comparar
+        // silueta, proporciones y variedad del modelo.
+        let mut bodies_fb = Framebuffer::new(1280, 720);
+        let mut bodies_depth = rb_render::DepthBuffer::new(1280, 720);
+        let bodies_center_x = PITCH_LENGTH * 0.5;
+        let bodies_camera = Camera::new(
+            rb_render::Vec3::new(bodies_center_x, 29.0, 1.35),
+            rb_render::Vec3::new(bodies_center_x, 34.0, 0.95),
+            32f32.to_radians(),
+        );
+        rb_render::draw_match_view_at(
+            &mut bodies_fb,
+            &bodies_camera,
+            &StadiumStyle::default(),
+            0.0,
+        );
+        let bodies_viewport = (bodies_fb.width() as u32, bodies_fb.height() as u32);
+        // (dorsal, físico, ritmo, arquero, giro, etiqueta)
+        let bodies: [(u8, u8, u8, bool, f32, &str); 6] = [
+            (9, 40, 62, false, -std::f32::consts::FRAC_PI_2, "Delantero"),
+            (5, 68, 76, false, -std::f32::consts::FRAC_PI_2, "Medio"),
+            (4, 92, 44, false, -std::f32::consts::FRAC_PI_2, "Defensa"),
+            (1, 58, 52, true, -std::f32::consts::FRAC_PI_2, "Arquero"),
+            (2, 55, 80, false, 0.0, "Perfil"),
+            (7, 62, 70, false, std::f32::consts::FRAC_PI_2, "Espalda"),
+        ];
+        for (index, (number, physical, pace, keeper, yaw, label)) in bodies.into_iter().enumerate() {
+            let px = bodies_center_x - 1.9 + index as f32 * 0.76;
+            let py = 34.0;
+            let build = crate::player_model::PlayerBuild::for_player(number, physical, pace, keeper);
+            let rig = crate::player_rig::rig_for(
+                rb_sim::PlayerPose::Idle,
+                &crate::player_rig::GaitInput {
+                    speed: 0.25,
+                    keeper,
+                    time: index as f32 * 0.7,
+                    ..crate::player_rig::GaitInput::default()
+                },
+            );
+            let kit = if index % 2 == 0 {
+                Color::rgb(200, 48, 48)
+            } else {
+                Color::rgb(48, 96, 200)
+            };
+            let mesh = crate::player_model::player_mesh(
+                &rig,
+                kit,
+                crate::player_model::skin_tone(number, index as u32),
+                &build,
+                crate::player_model::PlayerDetail::High,
+            );
+            let transform = rb_render::Transform3::new(rb_render::Vec3::new(px, py, 0.0), yaw, 1.0);
+            rb_render::draw_mesh(
+                &mut bodies_fb,
+                &mut bodies_depth,
+                &bodies_camera,
+                &mesh,
+                &transform,
+                &rb_render::Lighting::default(),
+            );
+            if let Some(projected) = bodies_camera.project(Vec2::new(px, py - 0.9), bodies_viewport)
+            {
+                text::draw_text(
+                    &mut bodies_fb,
+                    projected.x as i32 - text::text_width(label, 1) / 2,
+                    projected.y as i32,
+                    label,
+                    Color::rgb(240, 240, 220),
+                    1,
+                );
+            }
+        }
+        write_bmp(&bodies_fb, &format!("{dir}/bodies3d.bmp"))?;
         }
 
         // Penal jugable: escenas del pateador y del arquero humanos, el remate
@@ -1336,6 +1471,7 @@ pub fn snapshot(world: World, dir: &str) -> io::Result<()> {
                 world.settings.camera_height,
                 engine.ball.pos,
                 ControlProfile::default(),
+                &rb_ui::MultiplayerSetup::default(),
                 0.0,
                 &[],
                 animator,
@@ -1900,6 +2036,9 @@ fn render_screen(
     if state.screen == Screen::FriendlySetup {
         return render_friendly_setup(fb, state, &view, theme, prompt_buffer, launch);
     }
+    if state.screen == Screen::ControlsSetup {
+        return render_controls_setup(fb, state, &view, theme);
+    }
     if state.screen == Screen::TeamPicker {
         return render_team_picker_screen(fb, state, &view, theme);
     }
@@ -2037,12 +2176,15 @@ fn render_generic_screen(
         );
     }
 
-    let mut labels: Vec<&str> = Vec::new();
-    if launch.two_player {
-        labels.push("2 JUGADORES · F2");
+    let mut labels: Vec<String> = Vec::new();
+    if state.multiplayer.human_count() > 1 {
+        labels.push(format!(
+            "{} · F2",
+            state.multiplayer.mode().label().to_uppercase()
+        ));
     }
     if launch.player_lock {
-        labels.push("MODO JUGADOR · F3");
+        labels.push("MODO JUGADOR · F3".into());
     }
     if !labels.is_empty() {
         let label = labels.join("   ");
@@ -2194,6 +2336,108 @@ fn draw_team_card(
 }
 
 /// Pantalla de amistoso: dos tarjetas de equipo, VS central y botones.
+/// Pantalla de controles: quién controla cada ranura y con qué dispositivo.
+///
+/// La lista de ranuras es la del modo elegido (hasta 4) y cada una muestra su
+/// color, su equipo y su dispositivo; el menú de la derecha rota dispositivos y
+/// el modo, y vuelve al amistoso.
+fn render_controls_setup(
+    fb: &mut Framebuffer,
+    state: &AppState,
+    view: &rb_ui::ScreenView,
+    theme: &Theme,
+) -> Vec<MenuHit> {
+    let mut hits: Vec<MenuHit> = Vec::new();
+    draw_menu_background(fb, theme);
+    let width = fb.width() as i32;
+    let height = fb.height() as i32;
+    let header_y = draw_pes_header(
+        fb,
+        theme,
+        "Amistoso · Controles",
+        &view.breadcrumb,
+        "PRE-PARTIDO",
+    );
+    let panel_y = header_y;
+    let panel_h = height - panel_y - 52;
+    let cards_w = (width - 80) / 2 - 12;
+
+    // Columna izquierda: una tarjeta por ranura humana con su indicador.
+    draw_pes_panel(fb, theme, 40, panel_y, cards_w, panel_h, None);
+    text::draw_text(fb, 64, panel_y + 16, "RANURAS HUMANAS", theme.dim, 1);
+    let mut y = panel_y + 44;
+    for (seat, device) in state.multiplayer.active_slots() {
+        let (r, g, b) = rb_ui::slot_color(seat.slot);
+        let color = Color::rgb(r, g, b);
+        fb.fill_rect(64, y, cards_w - 48, 54, theme.panel);
+        fb.fill_rect(64, y, 6, 54, color);
+        fb.draw_rect(64, y, cards_w - 48, 54, color.shade(0.4));
+        text::draw_text(
+            fb,
+            80,
+            y + 6,
+            &format!("P{} · {}", seat.slot + 1, seat.team_label()),
+            color,
+            2,
+        );
+        text::draw_text(
+            fb,
+            80,
+            y + 30,
+            &format!("{} {}", device.indicator(), device.label()),
+            theme.text,
+            1,
+        );
+        y += 62;
+    }
+
+    // Resumen del modo elegido.
+    let mode = state.multiplayer.mode();
+    y += 8;
+    text::draw_text(fb, 64, y, &format!("MODO · {}", mode.label()), GOLD, 2);
+    for line in rb_ui::wrap(mode.description(), 46) {
+        y += 24;
+        text::draw_text(fb, 64, y, &line, theme.dim, 1);
+    }
+
+    // Columna derecha: el menú navegable (modo, ranuras y volver).
+    let menu_x = 40 + cards_w + 24;
+    let menu_w = width - menu_x - 40;
+    draw_pes_panel(fb, theme, menu_x, panel_y, menu_w, panel_h, None);
+    let line_height = text::text_height(2) + 12;
+    let max_visible = ((panel_h - 60) / line_height).clamp(1, 12) as usize;
+    let start = menu_window_start(view.menu.len(), state.cursor, max_visible);
+    let layout = draw_pes_menu(
+        fb,
+        theme,
+        menu_x + 24,
+        panel_y + 18,
+        menu_w - 48,
+        line_height,
+        &view.menu,
+        state.cursor,
+        max_visible,
+        2,
+    );
+    for (row, rect) in layout.hits.into_iter().enumerate() {
+        hits.push(MenuHit {
+            index: start + row,
+            rect,
+        });
+    }
+    draw_hint_bar(
+        fb,
+        theme,
+        &[
+            ("W/S", "MOVER"),
+            ("ENTER", "CAMBIAR"),
+            ("B", "VOLVER"),
+            ("MOUSE", "CLIC"),
+        ],
+    );
+    hits
+}
+
 fn render_friendly_setup(
     fb: &mut Framebuffer,
     state: &AppState,
@@ -2300,12 +2544,35 @@ fn render_friendly_setup(
         }
     }
 
+    // Modo de partido y controles: dos botones más debajo de los de formación.
+    for (prefix, column) in [("Modo de partido", 0), ("Controles", 1)] {
+        if let Some(index) = menu_index_of(&items, prefix) {
+            let x = 40 + column * (button_w + gap);
+            let y = button_y + 2 * (button_h + 10);
+            draw_button(
+                fb,
+                theme,
+                x,
+                y,
+                button_w,
+                button_h,
+                &items[index].label,
+                state.cursor == index,
+                false,
+            );
+            hits.push(MenuHit {
+                index,
+                rect: (x, y, button_w, button_h),
+            });
+        }
+    }
+
     // Jugar / volver.
     let play_index = menu_index_of(&items, "Jugar amistoso");
     let back_index = menu_index_of(&items, "Volver");
     let primary_w = 260;
     let primary_x = width - 40 - primary_w;
-    let primary_y = button_y + 2 * (button_h + 10) + 12;
+    let primary_y = button_y + 3 * (button_h + 10) + 12;
     if let Some(index) = play_index {
         draw_button(
             fb,
@@ -2744,10 +3011,15 @@ impl PauseMenu {
         *field = (*field as i32 + delta).clamp(0, 100) as u8;
     }
 
-    /// Alterna el equipo administrado cuando hay dos jugadores humanos.
+    /// Alterna la ranura administrada cuando hay más de un jugador humano.
     fn cycle_team_slot(&mut self, engine: &MatchEngine) {
-        if engine.human_count() > 1 {
-            self.team_slot = 1 - self.team_slot;
+        let slots: Vec<usize> = engine.human_slots().iter().map(|slot| slot.slot).collect();
+        if slots.len() > 1 {
+            self.team_slot = slots
+                .iter()
+                .position(|slot| *slot == self.team_slot)
+                .map(|index| slots[(index + 1) % slots.len()])
+                .unwrap_or(slots[0]);
             self.view = PauseView::Main;
             self.cursor = 0;
             self.message = None;
@@ -2773,6 +3045,7 @@ fn draw_pause_menu(
     menu: &PauseMenu,
     theme: &Theme,
     profile: ControlProfile,
+    controls: &rb_ui::MultiplayerSetup,
 ) {
     let w = (fb.width() as i32 * 7) / 10;
     let h = (fb.height() as i32 * 7) / 10;
@@ -2965,7 +3238,7 @@ fn draw_pause_menu(
                 fb,
                 content_x,
                 content_y - 28,
-                "Controles del perfil activo",
+                "Controles del perfil activo · dispositivos por ranura",
                 theme.dim,
                 1,
             );
@@ -2977,6 +3250,20 @@ fn draw_pause_menu(
                     content_y + index as i32 * line_height,
                     line,
                     theme.text,
+                    1,
+                );
+            }
+            let offset = profile.help_lines().len() as i32 + 1;
+            let active = controls.active_slots();
+            for (index, line) in controls.help_lines().iter().enumerate() {
+                let slot = active.get(index).map(|(seat, _)| seat.slot).unwrap_or(index);
+                let (r, g, b) = rb_ui::slot_color(slot);
+                text::draw_text(
+                    fb,
+                    content_x,
+                    content_y + (offset + index as i32) * line_height,
+                    line,
+                    Color::rgb(r, g, b),
                     1,
                 );
             }
@@ -3140,6 +3427,24 @@ fn place_kickoff_kicker(engine: &mut MatchEngine, kicking: usize) {
     }
 }
 
+/// Ranura humana que usa el bloque de teclado `block`, si hay alguna.
+fn keyboard_slot(
+    controls: &rb_ui::MultiplayerSetup,
+    block: rb_ui::KeyboardBlock,
+) -> Option<usize> {
+    controls
+        .active_slots()
+        .into_iter()
+        .find_map(|(seat, device)| (device.keyboard_block() == Some(block)).then_some(seat.slot))
+}
+
+/// Índice de gamepad de una ranura, si su dispositivo es un pad.
+fn slot_pad(controls: &rb_ui::MultiplayerSetup, slot: usize) -> Option<usize> {
+    controls
+        .device_for_slot(slot)
+        .and_then(|device| device.gamepad_index())
+}
+
 /// Contexto de control de la ranura `slot`: posesión del equipo humano, si el
 /// jugador controlado es arquero y si ese arquero tiene el balón.
 ///
@@ -3291,7 +3596,7 @@ fn handle_set_piece_inputs(
     mouse_click: Option<MouseButton>,
     mouse_held: bool,
     viewport: (i32, i32),
-    two_player: bool,
+    controls_setup: &rb_ui::MultiplayerSetup,
 ) {
     controls.sync(engine);
     let Some(kind) = engine.set_piece_kind() else {
@@ -3302,26 +3607,37 @@ fn handle_set_piece_inputs(
         .map(|team| engine.attacking_dir(team))
         .unwrap_or(1.0);
 
-    for slot in 0..2 {
+    for (seat, device) in controls_setup.active_slots() {
+        let slot = seat.slot;
         let Some(team) = engine.human_team_slot(slot) else {
             continue;
         };
         // En un penal el humano puede ser el pateador o el arquero rival.
         let keeper_role = kind == RestartKind::Penalty && taking_team != Some(team);
-        let pad = pads[slot]
-            .as_ref()
+        let pad_index = device.gamepad_index();
+        let pad = pad_index
+            .and_then(|index| pads[index].as_ref())
             .map(PadState::from_gamepad)
             .unwrap_or(PadState::NEUTRAL);
         // Fuera del penal sólo participa el equipo que ejecuta.
         let involved = taking_team == Some(team) || kind == RestartKind::Penalty;
         if !involved {
-            pad_states[slot] = pad;
+            if let Some(index) = pad_index {
+                pad_states[index] = pad;
+            }
             continue;
         }
         let layout = rb_ui::set_piece_layout(viewport.0, viewport.1, keeper_role);
 
-        // Ejes: teclado de la ranura + stick izquierdo del pad.
-        let axes = profile.key_move(pressed, slot, two_player);
+        // Ejes: teclado del bloque asignado + stick izquierdo del pad.
+        let axes = match device.keyboard_block() {
+            Some(block) => profile.key_move_block(
+                pressed,
+                block,
+                controls_setup.two_keyboards(),
+            ),
+            None => MoveAxes::default(),
+        };
         let mut direction = Vec2::new(axes.x as f32, axes.y as f32);
         direction += Vec2::new(pad.left_stick.0, pad.left_stick.1);
         let direction = direction.clamp_length(1.0);
@@ -3387,17 +3703,23 @@ fn handle_set_piece_inputs(
             input.move_dir = controls.aim[slot];
 
             // Remate con carga: se mantiene el botón y se suelta para patear.
-            let shoot_held = if slot == 0 {
-                profile.key_shoot_held(pressed)
-            } else {
-                pressed.contains(&Key::Num1)
-            } || profile.pad_shoot_held(pad);
-            let pass_down = if slot == 0 {
-                pressed.contains(&profile.key_pass())
-            } else {
-                pressed.contains(&Key::Num0)
-            } || pad.buttons.a
-                || (profile == ControlProfile::Pes && pad.buttons.b);
+            let (shoot_held, pass_down) = match device {
+                rb_ui::SlotDevice::Keyboard(block) => {
+                    let shoot = match block {
+                        rb_ui::KeyboardBlock::Main => profile.key_shoot_held(pressed),
+                        rb_ui::KeyboardBlock::Numpad => pressed.contains(&NUMPAD_SHOOT),
+                    };
+                    let pass = match block {
+                        rb_ui::KeyboardBlock::Main => pressed.contains(&profile.key_pass()),
+                        rb_ui::KeyboardBlock::Numpad => pressed.contains(&NUMPAD_PASS),
+                    };
+                    (shoot, pass)
+                }
+                rb_ui::SlotDevice::Gamepad(_) => (
+                    profile.pad_shoot_held(pad),
+                    pad.buttons.a || (profile == ControlProfile::Pes && pad.buttons.b),
+                ),
+            };
 
             if shoot_now {
                 input.shoot = true;
@@ -3423,7 +3745,9 @@ fn handle_set_piece_inputs(
             controls.prev_pass[slot] = pass_down;
         }
         engine.apply_input_slot(slot, input);
-        pad_states[slot] = pad;
+        if let Some(index) = pad_index {
+            pad_states[index] = pad;
+        }
     }
 }
 
@@ -3436,7 +3760,8 @@ fn play_match(
     away: TeamId,
     rules: &CompetitionRules,
     seed: u64,
-    human_teams: [Option<usize>; 2],
+    seats: &[rb_ui::Seat],
+    controls: &rb_ui::MultiplayerSetup,
     player_lock: bool,
     audio: &mut AudioEngine,
 ) -> io::Result<MatchScore> {
@@ -3456,13 +3781,13 @@ fn play_match(
         }
     }
     place_kickoff_kicker(&mut engine, 0);
-    engine.set_human_team_slot(0, human_teams[0]);
-    engine.set_human_team_slot(1, human_teams[1]);
+    // Hasta 4 ranuras humanas; varias pueden compartir equipo (co-op / 2v2).
+    for seat in seats {
+        engine.set_human_slot(seat.slot, seat.team, None);
+    }
     if player_lock {
-        for slot in 0..2 {
-            if human_teams[slot].is_some() {
-                engine.lock_human_player(slot);
-            }
+        for seat in seats {
+            engine.lock_human_player(seat.slot);
         }
     }
     // El reloj comprimido del partido usa el valor por defecto del motor (los
@@ -3497,16 +3822,15 @@ fn play_match(
     // Poses suavizadas de los jugadores: se conservan entre fotogramas.
     let mut pose_animator = PoseAnimator::new();
     let mut last = Instant::now();
-    let mut shoot_hold = 0.0f32;
-    let mut shoot_hold2 = 0.0f32;
+    // Carga del remate por ranura humana con teclado.
+    let mut shoot_hold = [0.0f32; rb_sim::MAX_HUMAN_SLOTS];
     // Un amague o una acción de arquero cancelan la carga del remate en curso.
-    let mut shoot_cancelled = false;
-    let mut shoot_cancelled2 = false;
-    // Doble toque del pase: centro raso. Uno por jugador de teclado y por pad.
-    let mut keyboard_taps = [TapTracker::default(); 2];
+    let mut shoot_cancelled = [false; rb_sim::MAX_HUMAN_SLOTS];
+    // Doble toque del pase: centro raso. Uno por ranura de teclado y por pad.
+    let mut keyboard_taps = [TapTracker::default(); rb_sim::MAX_HUMAN_SLOTS];
     let mut pad_taps = [TapTracker::default(); 2];
     // Cambio dirigido pedido con el stick derecho: se aplica al final del frame.
-    let mut queued_switch_dir = [MoveAxes::default(); 2];
+    let mut queued_switch_dir = [MoveAxes::default(); rb_sim::MAX_HUMAN_SLOTS];
     let mut pad_shoot_cancelled = [false; 2];
     let mut shootout_aim = Vec2::ZERO;
     let mut shootout_dive = Vec2::ZERO;
@@ -3514,7 +3838,7 @@ fn play_match(
     // Perfil de control activo del partido (se rota con `P` o `Back`).
     let mut profile = ControlProfile::default();
     let mut pad_shoot_hold = [0.0f32; 2];
-    let two_player = human_teams[1].is_some();
+    let two_keyboards = controls.two_keyboards();
     let mut event_index = 0usize;
     let mut feed: Vec<(String, f32)> = Vec::new();
     let mut banner: Option<Banner> = None;
@@ -3637,7 +3961,7 @@ fn play_match(
                         match key {
                             Key::Escape => {
                                 pause = Some(PauseMenu::new());
-                                shoot_hold = 0.0;
+                                shoot_hold = [0.0; rb_sim::MAX_HUMAN_SLOTS];
                             }
                             Key::M => audio.set_muted(!audio.is_muted()),
                             Key::C => {
@@ -3664,7 +3988,7 @@ fn play_match(
                                 break 'match_loop engine.result().unwrap_or_default();
                             }
                             pause = Some(PauseMenu::new());
-                            shoot_hold = 0.0;
+                            shoot_hold = [0.0; rb_sim::MAX_HUMAN_SLOTS];
                         }
                         Key::Enter => {
                             if engine.finished() {
@@ -3680,108 +4004,56 @@ fn play_match(
                             profile = profile.next();
                             banner = Some(Banner::new(format!("Perfil de control: {}", profile.label()), 1.6));
                         }
-                        Key::Num0 => {
-                            // P2 de teclado: con el balón en manos del arquero
-                            // el bloque numérico juega el saque; si no, pasa
-                            // (doble toque = centro raso).
-                            let context = key_context(&engine, 1);
-                            let mut input = if context == KeyContext::Keeper {
-                                PlayerInput {
-                                    keeper_action: Some(KeeperAction::ThrowShort),
-                                    ..Default::default()
-                                }
-                            } else {
-                                PlayerInput {
-                                    pass: true,
-                                    ..Default::default()
-                                }
-                            };
-                            if context != KeyContext::Keeper
-                                && fresh
-                                && keyboard_taps[1].tap(visual_time)
-                            {
-                                input.pass_kind = profile.double_tap_pass_kind();
-                            }
-                            engine.apply_input_slot(1, input);
-                        }
-                        Key::Num2 => {
-                            let context = key_context(&engine, 1);
-                            let mut input = PlayerInput {
-                                through: true,
-                                ..Default::default()
-                            };
-                            match context {
-                                KeyContext::Keeper => {
-                                    input.through = false;
-                                    input.keeper_action = Some(KeeperAction::ThrowThrough);
-                                }
-                                KeyContext::KeeperRush => {
-                                    input.keeper_action = Some(KeeperAction::Rush);
-                                }
-                                _ => {}
-                            }
-                            engine.apply_input_slot(1, input);
-                        }
-                        Key::Num1 if two_player
-                            && key_context(&engine, 1) == KeyContext::Keeper =>
-                        {
-                            // Volea larga: se ejecuta al presionar y cancela la
-                            // carga del remate de P2.
-                            shoot_hold2 = 0.0;
-                            shoot_cancelled2 = true;
-                            engine.apply_input_slot(1, PlayerInput {
-                                keeper_action: Some(KeeperAction::Punt),
-                                ..Default::default()
-                            });
-                        }
-                        Key::Num4 if key_context(&engine, 1) == KeyContext::Keeper => {
-                            // Suelta el balón al piso para jugar con el pie.
-                            engine.apply_input_slot(1, PlayerInput {
-                                keeper_action: Some(KeeperAction::Roll),
-                                ..Default::default()
-                            });
-                        }
-                        Key::Num3 => engine.apply_input_slot(1, PlayerInput {
-                            tackle: true,
-                            ..Default::default()
-                        }),
-                        Key::Num5 => engine.apply_input_slot(1, PlayerInput {
-                            switch: true,
-                            ..Default::default()
-                        }),
-                        Key::Num6 => engine.apply_input_slot(1, PlayerInput {
-                            skill: true,
-                            ..Default::default()
-                        }),
-                        Key::Num7 => engine.apply_input_slot(1, PlayerInput {
-                            one_two: true,
-                            ..Default::default()
-                        }),
-                        Key::Num8 => {
-                            // Amague: también cancela el remate de P2 en curso.
-                            shoot_hold2 = 0.0;
-                            shoot_cancelled2 = true;
-                            engine.apply_input_slot(1, PlayerInput {
-                                fake: true,
-                                ..Default::default()
-                            });
-                        }
-                        Key::Num9 => engine.apply_input_slot(1, PlayerInput {
-                            stop: true,
-                            ..Default::default()
-                        }),
                         other => {
-                            // Mapeo del jugador 1 según el perfil activo, el
-                            // contexto (ataque, defensa, arquero) y las
-                            // combinaciones de modificadores mantenidos.
-                            let context = key_context(&engine, 0);
-                            let mut actions =
-                                profile.key_combo_actions(other, &pressed, context);
+                            // Cada tecla de acción pertenece a un bloque de
+                            // teclado; el bloque lo controla la ranura que lo
+                            // tenga asignado (puede ser P1..P4).
+                            let block = action_key_block(other);
+                            let Some(slot) = keyboard_slot(controls, block) else {
+                                continue;
+                            };
+                            let context = key_context(&engine, slot);
+                            let mut actions = match block {
+                                rb_ui::KeyboardBlock::Numpad => {
+                                    if other == NUMPAD_SPRINT {
+                                        // El sprint se lee por frame; con el
+                                        // arquero, Num4 suelta el balón.
+                                        if context == KeyContext::Keeper {
+                                            ActionSet {
+                                                keeper: Some(KeeperAction::Roll),
+                                                ..ActionSet::NONE
+                                            }
+                                        } else {
+                                            ActionSet::NONE
+                                        }
+                                    } else {
+                                        match numpad_actions(other, context) {
+                                            Some(set) => set,
+                                            None => continue,
+                                        }
+                                    }
+                                }
+                                rb_ui::KeyboardBlock::Main => {
+                                    profile.key_combo_actions(other, &pressed, context)
+                                }
+                            };
+                            // Doble toque del pase de esta ranura: centro raso.
+                            let double_tap_key = match block {
+                                rb_ui::KeyboardBlock::Main => profile.key_double_tap_key(),
+                                rb_ui::KeyboardBlock::Numpad => NUMPAD_PASS,
+                            };
+                            let keeper_context = context == KeyContext::Keeper;
                             if fresh
-                                && other == profile.key_double_tap_key()
-                                && keyboard_taps[0].tap(visual_time)
+                                && other == double_tap_key
+                                && !(block == rb_ui::KeyboardBlock::Numpad && keeper_context)
+                                && keyboard_taps[slot].tap(visual_time)
                             {
-                                actions.set(ControlAction::CrossLow);
+                                if block == rb_ui::KeyboardBlock::Numpad {
+                                    actions.set(ControlAction::CrossLow);
+                                } else {
+                                    actions.pass = true;
+                                    actions.pass_kind = profile.double_tap_pass_kind();
+                                }
                             }
                             if !actions.is_empty() {
                                 if actions.fake
@@ -3790,18 +4062,18 @@ fn play_match(
                                 {
                                     // Amague, saque del arquero o pase con
                                     // variante: no queda un remate cargado.
-                                    shoot_hold = 0.0;
-                                    shoot_cancelled = true;
+                                    shoot_hold[slot] = 0.0;
+                                    shoot_cancelled[slot] = true;
                                 }
-                                let axes = profile.key_move(&pressed, 0, two_player);
-                                let move_dir =
-                                    Vec2::new(axes.x as f32, axes.y as f32);
+                                let axes =
+                                    profile.key_move_block(&pressed, block, two_keyboards);
+                                let move_dir = Vec2::new(axes.x as f32, axes.y as f32);
                                 let input = action_input(
                                     actions,
                                     move_dir,
-                                    &mut queued_switch_dir[0],
+                                    &mut queued_switch_dir[slot],
                                 );
-                                engine.apply_input_slot(0, input);
+                                engine.apply_input_slot(slot, input);
                             }
                         }
                     }
@@ -3939,12 +4211,6 @@ fn play_match(
                     .map(|pad| Vec2::new(pad.left_stick.0, pad.left_stick.1))
                     .unwrap_or(Vec2::ZERO)
             };
-            let pad_sprint = |slot: usize| {
-                pads[slot]
-                    .as_ref()
-                    .map(|pad| profile.pad_sprint(PadState::from_gamepad(pad)))
-                    .unwrap_or(false)
-            };
             if engine.phase == rb_sim::MatchPhase::Shootout {
                 if let Some(info) = engine.shootout_info() {
                     if info.waiting_human {
@@ -3958,13 +4224,13 @@ fn play_match(
                             shootout_aim.y.clamp(-1.2, 1.2),
                         );
                         if profile.key_shoot_held(&pressed) {
-                            shoot_hold = (shoot_hold + dt).min(1.0);
-                        } else if shoot_hold > 0.0 {
+                            shoot_hold[0] = (shoot_hold[0] + dt).min(1.0);
+                        } else if shoot_hold[0] > 0.0 {
                             engine.submit_shootout(
                                 shootout_aim,
-                                (shoot_hold / 0.8).clamp(0.2, 1.0),
+                                (shoot_hold[0] / 0.8).clamp(0.2, 1.0),
                             );
-                            shoot_hold = 0.0;
+                            shoot_hold[0] = 0.0;
                             shootout_aim = Vec2::ZERO;
                         }
                     } else if let Some(human_team) = engine.human_team() {
@@ -4002,93 +4268,98 @@ fn play_match(
                     mouse_click,
                     mouse_left_down,
                     (fb.width() as i32, fb.height() as i32),
-                    two_player,
+                    controls,
                 );
             } else {
-            let move_axes = profile.key_move(&pressed, 0, two_player);
-            let move_dir = (Vec2::new(move_axes.x as f32, move_axes.y as f32) + pad_dir(0))
-                .clamp_length(1.0);
-
-            // Remate con carga: mantener la tecla de tiro del perfil y soltar.
-            // Un amague o una acción de arquero cancelan la carga en curso.
-            if profile.key_shoot_held(&pressed) {
-                if !shoot_cancelled {
-                    shoot_hold = (shoot_hold + dt).min(1.0);
-                }
-            } else if shoot_hold > 0.0 {
-                if !shoot_cancelled {
-                    let power = (shoot_hold / 0.8).clamp(0.15, 1.0);
-                    let shot_kind = profile.key_shot_kind(&pressed);
-                    engine.apply_input_slot(
-                        0,
-                        PlayerInput {
-                            shoot: true,
-                            shot_power: power,
-                            shot_kind,
-                            manual_aim: profile.key_manual_aim(&pressed),
-                            ..Default::default()
-                        },
-                    );
-                }
-                shoot_hold = 0.0;
-                shoot_cancelled = false;
-            } else {
-                shoot_cancelled = false;
-            }
-
-            engine.apply_input_slot(
-                0,
-                PlayerInput {
-                    move_dir,
-                    sprint: profile.key_sprint(&pressed) || pad_sprint(0),
-                    ..Default::default()
-                },
-            );
-
-            let mut move_dir2 = Vec2::ZERO;
-            if two_player {
-                let move_axes2 = profile.key_move(&pressed, 1, true);
-                move_dir2 =
-                    (Vec2::new(move_axes2.x as f32, move_axes2.y as f32) + pad_dir(1))
-                        .clamp_length(1.0);
-                // Remate del jugador 2 con carga.
-                if pressed.contains(&Key::Num1) {
-                    if !shoot_cancelled2 {
-                        shoot_hold2 = (shoot_hold2 + dt).min(1.0);
-                    }
-                } else if shoot_hold2 > 0.0 {
-                    if !shoot_cancelled2 {
+            // Movimiento y carga de remate de cada ranura humana, según su
+            // dispositivo (bloque de teclado o gamepad).
+            let mut move_dirs = [Vec2::ZERO; rb_sim::MAX_HUMAN_SLOTS];
+            for seat in seats {
+                let slot = seat.slot;
+                let device = controls.device_for_slot(slot).unwrap_or_default();
+                match device {
+                    rb_ui::SlotDevice::Keyboard(block) => {
+                        let axes = profile.key_move_block(&pressed, block, two_keyboards);
+                        move_dirs[slot] = Vec2::new(axes.x as f32, axes.y as f32);
+                        let sprint = match block {
+                            rb_ui::KeyboardBlock::Main => profile.key_sprint(&pressed),
+                            rb_ui::KeyboardBlock::Numpad => pressed.contains(&NUMPAD_SPRINT),
+                        };
+                        // Remate con carga: mantener la tecla del bloque y
+                        // soltar. Un amague o una acción de arquero cancelan.
+                        let shoot_held = match block {
+                            rb_ui::KeyboardBlock::Main => profile.key_shoot_held(&pressed),
+                            rb_ui::KeyboardBlock::Numpad => pressed.contains(&NUMPAD_SHOOT),
+                        };
+                        if shoot_held {
+                            if !shoot_cancelled[slot] {
+                                shoot_hold[slot] = (shoot_hold[slot] + dt).min(1.0);
+                            }
+                        } else if shoot_hold[slot] > 0.0 {
+                            if !shoot_cancelled[slot] {
+                                let shot_kind = match block {
+                                    rb_ui::KeyboardBlock::Main => {
+                                        profile.key_shot_kind(&pressed)
+                                    }
+                                    rb_ui::KeyboardBlock::Numpad => rb_sim::ShotKind::Normal,
+                                };
+                                engine.apply_input_slot(
+                                    slot,
+                                    PlayerInput {
+                                        shoot: true,
+                                        shot_power: (shoot_hold[slot] / 0.8)
+                                            .clamp(0.15, 1.0),
+                                        shot_kind,
+                                        manual_aim: block
+                                            == rb_ui::KeyboardBlock::Main
+                                            && profile.key_manual_aim(&pressed),
+                                        ..Default::default()
+                                    },
+                                );
+                            }
+                            shoot_hold[slot] = 0.0;
+                            shoot_cancelled[slot] = false;
+                        } else {
+                            shoot_cancelled[slot] = false;
+                        }
                         engine.apply_input_slot(
-                            1,
+                            slot,
                             PlayerInput {
-                                shoot: true,
-                                shot_power: (shoot_hold2 / 0.8).clamp(0.15, 1.0),
+                                move_dir: move_dirs[slot],
+                                sprint,
                                 ..Default::default()
                             },
                         );
                     }
-                    shoot_hold2 = 0.0;
-                    shoot_cancelled2 = false;
-                } else {
-                    shoot_cancelled2 = false;
+                    rb_ui::SlotDevice::Gamepad(index) => {
+                        move_dirs[slot] = pad_dir(index);
+                        let sprint = pads[index]
+                            .as_ref()
+                            .map(|pad| profile.pad_sprint(PadState::from_gamepad(pad)))
+                            .unwrap_or(false);
+                        engine.apply_input_slot(
+                            slot,
+                            PlayerInput {
+                                move_dir: move_dirs[slot],
+                                sprint,
+                                ..Default::default()
+                            },
+                        );
+                    }
                 }
-                engine.apply_input_slot(
-                    1,
-                    PlayerInput {
-                        move_dir: move_dir2,
-                        sprint: pressed.contains(&Key::Num4) || pad_sprint(1),
-                        ..Default::default()
-                    },
-                );
             }
 
             // Acciones del gamepad según el perfil activo: base, combinaciones
-            // y stick derecho.
-            for slot in 0..2 {
-                let Some(pad) = pads[slot].as_ref() else {
+            // y stick derecho. Cada pad alimenta la ranura que lo tenga asignado.
+            for seat in seats {
+                let slot = seat.slot;
+                let Some(index) = slot_pad(controls, slot) else {
                     continue;
                 };
-                let previous = pad_states[slot];
+                let Some(pad) = pads[index].as_ref() else {
+                    continue;
+                };
+                let previous = pad_states[index];
                 let now = PadState::from_gamepad(pad);
                 let context = key_context(&engine, slot);
                 let mut actions = profile.pad_action_set(now, previous, context);
@@ -4097,7 +4368,7 @@ fn play_match(
                 let double_button = profile.pad_double_tap_button();
                 if now.is_down(double_button)
                     && !previous.is_down(double_button)
-                    && pad_taps[slot].tap(visual_time)
+                    && pad_taps[index].tap(visual_time)
                 {
                     actions.set(ControlAction::CrossLow);
                 }
@@ -4108,47 +4379,51 @@ fn play_match(
                     {
                         // Amague, saque del arquero o pase con variante: no
                         // queda un remate cargado pendiente.
-                        pad_shoot_hold[slot] = 0.0;
-                        pad_shoot_cancelled[slot] = true;
+                        pad_shoot_hold[index] = 0.0;
+                        pad_shoot_cancelled[index] = true;
                     }
-                    let fallback = if slot == 0 { move_dir } else { move_dir2 };
                     let input =
-                        action_input(actions, fallback, &mut queued_switch_dir[slot]);
+                        action_input(actions, move_dirs[slot], &mut queued_switch_dir[slot]);
                     engine.apply_input_slot(slot, input);
                 }
                 if profile.pad_shoot_held(now) {
-                    if !pad_shoot_cancelled[slot] {
-                        pad_shoot_hold[slot] = (pad_shoot_hold[slot] + dt).min(1.0);
+                    if !pad_shoot_cancelled[index] {
+                        pad_shoot_hold[index] = (pad_shoot_hold[index] + dt).min(1.0);
                     }
-                } else if pad_shoot_hold[slot] > 0.0 {
-                    if !pad_shoot_cancelled[slot] {
+                } else if pad_shoot_hold[index] > 0.0 {
+                    if !pad_shoot_cancelled[index] {
                         engine.apply_input_slot(
                             slot,
                             PlayerInput {
                                 shoot: true,
-                                shot_power: (pad_shoot_hold[slot] / 0.8).clamp(0.15, 1.0),
+                                shot_power: (pad_shoot_hold[index] / 0.8).clamp(0.15, 1.0),
                                 shot_kind: profile.pad_shot_kind(now),
                                 manual_aim: profile.pad_manual_aim(now),
                                 ..Default::default()
                             },
                         );
                     }
-                    pad_shoot_hold[slot] = 0.0;
-                    pad_shoot_cancelled[slot] = false;
+                    pad_shoot_hold[index] = 0.0;
+                    pad_shoot_cancelled[index] = false;
                 } else {
-                    pad_shoot_cancelled[slot] = false;
+                    pad_shoot_cancelled[index] = false;
                 }
                 // `Back` rota el perfil de control durante el partido.
-                if slot == 0 && now.buttons.back && !previous.buttons.back {
+                if now.buttons.back && !previous.buttons.back {
                     profile = profile.next();
                     banner = Some(Banner::new(format!("Perfil de control: {}", profile.label()), 1.6));
                 }
-                pad_states[slot] = now;
+                // El botón de pausa de cualquier pad abre la pausa.
+                if now.buttons.start && !previous.buttons.start && pause.is_none() {
+                    pause = Some(PauseMenu::new());
+                    shoot_hold = [0.0; rb_sim::MAX_HUMAN_SLOTS];
+                }
+                pad_states[index] = now;
             }
 
             // Cambio dirigido con el stick derecho: se aplica al final para que
             // la dirección no la pise el movimiento del frame.
-            for slot in 0..2 {
+            for slot in 0..rb_sim::MAX_HUMAN_SLOTS {
                 let dir = queued_switch_dir[slot];
                 if !dir.is_zero() {
                     engine.apply_input_slot(
@@ -4450,6 +4725,7 @@ fn play_match(
                 world.settings.camera_height,
                 view_focus,
                 profile,
+                controls,
                 visual_time,
                 &trail,
                 &mut pose_animator,
@@ -4499,23 +4775,21 @@ fn play_match(
             rb_render::draw_moment_bar(fb, &moments, moments_x, 64);
         }
 
-        // Barras de potencia de remate (jugador 1 y 2).
+        // Barras de potencia de remate (una por ranura humana).
         if pause.is_none() {
-            let bars = [
-                (shoot_hold, Color::rgb(255, 220, 40)),
-                (shoot_hold2, Color::rgb(80, 190, 255)),
-            ];
-            for (index, (hold, tint)) in bars.iter().enumerate() {
+            for (slot, hold) in shoot_hold.iter().enumerate() {
                 if *hold <= 0.0 {
                     continue;
                 }
+                let (r, g, b) = rb_ui::slot_color(slot);
+                let tint = Color::rgb(r, g, b);
                 let width = 320;
                 let height = 16;
                 let x = (fb.width() as i32 - width) / 2;
-                let y = fb.height() as i32 - 64 - index as i32 * 24;
+                let y = fb.height() as i32 - 64 - slot as i32 * 24;
                 fb.fill_rounded_rect(x, y, width, height, 4, Color::rgb(20, 24, 28));
                 let fill = (*hold / 0.8).clamp(0.0, 1.0);
-                let color = Color::rgb(20, 20, 20).lerp(*tint, 0.35 + fill * 0.65);
+                let color = Color::rgb(20, 20, 20).lerp(tint, 0.35 + fill * 0.65);
                 fb.fill_rect(
                     x + 3,
                     y + 3,
@@ -4537,7 +4811,7 @@ fn play_match(
         }
 
         if let Some(menu) = &pause {
-            draw_pause_menu(fb, &engine, menu, &theme, profile);
+            draw_pause_menu(fb, &engine, menu, &theme, profile, controls);
         } else if engine.finished() {
             draw_match_summary(
                 fb,
@@ -5333,6 +5607,7 @@ fn render_match(
     camera_height: f32,
     view_focus: Vec2,
     profile: ControlProfile,
+    controls: &rb_ui::MultiplayerSetup,
     time: f32,
     trail: &[Vec2],
     animator: &mut PoseAnimator,
@@ -5523,8 +5798,9 @@ fn render_match(
         1,
     );
 
-    // Anillos de los jugadores controlados (P1 amarillo, P2 celeste).
-    for slot in 0..2 {
+    // Anillos de los jugadores controlados: uno por ranura humana, con su
+    // color y su etiqueta (P1..P4).
+    for slot in 0..rb_sim::MAX_HUMAN_SLOTS {
         let (Some(team), Some(index)) = (
             engine.human_team_slot(slot),
             engine.controlled_index_slot(slot),
@@ -5536,19 +5812,16 @@ fn render_match(
             camera.project(player.pos, (fb.width() as u32, fb.height() as u32))
         {
             let radius = (1.1 * projected.scale).clamp(6.0, 32.0) as i32;
-            let color = if slot == 0 {
-                Color::rgb(255, 220, 40)
-            } else {
-                Color::rgb(80, 190, 255)
-            };
+            let (r, g, b) = rb_ui::slot_color(slot);
+            let color = Color::rgb(r, g, b);
             fb.draw_circle(projected.x as i32, projected.y as i32, radius, color);
-            let name = &player.short_name;
-            let name_w = text::text_width(name, 1);
+            let label = format!("P{} · {}", slot + 1, player.short_name);
+            let name_w = text::text_width(&label, 1);
             text::draw_text(
                 fb,
                 projected.x as i32 - name_w / 2,
                 projected.y as i32 - radius - 12,
-                name,
+                &label,
                 color,
                 1,
             );
@@ -5631,6 +5904,33 @@ fn render_match(
     // Panel de la pelota parada: temporizador, zona elegida, potencia y teclas.
     draw_set_piece_hud(fb, engine, profile, set_piece_charge);
 
+    // Lista de ranuras humanas: color, dispositivo y jugador controlado.
+    let mut slot_y = 70;
+    for (seat, device) in controls.active_slots() {
+        let (r, g, b) = rb_ui::slot_color(seat.slot);
+        let color = Color::rgb(r, g, b);
+        let player = match (
+            engine.human_team_slot(seat.slot),
+            engine.controlled_index_slot(seat.slot),
+        ) {
+            (Some(team), Some(index)) => {
+                let player = &engine.teams[team].players[index];
+                format!("#{} {}", player.number, player.short_name)
+            }
+            _ => "sin jugador".into(),
+        };
+        let line = format!(
+            "P{} {} {} · {} · {}",
+            seat.slot + 1,
+            device.indicator(),
+            device.short_label(),
+            seat.team_label(),
+            player
+        );
+        text::draw_text(fb, 16, slot_y, &line, color, 1);
+        slot_y += 13;
+    }
+
     // Ayuda del HUD: mapeo del perfil activo (se rota con P) en varias líneas.
     let p1_move = match profile {
         ControlProfile::Classic => "WASD",
@@ -5639,13 +5939,14 @@ fn render_match(
     let hint = if engine.set_piece_state().is_some() {
         set_piece_hint(engine, profile).unwrap_or_default()
     } else if engine.human_count() > 1 {
-        let p2_move = match profile {
-            ControlProfile::Classic => "flechas",
-            // En PES las flechas son del jugador 1.
-            ControlProfile::Pes => "IJKL",
-        };
+        let devices: Vec<String> = controls
+            .active_slots()
+            .iter()
+            .map(|(seat, device)| format!("P{}:{}", seat.slot + 1, device.short_label()))
+            .collect();
         format!(
-            "P1: {p1_move} mover  |  P2: {p2_move} mover · Num0 pasar · Num1 rematar · Num3 quitar · Num5 cambiar · Esc pausa"
+            "{} · Esc pausa · Tab cambia de ranura en pausa",
+            devices.join("  ")
         )
     } else if engine.fixed_human_player(0).is_some() {
         format!(
@@ -8077,7 +8378,8 @@ fn play_competition_mode(
                         scheduled.away,
                         &rules,
                         seed,
-                        [Some(human_side), None],
+                        &[rb_ui::Seat::new(0, human_side)],
+                        &rb_ui::MultiplayerSetup::default(),
                         false,
                         audio,
                     )?;
@@ -10807,7 +11109,7 @@ mod tests {
             mouse_click,
             mouse_held,
             (1280, 720),
-            false,
+            &rb_ui::MultiplayerSetup::default(),
         );
         engine.step(1.0 / 60.0);
     }
@@ -10972,5 +11274,28 @@ mod tests {
             penalty_result_for_event(&MatchEventKind::HalfTime, false),
             None
         );
+    }
+
+    #[test]
+    fn multiplayer_devices_route_to_their_slots() {
+        use rb_ui::{KeyboardBlock, MatchMode, MultiplayerSetup, SlotDevice};
+        let mut setup = MultiplayerSetup::new(MatchMode::TwoVsTwo);
+        setup.set_device(0, SlotDevice::Keyboard(KeyboardBlock::Main));
+        setup.set_device(1, SlotDevice::Keyboard(KeyboardBlock::Numpad));
+        setup.set_device(2, SlotDevice::Gamepad(0));
+        setup.set_device(3, SlotDevice::Gamepad(1));
+        assert_eq!(keyboard_slot(&setup, KeyboardBlock::Main), Some(0));
+        assert_eq!(keyboard_slot(&setup, KeyboardBlock::Numpad), Some(1));
+        assert_eq!(slot_pad(&setup, 0), None);
+        assert_eq!(slot_pad(&setup, 2), Some(0));
+        assert_eq!(slot_pad(&setup, 3), Some(1));
+        // Un solo teclado: no hay bloque numérico y las flechas quedan libres.
+        let single = MultiplayerSetup::new(MatchMode::OneVsCpu);
+        assert_eq!(keyboard_slot(&single, KeyboardBlock::Main), Some(0));
+        assert_eq!(keyboard_slot(&single, KeyboardBlock::Numpad), None);
+        assert!(!single.two_keyboards());
+        // Co-op: dos ranuras comparten equipo y cada una lleva un jugador.
+        let coop = MultiplayerSetup::new(MatchMode::Coop);
+        assert_eq!(coop.seats().iter().filter(|seat| seat.team == 0).count(), 2);
     }
 }

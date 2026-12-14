@@ -21,6 +21,7 @@ use crate::fields::ValueKind;
 use crate::legend::{self, LegendCareer, LegendField, LegendSetup, LEGEND_FIELDS};
 use crate::lineup::{player_by_number, Lineup, LineupBook};
 use crate::match_mode::{simulate_match, MatchReport};
+use crate::multiplayer::MultiplayerSetup;
 use crate::picker::{self, PickerFilter, PickerScope, PickerSort, PickerStage, TeamPickerPath};
 use crate::save::{self, SaveSlot};
 use crate::settings::{SettingsField, SETTINGS_FIELDS};
@@ -67,6 +68,8 @@ impl Mode {
 pub enum Screen {
     MainMenu,
     FriendlySetup,
+    /// Asignación de controles por ranura del partido multijugador.
+    ControlsSetup,
     MatchResult,
     CompetitionMenu,
     CompetitionDetail,
@@ -107,6 +110,7 @@ impl Screen {
         match self {
             Screen::MainMenu => "Rustball · Menú principal",
             Screen::FriendlySetup => "Amistoso",
+            Screen::ControlsSetup => "Amistoso · Controles",
             Screen::MatchResult => "Resultado del partido",
             Screen::CompetitionMenu => "Competiciones",
             Screen::CompetitionDetail => "Detalle de competición",
@@ -146,7 +150,7 @@ impl Screen {
     pub fn mode(self) -> Mode {
         match self {
             Screen::MainMenu => Mode::Menu,
-            Screen::FriendlySetup | Screen::MatchResult => Mode::Friendly,
+            Screen::FriendlySetup | Screen::ControlsSetup | Screen::MatchResult => Mode::Friendly,
             Screen::CompetitionMenu
             | Screen::CompetitionDetail
             | Screen::CompetitionTeams
@@ -185,6 +189,9 @@ impl Screen {
         match self {
             Screen::MainMenu => "Elegí un modo offline para empezar.",
             Screen::FriendlySetup => "Elegí dos equipos, ajustá la formación y jugá un amistoso.",
+            Screen::ControlsSetup => {
+                "Elegí el modo y qué dispositivo controla cada ranura humana (hasta 4)."
+            }
             Screen::MatchResult => "Resumen del último partido simulado.",
             Screen::CompetitionMenu => "Ligas, copas y competiciones personalizadas.",
             Screen::CompetitionDetail => "Equipos, reglas y simulación de la competición.",
@@ -223,9 +230,10 @@ impl Screen {
 }
 
 /// Todas las pantallas (para tests y para el mapa de navegación de la ventana).
-pub const ALL_SCREENS: [Screen; 35] = [
+pub const ALL_SCREENS: [Screen; 36] = [
     Screen::MainMenu,
     Screen::FriendlySetup,
+    Screen::ControlsSetup,
     Screen::MatchResult,
     Screen::CompetitionMenu,
     Screen::CompetitionDetail,
@@ -422,6 +430,10 @@ pub enum Action {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Command {
     PlayFriendly,
+    /// Rota el modo de partido multijugador del amistoso.
+    CycleMatchMode,
+    /// Rota el dispositivo asignado a una ranura humana.
+    CycleSlotDevice(usize),
     PlayCompetition(CompetitionId),
     DeleteTeam(TeamId),
     DeletePlayer(PlayerId),
@@ -544,6 +556,8 @@ pub struct AppState {
     pub picker_path: TeamPickerPath,
     pub friendly_home: Option<TeamId>,
     pub friendly_away: Option<TeamId>,
+    /// Modo multijugador local y dispositivos asignados por ranura.
+    pub multiplayer: MultiplayerSetup,
     /// Alineaciones elegidas por el usuario (once, banco y capitán).
     pub lineups: LineupBook,
     pub career_team: Option<TeamId>,
@@ -579,6 +593,7 @@ impl AppState {
             picker_path: TeamPickerPath::new(),
             friendly_home: None,
             friendly_away: None,
+            multiplayer: MultiplayerSetup::default(),
             lineups: LineupBook::new(),
             career_team: None,
             last_match: None,
@@ -769,6 +784,14 @@ impl AppState {
                         format!("Visitante: {}", away.unwrap_or_else(|| "elegir".into())),
                         Action::Pick(PickTarget::FriendlyAway),
                     ),
+                    item(
+                        format!("Modo de partido: {}", self.multiplayer.mode().label()),
+                        Action::Run(Command::CycleMatchMode),
+                    ),
+                    item(
+                        format!("Controles: {}", self.multiplayer.summary()),
+                        Action::Navigate(Screen::ControlsSetup),
+                    ),
                 ];
                 // La formación se edita acá, antes de jugar: la ventana abre el
                 // editor visual y la consola pide el preset por texto.
@@ -803,6 +826,26 @@ impl AppState {
                     }
                 }
                 items.push(item("Jugar amistoso", Action::Run(Command::PlayFriendly)));
+                items.push(item("Volver", Action::Back));
+                items
+            }
+            Screen::ControlsSetup => {
+                let mut items: Vec<MenuItem> = vec![item(
+                    format!("Modo de partido: {}", self.multiplayer.mode().label()),
+                    Action::Run(Command::CycleMatchMode),
+                )];
+                for (seat, device) in self.multiplayer.active_slots() {
+                    items.push(item(
+                        format!(
+                            "P{} · {} · {} {}",
+                            seat.slot + 1,
+                            seat.team_label(),
+                            device.label(),
+                            device.indicator()
+                        ),
+                        Action::Run(Command::CycleSlotDevice(seat.slot)),
+                    ));
+                }
                 items.push(item("Volver", Action::Back));
                 items
             }
@@ -2331,6 +2374,14 @@ impl AppState {
 
     fn run_command(&mut self, command: Command) -> Outcome {
         match command {
+            Command::CycleMatchMode => {
+                self.multiplayer.cycle_mode();
+                self.info(format!("modo: {}", self.multiplayer.mode().label()))
+            }
+            Command::CycleSlotDevice(slot) => match self.multiplayer.cycle_device(slot) {
+                Some(device) => self.info(format!("P{}: {}", slot + 1, device.label())),
+                None => self.error("no hay otro dispositivo libre para esa ranura"),
+            },
             Command::PlayFriendly => {
                 let (Some(home), Some(away)) = (self.friendly_home, self.friendly_away) else {
                     return self.error("elegí local y visitante");
@@ -2985,6 +3036,59 @@ mod tests {
         assert_eq!(state.screen, Screen::MatchResult);
         assert!(state.last_match.is_some());
         assert!(state.view().lines[0].contains(" - "));
+    }
+
+    #[test]
+    fn friendly_menu_cycles_match_mode_and_slot_devices() {
+        let mut state = AppState::sample();
+        state.navigate(Screen::FriendlySetup);
+        let mode_index = state
+            .menu_items()
+            .iter()
+            .position(|item| item.label.starts_with("Modo de partido"))
+            .expect("el amistoso ofrece el modo de partido");
+        let before = state.multiplayer.mode();
+        state.set_cursor(mode_index);
+        state.activate();
+        assert_ne!(state.multiplayer.mode(), before);
+
+        // La pantalla de controles lista una ranura por humano y rota su
+        // dispositivo sin repetirlo entre ranuras.
+        let controls_index = state
+            .menu_items()
+            .iter()
+            .position(|item| item.label.starts_with("Controles"))
+            .expect("el amistoso ofrece los controles");
+        state.set_cursor(controls_index);
+        state.activate();
+        assert_eq!(state.screen, Screen::ControlsSetup);
+        let device_before = state.multiplayer.device(0);
+        let slot_index = state
+            .menu_items()
+            .iter()
+            .position(|item| matches!(item.action, Action::Run(Command::CycleSlotDevice(0))))
+            .expect("la ranura 0 es configurable");
+        state.set_cursor(slot_index);
+        state.activate();
+        assert_ne!(state.multiplayer.device(0), device_before);
+        let devices: Vec<_> = state
+            .multiplayer
+            .active_slots()
+            .iter()
+            .map(|(_, device)| *device)
+            .collect();
+        for (index, device) in devices.iter().enumerate() {
+            assert!(!devices[index + 1..].contains(device));
+        }
+        // Volver regresa al amistoso.
+        let back = state
+            .menu_items()
+            .iter()
+            .position(|item| item.label == "Volver")
+            .unwrap();
+        state.set_cursor(back);
+        state.activate();
+        assert_eq!(state.screen, Screen::FriendlySetup);
     }
 
     #[test]
