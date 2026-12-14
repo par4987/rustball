@@ -249,6 +249,44 @@ impl Window {
         self.platform.size()
     }
 
+    /// Tamaño lógico del último framebuffer presentado.
+    ///
+    /// Es el tamaño al que se mapean las coordenadas del mouse: con la imagen
+    /// escalada o con barras, un clic sigue apuntando al píxel correcto.
+    pub fn render_size(&self) -> (usize, usize) {
+        self.platform.render_size()
+    }
+
+    /// Entra o sale de pantalla completa (sin bordes, cubriendo el monitor).
+    pub fn set_fullscreen(&mut self, fullscreen: bool) {
+        self.platform.set_fullscreen(fullscreen);
+    }
+
+    /// `true` si la ventana está en pantalla completa.
+    pub fn is_fullscreen(&self) -> bool {
+        self.platform.is_fullscreen()
+    }
+
+    /// Alterna pantalla completa y devuelve el estado nuevo.
+    pub fn toggle_fullscreen(&mut self) -> bool {
+        self.platform.toggle_fullscreen()
+    }
+
+    /// Resoluciones que reporta el monitor, tal cual (puede haber repetidos).
+    pub fn available_resolutions(&self) -> Vec<(u32, u32)> {
+        self.platform.available_resolutions()
+    }
+
+    /// Resolución actual del escritorio (monitor principal).
+    pub fn desktop_size(&self) -> (u32, u32) {
+        self.platform.desktop_size()
+    }
+
+    /// Redimensiona el área de cliente; en pantalla completa no hace nada.
+    pub fn set_client_size(&mut self, width: u32, height: u32) {
+        self.platform.set_client_size(width, height);
+    }
+
     /// Cambia el título de la ventana.
     pub fn set_title(&mut self, title: &str) {
         self.platform.set_title(title);
@@ -269,6 +307,7 @@ mod platform {
     use std::ptr::{null, null_mut};
 
     use crate::framebuffer::Framebuffer;
+    use crate::scale::fit_rect;
 
     use super::{mouse_position, size_from_lparam, InputEvent, Key, MouseButton};
 
@@ -297,15 +336,35 @@ mod platform {
 
     const WS_OVERLAPPEDWINDOW: u32 = 0x00CF_0000;
     const WS_VISIBLE: u32 = 0x1000_0000;
+    const WS_POPUP: u32 = 0x8000_0000;
+    const WS_EX_WINDOWEDGE: u32 = 0x0000_0100;
+    const WS_EX_CLIENTEDGE: u32 = 0x0000_0200;
+    const WS_EX_DLGMODALFRAME: u32 = 0x0000_0001;
+    const GWL_STYLE: i32 = -16;
+    const GWL_EXSTYLE: i32 = -20;
     const CW_USEDEFAULT: i32 = -2147483648;
     const SW_SHOW: i32 = 5;
+    const SWP_NOMOVE: u32 = 0x0002;
+    const SWP_NOZORDER: u32 = 0x0004;
+    const SWP_FRAMECHANGED: u32 = 0x0020;
+    const SWP_SHOWWINDOW: u32 = 0x0040;
+    const SWP_NOOWNERZORDER: u32 = 0x0200;
+    const MONITOR_DEFAULTTONEAREST: u32 = 0x0000_0002;
     const PM_REMOVE: u32 = 0x0001;
     const SIZE_MINIMIZED: u32 = 1;
     const SRCCOPY: u32 = 0x00CC_0020;
-    const COLORONCOLOR: i32 = 3;
+    const BLACKNESS: u32 = 0x0000_0042;
+    /// `HALFTONE`: interpolación suave al estirar con GDI.
+    const HALFTONE: i32 = 4;
+    /// `VK_F11` y `VK_RETURN`, para los atajos de pantalla completa.
+    const VK_F11: u32 = 0x7A;
+    const VK_RETURN: u32 = 0x0D;
     const DIB_RGB_COLORS: u32 = 0;
     const BI_RGB: u32 = 0;
     const ERROR_CLASS_ALREADY_EXISTS: i32 = 1410;
+    const SM_CXSCREEN: i32 = 0;
+    const SM_CYSCREEN: i32 = 1;
+
 
     // Los campos de estas estructuras existen por layout de FFI: varios no se
     // leen en Rust pero deben estar para que el tamaño sea el correcto.
@@ -317,11 +376,75 @@ mod platform {
     }
 
     #[repr(C)]
+    #[derive(Clone, Copy)]
     struct Rect {
         left: i32,
         top: i32,
         right: i32,
         bottom: i32,
+    }
+
+    impl Rect {
+        fn width(self) -> i32 {
+            self.right - self.left
+        }
+
+        fn height(self) -> i32 {
+            self.bottom - self.top
+        }
+    }
+
+    /// `MONITORINFO`: rectángulo del monitor y del área de trabajo.
+    #[repr(C)]
+    struct MonitorInfo {
+        cb_size: u32,
+        monitor: Rect,
+        work: Rect,
+        flags: u32,
+    }
+
+    /// `DEVMODEW` completo (220 bytes en Win64).
+    ///
+    /// Se declaran todos los campos para no escribir más allá del buffer: la
+    /// API llena la estructura entera aunque solo se lean el tamaño y el modo.
+    #[allow(dead_code)]
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct DevModeW {
+        device_name: [u16; 32],
+        spec_version: u16,
+        driver_version: u16,
+        size: u16,
+        driver_extra: u16,
+        fields: u32,
+        /// Unión de impresora (8 shorts) o posición de pantalla (POINTL + 2 DWORD).
+        union_payload: [u8; 16],
+        color: i16,
+        duplex: i16,
+        y_resolution: i16,
+        tt_option: i16,
+        collate: i16,
+        form_name: [u16; 32],
+        log_pixels: u16,
+        bits_per_pel: u32,
+        pels_width: u32,
+        pels_height: u32,
+        display_flags: u32,
+        display_frequency: u32,
+        icm_method: u32,
+        icm_intent: u32,
+        media_type: u32,
+        dither_type: u32,
+        reserved1: u32,
+        reserved2: u32,
+        panning_width: u32,
+        panning_height: u32,
+    }
+
+    impl DevModeW {
+        fn zeroed() -> DevModeW {
+            unsafe { std::mem::zeroed() }
+        }
     }
 
     #[allow(dead_code)]
@@ -431,6 +554,27 @@ mod platform {
         fn LoadCursorW(instance: Hinstance, cursor_name: *const u16) -> *mut c_void;
         fn PostQuitMessage(exit_code: i32);
         fn SetProcessDPIAware() -> i32;
+        fn GetWindowLongW(hwnd: Hwnd, index: i32) -> i32;
+        fn SetWindowLongW(hwnd: Hwnd, index: i32, value: i32) -> i32;
+        fn GetWindowRect(hwnd: Hwnd, rect: *mut Rect) -> i32;
+        fn SetWindowPos(
+            hwnd: Hwnd,
+            insert_after: Hwnd,
+            x: i32,
+            y: i32,
+            width: i32,
+            height: i32,
+            flags: u32,
+        ) -> i32;
+        fn MonitorFromWindow(hwnd: Hwnd, flags: u32) -> Hwnd;
+        fn GetMonitorInfoW(monitor: Hwnd, info: *mut MonitorInfo) -> i32;
+        fn EnumDisplaySettingsW(
+            device_name: *const u16,
+            mode_num: u32,
+            dev_mode: *mut DevModeW,
+        ) -> i32;
+        fn SetForegroundWindow(hwnd: Hwnd) -> i32;
+        fn GetSystemMetrics(index: i32) -> i32;
     }
 
     #[link(name = "gdi32")]
@@ -472,6 +616,8 @@ mod platform {
             rop: u32,
         ) -> i32;
         fn SetStretchBltMode(hdc: Hdc, mode: i32) -> i32;
+        fn PatBlt(hdc: Hdc, x: i32, y: i32, width: i32, height: i32, rop: u32) -> i32;
+        fn SetBrushOrgEx(hdc: Hdc, x: i32, y: i32, previous: *mut Point) -> i32;
     }
 
     thread_local! {
@@ -479,6 +625,10 @@ mod platform {
         static CLOSED: Cell<bool> = const { Cell::new(false) };
         /// Último DIB presentado: (memdc, ancho, alto) para repintar en WM_PAINT.
         static LAST_FRAME: Cell<(isize, i32, i32)> = const { Cell::new((0, 0, 0)) };
+        /// Tamaño lógico del último framebuffer: base del mapeo del mouse.
+        static RENDER_SIZE: Cell<(usize, usize)> = const { Cell::new((0, 0)) };
+        /// F11/Alt+Enter pedido desde el wnd_proc (se aplica al hacer polling).
+        static DISPLAY_TOGGLE: Cell<bool> = const { Cell::new(false) };
     }
 
     fn push_event(event: InputEvent) {
@@ -496,6 +646,26 @@ mod platform {
             WM_MBUTTONDOWN | WM_MBUTTONUP => Some(MouseButton::Middle),
             _ => None,
         }
+    }
+
+    /// Traduce coordenadas de cliente a coordenadas del framebuffer lógico.
+    ///
+    /// El framebuffer puede estar escalado con barras: sin este mapeo el mouse
+    /// apuntaría a otro botón al maximizar o en pantalla completa.
+    fn map_mouse(hwnd: Hwnd, x: i32, y: i32) -> (i32, i32) {
+        let (render_w, render_h) = RENDER_SIZE.with(|size| size.get());
+        if render_w == 0 || render_h == 0 {
+            return (x, y);
+        }
+        let mut rect: Rect = unsafe { std::mem::zeroed() };
+        if unsafe { GetClientRect(hwnd, &mut rect) } == 0 {
+            return (x, y);
+        }
+        let client = (rect.width().max(0) as u32, rect.height().max(0) as u32);
+        if client.0 == 0 || client.1 == 0 {
+            return (x, y);
+        }
+        crate::scale::map_point(x, y, (render_w as u32, render_h as u32), client)
     }
 
     unsafe extern "system" fn wnd_proc(
@@ -523,8 +693,19 @@ mod platform {
                 DefWindowProcW(hwnd, msg, w_param, l_param)
             }
             WM_KEYDOWN => {
-                push_event(InputEvent::KeyDown(Key::from_vk(w_param as u32)));
-                0
+                // Bit 30 del lparam: la tecla ya estaba apretada (auto-repeat).
+                let repeat = (l_param & (1 << 30)) != 0;
+                if w_param as u32 == VK_F11 {
+                    // F11 alterna pantalla completa; la ventana lo aplica al
+                    // hacer polling (el wnd_proc no tiene estado propio).
+                    if !repeat {
+                        DISPLAY_TOGGLE.with(|toggle| toggle.set(true));
+                    }
+                    0
+                } else {
+                    push_event(InputEvent::KeyDown(Key::from_vk(w_param as u32)));
+                    0
+                }
             }
             WM_KEYUP => {
                 push_event(InputEvent::KeyUp(Key::from_vk(w_param as u32)));
@@ -532,8 +713,17 @@ mod platform {
             }
             // Las teclas de sistema se reenvían para conservar Alt+F4, F10, etc.
             WM_SYSKEYDOWN => {
-                push_event(InputEvent::KeyDown(Key::from_vk(w_param as u32)));
-                DefWindowProcW(hwnd, msg, w_param, l_param)
+                let repeat = (l_param & (1 << 30)) != 0;
+                // Alt+Enter (bit 29 del lparam = contexto Alt) alterna pantalla completa.
+                if w_param as u32 == VK_RETURN && (l_param & (1 << 29)) != 0 {
+                    if !repeat {
+                        DISPLAY_TOGGLE.with(|toggle| toggle.set(true));
+                    }
+                    0
+                } else {
+                    push_event(InputEvent::KeyDown(Key::from_vk(w_param as u32)));
+                    DefWindowProcW(hwnd, msg, w_param, l_param)
+                }
             }
             WM_SYSKEYUP => {
                 push_event(InputEvent::KeyUp(Key::from_vk(w_param as u32)));
@@ -541,11 +731,13 @@ mod platform {
             }
             WM_MOUSEMOVE => {
                 let (x, y) = mouse_position(l_param);
+                let (x, y) = map_mouse(hwnd, x, y);
                 push_event(InputEvent::MouseMove { x, y });
                 0
             }
             WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN => {
                 let (x, y) = mouse_position(l_param);
+                let (x, y) = map_mouse(hwnd, x, y);
                 if let Some(button) = mouse_button(msg) {
                     push_event(InputEvent::MouseDown { button, x, y });
                 }
@@ -553,6 +745,7 @@ mod platform {
             }
             WM_LBUTTONUP | WM_RBUTTONUP | WM_MBUTTONUP => {
                 let (x, y) = mouse_position(l_param);
+                let (x, y) = map_mouse(hwnd, x, y);
                 if let Some(button) = mouse_button(msg) {
                     push_event(InputEvent::MouseUp { button, x, y });
                 }
@@ -562,21 +755,39 @@ mod platform {
                 let mut paint: PaintStruct = std::mem::zeroed();
                 let hdc = BeginPaint(hwnd, &mut paint);
                 let (memdc, width, height) = LAST_FRAME.with(|frame| frame.get());
-                if memdc != 0 && width > 0 && height > 0 {
-                    let mut rect: Rect = std::mem::zeroed();
-                    GetClientRect(hwnd, &mut rect);
-                    let client_w = rect.right - rect.left;
-                    let client_h = rect.bottom - rect.top;
-                    if client_w == width && client_h == height {
-                        BitBlt(hdc, 0, 0, width, height, memdc as Hdc, 0, 0, SRCCOPY);
-                    } else if client_w > 0 && client_h > 0 {
-                        SetStretchBltMode(hdc, COLORONCOLOR);
+                let mut rect: Rect = std::mem::zeroed();
+                GetClientRect(hwnd, &mut rect);
+                let client_w = rect.width();
+                let client_h = rect.height();
+                if memdc != 0 && width > 0 && height > 0 && client_w > 0 && client_h > 0 {
+                    let fit = fit_rect(
+                        (width as u32, height as u32),
+                        (client_w as u32, client_h as u32),
+                    );
+                    // Fondo negro detrás de la imagen: las barras del letterbox.
+                    PatBlt(hdc, 0, 0, client_w, client_h, BLACKNESS);
+                    if fit.width as i32 == width && fit.height as i32 == height {
+                        BitBlt(
+                            hdc,
+                            fit.x,
+                            fit.y,
+                            fit.width as i32,
+                            fit.height as i32,
+                            memdc as Hdc,
+                            0,
+                            0,
+                            SRCCOPY,
+                        );
+                    } else {
+                        SetStretchBltMode(hdc, HALFTONE);
+                        let mut previous: Point = std::mem::zeroed();
+                        SetBrushOrgEx(hdc, 0, 0, &mut previous);
                         StretchBlt(
                             hdc,
-                            0,
-                            0,
-                            client_w,
-                            client_h,
+                            fit.x,
+                            fit.y,
+                            fit.width as i32,
+                            fit.height as i32,
                             memdc as Hdc,
                             0,
                             0,
@@ -658,11 +869,22 @@ mod platform {
         }
     }
 
+    /// Posición y estilos de la ventana antes de entrar a pantalla completa.
+    #[derive(Clone, Copy)]
+    struct WindowedPlacement {
+        style: u32,
+        ex_style: u32,
+        rect: Rect,
+    }
+
     /// Implementación de ventana para Windows.
     pub struct PlatformWindow {
         hwnd: Hwnd,
         dib: Option<Dib>,
         gpu: Option<crate::gpu::GpuPresenter>,
+        /// Datos para restaurar la ventana al salir de pantalla completa.
+        saved: Option<WindowedPlacement>,
+        fullscreen: bool,
     }
 
     impl PlatformWindow {
@@ -736,7 +958,13 @@ mod platform {
                 UpdateWindow(hwnd);
                 SetFocus(hwnd);
 
-                Ok(PlatformWindow { hwnd, dib: None, gpu: None })
+                Ok(PlatformWindow {
+                    hwnd,
+                    dib: None,
+                    gpu: None,
+                    saved: None,
+                    fullscreen: false,
+                })
             }
         }
 
@@ -752,7 +980,22 @@ mod platform {
                     DispatchMessageW(&msg);
                 }
             }
-            EVENTS.with(|queue| std::mem::take(&mut *queue.borrow_mut()))
+            // F11 / Alt+Enter capturados por el wnd_proc.
+            if DISPLAY_TOGGLE.with(|toggle| toggle.replace(false)) {
+                self.toggle_fullscreen();
+            }
+            let events = EVENTS.with(|queue| std::mem::take(&mut *queue.borrow_mut()));
+            // La surface de la GPU sigue el tamaño real del área de cliente.
+            if events
+                .iter()
+                .any(|event| matches!(event, InputEvent::Resize { .. }))
+            {
+                let (width, height) = self.size();
+                if let Some(gpu) = &mut self.gpu {
+                    gpu.resize_if_needed(width as u32, height as u32);
+                }
+            }
+            events
         }
 
         /// Handle nativo de la ventana.
@@ -780,7 +1023,153 @@ mod platform {
             self.gpu.is_some()
         }
 
+        /// Resoluciones que reporta el monitor principal.
+        pub fn available_resolutions(&self) -> Vec<(u32, u32)> {
+            let mut modes = Vec::new();
+            unsafe {
+                let mut index = 0u32;
+                loop {
+                    let mut mode = DevModeW::zeroed();
+                    mode.size = size_of::<DevModeW>() as u16;
+                    if EnumDisplaySettingsW(null(), index, &mut mode) == 0 {
+                        break;
+                    }
+                    if mode.pels_width > 0 && mode.pels_height > 0 {
+                        modes.push((mode.pels_width, mode.pels_height));
+                    }
+                    index += 1;
+                    // Tope defensivo: un driver roto no puede colgar el juego.
+                    if index > 512 {
+                        break;
+                    }
+                }
+            }
+            modes
+        }
+
+        /// Resolución actual del escritorio (monitor principal).
+        pub fn desktop_size(&self) -> (u32, u32) {
+            unsafe {
+                (
+                    GetSystemMetrics(SM_CXSCREEN).max(1) as u32,
+                    GetSystemMetrics(SM_CYSCREEN).max(1) as u32,
+                )
+            }
+        }
+
+        pub fn is_fullscreen(&self) -> bool {
+            self.fullscreen
+        }
+
+        /// Alterna pantalla completa y devuelve el estado nuevo.
+        pub fn toggle_fullscreen(&mut self) -> bool {
+            self.set_fullscreen(!self.fullscreen);
+            self.fullscreen
+        }
+
+        /// Entra o sale de pantalla completa sin bordes, cubriendo el monitor.
+        ///
+        /// En pantalla completa manda el tamaño del monitor: el framebuffer
+        /// lógico (la resolución elegida) se escala con aspecto preservado.
+        pub fn set_fullscreen(&mut self, fullscreen: bool) {
+            if self.hwnd.is_null() || fullscreen == self.fullscreen {
+                return;
+            }
+            unsafe {
+                if fullscreen {
+                    let mut rect: Rect = std::mem::zeroed();
+                    GetWindowRect(self.hwnd, &mut rect);
+                    let style = GetWindowLongW(self.hwnd, GWL_STYLE) as u32;
+                    let ex_style = GetWindowLongW(self.hwnd, GWL_EXSTYLE) as u32;
+                    self.saved = Some(WindowedPlacement {
+                        style,
+                        ex_style,
+                        rect,
+                    });
+
+                    let monitor = MonitorFromWindow(self.hwnd, MONITOR_DEFAULTTONEAREST);
+                    let mut info: MonitorInfo = std::mem::zeroed();
+                    info.cb_size = size_of::<MonitorInfo>() as u32;
+                    let (x, y, width, height) = if GetMonitorInfoW(monitor, &mut info) != 0 {
+                        (
+                            info.monitor.left,
+                            info.monitor.top,
+                            info.monitor.width(),
+                            info.monitor.height(),
+                        )
+                    } else {
+                        (rect.left, rect.top, rect.width(), rect.height())
+                    };
+                    // Sin bordes ni título: la ventana ocupa todo el monitor.
+                    SetWindowLongW(self.hwnd, GWL_STYLE, (WS_POPUP | WS_VISIBLE) as i32);
+                    SetWindowLongW(
+                        self.hwnd,
+                        GWL_EXSTYLE,
+                        (ex_style
+                            & !(WS_EX_WINDOWEDGE | WS_EX_CLIENTEDGE | WS_EX_DLGMODALFRAME))
+                            as i32,
+                    );
+                    SetWindowPos(
+                        self.hwnd,
+                        null_mut(),
+                        x,
+                        y,
+                        width,
+                        height,
+                        SWP_FRAMECHANGED | SWP_SHOWWINDOW | SWP_NOOWNERZORDER,
+                    );
+                    SetForegroundWindow(self.hwnd);
+                } else if let Some(saved) = self.saved.take() {
+                    SetWindowLongW(self.hwnd, GWL_STYLE, saved.style as i32);
+                    SetWindowLongW(self.hwnd, GWL_EXSTYLE, saved.ex_style as i32);
+                    SetWindowPos(
+                        self.hwnd,
+                        null_mut(),
+                        saved.rect.left,
+                        saved.rect.top,
+                        saved.rect.width(),
+                        saved.rect.height(),
+                        SWP_FRAMECHANGED | SWP_SHOWWINDOW | SWP_NOOWNERZORDER,
+                    );
+                }
+            }
+            self.fullscreen = fullscreen;
+        }
+
+        /// Redimensiona el área de cliente (resolución en modo ventana).
+        pub fn set_client_size(&mut self, width: u32, height: u32) {
+            if self.hwnd.is_null() || self.fullscreen {
+                return;
+            }
+            unsafe {
+                let style = GetWindowLongW(self.hwnd, GWL_STYLE) as u32;
+                let ex_style = GetWindowLongW(self.hwnd, GWL_EXSTYLE) as u32;
+                let mut rect = Rect {
+                    left: 0,
+                    top: 0,
+                    right: width.max(1) as i32,
+                    bottom: height.max(1) as i32,
+                };
+                AdjustWindowRectEx(&mut rect, style, 0, ex_style);
+                SetWindowPos(
+                    self.hwnd,
+                    null_mut(),
+                    0,
+                    0,
+                    rect.width(),
+                    rect.height(),
+                    SWP_NOMOVE | SWP_NOZORDER | SWP_NOOWNERZORDER,
+                );
+            }
+        }
+
+        /// Tamaño lógico del último framebuffer presentado.
+        pub fn render_size(&self) -> (usize, usize) {
+            RENDER_SIZE.with(|size| size.get())
+        }
+
         pub fn present(&mut self, fb: &Framebuffer) {
+            RENDER_SIZE.with(|size| size.set((fb.width(), fb.height())));
             if let Some(gpu) = &mut self.gpu {
                 if gpu.present(fb) {
                     return;
@@ -796,6 +1185,10 @@ mod platform {
             let Some(dib) = self.dib.as_mut() else {
                 return;
             };
+            let fit = fit_rect(
+                (dib.width as u32, dib.height as u32),
+                (client_w.max(1) as u32, client_h.max(1) as u32),
+            );
 
             unsafe {
                 // El formato del framebuffer (0x00RRGGBB) coincide con el layout
@@ -814,12 +1207,36 @@ mod platform {
                 let client_w = client_w as i32;
                 let client_h = client_h as i32;
                 if client_w > 0 && client_h > 0 {
-                    if client_w == dib.width && client_h == dib.height {
-                        BitBlt(hdc, 0, 0, client_w, client_h, dib.memdc, 0, 0, SRCCOPY);
+                    // Fondo negro detrás de la imagen: las barras del letterbox.
+                    PatBlt(hdc, 0, 0, client_w, client_h, BLACKNESS);
+                    if fit.width as i32 == dib.width && fit.height as i32 == dib.height {
+                        BitBlt(
+                            hdc,
+                            fit.x,
+                            fit.y,
+                            fit.width as i32,
+                            fit.height as i32,
+                            dib.memdc,
+                            0,
+                            0,
+                            SRCCOPY,
+                        );
                     } else {
-                        SetStretchBltMode(hdc, COLORONCOLOR);
+                        // HALFTONE: interpolación suave en vez de píxeles repetidos.
+                        SetStretchBltMode(hdc, HALFTONE);
+                        let mut previous: Point = std::mem::zeroed();
+                        SetBrushOrgEx(hdc, 0, 0, &mut previous);
                         StretchBlt(
-                            hdc, 0, 0, client_w, client_h, dib.memdc, 0, 0, dib.width, dib.height,
+                            hdc,
+                            fit.x,
+                            fit.y,
+                            fit.width as i32,
+                            fit.height as i32,
+                            dib.memdc,
+                            0,
+                            0,
+                            dib.width,
+                            dib.height,
                             SRCCOPY,
                         );
                     }
@@ -834,6 +1251,7 @@ mod platform {
             fb: &Framebuffer,
             vertices: &[crate::gpu::GpuVertex],
         ) {
+            RENDER_SIZE.with(|size| size.set((fb.width(), fb.height())));
             if let Some(gpu) = &mut self.gpu {
                 if gpu.present_scene(fb, vertices) {
                     return;
@@ -910,6 +1328,32 @@ mod platform {
             }
         }
     }
+
+    #[cfg(test)]
+    mod layout_tests {
+        use super::*;
+
+        // Las estructuras de FFI tienen que coincidir con el layout de Win32:
+        // un tamaño distinto haría que la API escriba fuera del buffer.
+        #[test]
+        fn ffi_structs_have_windows_layout() {
+            assert_eq!(size_of::<Rect>(), 16);
+            assert_eq!(size_of::<MonitorInfo>(), 40);
+            assert_eq!(size_of::<DevModeW>(), 220, "DEVMODEW mide 220 bytes");
+        }
+
+        // EnumDisplaySettings llena dmPelsWidth/dmPelsHeight en estos offsets;
+        // leerlos mal daría resoluciones basura en el menú de pantalla.
+        #[test]
+        fn dev_mode_pels_fields_sit_at_expected_offsets() {
+            let mode = DevModeW::zeroed();
+            let base = &mode as *const DevModeW as usize;
+            let width = &mode.pels_width as *const u32 as usize;
+            let height = &mode.pels_height as *const u32 as usize;
+            assert_eq!(width - base, 172, "dmPelsWidth");
+            assert_eq!(height - base, 176, "dmPelsHeight");
+        }
+    }
 }
 
 #[cfg(not(windows))]
@@ -963,6 +1407,31 @@ mod platform {
         pub fn size(&self) -> (usize, usize) {
             (0, 0)
         }
+
+        /// Sin framebuffer presentado no hay tamaño lógico.
+        pub fn render_size(&self) -> (usize, usize) {
+            (0, 0)
+        }
+
+        pub fn set_fullscreen(&mut self, _fullscreen: bool) {}
+
+        pub fn is_fullscreen(&self) -> bool {
+            false
+        }
+
+        pub fn toggle_fullscreen(&mut self) -> bool {
+            false
+        }
+
+        pub fn available_resolutions(&self) -> Vec<(u32, u32)> {
+            Vec::new()
+        }
+
+        pub fn desktop_size(&self) -> (u32, u32) {
+            (0, 0)
+        }
+
+        pub fn set_client_size(&mut self, _width: u32, _height: u32) {}
 
         pub fn set_title(&mut self, _title: &str) {}
 

@@ -193,8 +193,8 @@ impl GpuContext {
         );
         let source_view = source_texture.create_view(&wgpu::TextureViewDescriptor::default());
         let sampler = self.device.create_sampler(&wgpu::SamplerDescriptor {
-            mag_filter: wgpu::FilterMode::Nearest,
-            min_filter: wgpu::FilterMode::Nearest,
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
             ..Default::default()
         });
         let bind_group_layout = self.device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -544,8 +544,8 @@ impl GpuContext {
         );
         let source_view = source_texture.create_view(&wgpu::TextureViewDescriptor::default());
         let sampler = self.device.create_sampler(&wgpu::SamplerDescriptor {
-            mag_filter: wgpu::FilterMode::Nearest,
-            min_filter: wgpu::FilterMode::Nearest,
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
             ..Default::default()
         });
         let bind_group_layout = self.device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -625,6 +625,10 @@ impl GpuContext {
         let frame_view = frame
             .texture
             .create_view(&wgpu::TextureViewDescriptor::default());
+        let viewport = crate::scale::fit_rect(
+            (width, height),
+            (config.width.max(1), config.height.max(1)),
+        );
         let mut encoder = self
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("surface") });
@@ -645,6 +649,14 @@ impl GpuContext {
                 occlusion_query_set: None,
                 multiview_mask: None,
             });
+            pass.set_viewport(
+                viewport.x as f32,
+                viewport.y as f32,
+                viewport.width as f32,
+                viewport.height as f32,
+                0.0,
+                1.0,
+            );
             pass.set_pipeline(&pipeline);
             pass.set_bind_group(0, &bind_group, &[]);
             pass.draw(0..6, 0..1);
@@ -707,8 +719,11 @@ impl GpuPresenter {
                     ],
                 });
         let sampler = context.device.create_sampler(&wgpu::SamplerDescriptor {
-            mag_filter: wgpu::FilterMode::Nearest,
-            min_filter: wgpu::FilterMode::Nearest,
+            label: Some("presenter-sampler"),
+            // Filtrado lineal: al escalar la imagen se ve suave, no pixelada.
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            mipmap_filter: wgpu::MipmapFilterMode::Nearest,
             ..Default::default()
         });
         let pipeline_layout =
@@ -821,6 +836,19 @@ impl GpuPresenter {
         self.surface.configure(&self.context.device, &self.config);
     }
 
+    /// Reconfigura solo si el tamaño cambió: `WM_SIZE` llega en ráfaga
+    /// mientras se arrastra el borde de la ventana.
+    pub fn resize_if_needed(&mut self, width: u32, height: u32) {
+        if surface_needs_resize((self.config.width, self.config.height), (width, height)) {
+            self.resize(width, height);
+        }
+    }
+
+    /// Tamaño actual de la surface (área de cliente).
+    pub fn surface_size(&self) -> (u32, u32) {
+        (self.config.width, self.config.height)
+    }
+
     /// Nombre del adaptador GPU en uso.
     pub fn adapter_name(&self) -> &str {
         self.context.adapter_name()
@@ -906,6 +934,10 @@ impl GpuPresenter {
                 depth_or_array_layers: 1,
             },
         );
+        let viewport = crate::scale::fit_rect(
+            (width, height),
+            (self.config.width.max(1), self.config.height.max(1)),
+        );
         let frame = match self.surface.get_current_texture() {
             wgpu::CurrentSurfaceTexture::Success(frame)
             | wgpu::CurrentSurfaceTexture::Suboptimal(frame) => frame,
@@ -937,6 +969,16 @@ impl GpuPresenter {
                 occlusion_query_set: None,
                 multiview_mask: None,
             });
+            // La imagen ocupa solo el rectángulo con aspecto preservado: el
+            // resto de la surface queda negro (letterbox/pillarbox).
+            pass.set_viewport(
+                viewport.x as f32,
+                viewport.y as f32,
+                viewport.width as f32,
+                viewport.height as f32,
+                0.0,
+                1.0,
+            );
             pass.set_pipeline(&self.pipeline);
             pass.set_bind_group(0, bind_group, &[]);
             pass.draw(0..6, 0..1);
@@ -1056,6 +1098,10 @@ impl GpuPresenter {
                 depth_or_array_layers: 1,
             },
         );
+        let viewport = crate::scale::fit_rect(
+            (width, height),
+            (self.config.width.max(1), self.config.height.max(1)),
+        );
         let frame = match self.surface.get_current_texture() {
             wgpu::CurrentSurfaceTexture::Success(frame)
             | wgpu::CurrentSurfaceTexture::Suboptimal(frame) => frame,
@@ -1088,6 +1134,14 @@ impl GpuPresenter {
                 occlusion_query_set: None,
                 multiview_mask: None,
             });
+            pass.set_viewport(
+                viewport.x as f32,
+                viewport.y as f32,
+                viewport.width as f32,
+                viewport.height as f32,
+                0.0,
+                1.0,
+            );
             pass.set_pipeline(&self.pipeline);
             pass.set_bind_group(0, hud_bind_group, &[]);
             pass.draw(0..6, 0..1);
@@ -1117,6 +1171,16 @@ impl GpuPresenter {
                 occlusion_query_set: None,
                 multiview_mask: None,
             });
+            // Mismo rectángulo que el HUD: las mallas se proyectan sobre el
+            // framebuffer lógico y quedan alineadas con la escena 2D.
+            pass.set_viewport(
+                viewport.x as f32,
+                viewport.y as f32,
+                viewport.width as f32,
+                viewport.height as f32,
+                0.0,
+                1.0,
+            );
             pass.set_pipeline(&self.mesh_pipeline);
             pass.set_vertex_buffer(0, vertex_buffer.slice(..));
             pass.draw(0..vertices.len() as u32, 0..1);
@@ -1128,6 +1192,14 @@ impl GpuPresenter {
 }
 
 
+/// `true` si la surface necesita reconfigurarse para el tamaño pedido.
+///
+/// Un tamaño cero (ventana minimizada) nunca reconfigura: la surface quedaría
+/// inválida y el siguiente cuadro visible volvería a fallar.
+fn surface_needs_resize(current: (u32, u32), requested: (u32, u32)) -> bool {
+    requested.0 > 0 && requested.1 > 0 && current != requested
+}
+
 #[cfg(test)]
 mod surface_tests {
     use super::*;
@@ -1136,6 +1208,15 @@ mod surface_tests {
     fn gpu_presenter_rejects_invalid_hwnd() {
         // Sin ventana válida no debe colgar ni romper: devuelve None y el juego cae a software.
         assert!(GpuPresenter::new(0, 640, 480).is_none());
+    }
+
+    #[test]
+    fn surface_reconfigures_only_on_real_size_changes() {
+        assert!(surface_needs_resize((1280, 720), (1920, 1080)));
+        assert!(!surface_needs_resize((1920, 1080), (1920, 1080)));
+        // Un tamaño 0 (ventana minimizada) no reconfigura.
+        assert!(!surface_needs_resize((1280, 720), (0, 0)));
+        assert!(!surface_needs_resize((1280, 720), (1280, 0)));
     }
 }
 

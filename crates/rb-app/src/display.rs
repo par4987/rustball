@@ -1,0 +1,335 @@
+//! Configuración de pantalla de la ventana: modo, resolución y menú en juego.
+//!
+//! El modelo del juego (`rb_data::GameSettings`) ya tiene los campos de
+//! pantalla, pero la elección de modo necesita datos que solo la ventana
+//! conoce (resoluciones del monitor). Para no mezclar eso con el guardado del
+//! mundo, la elección se persiste aparte en `saves/display.json`:
+//!
+//! - `F11` o `Alt+Enter` alternan pantalla completa al instante (lo maneja la
+//!   ventana, así funciona en cualquier pantalla del juego).
+//! - `F10` abre el menú de pantalla con las resoluciones del monitor, las
+//!   típicas (720p, 900p, 1080p...) y la nativa.
+//!
+//! La resolución elegida es la resolución lógica de render: el framebuffer se
+//! dibuja a ese tamaño y la ventana lo escala con aspecto preservado.
+
+use std::path::{Path, PathBuf};
+
+use rb_core::json::{self, Json};
+use rb_data::GameSettings;
+use rb_render::{
+    is_valid_resolution, resolution_label, resolution_options, Window,
+};
+
+/// Nombre del archivo de configuración de pantalla dentro de `saves/`.
+pub const DISPLAY_FILE: &str = "display.json";
+
+/// Modo y resolución elegidos para la ventana.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DisplayConfig {
+    pub fullscreen: bool,
+    pub width: u32,
+    pub height: u32,
+}
+
+impl Default for DisplayConfig {
+    fn default() -> Self {
+        // El juego está pensado para jugarse a pantalla completa: en la
+        // primera ejecución arranca así, con 720p como resolución de render
+        // segura. F11 lo devuelve a ventana.
+        Self {
+            fullscreen: true,
+            width: 1280,
+            height: 720,
+        }
+    }
+}
+
+impl DisplayConfig {
+    /// Ruta del archivo de configuración dentro del directorio de guardado.
+    pub fn path(dir: &Path) -> PathBuf {
+        dir.join(DISPLAY_FILE)
+    }
+
+    /// Lee la configuración guardada; `None` si no existe o está rota.
+    pub fn load(dir: &Path) -> Option<Self> {
+        let text = std::fs::read_to_string(Self::path(dir)).ok()?;
+        let json = json::parse(&text).ok()?;
+        Self::from_json(&json)
+    }
+
+    /// Persiste la configuración (crea el directorio si hace falta).
+    pub fn save(&self, dir: &Path) -> std::io::Result<()> {
+        std::fs::create_dir_all(dir)?;
+        std::fs::write(Self::path(dir), self.to_json().to_string_pretty())
+    }
+
+    pub fn to_json(&self) -> Json {
+        Json::Obj(vec![
+            ("fullscreen".into(), Json::Bool(self.fullscreen)),
+            ("width".into(), Json::Num(self.width as f64)),
+            ("height".into(), Json::Num(self.height as f64)),
+        ])
+    }
+
+    pub fn from_json(json: &Json) -> Option<Self> {
+        let fullscreen = json.get("fullscreen")?.as_bool()?;
+        let width = json.get("width")?.as_f64()? as u32;
+        let height = json.get("height")?.as_f64()? as u32;
+        if !is_valid_resolution(width, height) {
+            return None;
+        }
+        Some(Self {
+            fullscreen,
+            width,
+            height,
+        })
+    }
+
+    /// Configuración inicial a partir de los ajustes del mundo, respetando el
+    /// tamaño de ventana que ya usaba el juego.
+    pub fn from_settings(settings: &GameSettings) -> Self {
+        Self {
+            fullscreen: settings.fullscreen,
+            width: settings.resolution_width.clamp(640, 3840),
+            height: settings.resolution_height.clamp(360, 2160),
+        }
+    }
+
+    /// Aplica el modo y la resolución a la ventana abierta.
+    pub fn apply(&self, window: &mut Window) {
+        if self.fullscreen {
+            window.set_fullscreen(true);
+        } else {
+            window.set_fullscreen(false);
+            window.set_client_size(self.width, self.height);
+        }
+    }
+
+    /// Etiqueta para el HUD: `1280x720 · ventana` o `... · pantalla completa`.
+    pub fn label(&self, native: (u32, u32)) -> String {
+        format!(
+            "{} · {}",
+            resolution_label((self.width, self.height), native),
+            if self.fullscreen {
+                "pantalla completa"
+            } else {
+                "ventana"
+            }
+        )
+    }
+}
+
+/// Entrada del menú de pantalla.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DisplayOption {
+    /// Alterna ventana / pantalla completa.
+    Fullscreen,
+    /// Resolución lógica de render.
+    Resolution(u32, u32),
+}
+
+/// Menú de pantalla: lista de opciones y cursor.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DisplayMenu {
+    pub options: Vec<DisplayOption>,
+    pub cursor: usize,
+    pub native: (u32, u32),
+}
+
+impl DisplayMenu {
+    /// Arma el menú con las resoluciones del monitor y la configuración actual.
+    pub fn new(config: &DisplayConfig, monitor: &[(u32, u32)], native: (u32, u32)) -> Self {
+        let mut options = vec![DisplayOption::Fullscreen];
+        options.extend(
+            resolution_options(monitor, native)
+                .into_iter()
+                .map(|(width, height)| DisplayOption::Resolution(width, height)),
+        );
+        let cursor = options
+            .iter()
+            .position(|option| *option == DisplayOption::Resolution(config.width, config.height))
+            .unwrap_or(0);
+        Self {
+            options,
+            cursor,
+            native,
+        }
+    }
+
+    pub fn current(&self) -> Option<DisplayOption> {
+        self.options.get(self.cursor).copied()
+    }
+
+    /// Texto de una opción; la resolución activa se marca con `*`.
+    pub fn label(&self, index: usize, config: &DisplayConfig) -> String {
+        match self.options.get(index) {
+            Some(DisplayOption::Fullscreen) => format!(
+                "Pantalla completa: {}",
+                if config.fullscreen { "sí" } else { "no" }
+            ),
+            Some(DisplayOption::Resolution(width, height)) => {
+                let active = *width == config.width && *height == config.height;
+                format!(
+                    "{}{}",
+                    if active { "* " } else { "  " },
+                    resolution_label((*width, *height), self.native)
+                )
+            }
+            None => String::new(),
+        }
+    }
+
+    /// Mueve el cursor con vuelta.
+    pub fn step(&mut self, direction: isize) {
+        if self.options.is_empty() {
+            return;
+        }
+        let len = self.options.len() as isize;
+        self.cursor = (self.cursor as isize + direction).rem_euclid(len) as usize;
+    }
+
+    /// Aplica la opción del cursor sobre `config` y devuelve si cambió algo.
+    ///
+    /// Elegir una resolución también deja la pantalla completa activa: es el
+    /// uso normal del juego (PES se juega a pantalla completa).
+    pub fn activate(&mut self, config: &mut DisplayConfig) -> bool {
+        let before = *config;
+        match self.current() {
+            Some(DisplayOption::Fullscreen) => config.fullscreen = !config.fullscreen,
+            Some(DisplayOption::Resolution(width, height)) => {
+                config.width = width;
+                config.height = height;
+                config.fullscreen = true;
+            }
+            None => {}
+        }
+        *config != before
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "rustball_display_test_{name}_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        dir
+    }
+
+    #[test]
+    fn default_is_fullscreen_720p() {
+        let config = DisplayConfig::default();
+        assert!(config.fullscreen);
+        assert_eq!((config.width, config.height), (1280, 720));
+    }
+
+    #[test]
+    fn json_roundtrip_and_persistence() {
+        let config = DisplayConfig {
+            fullscreen: false,
+            width: 1920,
+            height: 1080,
+        };
+        assert_eq!(DisplayConfig::from_json(&config.to_json()), Some(config));
+
+        let dir = temp_dir("roundtrip");
+        assert_eq!(DisplayConfig::load(&dir), None);
+        config.save(&dir).unwrap();
+        assert_eq!(DisplayConfig::load(&dir), Some(config));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rejects_invalid_saved_resolutions() {
+        let json = Json::Obj(vec![
+            ("fullscreen".into(), Json::Bool(true)),
+            ("width".into(), Json::Num(10.0)),
+            ("height".into(), Json::Num(10.0)),
+        ]);
+        assert_eq!(DisplayConfig::from_json(&json), None);
+        // Faltan campos: también se descarta.
+        assert_eq!(DisplayConfig::from_json(&Json::obj()), None);
+    }
+
+    #[test]
+    fn from_settings_uses_world_values() {
+        let mut settings = GameSettings::default();
+        settings.fullscreen = true;
+        settings.resolution_width = 1600;
+        settings.resolution_height = 900;
+        let config = DisplayConfig::from_settings(&settings);
+        assert_eq!(
+            config,
+            DisplayConfig {
+                fullscreen: true,
+                width: 1600,
+                height: 900
+            }
+        );
+    }
+
+    #[test]
+    fn menu_lists_fullscreen_then_resolutions_with_current_marked() {
+        let config = DisplayConfig {
+            fullscreen: true,
+            width: 1280,
+            height: 720,
+        };
+        let menu = DisplayMenu::new(&config, &[(1920, 1080), (1280, 720)], (1920, 1080));
+        assert_eq!(menu.options[0], DisplayOption::Fullscreen);
+        assert_eq!(menu.current(), Some(DisplayOption::Resolution(1280, 720)));
+        assert_eq!(
+            menu.label(menu.cursor, &config),
+            "* 1280x720 (HD)"
+        );
+        let native_index = menu
+            .options
+            .iter()
+            .position(|option| *option == DisplayOption::Resolution(1920, 1080))
+            .unwrap();
+        assert_eq!(
+            menu.label(native_index, &config),
+            "  1920x1080 (nativa)"
+        );
+    }
+
+    #[test]
+    fn menu_activate_toggles_fullscreen_and_picks_resolution() {
+        let mut config = DisplayConfig {
+            fullscreen: true,
+            width: 1280,
+            height: 720,
+        };
+        let mut menu = DisplayMenu::new(&config, &[(1920, 1080)], (1920, 1080));
+        menu.cursor = 0;
+        assert!(menu.activate(&mut config));
+        assert!(!config.fullscreen);
+
+        let index = menu
+            .options
+            .iter()
+            .position(|option| *option == DisplayOption::Resolution(1920, 1080))
+            .unwrap();
+        menu.cursor = index;
+        assert!(menu.activate(&mut config));
+        assert_eq!((config.width, config.height), (1920, 1080));
+        assert!(config.fullscreen, "elegir resolución vuelve a pantalla completa");
+        assert!(!menu.activate(&mut config), "repetir la misma opción no cambia nada");
+    }
+
+    #[test]
+    fn menu_step_wraps() {
+        let config = DisplayConfig::default();
+        let mut menu = DisplayMenu::new(&config, &[(1920, 1080)], (1920, 1080));
+        menu.cursor = 0;
+        menu.step(-1);
+        assert_eq!(menu.cursor, menu.options.len() - 1);
+        menu.step(1);
+        assert_eq!(menu.cursor, 0);
+    }
+}

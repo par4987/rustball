@@ -17,6 +17,7 @@
 
 pub mod color;
 pub mod crest;
+pub mod display;
 pub mod framebuffer;
 pub mod gpu;
 pub mod raster3d;
@@ -28,6 +29,7 @@ pub mod gamepad;
 pub mod pitch;
 pub mod post;
 pub mod presentation;
+pub mod scale;
 mod sprite;
 pub mod stadium;
 pub mod text;
@@ -37,12 +39,14 @@ pub mod window;
 
 pub use color::*;
 pub use crest::*;
+pub use display::*;
 pub use framebuffer::*;
 pub use fx::*;
 pub use gamepad::*;
 pub use pitch::*;
 pub use post::*;
 pub use presentation::*;
+pub use scale::*;
 pub use stadium::*;
 pub use text::*;
 pub use ui::*;

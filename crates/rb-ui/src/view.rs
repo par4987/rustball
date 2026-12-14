@@ -111,7 +111,7 @@ pub fn build(state: &AppState) -> ScreenView {
             "escribí el valor y enter · vacío = cancelar".to_string()
         }
     } else if picker_screen {
-        "w/s navegar · enter elegir · b volver · «Buscar» filtra · «Orden» cambia el criterio"
+        "w/s navegar · enter entra al país / elige · b vuelve un nivel · «Buscar» filtra · «Orden» ordena"
             .to_string()
     } else {
         "w/s mover · enter elegir · número atajo · b volver · h inicio · q salir".to_string()
@@ -135,6 +135,11 @@ fn breadcrumb(state: &AppState) -> String {
         .map(|screen| screen.title().to_string())
         .collect();
     parts.push(state.screen.title().to_string());
+    // La rama del selector jerárquico (país › división) se suma al camino.
+    let picker = state.picker_breadcrumb();
+    if !picker.is_empty() {
+        parts.push(picker);
+    }
     if parts.len() <= 1 {
         String::new()
     } else {
@@ -659,9 +664,14 @@ fn picker_lines(state: &AppState) -> Vec<String> {
         state.pick_target.label().to_string(),
         format!("{count} · {}", state.picker.summary()),
         "Buscá por nombre, ciudad, país o liga: no distingue mayúsculas ni acentos.".into(),
-        "Agrupados por país y división; las selecciones nacionales van aparte.".into(),
+        "Elegí país, después división y por último equipo; las selecciones nacionales van aparte."
+            .into(),
     ];
-    if shown == 0 {
+    let branch = state.picker_breadcrumb();
+    if !branch.is_empty() {
+        lines.push(format!("Rama: {branch}"));
+    }
+    if shown == 0 && state.picker.is_active() {
         lines.push("⚠ Sin resultados. Limpiá la búsqueda o probá con otro texto.".into());
     }
     lines.push(

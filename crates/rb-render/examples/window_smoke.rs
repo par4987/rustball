@@ -40,9 +40,9 @@ fn main() -> std::io::Result<()> {
         for event in window.poll_events() {
             match event {
                 InputEvent::Close | InputEvent::KeyDown(Key::Escape) => window.close(),
-                InputEvent::Resize { width, height } => {
-                    fb.resize(width.max(1), height.max(1));
-                }
+                // El framebuffer mantiene su tamaño lógico: la ventana lo
+                // escala con aspecto preservado (F11 alterna pantalla completa).
+                InputEvent::Resize { .. } => {}
                 _ => {}
             }
         }

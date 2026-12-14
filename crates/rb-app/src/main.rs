@@ -3,6 +3,7 @@
 mod cli;
 mod console;
 mod controls;
+mod display;
 mod hud_rules;
 mod player_anim;
 mod player_model;

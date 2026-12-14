@@ -33,6 +33,7 @@ use rb_ui::{
 use crate::controls::{
     ActionSet, ControlAction, ControlProfile, KeyContext, MoveAxes, PadState, TapTracker,
 };
+use crate::display::{DisplayConfig, DisplayMenu};
 use crate::hud_rules::{
     added_time_banner, clock_added_time, draw_event_banner, draw_event_feed,
     goal_disallowed_reason_label, FEED_LIFETIME, FEED_LINES,
@@ -52,15 +53,21 @@ struct LaunchOptions {
 pub fn run(world: World, max_frames: Option<u32>) -> io::Result<()> {
     let sound_enabled = world.settings.sound_enabled;
     let music_enabled = world.settings.music_enabled;
-    let (window_width, window_height) = window_size(&world.settings);
-    let mut window = Window::open(window_width, window_height, "Rustball · Modo offline")?;
+    let mut state = AppState::new(world);
+    state.lineups = rb_ui::LineupBook::load(&state.save_dir);
+    // Modo y resolución de pantalla: archivo propio de la app. Sin archivo
+    // arranca a pantalla completa en 720p (el juego está pensado para jugarse
+    // así; F11 lo devuelve a ventana).
+    let mut display = DisplayConfig::load(&state.save_dir).unwrap_or_default();
+    let mut window = Window::open(display.width, display.height, "Rustball · Modo offline")?;
     // RUSTBALL_NO_GPU=1 fuerza el camino por software (para comparar rendimiento).
     if std::env::var("RUSTBALL_NO_GPU").ok().as_deref() != Some("1") {
         window.enable_gpu();
     }
-    let mut fb = Framebuffer::new(window_width as usize, window_height as usize);
-    let mut state = AppState::new(world);
-    state.lineups = rb_ui::LineupBook::load(&state.save_dir);
+    display.apply(&mut window);
+    // El framebuffer lógico es la resolución elegida: la ventana lo escala con
+    // aspecto preservado al maximizar o entrar a pantalla completa.
+    let mut fb = Framebuffer::new(display.width as usize, display.height as usize);
     let theme = menu_theme();
     let mut prompt_buffer = String::new();
     let mut shift = false;
@@ -68,6 +75,10 @@ pub fn run(world: World, max_frames: Option<u32>) -> io::Result<()> {
     let mut launch = LaunchOptions::default();
     let mut pad_buttons = [GamepadButtons::NONE; 2];
     let mut menu_hits: Vec<MenuHit> = Vec::new();
+    let mut display_overlay: Option<DisplayOverlay> = None;
+    // Los Ajustes del mundo también traen campos de pantalla: se aplican en
+    // vivo solo cuando el usuario los cambia (no en el arranque).
+    let mut last_settings_display = settings_display_key(&state.world.settings);
     let mut audio = AudioEngine::default();
     audio.set_muted(max_frames.is_some() || !sound_enabled);
     if music_enabled {
@@ -124,12 +135,55 @@ pub fn run(world: World, max_frames: Option<u32>) -> io::Result<()> {
         if max_frames.map(|max| frames > max).unwrap_or(false) {
             break;
         }
+        let mut overlay_apply = false;
         for event in window.poll_events() {
+            // El menú de pantalla (F10) se come los eventos mientras está abierto.
+            if let Some(overlay) = &mut display_overlay {
+                match event {
+                    InputEvent::Close => window.close(),
+                    InputEvent::KeyDown(Key::Up) | InputEvent::KeyDown(Key::W) => {
+                        overlay.menu.step(-1)
+                    }
+                    InputEvent::KeyDown(Key::Down) | InputEvent::KeyDown(Key::S) => {
+                        overlay.menu.step(1)
+                    }
+                    InputEvent::KeyDown(Key::Enter) | InputEvent::KeyDown(Key::Space) => {
+                        overlay_apply = true
+                    }
+                    InputEvent::KeyDown(Key::Escape)
+                    | InputEvent::KeyDown(Key::F10)
+                    | InputEvent::KeyDown(Key::Backspace) => display_overlay = None,
+                    InputEvent::MouseMove { x, y } => {
+                        if let Some(index) = overlay_hit_test(&overlay.hits, x, y) {
+                            overlay.menu.cursor = index;
+                        }
+                    }
+                    InputEvent::MouseDown {
+                        button: rb_render::MouseButton::Left,
+                        x,
+                        y,
+                    } => {
+                        if let Some(index) = overlay_hit_test(&overlay.hits, x, y) {
+                            overlay.menu.cursor = index;
+                            overlay_apply = true;
+                        }
+                    }
+                    _ => {}
+                }
+                continue;
+            }
             match event {
                 InputEvent::Close => window.close(),
-                InputEvent::Resize { width, height } => fb.resize(width, height),
+                // La ventana escala la imagen: el framebuffer lógico no cambia
+                // de tamaño al maximizar ni al entrar a pantalla completa.
+                InputEvent::Resize { .. } => {}
                 InputEvent::KeyDown(Key::Shift) => shift = true,
                 InputEvent::KeyUp(Key::Shift) => shift = false,
+                // F10: menú de pantalla (modo y resolución). F11/Alt+Enter los
+                // maneja la ventana para que funcionen en cualquier pantalla.
+                InputEvent::KeyDown(Key::F10) => {
+                    display_overlay = Some(DisplayOverlay::open(&display, &window));
+                }
                 InputEvent::MouseMove { x, y } => {
                     if state.pending_prompt.is_none() {
                         if let Some(index) = menu_hit_test(&menu_hits, x, y) {
@@ -221,28 +275,68 @@ pub fn run(world: World, max_frames: Option<u32>) -> io::Result<()> {
             };
             pad_buttons[0] = buttons;
             if let Some(key) = edge {
-                let cursor_before = state.cursor;
-                handle_key(
-                    &mut state,
-                    key,
-                    false,
-                    &mut prompt_buffer,
-                    &mut window,
-                    &mut fb,
-                    &theme,
-                    &mut audio,
-                    &mut launch,
-                )?;
-                if state.cursor != cursor_before {
-                    audio.play(Sound::UiMove);
+                if let Some(overlay) = &mut display_overlay {
+                    match key {
+                        Key::Up => overlay.menu.step(-1),
+                        Key::Down => overlay.menu.step(1),
+                        Key::Enter => overlay_apply = true,
+                        Key::Escape => display_overlay = None,
+                        _ => {}
+                    }
+                } else {
+                    let cursor_before = state.cursor;
+                    handle_key(
+                        &mut state,
+                        key,
+                        false,
+                        &mut prompt_buffer,
+                        &mut window,
+                        &mut fb,
+                        &theme,
+                        &mut audio,
+                        &mut launch,
+                    )?;
+                    if state.cursor != cursor_before {
+                        audio.play(Sound::UiMove);
+                    }
+                    if music_enabled {
+                        audio.start_menu_music();
+                    }
                 }
-                if music_enabled {
-                    audio.start_menu_music();
-                }
+            }
+        }
+        if overlay_apply {
+            apply_display_overlay(
+                &mut display_overlay,
+                &mut display,
+                &mut window,
+                &mut fb,
+                &state.save_dir,
+            );
+        }
+        // F11/Alt+Enter cambian el modo dentro de la ventana: se persiste.
+        if window.is_fullscreen() != display.fullscreen {
+            display.fullscreen = window.is_fullscreen();
+            let _ = display.save(&state.save_dir);
+        }
+        // Editar pantalla desde los Ajustes del juego se aplica en vivo.
+        let settings_display = settings_display_key(&state.world.settings);
+        if settings_display != last_settings_display {
+            last_settings_display = settings_display;
+            let next = DisplayConfig::from_settings(&state.world.settings);
+            if next != display {
+                display = next;
+                fb.resize(display.width as usize, display.height as usize);
+                display.apply(&mut window);
+                let _ = display.save(&state.save_dir);
             }
         }
         audio.update();
         menu_hits = render_screen(&mut fb, &state, &theme, &prompt_buffer, launch);
+        if let Some(overlay) = &mut display_overlay {
+            let hits = draw_display_overlay(&mut fb, &theme, &overlay.menu, &display);
+            overlay.hits = hits;
+        }
         window.present(&fb);
         std::thread::sleep(Duration::from_millis(16));
     }
@@ -514,6 +608,29 @@ pub fn snapshot(world: World, dir: &str) -> io::Result<()> {
     let _ = render_screen(&mut fb, &state, &theme, "", LaunchOptions::default());
     write_bmp(&fb, &format!("{dir}/menu.bmp"))?;
 
+    // Menú de pantalla (F10): modo y resoluciones típicas del monitor.
+    let display = DisplayConfig {
+        fullscreen: true,
+        width: 1280,
+        height: 720,
+    };
+    let native = (1920, 1080);
+    let display_menu = DisplayMenu::new(
+        &display,
+        &[(1920, 1080), (1600, 900), (1366, 768), (1280, 720)],
+        native,
+    );
+    let _ = draw_display_overlay(&mut fb, &theme, &display_menu, &display);
+    write_bmp(&fb, &format!("{dir}/display_menu.bmp"))?;
+    // El mismo cuadro 16:9 escalado a una ventana 4:3 (letterbox) y a 1080p
+    // (sin barras): el aspecto se preserva y las barras quedan negras.
+    let mut letterbox = Framebuffer::new(1024, 768);
+    rb_render::scale_into(&mut letterbox, &fb);
+    write_bmp(&letterbox, &format!("{dir}/display_letterbox.bmp"))?;
+    let mut fullscreen = Framebuffer::new(1920, 1080);
+    rb_render::scale_into(&mut fullscreen, &fb);
+    write_bmp(&fullscreen, &format!("{dir}/display_fullscreen.bmp"))?;
+
     // Pantalla de amistoso (pre-partido estilo PES).
     state.navigate(Screen::FriendlySetup);
     let _ = render_screen(&mut fb, &state, &theme, "", LaunchOptions::default());
@@ -526,19 +643,49 @@ pub fn snapshot(world: World, dir: &str) -> io::Result<()> {
     write_bmp(&fb, &format!("{dir}/team_select.bmp"))?;
     state.back();
 
-    // Selector de equipos y editor de alineación.
+    // Selector de equipos jerárquico (país -> división -> equipo).
     let ids: Vec<TeamId> = world.teams.keys().copied().collect();
-    let rows = team_pick_rows(&world, &ids);
-    let cursor = rows.iter().position(|row| !row.is_heading()).unwrap_or(0);
+    let mut path = rb_ui::TeamPickerPath::new();
+    let rows = team_pick_rows(&world, &ids, &path);
     let _ = render_team_picker(
         &mut fb,
         &world,
         &rows,
-        cursor,
+        0,
         "Elegí tu equipo",
         &theme,
     );
-    write_bmp(&fb, &format!("{dir}/team_picker.bmp"))?;
+    write_bmp(&fb, &format!("{dir}/team_picker_country.bmp"))?;
+    let first = rows.first().cloned();
+    if let Some(TeamPickRow::Country { scope, .. }) = first {
+        path.enter_scope(scope);
+        let rows = team_pick_rows(&world, &ids, &path);
+        let subtitle = format!("Elegí tu equipo › {}", path.breadcrumb());
+        let _ = render_team_picker(
+            &mut fb,
+            &world,
+            &rows,
+            0,
+            &subtitle,
+            &theme,
+        );
+        write_bmp(&fb, &format!("{dir}/team_picker_division.bmp"))?;
+        let first = rows.first().cloned();
+        if let Some(TeamPickRow::Division { name, .. }) = first {
+            path.enter_division(name);
+            let rows = team_pick_rows(&world, &ids, &path);
+            let subtitle = format!("Elegí tu equipo › {}", path.breadcrumb());
+            let _ = render_team_picker(
+                &mut fb,
+                &world,
+                &rows,
+                0,
+                &subtitle,
+                &theme,
+            );
+            write_bmp(&fb, &format!("{dir}/team_picker_team.bmp"))?;
+        }
+    }
     if let Some(team) = ids.first().copied() {
         let formation = rb_ui::formation_of(&world, team);
         let lineup = rb_ui::Lineup::auto(&world, team, &formation);
@@ -2147,6 +2294,145 @@ fn menu_hit_test(hits: &[MenuHit], x: i32, y: i32) -> Option<usize> {
 }
 
 // ---------------------------------------------------------------------------
+// Menú de pantalla (F10): modo y resolución
+// ---------------------------------------------------------------------------
+
+/// Overlay del menú de pantalla con las zonas clickeables del último cuadro.
+#[derive(Debug, Clone)]
+struct DisplayOverlay {
+    menu: DisplayMenu,
+    hits: Vec<MenuHit>,
+}
+
+impl DisplayOverlay {
+    /// Abre el menú con las resoluciones que reporta el monitor y la nativa.
+    fn open(display: &DisplayConfig, window: &Window) -> DisplayOverlay {
+        let native = window.desktop_size();
+        let monitor = window.available_resolutions();
+        DisplayOverlay {
+            menu: DisplayMenu::new(display, &monitor, native),
+            hits: Vec::new(),
+        }
+    }
+}
+
+/// Índice de la opción del overlay bajo el puntero.
+fn overlay_hit_test(hits: &[MenuHit], x: i32, y: i32) -> Option<usize> {
+    menu_hit_test(hits, x, y)
+}
+
+/// Aplica la opción elegida: cambia el tamaño lógico del framebuffer y/o el
+/// modo de pantalla, y persiste la elección.
+fn apply_display_overlay(
+    overlay: &mut Option<DisplayOverlay>,
+    display: &mut DisplayConfig,
+    window: &mut Window,
+    fb: &mut Framebuffer,
+    save_dir: &std::path::Path,
+) {
+    let Some(overlay) = overlay.as_mut() else {
+        return;
+    };
+    if !overlay.menu.activate(display) {
+        return;
+    }
+    if fb.width() != display.width as usize || fb.height() != display.height as usize {
+        fb.resize(display.width as usize, display.height as usize);
+    }
+    display.apply(window);
+    let _ = display.save(save_dir);
+}
+
+/// Dibuja el menú de pantalla encima del cuadro actual y devuelve sus zonas.
+fn draw_display_overlay(
+    fb: &mut Framebuffer,
+    theme: &Theme,
+    menu: &DisplayMenu,
+    display: &DisplayConfig,
+) -> Vec<MenuHit> {
+    let mut hits = Vec::new();
+    let width = fb.width() as i32;
+    let height = fb.height() as i32;
+    // Velo oscuro sobre la pantalla de fondo.
+    for pixel in fb.pixels_mut() {
+        *pixel = Color(*pixel).lerp(Color::BLACK, 0.55).0;
+    }
+    let panel_w = (width - 160).clamp(360, 720);
+    let panel_h = (height - 120).clamp(200, 560);
+    let x = (width - panel_w) / 2;
+    let y = (height - panel_h) / 2;
+    draw_pes_panel(fb, theme, x, y, panel_w, panel_h, Some("PANTALLA"));
+
+    let row_h = 30;
+    let list_top = y + 46;
+    let footer_h = 34;
+    let visible = (((panel_h - 46 - footer_h) / row_h).max(1)) as usize;
+    let start = menu_window_start(menu.options.len(), menu.cursor, visible);
+    for row in 0..visible {
+        let index = start + row;
+        if index >= menu.options.len() {
+            break;
+        }
+        let row_y = list_top + row as i32 * row_h;
+        let rect = (x + 16, row_y, panel_w - 32, row_h - 4);
+        if index == menu.cursor {
+            gradient_rect(
+                fb,
+                rect.0,
+                rect.1,
+                rect.2,
+                rect.3,
+                GOLD.shade(0.55),
+                theme.panel,
+            );
+            fb.fill_rect(rect.0, rect.1, 5, rect.3, GOLD);
+        } else if row % 2 == 0 {
+            fb.fill_rounded_rect(
+                rect.0,
+                rect.1,
+                rect.2,
+                rect.3,
+                4,
+                theme.panel.lerp(theme.background, 0.3),
+            );
+        }
+        let label = text::truncate(&menu.label(index, display), rect.2 - 28, 1);
+        text::draw_text(
+            fb,
+            rect.0 + 14,
+            row_y + 8,
+            &label,
+            if index == menu.cursor {
+                Color::BLACK
+            } else {
+                theme.text
+            },
+            1,
+        );
+        hits.push(MenuHit { index, rect });
+    }
+
+    let hint = if display.fullscreen {
+        "F11 / ALT+ENTER: VENTANA · ESC: CERRAR"
+    } else {
+        "F11 / ALT+ENTER: PANTALLA COMPLETA · ESC: CERRAR"
+    };
+    let current = format!("{} · {}", display.label(menu.native).to_uppercase(), hint);
+    text::draw_text(fb, x + 16, y + panel_h - 26, &current, theme.dim, 1);
+    hits
+}
+
+/// Campos de pantalla de los ajustes del mundo: se comparan para detectar
+/// cuándo el usuario los editó desde la pantalla de Ajustes.
+fn settings_display_key(settings: &rb_data::GameSettings) -> (bool, u32, u32) {
+    (
+        settings.fullscreen,
+        settings.resolution_width,
+        settings.resolution_height,
+    )
+}
+
+// ---------------------------------------------------------------------------
 // Partido jugable
 // ---------------------------------------------------------------------------
 
@@ -2915,7 +3201,7 @@ fn play_match(
         for event in window.poll_events() {
             match event {
                 InputEvent::Close => break 'match_loop engine.result().unwrap_or_default(),
-                InputEvent::Resize { width, height } => fb.resize(width, height),
+                InputEvent::Resize { .. } => {}
                 InputEvent::KeyDown(key) => {
                     // Las repeticiones de tecla de Windows no cuentan como toque nuevo.
                     let fresh = !pressed.contains(&key);
@@ -5043,7 +5329,7 @@ fn formation_editor(
                     window.close();
                     return Ok(false);
                 }
-                InputEvent::Resize { width, height } => fb.resize(width, height),
+                InputEvent::Resize { .. } => {}
                 InputEvent::MouseMove { x, y } => {
                     hover = hits
                         .iter()
@@ -5665,7 +5951,7 @@ fn lineup_editor(
                     window.close();
                     return Ok(false);
                 }
-                InputEvent::Resize { width, height } => fb.resize(width, height),
+                InputEvent::Resize { .. } => {}
                 InputEvent::MouseMove { x, y } => {
                     hover = lineup_hit_test(&hits, x, y);
                 }
@@ -6455,7 +6741,7 @@ fn run_training_window(
                     window.close();
                     return Ok(engine);
                 }
-                InputEvent::Resize { width, height } => fb.resize(width, height),
+                InputEvent::Resize { .. } => {}
                 InputEvent::KeyDown(key) => {
                     pressed.insert(key);
                     match key {
@@ -6562,7 +6848,7 @@ fn run_training_window(
                         InputEvent::KeyDown(Key::Enter) | InputEvent::KeyDown(Key::Escape) => {
                             return Ok(engine);
                         }
-                        InputEvent::Resize { width, height } => fb.resize(width, height),
+                        InputEvent::Resize { .. } => {}
                         _ => {}
                     }
                 }
@@ -6960,14 +7246,6 @@ fn ambience_for_weather(weather: Weather) -> Option<AmbienceKind> {
     }
 }
 
-/// Tamaño de ventana a partir de los ajustes, con mínimos razonables.
-fn window_size(settings: &rb_data::GameSettings) -> (u32, u32) {
-    (
-        settings.resolution_width.clamp(640, 3840),
-        settings.resolution_height.clamp(360, 2160),
-    )
-}
-
 /// Mapea un reinicio del motor a la jugada a pelota parada del render.
 fn set_piece_kind(kind: rb_sim::RestartKind) -> rb_render::SetPieceKind {
     use rb_sim::RestartKind;
@@ -7122,7 +7400,7 @@ fn confirm_resume(
                     window.close();
                     return Ok(None);
                 }
-                InputEvent::Resize { width, height } => fb.resize(width, height),
+                InputEvent::Resize { .. } => {}
                 InputEvent::KeyDown(Key::Up) | InputEvent::KeyDown(Key::W) => {
                     cursor = cursor.saturating_sub(1);
                     audio.play(Sound::UiMove);
@@ -7237,7 +7515,7 @@ fn play_competition_mode(
                     window.close();
                     return Ok(());
                 }
-                InputEvent::Resize { width, height } => fb.resize(width, height),
+                InputEvent::Resize { .. } => {}
                 InputEvent::KeyDown(Key::Escape) => {
                     persist_competition(&save_dir, competition_id, human, seed, &season);
                     return Ok(());
@@ -7347,45 +7625,97 @@ fn play_competition_mode(
     }
 }
 
-/// Fila del selector de equipos: un encabezado de grupo o un equipo.
+/// Fila del selector de equipos: una entrada de la jerarquía (país/división) o
+/// un equipo.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum TeamPickRow {
-    Heading(String),
+    Country {
+        scope: rb_ui::PickerScope,
+        teams: usize,
+    },
+    Division {
+        name: String,
+        teams: usize,
+    },
     Team(TeamId),
 }
 
 impl TeamPickRow {
-    fn is_heading(&self) -> bool {
-        matches!(self, TeamPickRow::Heading(_))
+    /// Texto de la fila (los equipos muestran solo su nombre).
+    fn label(&self, world: &World) -> String {
+        match self {
+            TeamPickRow::Country { scope, teams } => match scope {
+                rb_ui::PickerScope::National => format!("SELECCIONES NACIONALES ({teams})"),
+                rb_ui::PickerScope::Country(country) => {
+                    format!("{} ({teams})", country.to_uppercase())
+                }
+            },
+            TeamPickRow::Division { name, teams } => {
+                if name.is_empty() {
+                    format!("Sin división ({teams})")
+                } else {
+                    format!("{name} ({teams})")
+                }
+            }
+            TeamPickRow::Team(team) => world
+                .team(*team)
+                .map(|team| team.name.clone())
+                .unwrap_or_else(|| format!("Equipo {}", team.0)),
+        }
     }
 }
 
-/// Filas del selector de equipos agrupadas por país y división, con las
-/// selecciones aparte. El orden lo fija [`rb_ui::team_groups`].
-fn team_pick_rows(world: &World, teams: &[TeamId]) -> Vec<TeamPickRow> {
+/// Filas del selector de equipos para la rama actual de la jerarquía.
+///
+/// En el primer nivel lista países y selecciones; después las divisiones del
+/// país elegido y por último sus equipos. El orden interno lo fija
+/// [`rb_ui::team_groups`] (que respeta el filtro/orden del selector).
+fn team_pick_rows(
+    world: &World,
+    teams: &[TeamId],
+    path: &rb_ui::TeamPickerPath,
+) -> Vec<TeamPickRow> {
+    use rb_ui::PickerStage;
     let mut rows = Vec::new();
-    for group in rb_ui::team_groups(world, teams) {
-        rows.push(TeamPickRow::Heading(group.heading()));
-        rows.extend(group.teams.into_iter().map(TeamPickRow::Team));
+    match path.stage {
+        PickerStage::Country => {
+            for entry in rb_ui::country_entries(world, teams) {
+                rows.push(TeamPickRow::Country {
+                    scope: entry.scope,
+                    teams: entry.teams,
+                });
+            }
+        }
+        PickerStage::Division => {
+            let scope = path.scope.clone().unwrap_or(rb_ui::PickerScope::National);
+            for entry in rb_ui::division_entries(world, teams, &scope) {
+                rows.push(TeamPickRow::Division {
+                    name: entry.name,
+                    teams: entry.teams,
+                });
+            }
+        }
+        PickerStage::Team => {
+            let scope = path.scope.clone().unwrap_or(rb_ui::PickerScope::National);
+            let division = path.division.clone().unwrap_or_default();
+            rows.extend(
+                rb_ui::scope_teams(world, teams, &scope, &division)
+                    .into_iter()
+                    .map(TeamPickRow::Team),
+            );
+        }
     }
     rows
 }
 
-/// Índice navegable `dir` pasos desde `cursor`, salteando encabezados y con
-/// vuelta al principio/fin.
+/// Índice navegable `dir` pasos desde `cursor`, con vuelta al principio/fin.
 fn step_team_row(rows: &[TeamPickRow], cursor: usize, dir: isize) -> usize {
     let len = rows.len();
     if len == 0 {
         return 0;
     }
-    let mut index = cursor.min(len - 1) as isize;
-    for _ in 0..len {
-        index = (index + dir).rem_euclid(len as isize);
-        if !rows[index as usize].is_heading() {
-            return index as usize;
-        }
-    }
-    cursor.min(len - 1)
+    let index = cursor.min(len - 1) as isize;
+    ((index + dir).rem_euclid(len as isize)) as usize
 }
 
 /// Primera fila de la ventana visible del menú (misma fórmula que el renderer).
@@ -7402,7 +7732,8 @@ fn menu_window_start(items: usize, cursor: usize, max_visible: usize) -> usize {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PickerTarget {
     Team(TeamId),
-    Heading(usize),
+    /// Fila de la jerarquía (país o división): entra al nivel siguiente.
+    Row(usize),
     Scroll(isize),
 }
 
@@ -7632,6 +7963,36 @@ fn draw_team_detail(
     );
 }
 
+/// Ayuda del selector jerárquico cuando todavía no hay un equipo resaltado.
+fn draw_picker_help(fb: &mut Framebuffer, theme: &Theme, x: i32, y: i32, w: i32, h: i32) {
+    draw_pes_panel(fb, theme, x, y, w, h, Some("CÓMO ELEGIR"));
+    let mut line_y = y + 52;
+    for line in [
+        "1 · Elegí un país",
+        "2 · Elegí una división",
+        "3 · Elegí un equipo",
+    ] {
+        text::draw_text(fb, x + 22, line_y, line, theme.text, 2);
+        line_y += 34;
+    }
+    text::draw_text(
+        fb,
+        x + 22,
+        line_y + 12,
+        "ENTER entra o elige · B sube un nivel",
+        theme.dim,
+        1,
+    );
+    text::draw_text(
+        fb,
+        x + 22,
+        line_y + 30,
+        "Las selecciones nacionales son una categoría propia.",
+        theme.dim,
+        1,
+    );
+}
+
 /// Selector de equipos estilo PES: lista agrupada a la izquierda y ficha del
 /// club (escudo, nivel, líneas y destacados) a la derecha.
 fn render_team_picker(
@@ -7683,13 +8044,49 @@ fn render_team_picker(
         let row_x = list_x + 12;
         let row_w = list_w - 34;
         match entry {
-            TeamPickRow::Heading(title) => {
-                fb.fill_rect(row_x, row_y + 10, row_w, 16, theme.accent.shade(0.16));
-                fb.fill_rect(row_x, row_y + 10, 4, 16, theme.accent);
-                let title = text::truncate(title, row_w - 16, 1);
-                text::draw_text(fb, row_x + 10, row_y + 15, &title, theme.accent, 1);
+            TeamPickRow::Country { .. } | TeamPickRow::Division { .. } => {
+                let selected = index == cursor;
+                if selected {
+                    gradient_rect(
+                        fb,
+                        row_x,
+                        row_y,
+                        row_w,
+                        row_h - 4,
+                        GOLD.shade(0.55),
+                        theme.panel,
+                    );
+                    fb.fill_rect(row_x, row_y, 5, row_h - 4, GOLD);
+                } else if row % 2 == 0 {
+                    fb.fill_rounded_rect(
+                        row_x,
+                        row_y,
+                        row_w,
+                        row_h - 4,
+                        4,
+                        theme.panel.lerp(theme.background, 0.3),
+                    );
+                }
+                let label = text::truncate(&entry.label(world), row_w - 44, 1);
+                text::draw_text(
+                    fb,
+                    row_x + 14,
+                    row_y + 11,
+                    &label,
+                    if selected { Color::BLACK } else { theme.text },
+                    1,
+                );
+                // Flecha: esta fila entra a otro nivel, no elige.
+                text::draw_text(
+                    fb,
+                    row_x + row_w - 18,
+                    row_y + 11,
+                    ">",
+                    if selected { Color::BLACK } else { theme.accent },
+                    1,
+                );
                 hits.push(PickerHit {
-                    target: PickerTarget::Heading(index),
+                    target: PickerTarget::Row(index),
                     rect: (row_x, row_y, row_w, row_h - 4),
                 });
             }
@@ -7796,16 +8193,18 @@ fn render_team_picker(
         .get(cursor)
         .and_then(|row| match row {
             TeamPickRow::Team(team) => Some(*team),
-            TeamPickRow::Heading(_) => None,
+            _ => None,
         })
         .or_else(|| {
             rows.iter().find_map(|row| match row {
                 TeamPickRow::Team(team) => Some(*team),
-                TeamPickRow::Heading(_) => None,
+                _ => None,
             })
         });
     if let Some(team) = selected {
         draw_team_detail(fb, theme, detail_x, list_y, detail_w, panel_h, world, team);
+    } else {
+        draw_picker_help(fb, theme, detail_x, list_y, detail_w, panel_h);
     }
 
     draw_hint_bar(
@@ -7813,7 +8212,7 @@ fn render_team_picker(
         theme,
         &[
             ("W/S", "MOVER"),
-            ("ENTER", "ELEGIR"),
+            ("ENTER", "ENTRAR / ELEGIR"),
             ("B", "VOLVER"),
             ("MOUSE", "CLIC"),
         ],
@@ -7849,10 +8248,7 @@ fn render_team_picker_screen(
     let panel_h = height - header_y - 52;
     let list_x = 40;
     let list_y = header_y;
-    let team_count = items
-        .iter()
-        .filter(|item| matches!(item.action, Action::PickTeam(_)))
-        .count();
+    let team_count = state.picker_scope_count();
     draw_pes_panel(
         fb,
         theme,
@@ -7955,6 +8351,49 @@ fn render_team_picker_screen(
                     );
                 }
             }
+            Action::PickerCountry(_) | Action::PickerDivision(_) => {
+                // Entrada de la jerarquía: se destaca y muestra una flecha de
+                // «entrar» para distinguirla de un equipo elegible.
+                let selected = index == state.cursor;
+                if selected {
+                    gradient_rect(
+                        fb,
+                        row_x,
+                        row_y,
+                        row_w,
+                        row_h - 3,
+                        GOLD.shade(0.55),
+                        theme.panel,
+                    );
+                    fb.fill_rect(row_x, row_y, 5, row_h - 3, GOLD);
+                } else if row % 2 == 0 {
+                    fb.fill_rounded_rect(
+                        row_x,
+                        row_y,
+                        row_w,
+                        row_h - 3,
+                        4,
+                        theme.panel.lerp(theme.background, 0.3),
+                    );
+                }
+                let label = text::truncate(&item.label, row_w - 40, 1);
+                text::draw_text(
+                    fb,
+                    row_x + 14,
+                    row_y + 8,
+                    &label,
+                    if selected { Color::BLACK } else { theme.text },
+                    1,
+                );
+                text::draw_text(
+                    fb,
+                    row_x + row_w - 18,
+                    row_y + 8,
+                    ">",
+                    if selected { Color::BLACK } else { theme.accent },
+                    1,
+                );
+            }
             _ => {
                 // Controles (buscar, orden, limpiar) y volver.
                 let selected = index == state.cursor;
@@ -8039,6 +8478,9 @@ fn render_team_picker_screen(
             &state.world,
             team,
         );
+    } else {
+        // Sin equipo resaltado (niveles de país/división): guía de la jerarquía.
+        draw_picker_help(fb, theme, detail_x, list_y, detail_w, panel_h);
     }
 
     draw_hint_bar(
@@ -8046,12 +8488,33 @@ fn render_team_picker_screen(
         theme,
         &[
             ("W/S", "MOVER"),
-            ("ENTER", "ELEGIR"),
+            ("ENTER", "ENTRAR / ELEGIR"),
             ("B", "VOLVER"),
             ("MOUSE", "CLIC"),
         ],
     );
     hits
+}
+
+/// Activa la fila del cursor en el selector jerárquico: entra a un país o a
+/// una división y devuelve el equipo si la fila era un equipo.
+fn enter_team_row(
+    rows: &[TeamPickRow],
+    cursor: usize,
+    path: &mut rb_ui::TeamPickerPath,
+) -> Option<TeamId> {
+    match rows.get(cursor) {
+        Some(TeamPickRow::Team(team)) => Some(*team),
+        Some(TeamPickRow::Country { scope, .. }) => {
+            path.enter_scope(scope.clone());
+            None
+        }
+        Some(TeamPickRow::Division { name, .. }) => {
+            path.enter_division(name.clone());
+            None
+        }
+        _ => None,
+    }
 }
 
 fn pick_team(
@@ -8062,11 +8525,19 @@ fn pick_team(
     theme: &Theme,
     audio: &mut AudioEngine,
 ) -> io::Result<Option<TeamId>> {
-    let rows = team_pick_rows(world, teams);
-    let mut cursor = rows.iter().position(|row| !row.is_heading()).unwrap_or(0);
+    // Flujo estilo PES: país -> división -> equipo. Escape/B sube un nivel y
+    // sale del selector recién en el primer nivel.
+    let mut path = rb_ui::TeamPickerPath::new();
+    let mut cursor = 0usize;
     let mut pad_buttons = GamepadButtons::NONE;
     loop {
-        let hits = render_team_picker(fb, world, &rows, cursor, "Elegí tu equipo", theme);
+        let rows = team_pick_rows(world, teams, &path);
+        let subtitle = if path.breadcrumb().is_empty() {
+            "Elegí tu equipo".to_string()
+        } else {
+            format!("Elegí tu equipo › {}", path.breadcrumb())
+        };
+        let hits = render_team_picker(fb, world, &rows, cursor, &subtitle, theme);
         window.present(fb);
 
         let mut chosen: Option<Option<TeamId>> = None;
@@ -8076,7 +8547,7 @@ fn pick_team(
                     window.close();
                     return Ok(None);
                 }
-                InputEvent::Resize { width, height } => fb.resize(width, height),
+                InputEvent::Resize { .. } => {}
                 InputEvent::KeyDown(Key::Up) | InputEvent::KeyDown(Key::W) => {
                     cursor = step_team_row(&rows, cursor, -1);
                     audio.play(Sound::UiMove);
@@ -8086,18 +8557,34 @@ fn pick_team(
                     audio.play(Sound::UiMove);
                 }
                 InputEvent::KeyDown(Key::Enter) => {
-                    if let Some(TeamPickRow::Team(team)) = rows.get(cursor) {
+                    if let Some(team) = enter_team_row(&rows, cursor, &mut path) {
                         audio.play(Sound::UiSelect);
-                        chosen = Some(Some(*team));
+                        chosen = Some(Some(team));
+                    } else if path.stage != rb_ui::PickerStage::Country {
+                        cursor = 0;
+                        audio.play(Sound::UiSelect);
                     }
                 }
-                InputEvent::KeyDown(Key::Escape) => chosen = Some(None),
+                InputEvent::KeyDown(Key::Escape) | InputEvent::KeyDown(Key::Backspace) => {
+                    if path.up() {
+                        cursor = 0;
+                        audio.play(Sound::UiMove);
+                    } else {
+                        chosen = Some(None);
+                    }
+                }
                 InputEvent::MouseMove { x, y } => {
-                    if let Some(PickerTarget::Team(team)) = picker_hit_test(&hits, x, y) {
-                        if let Some(index) =
-                            rows.iter().position(|row| matches!(row, TeamPickRow::Team(id) if *id == team))
-                        {
-                            cursor = index;
+                    if let Some(target) = picker_hit_test(&hits, x, y) {
+                        match target {
+                            PickerTarget::Team(team) => {
+                                if let Some(index) = rows.iter().position(
+                                    |row| matches!(row, TeamPickRow::Team(id) if *id == team),
+                                ) {
+                                    cursor = index;
+                                }
+                            }
+                            PickerTarget::Row(index) => cursor = index,
+                            _ => {}
                         }
                     }
                 }
@@ -8110,15 +8597,12 @@ fn pick_team(
                         audio.play(Sound::UiSelect);
                         chosen = Some(Some(team));
                     }
-                    Some(PickerTarget::Heading(index)) => {
-                        let mut next = index + 1;
-                        while next < rows.len() && rows[next].is_heading() {
-                            next += 1;
+                    Some(PickerTarget::Row(index)) => {
+                        cursor = index;
+                        if enter_team_row(&rows, cursor, &mut path).is_none() {
+                            cursor = 0;
                         }
-                        if next < rows.len() {
-                            cursor = next;
-                            audio.play(Sound::UiMove);
-                        }
+                        audio.play(Sound::UiSelect);
                     }
                     Some(PickerTarget::Scroll(direction)) => {
                         for _ in 0..4 {
@@ -8132,7 +8616,7 @@ fn pick_team(
             }
         }
 
-        // Gamepad: cruceta para moverse, A elegir, B cancelar.
+        // Gamepad: cruceta para moverse, A entrar/elegir, B subir o cancelar.
         if let Some(pad) = window.poll_gamepads()[0] {
             let buttons = pad.buttons;
             let edge = |now: bool, before: bool| now && !before;
@@ -8145,13 +8629,21 @@ fn pick_team(
                 audio.play(Sound::UiMove);
             }
             if edge(buttons.a, pad_buttons.a) {
-                if let Some(TeamPickRow::Team(team)) = rows.get(cursor) {
+                if let Some(team) = enter_team_row(&rows, cursor, &mut path) {
                     audio.play(Sound::UiSelect);
-                    chosen = Some(Some(*team));
+                    chosen = Some(Some(team));
+                } else if path.stage != rb_ui::PickerStage::Country {
+                    cursor = 0;
+                    audio.play(Sound::UiSelect);
                 }
             }
             if edge(buttons.b, pad_buttons.b) {
-                chosen = Some(None);
+                if path.up() {
+                    cursor = 0;
+                    audio.play(Sound::UiMove);
+                } else {
+                    chosen = Some(None);
+                }
             }
             pad_buttons = buttons;
         }
@@ -8573,27 +9065,83 @@ mod tests {
     }
 
     #[test]
-    fn team_pick_rows_group_and_skip_headings() {
+    fn team_pick_rows_follow_the_hierarchy() {
         let world = World::sample();
         let ids: Vec<TeamId> = world.teams.keys().copied().collect();
-        let rows = team_pick_rows(&world, &ids);
-        assert!(rows.iter().any(|row| matches!(row, TeamPickRow::Heading(_))));
-        let first = rows
-            .iter()
-            .position(|row| !row.is_heading())
-            .expect("hay equipos");
+        let mut path = rb_ui::TeamPickerPath::new();
 
-        let mut cursor = first;
+        // Nivel país: solo entradas de país/selecciones, sin equipos.
+        let rows = team_pick_rows(&world, &ids, &path);
+        assert_eq!(rows.len(), rb_ui::country_entries(&world, &ids).len());
+        assert!(rows
+            .iter()
+            .all(|row| matches!(row, TeamPickRow::Country { .. })));
+        assert!(matches!(
+            rows.last(),
+            Some(TeamPickRow::Country {
+                scope: rb_ui::PickerScope::National,
+                ..
+            })
+        ));
+
+        // Entrar al primer país: divisiones, todavía sin equipos.
+        let first = match &rows[0] {
+            TeamPickRow::Country { scope, .. } => scope.clone(),
+            _ => unreachable!(),
+        };
+        path.enter_scope(first.clone());
+        let rows = team_pick_rows(&world, &ids, &path);
+        assert!(!rows.is_empty());
+        assert!(rows
+            .iter()
+            .all(|row| matches!(row, TeamPickRow::Division { .. })));
+
+        // Entrar a la primera división: exactamente sus equipos.
+        let division = match &rows[0] {
+            TeamPickRow::Division { name, .. } => name.clone(),
+            _ => unreachable!(),
+        };
+        path.enter_division(division.clone());
+        let rows = team_pick_rows(&world, &ids, &path);
+        assert_eq!(
+            rows.len(),
+            rb_ui::scope_teams(&world, &ids, &first, &division).len()
+        );
+        assert!(rows.iter().all(|row| matches!(row, TeamPickRow::Team(_))));
+
+        // step_team_row recorre con vuelta sin romper con listas chicas.
+        let mut cursor = 0;
         for _ in 0..rows.len() * 2 {
             cursor = step_team_row(&rows, cursor, 1);
-            assert!(!rows[cursor].is_heading());
-            cursor = step_team_row(&rows, cursor, -1);
-            assert!(!rows[cursor].is_heading());
+            assert!(cursor < rows.len());
         }
 
-        // También desde un encabezado se sale al equipo siguiente.
-        let heading = rows.iter().position(TeamPickRow::is_heading).unwrap();
-        assert!(!rows[step_team_row(&rows, heading, 1)].is_heading());
+        // Subir dos niveles vuelve al primer nivel.
+        assert!(path.up());
+        assert!(path.up());
+        assert!(!path.up());
+    }
+
+    #[test]
+    fn enter_team_row_descends_and_returns_teams() {
+        let world = World::sample();
+        let ids: Vec<TeamId> = world.teams.keys().copied().collect();
+        let mut path = rb_ui::TeamPickerPath::new();
+
+        let rows = team_pick_rows(&world, &ids, &path);
+        assert_eq!(enter_team_row(&rows, 0, &mut path), None);
+        assert_eq!(path.stage, rb_ui::PickerStage::Division);
+
+        let rows = team_pick_rows(&world, &ids, &path);
+        assert_eq!(enter_team_row(&rows, 0, &mut path), None);
+        assert_eq!(path.stage, rb_ui::PickerStage::Team);
+
+        let rows = team_pick_rows(&world, &ids, &path);
+        let expected = match &rows[0] {
+            TeamPickRow::Team(team) => *team,
+            _ => unreachable!(),
+        };
+        assert_eq!(enter_team_row(&rows, 0, &mut path), Some(expected));
     }
 
     #[test]
@@ -9138,15 +9686,65 @@ mod tests {
     }
 
     #[test]
-    fn window_size_uses_settings_with_limits() {
+    fn display_from_settings_uses_resolution_with_limits() {
+        // El tamaño de ventana lógico sale de los ajustes del mundo, acotado
+        // para que el layout del HUD nunca quede por debajo del mínimo.
         let mut settings = rb_data::GameSettings::default();
-        assert_eq!(window_size(&settings), (1280, 720));
+        let config = DisplayConfig::from_settings(&settings);
+        assert_eq!((config.width, config.height), (1280, 720));
         settings.resolution_width = 1920;
         settings.resolution_height = 1080;
-        assert_eq!(window_size(&settings), (1920, 1080));
+        let config = DisplayConfig::from_settings(&settings);
+        assert_eq!((config.width, config.height), (1920, 1080));
         settings.resolution_width = 10;
         settings.resolution_height = 10;
-        assert_eq!(window_size(&settings), (640, 360));
+        let config = DisplayConfig::from_settings(&settings);
+        assert_eq!((config.width, config.height), (640, 360));
+    }
+
+    #[test]
+    fn display_overlay_draws_every_option_with_hits() {
+        let theme = menu_theme();
+        let display = DisplayConfig {
+            fullscreen: true,
+            width: 1280,
+            height: 720,
+        };
+        let menu = DisplayMenu::new(
+            &display,
+            &[(1920, 1080), (1600, 900), (1280, 720)],
+            (1920, 1080),
+        );
+        let mut fb = Framebuffer::new(1280, 720);
+        fb.clear(Color::rgb(10, 20, 30));
+        let hits = draw_display_overlay(&mut fb, &theme, &menu, &display);
+        assert_eq!(hits.len(), menu.options.len());
+        for hit in &hits {
+            let (x, y, w, h) = hit.rect;
+            assert_eq!(
+                overlay_hit_test(&hits, x + w / 2, y + h / 2),
+                Some(hit.index),
+                "cada fila debe ser clickeable"
+            );
+        }
+        assert_eq!(overlay_hit_test(&hits, -5, -5), None);
+    }
+
+    #[test]
+    fn settings_display_key_tracks_only_display_fields() {
+        let mut settings = rb_data::GameSettings::default();
+        let base = settings_display_key(&settings);
+        settings.camera_height = 33.0;
+        settings.half_minutes = 10;
+        assert_eq!(
+            settings_display_key(&settings),
+            base,
+            "otros ajustes no reconfiguran la pantalla"
+        );
+        settings.fullscreen = !settings.fullscreen;
+        assert_ne!(settings_display_key(&settings), base);
+        settings.resolution_width += 1;
+        assert_ne!(settings_display_key(&settings), base);
     }
 
     #[test]
@@ -9289,27 +9887,51 @@ mod tests {
     }
 
     #[test]
-    fn render_team_picker_has_team_heading_and_scroll_hits() {
+    fn render_team_picker_has_hierarchy_and_team_hits() {
         let world = World::sample();
         let ids: Vec<TeamId> = world.teams.keys().copied().collect();
-        let rows = team_pick_rows(&world, &ids);
-        let cursor = rows.iter().position(|row| !row.is_heading()).unwrap();
         let mut fb = Framebuffer::new(1280, 720);
         let theme = menu_theme();
-        let hits = render_team_picker(&mut fb, &world, &rows, cursor, "test", &theme);
-        assert!(hits
+        let mut path = rb_ui::TeamPickerPath::new();
+
+        // Nivel país: las filas de la jerarquía son clickeables.
+        let rows = team_pick_rows(&world, &ids, &path);
+        let hits = render_team_picker(
+            &mut fb,
+            &world,
+            &rows,
+            0,
+            "test",
+            &theme,
+        );
+        let row_hit = hits
             .iter()
-            .any(|hit| matches!(hit.target, PickerTarget::Team(_))));
-        assert!(hits
-            .iter()
-            .any(|hit| matches!(hit.target, PickerTarget::Heading(_))));
-        assert!(hits
-            .iter()
-            .any(|hit| matches!(hit.target, PickerTarget::Scroll(1))));
+            .find(|hit| matches!(hit.target, PickerTarget::Row(_)))
+            .expect("hay filas de país");
+        let (x, y, w, h) = row_hit.rect;
+        assert_eq!(
+            picker_hit_test(&hits, x + w / 2, y + h / 2),
+            Some(row_hit.target)
+        );
+
+        // Nivel equipo: los equipos son clickeables.
+        let first = match &rows[0] {
+            TeamPickRow::Country { scope, .. } => scope.clone(),
+            _ => unreachable!(),
+        };
+        path.enter_scope(first);
+        let rows = team_pick_rows(&world, &ids, &path);
+        let division = match &rows[0] {
+            TeamPickRow::Division { name, .. } => name.clone(),
+            _ => unreachable!(),
+        };
+        path.enter_division(division);
+        let rows = team_pick_rows(&world, &ids, &path);
+        let hits = render_team_picker(&mut fb, &world, &rows, 0, "test", &theme);
         let team_hit = hits
             .iter()
             .find(|hit| matches!(hit.target, PickerTarget::Team(_)))
-            .unwrap();
+            .expect("hay equipos");
         let (x, y, w, h) = team_hit.rect;
         assert_eq!(
             picker_hit_test(&hits, x + w / 2, y + h / 2),
@@ -9449,6 +10071,16 @@ mod tests {
         assert_eq!(state.screen, Screen::TeamPicker);
         let mut fb = Framebuffer::new(1280, 720);
         let theme = menu_theme();
+
+        // Primer nivel: filas de país/selecciones clickeables.
+        let view = state.view();
+        let hits = render_team_picker_screen(&mut fb, &state, &view, &theme);
+        assert!(hits
+            .iter()
+            .any(|hit| hit.index < state.menu_items().len()));
+
+        // Con búsqueda la lista es larga: aparecen las flechas de scroll.
+        state.picker_set_query("a");
         let view = state.view();
         let hits = render_team_picker_screen(&mut fb, &state, &view, &theme);
         let item_count = state.menu_items().len();

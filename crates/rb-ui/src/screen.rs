@@ -21,7 +21,7 @@ use crate::fields::ValueKind;
 use crate::legend::{self, LegendCareer, LegendField, LegendSetup, LEGEND_FIELDS};
 use crate::lineup::{player_by_number, Lineup, LineupBook};
 use crate::match_mode::{simulate_match, MatchReport};
-use crate::picker::{self, PickerFilter, PickerSort};
+use crate::picker::{self, PickerFilter, PickerScope, PickerSort, PickerStage, TeamPickerPath};
 use crate::save::{self, SaveSlot};
 use crate::settings::{SettingsField, SETTINGS_FIELDS};
 use crate::training::{TrainingDrill, TrainingSession, TRAINING_DRILLS};
@@ -216,7 +216,7 @@ impl Screen {
             Screen::CompetitionEditor => "Creá competiciones o editá las existentes.",
             Screen::Settings => "Preferencias generales del juego.",
             Screen::SaveLoad => "Guardá o cargá partidas del directorio saves/.",
-            Screen::TeamPicker => "Elegí un equipo: la lista está agrupada por país y división.",
+            Screen::TeamPicker => "Elegí país, división y equipo (estilo PES); las selecciones van aparte.",
             Screen::PlayerPicker => "Elegí un jugador de la lista.",
         }
     }
@@ -408,6 +408,10 @@ pub enum Action {
     OpenCompetition(CompetitionId),
     PickTeam(TeamId),
     PickPlayer(PlayerId),
+    /// Entra a un país (o a las selecciones) del selector jerárquico.
+    PickerCountry(PickerScope),
+    /// Entra a una división del país elegido en el selector jerárquico.
+    PickerDivision(String),
     /// Encabezado de grupo de una lista: se muestra pero no se activa ni se
     /// recorre con el cursor.
     Heading,
@@ -536,6 +540,8 @@ pub struct AppState {
     pub pick_target: PickTarget,
     /// Filtro de texto y orden de los selectores de equipo/jugador.
     pub picker: PickerFilter,
+    /// Rama actual del selector jerárquico país -> división -> equipo.
+    pub picker_path: TeamPickerPath,
     pub friendly_home: Option<TeamId>,
     pub friendly_away: Option<TeamId>,
     /// Alineaciones elegidas por el usuario (once, banco y capitán).
@@ -570,6 +576,7 @@ impl AppState {
             selected_competition: None,
             pick_target: PickTarget::None,
             picker: PickerFilter::new(),
+            picker_path: TeamPickerPath::new(),
             friendly_home: None,
             friendly_away: None,
             lineups: LineupBook::new(),
@@ -644,6 +651,13 @@ impl AppState {
 
     pub fn back(&mut self) {
         self.pending_prompt = None;
+        // En el selector jerárquico «volver» sube un nivel antes de salir de la
+        // pantalla: equipo -> división -> país -> salir.
+        if self.screen == Screen::TeamPicker && self.picker_path.up() {
+            self.cursor = 0;
+            self.message = None;
+            return;
+        }
         match self.history.pop() {
             Some(previous) => {
                 self.screen = previous;
@@ -1470,25 +1484,53 @@ impl AppState {
                 // filtrar es la acción principal, no un extra al final de la lista.
                 let mut items = self.picker_controls();
                 let ids = self.sorted_team_ids();
-                // Encabezados por país y división (selecciones aparte): el
-                // orden lo fija `team_groups` y el filtro/orden de la lista se
-                // respeta dentro de cada grupo.
-                for group in picker::team_groups(&self.world, &ids) {
-                    items.push(MenuItem::new(group.heading(), Action::Heading));
-                    for team in &group.teams {
-                        let marker = if self.pick_target == PickTarget::CustomTeam
-                            && self.custom.has_team(*team)
-                        {
-                            "[x] "
-                        } else {
-                            ""
-                        };
-                        let name = self
-                            .world
-                            .team(*team)
-                            .map(|team| team.name.as_str())
-                            .unwrap_or("equipo");
-                        items.push(item(format!("{marker}{name}"), Action::PickTeam(*team)));
+                if self.picker.is_active() {
+                    // Con búsqueda activa se salta la jerarquía: lista plana
+                    // agrupada por país y división con todos los resultados.
+                    for group in picker::team_groups(&self.world, &ids) {
+                        items.push(MenuItem::new(group.heading(), Action::Heading));
+                        for team in &group.teams {
+                            items.push(self.team_item(*team));
+                        }
+                    }
+                } else {
+                    // Flujo estilo PES: primero país, después división y al
+                    // final equipo. Las selecciones son una categoría propia.
+                    match self.picker_path.stage {
+                        PickerStage::Country => {
+                            for entry in picker::country_entries(&self.world, &ids) {
+                                items.push(item(
+                                    entry.label(),
+                                    Action::PickerCountry(entry.scope.clone()),
+                                ));
+                            }
+                        }
+                        PickerStage::Division => {
+                            let scope = self
+                                .picker_path
+                                .scope
+                                .clone()
+                                .unwrap_or(PickerScope::National);
+                            for entry in picker::division_entries(&self.world, &ids, &scope) {
+                                items.push(item(
+                                    entry.label(),
+                                    Action::PickerDivision(entry.name.clone()),
+                                ));
+                            }
+                        }
+                        PickerStage::Team => {
+                            let scope = self
+                                .picker_path
+                                .scope
+                                .clone()
+                                .unwrap_or(PickerScope::National);
+                            let division =
+                                self.picker_path.division.clone().unwrap_or_default();
+                            for team in picker::scope_teams(&self.world, &ids, &scope, &division)
+                            {
+                                items.push(self.team_item(team));
+                            }
+                        }
                     }
                 }
                 items.push(item("Volver", Action::Back));
@@ -1515,6 +1557,76 @@ impl AppState {
                 items.push(item("Volver", Action::Back));
                 items
             }
+        }
+    }
+
+    /// Ítem de menú de un equipo en el selector, con la marca del modo
+    /// múltiple (agregar/quitar equipos a una competición).
+    fn team_item(&self, team: TeamId) -> MenuItem {
+        let marker = if self.pick_target == PickTarget::CustomTeam && self.custom.has_team(team) {
+            "[x] "
+        } else {
+            ""
+        };
+        let name = self
+            .world
+            .team(team)
+            .map(|team| team.name.as_str())
+            .unwrap_or("equipo");
+        item(format!("{marker}{name}"), Action::PickTeam(team))
+    }
+
+    /// Migas de pan de la rama actual del selector jerárquico.
+    ///
+    /// Vacío si no se está en el selector o si hay una búsqueda activa (ahí la
+    /// lista es plana y la jerarquía no aplica).
+    pub fn picker_breadcrumb(&self) -> String {
+        if self.screen != Screen::TeamPicker || self.picker.is_active() {
+            String::new()
+        } else {
+            self.picker_path.breadcrumb()
+        }
+    }
+
+    /// Cantidad de equipos alcanzables en la rama actual del selector.
+    ///
+    /// En el primer nivel es el total visible; al entrar a un país o división,
+    /// los de esa rama. Con búsqueda activa, los resultados del filtro.
+    pub fn picker_scope_count(&self) -> usize {
+        if self.screen != Screen::TeamPicker {
+            return 0;
+        }
+        let ids = self.sorted_team_ids();
+        if self.picker.is_active() {
+            return ids.len();
+        }
+        match self.picker_path.stage {
+            PickerStage::Country => ids.len(),
+            PickerStage::Division => self
+                .picker_path
+                .scope
+                .as_ref()
+                .map(|scope| {
+                    picker::division_entries(&self.world, &ids, scope)
+                        .iter()
+                        .map(|division| division.teams)
+                        .sum()
+                })
+                .unwrap_or(0),
+            PickerStage::Team => self
+                .picker_path
+                .scope
+                .as_ref()
+                .map(|scope| {
+                    picker::scope_teams(
+                        &self.world,
+                        &ids,
+                        scope,
+                        self.picker_path.division.as_deref().unwrap_or(""),
+                    )
+                    .len()
+                })
+                .unwrap_or(0),
         }
     }
 
@@ -1821,6 +1933,16 @@ impl AppState {
             }
             Action::PickTeam(team) => self.pick_team(team),
             Action::PickPlayer(player) => self.pick_player(player),
+            Action::PickerCountry(scope) => {
+                self.picker_path.enter_scope(scope);
+                self.cursor = 0;
+                Outcome::Redraw
+            }
+            Action::PickerDivision(division) => {
+                self.picker_path.enter_division(division);
+                self.cursor = 0;
+                Outcome::Redraw
+            }
             Action::Heading => Outcome::Redraw,
             Action::Run(command) => self.run_command(command),
         }
@@ -1828,9 +1950,10 @@ impl AppState {
 
     fn open_picker(&mut self, target: PickTarget) {
         self.pick_target = target;
-        // Cada apertura arranca sin filtro; el criterio de orden elegido se
-        // conserva como preferencia de la sesión.
+        // Cada apertura arranca sin filtro ni rama jerárquica; el criterio de
+        // orden elegido se conserva como preferencia de la sesión.
         self.picker.clear();
+        self.picker_path.reset();
         self.cursor = 0;
         match target {
             PickTarget::SignFreeAgentToTeam(_) | PickTarget::TrainingPlayer => {
@@ -1844,17 +1967,17 @@ impl AppState {
         match self.pick_target {
             PickTarget::FriendlyHome => {
                 self.friendly_home = Some(team);
-                self.back();
+                self.finish_team_pick();
                 self.info(format!("local: {}", text_name(&self.world, team)))
             }
             PickTarget::FriendlyAway => {
                 self.friendly_away = Some(team);
-                self.back();
+                self.finish_team_pick();
                 self.info(format!("visitante: {}", text_name(&self.world, team)))
             }
             PickTarget::CareerTeam => {
                 self.career_team = Some(team);
-                self.back();
+                self.finish_team_pick();
                 self.info(format!(
                     "equipo de carrera: {}",
                     text_name(&self.world, team)
@@ -1862,7 +1985,7 @@ impl AppState {
             }
             PickTarget::LegendClub => {
                 self.legend_setup.club = Some(team);
-                self.back();
+                self.finish_team_pick();
                 self.info(format!(
                     "club de la leyenda: {}",
                     text_name(&self.world, team)
@@ -1871,7 +1994,7 @@ impl AppState {
             PickTarget::CompetitionTeam(competition) => {
                 match self.world.add_team_to_competition(competition, team) {
                     Ok(()) => {
-                        self.back();
+                        self.finish_team_pick();
                         self.info(format!(
                             "{} agregado a la competición",
                             text_name(&self.world, team)
@@ -1891,7 +2014,7 @@ impl AppState {
             PickTarget::PlayerTeam(player) => {
                 match self.world.transfer_player(player, Some(team)) {
                     Ok(()) => {
-                        self.back();
+                        self.finish_team_pick();
                         self.info(format!(
                             "jugador transferido a {}",
                             text_name(&self.world, team)
@@ -1904,6 +2027,13 @@ impl AppState {
                 Outcome::Redraw
             }
         }
+    }
+
+    /// Sale del selector de equipos después de elegir: descarta la rama
+    /// jerárquica para que «volver» no quede a mitad de camino.
+    fn finish_team_pick(&mut self) {
+        self.picker_path.reset();
+        self.back();
     }
 
     fn pick_player(&mut self, player: PlayerId) -> Outcome {
@@ -2819,6 +2949,21 @@ mod tests {
         state.set_cursor(0);
         state.activate();
         assert_eq!(state.screen, Screen::TeamPicker);
+        // Jerarquía estilo PES: país -> división -> equipo.
+        for _ in 0..2 {
+            let index = state
+                .menu_items()
+                .iter()
+                .position(|item| {
+                    matches!(
+                        item.action,
+                        Action::PickerCountry(_) | Action::PickerDivision(_)
+                    )
+                })
+                .expect("hay países y divisiones");
+            state.set_cursor(index);
+            state.activate();
+        }
         // La lista arranca después de los controles de búsqueda/orden.
         let first_team = state
             .menu_items()
@@ -3157,7 +3302,8 @@ mod tests {
     fn team_picker_filters_by_case_and_accent() {
         let mut state = AppState::sample();
         state.open_picker(PickTarget::FriendlyHome);
-        assert_eq!(state.picker_result_count(), state.world.teams.len());
+        // Sin filtro manda la jerarquía; el universo plano sigue completo.
+        assert_eq!(state.sorted_team_ids().len(), state.world.teams.len());
 
         // Minúsculas y sin acento encuentran «Atlético del Sur» y «Atlético Pampa».
         state.picker_set_query("atletico");
@@ -3260,24 +3406,34 @@ mod tests {
         assert_eq!(state.picker_result_count(), 1);
 
         // Vacío en la búsqueda no cancela: limpia el filtro (a diferencia del
-        // resto de los prompts).
+        // resto de los prompts) y vuelve al primer nivel de la jerarquía.
         state.begin_prompt(PromptTarget::PickerSearch);
         let message = state.submit_prompt("").unwrap();
         assert!(message.contains("filtro borrado"));
         assert_eq!(state.picker_query(), "");
-        assert_eq!(state.picker_result_count(), total);
+        assert_eq!(state.picker_path.stage, PickerStage::Country);
+        assert_eq!(
+            state
+                .menu_items()
+                .iter()
+                .filter(|item| matches!(item.action, Action::PickerCountry(_)))
+                .count(),
+            crate::picker::country_entries(&state.world, &state.sorted_team_ids()).len()
+        );
+        assert_eq!(state.sorted_team_ids().len(), total);
     }
 
     #[test]
     fn picker_clear_command_restores_full_list() {
         let mut state = AppState::sample();
         state.open_picker(PickTarget::FriendlyHome);
-        let total = state.picker_result_count();
+        let total = state.sorted_team_ids().len();
         state.picker_set_query("sur");
         assert!(state.picker_result_count() < total);
         state.run_command(Command::ClearPickerFilter);
         assert_eq!(state.picker_query(), "");
-        assert_eq!(state.picker_result_count(), total);
+        assert_eq!(state.picker_path.stage, PickerStage::Country);
+        assert_eq!(state.sorted_team_ids().len(), total);
         assert_eq!(state.cursor, 0);
     }
 
@@ -3285,7 +3441,7 @@ mod tests {
     fn picker_incremental_typing_filters_and_backspace_restores() {
         let mut state = AppState::sample();
         state.open_picker(PickTarget::FriendlyHome);
-        let full = state.picker_result_count();
+        let full = state.sorted_team_ids().len();
         for c in "ribera".chars() {
             assert!(state.picker_push_char(c));
         }
@@ -3293,7 +3449,8 @@ mod tests {
         assert_eq!(state.picker_result_count(), 1);
         while state.picker_pop_char() {}
         assert_eq!(state.picker_query(), "");
-        assert_eq!(state.picker_result_count(), full);
+        assert_eq!(state.picker_path.stage, PickerStage::Country);
+        assert_eq!(state.sorted_team_ids().len(), full);
     }
 
     #[test]
@@ -3364,9 +3521,12 @@ mod tests {
     }
 
     #[test]
-    fn team_picker_menu_is_grouped_by_country_and_division() {
+    fn team_picker_search_keeps_flat_grouped_list() {
         let mut state = AppState::sample();
         state.open_picker(PickTarget::FriendlyHome);
+        // Con búsqueda activa se salta la jerarquía y se ve la lista plana
+        // agrupada por país y división (con las selecciones aparte).
+        state.picker_set_query("a");
 
         let items = state.menu_items();
         let headings: Vec<&str> = items
@@ -3374,10 +3534,9 @@ mod tests {
             .filter(|item| item.action == Action::Heading)
             .map(|item| item.label.as_str())
             .collect();
-        assert!(headings.len() >= 8, "hay un encabezado por país y división");
         assert!(
-            headings.last().unwrap().starts_with("SELECCIONES NACIONALES"),
-            "las selecciones van en su propio grupo al final: {headings:?}"
+            !headings.is_empty(),
+            "hay un encabezado por país y división"
         );
 
         // Cada encabezado va seguido por al menos un equipo.
@@ -3415,9 +3574,84 @@ mod tests {
     }
 
     #[test]
+    fn team_picker_hierarchy_navigates_deep_and_back() {
+        let mut state = AppState::sample();
+        state.open_picker(PickTarget::FriendlyHome);
+        let ids = state.sorted_team_ids();
+        let countries = crate::picker::country_entries(&state.world, &ids);
+        assert!(countries.len() >= 8, "un país por grupo");
+        let country_actions: Vec<Action> = state
+            .menu_items()
+            .iter()
+            .filter(|item| matches!(item.action, Action::PickerCountry(_)))
+            .map(|item| item.action.clone())
+            .collect();
+        assert_eq!(country_actions.len(), countries.len());
+        assert_eq!(
+            country_actions.last(),
+            Some(&Action::PickerCountry(PickerScope::National)),
+            "las selecciones son una categoría propia al final"
+        );
+
+        // Nivel 1 -> 2: entrar al primer país muestra sus divisiones.
+        let first = countries[0].scope.clone();
+        let index = state
+            .menu_items()
+            .iter()
+            .position(|item| item.action == Action::PickerCountry(first.clone()))
+            .unwrap();
+        state.set_cursor(index);
+        state.activate();
+        assert_eq!(state.picker_path.stage, PickerStage::Division);
+        assert_eq!(state.picker_path.scope, Some(first.clone()));
+        let divisions = crate::picker::division_entries(&state.world, &ids, &first);
+        assert!(!divisions.is_empty());
+        assert_eq!(
+            state
+                .menu_items()
+                .iter()
+                .filter(|item| matches!(item.action, Action::PickerDivision(_)))
+                .count(),
+            divisions.len()
+        );
+
+        // Nivel 2 -> 3: entrar a la primera división lista solo esos equipos.
+        let index = state
+            .menu_items()
+            .iter()
+            .position(|item| matches!(item.action, Action::PickerDivision(_)))
+            .unwrap();
+        state.set_cursor(index);
+        state.activate();
+        assert_eq!(state.picker_path.stage, PickerStage::Team);
+        let expected =
+            crate::picker::scope_teams(&state.world, &ids, &first, &divisions[0].name);
+        let teams: Vec<TeamId> = state
+            .menu_items()
+            .iter()
+            .filter_map(|item| match item.action {
+                Action::PickTeam(team) => Some(team),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(teams, expected);
+        assert!(!teams.is_empty());
+
+        // Volver sube un nivel por vez; desde el primer nivel sale de la pantalla.
+        state.back();
+        assert_eq!(state.picker_path.stage, PickerStage::Division);
+        state.back();
+        assert_eq!(state.picker_path.stage, PickerStage::Country);
+        state.back();
+        assert_eq!(state.screen, Screen::MainMenu);
+    }
+
+    #[test]
     fn cursor_skips_group_headings() {
         let mut state = AppState::sample();
         state.open_picker(PickTarget::FriendlyHome);
+        // La lista plana con encabezados aparece al buscar.
+        state.picker_set_query("a");
         let items = state.menu_items();
 
         // set_cursor sobre un encabezado cae en el equipo siguiente.

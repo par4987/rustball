@@ -5,6 +5,41 @@
 use rb_sim::{MatchConfig, MatchEngine};
 use rb_ui::{Action, AppState, PromptTarget, Screen, TeamField};
 
+/// Baja la jerarquía del selector (país -> división) hasta la lista de equipos.
+fn enter_team_stage(state: &mut AppState) {
+    for _ in 0..2 {
+        let index = state
+            .menu_items()
+            .iter()
+            .position(|item| {
+                matches!(
+                    item.action,
+                    Action::PickerCountry(_) | Action::PickerDivision(_)
+                )
+            })
+            .expect("hay países y divisiones");
+        state.set_cursor(index);
+        state.activate();
+    }
+}
+
+/// Elige el primer equipo disponible navegando la jerarquía completa.
+fn pick_first_team(state: &mut AppState) -> rb_data::TeamId {
+    enter_team_stage(state);
+    let index = state
+        .menu_items()
+        .iter()
+        .position(|item| matches!(item.action, Action::PickTeam(_)))
+        .expect("hay equipos en el selector");
+    let team = match state.menu_items()[index].action {
+        Action::PickTeam(team) => team,
+        _ => unreachable!(),
+    };
+    state.set_cursor(index);
+    state.activate();
+    team
+}
+
 #[test]
 fn friendly_flow_through_public_api() {
     let mut state = AppState::sample();
@@ -17,14 +52,8 @@ fn friendly_flow_through_public_api() {
     state.set_cursor(0); // Local
     state.activate();
     assert_eq!(state.screen, Screen::TeamPicker);
-    // El selector abre con los controles de búsqueda: se elige el primer equipo.
-    let first_team = state
-        .menu_items()
-        .iter()
-        .position(|item| matches!(item.action, rb_ui::Action::PickTeam(_)))
-        .expect("hay equipos en el selector");
-    state.set_cursor(first_team);
-    state.activate();
+    // El selector abre en el primer nivel: país -> división -> equipo.
+    pick_first_team(&mut state);
     assert_eq!(state.screen, Screen::FriendlySetup);
     assert!(state.friendly_home.is_some());
 
@@ -48,20 +77,13 @@ fn choose_teams_edit_formations_then_play() {
     let mut state = AppState::sample();
     state.navigate(Screen::FriendlySetup);
 
-    // Local: activar «Local» y elegir el primer equipo del selector agrupado.
+    // Local: activar «Local» y elegir el primer equipo de la jerarquía.
     state.set_cursor(0);
     state.activate();
     assert_eq!(state.screen, Screen::TeamPicker);
-    let first_team = state
-        .menu_items()
-        .iter()
-        .position(|item| matches!(item.action, Action::PickTeam(_)))
-        .expect("hay equipos en el selector");
-    state.set_cursor(first_team);
-    state.activate();
-    let home = state.friendly_home.expect("local elegido");
+    let home = pick_first_team(&mut state);
 
-    // Visitante: un equipo distinto del local.
+    // Visitante: se usa la búsqueda para elegir otro equipo distinto.
     let away_item = state
         .menu_items()
         .iter()
@@ -69,6 +91,15 @@ fn choose_teams_edit_formations_then_play() {
         .expect("ítem visitante");
     state.set_cursor(away_item);
     state.activate();
+    let other_name = state
+        .world
+        .teams
+        .values()
+        .find(|team| team.id != home)
+        .expect("hay más de un equipo")
+        .name
+        .clone();
+    state.picker_set_query(&other_name);
     let other_team = state
         .menu_items()
         .iter()
@@ -118,7 +149,7 @@ fn choose_teams_edit_formations_then_play() {
 }
 
 #[test]
-fn team_picker_shows_group_headings() {
+fn team_picker_shows_hierarchy_entries() {
     let mut state = AppState::sample();
     state.navigate(Screen::FriendlySetup);
     state.set_cursor(0);
@@ -126,11 +157,17 @@ fn team_picker_shows_group_headings() {
     assert_eq!(state.screen, Screen::TeamPicker);
 
     let items = state.menu_items();
-    let headings = items
+    let countries = items
         .iter()
-        .filter(|item| item.action == Action::Heading)
+        .filter(|item| matches!(item.action, Action::PickerCountry(_)))
         .count();
-    assert!(headings >= 8, "encabezados por país y división: {headings}");
+    assert!(countries >= 8, "países en el primer nivel: {countries}");
+    assert!(
+        items
+            .iter()
+            .any(|item| item.action == Action::PickerCountry(rb_ui::PickerScope::National)),
+        "las selecciones son una categoría propia"
+    );
     assert!(
         items.last().unwrap().action == Action::Back,
         "el menú cierra con Volver"
@@ -209,14 +246,14 @@ fn picker_empty_search_clears_filter() {
     state.navigate(Screen::FriendlySetup);
     state.set_cursor(0);
     state.activate();
-    let total = state.picker_result_count();
+    let total = state.sorted_team_ids().len();
 
     state.picker_set_query("sur");
     assert!(state.picker_result_count() < total);
     state.begin_prompt(PromptTarget::PickerSearch);
     state.submit_prompt("").unwrap();
     assert_eq!(state.picker_query(), "");
-    assert_eq!(state.picker_result_count(), total);
+    assert_eq!(state.sorted_team_ids().len(), total);
 }
 
 /// Helper de test: la consola usa `Command::LoadSave`, expuesto en el crate.

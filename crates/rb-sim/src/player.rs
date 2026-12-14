@@ -8,6 +8,11 @@ use rb_data::{
 use crate::ai::AiRole;
 use crate::geometry;
 
+/// Multiplicador de velocidad cuando el jugador corre a fondo (sprint).
+pub const SPRINT_SPEED_FACTOR: f32 = 1.16;
+/// Multiplicador extra durante el impulso de gambeta.
+pub const BURST_SPEED_FACTOR: f32 = 1.30;
+
 /// Pose coherente del jugador en un instante, derivada de su movimiento y de
 /// las animaciones en curso. La usa el render para elegir el sprite o el clip.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -186,7 +191,7 @@ impl MatchPlayer {
     }
 
     pub fn acceleration(&self) -> f32 {
-        4.5 + (self.attributes.acceleration as f32 / 99.0) * 7.0
+        4.5 + (self.attributes.acceleration as f32 / 99.0) * 7.5
     }
 
     pub fn control_radius(&self) -> f32 {
@@ -318,6 +323,82 @@ impl MatchTeam {
             1.0 - slot.y
         };
         Vec2::new(x * geometry::PITCH_LENGTH, y * geometry::PITCH_WIDTH)
+    }
+
+    /// Cantidad de arqueros en cancha (posición natural `Gk`).
+    pub fn goalkeepers_on_pitch(&self) -> usize {
+        self.players
+            .iter()
+            .filter(|p| p.on_pitch && !p.sent_off && p.is_goalkeeper())
+            .count()
+    }
+
+    /// Garantiza exactamente un arquero en cancha.
+    ///
+    /// Las sustituciones y las expulsiones podían dejar dos jugadores con
+    /// posición `Gk` a la vez (o ninguno). Si sobra alguno, se queda el de
+    /// mejores reflejos y los demás vuelven a su puesto de campo; si no hay
+    /// ninguno, el jugador más cercano al arco propio se pone los guantes.
+    /// Es idempotente y determinista.
+    pub fn normalize_goalkeepers(&mut self) {
+        let mut keepers: Vec<usize> = self
+            .players
+            .iter()
+            .enumerate()
+            .filter(|(_, p)| p.on_pitch && !p.sent_off && p.is_goalkeeper())
+            .map(|(i, _)| i)
+            .collect();
+        match keepers.len() {
+            1 => {}
+            0 => {
+                let own_goal = geometry::goal_center(geometry::defending_goal(self.attacking_dir));
+                let Some(best) = self
+                    .players
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, p)| p.on_pitch && !p.sent_off)
+                    .min_by(|(ia, a), (ib, b)| {
+                        let da = a.pos.distance_sq(own_goal);
+                        let db = b.pos.distance_sq(own_goal);
+                        da.partial_cmp(&db)
+                            .unwrap_or(std::cmp::Ordering::Equal)
+                            .then(ia.cmp(ib))
+                    })
+                    .map(|(i, _)| i)
+                else {
+                    return;
+                };
+                self.players[best].position = Position::Gk;
+                self.players[best].role = AiRole::from_position(Position::Gk);
+            }
+            _ => {
+                keepers.sort_by(|a, b| {
+                    self.players[*b]
+                        .attributes
+                        .gk_reflexes
+                        .cmp(&self.players[*a].attributes.gk_reflexes)
+                        .then(a.cmp(b))
+                });
+                let keep = keepers[0];
+                for index in keepers.into_iter().filter(|i| *i != keep) {
+                    // Vuelve al puesto que pide su lugar en la formación; si el
+                    // lugar es de arquero, se reubica como defensor central.
+                    let slot_position = self
+                        .formation
+                        .slots
+                        .get(self.players[index].formation_slot)
+                        .map(|slot| slot.position)
+                        .unwrap_or(Position::Cb);
+                    let position = if slot_position.is_goalkeeper() {
+                        Position::Cb
+                    } else {
+                        slot_position
+                    };
+                    self.players[index].position = position;
+                    self.players[index].role = AiRole::from_position(position);
+                }
+            }
+        }
     }
 }
 
@@ -460,7 +541,7 @@ pub fn build_match_team(
 
     let _ = starters_count;
 
-    MatchTeam {
+    let mut team = MatchTeam {
         team_id,
         name,
         short_name,
@@ -473,7 +554,11 @@ pub fn build_match_team(
         tactics,
         formation,
         players,
-    }
+    };
+    // Un equipo sale a la cancha con exactamente un arquero, aunque la
+    // formación traiga más de un puesto de arquero o el plantel sea raro.
+    team.normalize_goalkeepers();
+    team
 }
 
 /// Jugador de relleno para equipos con plantel incompleto.
@@ -540,6 +625,59 @@ mod tests {
             assert!(p.max_speed() >= 4.8 && p.max_speed() <= 8.4);
             assert!(p.acceleration() > 0.0);
         }
+    }
+
+    #[test]
+    fn a_lineup_always_has_exactly_one_goalkeeper() {
+        let world = World::sample();
+        let team_id = *world.teams.keys().next().unwrap();
+        let team = build_match_team(&world, team_id, 1.0, 7);
+        assert_eq!(team.goalkeepers_on_pitch(), 1);
+        assert!(team.goalkeeper_index().is_some());
+    }
+
+    #[test]
+    fn a_formation_with_two_keeper_slots_still_fields_one() {
+        let mut world = World::sample();
+        let team_id = *world.teams.keys().next().unwrap();
+        let formation = &mut world.teams.get_mut(&team_id).unwrap().tactics.formation;
+        formation.slots[1].position = Position::Gk;
+        formation.slots[2].position = Position::Gk;
+        let team = build_match_team(&world, team_id, 1.0, 7);
+        assert_eq!(team.goalkeepers_on_pitch(), 1);
+        assert_eq!(team.on_pitch_indices().len(), 11);
+    }
+
+    #[test]
+    fn extra_keepers_are_converted_to_outfield_players() {
+        let world = World::sample();
+        let team_id = *world.teams.keys().next().unwrap();
+        let mut team = build_match_team(&world, team_id, 1.0, 7);
+        // Dos arqueros en cancha: el peor de reflejos pierde los guantes.
+        let second = team
+            .on_pitch_indices()
+            .into_iter()
+            .find(|i| !team.players[*i].is_goalkeeper())
+            .unwrap();
+        team.players[second].position = Position::Gk;
+        team.normalize_goalkeepers();
+        assert_eq!(team.goalkeepers_on_pitch(), 1);
+        assert!(!team.players[second].is_goalkeeper());
+        assert_eq!(team.players[second].role, AiRole::from_position(team.players[second].position));
+    }
+
+    #[test]
+    fn no_keeper_promotes_the_closest_player_to_the_goal() {
+        let world = World::sample();
+        let team_id = *world.teams.keys().next().unwrap();
+        let mut team = build_match_team(&world, team_id, 1.0, 7);
+        let keeper = team.goalkeeper_index().unwrap();
+        team.players[keeper].position = Position::Cb;
+        team.players[keeper].role = AiRole::from_position(Position::Cb);
+        assert_eq!(team.goalkeepers_on_pitch(), 0);
+        team.normalize_goalkeepers();
+        assert_eq!(team.goalkeepers_on_pitch(), 1);
+        assert!(team.goalkeeper_index().is_some());
     }
 
     #[test]

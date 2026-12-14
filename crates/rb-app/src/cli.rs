@@ -282,7 +282,7 @@ fn watch(
             match event {
                 InputEvent::Close => window.close(),
                 InputEvent::KeyDown(Key::Escape) => window.close(),
-                InputEvent::Resize { width, height } => fb.resize(width, height),
+                InputEvent::Resize { .. } => {}
                 _ => {}
             }
         }
@@ -295,10 +295,7 @@ fn watch(
         last = now;
         engine.step(dt);
 
-        let (w, h) = window.size();
-        if fb.width() != w || fb.height() != h {
-            fb.resize(w, h);
-        }
+        // El framebuffer mantiene su tamaño lógico: la ventana lo escala.
         fb.clear(Color::rgb(18, 70, 34));
         let camera = Camera::broadcast(engine.ball.pos);
         draw_pitch(&mut fb, &camera);

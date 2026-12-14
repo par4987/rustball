@@ -543,7 +543,12 @@ impl TrainingEngine {
 fn move_player(player: &mut MatchPlayer, dt: f32) {
     let delta = player.target - player.pos;
     let distance = delta.length();
-    let speed = player.effective_speed() * if player.sprint { 1.12 } else { 1.0 };
+    let speed = player.effective_speed()
+        * if player.sprint {
+            crate::player::SPRINT_SPEED_FACTOR
+        } else {
+            1.0
+        };
     let desired = if distance > 0.2 {
         delta.normalized_or_zero() * speed.min(distance * 5.0)
     } else {

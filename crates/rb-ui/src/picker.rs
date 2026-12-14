@@ -249,6 +249,241 @@ pub fn team_groups(world: &World, teams: &[TeamId]) -> Vec<TeamGroup> {
     groups.into_values().collect()
 }
 
+/// Nivel del selector jerárquico de equipos.
+///
+/// El flujo estilo PES es país -> división -> equipo; la búsqueda de texto
+/// salta la jerarquía y muestra la lista plana agrupada.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PickerStage {
+    /// Eligiendo país (o «Selecciones nacionales»).
+    #[default]
+    Country,
+    /// Eligiendo división/liga dentro del país.
+    Division,
+    /// Eligiendo equipo dentro de la división.
+    Team,
+}
+
+impl PickerStage {
+    /// Posición del nivel en la jerarquía (0 país, 1 división, 2 equipo).
+    pub fn depth(self) -> usize {
+        match self {
+            PickerStage::Country => 0,
+            PickerStage::Division => 1,
+            PickerStage::Team => 2,
+        }
+    }
+}
+
+/// Rama elegida del selector: un país de clubes o las selecciones.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PickerScope {
+    /// Clubes de un país.
+    Country(String),
+    /// Selecciones nacionales, como categoría propia.
+    National,
+}
+
+impl PickerScope {
+    /// Nombre legible de la rama.
+    pub fn label(&self) -> String {
+        match self {
+            PickerScope::Country(country) => country.clone(),
+            PickerScope::National => "Selecciones nacionales".into(),
+        }
+    }
+}
+
+/// Estado de navegación del selector jerárquico país -> división -> equipo.
+///
+/// Lo guarda la pantalla entre cuadros: [`TeamPickerPath::up`] es la vuelta
+/// atrás de un nivel y se usa antes de abandonar el selector.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct TeamPickerPath {
+    pub stage: PickerStage,
+    pub scope: Option<PickerScope>,
+    pub division: Option<String>,
+}
+
+impl TeamPickerPath {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Vuelve al primer nivel (al abrir el selector o al elegir un equipo).
+    pub fn reset(&mut self) {
+        *self = Self::default();
+    }
+
+    /// Entra a un país o a las selecciones: ahora se eligen divisiones.
+    pub fn enter_scope(&mut self, scope: PickerScope) {
+        self.scope = Some(scope);
+        self.division = None;
+        self.stage = PickerStage::Division;
+    }
+
+    /// Entra a una división: ahora se eligen equipos.
+    pub fn enter_division(&mut self, division: impl Into<String>) {
+        self.division = Some(division.into());
+        self.stage = PickerStage::Team;
+    }
+
+    /// Sube un nivel. Devuelve `true` si sigue dentro del selector y `false`
+    /// si ya estaba en el primer nivel (hay que salir de la pantalla).
+    pub fn up(&mut self) -> bool {
+        match self.stage {
+            PickerStage::Team => {
+                self.stage = PickerStage::Division;
+                self.division = None;
+                true
+            }
+            PickerStage::Division => {
+                self.stage = PickerStage::Country;
+                self.scope = None;
+                true
+            }
+            PickerStage::Country => false,
+        }
+    }
+
+    /// Migas de pan de la rama actual ("Argentina › Primera División").
+    pub fn breadcrumb(&self) -> String {
+        let mut parts = Vec::new();
+        if let Some(scope) = &self.scope {
+            parts.push(scope.label());
+        }
+        if let Some(division) = &self.division {
+            parts.push(if division.is_empty() {
+                "Sin división".to_string()
+            } else {
+                division.clone()
+            });
+        }
+        parts.join(" › ")
+    }
+}
+
+/// Entrada del nivel país del selector.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CountryEntry {
+    pub scope: PickerScope,
+    pub teams: usize,
+    pub divisions: usize,
+}
+
+impl CountryEntry {
+    /// Texto del ítem: país con cantidad de divisiones y equipos.
+    pub fn label(&self) -> String {
+        match &self.scope {
+            PickerScope::National => format!("SELECCIONES NACIONALES ({})", self.teams),
+            PickerScope::Country(country) => {
+                if self.divisions > 1 {
+                    format!(
+                        "{} · {} divisiones ({})",
+                        country.to_uppercase(),
+                        self.divisions,
+                        self.teams
+                    )
+                } else {
+                    format!("{} ({})", country.to_uppercase(), self.teams)
+                }
+            }
+        }
+    }
+}
+
+/// Entrada del nivel división del selector.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DivisionEntry {
+    /// Nombre de la liga; vacío si el equipo no juega ninguna.
+    pub name: String,
+    /// Nivel de la división (0 en selecciones, `u8::MAX` sin liga).
+    pub level: u8,
+    pub teams: usize,
+}
+
+impl DivisionEntry {
+    /// Texto del ítem: liga, nivel y cantidad de equipos.
+    pub fn label(&self) -> String {
+        match (self.name.is_empty(), self.level) {
+            (true, _) => format!("Sin división ({})", self.teams),
+            (false, level) if level != u8::MAX => {
+                format!("{} · Nivel {} ({})", self.name, level, self.teams)
+            }
+            (false, _) => format!("{} ({})", self.name, self.teams),
+        }
+    }
+}
+
+/// Países con equipos en la lista y el grupo de selecciones, en el orden de
+/// [`team_groups`] (país alfabético y selecciones al final).
+pub fn country_entries(world: &World, teams: &[TeamId]) -> Vec<CountryEntry> {
+    let mut entries: Vec<CountryEntry> = Vec::new();
+    for group in team_groups(world, teams) {
+        let scope = if group.national {
+            PickerScope::National
+        } else {
+            PickerScope::Country(group.country.clone())
+        };
+        match entries.iter_mut().find(|entry| entry.scope == scope) {
+            Some(entry) => {
+                entry.teams += group.teams.len();
+                entry.divisions += 1;
+            }
+            None => entries.push(CountryEntry {
+                scope,
+                teams: group.teams.len(),
+                divisions: 1,
+            }),
+        }
+    }
+    entries
+}
+
+/// Divisiones de la rama elegida (una sola entrada ficticia si son selecciones).
+pub fn division_entries(
+    world: &World,
+    teams: &[TeamId],
+    scope: &PickerScope,
+) -> Vec<DivisionEntry> {
+    let mut entries = Vec::new();
+    for group in team_groups(world, teams) {
+        let belongs = match scope {
+            PickerScope::National => group.national,
+            PickerScope::Country(country) => !group.national && &group.country == country,
+        };
+        if belongs {
+            entries.push(DivisionEntry {
+                name: group.division,
+                level: group.level,
+                teams: group.teams.len(),
+            });
+        }
+    }
+    entries
+}
+
+/// Equipos de la división elegida dentro de la rama actual.
+pub fn scope_teams(
+    world: &World,
+    teams: &[TeamId],
+    scope: &PickerScope,
+    division: &str,
+) -> Vec<TeamId> {
+    let mut out = Vec::new();
+    for group in team_groups(world, teams) {
+        let belongs = match scope {
+            PickerScope::National => group.national,
+            PickerScope::Country(country) => !group.national && &group.country == country,
+        };
+        if belongs && group.division == division {
+            out.extend(group.teams);
+        }
+    }
+    out
+}
+
+
 /// Filtro incremental + criterio de orden del selector.
 ///
 /// Es estado puro (sin mundo): la pantalla decide sobre qué textos lo aplica.
@@ -589,5 +824,103 @@ mod tests {
         assert!(!groups[0].national);
         assert_eq!(groups[0].division, "");
         assert_eq!(groups[0].heading(), "SIN PAÍS | Sin liga (1)");
+    }
+
+    #[test]
+    fn picker_path_navigates_deep_and_back() {
+        let mut path = TeamPickerPath::new();
+        assert_eq!(path.stage, PickerStage::Country);
+        assert_eq!(path.breadcrumb(), "");
+
+        path.enter_scope(PickerScope::Country("Argentina".into()));
+        assert_eq!(path.stage, PickerStage::Division);
+        assert_eq!(path.breadcrumb(), "Argentina");
+
+        path.enter_division("Primera");
+        assert_eq!(path.stage, PickerStage::Team);
+        assert_eq!(path.breadcrumb(), "Argentina › Primera");
+
+        assert!(path.up(), "de equipo a división");
+        assert_eq!(path.stage, PickerStage::Division);
+        assert_eq!(path.division, None);
+        assert!(path.up(), "de división a país");
+        assert_eq!(path.stage, PickerStage::Country);
+        assert_eq!(path.scope, None);
+        assert!(!path.up(), "en el primer nivel ya hay que salir del selector");
+    }
+
+    #[test]
+    fn picker_path_national_branch_and_reset() {
+        let mut path = TeamPickerPath::new();
+        path.enter_scope(PickerScope::National);
+        path.enter_division("");
+        assert_eq!(path.breadcrumb(), "Selecciones nacionales › Sin división");
+        path.reset();
+        assert_eq!(path, TeamPickerPath::new());
+    }
+
+    #[test]
+    fn country_entries_cover_every_team_and_group_selections() {
+        let world = World::sample();
+        let ids: Vec<TeamId> = world.teams.keys().copied().collect();
+        let entries = country_entries(&world, &ids);
+        let total: usize = entries.iter().map(|entry| entry.teams).sum();
+        assert_eq!(total, ids.len(), "cada equipo cae en una sola entrada");
+
+        let national = entries
+            .iter()
+            .find(|entry| entry.scope == PickerScope::National)
+            .expect("el mundo de ejemplo trae selecciones");
+        assert_eq!(
+            entries.last().unwrap().scope,
+            PickerScope::National,
+            "las selecciones van al final"
+        );
+        assert_eq!(
+            national.teams,
+            rb_data::international::national_teams(&world).len()
+        );
+        assert!(national.label().starts_with("SELECCIONES NACIONALES"));
+
+        // Los países quedan ordenados alfabéticamente (sin acentos).
+        let countries: Vec<String> = entries
+            .iter()
+            .filter_map(|entry| match &entry.scope {
+                PickerScope::Country(country) => Some(normalize(country)),
+                PickerScope::National => None,
+            })
+            .collect();
+        let mut sorted = countries.clone();
+        sorted.sort();
+        assert_eq!(countries, sorted);
+    }
+
+    #[test]
+    fn divisions_and_teams_partition_a_country() {
+        let world = World::sample();
+        let ids: Vec<TeamId> = world.teams.keys().copied().collect();
+        let country = country_entries(&world, &ids)
+            .into_iter()
+            .find(|entry| matches!(entry.scope, PickerScope::Country(_)) && entry.teams > 2)
+            .map(|entry| entry.scope)
+            .expect("hay un país con equipos");
+
+        let divisions = division_entries(&world, &ids, &country);
+        assert!(!divisions.is_empty());
+        let expected: usize = country_entries(&world, &ids)
+            .iter()
+            .find(|entry| entry.scope == country)
+            .unwrap()
+            .teams;
+        let mut teams: Vec<TeamId> = divisions
+            .iter()
+            .flat_map(|division| scope_teams(&world, &ids, &country, &division.name))
+            .collect();
+        teams.sort();
+        teams.dedup();
+        assert_eq!(teams.len(), expected, "las divisiones cubren el país entero");
+        assert!(divisions
+            .iter()
+            .all(|division| !division.label().is_empty()));
     }
 }
