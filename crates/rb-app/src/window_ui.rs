@@ -18,8 +18,8 @@ use rb_render::{
     draw_match_view,
     draw_match_view_at, draw_match_view_full, draw_menu,
     draw_message, draw_overlay, draw_panel,
-    draw_players, draw_prompt, draw_weather, text, BallSprite, BallTrailStyle, Camera, Color,
-    Framebuffer,
+    draw_players, draw_prompt, draw_weather, text, BallSprite, BallTrailStyle, Camera,
+    CelebrationStyle, Color, Framebuffer,
     GamepadButtons, HudState, InputEvent, Key, PlayerSprite, PostStyle, StadiumStyle, Theme,
     WeatherStyle, Window,
 };
@@ -779,28 +779,123 @@ pub fn snapshot(world: World, dir: &str) -> io::Result<()> {
         );
         write_bmp(&match_fb, &format!("{dir}/hud_rules.bmp"))?;
 
-        // Pantallas de presentación del partido.
-        draw_match_intro(
+        // HUD de momentos destacados y velo de transición sobre el mismo cuadro.
+        let moments = [
+            rb_render::Moment::new(rb_render::MomentKind::Goal, "GOL · 63' J. Pérez"),
+            rb_render::Moment::new(rb_render::MomentKind::Save, "ATAJADA · R. Gómez"),
+            rb_render::Moment::new(rb_render::MomentKind::Foul, "FALTA · NORTE"),
+        ];
+        rb_render::draw_moment_banner(
             &mut match_fb,
+            rb_render::MomentKind::Save,
+            "ATAJADA · R. Gómez",
+            0.5,
+        );
+        let moments_x = match_fb.width() as i32 - 450;
+        rb_render::draw_moment_bar(&mut match_fb, &moments, moments_x, 64);
+        write_bmp(&match_fb, &format!("{dir}/moments.bmp"))?;
+        let mut transition = rb_render::SceneTransition::new();
+        transition.trigger(0.8);
+        transition.update(0.2);
+        transition.draw(&mut match_fb, Color::BLACK);
+        write_bmp(&match_fb, &format!("{dir}/transition.bmp"))?;
+
+        // Pantallas de presentación del partido: intro con escudos, VS,
+        // formaciones, estadio y clima.
+        let stadium = world
+            .team(ids[0])
+            .map(|team| team.stadium.clone())
+            .unwrap_or_default();
+        let intro = rb_render::MatchIntro {
+            home_name: engine.teams[0].name.as_str(),
+            away_name: engine.teams[1].name.as_str(),
+            home_color: Color::rgb(200, 48, 48),
+            away_color: Color::rgb(48, 96, 200),
+            home_formation: engine.teams[0].formation.name.as_str(),
+            away_formation: engine.teams[1].formation.name.as_str(),
+            stadium: stadium.as_str(),
+            weather: engine.weather(),
+        };
+        rb_render::draw_match_intro(&mut match_fb, &intro, 1.0);
+        write_bmp(&match_fb, &format!("{dir}/intro.bmp"))?;
+        rb_render::draw_match_intro(&mut match_fb, &intro, 0.35);
+        write_bmp(&match_fb, &format!("{dir}/intro_entrance.bmp"))?;
+
+        // Festejo de gol: cámara cercana al goleador, jugadores festejando y
+        // cartel con goleador y minuto.
+        let scorer = engine.teams[0]
+            .players
+            .iter()
+            .find(|player| player.on_pitch && !player.sent_off && !player.is_goalkeeper())
+            .map(|player| (player.name.clone(), player.number, player.pos))
+            .unwrap_or_else(|| ("Julián Pérez".to_string(), 10, engine.ball.pos));
+        let celebration = Celebration {
+            team_name: engine.teams[0].name.clone(),
+            color: Color::rgb(200, 48, 48),
+            scorer: scorer.0.clone(),
+            minute: 63.0,
+            timer: CELEBRATION_SECONDS - 1.2,
+            duration: CELEBRATION_SECONDS,
+            team_index: 0,
+            scorer_pos: scorer.2,
+            scorer_number: Some(scorer.1),
+            style: CelebrationStyle::ArmsUp,
+        };
+        render_celebration(
+            &mut match_fb,
+            &engine,
+            &celebration,
+            Color::rgb(200, 48, 48),
+            Color::rgb(48, 96, 200),
+            Color::rgb(0, 170, 0),
+            Color::rgb(255, 136, 0),
+            world.settings.camera_height,
+            6.0,
+        );
+        write_bmp(&match_fb, &format!("{dir}/celebration.bmp"))?;
+        let late_celebration = Celebration {
+            timer: CELEBRATION_SECONDS - 2.4,
+            ..celebration
+        };
+        render_celebration(
+            &mut match_fb,
+            &engine,
+            &late_celebration,
+            Color::rgb(200, 48, 48),
+            Color::rgb(48, 96, 200),
+            Color::rgb(0, 170, 0),
+            Color::rgb(255, 136, 0),
+            world.settings.camera_height,
+            9.0,
+        );
+        write_bmp(&match_fb, &format!("{dir}/celebration_late.bmp"))?;
+
+        // Repetición del gol: cámara cercana al autor, ángulo, velocidad y REP.
+        let replay = ReplayState {
+            // Dos cuadros iguales con índice 1: progreso 0.5 para la captura.
+            frames: vec![capture_frame(&engine), capture_frame(&engine)],
+            index: 1,
+            timer: 0.0,
+            scorer: scorer.0.clone(),
+            team_name: engine.teams[0].name.clone(),
+            team_color: Color::rgb(200, 48, 48),
+            minute: 63.0,
+            scorer_team: 0,
+            scorer_number: Some(scorer.1),
+        };
+        render_replay(
+            &mut match_fb,
+            &replay,
             &engine.teams[0].name,
             &engine.teams[1].name,
             Color::rgb(200, 48, 48),
             Color::rgb(48, 96, 200),
-            &engine.teams[0].formation.name,
-            &engine.teams[1].formation.name,
-            &theme,
+            Color::rgb(0, 170, 0),
+            Color::rgb(255, 136, 0),
+            &engine,
+            8.0,
         );
-        write_bmp(&match_fb, &format!("{dir}/intro.bmp"))?;
-
-        draw_goal_celebration(
-            &mut match_fb,
-            "Atlético del Sur",
-            Color::rgb(200, 48, 48),
-            "Julián Pérez",
-            63.0,
-            &theme,
-        );
-        write_bmp(&match_fb, &format!("{dir}/celebration.bmp"))?;
+        write_bmp(&match_fb, &format!("{dir}/replay.bmp"))?;
 
         // Captura de la tanda de penales interactiva.
         let mut shootout_engine = MatchEngine::new(
@@ -2662,6 +2757,10 @@ fn play_match(
 
     let home_name = team_name(world, home);
     let away_name = team_name(world, away);
+    let home_stadium = world
+        .team(home)
+        .map(|team| team.stadium.clone())
+        .unwrap_or_default();
     let home_color = kit_color(world, home, false);
     let away_color = kit_color(world, away, false);
     let home_gk = kit_color(world, home, true);
@@ -2700,7 +2799,7 @@ fn play_match(
     let two_player = human_teams[1].is_some();
     let mut event_index = 0usize;
     let mut feed: Vec<(String, f32)> = Vec::new();
-    let mut banner: Option<(String, f32)> = None;
+    let mut banner: Option<Banner> = None;
     let smoke_frames: Option<u32> = std::env::var("RUSTBALL_FRAMES")
         .ok()
         .and_then(|value| value.parse().ok());
@@ -2713,8 +2812,12 @@ fn play_match(
     let mut replay: Option<ReplayState> = None;
     let mut celebration: Option<Celebration> = None;
     let mut pending_replay: Option<Vec<ReplayFrame>> = None;
+    // Momentos destacados recientes (gol, atajada, falta...) para la barra HUD.
+    let mut moments: Vec<rb_render::Moment> = Vec::new();
+    // Fundido entre juego, festejo y repetición.
+    let mut transition = rb_render::SceneTransition::new();
     let mut intro_active = smoke_frames.is_none();
-    let mut intro_timer = 2.5f32;
+    let mut intro_timer = MATCH_INTRO_SECONDS;
     audio.stop_menu_music();
     audio.set_crowd_mood(CrowdMood::Calm);
     audio.start_crowd();
@@ -2736,7 +2839,10 @@ fn play_match(
                     pressed.insert(key);
                     if intro_active {
                         match key {
-                            Key::Enter | Key::Space | Key::Escape => intro_active = false,
+                            Key::Enter | Key::Space | Key::Escape => {
+                                intro_active = false;
+                                transition.trigger(0.5);
+                            }
                             Key::Q => break 'match_loop engine.result().unwrap_or_default(),
                             _ => {}
                         }
@@ -2745,6 +2851,7 @@ fn play_match(
                     if replay.is_some() {
                         if key == Key::Enter || key == Key::Escape {
                             replay = None;
+                            transition.trigger(0.4);
                         }
                         continue;
                     }
@@ -2814,11 +2921,11 @@ fn play_match(
                         Key::M => audio.set_muted(!audio.is_muted()),
                         Key::C => {
                             camera_mode = camera_mode.next();
-                            banner = Some((format!("Cámara: {}", camera_mode.label()), 1.2));
+                            banner = Some(Banner::new(format!("Cámara: {}", camera_mode.label()), 1.2));
                         }
                         Key::P => {
                             profile = profile.next();
-                            banner = Some((format!("Perfil de control: {}", profile.label()), 1.6));
+                            banner = Some(Banner::new(format!("Perfil de control: {}", profile.label()), 1.6));
                         }
                         Key::Num0 => {
                             // P2 de teclado: con el balón en manos del arquero
@@ -2982,21 +3089,27 @@ fn play_match(
         }
 
         if intro_active {
-            draw_match_intro(
+            let progress = (1.0 - intro_timer / MATCH_INTRO_SECONDS).clamp(0.0, 1.0);
+            rb_render::draw_match_intro(
                 fb,
-                &home_name,
-                &away_name,
-                home_color,
-                away_color,
-                &engine.teams[0].formation.name,
-                &engine.teams[1].formation.name,
-                &theme,
+                &rb_render::MatchIntro {
+                    home_name: home_name.as_str(),
+                    away_name: away_name.as_str(),
+                    home_color,
+                    away_color,
+                    home_formation: engine.teams[0].formation.name.as_str(),
+                    away_formation: engine.teams[1].formation.name.as_str(),
+                    stadium: home_stadium.as_str(),
+                    weather: match_weather,
+                },
+                progress,
             );
             window.present(fb);
             std::thread::sleep(Duration::from_millis(16));
             intro_timer -= 0.016;
             if intro_timer <= 0.0 {
                 intro_active = false;
+                transition.trigger(0.5);
             }
             continue;
         }
@@ -3011,13 +3124,21 @@ fn play_match(
                 done = current.timer <= 0.0;
             }
             if done {
-                celebration = None;
-                if let Some(frames) = pending_replay.take() {
-                    replay = Some(ReplayState {
-                        frames,
-                        index: 0,
-                        timer: 0.0,
-                    });
+                if let Some(current) = celebration.take() {
+                    if let Some(frames) = pending_replay.take() {
+                        replay = Some(ReplayState {
+                            frames,
+                            index: 0,
+                            timer: 0.0,
+                            scorer: current.scorer,
+                            team_name: current.team_name,
+                            team_color: current.color,
+                            minute: current.minute,
+                            scorer_team: current.team_index,
+                            scorer_number: current.scorer_number,
+                        });
+                    }
+                    transition.trigger(0.6);
                 }
             }
         } else if pause.is_none() && !engine.finished() && replay.is_some() {
@@ -3025,13 +3146,16 @@ fn play_match(
             let now = Instant::now();
             let dt = (now - last).as_secs_f32().min(0.05);
             last = now;
-            state.timer += dt;
+            // La repetición frena hacia el gol y va cambiando de ángulo.
+            state.timer += dt * rb_render::replay_speed(state.progress());
             while state.timer >= 1.0 / 30.0 {
                 state.timer -= 1.0 / 30.0;
                 state.index += 1;
             }
             if state.index < state.frames.len() {
                 replay = Some(state);
+            } else {
+                transition.trigger(0.6);
             }
         } else if pause.is_none() && !engine.finished() {
             let now = Instant::now();
@@ -3234,7 +3358,7 @@ fn play_match(
                 // `Back` rota el perfil de control durante el partido.
                 if slot == 0 && now.buttons.back && !previous.buttons.back {
                     profile = profile.next();
-                    banner = Some((format!("Perfil de control: {}", profile.label()), 1.6));
+                    banner = Some(Banner::new(format!("Perfil de control: {}", profile.label()), 1.6));
                 }
                 pad_states[slot] = now;
             }
@@ -3306,6 +3430,7 @@ fn play_match(
                             &mut pending_replay,
                             &history,
                         );
+                        transition.trigger(0.7);
                     }
                     MatchEventKind::PenaltyGoal { team } => {
                         audio.play(Sound::Goal);
@@ -3328,6 +3453,7 @@ fn play_match(
                             &mut pending_replay,
                             &history,
                         );
+                        transition.trigger(0.7);
                     }
                     MatchEventKind::Save { .. } | MatchEventKind::PenaltyMiss { .. } => {
                         audio.play(Sound::Save);
@@ -3372,8 +3498,13 @@ fn play_match(
                     _ => {}
                 }
                 if let Some((description, important)) = describe_event(&engine, &event.kind) {
+                    let moment_kind = moment_kind_for_event(&event.kind);
                     if important {
-                        banner = Some((description.clone(), 2.8));
+                        banner = Some(Banner::moment(moment_kind, description.clone(), 2.8));
+                    }
+                    if let Some(kind) = moment_kind {
+                        moments.insert(0, rb_render::Moment::new(kind, description.clone()));
+                        moments.truncate(4);
                     }
                     feed.push((description, 0.0));
                 }
@@ -3398,18 +3529,23 @@ fn play_match(
         }
         visual_time += 0.016;
 
-        // Envejecer feed y cartel.
+        // Envejecer feed, cartel, momentos y transición.
         let frame_dt = 0.016;
         for entry in feed.iter_mut() {
             entry.1 += frame_dt;
         }
         feed.retain(|(_, age)| *age < FEED_LIFETIME);
-        if let Some((_, remaining)) = banner.as_mut() {
-            *remaining -= frame_dt;
-            if *remaining <= 0.0 {
+        if let Some(current) = banner.as_mut() {
+            current.remaining -= frame_dt;
+            if current.remaining <= 0.0 {
                 banner = None;
             }
         }
+        for moment in moments.iter_mut() {
+            moment.tick(frame_dt);
+        }
+        moments.retain(|moment| moment.alive());
+        transition.update(frame_dt);
         audio.update();
 
         // Foco de cámara suavizado: persigue al balón (o al jugador
@@ -3449,23 +3585,31 @@ fn play_match(
                     None
                 },
             );
+        } else if let Some(current) = &celebration {
+            render_celebration(
+                fb,
+                &engine,
+                current,
+                home_color,
+                away_color,
+                home_gk,
+                away_gk,
+                world.settings.camera_height,
+                visual_time,
+            );
         } else if let Some(state) = &replay {
-            if let Some(frame) = state.frames.get(state.index) {
-                render_replay(
-                    fb,
-                    frame,
-                    &home_name,
-                    &away_name,
-                    home_color,
-                    away_color,
-                    home_gk,
-                    away_gk,
-                    &engine,
-                    camera_mode,
-                    world.settings.camera_height,
-                    visual_time,
-                );
-            }
+            render_replay(
+                fb,
+                state,
+                &home_name,
+                &away_name,
+                home_color,
+                away_color,
+                home_gk,
+                away_gk,
+                &engine,
+                visual_time,
+            );
         } else {
             let trail: Vec<Vec2> = history
                 .iter()
@@ -3521,11 +3665,20 @@ fn play_match(
             rb_render::draw_card(fb, &camera, engine.referee_position().0, color, progress);
         }
 
-        // Cartel de gol/tarjeta y feed de eventos.
-        if let Some((text_value, _)) = &banner {
-            draw_event_banner(fb, text_value);
+        // Cartel de gol/tarjeta, feed y barra de momentos.
+        if let Some(current) = &banner {
+            match current.kind {
+                Some(kind) => {
+                    rb_render::draw_moment_banner(fb, kind, &current.text, current.progress())
+                }
+                None => draw_event_banner(fb, &current.text),
+            }
         }
         draw_event_feed(fb, &feed);
+        if replay.is_none() && celebration.is_none() {
+            let moments_x = fb.width() as i32 - 450;
+            rb_render::draw_moment_bar(fb, &moments, moments_x, 64);
+        }
 
         // Barras de potencia de remate (jugador 1 y 2).
         if pause.is_none() {
@@ -3554,18 +3707,8 @@ fn play_match(
             }
         }
 
-        if let Some(current) = &celebration {
-            draw_goal_celebration(
-                fb,
-                &current.team_name,
-                current.color,
-                &current.scorer,
-                current.minute,
-                &theme,
-            );
-            // Flash de gol al entrar el festejo.
-            rb_render::draw_goal_flash(fb, 2.2 - current.timer, 0.45, Color::WHITE);
-        }
+        // Fundido entre escenas (juego, festejo, repetición).
+        transition.draw(fb, Color::BLACK);
 
         if let Some(menu) = &pause {
             draw_pause_menu(fb, &engine, menu, &theme, profile);
@@ -3594,6 +3737,11 @@ fn play_match(
     Ok(final_score)
 }
 
+/// Duración del festejo de gol antes de la repetición, en segundos.
+const CELEBRATION_SECONDS: f32 = 3.4;
+/// Duración del cartel de presentación antes del partido, en segundos.
+const MATCH_INTRO_SECONDS: f32 = 2.5;
+
 /// Un frame guardado para la repetición de un gol.
 #[derive(Debug, Clone)]
 struct ReplayFrame {
@@ -3609,6 +3757,23 @@ struct ReplayState {
     frames: Vec<ReplayFrame>,
     index: usize,
     timer: f32,
+    scorer: String,
+    team_name: String,
+    team_color: Color,
+    minute: f32,
+    scorer_team: usize,
+    scorer_number: Option<u8>,
+}
+
+impl ReplayState {
+    /// Avance de la repetición 0..1 (1 = el gol).
+    fn progress(&self) -> f32 {
+        if self.frames.is_empty() {
+            0.0
+        } else {
+            (self.index as f32 / self.frames.len() as f32).clamp(0.0, 1.0)
+        }
+    }
 }
 
 /// Festejo de gol antes de la repetición.
@@ -3619,6 +3784,62 @@ struct Celebration {
     scorer: String,
     minute: f32,
     timer: f32,
+    duration: f32,
+    team_index: usize,
+    scorer_pos: Vec2,
+    scorer_number: Option<u8>,
+    style: CelebrationStyle,
+}
+
+impl Celebration {
+    /// Tiempo transcurrido desde que empezó el festejo.
+    fn elapsed(&self) -> f32 {
+        (self.duration - self.timer).clamp(0.0, self.duration)
+    }
+}
+
+/// Cartel de evento en pantalla: texto, tiempo restante y tipo de momento.
+#[derive(Debug, Clone)]
+struct Banner {
+    text: String,
+    remaining: f32,
+    life: f32,
+    kind: Option<rb_render::MomentKind>,
+}
+
+impl Banner {
+    /// Cartel genérico (cámara, perfil de control...).
+    fn new(text: impl Into<String>, remaining: f32) -> Self {
+        Self {
+            text: text.into(),
+            remaining,
+            life: remaining,
+            kind: None,
+        }
+    }
+
+    /// Cartel de un momento del partido, con el color de su tipo.
+    fn moment(
+        kind: Option<rb_render::MomentKind>,
+        text: impl Into<String>,
+        remaining: f32,
+    ) -> Self {
+        Self {
+            text: text.into(),
+            remaining,
+            life: remaining,
+            kind,
+        }
+    }
+
+    /// Avance 0..1 del cartel, para animar el barrido.
+    fn progress(&self) -> f32 {
+        if self.life <= 1e-6 {
+            0.0
+        } else {
+            (1.0 - self.remaining / self.life).clamp(0.0, 1.0)
+        }
+    }
 }
 
 /// Prepara el festejo y la repetición de un gol.
@@ -3646,22 +3867,36 @@ fn start_celebration(
     } else {
         away_color
     };
-    let scorer_name = scorer
-        .and_then(|id| {
-            engine
-                .teams
-                .iter()
-                .flat_map(|t| t.players.iter())
-                .find(|p| p.player_id == *id)
-        })
-        .map(|p| p.name.clone())
+    let scorer_player = scorer.and_then(|id| {
+        engine
+            .teams
+            .iter()
+            .flat_map(|team| team.players.iter())
+            .find(|player| player.player_id == *id)
+    });
+    let scorer_name = scorer_player
+        .map(|player| player.name.clone())
         .unwrap_or_default();
+    let scorer_pos = scorer_player
+        .map(|player| player.pos)
+        .unwrap_or(engine.ball.pos);
+    let scorer_number = scorer_player.map(|player| player.number);
+    // Alterna el estilo por dorsal para que el grupo no festeje como un bloque.
+    let style = match scorer_number {
+        Some(number) if number % 2 == 1 => CelebrationStyle::RunInCircle,
+        _ => CelebrationStyle::ArmsUp,
+    };
     *celebration = Some(Celebration {
         team_name,
         color,
         scorer: scorer_name,
         minute,
-        timer: 2.2,
+        timer: CELEBRATION_SECONDS,
+        duration: CELEBRATION_SECONDS,
+        team_index,
+        scorer_pos,
+        scorer_number,
+        style,
     });
 }
 
@@ -3691,7 +3926,7 @@ fn capture_frame(engine: &MatchEngine) -> ReplayFrame {    let mut players = Vec
 #[allow(clippy::too_many_arguments)]
 fn render_replay(
     fb: &mut Framebuffer,
-    frame: &ReplayFrame,
+    state: &ReplayState,
     home_name: &str,
     away_name: &str,
     home_color: Color,
@@ -3699,12 +3934,22 @@ fn render_replay(
     home_gk: Color,
     away_gk: Color,
     engine: &MatchEngine,
-    camera_mode: CameraMode,
-    camera_height: f32,
     time: f32,
 ) {
+    let Some(frame) = state.frames.get(state.index) else {
+        return;
+    };
+    let progress = state.progress();
     fb.clear(Color::rgb(18, 70, 34));
-    let camera = match_camera(camera_mode, frame.ball, camera_height);
+    // La cámara se acerca al autor del gol (o al balón si no se conoce).
+    let scorer_pos = state.scorer_number.and_then(|number| {
+        frame
+            .players
+            .iter()
+            .find(|(team, squad, ..)| *team == state.scorer_team && *squad == number)
+            .map(|player| player.2)
+    });
+    let camera = rb_render::replay_camera(frame.ball, scorer_pos, progress);
     draw_match_view_at(fb, &camera, &StadiumStyle::default(), time);
 
     let sprites: Vec<PlayerSprite> = frame
@@ -3744,7 +3989,18 @@ fn render_replay(
     hud.stoppage_seconds = clock_added_time(engine);
     draw_hud(fb, &hud, &sprites, Some(frame.ball));
 
-    text::draw_text(fb, 16, 22, "REPETICIÓN", Color::rgb(255, 230, 60), 2);
+    rb_render::draw_replay_badge(
+        fb,
+        &rb_render::ReplayBadge {
+            scorer: &state.scorer,
+            team: &state.team_name,
+            team_color: state.team_color,
+            minute: state.minute,
+            angle: rb_render::replay_angle_index(progress),
+            speed: rb_render::replay_speed(progress),
+        },
+        time,
+    );
     text::draw_text(
         fb,
         16,
@@ -3755,209 +4011,74 @@ fn render_replay(
     );
 }
 
+/// Festejo de gol: cámara cercana al goleador, jugadores festejando y cartel.
 #[allow(clippy::too_many_arguments)]
-fn draw_match_intro(
+fn render_celebration(
     fb: &mut Framebuffer,
-    home_name: &str,
-    away_name: &str,
+    engine: &MatchEngine,
+    celebration: &Celebration,
     home_color: Color,
     away_color: Color,
-    home_formation: &str,
-    away_formation: &str,
-    theme: &Theme,
+    home_gk: Color,
+    away_gk: Color,
+    camera_height: f32,
+    time: f32,
 ) {
-    let width = fb.width() as i32;
-    let height = fb.height() as i32;
-    draw_menu_background(fb, theme);
-    // Franjas diagonales con los colores de cada equipo.
-    fb.fill_polygon(
-        &[(0, 0), (width / 2 - 40, 0), (width / 2 - 240, height), (0, height)],
-        home_color.shade(0.22),
-    );
-    fb.fill_polygon(
-        &[
-            (width, 0),
-            (width / 2 + 40, 0),
-            (width / 2 + 240, height),
-            (width, height),
-        ],
-        away_color.shade(0.22),
-    );
-    fb.blend_rect(width / 2 - 190, 0, 380, height, DEEP, 0.45);
-    fb.fill_rect(0, 0, width, 3, theme.accent);
+    fb.clear(Color::rgb(18, 70, 34));
+    let elapsed = celebration.elapsed();
+    // La cámara de transmisión se funde con la del festejo en medio segundo.
+    let base = match_camera(CameraMode::Broadcast, celebration.scorer_pos, camera_height);
+    let close = rb_render::celebration_camera(celebration.scorer_pos, elapsed);
+    let blend = rb_render::smoothstep(elapsed / 0.5);
+    let camera = base.lerp(&close, blend);
+    draw_match_view_at(fb, &camera, &StadiumStyle::default(), time);
 
-    // Etiqueta superior.
-    let label = "AMISTOSO · RUSTBALL";
-    text::draw_text(
-        fb,
-        width / 2 - text::text_width(label, 1) / 2,
-        34,
-        label,
-        theme.dim,
-        1,
-    );
-
-    let crest = 128;
-    let crest_y = height / 2 - 150;
-    rb_render::draw_team_crest(
-        fb,
-        width / 4 - crest / 2,
-        crest_y,
-        crest,
-        home_name,
-        home_color,
-        Color::WHITE,
-    );
-    rb_render::draw_team_crest(
-        fb,
-        width * 3 / 4 - crest / 2,
-        crest_y,
-        crest,
-        away_name,
-        away_color,
-        Color::WHITE,
-    );
-
-    // VS central.
-    let vs_y = crest_y + crest / 2;
-    fb.fill_circle(width / 2, vs_y, 46, Color::rgb(10, 16, 26));
-    fb.draw_circle(width / 2, vs_y, 46, theme.accent);
-    fb.draw_circle(width / 2, vs_y, 40, GOLD);
-    let vs = "VS";
-    text::draw_text(
-        fb,
-        width / 2 - text::text_width(vs, 3) / 2,
-        vs_y - text::text_height(3) / 2,
-        vs,
-        GOLD,
-        3,
-    );
-
-    let big = 3;
-    let max_name = width / 2 - 90;
-    let home = text::truncate(&home_name.to_uppercase(), max_name, big);
-    let away = text::truncate(&away_name.to_uppercase(), max_name, big);
-    text::draw_text(
-        fb,
-        width / 4 - text::text_width(&home, big) / 2,
-        crest_y + crest + 22,
-        &home,
-        theme.text,
-        big,
-    );
-    text::draw_text(
-        fb,
-        width * 3 / 4 - text::text_width(&away, big) / 2,
-        crest_y + crest + 22,
-        &away,
-        theme.text,
-        big,
-    );
-
-    for (x, color, formation) in [
-        (width / 4, home_color, home_formation),
-        (width * 3 / 4, away_color, away_formation),
-    ] {
-        fb.fill_rounded_rect(x - 80, crest_y + crest + 54, 160, 6, 3, color);
-        let chip_w = text::text_width(formation, 2) + 28;
-        fb.fill_rounded_rect(
-            x - chip_w / 2,
-            crest_y + crest + 72,
-            chip_w,
-            28,
-            6,
-            theme.panel_border,
-        );
-        text::draw_text(
-            fb,
-            x - text::text_width(formation, 2) / 2,
-            crest_y + crest + 82,
-            formation,
-            theme.text,
-            2,
-        );
+    let mut sprites: Vec<PlayerSprite> = Vec::with_capacity(22);
+    for (team_index, team) in engine.teams.iter().enumerate() {
+        for player in team.players.iter() {
+            if !player.on_pitch || player.sent_off {
+                continue;
+            }
+            let kit = match (team_index, player.is_goalkeeper()) {
+                (0, true) => home_gk,
+                (0, false) => home_color,
+                (_, true) => away_gk,
+                (_, false) => away_color,
+            };
+            let sprite = PlayerSprite::new(player.pos, player.number, kit)
+                .with_facing(player.facing)
+                .with_stride((player.vel.length() / 8.0).clamp(0.0, 1.0));
+            if team_index == celebration.team_index {
+                sprites.push(rb_render::celebrate_player(
+                    sprite,
+                    celebration.style,
+                    elapsed,
+                    player.number as u32,
+                ));
+            } else {
+                sprites.push(sprite);
+            }
+        }
     }
+    draw_players(fb, &camera, &sprites);
+    draw_ball(
+        fb,
+        &camera,
+        &BallSprite::new(engine.ball.pos, engine.ball.height),
+    );
+    draw_weather(fb, engine.weather(), &WeatherStyle::default(), time);
+    apply_post(fb, &PostStyle::default());
 
-    let hint = "ENTER / A PARA COMENZAR";
-    let hint_w = text::text_width(hint, 2);
-    fb.fill_rounded_rect(
-        width / 2 - hint_w / 2 - 20,
-        height - 92,
-        hint_w + 40,
-        38,
-        8,
-        theme.accent.shade(0.30),
-    );
-    fb.draw_rect(
-        width / 2 - hint_w / 2 - 20,
-        height - 92,
-        hint_w + 40,
-        38,
-        theme.accent,
-    );
-    text::draw_text(
+    rb_render::draw_celebration_overlay(
         fb,
-        width / 2 - hint_w / 2,
-        height - 76,
-        hint,
-        theme.text,
-        2,
+        &celebration.team_name,
+        celebration.color,
+        &celebration.scorer,
+        celebration.minute,
+        elapsed,
     );
-}
-
-fn draw_goal_celebration(
-    fb: &mut Framebuffer,
-    team_name: &str,
-    color: Color,
-    scorer: &str,
-    minute: f32,
-    theme: &Theme,
-) {
-    let width = fb.width() as i32;
-    let height = fb.height() as i32;
-    for y in 0..height {
-        let t = y as f32 / height.max(1) as f32;
-        fb.fill_rect(0, y, width, 1, color.shade(0.30).lerp(Color::rgb(4, 8, 6), t));
-    }
-    let title = "¡GOL!";
-    let title_scale = 8;
-    let title_w = text::text_width(title, title_scale);
-    text::draw_text(
-        fb,
-        width / 2 - title_w / 2,
-        height / 2 - 120,
-        title,
-        Color::rgb(255, 230, 60),
-        title_scale,
-    );
-    let team = text::truncate(&team_name.to_uppercase(), width - 80, 4);
-    text::draw_text(
-        fb,
-        width / 2 - text::text_width(&team, 4) / 2,
-        height / 2 + 10,
-        &team,
-        theme.text,
-        4,
-    );
-    if !scorer.is_empty() {
-        text::draw_text(
-            fb,
-            width / 2 - text::text_width(scorer, 3) / 2,
-            height / 2 + 70,
-            scorer,
-            theme.accent,
-            3,
-        );
-    }
-    let minute_text = format!("{:.0}'", minute);
-    text::draw_text(
-        fb,
-        width / 2 - text::text_width(&minute_text, 3) / 2,
-        height / 2 + 120,
-        &minute_text,
-        theme.dim,
-        3,
-    );
+    // Flash de gol al entrar el festejo.
+    rb_render::draw_goal_flash(fb, elapsed, 0.5, Color::WHITE);
 }
 
 fn draw_match_summary(
@@ -4734,6 +4855,27 @@ fn describe_event(engine: &MatchEngine, kind: &MatchEventKind) -> Option<(String
         MatchEventKind::Handball { player, .. } => {
             Some((format!("Mano: {}", player_name(*player)), true))
         }
+        _ => None,
+    }
+}
+
+/// Momento destacado que corresponde a un evento del motor (si lo hay).
+fn moment_kind_for_event(kind: &MatchEventKind) -> Option<rb_render::MomentKind> {
+    use rb_render::MomentKind;
+    match kind {
+        MatchEventKind::Goal { .. } | MatchEventKind::PenaltyGoal { .. } => Some(MomentKind::Goal),
+        MatchEventKind::Save { .. } | MatchEventKind::PenaltyMiss { .. } => Some(MomentKind::Save),
+        MatchEventKind::Foul { .. } => Some(MomentKind::Foul),
+        MatchEventKind::YellowCard { .. }
+        | MatchEventKind::RedCard { .. }
+        | MatchEventKind::Handball { .. } => Some(MomentKind::Card),
+        MatchEventKind::Woodwork { .. } => Some(MomentKind::Woodwork),
+        MatchEventKind::Offside { .. } => Some(MomentKind::Offside),
+        MatchEventKind::PenaltyAwarded { .. } | MatchEventKind::PenaltyRetake { .. } => {
+            Some(MomentKind::Penalty)
+        }
+        MatchEventKind::Substitution { .. } => Some(MomentKind::Substitution),
+        MatchEventKind::Injury { .. } => Some(MomentKind::Injury),
         _ => None,
     }
 }
@@ -9117,4 +9259,150 @@ mod tests {
         assert_eq!(scroll_index(4, 5, 10), 4);
         assert_eq!(scroll_index(2, 5, -1), 1);
     }
+
+    #[test]
+    fn moment_kind_for_event_maps_key_events() {
+        use rb_render::MomentKind;
+        let engine = engine_for_pause();
+        let team = engine.teams[0].team_id;
+        let player = engine.teams[0].players[0].player_id;
+        let cases = [
+            (
+                MatchEventKind::Goal {
+                    team,
+                    scorer: Some(player),
+                    own_goal: false,
+                },
+                MomentKind::Goal,
+            ),
+            (MatchEventKind::PenaltyGoal { team }, MomentKind::Goal),
+            (
+                MatchEventKind::Save {
+                    team,
+                    goalkeeper: player,
+                },
+                MomentKind::Save,
+            ),
+            (MatchEventKind::Foul { team, player }, MomentKind::Foul),
+            (
+                MatchEventKind::YellowCard { team, player },
+                MomentKind::Card,
+            ),
+            (MatchEventKind::Woodwork { team }, MomentKind::Woodwork),
+            (
+                MatchEventKind::Offside { team, player },
+                MomentKind::Offside,
+            ),
+            (MatchEventKind::PenaltyAwarded { team }, MomentKind::Penalty),
+            (
+                MatchEventKind::Substitution {
+                    team,
+                    out: player,
+                    in_player: player,
+                },
+                MomentKind::Substitution,
+            ),
+            (
+                MatchEventKind::Injury {
+                    team,
+                    player,
+                    severe: false,
+                },
+                MomentKind::Injury,
+            ),
+        ];
+        for (event, expected) in cases {
+            assert_eq!(moment_kind_for_event(&event), Some(expected));
+        }
+        assert_eq!(moment_kind_for_event(&MatchEventKind::HalfTime), None);
+        assert_eq!(moment_kind_for_event(&MatchEventKind::Kickoff { team }), None);
+    }
+
+    #[test]
+    fn goal_starts_celebration_with_scorer_and_replay_history() {
+        let world = World::sample();
+        let ids: Vec<TeamId> = world.teams.keys().copied().collect();
+        let engine = MatchEngine::new(
+            &world,
+            MatchConfig {
+                home: ids[0],
+                away: ids[1],
+                rules: CompetitionRules::standard(),
+                physics: world.physics,
+                seed: 3,
+            },
+        );
+        let mut history = VecDeque::new();
+        for _ in 0..12 {
+            history.push_back(capture_frame(&engine));
+        }
+        let scorer = engine.teams[0].players[0].player_id;
+        let mut celebration = None;
+        let mut pending = None;
+        start_celebration(
+            &engine,
+            engine.teams[0].team_id,
+            Some(&scorer),
+            63.0,
+            Color::RED,
+            Color::BLUE,
+            &mut celebration,
+            &mut pending,
+            &history,
+        );
+        let festejo = celebration.expect("hay festejo");
+        assert_eq!(festejo.scorer, engine.teams[0].players[0].name);
+        assert_eq!(festejo.minute, 63.0);
+        assert_eq!(festejo.team_index, 0);
+        assert_eq!(festejo.duration, CELEBRATION_SECONDS);
+        assert_eq!(festejo.elapsed(), 0.0);
+        assert_eq!(festejo.scorer_pos, engine.teams[0].players[0].pos);
+        assert_eq!(pending.expect("hay repetición").len(), 12);
+
+        // Un segundo gol no pisa el festejo en curso.
+        let mut current = Some(festejo);
+        let mut again = None;
+        start_celebration(
+            &engine,
+            engine.teams[0].team_id,
+            Some(&scorer),
+            70.0,
+            Color::RED,
+            Color::BLUE,
+            &mut current,
+            &mut again,
+            &history,
+        );
+        assert!(again.is_none());
+        assert_eq!(current.as_ref().unwrap().minute, 63.0);
+
+        // Sin historia no hay repetición ni festejo.
+        let empty = VecDeque::new();
+        let mut third = None;
+        let mut fourth = None;
+        start_celebration(
+            &engine,
+            engine.teams[0].team_id,
+            Some(&scorer),
+            80.0,
+            Color::RED,
+            Color::BLUE,
+            &mut third,
+            &mut fourth,
+            &empty,
+        );
+        assert!(third.is_none());
+        assert!(fourth.is_none());
+    }
+
+    #[test]
+    fn banner_progress_advances_as_time_runs_out() {
+        let mut banner = Banner::moment(Some(rb_render::MomentKind::Goal), "GOL", 2.0);
+        assert_eq!(banner.progress(), 0.0);
+        banner.remaining = 1.0;
+        assert!((banner.progress() - 0.5).abs() < 1e-6);
+        banner.remaining = -1.0;
+        assert_eq!(banner.progress(), 1.0);
+    }
+
 }

@@ -15,6 +15,9 @@ use crate::events::{GoalDisallowedReason, MatchEvent, MatchEventKind};
 use crate::geometry::{self, GoalSide};
 use crate::input::{PlayerInput, ShotKind};
 use crate::player::{build_match_team, MatchPlayer, MatchTeam};
+use crate::tactics::{
+    MarkingScheme, MatchPlan, PlayingStyle, PressingLevel, TacticalPreset, TeamInstructions,
+};
 
 // Acciones de PES (pared, centros, amagues, filigranas, arquero, ...). Vive en
 // un submódulo para que el motor pueda seguir usando sus campos privados.
@@ -52,6 +55,43 @@ impl MatchConfig {
             seed,
         }
     }
+
+    /// Plan táctico con presets de estilo para cada equipo. Se aplica al
+    /// construir el motor con [`MatchEngine::from_setup`].
+    pub fn with_presets(self, home: TacticalPreset, away: TacticalPreset) -> MatchSetup {
+        self.with_plan(MatchPlan::from_presets(home, away))
+    }
+
+    /// Igual que [`MatchConfig::with_presets`] pero con un plan armado a mano.
+    pub fn with_plan(self, plan: MatchPlan) -> MatchSetup {
+        MatchSetup {
+            config: self,
+            plan: Some(plan),
+        }
+    }
+}
+
+/// Configuración de partido más un plan táctico opcional. Es lo que devuelven
+/// [`MatchConfig::with_presets`] y [`MatchConfig::with_plan`].
+#[derive(Debug, Clone)]
+pub struct MatchSetup {
+    pub config: MatchConfig,
+    pub plan: Option<MatchPlan>,
+}
+
+impl MatchSetup {
+    /// Configuración sola, sin plan: el motor usa las tácticas de cada equipo.
+    pub fn new(config: MatchConfig) -> Self {
+        Self {
+            config,
+            plan: None,
+        }
+    }
+
+    /// Construye el motor del partido.
+    pub fn engine(self, world: &World) -> MatchEngine {
+        MatchEngine::from_setup(world, self)
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -85,6 +125,16 @@ pub struct MatchStats {
     pub fouls: [u32; 2],
     pub corners: [u32; 2],
     pub offsides: [u32; 2],
+    /// Recuperaciones de balón (cambios de posesión ganados).
+    pub recoveries: [u32; 2],
+    /// Recuperaciones en campo rival: mide la presión alta.
+    pub high_recoveries: [u32; 2],
+    /// Offsides provocados por la trampa del equipo que defiende.
+    pub trap_offsides: [u32; 2],
+    /// Veces que la trampa quedó rota: el rival recibió a espaldas de la línea.
+    pub trap_breaks: [u32; 2],
+    /// Ataques directos lanzados en la ventana de contragolpe.
+    pub counter_attacks: [u32; 2],
     pub yellow_cards: [u32; 2],
     pub red_cards: [u32; 2],
     pub saves: [u32; 2],
@@ -383,6 +433,8 @@ struct OffsidePending {
 
 pub struct MatchEngine {
     pub config: MatchConfig,
+    /// Instrucciones tácticas base de cada equipo (Game Plan).
+    pub instructions: [TeamInstructions; 2],
     weather: Weather,
     pub teams: [MatchTeam; 2],
     pub ball: MatchBall,
@@ -445,6 +497,13 @@ pub struct MatchEngine {
     /// Tiempo (s) en el que el arquero no puede volver a tomar la pelota con
     /// las manos después de soltarla (Ley 12).
     keeper_release: [f32; 2],
+    /// Último equipo con control del balón: base para contar recuperaciones.
+    last_owner_team: Option<usize>,
+    /// Ventana de contragolpe tras recuperar (segundos reales).
+    counter_timer: [f32; 2],
+    /// La trampa de offside acaba de fallar (segundos reales): la línea no
+    /// vuelve a subir hasta que se reacomode.
+    trap_broken: [f32; 2],
 }
 
 impl MatchEngine {
@@ -456,9 +515,14 @@ impl MatchEngine {
         ];
         teams[0].max_subs = config.rules.substitutions;
         teams[1].max_subs = config.rules.substitutions;
+        let instructions = [
+            TeamInstructions::from_tactics(&teams[0].tactics),
+            TeamInstructions::from_tactics(&teams[1].tactics),
+        ];
 
         let mut engine = Self {
             config,
+            instructions,
             weather: Weather::Clear,
             teams,
             ball: MatchBall::new(),
@@ -507,9 +571,23 @@ impl MatchEngine {
             one_two: None,
             second_press: [None, None],
             keeper_release: [0.0; 2],
+            last_owner_team: None,
+            counter_timer: [0.0; 2],
+            trap_broken: [0.0; 2],
         };
         engine.rng = Rng::new(engine.config.seed);
         engine.begin_restart(RestartKind::Kickoff, 0, geometry::CENTER);
+        engine
+    }
+
+    /// Crea el motor desde una configuración con plan táctico: es el camino
+    /// para aplicar presets de estilo elegidos desde [`MatchConfig`].
+    pub fn from_setup(world: &World, setup: MatchSetup) -> Self {
+        let mut engine = Self::new(world, setup.config);
+        if let Some(plan) = setup.plan {
+            engine.set_instructions(0, plan.home);
+            engine.set_instructions(1, plan.away);
+        }
         engine
     }
 
@@ -591,6 +669,54 @@ impl MatchEngine {
 
     pub fn set_difficulty(&mut self, difficulty: Difficulty) {
         self.difficulty = difficulty;
+    }
+
+    // ------------------------------------------------------------------
+    // Tácticas e instrucciones
+    // ------------------------------------------------------------------
+
+    /// Instrucciones efectivas del equipo (0 = local, 1 = visitante).
+    ///
+    /// El panel de tácticas puede editar `MatchTeam::tactics` en vivo: esos
+    /// valores mandan sobre presión, línea, amplitud, ritmo y trampa del plan.
+    pub fn instructions(&self, team: usize) -> TeamInstructions {
+        let team = team.min(1);
+        let mut instructions = self.instructions[team];
+        let tactics = &self.teams[team].tactics;
+        instructions.pressing = PressingLevel::from_u8(tactics.pressing);
+        instructions.defensive_line = tactics.defensive_line;
+        instructions.width = tactics.width;
+        instructions.tempo = tactics.tempo;
+        instructions.offside_trap = tactics.offside_trap;
+        instructions
+    }
+
+    /// Instrucciones del equipo sin la superposición en vivo de `tactics`:
+    /// es el plan tal como se configuró (preset o Game Plan original).
+    pub fn base_instructions(&self, team: usize) -> TeamInstructions {
+        self.instructions[team.min(1)]
+    }
+
+    /// Cambia las instrucciones de un equipo. Los campos que `rb_data::Tactics`
+    /// entiende se escriben también ahí, para que el panel de tácticas y el
+    /// resto del juego vean valores coherentes.
+    pub fn set_instructions(&mut self, team: usize, instructions: TeamInstructions) {
+        if team > 1 {
+            return;
+        }
+        instructions.apply_to_tactics(&mut self.teams[team].tactics);
+        self.instructions[team] = instructions;
+    }
+
+    /// Aplica un preset de estilo a un equipo.
+    pub fn set_team_preset(&mut self, team: usize, preset: TacticalPreset) {
+        self.set_instructions(team, preset.instructions());
+    }
+
+    /// Aplica un preset a cada equipo: `home` al local y `away` al visitante.
+    pub fn apply_presets(&mut self, home: TacticalPreset, away: TacticalPreset) {
+        self.set_team_preset(0, home);
+        self.set_team_preset(1, away);
     }
 
     pub fn set_weather(&mut self, weather: Weather) {
@@ -1259,6 +1385,7 @@ impl MatchEngine {
             return;
         }
         self.update_possession();
+        self.track_tactical_events(dt);
         // Ley 14: en cuanto alguien controla la pelota, el penal en curso
         // terminó sin gol (un rebote ya no se resuelve como penal).
         if self.ball.owner.is_some() && self.pending_penalty.is_some() {
@@ -1297,6 +1424,8 @@ impl MatchEngine {
         self.ball.vertical_velocity = 0.0;
         self.ball.owner = None;
         self.offside_pending = None;
+        // Las posesiones que nacen de un reinicio no son recuperaciones.
+        self.last_owner_team = None;
         self.advantage = None;
         self.free_kick_indirect = false;
         self.indirect_untouched = false;
@@ -1918,6 +2047,7 @@ impl MatchEngine {
         ];
         for t in 0..2 {
             let count = self.teams[t].players.len();
+            let press_factor = self.instructions(t).pressing.factor();
             for i in 0..count {
                 if !self.teams[t].players[i].on_pitch || self.teams[t].players[i].sent_off {
                     continue;
@@ -1947,7 +2077,7 @@ impl MatchEngine {
                 // El que presiona va a fondo, no trota detrás del rival.
                 player.sprint = player.pos.distance(target) > 6.0
                     || (pressing && Some(i) == chaser[t])
-                    || (pressing && player.pos.distance(ball_pos) < 12.0);
+                    || (pressing && player.pos.distance(ball_pos) < 12.0 * press_factor);
             }
         }
 
@@ -2000,15 +2130,20 @@ impl MatchEngine {
                 }
             }
             // Presión: el rival más cercano al que lleva la pelota va al quite;
-            // el segundo cubre y no roba por mera proximidad. La agresividad la
-            // fija la dificultad.
+            // el segundo cubre y no roba por mera proximidad. La presión y la
+            // agresividad de entradas del Game Plan escalan la intensidad, y
+            // con presión alta el segundo también puede doblar el quite.
             for t in 0..2 {
                 let Some(owner) = self.ball.owner else { break };
                 if owner.team == t {
                     continue;
                 }
+                let plan = self.instructions(t);
+                let press_factor = plan.pressing.factor();
+                let tackle_factor = 0.5 + plan.aggression_factor() * 1.1;
+                let double_press = plan.pressing == PressingLevel::High;
                 let rival_pos = self.teams[owner.team].players[owner.player].pos;
-                let pressers = self.closest_players(t, rival_pos, 2);
+                let pressers = self.closest_players(t, rival_pos, if double_press { 3 } else { 2 });
                 let params = self.difficulty_params(t);
                 let in_box =
                     geometry::in_penalty_area(rival_pos, self.defending_goal_side(t));
@@ -2017,15 +2152,19 @@ impl MatchEngine {
                     if is_keeper && !in_box {
                         continue;
                     }
-                    if rank == 0 && distance <= TACKLE_REACH {
+                    let can_tackle = rank == 0 || (rank == 1 && double_press);
+                    if can_tackle && distance <= TACKLE_REACH {
                         // Intento de quite: probabilidad por segundo, no por paso.
-                        let rate = 0.9 + params.aggression * 1.1;
+                        let rate = (0.9 + params.aggression * 1.1)
+                            * press_factor
+                            * tackle_factor;
                         if self.rng.chance(rate * dt) {
                             self.try_tackle_committed(t, index, owner, distance < 1.3);
                         }
                     } else if rank == 0 && distance > 2.0 && distance < 5.5 && !in_box {
                         // Barrida cuando el rival se escapa y no se llega de pie.
-                        let slide_rate = 0.15 * params.aggression;
+                        let slide_rate =
+                            0.15 * params.aggression * press_factor * tackle_factor;
                         let ready = self.teams[t].players[index].slide_timer <= 0.0
                             && self.teams[t].players[index].tackle_cooldown <= 0.0;
                         if ready && self.rng.chance(slide_rate * dt) {
@@ -2041,6 +2180,48 @@ impl MatchEngine {
         }
 
         self.apply_human(dt);
+    }
+
+    /// Cuenta recuperaciones, contragolpes y roturas de la trampa, y envejece
+    /// las ventanas tácticas. Se llama una vez por paso de juego real.
+    fn track_tactical_events(&mut self, dt: f32) {
+        for t in 0..2 {
+            self.counter_timer[t] = (self.counter_timer[t] - dt).max(0.0);
+            self.trap_broken[t] = (self.trap_broken[t] - dt).max(0.0);
+        }
+        let Some(owner) = self.ball.owner else {
+            return;
+        };
+        let team = owner.team;
+        if self.last_owner_team == Some(team) {
+            return;
+        }
+        let first = self.last_owner_team.is_none();
+        self.last_owner_team = Some(team);
+        if first {
+            // El saque inicial no es una recuperación.
+            return;
+        }
+        self.stats.recoveries[team] += 1;
+        let dir = self.teams[team].attacking_dir;
+        if (self.ball.pos.x - geometry::CENTER.x) * dir > 0.0 {
+            self.stats.high_recoveries[team] += 1;
+        }
+        if self.instructions(team).style == PlayingStyle::Counter {
+            self.counter_timer[team] = 4.0;
+        }
+        // La trampa del rival: si un delantero recibió a espaldas de la línea,
+        // la trampa se rompió y el atacante encara mano a mano.
+        let rival = 1 - team;
+        let p = &self.teams[team].players[owner.player];
+        let attacker_behind = p.role == crate::ai::AiRole::Attacker || p.break_timer > 0.0;
+        if attacker_behind && self.instructions(rival).offside_trap {
+            let line = self.opponent_offside_line(team);
+            if (self.ball.pos.x - line) * dir > 0.0 {
+                self.stats.trap_breaks[rival] += 1;
+                self.trap_broken[rival] = 1.0;
+            }
+        }
     }
 
     /// Arma un arranque al espacio de un delantero cuando su equipo tiene el
@@ -2086,8 +2267,17 @@ impl MatchEngine {
         let to_line = ((line - p.pos.x) * dir).max(0.0);
         let speed = p.effective_speed().max(1.0);
         let params = self.difficulty_params(team);
+        // El estilo cambia las ganas de arrancar: el contragolpe vive del
+        // desmarque (más aún en la ventana tras recuperar) y la posesión
+        // prefiere apoyar antes que romper.
+        let style = match self.instructions(team).style {
+            PlayingStyle::Counter if self.counter_timer[team] > 0.0 => 1.4,
+            PlayingStyle::Counter => 1.15,
+            PlayingStyle::Possession => 0.9,
+            PlayingStyle::Balanced => 1.0,
+        };
         // Probabilidad por segundo, escalada por el intervalo de decisión.
-        let risk = 0.35 + params.off_ball * 0.45;
+        let risk = (0.35 + params.off_ball * 0.45) * style;
         if !self.rng.chance((risk * interval).clamp(0.0, 0.5)) {
             return;
         }
@@ -2160,7 +2350,8 @@ impl MatchEngine {
         if !has_possession && possession.is_some() {
             let opponent_half = (ball.x - geometry::CENTER.x) * dir > 0.0;
             if opponent_half && p.role != crate::ai::AiRole::Attacker {
-                base += Vec2::new(dir * 4.0, 0.0);
+                let push = 4.0 * self.instructions(team).pressing.factor();
+                base += Vec2::new(dir * push, 0.0);
             }
         }
 
@@ -2199,6 +2390,17 @@ impl MatchEngine {
                 (ball.y - geometry::CENTER.y) * 0.25,
             );
             let mut target = base + ball_shift + Vec2::new(dir * 6.0, 0.0);
+            // Estilo: la posesión juega más junto al portador; el contragolpe
+            // estira el equipo para atacar el espacio.
+            let plan = self.instructions(team);
+            target += Vec2::new(
+                match plan.style {
+                    PlayingStyle::Possession => -2.0,
+                    PlayingStyle::Balanced => 0.0,
+                    PlayingStyle::Counter => 3.0,
+                } * dir,
+                0.0,
+            );
             // Apoyo: ni amontonado sobre el que tiene la pelota ni lejos.
             let off_ball = self.difficulty_params(team).off_ball.max(0.2);
             let to_carrier = carrier - p.pos;
@@ -2292,14 +2494,24 @@ impl MatchEngine {
                     ball + (own_goal - ball).normalized_or(Vec2::new(-dir, 0.0)) * 8.0;
                 return geometry::clamp_to_pitch(cover);
             }
-            // Defender: marcar al rival más cercano, quedando del lado del arco.
+            // Defender: según el esquema de marcaje.
             if let Some(mark) = self.marking_target(team, base) {
+                let plan = self.instructions(team);
                 let own_goal = geometry::goal_center(self.defending_goal_side(team));
                 let goal_side =
                     mark.pos + (own_goal - mark.pos).normalized_or(Vec2::new(-dir, 0.0)) * 2.0;
-                let pressing = self.teams[team].tactics.pressing as f32;
-                let weight = (0.30 + pressing / 250.0).clamp(0.25, 0.65);
-                let target = base.lerp(goal_side, weight);
+                let target = match plan.marking {
+                    // Al hombre: se pega al rival, siempre del lado del arco.
+                    MarkingScheme::Man => {
+                        mark.pos + (own_goal - mark.pos).normalized_or(Vec2::new(-dir, 0.0)) * 0.9
+                    }
+                    // Zonal: se cuida la zona entre la formación y el marcado;
+                    // la presión decide cuánto se abandona la zona.
+                    MarkingScheme::Zonal => {
+                        let weight = (0.28 + plan.pressing.factor() * 0.18).clamp(0.20, 0.58);
+                        base.lerp(goal_side, weight)
+                    }
+                };
                 return geometry::clamp_to_pitch(target);
             }
         }
@@ -2383,22 +2595,45 @@ impl MatchEngine {
             .unwrap_or(false)
     }
 
-    /// Posición base ajustada por táctica: amplitud, altura de línea, presión y
-    /// trampa de offside.
+    /// Posición base ajustada por táctica: amplitud, altura de línea, presión,
+    /// estilo y trampa de offside.
     fn tactical_base(&self, team: usize, player: &MatchPlayer, has_possession: bool) -> Vec2 {
+        let plan = self.instructions(team);
         let tactics = &self.teams[team].tactics;
         let dir = self.teams[team].attacking_dir;
         let mut base = self.teams[team].formation_base(player);
-        base.y = geometry::PITCH_WIDTH / 2.0
-            + (base.y - geometry::PITCH_WIDTH / 2.0)
-                * (0.75 + tactics.width as f32 / 100.0 * 0.5);
-        let attack_shift = (tactics.attacking as f32 - 50.0) / 50.0 * 6.0;
-        let line_shift = (tactics.defensive_line as f32 - 50.0) / 50.0 * 5.0;
-        let trap_shift = if tactics.offside_trap && !has_possession {
-            3.0
+        // Amplitud: con balón se estira, sin balón se compacta un poco.
+        let width = if has_possession {
+            0.72 + plan.width as f32 / 100.0 * 0.58
         } else {
-            0.0
+            0.66 + plan.width as f32 / 100.0 * 0.52
         };
+        base.y = geometry::PITCH_WIDTH / 2.0
+            + (base.y - geometry::PITCH_WIDTH / 2.0) * width;
+        let attack_shift = (tactics.attacking as f32 - 50.0) / 50.0 * 6.0;
+        // Altura de la línea: ±8 m respecto de la formación original.
+        let line_shift = (plan.defensive_line as f32 - 50.0) / 50.0 * 8.0;
+        // Presión: el bloque acompaña hacia arriba si se presiona alto y se
+        // repliega si se espera atrás.
+        let press_shift = match plan.pressing {
+            PressingLevel::Low => -2.5,
+            PressingLevel::Medium => 0.0,
+            PressingLevel::High => 3.5,
+        };
+        // Estilo: la posesión acompaña el balón; el contragolpe espera.
+        let style_shift = match plan.style {
+            PlayingStyle::Possession => 1.5,
+            PlayingStyle::Balanced => 0.0,
+            PlayingStyle::Counter => -1.5,
+        };
+        // Trampa del offside: sube la línea mientras defiende, salvo que la
+        // trampa acabe de quedar rota (ahí el equipo retrocede a cubrir).
+        let trap_shift =
+            if plan.offside_trap && !has_possession && self.trap_broken[team] <= 0.0 {
+                5.0
+            } else {
+                0.0
+            };
         // Actitud según marcador y tiempo: el que necesita el gol se adelanta y
         // el que va ganando sobre el final se repliega.
         let urgency = self.urgency(team);
@@ -2407,9 +2642,47 @@ impl MatchEngine {
             * if has_possession {
                 attack_shift + line_shift * 0.5
             } else {
-                line_shift * 0.8 + trap_shift
+                line_shift * 0.8
             };
+        base.x += dir
+            * (press_shift + style_shift + trap_shift)
+            * if has_possession { 0.35 } else { 1.0 };
+        // Trampa del offside: el back line sube hasta el hombro del rival más
+        // adelantado para dejarlo en offside. Si el rival rompe la línea, queda
+        // mano a mano; por eso sólo se intenta si no acaba de fallar.
+        if !has_possession
+            && plan.offside_trap
+            && self.trap_broken[team] <= 0.0
+            && player.position.is_defender()
+            && self.ball_to_own_goal(team) < 75.0
+        {
+            if let Some(striker) = self.most_advanced_opponent_x(team) {
+                let line_target = striker + dir * 1.0;
+                let step = (line_target - base.x) * dir;
+                if step > 0.0 && step < 20.0 {
+                    base.x += dir * step.min(9.0);
+                }
+            }
+        }
         geometry::clamp_to_pitch(base)
+    }
+
+    /// x del rival más adelantado (sin arqueros) en dirección a nuestro arco.
+    fn most_advanced_opponent_x(&self, team: usize) -> Option<f32> {
+        let dir = self.teams[team].attacking_dir;
+        self.teams[1 - team]
+            .players
+            .iter()
+            .filter(|p| p.on_pitch && !p.sent_off && !p.is_goalkeeper())
+            .map(|p| p.pos.x)
+            .reduce(|a, b| if dir > 0.0 { a.min(b) } else { a.max(b) })
+    }
+
+    /// Distancia del balón al arco propio del equipo.
+    fn ball_to_own_goal(&self, team: usize) -> f32 {
+        self.ball
+            .pos
+            .distance(geometry::goal_center(self.defending_goal_side(team)))
     }
 
     /// Necesidad de gol del equipo (-1 va cómodo .. 1 urgido), según resultado
@@ -2560,6 +2833,9 @@ impl MatchEngine {
         let pressure = self.nearest_opponent_distance(team, pos);
         let dir = self.teams[team].attacking_dir;
         let params = self.difficulty_params(team);
+        let plan = self.instructions(team);
+        // Ventana de contragolpe: acaba de recuperar y busca ir directo.
+        let countering = plan.style == PlayingStyle::Counter && self.counter_timer[team] > 0.0;
 
         // Encerrado en el propio tercio: despejar largo.
         if own_third && pressure < 2.5 && self.rng.chance(2.0 * dt) {
@@ -2626,13 +2902,32 @@ impl MatchEngine {
         }
 
         // Pase.
-        let tempo_factor =
-            0.75 + self.teams[team].tactics.tempo as f32 / 100.0 * 0.5;
+        let tempo_factor = 0.75 + plan.tempo as f32 / 100.0 * 0.5;
+        let style_factor = match plan.style {
+            // Posesión: se toca más, sobre todo bajo presión.
+            PlayingStyle::Possession => {
+                if pressure < 2.5 {
+                    1.25
+                } else {
+                    1.1
+                }
+            }
+            // Contragolpe: directo en la ventana, pausado si no hay opción.
+            PlayingStyle::Counter => {
+                if countering {
+                    1.3
+                } else {
+                    0.9
+                }
+            }
+            PlayingStyle::Balanced => 1.0,
+        };
         let pass_rate = if pressure < 2.0 {
             1.2 * tempo_factor
         } else {
             0.25 * tempo_factor
-        } * (1.0 + params.mistake * 0.4);
+        } * style_factor
+            * (1.0 + params.mistake * 0.4);
         if self.rng.chance(pass_rate * dt) {
             if let Some(receiver) = self.best_pass_option(team, index, false) {
                 let mate = &self.teams[team].players[receiver];
@@ -2645,7 +2940,12 @@ impl MatchEngine {
         }
 
         // Cambio de banda si el otro sector queda libre.
-        if self.rng.chance(0.30 * dt) && self.switch_play(owner) {
+        let switch_rate = if plan.style == PlayingStyle::Possession {
+            0.45
+        } else {
+            0.30
+        };
+        if self.rng.chance(switch_rate * dt) && self.switch_play(owner) {
             return;
         }
 
@@ -2654,7 +2954,11 @@ impl MatchEngine {
             .players
             .iter()
             .any(|mate| mate.break_timer > 0.0 && mate.on_pitch && !mate.sent_off);
-        if self.rng.chance(if breaking { 1.8 } else { 0.35 } * dt) {
+        let direct = if countering { 2.2 } else { 1.0 };
+        if self.rng.chance(if breaking { 1.8 } else { 0.35 } * direct * dt) {
+            if countering {
+                self.stats.counter_attacks[team] += 1;
+            }
             self.through_pass(owner);
             return;
         }
@@ -2688,6 +2992,7 @@ impl MatchEngine {
     fn best_pass_option(&self, team: usize, passer: usize, include_backward: bool) -> Option<usize> {
         let p = &self.teams[team].players[passer];
         let dir = self.teams[team].attacking_dir;
+        let plan = self.instructions(team);
         let mut best: Option<(usize, f32)> = None;
         for (i, mate) in self.teams[team].players.iter().enumerate() {
             if i == passer || !mate.on_pitch || mate.sent_off || mate.must_leave() {
@@ -2706,6 +3011,16 @@ impl MatchEngine {
             let lane = self.pass_lane_clear(team, p.pos, mate.pos);
             let progress = (mate.pos.x - p.pos.x) * dir;
             let mut score = forward * 0.6 + openness * 1.0 - dist * 0.08 + progress * 0.2;
+            // El estilo cambia qué pase se elige: la posesión cuida el balón
+            // (corto y a un compañero libre); el contragolpe busca progresar.
+            match plan.style {
+                PlayingStyle::Possession => {
+                    score -= dist * 0.10;
+                    score += openness * 0.25;
+                }
+                PlayingStyle::Counter => score += forward * 0.20,
+                PlayingStyle::Balanced => {}
+            }
             // Visión de la IA: con poca, elige por cercanía más que por peligro.
             let vision = self.difficulty_params(team).vision;
             if vision < 1.0 {
@@ -2886,7 +3201,11 @@ impl MatchEngine {
         }
         // La foto del offside se toma en el instante del toque, sea pase,
         // remate o despeje: el jugador que reciba después se juzga con las
-        // posiciones de ahora.
+        // posiciones de ahora. En un pase, la línea rival puede intentar la
+        // trampa antes de la foto.
+        if is_pass {
+            self.attempt_offside_trap(owner.team);
+        }
         self.record_offside_snapshot(owner);
     }
 
@@ -3435,7 +3754,10 @@ impl MatchEngine {
             - if shielding { 0.10 } else { 0.0 }
             + (approach * 0.012).min(0.08)
             + if sliding { 0.05 } else { 0.0 }
-            + self.difficulty_params(team).tackle_skill * 0.8)
+            + self.difficulty_params(team).tackle_skill * 0.8
+            // La presión y la agresividad del Game Plan mejoran la entrada.
+            + (self.instructions(team).pressing.factor() - 1.0) * 0.05
+            + (self.instructions(team).aggression_factor() - 0.5) * 0.06)
             .clamp(0.04, 0.7);
 
         if self.rng.chance(success_p) {
@@ -4467,6 +4789,49 @@ impl MatchEngine {
         false
     }
 
+    /// La línea defensiva rival intenta el paso de la trampa justo cuando el
+    /// atacante suelta el balón. Si coordina, deja adelantado al receptor; si
+    /// no, queda rota y el atacante encara solo.
+    fn attempt_offside_trap(&mut self, attacking_team: usize) {
+        let trap_team = 1 - attacking_team;
+        let plan = self.instructions(trap_team);
+        if !plan.offside_trap || self.trap_broken[trap_team] > 0.0 {
+            return;
+        }
+        let attack_dir = self.teams[attacking_team].attacking_dir;
+        // Sólo si el rival juega el balón hacia adelante y la jugada amenaza
+        // nuestro arco: no se da el paso con el balón en el área rival.
+        if self.ball.velocity.x * attack_dir <= 1.0
+            || self.ball_to_own_goal(trap_team) >= 75.0
+        {
+            return;
+        }
+        // Coordinar el paso es más fácil con un equipo disciplinado.
+        let coordination = 0.35 + plan.aggression_factor() * 0.45;
+        let step = 1.5 + plan.aggression_factor() * 2.5;
+        let coordinated = self.rng.chance(coordination);
+        let dir = self.teams[trap_team].attacking_dir;
+        if coordinated {
+            // Paso coordinado: toda la línea sube junta.
+            for player in self.teams[trap_team].players.iter_mut() {
+                if !player.on_pitch
+                    || player.sent_off
+                    || player.is_goalkeeper()
+                    || !player.position.is_defender()
+                {
+                    continue;
+                }
+                player.pos = geometry::clamp_to_pitch(player.pos + Vec2::new(dir * step, 0.0));
+                player.target = player.pos;
+            }
+        } else {
+            // Paso mal temporizado: la línea queda partida y el rival tiene
+            // espacio a las espaldas.
+            self.trap_broken[trap_team] = 1.5;
+            self.stats.trap_breaks[trap_team] += 1;
+        }
+    }
+
     /// Un rival jugó el balón deliberadamente (quite, cabezazo, despeje): el
     /// atacante adelantado queda habilitado. No se llama en una atajada
     /// deliberada: de un rebote del arquero sí puede venir el offside.
@@ -4500,6 +4865,10 @@ impl MatchEngine {
 
     fn call_offside(&mut self, team: usize, player: usize) {
         self.stats.offsides[team] += 1;
+        // Si el rival estaba tendiendo la trampa, este offside es suyo.
+        if self.instructions(1 - team).offside_trap {
+            self.stats.trap_offsides[1 - team] += 1;
+        }
         let pid = self.player_id(team, player);
         self.event(MatchEventKind::Offside {
             team: self.team_id(team),
@@ -7234,6 +7603,199 @@ mod tests {
         let mut calm = engine(CompetitionRules::standard(), 88);
         calm.clock.elapsed = 90.0 * 60.0;
         assert_eq!(calm.urgency(0), 0.0, "empatado no hay urgencia");
+    }
+
+    /// Escena de la trampa: el equipo 0 ataca +x; el 1 defiende con su línea
+    /// en x=80 (segundo último) y x=70, arquero en x=100. El pasador está en
+    /// x=40 y un delantero rival espera en x=78, dos metros detrás de la línea.
+    fn trap_scene(seed: u64, trap: bool) -> MatchEngine {
+        let mut e = engine(CompetitionRules::standard(), seed);
+        e.phase = MatchPhase::Playing;
+        for p in e.teams[0].players.iter_mut() {
+            p.on_pitch = false;
+        }
+        for p in e.teams[1].players.iter_mut() {
+            p.on_pitch = false;
+        }
+        e.teams[1].players[0].on_pitch = true;
+        e.teams[1].players[0].position = rb_data::Position::Gk;
+        e.teams[1].players[0].pos = Vec2::new(100.0, 34.0);
+        e.teams[1].players[1].on_pitch = true;
+        e.teams[1].players[1].position = rb_data::Position::Cb;
+        e.teams[1].players[1].pos = Vec2::new(80.0, 34.0);
+        e.teams[1].players[2].on_pitch = true;
+        e.teams[1].players[2].position = rb_data::Position::Cb;
+        e.teams[1].players[2].pos = Vec2::new(70.0, 30.0);
+        e.teams[0].players[0].on_pitch = true;
+        e.teams[0].players[0].pos = Vec2::new(40.0, 34.0);
+        e.teams[0].players[1].on_pitch = true;
+        e.teams[0].players[1].pos = Vec2::new(78.0, 34.0);
+        e.ball.pos = Vec2::new(40.0, 34.0);
+        e.ball.owner = Some(PlayerRef { team: 0, player: 0 });
+        // Pase hacia adelante: la condición para que la trampa se intente.
+        e.ball.velocity = Vec2::new(10.0, 0.0);
+        e.set_instructions(
+            1,
+            TeamInstructions {
+                offside_trap: trap,
+                tackle_aggression: 90,
+                pressing: PressingLevel::High,
+                ..TacticalPreset::Balanced.instructions()
+            },
+        );
+        e
+    }
+
+    #[test]
+    fn offside_trap_steps_up_and_catches_the_runner() {
+        let passer = PlayerRef { team: 0, player: 0 };
+        let runner = PlayerRef { team: 0, player: 1 };
+        let mut caught = 0;
+        let mut broken = 0;
+        for seed in 0..12u64 {
+            let mut e = trap_scene(seed, true);
+            let line_before = e.teams[1].players[1].pos.x;
+            e.attempt_offside_trap(0);
+            e.record_offside_snapshot(passer);
+            let line_after = e.teams[1].players[1].pos.x;
+            assert!(
+                line_after <= line_before + 0.01,
+                "semilla {seed}: la línea nunca retrocede"
+            );
+            let pending = e
+                .offside_pending
+                .as_ref()
+                .map(|p| p.players.contains(&1))
+                .unwrap_or(false);
+            if pending {
+                caught += 1;
+                assert!(e.resolve_offside_touch(runner));
+                assert_eq!(e.stats.offsides[0], 1);
+                assert_eq!(e.stats.trap_offsides[1], 1, "el offside es obra de la trampa");
+            } else {
+                broken += 1;
+                assert!(
+                    e.trap_broken[1] > 0.0,
+                    "semilla {seed}: sin paso coordinado la trampa queda rota"
+                );
+            }
+        }
+        assert!(caught > 0, "la trampa debe atrapar al corredor alguna vez");
+        assert!(broken > 0, "y también fallar: el riesgo existe");
+        // Sin trampa no hay paso ni offside: el corredor está habilitado.
+        let mut e = trap_scene(0, false);
+        let line = e.teams[1].players[1].pos.x;
+        e.attempt_offside_trap(0);
+        e.record_offside_snapshot(passer);
+        assert_eq!(e.teams[1].players[1].pos.x, line);
+        assert!(e.offside_pending.is_none());
+        assert!(!e.resolve_offside_touch(runner));
+        assert_eq!(e.stats.trap_offsides[1], 0);
+    }
+
+    #[test]
+    fn defensive_line_instruction_raises_the_back_line() {
+        let mut e = engine(CompetitionRules::standard(), 1001);
+        let defenders: Vec<usize> = e.teams[0]
+            .on_pitch_indices()
+            .into_iter()
+            .filter(|i| e.teams[0].players[*i].position.is_defender())
+            .collect();
+        assert!(!defenders.is_empty(), "hay defensores");
+        // Posición media de la línea defensiva: promedio de x sobre los
+        // defensores en cancha según la instrucción.
+        let height = |e: &mut MatchEngine, line: u8| {
+            e.set_instructions(
+                0,
+                TeamInstructions {
+                    defensive_line: line,
+                    ..TacticalPreset::Balanced.instructions()
+                },
+            );
+            let total: f32 = defenders
+                .iter()
+                .map(|i| {
+                    let player = &e.teams[0].players[*i];
+                    e.tactical_base(0, player, false).x
+                })
+                .sum();
+            total / defenders.len() as f32
+        };
+        let low = height(&mut e, 10);
+        let medium = height(&mut e, 50);
+        let high = height(&mut e, 90);
+        assert!(
+            low < medium && medium < high,
+            "la línea debe subir con la instrucción: {low} {medium} {high}"
+        );
+        assert!(high - low > 6.0, "el rango debe notarse: {high} vs {low}");
+    }
+
+    #[test]
+    fn width_instruction_spreads_the_block() {
+        let mut e = engine(CompetitionRules::standard(), 1002);
+        let spread = |e: &mut MatchEngine, width: u8| {
+            e.set_instructions(
+                0,
+                TeamInstructions {
+                    width,
+                    ..TacticalPreset::Balanced.instructions()
+                },
+            );
+            let indices = e.teams[0].on_pitch_indices();
+            let total: f32 = indices
+                .iter()
+                .map(|i| {
+                    let player = &e.teams[0].players[*i];
+                    (e.tactical_base(0, player, true).y - geometry::PITCH_WIDTH / 2.0).abs()
+                })
+                .sum();
+            total / indices.len() as f32
+        };
+        let narrow = spread(&mut e, 5);
+        let wide = spread(&mut e, 95);
+        assert!(
+            wide > narrow + 1.5,
+            "la amplitud debe separar las bandas: ancho {wide} vs estrecho {narrow}"
+        );
+    }
+
+    #[test]
+    fn man_marking_sticks_to_the_rival() {
+        let mut e = engine(CompetitionRules::standard(), 1003);
+        e.phase = MatchPhase::Playing;
+        let defender = e.teams[0]
+            .on_pitch_indices()
+            .into_iter()
+            .find(|i| !e.teams[0].players[*i].is_goalkeeper())
+            .expect("hay jugadores");
+        let rival = e.teams[1].on_pitch_indices()[1];
+        e.teams[1].players[rival].pos = Vec2::new(60.0, 36.0);
+        e.ball.pos = e.teams[1].players[rival].pos;
+        e.ball.owner = Some(PlayerRef {
+            team: 1,
+            player: rival,
+        });
+        let distance_to_rival = |e: &mut MatchEngine, marking: MarkingScheme| {
+            e.set_instructions(
+                0,
+                TeamInstructions {
+                    marking,
+                    ..TacticalPreset::Balanced.instructions()
+                },
+            );
+            let target = e.compute_target(0, defender, None, Some(1));
+            e.teams[1]
+                .on_pitch()
+                .map(|(_, p)| p.pos.distance(target))
+                .fold(f32::MAX, f32::min)
+        };
+        let zonal = distance_to_rival(&mut e, MarkingScheme::Zonal);
+        let man = distance_to_rival(&mut e, MarkingScheme::Man);
+        assert!(
+            man < zonal,
+            "al hombre debe pegarse más al rival: hombre {man} vs zonal {zonal}"
+        );
     }
 
     #[test]

@@ -6,22 +6,34 @@
 //! - [`Sound`]: catálogo de efectos.
 //! - [`CrowdMood`]: intensidad de la tribuna (tranquilo / ataque / gol).
 //! - [`CrowdReaction`]: abucheo, ovación o murmullo sobre el humor existente.
-//! - [`AmbienceKind`]: lluvia o viento suave para el clima del partido.
-//! - [`render_sound`], [`render_crowd_loop_for`], [`render_ambience_loop`] y
-//!   [`render_menu_music`]: síntesis pura y determinista, testeable sin
-//!   dispositivo.
+//! - [`AmbienceKind`]: lluvia, viento suave o tormenta para el clima.
+//! - [`StadiumEvent`]: capa semántica de eventos del partido (gol, remate,
+//!   atajada, falta, córner, penal, tarjeta, añadido, final) que dispara los
+//!   sonidos y la reacción correctos.
+//! - [`Scoreline`]: marcador; tensiona la mezcla cuando el local va perdiendo.
+//! - [`Chant`] y [`StandVoice`]: cantos de tribuna con variación por equipo y
+//!   momento.
+//! - [`render_sound`], [`render_crowd_loop_for`], [`render_ambience_loop`],
+//!   [`render_chant_loop`] y [`render_menu_music`]: síntesis pura y
+//!   determinista, testeable sin dispositivo.
+//!
+//! La mezcla es dinámica: el ambiente se agacha (ducking) mientras suenan los
+//! efectos de juego y reacciona al marcador, así nunca tapa lo importante.
 //!
 //! En Windows el backend usa Win32 `waveOut` (winmm) por FFI directa con triple
 //! buffering; en otras plataformas el motor sigue funcionando pero sin salida.
 
 mod backend;
 mod mixer;
+mod stadium;
 mod synth;
 mod wav;
 
+pub use stadium::{Chant, Scoreline, Side, StadiumEvent, StandVoice};
 pub use synth::{
-    render_ambience_loop, render_crowd_loop, render_crowd_loop_for, render_menu_music,
-    AMBIENCE_LOOP_SECONDS, CROWD_LOOP_SECONDS, MENU_MUSIC_LOOP_SECONDS,
+    render_ambience_loop, render_chant_loop, render_crowd_loop, render_crowd_loop_for,
+    render_menu_music, AMBIENCE_LOOP_SECONDS, CHANT_LOOP_SECONDS, CROWD_LOOP_SECONDS,
+    MENU_MUSIC_LOOP_SECONDS,
 };
 pub use wav::encode_wav;
 
@@ -92,27 +104,33 @@ impl CrowdMood {
 /// Se elige desde [`AudioEngine::set_weather_ambience`]. Como rb-audio no
 /// depende de rb-core, el mapeo desde `Weather` lo hace quien llama:
 /// `Clear` -> `None`, `Rain` -> [`AmbienceKind::Rain`] y `Snow` ->
-/// [`AmbienceKind::Wind`] (viento suave).
+/// [`AmbienceKind::Wind`] (viento suave). [`AmbienceKind::Storm`] está
+/// disponible para quien quiera una tormenta con truenos (por ejemplo un
+/// clima extremo propio).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum AmbienceKind {
-    /// Lluvia: ruido filtrado con gotas.
+    /// Lluvia: ruido filtrado con gotas y ráfagas.
     Rain,
     /// Viento suave, compañía de la nieve.
     Wind,
+    /// Tormenta: lluvia intensa, ráfagas y truenos.
+    Storm,
 }
 
 impl AmbienceKind {
     /// Cantidad de ambientes disponibles.
-    pub const COUNT: usize = 2;
+    pub const COUNT: usize = 3;
 
     /// Todos los ambientes.
-    pub const ALL: [AmbienceKind; AmbienceKind::COUNT] = [AmbienceKind::Rain, AmbienceKind::Wind];
+    pub const ALL: [AmbienceKind; AmbienceKind::COUNT] =
+        [AmbienceKind::Rain, AmbienceKind::Wind, AmbienceKind::Storm];
 
     /// Texto para UI y logs.
     pub fn label(self) -> &'static str {
         match self {
             AmbienceKind::Rain => "Lluvia",
             AmbienceKind::Wind => "Viento",
+            AmbienceKind::Storm => "Tormenta",
         }
     }
 }
@@ -146,10 +164,24 @@ pub enum Sound {
     CrowdCheer,
     /// Murmullo expectante (antes de un penal).
     CrowdMurmur,
+    /// Remate: expectación de la tribuna y golpe de la pelota.
+    Shot,
+    /// "Oh" colectivo de la tribuna (atajada o remate que se va afuera).
+    CrowdOh,
+    /// Falta: silbato del árbitro y protesta (silbidos y abucheo).
+    Foul,
+    /// Córner: alboroto de tribuna con palmas.
+    Corner,
+    /// Tensión de penal: latido doble y drone que sube.
+    PenaltyTension,
+    /// Tiempo añadido: anuncio del tablero entre murmullos.
+    AddedTime,
+    /// Aplausos de final del partido.
+    Applause,
 }
 
 impl Sound {
-    pub const ALL: [Sound; 18] = [
+    pub const ALL: [Sound; 25] = [
         Sound::UiMove,
         Sound::UiSelect,
         Sound::MenuConfirm,
@@ -168,6 +200,13 @@ impl Sound {
         Sound::CrowdBoo,
         Sound::CrowdCheer,
         Sound::CrowdMurmur,
+        Sound::Shot,
+        Sound::CrowdOh,
+        Sound::Foul,
+        Sound::Corner,
+        Sound::PenaltyTension,
+        Sound::AddedTime,
+        Sound::Applause,
     ];
 
     pub fn duration_seconds(self) -> f32 {
@@ -190,6 +229,13 @@ impl Sound {
             Sound::CrowdBoo => 1.2,
             Sound::CrowdCheer => 1.6,
             Sound::CrowdMurmur => 1.0,
+            Sound::Shot => 0.9,
+            Sound::CrowdOh => 0.8,
+            Sound::Foul => 1.0,
+            Sound::Corner => 1.2,
+            Sound::PenaltyTension => 2.0,
+            Sound::AddedTime => 1.0,
+            Sound::Applause => 2.0,
         }
     }
 }
@@ -347,6 +393,62 @@ impl AudioEngine {
     pub fn react_crowd(&mut self, reaction: CrowdReaction) {
         self.mixer.set_crowd_intensity(reaction.intensity());
         self.mixer.play(reaction.accent());
+    }
+
+    /// Dispara un evento del partido: suenan sus efectos y la tribuna queda en
+    /// la intensidad que corresponde a la jugada.
+    ///
+    /// Es la forma completa de [`AudioEngine::react_crowd`]: el mapeo desde los
+    /// eventos del motor de partido a [`StadiumEvent`] lo hace quien llama.
+    pub fn play_event(&mut self, event: StadiumEvent) {
+        for sound in event.sounds() {
+            self.mixer.play(*sound);
+        }
+        self.mixer.set_crowd_intensity(event.intensity());
+    }
+
+    /// Actualiza el marcador: la mezcla reacciona con más tensión cuanto más
+    /// va perdiendo el local (ver [`Scoreline::tension`]).
+    pub fn set_scoreline(&mut self, scoreline: Scoreline) {
+        self.mixer.set_scoreline(scoreline);
+    }
+
+    /// Marcador actual.
+    pub fn scoreline(&self) -> Scoreline {
+        self.mixer.scoreline()
+    }
+
+    /// Tensión actual de la tribuna en [0, 1].
+    ///
+    /// Rampa suave hacia [`Scoreline::tension`]: no salta de golpe al cambiar
+    /// el marcador.
+    pub fn tension(&self) -> f32 {
+        self.mixer.tension()
+    }
+
+    /// Prende o apaga un canto de tribuna en loop.
+    ///
+    /// El patrón rota sus frases ronda a ronda y se re-sintetiza con el humor,
+    /// el equipo y la tensión del momento, así que no se vuelve monótono. Es
+    /// una capa aparte del ambiente de [`AudioEngine::start_crowd`]: se puede
+    /// usar sola o mezclada con él.
+    pub fn set_stand_chant(&mut self, chant: Option<Chant>) {
+        self.mixer.set_stand_chant(chant);
+    }
+
+    /// Canto pedido actualmente.
+    pub fn stand_chant(&self) -> Option<Chant> {
+        self.mixer.stand_chant()
+    }
+
+    /// Elige la voz de tribuna (equipo) que tiñe los cantos.
+    pub fn set_stand_voice(&mut self, voice: StandVoice) {
+        self.mixer.set_stand_voice(voice);
+    }
+
+    /// Voz de tribuna actual.
+    pub fn stand_voice(&self) -> StandVoice {
+        self.mixer.stand_voice()
     }
 
     /// Ajusta el ambiente climático con fundidos suaves.
@@ -746,5 +848,67 @@ mod tests {
                 assert_ne!(accents[i], accents[j], "dos reacciones comparten acento");
             }
         }
+    }
+
+    #[test]
+    fn engine_plays_stadium_events() {
+        let mut engine = AudioEngine::silent();
+        engine.start_crowd();
+        for event in StadiumEvent::ALL {
+            engine.play_event(event);
+            assert!(
+                (engine.crowd_intensity() - event.intensity()).abs() < 1e-6,
+                "{event:?}: la tribuna no quedó en su intensidad"
+            );
+            assert!(engine.is_active(), "{event:?} no encoló sonido");
+            engine.update();
+        }
+        engine.stop_crowd();
+        for _ in 0..256 {
+            engine.update();
+        }
+        assert!(!engine.is_active());
+    }
+
+    #[test]
+    fn engine_exposes_scoreline_and_chant_controls() {
+        let mut engine = AudioEngine::silent();
+        assert_eq!(engine.scoreline(), Scoreline::DRAW);
+        assert_eq!(engine.stand_voice(), StandVoice::Home);
+        assert_eq!(engine.stand_chant(), None);
+        engine.start_crowd();
+        engine.set_stand_voice(StandVoice::Away);
+        assert_eq!(engine.stand_voice(), StandVoice::Away);
+        engine.set_stand_chant(Some(Chant::Whistle));
+        assert_eq!(engine.stand_chant(), Some(Chant::Whistle));
+        engine.set_scoreline(Scoreline::new(0, 2));
+        assert_eq!(engine.scoreline(), Scoreline::new(0, 2));
+        for _ in 0..256 {
+            engine.update();
+        }
+        assert!(
+            engine.tension() > Scoreline::DRAW.tension(),
+            "la tensión no reaccionó al marcador"
+        );
+        engine.set_stand_chant(None);
+        engine.stop_crowd();
+        for _ in 0..256 {
+            engine.update();
+        }
+        assert!(!engine.is_active());
+    }
+
+    #[test]
+    fn ambience_kind_catalog_is_complete() {
+        assert_eq!(AmbienceKind::ALL.len(), AmbienceKind::COUNT);
+        let mut labels: Vec<&str> = AmbienceKind::ALL.iter().map(|k| k.label()).collect();
+        labels.sort_unstable();
+        labels.dedup();
+        assert_eq!(labels.len(), AmbienceKind::COUNT);
+        // La tormenta existe y suena distinta de la lluvia (trae truenos).
+        assert_ne!(
+            render_ambience_loop(AmbienceKind::Storm, SAMPLE_RATE),
+            render_ambience_loop(AmbienceKind::Rain, SAMPLE_RATE)
+        );
     }
 }

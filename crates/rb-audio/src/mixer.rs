@@ -4,7 +4,10 @@
 //! maestro y el mute, y entrega buffers PCM 16-bit listos para el backend.
 //! No conoce el dispositivo: es puro estado + procesamiento de muestras.
 
-use crate::synth::{render_ambience_loop, render_crowd_loop_for, render_menu_music, render_sound};
+use crate::stadium::{Chant, Scoreline, StandVoice};
+use crate::synth::{
+    render_ambience_loop, render_chant_loop, render_crowd_loop_for, render_menu_music, render_sound,
+};
 use crate::{AmbienceKind, CrowdMood, Sound};
 
 /// Máximo de one-shots que pueden sonar a la vez.
@@ -18,6 +21,24 @@ const CROWD_MOOD_RAMP_SECONDS: f32 = 0.8;
 const MUSIC_RAMP_SECONDS: f32 = 0.4;
 /// Segundos que tarda el ambiente climático en entrar o salir.
 const AMBIENCE_RAMP_SECONDS: f32 = 0.5;
+/// Segundos que tarda el canto de tribuna en entrar o salir.
+const CHANT_RAMP_SECONDS: f32 = 0.5;
+/// Segundos que tarda la tensión en seguir al marcador.
+const TENSION_RAMP_SECONDS: f32 = 2.0;
+/// Ataque del ducking: el ambiente se agacha rápido bajo un efecto.
+const DUCK_ATTACK_SECONDS: f32 = 0.012;
+/// Liberación del ducking: vuelve despacio cuando el efecto termina.
+const DUCK_RELEASE_SECONDS: f32 = 0.35;
+/// Cuánto se agacha la tribuna (y el canto) bajo los efectos de juego.
+const CROWD_DUCK_DEPTH: f32 = 0.60;
+/// Cuánto se agacha el clima bajo los efectos (menos: es entorno).
+const AMBIENCE_DUCK_DEPTH: f32 = 0.30;
+/// Cuánto baja el canto con la tensión máxima: la tribuna tensa canta menos.
+const CHANT_TENSION_DEPTH: f32 = 0.35;
+/// Techo de la mezcla: deja margen para no tocar el fondo de escala.
+const MASTER_LIMIT: f32 = 0.995;
+/// Punto a partir del cual el limitador satura suavemente.
+const LIMIT_KNEE: f32 = 0.7;
 
 /// Un efecto sonando: muestras ya sintetizadas y posición actual.
 struct Voice {
@@ -43,6 +64,58 @@ struct Music {
     position: usize,
     gain: f32,
     target: f32,
+}
+
+/// Canto de tribuna en loop: cada vuelta re-sintetiza la frase siguiente, así
+/// el patrón nunca se repite igual (no es un bucle monótono).
+struct ChantLayer {
+    chant: Chant,
+    voice: StandVoice,
+    mood: CrowdMood,
+    /// Vuelta actual del loop (rota las frases).
+    round: u32,
+    samples: Vec<f32>,
+    position: usize,
+    gain: f32,
+    target_gain: f32,
+}
+
+impl ChantLayer {
+    fn new(chant: Chant, voice: StandVoice, mood: CrowdMood, sample_rate: u32) -> Self {
+        Self {
+            chant,
+            voice,
+            mood,
+            round: 0,
+            samples: render_chant_loop(chant, voice, mood, 0, sample_rate),
+            position: 0,
+            gain: 0.0,
+            target_gain: 1.0,
+        }
+    }
+
+    /// Avanza a la vuelta siguiente re-sintetizando con el momento actual.
+    fn advance_round(&mut self, mood: CrowdMood, sample_rate: u32) {
+        self.round = self.round.wrapping_add(1);
+        self.mood = mood;
+        self.samples = render_chant_loop(self.chant, self.voice, mood, self.round, sample_rate);
+    }
+}
+
+/// Saturación suave del mezclador.
+///
+/// Es lineal hasta [`LIMIT_KNEE`] y se acerca asintóticamente a
+/// [`MASTER_LIMIT`]: la mezcla nunca llega al fondo de escala (no hay clipping
+/// duro) y un pico grande se dobla en vez de recortarse en seco.
+fn soft_limit(x: f32) -> f32 {
+    let magnitude = x.abs();
+    if magnitude <= LIMIT_KNEE {
+        return x;
+    }
+    let over = magnitude - LIMIT_KNEE;
+    let headroom = MASTER_LIMIT - LIMIT_KNEE;
+    let limited = LIMIT_KNEE + headroom * (1.0 - (-over / headroom).exp());
+    limited.copysign(x)
 }
 
 /// Ambiente climático en loop con su rampa de entrada/salida.
@@ -117,6 +190,17 @@ pub struct Mixer {
     crowd: Option<Crowd>,
     music: Option<Music>,
     ambience: Option<Ambience>,
+    chant: Option<ChantLayer>,
+    /// Canto pedido aunque todavía no esté sonando.
+    requested_chant: Option<Chant>,
+    /// Voz de tribuna (equipo) que tiñe los cantos.
+    stand_voice: StandVoice,
+    /// Marcador que tensiona la mezcla.
+    scoreline: Scoreline,
+    /// Tensión actual (rampa hacia la del marcador).
+    tension: f32,
+    /// Ducking actual en [0, 1]: cuánto se agachó el ambiente.
+    duck: f32,
     /// Intensidad de tribuna pedida, en [0, 1].
     crowd_intensity: f32,
     /// Ambiente climático pedido (aunque todavía esté en transición).
@@ -133,6 +217,12 @@ impl Mixer {
             crowd: None,
             music: None,
             ambience: None,
+            chant: None,
+            requested_chant: None,
+            stand_voice: StandVoice::Home,
+            scoreline: Scoreline::DRAW,
+            tension: Scoreline::DRAW.tension(),
+            duck: 0.0,
             crowd_intensity: 0.0,
             requested_ambience: None,
         }
@@ -168,7 +258,7 @@ impl Mixer {
     /// Arranca (o retoma) el ambiente de tribuna en loop.
     pub fn start_crowd(&mut self) {
         let sample_rate = self.sample_rate;
-        let intensity = self.crowd_intensity;
+        let intensity = (self.crowd_intensity + self.scoreline.crowd_bias()).clamp(0.0, 1.0);
         let crowd = self.crowd.get_or_insert_with(|| {
             let targets = mood_levels(intensity);
             Crowd {
@@ -205,13 +295,69 @@ impl Mixer {
     pub fn set_crowd_intensity(&mut self, intensity: f32) {
         self.crowd_intensity = intensity.clamp(0.0, 1.0);
         if let Some(crowd) = &mut self.crowd {
-            crowd.targets = mood_levels(self.crowd_intensity);
+            let effective = (self.crowd_intensity + self.scoreline.crowd_bias()).clamp(0.0, 1.0);
+            crowd.targets = mood_levels(effective);
         }
     }
 
     /// Intensidad de tribuna pedida actualmente.
     pub fn crowd_intensity(&self) -> f32 {
         self.crowd_intensity
+    }
+
+    /// Actualiza el marcador: la mezcla reacciona con más tensión cuanto más
+    /// va perdiendo el local (ver [`Scoreline::tension`]).
+    pub fn set_scoreline(&mut self, scoreline: Scoreline) {
+        self.scoreline = scoreline;
+    }
+
+    /// Marcador actual.
+    pub fn scoreline(&self) -> Scoreline {
+        self.scoreline
+    }
+
+    /// Tensión actual de la tribuna en [0, 1].
+    ///
+    /// Sigue al marcador con una rampa lenta: no salta de golpe.
+    pub fn tension(&self) -> f32 {
+        self.tension
+    }
+
+    /// Humor de la tribuna según la intensidad pedida y el marcador.
+    fn chant_mood(&self) -> CrowdMood {
+        let intensity = (self.crowd_intensity + self.scoreline.crowd_bias()).clamp(0.0, 1.0);
+        CrowdMood::from_intensity(intensity)
+    }
+
+    /// Prende o apaga el canto de tribuna en loop.
+    pub fn set_stand_chant(&mut self, chant: Option<Chant>) {
+        self.requested_chant = chant;
+        let target = if chant.is_some() { 1.0 } else { 0.0 };
+        if let Some(layer) = self.chant.as_mut() {
+            layer.target_gain = target;
+        }
+        if self.chant.is_none() {
+            if let Some(chant) = chant {
+                let mood = self.chant_mood();
+                self.chant =
+                    Some(ChantLayer::new(chant, self.stand_voice, mood, self.sample_rate));
+            }
+        }
+    }
+
+    /// Canto pedido actualmente.
+    pub fn stand_chant(&self) -> Option<Chant> {
+        self.requested_chant
+    }
+
+    /// Elige la voz de tribuna (equipo) que tiñe los cantos.
+    pub fn set_stand_voice(&mut self, voice: StandVoice) {
+        self.stand_voice = voice;
+    }
+
+    /// Voz de tribuna actual.
+    pub fn stand_voice(&self) -> StandVoice {
+        self.stand_voice
     }
 
     /// Arranca la música de menú en loop.
@@ -285,6 +431,10 @@ impl Mixer {
                 .music
                 .as_ref()
                 .is_some_and(|music| music.gain > 0.0 || music.target > 0.0)
+            || self
+                .chant
+                .as_ref()
+                .is_some_and(|chant| chant.gain > 0.0 || chant.target_gain > 0.0)
             || self.ambience.as_ref().is_some_and(|ambience| {
                 ambience.gain > 0.0 || ambience.target_gain > 0.0 || ambience.pending.is_some()
             })
@@ -297,14 +447,53 @@ impl Mixer {
     }
 
     /// Mezcla el siguiente bloque de muestras y lo deja como PCM 16-bit.
+    ///
+    /// La mezcla es dinámica:
+    /// - los efectos de juego agachan (ducking) el ambiente para no quedar
+    ///   tapados;
+    /// - el marcador tensiona la tribuna: si el local pierde, el ambiente se
+    ///   agita y el canto baja;
+    /// - el limitador suave garantiza que la salida nunca llegue al fondo de
+    ///   escala.
     pub fn mix_into(&mut self, out: &mut [i16]) {
         let sr = self.sample_rate as f32;
         let gain_ramp = 1.0 / (sr * CROWD_RAMP_SECONDS).max(1.0);
         let mood_ramp = 1.0 / (sr * CROWD_MOOD_RAMP_SECONDS).max(1.0);
         let music_ramp = 1.0 / (sr * MUSIC_RAMP_SECONDS).max(1.0);
         let ambience_ramp = 1.0 / (sr * AMBIENCE_RAMP_SECONDS).max(1.0);
+        let chant_ramp = 1.0 / (sr * CHANT_RAMP_SECONDS).max(1.0);
+        let tension_step = 1.0 / (sr * TENSION_RAMP_SECONDS).max(1.0);
+        let duck_attack = 1.0 / (sr * DUCK_ATTACK_SECONDS).max(1.0);
+        let duck_release = 1.0 / (sr * DUCK_RELEASE_SECONDS).max(1.0);
+
+        // El marcador sesga la intensidad de la tribuna (más agitada si el
+        // local pierde) y el humor del canto.
+        let effective_intensity =
+            (self.crowd_intensity + self.scoreline.crowd_bias()).clamp(0.0, 1.0);
+        if let Some(crowd) = &mut self.crowd {
+            crowd.targets = mood_levels(effective_intensity);
+        }
+        let chant_mood = CrowdMood::from_intensity(effective_intensity);
+        let requested_chant = self.requested_chant;
+        let stand_voice = self.stand_voice;
+        let sample_rate = self.sample_rate;
+
         for slot in out.iter_mut() {
             let mut acc = 0.0f32;
+
+            // Tensión: sigue al marcador con una rampa lenta.
+            ramp_toward(&mut self.tension, self.scoreline.tension(), tension_step);
+
+            // Ducking: con efectos de juego sonando, el ambiente se agacha.
+            let duck_target = if self.voices.is_empty() { 0.0 } else { 1.0 };
+            let duck_step = if duck_target > self.duck {
+                duck_attack
+            } else {
+                duck_release
+            };
+            ramp_toward(&mut self.duck, duck_target, duck_step);
+            let duck_crowd = 1.0 - CROWD_DUCK_DEPTH * self.duck;
+            let duck_ambience = 1.0 - AMBIENCE_DUCK_DEPTH * self.duck;
 
             // One-shots: avanzan siempre, incluso en mute, para que terminen.
             let mut i = 0;
@@ -330,16 +519,35 @@ impl Mixer {
                     for (samples, level) in crowd.loops.iter().zip(crowd.levels.iter()) {
                         layer += samples[crowd.position] * level;
                     }
-                    acc += layer * crowd.gain;
+                    acc += layer * crowd.gain * duck_crowd;
                 }
                 crowd.position = (crowd.position + 1) % crowd.loops[0].len();
+            }
+
+            // Canto de tribuna: loop con frases que rotan por vuelta.
+            let tension_gain = 1.0 - CHANT_TENSION_DEPTH * self.tension;
+            if let Some(chant) = &mut self.chant {
+                ramp_toward(&mut chant.gain, chant.target_gain, chant_ramp);
+                if chant.gain > 0.0 {
+                    acc += chant.samples[chant.position] * chant.gain * tension_gain * duck_crowd;
+                }
+                chant.position += 1;
+                if chant.position >= chant.samples.len() {
+                    // Vuelta nueva: cambia la frase y se adapta al momento.
+                    chant.position = 0;
+                    if let Some(requested) = requested_chant {
+                        chant.chant = requested;
+                    }
+                    chant.voice = stand_voice;
+                    chant.advance_round(chant_mood, sample_rate);
+                }
             }
 
             // Música de menú: loop con su propia rampa de entrada/salida.
             if let Some(music) = &mut self.music {
                 ramp_toward(&mut music.gain, music.target, music_ramp);
                 if music.gain > 0.0 {
-                    acc += music.samples[music.position] * music.gain;
+                    acc += music.samples[music.position] * music.gain * duck_crowd;
                 }
                 music.position = (music.position + 1) % music.samples.len();
             }
@@ -348,13 +556,17 @@ impl Mixer {
             if let Some(ambience) = &mut self.ambience {
                 ramp_toward(&mut ambience.gain, ambience.target_gain, ambience_ramp);
                 if ambience.gain > 0.0 {
-                    acc += ambience.samples[ambience.position] * ambience.gain;
+                    acc += ambience.samples[ambience.position] * ambience.gain * duck_ambience;
                 }
                 ambience.position = (ambience.position + 1) % ambience.samples.len();
             }
 
-            let sample = if self.muted { 0.0 } else { acc * self.volume };
-            *slot = (sample.clamp(-1.0, 1.0) * i16::MAX as f32).round() as i16;
+            let sample = if self.muted {
+                0.0
+            } else {
+                soft_limit(acc * self.volume)
+            };
+            *slot = (sample * i16::MAX as f32).round() as i16;
         }
 
         // Cambio de clima pendiente: recién cuando el anterior llegó a cero.
@@ -369,13 +581,21 @@ impl Mixer {
             }
         }
 
-        // Si el ambiente, el clima o la música terminaron de apagarse, se liberan.
+        // Si el ambiente, el canto, el clima o la música terminaron de apagarse,
+        // se liberan.
         if self
             .crowd
             .as_ref()
             .is_some_and(|crowd| crowd.gain == 0.0 && crowd.target_gain == 0.0)
         {
             self.crowd = None;
+        }
+        if self
+            .chant
+            .as_ref()
+            .is_some_and(|chant| chant.gain == 0.0 && chant.target_gain == 0.0)
+        {
+            self.chant = None;
         }
         if self
             .music
@@ -403,6 +623,30 @@ impl Mixer {
     #[cfg(test)]
     fn ambience_kind(&self) -> Option<AmbienceKind> {
         self.ambience.as_ref().map(|ambience| ambience.kind)
+    }
+
+    /// Ducking actual en [0, 1] (para tests de mezcla dinámica).
+    #[cfg(test)]
+    fn duck_factor(&self) -> f32 {
+        self.duck
+    }
+
+    /// Vuelta actual del canto (para tests de variación).
+    #[cfg(test)]
+    fn chant_round(&self) -> Option<u32> {
+        self.chant.as_ref().map(|chant| chant.round)
+    }
+
+    /// Nivel actual del canto (para tests de tensión).
+    #[cfg(test)]
+    fn chant_gain(&self) -> Option<f32> {
+        self.chant.as_ref().map(|chant| chant.gain)
+    }
+
+    /// Objetivos actuales de las capas de tribuna (para tests de marcador).
+    #[cfg(test)]
+    fn crowd_targets(&self) -> Option<[f32; CrowdMood::COUNT]> {
+        self.crowd.as_ref().map(|crowd| crowd.targets)
     }
 }
 
@@ -624,5 +868,159 @@ mod tests {
             mixer.play(Sound::Kick);
         }
         assert_eq!(mix(&mut a, 4096), mix(&mut b, 4096));
+    }
+
+    #[test]
+    fn ducking_lowers_ambience_under_effects() {
+        let mut mixer = Mixer::new(8_000);
+        mixer.start_crowd();
+        let _ = mix(&mut mixer, 8_000);
+        assert_eq!(mixer.duck_factor(), 0.0, "sin efectos no debería agachar");
+        // Un efecto largo mantiene el ducking arriba mientras suena.
+        mixer.play(Sound::Goal);
+        let _ = mix(&mut mixer, 400);
+        let ducked = mixer.duck_factor();
+        assert!(ducked > 0.5, "el efecto no agachó el ambiente: {ducked}");
+        // Al terminar el efecto, el ambiente se recupera.
+        let _ = mix(&mut mixer, 24_000);
+        assert_eq!(mixer.duck_factor(), 0.0, "el ducking no se liberó");
+    }
+
+    #[test]
+    fn ducking_is_transparent_without_effects() {
+        // Sin efectos, la mezcla de tribuna es la misma que antes del ducking:
+        // el factor se queda en cero y no altera el nivel.
+        let mut mixer = Mixer::new(8_000);
+        mixer.start_crowd();
+        let _ = mix(&mut mixer, 8_000);
+        assert_eq!(mixer.duck_factor(), 0.0);
+    }
+
+    #[test]
+    fn chant_starts_stops_and_rotates() {
+        let sr = 8_000;
+        let mut mixer = Mixer::new(sr);
+        mixer.start_crowd();
+        assert_eq!(mixer.stand_chant(), None);
+        mixer.set_stand_chant(Some(Chant::Song));
+        assert_eq!(mixer.stand_chant(), Some(Chant::Song));
+        let out = mix(&mut mixer, sr as usize);
+        assert!(out.iter().any(|s| *s != 0), "el canto quedó mudo");
+        assert!(
+            mixer.chant_gain().is_some_and(|gain| gain > 0.5),
+            "el canto no subió de nivel"
+        );
+        assert_eq!(mixer.chant_round(), Some(0));
+        // Una vuelta completa del loop: la frase rota (no es bucle monótono).
+        let loop_len = (crate::CHANT_LOOP_SECONDS * sr as f32) as usize;
+        let _ = mix(&mut mixer, loop_len);
+        assert_eq!(mixer.chant_round(), Some(1), "el canto no rotó de frase");
+        mixer.set_stand_chant(None);
+        let _ = mix(&mut mixer, sr as usize);
+        assert_eq!(mixer.chant_round(), None, "el canto no se liberó");
+        mixer.stop_crowd();
+        let _ = mix(&mut mixer, sr as usize);
+        assert!(!mixer.is_active());
+    }
+
+    #[test]
+    fn scoreline_biases_crowd_toward_tension() {
+        let targets = |scoreline: Scoreline| {
+            let mut mixer = Mixer::new(8_000);
+            mixer.start_crowd();
+            mixer.set_crowd_intensity(0.3);
+            mixer.set_scoreline(scoreline);
+            let _ = mix(&mut mixer, 8_000);
+            mixer.crowd_targets().expect("la tribuna debería estar activa")
+        };
+        let losing = targets(Scoreline::new(0, 2));
+        let draw = targets(Scoreline::DRAW);
+        let winning = targets(Scoreline::new(2, 0));
+        let energy = |levels: [f32; CrowdMood::COUNT]| levels.iter().sum::<f32>();
+        // Perdiendo, la tribuna se agita más; ganando, menos.
+        assert!(
+            energy(losing) > energy(draw),
+            "perdiendo {losing:?} vs empate {draw:?}"
+        );
+        assert!(
+            energy(draw) > energy(winning),
+            "empate {draw:?} vs ganando {winning:?}"
+        );
+    }
+
+    #[test]
+    fn tension_follows_scoreline_gradually() {
+        let mut mixer = Mixer::new(8_000);
+        assert!((mixer.tension() - Scoreline::DRAW.tension()).abs() < 1e-6);
+        let losing = Scoreline::new(0, 2);
+        mixer.set_scoreline(losing);
+        let _ = mix(&mut mixer, 80); // 10 ms
+        let partial = mixer.tension();
+        assert!(partial > Scoreline::DRAW.tension());
+        assert!(
+            partial < losing.tension(),
+            "la tensión saltó de golpe en vez de rampar"
+        );
+        let _ = mix(&mut mixer, 24_000); // 3 s: la rampa ya terminó
+        assert!((mixer.tension() - losing.tension()).abs() < 0.01);
+    }
+
+    #[test]
+    fn mixing_with_stadium_features_is_deterministic() {
+        let setup = |mixer: &mut Mixer| {
+            mixer.start_crowd();
+            mixer.set_crowd_mood(CrowdMood::Attack);
+            mixer.set_scoreline(Scoreline::new(1, 2));
+            mixer.set_stand_chant(Some(Chant::Clap));
+            mixer.set_stand_voice(StandVoice::Away);
+            mixer.set_weather_ambience(Some(AmbienceKind::Storm));
+            mixer.play(Sound::Foul);
+            mixer.play(Sound::Corner);
+        };
+        let mut a = Mixer::new(22_050);
+        let mut b = Mixer::new(22_050);
+        setup(&mut a);
+        setup(&mut b);
+        assert_eq!(mix(&mut a, 4096), mix(&mut b, 4096));
+    }
+
+    #[test]
+    fn soft_limit_is_bounded_and_transparent_at_low_levels() {
+        assert_eq!(soft_limit(0.0), 0.0);
+        assert!((soft_limit(0.3) - 0.3).abs() < 1e-6);
+        // Un pico enorme queda por debajo del fondo de escala, sin recorte duro.
+        assert!((soft_limit(50.0) - 0.995).abs() < 1e-5);
+        assert!((soft_limit(-50.0) + 0.995).abs() < 1e-5);
+        assert!(soft_limit(50.0) < 1.0);
+        assert!(soft_limit(-50.0) > -1.0);
+        // Sigue siendo monótono: más entrada, más salida.
+        assert!(soft_limit(50.0) > soft_limit(2.0));
+        assert!(soft_limit(-50.0) < soft_limit(-2.0));
+    }
+
+    #[test]
+    fn dense_mix_never_clips() {
+        let mut mixer = Mixer::new(44_100);
+        mixer.set_volume(1.0);
+        mixer.start_crowd();
+        mixer.set_crowd_mood(CrowdMood::Goal);
+        mixer.start_menu_music();
+        mixer.set_weather_ambience(Some(AmbienceKind::Storm));
+        mixer.set_stand_chant(Some(Chant::Whistle));
+        for _ in 0..MAX_VOICES {
+            mixer.play(Sound::Goal);
+        }
+        let mut peak = 0u16;
+        for _ in 0..40 {
+            for sample in mix(&mut mixer, 4096) {
+                let magnitude = sample.unsigned_abs();
+                assert!(magnitude < i16::MAX as u16, "clipping: {sample}");
+                peak = peak.max(magnitude);
+            }
+        }
+        assert!(
+            peak > 20_000,
+            "la mezcla densa no llegó a saturar el limitador: {peak}"
+        );
     }
 }

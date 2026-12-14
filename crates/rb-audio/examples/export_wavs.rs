@@ -1,5 +1,6 @@
-//! Exporta todos los efectos, los loops de tribuna por humor, los ambientes
-//! climáticos y la música de menú a WAV para escuchar y hacer QA.
+//! Exporta todos los efectos, los loops de tribuna por humor, los cantos de
+//! tribuna, los ambientes climáticos y la música de menú a WAV para escuchar y
+//! hacer QA.
 //!
 //! Uso:
 //! `cargo run -p rb-audio --example export_wavs [directorio-de-salida]`
@@ -10,8 +11,9 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use rb_audio::{
-    encode_wav, render_ambience_loop, render_crowd_loop, render_crowd_loop_for, render_menu_music,
-    render_sound, AmbienceKind, CrowdMood, Sound, SAMPLE_RATE,
+    encode_wav, render_ambience_loop, render_chant_loop, render_crowd_loop, render_crowd_loop_for,
+    render_menu_music, render_sound, AmbienceKind, Chant, CrowdMood, Sound, StandVoice,
+    SAMPLE_RATE,
 };
 
 fn write_wav(base: &Path, name: &str, samples: &[f32]) {
@@ -42,6 +44,21 @@ fn main() {
             &format!("Crowd-{mood:?}"),
             &render_crowd_loop_for(mood, SAMPLE_RATE),
         );
+    }
+    // Cantos de tribuna: patrón, equipo y momento (dos rondas para escuchar
+    // cómo cambia la frase al repetir el loop).
+    for chant in Chant::ALL {
+        for voice in StandVoice::ALL {
+            for mood in CrowdMood::ALL {
+                for round in 0..2 {
+                    write_wav(
+                        &base,
+                        &format!("Chant-{chant:?}-{voice:?}-{mood:?}-r{round}"),
+                        &render_chant_loop(chant, voice, mood, round, SAMPLE_RATE),
+                    );
+                }
+            }
+        }
     }
     for kind in AmbienceKind::ALL {
         write_wav(

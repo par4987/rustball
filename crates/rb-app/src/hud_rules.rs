@@ -95,7 +95,8 @@ pub fn draw_event_banner(fb: &mut Framebuffer, text_value: &str) {
     let scale = 3;
     let width = text::text_width(text_value, scale);
     let x = (fb.width() as i32 - width) / 2;
-    let y = 108;
+    // Debajo de la barra de momentos del HUD.
+    let y = 150;
     fb.fill_rounded_rect(
         x - 18,
         y - 10,

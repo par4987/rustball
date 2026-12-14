@@ -10,7 +10,10 @@
 use std::thread::sleep;
 use std::time::Duration;
 
-use rb_audio::{AmbienceKind, AudioEngine, CrowdMood, CrowdReaction, Sound};
+use rb_audio::{
+    AmbienceKind, AudioEngine, Chant, CrowdMood, CrowdReaction, Scoreline, Sound, StadiumEvent,
+    StandVoice,
+};
 
 fn main() {
     let audible = std::env::args().any(|arg| arg == "--audible");
@@ -47,9 +50,49 @@ fn main() {
         }
     }
 
-    // Ambiente climático: lluvia, cambio a viento y apagado con fundidos.
+    // Eventos del partido: la tribuna reacciona a cada jugada. El marcador
+    // tensiona la mezcla (local perdiendo).
+    engine.set_scoreline(Scoreline::new(0, 1));
+    for event in [
+        StadiumEvent::Shot { on_target: true },
+        StadiumEvent::Save,
+        StadiumEvent::Foul,
+        StadiumEvent::Corner,
+        StadiumEvent::Penalty,
+        StadiumEvent::Card { red: false },
+        StadiumEvent::AddedTime,
+        StadiumEvent::FullTime,
+    ] {
+        engine.play_event(event);
+        for _ in 0..12 {
+            engine.update();
+            sleep(Duration::from_millis(20));
+        }
+    }
+    engine.set_scoreline(Scoreline::new(2, 1));
+
+    // Cantos de tribuna: canto, aplausos y silbidos, alternando equipo y
+    // momento. Cada vuelta del loop rota la frase.
+    engine.set_stand_voice(StandVoice::Home);
+    engine.set_crowd_mood(CrowdMood::Attack);
+    for chant in Chant::ALL {
+        engine.set_stand_chant(Some(chant));
+        for _ in 0..15 {
+            engine.update();
+            sleep(Duration::from_millis(20));
+        }
+    }
+    engine.set_stand_chant(None);
+
+    // Ambiente climático: lluvia, tormenta con truenos, cambio a viento y
+    // apagado con fundidos.
     engine.set_weather_ambience(Some(AmbienceKind::Rain));
     for _ in 0..20 {
+        engine.update();
+        sleep(Duration::from_millis(20));
+    }
+    engine.set_weather_ambience(Some(AmbienceKind::Storm));
+    for _ in 0..30 {
         engine.update();
         sleep(Duration::from_millis(20));
     }

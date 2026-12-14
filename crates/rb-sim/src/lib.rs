@@ -2,6 +2,7 @@
 //!
 //! - `MatchEngine`: partido detallado paso a paso (jugable o simulable).
 //! - `quick_simulate`: marcador rápido para temporadas.
+//! - `tactics`: instrucciones de equipo y presets de estilo (Game Plan).
 //! - `geometry`: medidas oficiales de la cancha.
 
 pub mod ai;
@@ -13,6 +14,7 @@ pub mod input;
 pub mod player;
 pub mod quick;
 pub mod rules;
+pub mod tactics;
 pub mod training;
 
 pub use ball::*;
@@ -21,4 +23,5 @@ pub use events::*;
 pub use input::*;
 pub use player::*;
 pub use quick::*;
+pub use tactics::*;
 pub use training::*;

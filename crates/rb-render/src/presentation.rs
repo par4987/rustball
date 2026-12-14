@@ -9,10 +9,11 @@
 use std::f32::consts::PI;
 
 use rb_core::math::Vec2;
+use rb_core::weather::Weather;
 
 use crate::color::Color;
 use crate::framebuffer::Framebuffer;
-use crate::pitch::{self, Camera, PlayerSprite};
+use crate::pitch::{self, Camera, PlayerSprite, Vec3, PITCH_LENGTH, PITCH_WIDTH};
 use crate::text;
 
 // ---------------------------------------------------------------------------
@@ -558,6 +559,848 @@ pub fn draw_transition_veil(fb: &mut Framebuffer, elapsed: f32, duration: f32, c
     fb.blend_rect(0, 0, w, h, color, factor);
 }
 
+// ---------------------------------------------------------------------------
+// Transición entre escenas
+// ---------------------------------------------------------------------------
+
+/// Fundido de transición entre juego, festejo y repetición.
+///
+/// Guarda el tiempo transcurrido y la duración; el velo se calcula con
+/// [`transition_gate`], así que arranca y termina en 0 (sin salto).
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct SceneTransition {
+    elapsed: f32,
+    duration: f32,
+}
+
+impl SceneTransition {
+    /// Transición inactiva.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Arranca una transición de `duration` segundos.
+    pub fn trigger(&mut self, duration: f32) {
+        self.elapsed = 0.0;
+        self.duration = if duration.is_finite() {
+            duration.max(0.0)
+        } else {
+            0.0
+        };
+    }
+
+    /// Avanza el tiempo de la transición.
+    pub fn update(&mut self, dt: f32) {
+        if self.is_active() {
+            let dt = if dt.is_finite() { dt.max(0.0) } else { 0.0 };
+            self.elapsed += dt;
+        }
+    }
+
+    /// La transición sigue dibujando velo.
+    pub fn is_active(&self) -> bool {
+        self.duration > 1e-6 && self.elapsed < self.duration
+    }
+
+    /// Intensidad del velo 0..1.
+    pub fn factor(&self) -> f32 {
+        transition_gate(self.elapsed, self.duration)
+    }
+
+    /// Dibuja el velo sobre toda la pantalla.
+    pub fn draw(&self, fb: &mut Framebuffer, color: Color) {
+        draw_transition_veil(fb, self.elapsed, self.duration, color);
+    }
+
+    /// Tiempo transcurrido (segundos).
+    pub fn elapsed(&self) -> f32 {
+        self.elapsed
+    }
+
+    /// Duración configurada (segundos).
+    pub fn duration(&self) -> f32 {
+        self.duration
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Intro del partido (cartel VS estilo PES)
+// ---------------------------------------------------------------------------
+
+/// Curva de entrada suave `0..1` (smoothstep), para animar escenas.
+pub fn smoothstep(t: f32) -> f32 {
+    smooth(t)
+}
+
+/// Datos del cartel de presentación de un partido.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MatchIntro<'a> {
+    /// Nombre del equipo local.
+    pub home_name: &'a str,
+    /// Nombre del equipo visitante.
+    pub away_name: &'a str,
+    /// Color de la camiseta local.
+    pub home_color: Color,
+    /// Color de la camiseta visitante.
+    pub away_color: Color,
+    /// Formación local (p. ej. `4-4-2`).
+    pub home_formation: &'a str,
+    /// Formación visitante.
+    pub away_formation: &'a str,
+    /// Nombre del estadio; vacío = no se muestra.
+    pub stadium: &'a str,
+    /// Clima del partido.
+    pub weather: Weather,
+}
+
+/// Icono chico del clima: sol, nube con lluvia o nube con nieve.
+fn draw_weather_icon(fb: &mut Framebuffer, x: i32, y: i32, weather: Weather, alpha: f32) {
+    let alpha = unit(alpha);
+    if alpha <= 0.02 {
+        return;
+    }
+    let fade = |color: Color| color.lerp(Color::rgb(10, 18, 30), 1.0 - alpha);
+    let sun = fade(Color::rgb(255, 214, 90));
+    let cloud = fade(Color::rgb(210, 224, 236));
+    let rain = fade(Color::rgb(120, 190, 255));
+    let snow = fade(Color::rgb(235, 245, 255));
+    match weather {
+        Weather::Clear => {
+            fb.fill_circle(x + 6, y, 6, sun);
+            for step in 0..8 {
+                let dir = Vec2::from_angle(step as f32 * PI / 4.0);
+                fb.draw_line(
+                    x + 6 + (dir.x * 8.0).round() as i32,
+                    y + (dir.y * 8.0).round() as i32,
+                    x + 6 + (dir.x * 11.0).round() as i32,
+                    y + (dir.y * 11.0).round() as i32,
+                    sun,
+                );
+            }
+        }
+        Weather::Rain | Weather::Snow => {
+            fb.fill_circle(x + 4, y - 1, 5, cloud);
+            fb.fill_circle(x + 11, y - 4, 6, cloud);
+            fb.fill_circle(x + 18, y - 1, 5, cloud);
+            fb.fill_rect(x - 1, y - 1, 24, 6, cloud);
+            match weather {
+                Weather::Rain => {
+                    for step in 0..3 {
+                        let dx = step * 7;
+                        fb.draw_line(x + 3 + dx, y + 8, x + 1 + dx, y + 13, rain);
+                    }
+                }
+                _ => {
+                    for step in 0..3 {
+                        let dx = step * 7;
+                        fb.fill_circle(x + 3 + dx, y + 10, 1, snow);
+                        fb.fill_circle(x + 3 + dx, y + 14, 1, snow);
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Glifo chico de estadio: tribunas alrededor del campo.
+fn draw_stadium_icon(fb: &mut Framebuffer, x: i32, y: i32, tint: Color) {
+    fb.fill_ellipse(x + 9, y + 2, 11, 6, tint.shade(0.30));
+    fb.fill_ellipse(x + 9, y + 2, 8, 4, tint.shade(0.55));
+    fb.fill_ellipse(x + 9, y + 2, 5, 2, Color::rgb(24, 86, 42));
+    fb.draw_line(x + 9, y - 6, x + 9, y - 2, tint);
+}
+
+/// Dibuja el cartel de presentación con entrada animada por `progress` (0..1).
+///
+/// `progress = 0` deja el cartel casi vacío y `1` lo muestra completo; los
+/// valores fuera de rango o no finitos se acotan.
+pub fn draw_match_intro(fb: &mut Framebuffer, intro: &MatchIntro, progress: f32) {
+    let width = fb.width() as i32;
+    let height = fb.height() as i32;
+    if width < 8 || height < 8 {
+        return;
+    }
+    let p = unit(progress);
+
+    // Fondo: degradado vertical oscuro.
+    for y in 0..height {
+        let t = y as f32 / height as f32;
+        fb.fill_rect(
+            0,
+            y,
+            width,
+            1,
+            Color::rgb(5, 9, 17).lerp(Color::rgb(15, 26, 42), t),
+        );
+    }
+    // Franjas diagonales de cada equipo, que entran desde los costados.
+    let band = smooth(p / 0.5);
+    let band_w = (width as f32 * 0.36 * band) as i32;
+    if band_w > 2 {
+        let skew = height / 3;
+        fb.fill_polygon(
+            &[(0, 0), (band_w, 0), (band_w - skew, height), (0, height)],
+            intro.home_color.shade(0.24),
+        );
+        fb.fill_polygon(
+            &[
+                (width, 0),
+                (width - band_w, 0),
+                (width - band_w + skew, height),
+                (width, height),
+            ],
+            intro.away_color.shade(0.24),
+        );
+    }
+    fb.blend_rect(
+        width / 2 - width / 5,
+        0,
+        width * 2 / 5,
+        height,
+        Color::BLACK,
+        0.35,
+    );
+    fb.fill_rect(0, 0, width, 3, Color::rgb(255, 205, 72));
+
+    // Etiqueta superior.
+    let label = "PRESENTACIÓN · RUSTBALL";
+    text::draw_text(
+        fb,
+        width / 2 - text::text_width(label, 1) / 2,
+        (height as f32 * 0.04) as i32,
+        label,
+        Color::rgb(150, 172, 190),
+        1,
+    );
+
+    // Escudos: entran desde los costados; nombres y formaciones en cascada.
+    let crest = (height / 5).clamp(40, 132);
+    let crest_y = (height as f32 * 0.17) as i32;
+    let slide = smooth((p - 0.05) / 0.45);
+    let home_target = width / 4 - crest / 2;
+    let away_target = width * 3 / 4 - crest / 2;
+    let home_x = (-crest as f32 + (home_target + crest) as f32 * slide) as i32;
+    let away_x = (width as f32 - (width - away_target) as f32 * slide) as i32;
+    crate::crest::draw_team_crest(
+        fb,
+        home_x,
+        crest_y,
+        crest,
+        intro.home_name,
+        intro.home_color,
+        Color::WHITE,
+    );
+    crate::crest::draw_team_crest(
+        fb,
+        away_x,
+        crest_y,
+        crest,
+        intro.away_name,
+        intro.away_color,
+        Color::WHITE,
+    );
+
+    // VS central: el círculo crece y el texto aparece al final.
+    let vs = smooth((p - 0.10) / 0.30);
+    if vs > 0.01 {
+        let center = (width / 2, crest_y + crest / 2);
+        let radius = (46.0 * vs) as i32;
+        fb.fill_circle(center.0, center.1, radius, Color::rgb(10, 16, 26));
+        fb.draw_circle(center.0, center.1, radius, Color::rgb(255, 205, 72));
+        if radius > 12 {
+            fb.draw_circle(
+                center.0,
+                center.1,
+                (radius as f32 * 0.86) as i32,
+                Color::rgb(255, 205, 72).shade(0.7),
+            );
+        }
+        if vs > 0.55 {
+            let vs_label = "VS";
+            text::draw_text(
+                fb,
+                center.0 - text::text_width(vs_label, 3) / 2,
+                center.1 - text::text_height(3) / 2,
+                vs_label,
+                Color::rgb(255, 205, 72),
+                3,
+            );
+        }
+    }
+
+    // Nombres de los equipos.
+    let names = smooth((p - 0.22) / 0.33);
+    let name_y = crest_y + crest + (height / 40).max(8);
+    let max_name = (width / 2 - 90).max(10);
+    let name_color = Color::rgb(60, 74, 88).lerp(Color::rgb(240, 246, 250), names);
+    for (x, name) in [
+        (width / 4, intro.home_name),
+        (width * 3 / 4, intro.away_name),
+    ] {
+        let upper = name.to_uppercase();
+        let label = text::truncate(&upper, max_name, 3);
+        text::draw_text(
+            fb,
+            x - text::text_width(&label, 3) / 2,
+            name_y,
+            &label,
+            name_color,
+            3,
+        );
+    }
+
+    // Formaciones.
+    let chips = smooth((p - 0.40) / 0.30);
+    let chip_y = name_y + text::text_height(3) + 14;
+    if chips > 0.02 {
+        for (x, color, formation) in [
+            (width / 4, intro.home_color, intro.home_formation),
+            (width * 3 / 4, intro.away_color, intro.away_formation),
+        ] {
+            fb.blend_rect(x - 80, chip_y, 160, 6, color, chips);
+            let chip_w = text::text_width(formation, 2) + 28;
+            let panel = Color::rgb(18, 28, 40).lerp(Color::rgb(34, 50, 66), chips);
+            fb.fill_rounded_rect(x - chip_w / 2, chip_y + 16, chip_w, 28, 6, panel);
+            text::draw_text(
+                fb,
+                x - text::text_width(formation, 2) / 2,
+                chip_y + 25,
+                formation,
+                Color::rgb(90, 108, 124).lerp(Color::rgb(235, 244, 250), chips),
+                2,
+            );
+        }
+    }
+
+    // Barra inferior: estadio y clima, que sube al final.
+    let bar = smooth((p - 0.32) / 0.38);
+    let bar_h = 52;
+    let bar_y = height - 126 + ((1.0 - bar) * 48.0) as i32;
+    let bar_w = (width as f32 * 0.68) as i32;
+    let bar_x = (width - bar_w) / 2;
+    let bar_bg = Color::rgb(8, 14, 22);
+    fb.blend_rect(bar_x, bar_y, bar_w, bar_h, bar_bg, 0.82 * bar);
+    fb.fill_rect(
+        bar_x,
+        bar_y,
+        ((bar_w as f32) * bar) as i32,
+        2,
+        Color::rgb(255, 205, 72),
+    );
+    let dim = Color::rgb(140, 160, 180).lerp(bar_bg, 1.0 - bar);
+    let bright = Color::rgb(235, 244, 250).lerp(bar_bg, 1.0 - bar);
+    draw_stadium_icon(fb, bar_x + 18, bar_y + bar_h / 2, bright);
+    if !intro.stadium.is_empty() {
+        let stadium = text::truncate(intro.stadium, bar_w / 2 - 60, 2);
+        text::draw_text(fb, bar_x + 42, bar_y + 14, "ESTADIO", dim, 1);
+        text::draw_text(fb, bar_x + 42, bar_y + 26, &stadium, bright, 2);
+    }
+    let weather_label = intro.weather.label();
+    let weather_w = text::text_width(weather_label, 2);
+    let weather_x = bar_x + bar_w - 20 - weather_w;
+    draw_weather_icon(fb, weather_x - 30, bar_y + bar_h / 2, intro.weather, bar);
+    text::draw_text(fb, weather_x, bar_y + 14, "CLIMA", dim, 1);
+    text::draw_text(fb, weather_x, bar_y + 26, weather_label, bright, 2);
+
+    // Ayuda para continuar.
+    let hint = "ENTER / A PARA COMENZAR";
+    let pulse = 0.65 + 0.35 * (p * PI * 4.0).sin().abs();
+    let hint_color = Color::rgb(160, 176, 190)
+        .lerp(Color::rgb(255, 220, 90), pulse * smooth((p - 0.5) / 0.3));
+    text::draw_text(
+        fb,
+        width / 2 - text::text_width(hint, 2) / 2,
+        height - 40,
+        hint,
+        hint_color,
+        2,
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Repetición del gol
+// ---------------------------------------------------------------------------
+
+/// Cantidad de ángulos de cámara que recorre una repetición.
+pub const REPLAY_ANGLES: usize = 3;
+
+/// Velocidad de reproducción según el avance `0..1`.
+///
+/// Arranca a velocidad normal y frena hacia el final, donde está el gol, para
+/// que la definición se vea en cámara lenta.
+pub fn replay_speed(progress: f32) -> f32 {
+    1.0 - 0.65 * smooth(progress)
+}
+
+/// Índice de ángulo de cámara para el avance dado.
+pub fn replay_angle_index(progress: f32) -> usize {
+    ((unit(progress) * REPLAY_ANGLES as f32) as usize).min(REPLAY_ANGLES - 1)
+}
+
+/// Nombre legible de un ángulo de repetición.
+pub fn replay_angle_label(index: usize) -> &'static str {
+    match index % REPLAY_ANGLES {
+        0 => "ÁNGULO 1 · ARCO",
+        1 => "ÁNGULO 2 · LATERAL",
+        _ => "ÁNGULO 3 · CERCA",
+    }
+}
+
+/// Punto finito acotado a la cancha; un valor no finito cae al centro.
+fn pitch_point(point: Vec2) -> Vec2 {
+    if point.is_finite() {
+        Vec2::new(
+            point.x.clamp(0.0, PITCH_LENGTH),
+            point.y.clamp(0.0, PITCH_WIDTH),
+        )
+    } else {
+        Vec2::new(PITCH_LENGTH * 0.5, PITCH_WIDTH * 0.5)
+    }
+}
+
+/// Gira un vector del plano `angle` radianes.
+fn rotate(vector: Vec2, angle: f32) -> Vec2 {
+    let (sin, cos) = angle.sin_cos();
+    Vec2::new(
+        vector.x * cos - vector.y * sin,
+        vector.x * sin + vector.y * cos,
+    )
+}
+
+/// Cámara cercana que mira al foco desde adentro de la cancha.
+///
+/// El ojo se ubica hacia el centro del campo, girado `swing` radianes: así la
+/// cámara nunca queda detrás de las tribunas. `radius` es la distancia,
+/// `height` la altura y `fov_deg` el campo de visión. Todo se sanea: valores no
+/// finitos caen a un default y el resultado siempre es una cámara válida.
+fn framing_camera(focus: Vec2, swing: f32, radius: f32, height: f32, fov_deg: f32) -> Camera {
+    let focus = pitch_point(focus);
+    let center = Vec2::new(PITCH_LENGTH * 0.5, PITCH_WIDTH * 0.5);
+    let to_center = (center - focus).normalized_or(Vec2::new(0.0, 1.0));
+    let direction = rotate(to_center, if swing.is_finite() { swing } else { 0.0 });
+    let radius = if radius.is_finite() {
+        radius.clamp(4.0, 30.0)
+    } else {
+        14.0
+    };
+    let height = if height.is_finite() {
+        height.clamp(1.5, 16.0)
+    } else {
+        5.0
+    };
+    let fov = if fov_deg.is_finite() {
+        fov_deg.clamp(20.0, 70.0)
+    } else {
+        38.0
+    };
+    let eye = focus + direction * radius;
+    Camera::new(
+        Vec3::new(eye.x, eye.y, height),
+        Vec3::new(focus.x, focus.y, 1.0),
+        fov.to_radians(),
+    )
+}
+
+/// Cámara de repetición: sigue al autor del gol (o al balón) y se va cerrando.
+pub fn replay_camera(ball: Vec2, scorer: Option<Vec2>, progress: f32) -> Camera {
+    let p = unit(progress);
+    let ball = pitch_point(ball);
+    let focus = match scorer {
+        Some(scorer) if scorer.is_finite() => {
+            let scorer = pitch_point(scorer);
+            ball + (scorer - ball) * 0.6
+        }
+        _ => ball,
+    };
+    // Cada ángulo gira el encuadre alrededor de la mirada al centro.
+    let swing = [0.55, -0.35, 0.95][replay_angle_index(p)] + 0.08 * (p * 6.0).sin();
+    framing_camera(focus, swing, 16.0 - 7.0 * p, 5.5 - 2.0 * p, 38.0)
+}
+
+/// Datos del cartel de repetición.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ReplayBadge<'a> {
+    /// Nombre del goleador (vacío = no se muestra).
+    pub scorer: &'a str,
+    /// Nombre del equipo.
+    pub team: &'a str,
+    /// Color del equipo.
+    pub team_color: Color,
+    /// Minuto del gol.
+    pub minute: f32,
+    /// Ángulo actual (ver [`replay_angle_label`]).
+    pub angle: usize,
+    /// Velocidad de reproducción (ver [`replay_speed`]).
+    pub speed: f32,
+}
+
+/// Dibuja el cartel "REP" con goleador, minuto, ángulo y velocidad.
+pub fn draw_replay_badge(fb: &mut Framebuffer, badge: &ReplayBadge, time: f32) {
+    let width = fb.width() as i32;
+    let height = fb.height() as i32;
+    if width < 8 || height < 8 {
+        return;
+    }
+    let time = non_negative(time);
+    let blink = (time * 3.0).sin() > -0.35;
+    let gold = Color::rgb(255, 210, 60);
+    let rep_color = if blink { gold } else { gold.shade(0.55) };
+    // Debajo del marcador del HUD para no taparlo.
+    let top = (height / 7).clamp(14, 96);
+
+    // Insignia REP arriba a la izquierda, con el icono de repetición.
+    let panel_w = text::text_width("REP", 3) + 56;
+    let panel_h = 40;
+    fb.fill_rounded_rect(14, top, panel_w, panel_h, 8, Color::rgb(8, 12, 16));
+    fb.draw_rect(14, top, panel_w, panel_h, rep_color.shade(0.55));
+    fb.draw_circle(38, top + 20, 11, rep_color);
+    fb.draw_circle(38, top + 20, 7, Color::rgb(8, 12, 16));
+    fb.fill_polygon(&[(44, top + 6), (52, top + 10), (44, top + 14)], rep_color);
+    text::draw_text(fb, 58, top + 10, "REP", rep_color, 3);
+
+    // Franja del goleador debajo.
+    if !badge.scorer.is_empty() || !badge.team.is_empty() {
+        let strip_y = top + 48;
+        // Media pantalla a lo sumo: no tapa el marcador del HUD.
+        let strip_w = (width / 3).max(120);
+        fb.blend_rect(14, strip_y, strip_w, 34, Color::rgb(6, 10, 14), 0.78);
+        fb.fill_rect(14, strip_y, 6, 34, badge.team_color);
+        let team = text::truncate(badge.team, strip_w - 24, 1);
+        text::draw_text(fb, 28, strip_y + 5, &team, badge.team_color.shade(1.4), 1);
+        let scorer = text::truncate(badge.scorer, strip_w - 24, 2);
+        text::draw_text(fb, 28, strip_y + 16, &scorer, Color::rgb(240, 246, 250), 2);
+        let minute = format!("{:.0}'", if badge.minute.is_finite() { badge.minute.max(0.0) } else { 0.0 });
+        let minute_w = text::text_width(&minute, 2);
+        fb.fill_rounded_rect(
+            14 + strip_w - minute_w - 20,
+            strip_y + 6,
+            minute_w + 12,
+            22,
+            4,
+            gold.shade(0.35),
+        );
+        text::draw_text(
+            fb,
+            14 + strip_w - minute_w - 14,
+            strip_y + 11,
+            &minute,
+            gold,
+            2,
+        );
+    }
+
+    // Ángulo y velocidad abajo a la derecha.
+    let angle = replay_angle_label(badge.angle);
+    let speed_value = if badge.speed.is_finite() {
+        badge.speed.clamp(0.0, 9.0)
+    } else {
+        1.0
+    };
+    let speed = format!("x{speed_value:.1}");
+    let angle_w = text::text_width(angle, 1);
+    let speed_w = text::text_width(&speed, 2);
+    let total = angle_w.max(speed_w);
+    let x = width - total - 18;
+    let y = height - 42;
+    fb.blend_rect(x - 8, y - 6, total + 16, 38, Color::rgb(6, 10, 14), 0.72);
+    text::draw_text(fb, x, y, angle, Color::rgb(180, 200, 214), 1);
+    text::draw_text(fb, x, y + 12, &speed, gold, 2);
+}
+
+// ---------------------------------------------------------------------------
+// Festejo de gol (cámara y cartel)
+// ---------------------------------------------------------------------------
+
+/// Cámara de festejo: se acerca al autor del gol y va meciéndose a su alrededor.
+pub fn celebration_camera(scorer: Vec2, time: f32) -> Camera {
+    let time = non_negative(time);
+    let swing = 0.35 + 0.55 * (time * 0.55).sin();
+    let radius = 13.0 - 2.0 * smooth(time / 3.0);
+    let height = 4.2 + 0.8 * (time * 0.7).sin();
+    framing_camera(scorer, swing, radius, height, 42.0)
+}
+
+/// Dibuja el cartel del festejo: banda inferior con "¡GOL!", equipo, goleador
+/// y minuto. `elapsed` anima la entrada y el latido del texto.
+pub fn draw_celebration_overlay(
+    fb: &mut Framebuffer,
+    team_name: &str,
+    color: Color,
+    scorer: &str,
+    minute: f32,
+    elapsed: f32,
+) {
+    let width = fb.width() as i32;
+    let height = fb.height() as i32;
+    if width < 8 || height < 8 {
+        return;
+    }
+    let elapsed = non_negative(elapsed);
+    let enter = smooth(elapsed / 0.35);
+    let band_h = (height / 4).clamp(70, 200);
+    let band_y = height - band_h;
+
+    // Banda con degradado hacia abajo: deja ver la escena arriba.
+    for row in 0..band_h {
+        let t = row as f32 / band_h as f32;
+        fb.blend_rect(
+            0,
+            band_y + row,
+            width,
+            1,
+            Color::rgb(3, 6, 10),
+            (0.20 + 0.72 * t) * enter,
+        );
+    }
+    // Franja diagonal del color del equipo.
+    let streak = (width as f32 * 0.46 * enter) as i32;
+    if streak > 2 {
+        fb.blend_polygon(
+            &[
+                (0, band_y),
+                (streak, band_y),
+                (streak - band_h / 2, height),
+                (0, height),
+            ],
+            color,
+            0.55,
+        );
+    }
+    fb.fill_rect(0, band_y, width, 2, color);
+
+    // "¡GOL!" que entra desde la izquierda y late.
+    let title = "¡GOL!";
+    let title_scale = ((band_h / 26).clamp(3, 8)) as i32;
+    let title_w = text::text_width(title, title_scale);
+    let title_x = 34 - ((1.0 - enter) * title_w as f32) as i32;
+    let beat = 0.85 + 0.15 * (elapsed * 8.0).sin().abs();
+    let title_color = Color::rgb(255, 240, 180).lerp(Color::rgb(255, 210, 60), beat);
+    text::draw_text(fb, title_x, band_y + 18, title, title_color, title_scale);
+
+    // Equipo, goleador y minuto, en cascada.
+    let team = text::truncate(&team_name.to_uppercase(), width - 80, 2);
+    text::draw_text(
+        fb,
+        36,
+        band_y + 30 + text::text_height(title_scale),
+        &team,
+        Color::rgb(236, 244, 250),
+        2,
+    );
+    let scorer_y = band_y + 38 + text::text_height(title_scale) + 18;
+    if !scorer.is_empty() {
+        let scorer = text::truncate(scorer, width - 260, 3);
+        text::draw_text(fb, 36, scorer_y, &scorer, color.shade(1.5), 3);
+    }
+    let minute_value = if minute.is_finite() { minute.max(0.0) } else { 0.0 };
+    let minute_text = format!("{minute_value:.0}'");
+    let minute_w = text::text_width(&minute_text, 3);
+    let box_w = minute_w + 24;
+    let box_h = text::text_height(3) + 12;
+    fb.fill_rounded_rect(
+        width - box_w - 28,
+        scorer_y - 6,
+        box_w,
+        box_h,
+        6,
+        Color::rgb(8, 12, 18),
+    );
+    fb.draw_rect(width - box_w - 28, scorer_y - 6, box_w, box_h, color);
+    text::draw_text(
+        fb,
+        width - box_w - 16,
+        scorer_y,
+        &minute_text,
+        Color::rgb(255, 220, 90),
+        3,
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Momentos destacados (HUD estilo PES)
+// ---------------------------------------------------------------------------
+
+/// Tipo de momento destacado del partido.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MomentKind {
+    Goal,
+    Save,
+    Foul,
+    Card,
+    Woodwork,
+    Offside,
+    Penalty,
+    Substitution,
+    Injury,
+}
+
+impl MomentKind {
+    /// Todas las variantes.
+    pub const ALL: [MomentKind; 9] = [
+        MomentKind::Goal,
+        MomentKind::Save,
+        MomentKind::Foul,
+        MomentKind::Card,
+        MomentKind::Woodwork,
+        MomentKind::Offside,
+        MomentKind::Penalty,
+        MomentKind::Substitution,
+        MomentKind::Injury,
+    ];
+
+    /// Etiqueta corta para el HUD.
+    pub fn label(self) -> &'static str {
+        match self {
+            MomentKind::Goal => "GOL",
+            MomentKind::Save => "ATAJADA",
+            MomentKind::Foul => "FALTA",
+            MomentKind::Card => "TARJETA",
+            MomentKind::Woodwork => "PALO",
+            MomentKind::Offside => "OFFSIDE",
+            MomentKind::Penalty => "PENAL",
+            MomentKind::Substitution => "CAMBIO",
+            MomentKind::Injury => "LESIÓN",
+        }
+    }
+
+    /// Color del momento en el HUD.
+    pub fn color(self) -> Color {
+        match self {
+            MomentKind::Goal => Color::rgb(255, 210, 60),
+            MomentKind::Save => Color::rgb(90, 200, 255),
+            MomentKind::Foul => Color::rgb(255, 130, 70),
+            MomentKind::Card => Color::rgb(244, 208, 32),
+            MomentKind::Woodwork => Color::rgb(230, 110, 220),
+            MomentKind::Offside => Color::rgb(150, 190, 220),
+            MomentKind::Penalty => Color::rgb(255, 90, 90),
+            MomentKind::Substitution => Color::rgb(120, 220, 140),
+            MomentKind::Injury => Color::rgb(255, 100, 120),
+        }
+    }
+}
+
+/// Entrada de la barra de momentos.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Moment {
+    /// Tipo del momento.
+    pub kind: MomentKind,
+    /// Texto corto (goleador, minuto, equipo...).
+    pub text: String,
+    /// Segundos en pantalla.
+    pub age: f32,
+    /// Vida total en segundos.
+    pub life: f32,
+}
+
+impl Moment {
+    /// Momento recién ocurrido, con la vida por defecto.
+    pub fn new(kind: MomentKind, text: impl Into<String>) -> Self {
+        Self {
+            kind,
+            text: text.into(),
+            age: 0.0,
+            life: 9.0,
+        }
+    }
+
+    /// Ajusta cuánto dura en pantalla.
+    pub fn with_life(mut self, life: f32) -> Self {
+        self.life = if life.is_finite() { life.max(0.1) } else { 9.0 };
+        self
+    }
+
+    /// Envejece el momento.
+    pub fn tick(&mut self, dt: f32) {
+        let dt = if dt.is_finite() { dt.max(0.0) } else { 0.0 };
+        self.age += dt;
+    }
+
+    /// Opacidad 0..1: entra rápido y se apaga al final de su vida.
+    pub fn opacity(&self) -> f32 {
+        let life = if self.life.is_finite() {
+            self.life.max(0.1)
+        } else {
+            0.1
+        };
+        let age = non_negative(self.age);
+        if age >= life {
+            0.0
+        } else {
+            // Entra casi enseguida (un evento se anuncia al instante) y se
+            // apaga suave al final de su vida.
+            let fade_in = smooth((age + 0.08) / 0.2);
+            let fade_out = 1.0 - smooth((age - (life - 1.2)) / 1.2);
+            (fade_in * fade_out).clamp(0.0, 1.0)
+        }
+    }
+
+    /// Sigue vivo en pantalla.
+    pub fn alive(&self) -> bool {
+        let life = if self.life.is_finite() {
+            self.life.max(0.1)
+        } else {
+            0.1
+        };
+        non_negative(self.age) < life
+    }
+}
+
+/// Dibuja la barra de momentos destacados (el más nuevo arriba).
+///
+/// `moments` se recorre en orden; cada entrada se desvanece según su edad y se
+/// apila hacia abajo desde `(x, y)`.
+pub fn draw_moment_bar(fb: &mut Framebuffer, moments: &[Moment], x: i32, y: i32) {
+    // Se limita el ancho para no invadir el cartel central de eventos.
+    let max_text = (fb.width() as i32 - x - 80).clamp(20, 360);
+    let mut offset = 0;
+    for moment in moments.iter().take(4) {
+        let opacity = moment.opacity();
+        if opacity <= 0.02 {
+            continue;
+        }
+        let label = moment.kind.label();
+        let label_w = text::text_width(label, 1);
+        let body = text::truncate(&moment.text, max_text, 1);
+        let body_w = text::text_width(&body, 1);
+        let chip_h = 20;
+        let bg = Color::rgb(6, 10, 14);
+        fb.blend_rect(x, y + offset, label_w + body_w + 26, chip_h, bg, 0.78 * opacity);
+        fb.fill_rect(x, y + offset, 4, chip_h, moment.kind.color());
+        text::draw_text(fb, x + 9, y + offset + 7, label, moment.kind.color(), 1);
+        text::draw_text(
+            fb,
+            x + 9 + label_w + 7,
+            y + offset + 7,
+            &body,
+            Color::rgb(235, 244, 250).lerp(bg, 1.0 - opacity),
+            1,
+        );
+        offset += chip_h + 4;
+    }
+}
+
+/// Cartel grande de un momento: fondo oscuro con el color del tipo y barrido
+/// de entrada/salida según `progress` (0..1 de su vida).
+pub fn draw_moment_banner(fb: &mut Framebuffer, kind: MomentKind, label: &str, progress: f32) {
+    if fb.width() < 8 || fb.height() < 8 {
+        return;
+    }
+    let p = unit(progress);
+    let scale = 3;
+    let width = text::text_width(label, scale);
+    let x = (fb.width() as i32 - width) / 2;
+    let y = 150;
+    let height = text::text_height(scale) + 20;
+    let enter = smooth(p / 0.15) * (1.0 - smooth((p - 0.85) / 0.15));
+    fb.fill_rounded_rect(x - 18, y - 10, width + 36, height, 8, Color::rgb(8, 14, 18));
+    let sweep = ((width + 36) as f32 * enter) as i32;
+    if sweep > 1 {
+        fb.fill_rounded_rect(x - 18, y - 10, sweep, height, 8, kind.color().shade(0.30));
+    }
+    fb.fill_rect(x - 18, y - 10, 6, height, kind.color());
+    text::draw_text(fb, x, y, label, kind.color().lerp(Color::WHITE, 0.35), scale);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -954,5 +1797,325 @@ mod tests {
             draw_goal_flash(&mut a, time, 0.8, Color::WHITE);
             draw_transition_veil(&mut a, time, 0.8, Color::BLACK);
         }
+    }
+
+    // -- Transición --------------------------------------------------------
+
+    #[test]
+    fn scene_transition_triggers_fades_and_finishes() {
+        let mut transition = SceneTransition::new();
+        assert!(!transition.is_active());
+        assert_eq!(transition.factor(), 0.0);
+        transition.trigger(1.0);
+        assert!(transition.is_active());
+        transition.update(0.25);
+        let early = transition.factor();
+        transition.update(0.25);
+        let middle = transition.factor();
+        assert!(middle > early, "el velo se cierra: {middle} vs {early}");
+        transition.update(0.3);
+        assert!(transition.factor() < middle, "y se vuelve a abrir");
+        transition.update(1.0);
+        assert!(!transition.is_active());
+        assert_eq!(transition.factor(), 0.0);
+        assert_eq!(transition.duration(), 1.0);
+        // Valores raros: sin NaN ni velo eterno.
+        transition.trigger(f32::NAN);
+        assert!(!transition.is_active());
+        transition.trigger(0.5);
+        transition.update(f32::INFINITY);
+        assert!(transition.factor().is_finite());
+        let mut fb = Framebuffer::new(4, 4);
+        transition.draw(&mut fb, Color::BLACK);
+    }
+
+    // -- Intro -------------------------------------------------------------
+
+    fn sample_intro<'a>() -> MatchIntro<'a> {
+        MatchIntro {
+            home_name: "Atlético del Sur",
+            away_name: "Deportivo Ribera",
+            home_color: Color::rgb(200, 48, 48),
+            away_color: Color::rgb(48, 96, 200),
+            home_formation: "4-4-2",
+            away_formation: "4-3-3",
+            stadium: "Estadio del Sur",
+            weather: Weather::Rain,
+        }
+    }
+
+    #[test]
+    fn match_intro_is_deterministic_and_animated() {
+        let intro = sample_intro();
+        let render = |progress: f32| {
+            let mut fb = Framebuffer::new(640, 360);
+            draw_match_intro(&mut fb, &intro, progress);
+            fb.pixels().to_vec()
+        };
+        assert_eq!(render(0.5), render(0.5), "determinista");
+        assert_ne!(render(0.0), render(0.4), "la entrada se anima");
+        assert_ne!(render(0.4), render(1.0));
+        // Fuera de rango se acota: NaN equivale a 0 y 9 a 1.
+        assert_eq!(render(f32::NAN), render(0.0));
+        assert_eq!(render(9.0), render(1.0));
+    }
+
+    #[test]
+    fn match_intro_handles_tiny_framebuffers_and_every_weather() {
+        for (w, h) in [(1, 1), (2, 2), (8, 8), (33, 17), (320, 180)] {
+            let mut fb = Framebuffer::new(w, h);
+            for weather in Weather::ALL {
+                let intro = MatchIntro {
+                    weather,
+                    stadium: "",
+                    ..sample_intro()
+                };
+                for progress in [f32::NAN, -1.0, 0.0, 0.35, 0.75, 1.0, 5.0] {
+                    draw_match_intro(&mut fb, &intro, progress);
+                }
+            }
+        }
+    }
+
+    // -- Repetición --------------------------------------------------------
+
+    #[test]
+    fn replay_speed_slows_towards_the_goal() {
+        assert!((replay_speed(0.0) - 1.0).abs() < 1e-6);
+        assert!(replay_speed(1.0) < replay_speed(0.0));
+        let mut previous = replay_speed(0.0);
+        for step in 1..=10 {
+            let value = replay_speed(step as f32 / 10.0);
+            assert!(value <= previous + 1e-6, "la velocidad no debe subir");
+            assert!((0.3..=1.0).contains(&value), "{value}");
+            previous = value;
+        }
+        for odd in [f32::NAN, f32::INFINITY, -2.0, 7.0] {
+            let value = replay_speed(odd);
+            assert!(value.is_finite() && (0.3..=1.0).contains(&value));
+        }
+    }
+
+    #[test]
+    fn replay_angles_cycle_through_all_views() {
+        let mut seen = Vec::new();
+        for step in 0..=30 {
+            let index = replay_angle_index(step as f32 / 30.0);
+            assert!(index < REPLAY_ANGLES);
+            if !seen.contains(&index) {
+                seen.push(index);
+            }
+        }
+        assert_eq!(seen.len(), REPLAY_ANGLES, "deben aparecer los tres ángulos");
+        let mut labels: Vec<&str> = (0..REPLAY_ANGLES).map(replay_angle_label).collect();
+        labels.sort_unstable();
+        labels.dedup();
+        assert_eq!(labels.len(), REPLAY_ANGLES);
+        assert_eq!(replay_angle_index(f32::NAN), 0);
+        assert_eq!(replay_angle_index(9.0), REPLAY_ANGLES - 1);
+    }
+
+    #[test]
+    fn replay_camera_is_closer_than_broadcast_and_frames_the_action() {
+        let viewport = (1280u32, 720u32);
+        let ball = Vec2::new(101.0, 34.0);
+        let scorer = Vec2::new(98.0, 33.0);
+        for progress in [0.0, 0.33, 0.66, 1.0] {
+            let camera = replay_camera(ball, Some(scorer), progress);
+            assert_eq!(camera, replay_camera(ball, Some(scorer), progress));
+            let focus = ball + (scorer - ball) * 0.6;
+            let projected = camera
+                .project(focus, viewport)
+                .expect("el foco debe estar en pantalla");
+            assert!(projected.x >= 0.0 && projected.x <= viewport.0 as f32);
+            assert!(projected.y >= 0.0 && projected.y <= viewport.1 as f32);
+            let broadcast = Camera::broadcast(focus).project(focus, viewport).unwrap();
+            assert!(
+                projected.scale > broadcast.scale,
+                "la repetición debe estar más cerca",
+            );
+        }
+    }
+
+    #[test]
+    fn replay_camera_is_nan_safe() {
+        for ball in [Vec2::new(f32::NAN, 0.0), Vec2::new(-1e9, 1e9), Vec2::ZERO] {
+            for scorer in [
+                None,
+                Some(Vec2::new(f32::NAN, f32::NAN)),
+                Some(Vec2::new(30.0, 20.0)),
+            ] {
+                for progress in [f32::NAN, -1.0, 0.5, 7.0] {
+                    let camera = replay_camera(ball, scorer, progress);
+                    let clamped_ball = pitch_point(ball);
+                    let focus = match scorer {
+                        Some(scorer) if scorer.is_finite() => {
+                            let scorer = pitch_point(scorer);
+                            clamped_ball + (scorer - clamped_ball) * 0.6
+                        }
+                        _ => clamped_ball,
+                    };
+                    assert!(camera.project(focus, (320, 180)).is_some());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn replay_badge_draws_and_animates() {
+        let badge = ReplayBadge {
+            scorer: "Julián Pérez",
+            team: "Atlético del Sur",
+            team_color: Color::RED,
+            minute: 63.0,
+            angle: 1,
+            speed: 0.7,
+        };
+        let render = |time: f32, angle: usize| {
+            let mut fb = Framebuffer::new(640, 360);
+            draw_replay_badge(&mut fb, &ReplayBadge { angle, ..badge }, time);
+            fb.pixels().to_vec()
+        };
+        assert_eq!(render(0.0, 0), render(0.0, 0), "determinista");
+        assert_ne!(render(0.0, 0), render(0.0, 1), "el ángulo cambia el cartel");
+        // En 1.2 s el parpadeo del REP está apagado: cambia el dibujo.
+        assert_ne!(render(0.0, 0), render(1.2, 0), "el REP parpadea");
+        for (w, h) in [(1, 1), (8, 8), (33, 17)] {
+            let mut fb = Framebuffer::new(w, h);
+            draw_replay_badge(&mut fb, &badge, f32::NAN);
+            draw_replay_badge(
+                &mut fb,
+                &ReplayBadge {
+                    scorer: "",
+                    team: "",
+                    ..badge
+                },
+                1.0,
+            );
+        }
+    }
+
+    // -- Festejo -----------------------------------------------------------
+
+    #[test]
+    fn celebration_camera_orbits_and_stays_close() {
+        let scorer = Vec2::new(60.0, 30.0);
+        let viewport = (1280u32, 720u32);
+        let mut eyes = Vec::new();
+        for step in 0..=8 {
+            let camera = celebration_camera(scorer, step as f32 * 0.4);
+            let projected = camera
+                .project(scorer, viewport)
+                .expect("el goleador debe estar en pantalla");
+            assert!(projected.x >= 0.0 && projected.x <= viewport.0 as f32);
+            assert!(projected.y >= 0.0 && projected.y <= viewport.1 as f32);
+            eyes.push(camera.eye);
+        }
+        assert_ne!(eyes[0], eyes[4], "la cámara de festejo debe moverse");
+        let close = celebration_camera(scorer, 0.5)
+            .project(scorer, viewport)
+            .unwrap();
+        let broadcast = Camera::broadcast(scorer).project(scorer, viewport).unwrap();
+        assert!(close.scale > broadcast.scale, "el festejo es un primer plano");
+        for odd in [f32::NAN, f32::INFINITY, -3.0] {
+            let camera = celebration_camera(Vec2::new(f32::NAN, f32::NAN), odd);
+            assert!(camera.project(scorer, viewport).is_some());
+        }
+    }
+
+    #[test]
+    fn celebration_overlay_is_deterministic_and_animated() {
+        let render = |elapsed: f32| {
+            let mut fb = Framebuffer::new(640, 360);
+            draw_celebration_overlay(
+                &mut fb,
+                "Atlético del Sur",
+                Color::rgb(200, 48, 48),
+                "Julián Pérez",
+                63.0,
+                elapsed,
+            );
+            fb.pixels().to_vec()
+        };
+        assert_eq!(render(0.5), render(0.5), "determinista");
+        assert_ne!(render(0.0), render(0.5), "la entrada se anima");
+        assert_ne!(render(0.5), render(1.5), "el texto late con el tiempo");
+        // Sin goleador también dibuja (penal) y tolera valores raros.
+        let mut fb = Framebuffer::new(320, 180);
+        draw_celebration_overlay(&mut fb, "SUR", Color::BLUE, "", 90.0, f32::NAN);
+    }
+
+    // -- Momentos ----------------------------------------------------------
+
+    #[test]
+    fn moment_kinds_have_distinct_labels_and_colors() {
+        assert_eq!(MomentKind::ALL.len(), 9);
+        let mut labels: Vec<&str> = MomentKind::ALL.iter().map(|kind| kind.label()).collect();
+        labels.sort_unstable();
+        labels.dedup();
+        assert_eq!(labels.len(), MomentKind::ALL.len());
+        let mut colors: Vec<u32> = MomentKind::ALL.iter().map(|kind| kind.color().0).collect();
+        colors.sort_unstable();
+        colors.dedup();
+        assert_eq!(colors.len(), MomentKind::ALL.len());
+    }
+
+    #[test]
+    fn moment_fades_in_and_out() {
+        let mut moment = Moment::new(MomentKind::Goal, "GOL · 63'").with_life(4.0);
+        assert_eq!(moment.age, 0.0);
+        assert!(moment.opacity() > 0.0, "se anuncia desde el primer cuadro");
+        moment.tick(0.25);
+        let visible = moment.opacity();
+        assert!(visible > 0.0);
+        moment.tick(3.0);
+        assert!(moment.opacity() < visible, "se apaga con la edad");
+        assert!(moment.alive());
+        moment.tick(5.0);
+        assert_eq!(moment.opacity(), 0.0);
+        assert!(!moment.alive());
+        // Valores raros: sin NaN.
+        moment.tick(f32::NAN);
+        moment.tick(-3.0);
+        assert!(moment.opacity().is_finite());
+    }
+
+    #[test]
+    fn moment_bar_draws_and_changes_with_age() {
+        let moments = [
+            Moment::new(MomentKind::Goal, "GOL · 63' J. Pérez"),
+            Moment::new(MomentKind::Save, "ATAJADA · R. Gómez"),
+            Moment::new(MomentKind::Foul, "FALTA · NORTE"),
+        ];
+        let mut fresh = Framebuffer::new(640, 360);
+        draw_moment_bar(&mut fresh, &moments, 16, 64);
+        assert!(fresh.pixels().iter().any(|pixel| *pixel != 0));
+        let mut again = Framebuffer::new(640, 360);
+        draw_moment_bar(&mut again, &moments, 16, 64);
+        assert_eq!(fresh.pixels(), again.pixels(), "determinista");
+        let mut aged = moments.clone();
+        for moment in aged.iter_mut() {
+            moment.tick(8.5);
+        }
+        let mut faded = Framebuffer::new(640, 360);
+        draw_moment_bar(&mut faded, &aged, 16, 64);
+        assert_ne!(faded.pixels(), fresh.pixels(), "la edad cambia el dibujo");
+        // Framebuffer chico y posiciones raras: sin pánico.
+        let mut tiny = Framebuffer::new(3, 3);
+        draw_moment_bar(&mut tiny, &moments, -10, -10);
+    }
+
+    #[test]
+    fn moment_banner_sweeps_and_handles_odd_progress() {
+        let render = |progress: f32| {
+            let mut fb = Framebuffer::new(640, 360);
+            draw_moment_banner(&mut fb, MomentKind::Save, "ATAJADA · R. Gómez", progress);
+            fb.pixels().to_vec()
+        };
+        assert_eq!(render(0.5), render(0.5), "determinista");
+        assert_ne!(render(0.1), render(0.5), "el barrido entra");
+        assert_eq!(render(f32::NAN), render(0.0));
+        let mut tiny = Framebuffer::new(2, 2);
+        draw_moment_banner(&mut tiny, MomentKind::Goal, "GOL", 1.0);
     }
 }

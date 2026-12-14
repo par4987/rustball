@@ -7,6 +7,7 @@
 
 use std::f32::consts::TAU;
 
+use crate::stadium::{Chant, StandVoice};
 use crate::{AmbienceKind, CrowdMood, Sound};
 
 /// Duración del loop de ambiente de tribuna, en segundos.
@@ -14,6 +15,9 @@ pub const CROWD_LOOP_SECONDS: f32 = 4.0;
 
 /// Duración del loop de ambiente climático, en segundos.
 pub const AMBIENCE_LOOP_SECONDS: f32 = 4.0;
+
+/// Duración del loop de un canto de tribuna, en segundos.
+pub const CHANT_LOOP_SECONDS: f32 = 8.0;
 
 /// Duración del loop de música de menú, en segundos (4 compases a 120 BPM).
 pub const MENU_MUSIC_LOOP_SECONDS: f32 = 8.0;
@@ -24,6 +28,8 @@ const SOUND_PEAK: f32 = 0.85;
 const CROWD_PEAK: f32 = 0.55;
 /// Pico del loop de ambiente climático (aún más bajo que la tribuna).
 const AMBIENCE_PEAK: f32 = 0.45;
+/// Pico del loop de canto de tribuna.
+const CHANT_PEAK: f32 = 0.5;
 /// Pico de la música de menú (también por debajo de los efectos).
 const MUSIC_PEAK: f32 = 0.5;
 
@@ -128,6 +134,13 @@ pub fn render_sound(sound: Sound, sample_rate: u32) -> Vec<f32> {
         Sound::CrowdBoo => crowd_boo(frames, sample_rate),
         Sound::CrowdCheer => crowd_cheer(frames, sample_rate),
         Sound::CrowdMurmur => crowd_murmur(frames, sample_rate),
+        Sound::Shot => shot(frames, sample_rate),
+        Sound::CrowdOh => crowd_oh(frames, sample_rate),
+        Sound::Foul => foul(frames, sample_rate),
+        Sound::Corner => corner(frames, sample_rate),
+        Sound::PenaltyTension => penalty_tension(frames, sample_rate),
+        Sound::AddedTime => added_time(frames, sample_rate),
+        Sound::Applause => applause(frames, sample_rate),
     };
     samples.resize(frames, 0.0);
     normalize(&mut samples, SOUND_PEAK);
@@ -555,6 +568,187 @@ fn substitution(frames: usize, sample_rate: u32) -> Vec<f32> {
     out
 }
 
+/// Golpe grave con ataque rápido y caída exponencial (latido, pisotón).
+fn thump(dt: f32, freq: f32) -> f32 {
+    if dt < 0.0 {
+        return 0.0;
+    }
+    // Coseno invertido: arranca en cero con pendiente suave, sin click.
+    (1.0 - (TAU * freq * dt).cos()) * 0.5 * (-dt * 16.0).exp()
+}
+
+/// Remate: la tribuna contiene el aliento, lo suelta en expectación y suena el
+/// golpe de la pelota.
+fn shot(frames: usize, sample_rate: u32) -> Vec<f32> {
+    let sr = sample_rate as f32;
+    let dur = frames as f32 / sr;
+    let mut out = Vec::with_capacity(frames);
+    let mut noise = Noise::new(0x5407_0001);
+    let mut band = LowPass::new(2200.0, sample_rate);
+    let mut body = LowPass::new(320.0, sample_rate);
+    let mut phase = 0.0f32;
+    // El remate ocurre a mitad del efecto: antes sube la expectación.
+    let strike_at = dur * 0.55;
+    for i in 0..frames {
+        let t = i as f32 / sr;
+        let rise = smooth_step(t, 0.0, strike_at);
+        let env = smooth_step(t, 0.01, 0.16) * (1.0 - smooth_step(t, strike_at, dur));
+        let n = noise.next();
+        let crowd = (band.process(n) - body.process(n)) * env;
+        // El "ohh" sube de tono con la expectación.
+        let freq = 210.0 + 170.0 * rise;
+        phase += TAU * freq / sr;
+        let voice = phase.sin() * env * 0.5;
+        out.push(crowd * 1.3 + voice + thump(t - strike_at, 95.0) * 0.9);
+    }
+    out
+}
+
+/// "Oh" colectivo de la tribuna: banda media que se desinfla y cae de tono.
+fn crowd_oh(frames: usize, sample_rate: u32) -> Vec<f32> {
+    let sr = sample_rate as f32;
+    let dur = frames as f32 / sr;
+    let mut out = Vec::with_capacity(frames);
+    let mut noise = Noise::new(0x0F00_0001);
+    let mut band = LowPass::new(900.0, sample_rate);
+    let mut body = LowPass::new(240.0, sample_rate);
+    let mut phase = 0.0f32;
+    for i in 0..frames {
+        let t = i as f32 / sr;
+        let u = (t / dur).clamp(0.0, 1.0);
+        let env = smooth_step(t, 0.02, 0.10) * (1.0 - smooth_step(t, dur * 0.45, dur));
+        let n = noise.next();
+        let voice = (band.process(n) - body.process(n)) * 1.6;
+        let freq = 330.0 * (1.0 - 0.35 * u);
+        phase += TAU * freq / sr;
+        let tone = phase.sin() * 0.4 + (2.0 * phase).sin() * 0.12;
+        out.push((voice + tone) * env);
+    }
+    out
+}
+
+/// Falta: silbato del árbitro y protesta de la tribuna (silbidos y abucheo).
+fn foul(frames: usize, sample_rate: u32) -> Vec<f32> {
+    let sr = sample_rate as f32;
+    let dur = frames as f32 / sr;
+    let mut out = vec![0.0; frames];
+    whistle_tone(&mut out, sample_rate, 2320.0, |t| {
+        burst_gate(t, 0.01, 0.24) * 0.8
+    });
+    let mut noise = Noise::new(0xF001_0001);
+    let mut hiss = LowPass::new(3200.0, sample_rate);
+    let mut band = LowPass::new(1900.0, sample_rate);
+    let mut phase = 0.0f32;
+    for (i, slot) in out.iter_mut().enumerate() {
+        let t = i as f32 / sr;
+        let env = smooth_step(t, 0.10, 0.28) * (1.0 - smooth_step(t, dur * 0.55, dur));
+        let n = noise.next();
+        let air = (hiss.process(n) - band.process(n)) * 1.1;
+        // Silbidos de la hinchada: agudos, desafinados por el vibrato.
+        let vibrato = 1.0 + 0.04 * (TAU * 7.0 * t).sin();
+        phase += TAU * 2850.0 * vibrato / sr;
+        let whistle = phase.sin() * 0.30;
+        let boo = (TAU * 118.0 * t).sin() * 0.18;
+        *slot += (air + whistle + boo) * env;
+    }
+    out
+}
+
+/// Córner: la tribuna se alborota y arranca una ráfaga de palmas.
+fn corner(frames: usize, sample_rate: u32) -> Vec<f32> {
+    let sr = sample_rate as f32;
+    let dur = frames as f32 / sr;
+    let mut out = Vec::with_capacity(frames);
+    let mut noise = Noise::new(0xC04E_0001);
+    let mut band = LowPass::new(1500.0, sample_rate);
+    let mut body = LowPass::new(260.0, sample_rate);
+    let mut phase = 0.0f32;
+    for i in 0..frames {
+        let t = i as f32 / sr;
+        let env = smooth_step(t, 0.03, 0.3) * (1.0 - smooth_step(t, dur * 0.6, dur));
+        let n = noise.next();
+        let voice = (band.process(n) - body.process(n)) * env;
+        let freq = 180.0 + 60.0 * smooth_step(t, 0.0, dur * 0.4);
+        phase += TAU * freq / sr;
+        let tone = phase.sin() * env * 0.25;
+        out.push(voice * 1.5 + tone);
+    }
+    add_claps(&mut out, sample_rate, 0xC0AE_0001, 12, 0.55);
+    out
+}
+
+/// Tensión de penal: latido doble de la hinchada y drone que sube.
+fn penalty_tension(frames: usize, sample_rate: u32) -> Vec<f32> {
+    let sr = sample_rate as f32;
+    let dur = frames as f32 / sr;
+    let mut out = Vec::with_capacity(frames);
+    let mut noise = Noise::new(0x3EAA_0001);
+    let mut murmur = LowPass::new(700.0, sample_rate);
+    let mut body = LowPass::new(150.0, sample_rate);
+    let mut drone = 0.0f32;
+    // Dos latidos dobles: la tensión crece hacia el final.
+    let beats = [0.12f32, 0.38, 0.92, 1.18];
+    for i in 0..frames {
+        let t = i as f32 / sr;
+        let u = (t / dur).clamp(0.0, 1.0);
+        let n = noise.next();
+        let env = smooth_step(t, 0.0, 0.25) * (1.0 - smooth_step(t, dur * 0.7, dur));
+        let voice = (murmur.process(n) - body.process(n)) * env * 1.2;
+        // El drone sube de tono a medida que se acerca el remate.
+        drone += TAU * (70.0 + 40.0 * u) / sr;
+        let drone_sample = drone.sin() * env * 0.22 * (0.7 + 0.3 * (TAU * 2.0 * t).sin());
+        let heartbeat: f32 = beats.iter().map(|beat| thump(t - beat, 55.0) * 0.5).sum();
+        out.push(voice + drone_sample + heartbeat);
+    }
+    out
+}
+
+/// Tiempo añadido: dos beeps del tablero electrónico y murmullo de tribuna.
+fn added_time(frames: usize, sample_rate: u32) -> Vec<f32> {
+    let sr = sample_rate as f32;
+    let dur = frames as f32 / sr;
+    let mut out = Vec::with_capacity(frames);
+    let mut noise = Noise::new(0xADD7_0001);
+    let mut murmur = LowPass::new(850.0, sample_rate);
+    let mut body = LowPass::new(200.0, sample_rate);
+    let mut phase = 0.0f32;
+    for i in 0..frames {
+        let t = i as f32 / sr;
+        let n = noise.next();
+        let env = smooth_step(t, 0.0, 0.2) * (1.0 - smooth_step(t, dur * 0.75, dur));
+        let voice = (murmur.process(n) - body.process(n)) * env;
+        // Dos beeps tipo tablero; el segundo más agudo.
+        let gate = burst_gate(t, 0.02, 0.20).max(burst_gate(t, 0.28, 0.46) * 0.9);
+        let freq = if t < 0.26 { 1040.0 } else { 1310.0 };
+        phase += TAU * freq / sr;
+        let beep = phase.sin() * gate * 0.45;
+        out.push(voice * 1.4 + beep);
+    }
+    out
+}
+
+/// Aplausos de final: palmas densas y una ovación que se apaga.
+fn applause(frames: usize, sample_rate: u32) -> Vec<f32> {
+    let sr = sample_rate as f32;
+    let dur = frames as f32 / sr;
+    let mut out = Vec::with_capacity(frames);
+    let mut noise = Noise::new(0xA991_0001);
+    let mut bright = LowPass::new(3600.0, sample_rate);
+    let mut body = LowPass::new(300.0, sample_rate);
+    for i in 0..frames {
+        let t = i as f32 / sr;
+        let env = smooth_step(t, 0.01, 0.15) * (1.0 - smooth_step(t, dur * 0.65, dur));
+        let n = noise.next();
+        let voice = (bright.process(n) - body.process(n)) * env * 0.8;
+        let tremolo = 0.8 + 0.2 * (TAU * 6.0 * t).sin();
+        out.push(voice * tremolo);
+    }
+    // Dos tandas de palmas: la segunda más dispersa.
+    add_claps(&mut out, sample_rate, 0xA9A9_0001, 40, 0.7);
+    add_claps(&mut out, sample_rate, 0x5151_0001, 24, 0.5);
+    out
+}
+
 /// Parámetros del tejido de tribuna para cada humor.
 ///
 /// Los cortes y profundidades crecen con la emoción: el "gol" es más brillante,
@@ -692,6 +886,48 @@ fn wind_bed(total: usize, sample_rate: u32) -> Vec<f32> {
     out
 }
 
+/// Lecho de tormenta: lluvia intensa, viento y un cuerpo grave más presente.
+fn storm_bed(total: usize, sample_rate: u32) -> Vec<f32> {
+    let sr = sample_rate.max(1) as f32;
+    // El corte agudo queda por debajo de Nyquist a cualquier tasa.
+    let hiss_hz = 4800.0_f32.min(sr * 0.30);
+    let mut noise = Noise::new(0x5709_0001);
+    let mut hiss_lp = LowPass::new(hiss_hz, sample_rate);
+    let mut body_lp = LowPass::new(900.0, sample_rate);
+    let mut rumble_lp = LowPass::new(120.0, sample_rate);
+    let mut wind_lp = LowPass::new(420.0, sample_rate);
+    let mut out = Vec::with_capacity(total);
+    for _ in 0..total {
+        let n = noise.next();
+        let hiss = hiss_lp.process(n) - body_lp.process(n);
+        let rumble = rumble_lp.process(hiss);
+        let wind = wind_lp.process(n);
+        out.push(hiss * 1.2 + rumble * 1.5 + wind * 0.8);
+    }
+    out
+}
+
+/// Ráfagas de lluvia: ciclos enteros sobre el loop para no romper el período.
+fn modulate_rain(samples: &mut [f32]) {
+    let len = samples.len().max(1) as f32;
+    for (i, sample) in samples.iter_mut().enumerate() {
+        let phase = i as f32 / len;
+        let gust = 0.85 + 0.10 * (TAU * 3.0 * phase).sin() + 0.05 * (TAU * 7.0 * phase + 1.1).sin();
+        *sample *= gust;
+    }
+}
+
+/// Ráfagas de tormenta: viento más marcado que la lluvia, también periódico.
+fn modulate_storm(samples: &mut [f32]) {
+    let len = samples.len().max(1) as f32;
+    for (i, sample) in samples.iter_mut().enumerate() {
+        let phase = i as f32 / len;
+        let gust =
+            0.78 + 0.14 * (TAU * 2.0 * phase).sin() + 0.08 * (TAU * 5.0 * phase + 0.4).sin();
+        *sample *= gust;
+    }
+}
+
 /// Ráfagas de viento: ciclos enteros sobre el loop para no romper el período.
 fn modulate_wind(samples: &mut [f32]) {
     let len = samples.len().max(1) as f32;
@@ -736,7 +972,40 @@ fn add_rain_droplets(out: &mut [f32], sample_rate: u32) {
     }
 }
 
-/// Loop de ambiente climático (lluvia o viento), perfectamente periódico.
+/// Suma truenos de forma circular: el estruendo cruza la costura del loop sin
+/// cortarse.
+fn add_thunder(out: &mut [f32], sample_rate: u32) {
+    let sr = sample_rate.max(1) as f32;
+    let loop_len = out.len();
+    if loop_len == 0 {
+        return;
+    }
+    // Dos truenos por loop: uno lejano y uno cercano.
+    let events = [(0.35f32, 0x7A11_0001u32, 0.7f32), (2.55, 0x7A11_0002, 1.0)];
+    for &(start_s, seed, force) in &events {
+        let mut noise = Noise::new(seed);
+        let mut rumble_lp = LowPass::new(95.0, sample_rate);
+        let mut crack_lp = LowPass::new(2600.0_f32.min(sr * 0.35), sample_rate);
+        let mut crack_hp = LowPass::new(600.0, sample_rate);
+        let start = ((start_s * sr) as usize) % loop_len;
+        let length = ((2.2 * sr) as usize).max(8);
+        for k in 0..length {
+            let idx = (start + k) % loop_len;
+            let t = k as f32 / sr;
+            let u = k as f32 / length as f32;
+            let n = noise.next();
+            // Estruendo grave que se apaga con una ondulación lenta.
+            let rumble_env = smooth_step(t, 0.0, 0.08) * (1.0 - u) * (1.0 - u);
+            let wave = 0.65 + 0.35 * (TAU * 1.7 * t).sin();
+            let rumble = rumble_lp.process(n) * rumble_env * wave * 2.6;
+            // Chasquido inicial del rayo.
+            let crack = (crack_lp.process(n) - crack_hp.process(n)) * (-t * 6.0).exp() * 1.2;
+            out[idx] += (rumble + crack) * force;
+        }
+    }
+}
+
+/// Loop de ambiente climático (lluvia, viento o tormenta), periódico.
 ///
 /// El lecho de ruido se sintetiza con un poco de cola extra y se crossfadea
 /// sobre el comienzo (igual que la tribuna), así la costura no hace click. Las
@@ -753,6 +1022,7 @@ pub fn render_ambience_loop(kind: AmbienceKind, sample_rate: u32) -> Vec<f32> {
     let mut samples = match kind {
         AmbienceKind::Rain => rain_bed(total, sample_rate),
         AmbienceKind::Wind => wind_bed(total, sample_rate),
+        AmbienceKind::Storm => storm_bed(total, sample_rate),
     };
     // Crossfade de la cola sobre el comienzo: el loop queda continuo.
     for i in 0..fade {
@@ -761,8 +1031,16 @@ pub fn render_ambience_loop(kind: AmbienceKind, sample_rate: u32) -> Vec<f32> {
     }
     samples.truncate(loop_len);
     match kind {
-        AmbienceKind::Rain => add_rain_droplets(&mut samples, sample_rate),
+        AmbienceKind::Rain => {
+            add_rain_droplets(&mut samples, sample_rate);
+            modulate_rain(&mut samples);
+        }
         AmbienceKind::Wind => modulate_wind(&mut samples),
+        AmbienceKind::Storm => {
+            add_rain_droplets(&mut samples, sample_rate);
+            add_thunder(&mut samples, sample_rate);
+            modulate_storm(&mut samples);
+        }
     }
     normalize(&mut samples, AMBIENCE_PEAK);
     samples
@@ -908,6 +1186,251 @@ pub fn render_menu_music(sample_rate: u32) -> Vec<f32> {
     out
 }
 
+// ---------------------------------------------------------------------------
+// Cantos de tribuna
+// ---------------------------------------------------------------------------
+
+/// Agrega una sílaba cantada de tribuna: voz con armónicos, vibrato y release
+/// exacto a cero.
+fn add_chant_note(
+    out: &mut [f32],
+    sample_rate: u32,
+    start: f32,
+    duration: f32,
+    freq: f32,
+    amp: f32,
+) {
+    let sr = sample_rate.max(1) as f32;
+    let first = (start * sr) as usize;
+    let count = (duration * sr) as usize;
+    if count == 0 {
+        return;
+    }
+    let mut phases = [0.0f32; 3];
+    for k in 0..count {
+        let idx = first + k;
+        if idx >= out.len() {
+            break;
+        }
+        let t = k as f32 / sr;
+        let attack = (k as f32 / (0.03 * sr).max(1.0)).min(1.0);
+        let release = ((count - k) as f32 / (0.10 * sr).max(1.0)).min(1.0);
+        let env = attack * release * (-t * 0.8).exp();
+        let vibrato = 1.0 + 0.012 * (TAU * 5.5 * t).sin();
+        let mut value = 0.0f32;
+        for (harmonic, phase) in phases.iter_mut().enumerate() {
+            *phase += TAU * freq * vibrato * (harmonic + 1) as f32 / sr;
+            value += phase.sin() / ((harmonic + 1) as f32 * 1.2);
+        }
+        out[idx] += value * env * amp;
+    }
+}
+
+/// Agrega una palma seca en una posición exacta (determinista).
+fn add_clap_at(out: &mut [f32], sample_rate: u32, start: f32, amp: f32, seed: u32) {
+    let sr = sample_rate.max(1) as f32;
+    let first = (start * sr) as usize;
+    let count = ((0.025 * sr) as usize).max(4);
+    let mut noise = Noise::new(seed);
+    let mut lp = LowPass::new(3000.0, sample_rate);
+    let mut hp = LowPass::new(900.0, sample_rate);
+    for k in 0..count {
+        let idx = first + k;
+        if idx >= out.len() {
+            break;
+        }
+        let t = k as f32 / sr;
+        let env = (k as f32 / (0.001 * sr).max(1.0)).min(1.0) * (-t * 140.0).exp();
+        let n = noise.next();
+        out[idx] += (lp.process(n) - hp.process(n)) * env * amp;
+    }
+}
+
+/// Agrega un pisotón grave de tribuna en una posición exacta.
+fn add_stomp_at(out: &mut [f32], sample_rate: u32, start: f32, amp: f32) {
+    let sr = sample_rate.max(1) as f32;
+    let first = (start * sr) as usize;
+    let count = ((0.12 * sr) as usize).max(8);
+    let mut phase = 0.0f32;
+    for k in 0..count {
+        let idx = first + k;
+        if idx >= out.len() {
+            break;
+        }
+        let t = k as f32 / sr;
+        let attack = (k as f32 / (0.004 * sr).max(1.0)).min(1.0);
+        let env = attack * (-t * 30.0).exp();
+        phase += TAU * (70.0 - 30.0 * t).max(20.0) / sr;
+        out[idx] += phase.sin() * env * amp;
+    }
+}
+
+/// Agrega un silbido colectivo: tono agudo con vibrato y algo de aire.
+fn add_chant_whistle(
+    out: &mut [f32],
+    sample_rate: u32,
+    start: f32,
+    duration: f32,
+    freq: f32,
+    amp: f32,
+) {
+    let sr = sample_rate.max(1) as f32;
+    let first = (start * sr) as usize;
+    let count = (duration * sr) as usize;
+    if count == 0 {
+        return;
+    }
+    let mut noise = Noise::new(0x3B1D_0001);
+    let mut air_lp = LowPass::new(4000.0, sample_rate);
+    let mut air_hp = LowPass::new(2000.0, sample_rate);
+    let mut phase = 0.0f32;
+    for k in 0..count {
+        let idx = first + k;
+        if idx >= out.len() {
+            break;
+        }
+        let t = k as f32 / sr;
+        let attack = (k as f32 / (0.05 * sr).max(1.0)).min(1.0);
+        let release = ((count - k) as f32 / (0.15 * sr).max(1.0)).min(1.0);
+        let vibrato = 1.0 + 0.02 * (TAU * 6.0 * t).sin();
+        phase += TAU * freq * vibrato / sr;
+        let n = noise.next();
+        let air = (air_lp.process(n) - air_hp.process(n)) * 0.15;
+        out[idx] += (phase.sin() * 0.7 + air) * attack * release * amp;
+    }
+}
+
+/// Canto de cancha: frases de "olé" que rotan con la ronda y el momento.
+fn chant_song(
+    out: &mut [f32],
+    voice: StandVoice,
+    mood: CrowdMood,
+    round: u32,
+    sample_rate: u32,
+) {
+    let root = match voice {
+        StandVoice::Home => 196.0,
+        StandVoice::Away => 174.61,
+    };
+    let energy = 0.55 + 0.45 * mood.intensity();
+    let mood_shift = (mood.intensity() * 2.0).round() as usize;
+    let scale = [1.0f32, 1.125, 1.25, 1.5, 1.6875];
+    let phrase_len = CHANT_LOOP_SECONDS / 4.0;
+    for phrase in 0..4 {
+        let start = phrase as f32 * phrase_len;
+        let variant = (round as usize + phrase + mood_shift) % 3;
+        // Cada variante cambia las sílabas: el loop nunca se repite igual.
+        let syllables: &[(f32, f32, usize)] = match variant {
+            0 => &[(0.0, 0.55, 0), (0.75, 0.45, 2), (1.35, 0.5, 1)],
+            1 => &[(0.0, 0.45, 1), (0.6, 0.5, 3), (1.25, 0.55, 2)],
+            _ => &[(0.0, 0.5, 2), (0.65, 0.4, 1), (1.2, 0.6, 4)],
+        };
+        for &(offset, duration, degree) in syllables {
+            let freq = root * scale[degree % scale.len()] * (1.0 + 0.01 * phrase as f32);
+            add_chant_note(out, sample_rate, start + offset, duration, freq, 0.5 * energy);
+        }
+        // Palmas en los contratiempos, con más ganas cuanto más intenso.
+        for (k, at) in [0.25f32, 1.0, 1.5].iter().enumerate() {
+            let seed = 0x50A6_0001 + (phrase * 4 + k) as u32;
+            add_clap_at(out, sample_rate, start + at, 0.32 * energy, seed);
+        }
+    }
+}
+
+/// Aplausos rítmicos: patrón de palmas y pisotones que rota con la ronda.
+fn chant_claps(
+    out: &mut [f32],
+    voice: StandVoice,
+    mood: CrowdMood,
+    round: u32,
+    sample_rate: u32,
+) {
+    let energy = 0.5 + 0.5 * mood.intensity();
+    let beat = 0.5f32;
+    let offset = voice.beat_offset();
+    let accents = [
+        1.0f32, 0.5, 0.8, 0.5, 1.0, 0.5, 0.8, 0.5, 1.0, 0.5, 0.8, 0.5, 1.0, 0.9, 0.8, 0.9,
+    ];
+    let rotation = round as usize % accents.len();
+    let mood_shift = (mood.intensity() * 2.0).round() as usize;
+    for step in 0..16 {
+        // El desplazamiento por equipo da la vuelta al loop sin perder eventos.
+        let at = (step as f32 * beat + offset) % CHANT_LOOP_SECONDS;
+        let accent = accents[(step + rotation + mood_shift) % accents.len()] * energy;
+        add_clap_at(
+            out,
+            sample_rate,
+            at,
+            0.5 * accent,
+            0xC1A9_0001 + step as u32,
+        );
+        if step % 4 == 0 {
+            add_stomp_at(out, sample_rate, at, 0.5 * energy);
+        }
+    }
+}
+
+/// Silbidos colectivos: llamada y respuesta entre dos grupos de la tribuna.
+fn chant_whistles(
+    out: &mut [f32],
+    voice: StandVoice,
+    mood: CrowdMood,
+    round: u32,
+    sample_rate: u32,
+) {
+    let energy = 0.5 + 0.5 * mood.intensity();
+    let root = match voice {
+        StandVoice::Home => 2600.0,
+        StandVoice::Away => 2350.0,
+    };
+    let mood_shift = (mood.intensity() * 2.0).round() as usize;
+    let calls = [(0.2f32, 0.5f32), (1.2, 0.4), (2.6, 0.6), (4.0, 0.5), (5.2, 0.4), (6.4, 0.7)];
+    for (k, &(start, duration)) in calls.iter().enumerate() {
+        // Dos grupos alternados: la ronda intercambia quién llama.
+        let group = (k + round as usize + mood_shift) % 2;
+        // El momento estira la altura: más tensión, silbido más agudo.
+        let pitch = 1.0 + 0.04 * mood.intensity();
+        let freq = root * pitch * if group == 0 { 1.0 } else { 0.88 };
+        add_chant_whistle(out, sample_rate, start, duration, freq, 0.55 * energy);
+    }
+}
+
+/// Loop de canto de tribuna, periódico y con variación interna.
+///
+/// - `voice`: variación por equipo (tonalidad, timbre y desplazamiento rítmico).
+/// - `mood`: variación por momento (energía, frases y densidad).
+/// - `round`: rota las frases; dos loops consecutivos nunca son idénticos.
+///
+/// Es determinista: los mismos argumentos devuelven exactamente las mismas
+/// muestras. Los bordes se funden a cero para que el loop empalme sin click.
+pub fn render_chant_loop(
+    chant: Chant,
+    voice: StandVoice,
+    mood: CrowdMood,
+    round: u32,
+    sample_rate: u32,
+) -> Vec<f32> {
+    let sample_rate = sample_rate.max(1);
+    let frames = ((CHANT_LOOP_SECONDS * sample_rate as f32) as usize).max(2);
+    let mut out = vec![0.0f32; frames];
+    match chant {
+        Chant::Song => chant_song(&mut out, voice, mood, round, sample_rate),
+        Chant::Clap => chant_claps(&mut out, voice, mood, round, sample_rate),
+        Chant::Whistle => chant_whistles(&mut out, voice, mood, round, sample_rate),
+    }
+    // Fundido corto en los bordes: garantiza la costura silenciosa del loop.
+    let edge = ((0.02 * sample_rate as f32) as usize)
+        .max(1)
+        .min(frames / 2);
+    for i in 0..edge {
+        let w = i as f32 / edge as f32;
+        out[i] *= w;
+        out[frames - 1 - i] *= w;
+    }
+    normalize(&mut out, CHANT_PEAK);
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -940,7 +1463,7 @@ mod tests {
         let sr = 44_100;
         let expected = (AMBIENCE_LOOP_SECONDS * sr as f32) as usize;
         let mut loops = Vec::new();
-        for kind in [crate::AmbienceKind::Rain, crate::AmbienceKind::Wind] {
+        for kind in AmbienceKind::ALL {
             let samples = render_ambience_loop(kind, sr);
             assert_eq!(samples.len(), expected, "{kind:?}: largo inesperado");
             assert!(
@@ -959,13 +1482,17 @@ mod tests {
             );
             loops.push(samples);
         }
-        assert_ne!(loops[0], loops[1], "lluvia y viento suenan igual");
+        for i in 0..loops.len() {
+            for j in (i + 1)..loops.len() {
+                assert_ne!(loops[i], loops[j], "dos ambientes suenan igual");
+            }
+        }
     }
 
     #[test]
     fn ambience_renders_at_other_sample_rates_too() {
         let sr = 8_000;
-        for kind in [crate::AmbienceKind::Rain, crate::AmbienceKind::Wind] {
+        for kind in AmbienceKind::ALL {
             let samples = render_ambience_loop(kind, sr);
             assert_eq!(samples.len(), (AMBIENCE_LOOP_SECONDS * sr as f32) as usize);
             assert!(samples.iter().all(|s| s.abs() <= 1.0));
@@ -976,5 +1503,84 @@ mod tests {
             let seam = (samples[0] - samples[samples.len() - 1]).abs();
             assert!(seam < 0.25, "{kind:?} a 8 kHz: costura {seam}");
         }
+    }
+
+    #[test]
+    fn chant_loops_are_deterministic_bounded_and_seamless() {
+        let sr = 8_000;
+        let expected = (CHANT_LOOP_SECONDS * sr as f32) as usize;
+        for chant in Chant::ALL {
+            for voice in StandVoice::ALL {
+                for mood in CrowdMood::ALL {
+                    let samples = render_chant_loop(chant, voice, mood, 0, sr);
+                    assert_eq!(
+                        samples.len(),
+                        expected,
+                        "{chant:?}/{voice:?}/{mood:?}: largo inesperado"
+                    );
+                    assert!(samples.iter().all(|s| s.abs() <= 1.0));
+                    // La costura queda en silencio: el loop empalma sin click.
+                    let seam = (samples[0] - samples[samples.len() - 1]).abs();
+                    assert!(seam < 0.05, "{chant:?}: costura {seam}");
+                    let peak = samples.iter().fold(0.0f32, |m, s| m.max(s.abs()));
+                    assert!(peak > 0.2, "{chant:?}: casi mudo (pico {peak})");
+                    assert_eq!(
+                        samples,
+                        render_chant_loop(chant, voice, mood, 0, sr),
+                        "{chant:?} no es determinista"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn chant_varies_with_round_voice_and_moment() {
+        let sr = 8_000;
+        for chant in Chant::ALL {
+            let base = render_chant_loop(chant, StandVoice::Home, CrowdMood::Calm, 0, sr);
+            assert_ne!(
+                base,
+                render_chant_loop(chant, StandVoice::Home, CrowdMood::Calm, 1, sr),
+                "{chant:?}: la ronda no varía el patrón (bucle monótono)"
+            );
+            assert_ne!(
+                base,
+                render_chant_loop(chant, StandVoice::Away, CrowdMood::Calm, 0, sr),
+                "{chant:?}: el equipo no varía el patrón"
+            );
+            assert_ne!(
+                base,
+                render_chant_loop(chant, StandVoice::Home, CrowdMood::Goal, 0, sr),
+                "{chant:?}: el momento no varía el patrón"
+            );
+        }
+    }
+
+    #[test]
+    fn thunder_is_only_in_the_storm() {
+        let sr = 8_000;
+        let storm = render_ambience_loop(AmbienceKind::Storm, sr);
+        let rain = render_ambience_loop(AmbienceKind::Rain, sr);
+        let wind = render_ambience_loop(AmbienceKind::Wind, sr);
+        assert_ne!(storm, rain);
+        assert_ne!(storm, wind);
+        // La tormenta tiene más energía grave (truenos) que la lluvia: se mide
+        // pasando ambas por un pasabajos y comparando la energía resultante.
+        let low_energy = |samples: &[f32]| {
+            let mut lp = LowPass::new(120.0, sr);
+            let sum: f64 = samples
+                .iter()
+                .map(|s| {
+                    let low = lp.process(*s) as f64;
+                    low * low
+                })
+                .sum();
+            sum
+        };
+        assert!(
+            low_energy(&storm) > low_energy(&rain),
+            "la tormenta no aporta más grave que la lluvia"
+        );
     }
 }
