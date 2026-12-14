@@ -57,6 +57,30 @@ El punto demostrable: decisiones que cruzan crates y archivos completos
 >
 > #BuiltWithSavant #contest
 
+### Versión corta (inglés)
+
+> Rustball: a complete football game in Rust - own engine, renderer, UI, audio,
+> offline career modes and editor.
+>
+> Built with @subquadratic Savant inside DeepSeek Harness, working the whole
+> workspace at once: no chunking, no RAG.
+>
+> Repo: github.com/par4987/rustball
+>
+> #BuiltWithSavant #contest
+
+### Versión en español
+
+> Rustball: un juego de fútbol completo en Rust, con motor, render, UI, audio y
+> modos offline propios.
+>
+> Lo construimos con Savant de @subquadratic dentro de DeepSeek Harness,
+> trabajando el workspace entero de una vez, sin chunking.
+>
+> Repo: github.com/par4987/rustball
+>
+> #BuiltWithSavant #contest
+
 ## Checklist de entrada
 
 - [x] Proyecto construido con SubQ Savant.
