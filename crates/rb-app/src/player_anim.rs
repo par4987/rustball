@@ -27,7 +27,7 @@ const MAX_DT: f32 = 0.05;
 
 /// Estado continuo del jugador que modula la pose: velocidad, inercia lateral,
 /// lado de la estirada y progreso de la acción en curso.
-#[derive(Debug, Clone, Copy, Default, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct PoseContext {
     /// Velocidad actual en m/s.
     pub speed: f32,
@@ -45,11 +45,37 @@ pub struct PoseContext {
     /// El jugador es arquero: su pose base es distinta a la de un jugador de
     /// campo (agachado y con las manos abiertas).
     pub keeper: bool,
+    /// Balón en el espacio del modelo (`x` adelante, `y` lateral), para la
+    /// conducción, el primer toque y la recepción.
+    pub ball: Vec2,
+    /// Ventana de primer toque / control cerrado (0..1).
+    pub close_control: f32,
+    /// Fase del ciclo de toques al conducir, en radianes.
+    pub dribble_phase: f32,
+}
+
+impl Default for PoseContext {
+    fn default() -> Self {
+        Self {
+            speed: 0.0,
+            max_speed: 0.0,
+            lateral: 0.0,
+            move_dir: Vec2::ZERO,
+            dive_side: 0.0,
+            action: 0.0,
+            keeper: false,
+            // Sin balón cerca: el jugador camina sin toques.
+            ball: Vec2::new(20.0, 0.0),
+            close_control: 0.0,
+            dribble_phase: 0.0,
+        }
+    }
 }
 
 impl PoseContext {
     /// Arma el contexto de un jugador de partido o entrenamiento; `ball` es la
-    /// posición del balón en la cancha (decide hacia dónde se estira el arquero).
+    /// posición del balón en la cancha (decide hacia dónde se estira el arquero
+    /// y dónde busca el pie al conducir).
     pub fn from_player(player: &MatchPlayer, ball: Vec2) -> Self {
         let pose = player.pose();
         let facing = player.facing.normalized_or(Vec2::X);
@@ -76,10 +102,10 @@ impl PoseContext {
         let dive_side = facing.perp().dot(dive_world).clamp(-1.0, 1.0);
         // Movimiento visto desde el jugador: al girar los pasos se ubican en la
         // dirección real de avance y no en la de la mirada.
-        let move_dir = Vec2::new(
-            facing.dot(velocity_dir),
-            facing.perp().dot(velocity_dir),
-        );
+        let move_dir = Vec2::new(facing.dot(velocity_dir), facing.perp().dot(velocity_dir));
+        // Balón en el espacio del modelo, para los toques y la recepción.
+        let to_ball = ball - player.pos;
+        let ball_local = Vec2::new(facing.dot(to_ball), facing.perp().dot(to_ball));
         Self {
             speed,
             max_speed: player.max_speed().max(0.1),
@@ -88,6 +114,9 @@ impl PoseContext {
             dive_side,
             action,
             keeper: player.is_goalkeeper(),
+            ball: ball_local,
+            close_control: (player.close_control_timer / 0.7).clamp(0.0, 1.0),
+            dribble_phase: player.dribble_phase,
         }
     }
 
@@ -314,6 +343,7 @@ mod tests {
             dive_side: 0.8,
             action: 0.8,
             keeper: false,
+            ..PoseContext::default()
         }
     }
 

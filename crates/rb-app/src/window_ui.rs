@@ -1041,6 +1041,15 @@ pub fn snapshot(world: World, dir: &str) -> io::Result<()> {
             time: index as f32 * 0.3,
             ..crate::player_rig::GaitInput::default()
         };
+        // Contextura distinta por pose: la hoja de QA muestra la variedad.
+        let qa_build = |index: usize, sim_pose: rb_sim::PlayerPose| {
+            crate::player_model::PlayerBuild::for_player(
+                index as u8 * 3 + 1,
+                55 + index as u8 * 7,
+                50 + index as u8 * 9,
+                sim_pose == rb_sim::PlayerPose::Dive,
+            )
+        };
         for (index, sim_pose) in qa_poses.into_iter().enumerate() {
             let px = 44.0 + (index % 5) as f32 * 4.0;
             let py = 30.0 + (index / 5) as f32 * 7.0;
@@ -1050,7 +1059,13 @@ pub fn snapshot(world: World, dir: &str) -> io::Result<()> {
             } else {
                 Color::rgb(48, 96, 200)
             };
-            let mesh = crate::player_model::player_mesh(&rig, color, rb_render::DEFAULT_SKIN_TONE);
+            let mesh = crate::player_model::player_mesh(
+                &rig,
+                color,
+                rb_render::DEFAULT_SKIN_TONE,
+                &qa_build(index, sim_pose),
+                crate::player_model::PlayerDetail::High,
+            );
             let transform = rb_render::Transform3::at(rb_render::Vec3::new(px, py, 0.0));
             rb_render::draw_mesh(
                 &mut players3d,
@@ -1091,7 +1106,13 @@ pub fn snapshot(world: World, dir: &str) -> io::Result<()> {
             } else {
                 Color::rgb(48, 96, 200)
             };
-            let mesh = crate::player_model::player_mesh(&rig, color, rb_render::DEFAULT_SKIN_TONE);
+            let mesh = crate::player_model::player_mesh(
+                &rig,
+                color,
+                rb_render::DEFAULT_SKIN_TONE,
+                &qa_build(index, sim_pose),
+                crate::player_model::PlayerDetail::High,
+            );
             let transform = rb_render::Transform3::at(rb_render::Vec3::new(px, py, 0.0));
             rb_render::draw_mesh(
                 &mut poses_fb,
@@ -1131,7 +1152,11 @@ pub fn snapshot(world: World, dir: &str) -> io::Result<()> {
         ];
         for (slug, label, pose, speed, accel, keeper) in gait_rows {
             let mut row_fb = rig_strip_background(label);
-            let rigs: Vec<(crate::player_rig::PlayerRig, Color)> = (0..6)
+            let rigs: Vec<(
+                crate::player_rig::PlayerRig,
+                Color,
+                crate::player_model::PlayerBuild,
+            )> = (0..6)
                 .map(|column| {
                     let gait = crate::player_rig::GaitInput {
                         speed,
@@ -1150,11 +1175,59 @@ pub fn snapshot(world: World, dir: &str) -> io::Result<()> {
                     } else {
                         Color::rgb(48, 96, 200)
                     };
-                    (crate::player_rig::rig_for(pose, &gait), color)
+                    let build = crate::player_model::PlayerBuild::for_player(
+                        column as u8 * 5 + 2,
+                        40 + column as u8 * 9,
+                        35 + column as u8 * 11,
+                        keeper,
+                    );
+                    (crate::player_rig::rig_for(pose, &gait), color, build)
                 })
                 .collect();
             draw_rig_row(&mut row_fb, &rig_strip_camera(), &rigs, 0.0);
             write_bmp(&row_fb, &format!("{dir}/gait_{slug}.bmp"))?;
+        }
+        // Tiras de balón: conducción (el pie toca la pelota en cada paso) y
+        // recepción (cuerpo agachado y pie que amortigua).
+        let ball_rows: [(&str, &str, f32, f32, f32); 2] = [
+            ("dribble", "Conducción", 4.5, 0.42, 0.0),
+            ("receive", "Recepción", 2.0, 0.40, 1.0),
+        ];
+        for (slug, label, speed, ball_x, close) in ball_rows {
+            let mut row_fb = rig_strip_background(label);
+            let rigs: Vec<(
+                crate::player_rig::PlayerRig,
+                Color,
+                crate::player_model::PlayerBuild,
+            )> = (0..6)
+                .map(|column| {
+                    let phase = column as f32 / 6.0 * std::f32::consts::TAU;
+                    let gait = crate::player_rig::GaitInput {
+                        speed,
+                        max_speed: 8.0,
+                        ball: Vec2::new(ball_x, 0.06),
+                        close_control: close,
+                        dribble_phase: phase,
+                        phase,
+                        time: column as f32 * 0.11,
+                        ..crate::player_rig::GaitInput::default()
+                    };
+                    let color = if column % 2 == 0 {
+                        Color::rgb(200, 48, 48)
+                    } else {
+                        Color::rgb(48, 96, 200)
+                    };
+                    let build = crate::player_model::PlayerBuild::for_player(
+                        column as u8 * 5 + 4,
+                        50 + column as u8 * 8,
+                        45 + column as u8 * 10,
+                        false,
+                    );
+                    (crate::player_rig::rig_for(rb_sim::PlayerPose::Run, &gait), color, build)
+                })
+                .collect();
+            draw_rig_row(&mut row_fb, &rig_strip_camera(), &rigs, 0.0);
+            write_bmp(&row_fb, &format!("{dir}/ball_{slug}.bmp"))?;
         }
         // Tira de acciones: intensidad creciente de remate, cabezazo, barrida y
         // estirada, para verificar que cada una tiene una silueta propia.
@@ -1178,7 +1251,11 @@ pub fn snapshot(world: World, dir: &str) -> io::Result<()> {
         ];
         for (slug, label, pose, keeper, yaw) in action_rows {
             let mut row_fb = rig_strip_background(label);
-            let rigs: Vec<(crate::player_rig::PlayerRig, Color)> = (0..5)
+            let rigs: Vec<(
+                crate::player_rig::PlayerRig,
+                Color,
+                crate::player_model::PlayerBuild,
+            )> = (0..5)
                 .map(|column| {
                     let intensity = (column as f32 + 1.0) / 5.0;
                     let gait = crate::player_rig::GaitInput {
@@ -1196,7 +1273,13 @@ pub fn snapshot(world: World, dir: &str) -> io::Result<()> {
                     } else {
                         Color::rgb(48, 96, 200)
                     };
-                    (crate::player_rig::rig_for(pose, &gait), color)
+                    let build = crate::player_model::PlayerBuild::for_player(
+                        column as u8 * 6 + 3,
+                        45 + column as u8 * 10,
+                        40 + column as u8 * 12,
+                        keeper,
+                    );
+                    (crate::player_rig::rig_for(pose, &gait), color, build)
                 })
                 .collect();
             draw_rig_row(&mut row_fb, &rig_strip_camera(), &rigs, yaw);
@@ -4338,11 +4421,27 @@ fn render_shootout(
             }
         };
     }
-    for (sprite, _pose, rig) in [
-        (shooter, shooter_pose, shooter_rig),
-        (keeper, keeper_pose, keeper_rig),
+    for (sprite, _pose, rig, build) in [
+        (
+            shooter,
+            shooter_pose,
+            shooter_rig,
+            crate::player_model::PlayerBuild::for_player(10, 62, 70, false),
+        ),
+        (
+            keeper,
+            keeper_pose,
+            keeper_rig,
+            crate::player_model::PlayerBuild::for_player(1, 58, 52, true),
+        ),
     ] {
-        let mesh = crate::player_model::player_mesh(&rig, sprite.kit, rb_render::DEFAULT_SKIN_TONE);
+        let mesh = crate::player_model::player_mesh(
+            &rig,
+            sprite.kit,
+            rb_render::DEFAULT_SKIN_TONE,
+            &build,
+            crate::player_model::PlayerDetail::High,
+        );
         let yaw = sprite.facing.y.atan2(sprite.facing.x);
         let transform = rb_render::Transform3::new(
             rb_render::Vec3::new(sprite.position.x, sprite.position.y, 0.0),
@@ -4422,13 +4521,23 @@ fn rig_strip_background(label: &str) -> Framebuffer {
 fn draw_rig_row(
     fb: &mut Framebuffer,
     camera: &Camera,
-    rigs: &[(crate::player_rig::PlayerRig, Color)],
+    rigs: &[(
+        crate::player_rig::PlayerRig,
+        Color,
+        crate::player_model::PlayerBuild,
+    )],
     yaw: f32,
 ) {
     let mut depth = rb_render::DepthBuffer::new(fb.width(), fb.height());
     let half = (rigs.len() as f32 - 1.0) * 0.5;
-    for (column, (rig, color)) in rigs.iter().enumerate() {
-        let mesh = crate::player_model::player_mesh(rig, *color, rb_render::DEFAULT_SKIN_TONE);
+    for (column, (rig, color, build)) in rigs.iter().enumerate() {
+        let mesh = crate::player_model::player_mesh(
+            rig,
+            *color,
+            rb_render::DEFAULT_SKIN_TONE,
+            build,
+            crate::player_model::PlayerDetail::High,
+        );
         let transform = rb_render::Transform3::new(
             rb_render::Vec3::new(
                 PITCH_LENGTH * 0.5 + (column as f32 - half) * 1.6,
@@ -4512,6 +4621,7 @@ fn render_match(
     let mut sprites = Vec::with_capacity(22);
     let mut poses = Vec::with_capacity(22);
     let mut rigs = Vec::with_capacity(22);
+    let mut builds = Vec::with_capacity(22);
     for t in 0..2 {
         let kit = if t == 0 { home_color } else { away_color };
         let gk_kit = if t == 0 { home_gk } else { away_gk };
@@ -4531,6 +4641,12 @@ fn render_match(
                 sprites.push(sprite);
                 poses.push(pose);
                 rigs.push(rig);
+                builds.push(crate::player_model::PlayerBuild::for_player(
+                    player.number,
+                    player.attributes.physical,
+                    player.attributes.pace,
+                    player.is_goalkeeper(),
+                ));
             }
         }
     }
@@ -4563,14 +4679,19 @@ fn render_match(
             }
         };
     }
-    for ((sprite, pose), rig) in sprites.iter().zip(poses.iter()).zip(rigs.iter()) {
-        let skin = match sprite.number % 4 {
-            0 => Color::rgb(214, 164, 124),
-            1 => Color::rgb(160, 110, 74),
-            2 => Color::rgb(110, 72, 46),
-            _ => Color::rgb(240, 200, 170),
-        };
-        let mesh = crate::player_model::player_mesh(rig, sprite.kit, skin);
+    for (index, ((sprite, pose), rig)) in
+        sprites.iter().zip(poses.iter()).zip(rigs.iter()).enumerate()
+    {
+        let skin = crate::player_model::skin_tone(sprite.number, index as u32);
+        // Nivel de detalle por tamaño en pantalla: los jugadores lejanos usan
+        // la malla liviana y los cercanos la completa.
+        let screen_height = camera
+            .project(sprite.position, viewport3d)
+            .map(|projected| PLAYER_HEIGHT * projected.scale)
+            .unwrap_or(0.0);
+        let detail = crate::player_model::PlayerDetail::for_screen_height(screen_height);
+        let mesh =
+            crate::player_model::player_mesh(rig, sprite.kit, skin, &builds[index], detail);
         let yaw = sprite.facing.y.atan2(sprite.facing.x);
         let transform = rb_render::Transform3::new(
             rb_render::Vec3::new(sprite.position.x, sprite.position.y, 0.0),
@@ -6589,8 +6710,23 @@ fn render_training(
             }
         };
     }
-    for ((sprite, _pose), rig) in sprites.iter().zip(poses.iter()).zip(rigs.iter()) {
-        let mesh = crate::player_model::player_mesh(rig, sprite.kit, rb_render::DEFAULT_SKIN_TONE);
+    for (index, ((sprite, _pose), rig)) in
+        sprites.iter().zip(poses.iter()).zip(rigs.iter()).enumerate()
+    {
+        let build = crate::player_model::PlayerBuild::for_player(
+            sprite.number,
+            60,
+            60,
+            engine.drill == rb_sim::TrainingDrill::Goalkeeping
+                && sprite.kit == gk_color,
+        );
+        let mesh = crate::player_model::player_mesh(
+            rig,
+            sprite.kit,
+            crate::player_model::skin_tone(sprite.number, index as u32),
+            &build,
+            crate::player_model::PlayerDetail::High,
+        );
         let yaw = sprite.facing.y.atan2(sprite.facing.x);
         let transform = rb_render::Transform3::new(
             rb_render::Vec3::new(sprite.position.x, sprite.position.y, 0.0),
@@ -6721,10 +6857,10 @@ impl CameraMode {
 
 /// Altura del ojo de cámara en metros para el ajuste del editor.
 ///
-/// El ajuste (6..30, por defecto 20) se comprime a un rango bajo (5..10 m):
+/// El ajuste (6..30, por defecto 20) se comprime a un rango bajo (3.8..8 m):
 /// todas las cámaras del partido quedan a ras del césped, como en PES.
 fn camera_height_meters(camera_height: f32) -> f32 {
-    (5.0 + (camera_height.clamp(6.0, 30.0) - 10.0) * 0.25).clamp(5.0, 11.0)
+    (3.8 + (camera_height.clamp(6.0, 30.0) - 10.0) * 0.21).clamp(3.8, 8.0)
 }
 
 /// Foco al que apunta cada cámara antes del suavizado.
@@ -6773,38 +6909,37 @@ impl CameraRig {
 
 /// Cámara del partido: arma la vista según el modo con el foco ya suavizado.
 ///
-/// El foco se acota a la cancha (con un margen mínimo) y el objetivo es el
-/// propio foco, así el balón queda siempre dentro del cuadro.
+/// Estilo PES: cámara baja pegada a la línea de banda, lente larga y
+/// seguimiento del balón. La distancia al césped se compensa con el zoom para
+/// que la jugada no se agrande ni se achique de más cuando se va de un costado
+/// al otro.
 fn match_camera(mode: CameraMode, focus: Vec2, camera_height: f32) -> Camera {
     let fx = focus.x.clamp(0.0, PITCH_LENGTH);
     let fy = focus.y.clamp(-2.0, PITCH_WIDTH + 2.0);
     let height = camera_height_meters(camera_height);
     // Desplazamiento lateral: la cámara acompaña al balón hacia su banda sin
     // meterse en la cancha.
-    let lateral = (fy - PITCH_WIDTH * 0.5) * 0.35;
-    let target = rb_render::Vec3::new(fx, fy, 0.0);
-    match mode {
-        CameraMode::Broadcast => Camera::new(
-            rb_render::Vec3::new(fx, -11.0, height),
-            target,
-            32f32.to_radians(),
-        ),
-        CameraMode::Close => Camera::new(
-            rb_render::Vec3::new(fx, -6.0, height * 0.70),
-            target,
-            28f32.to_radians(),
-        ),
-        CameraMode::FollowPlayer => Camera::new(
-            rb_render::Vec3::new(fx, -8.0, height * 0.80),
-            target,
-            30f32.to_radians(),
-        ),
-        CameraMode::Dynamic => Camera::new(
-            rb_render::Vec3::new(fx, (-12.0 + lateral).clamp(-19.0, -4.0), height * 0.85),
-            target,
-            36f32.to_radians(),
-        ),
-    }
+    let lateral = ((fy - PITCH_WIDTH * 0.5) * 0.16).clamp(-4.5, 4.5);
+    let (base_y, height_factor, base_fov) = match mode {
+        CameraMode::Broadcast => (-9.5, 1.0, 27.0),
+        CameraMode::Close => (-6.5, 0.72, 24.0),
+        CameraMode::FollowPlayer => (-8.0, 0.80, 25.0),
+        CameraMode::Dynamic => (-11.0, 0.90, 30.0),
+    };
+    let eye_y = base_y + lateral;
+    let eye_z = height * height_factor;
+    // Lente dinámica: cuando la jugada se va al costado opuesto la cámara se
+    // aleja, así que se cierra el ángulo para acercarla; cuando viene al
+    // costado cercano se abre para no marear. La respuesta es suave porque el
+    // foco ya viene amortiguado.
+    let distance = (fy - eye_y).abs().max(6.0);
+    let zoom = (distance / 40.0).powf(0.45).clamp(0.85, 1.45);
+    let fov = (base_fov / zoom).clamp(14.0, 40.0);
+    Camera::new(
+        rb_render::Vec3::new(fx, eye_y, eye_z),
+        rb_render::Vec3::new(fx, fy, 0.0),
+        fov.to_radians(),
+    )
 }
 
 /// Clima determinista del partido según la semilla.
@@ -8891,12 +9026,94 @@ mod tests {
         let low = camera_height_meters(6.0);
         let default = camera_height_meters(20.0);
         let high = camera_height_meters(30.0);
-        assert_eq!(low, 5.0);
+        assert_eq!(low, 3.8);
         assert!(default > low && high > default);
-        assert_eq!(high, 10.0);
+        assert_eq!(high, 8.0);
         // Valores fuera de rango no rompen la cámara.
         assert_eq!(camera_height_meters(-100.0), low);
         assert_eq!(camera_height_meters(1_000.0), high);
+    }
+
+    #[test]
+    fn cameras_stay_low_with_a_long_lens() {
+        // Estilo PES: el ojo queda a ras del césped y el lente es largo (ángulo
+        // chico). Además la cámara no se aleja más de media cancha del balón.
+        let center = Vec2::new(PITCH_LENGTH * 0.5, PITCH_WIDTH * 0.5);
+        for mode in CameraMode::ALL {
+            let camera = match_camera(mode, center, 20.0);
+            assert!(camera.eye.z <= 8.0, "{mode:?} altura {}", camera.eye.z);
+            assert!(
+                camera.fov_y <= 33f32.to_radians(),
+                "{mode:?} fov {}",
+                camera.fov_y.to_degrees()
+            );
+            let distance = (camera.target - camera.eye).length();
+            assert!(distance < 50.0, "{mode:?} distancia {distance}");
+        }
+    }
+
+    #[test]
+    fn camera_follows_the_ball_laterally() {
+        // La cámara acompaña al balón hacia su banda en vez de quedarse fija.
+        for mode in CameraMode::ALL {
+            let near = match_camera(mode, Vec2::new(52.5, 0.0), 20.0);
+            let far = match_camera(mode, Vec2::new(52.5, PITCH_WIDTH), 20.0);
+            assert!(
+                far.eye.y > near.eye.y + 3.0,
+                "{mode:?}: {:?} vs {:?}",
+                near.eye.y,
+                far.eye.y
+            );
+        }
+    }
+
+    #[test]
+    fn camera_zoom_compensates_distance() {
+        // Del costado cercano al lejano la distancia real crece mucho, pero el
+        // lente se cierra: el jugador cambia de tamaño mucho menos que eso.
+        let near = match_camera(CameraMode::Broadcast, Vec2::new(52.5, 0.0), 20.0);
+        let far = match_camera(CameraMode::Broadcast, Vec2::new(52.5, PITCH_WIDTH), 20.0);
+        assert!(
+            far.fov_y < near.fov_y,
+            "el lente lejano debe cerrarse: {} vs {}",
+            far.fov_y.to_degrees(),
+            near.fov_y.to_degrees()
+        );
+        // Ángulo acotado: nunca un teleobjetivo imposible ni un gran angular.
+        for camera in [near, far] {
+            assert!((14f32..=40f32).contains(&camera.fov_y.to_degrees()));
+        }
+        let size = |camera: &Camera| {
+            camera
+                .project(Vec2::new(52.5, 34.0), VIEWPORT)
+                .map(|p| p.scale)
+                .unwrap_or(0.0)
+        };
+        let near_scale = size(&near);
+        let far_scale = size(&far);
+        let raw_ratio = 69.0 / 9.0;
+        let compensated = far_scale / near_scale;
+        assert!(
+            compensated > 0.25 && compensated < raw_ratio * 0.5,
+            "sin compensar: {compensated} (crudo {raw_ratio})"
+        );
+    }
+
+    #[test]
+    fn camera_zoom_is_continuous_across_the_pitch() {
+        // Barriendo el foco de un costado al otro, el ángulo del lente cambia de
+        // a poco: no hay saltos que mareen.
+        for mode in CameraMode::ALL {
+            let mut previous = match_camera(mode, Vec2::new(52.5, 0.0), 20.0).fov_y;
+            for step in 1..=68 {
+                let current = match_camera(mode, Vec2::new(52.5, step as f32), 20.0).fov_y;
+                assert!(
+                    (current - previous).abs() < 0.5f32.to_radians(),
+                    "{mode:?} salto de {previous} a {current} en y={step}"
+                );
+                previous = current;
+            }
+        }
     }
 
     #[test]

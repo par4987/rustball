@@ -1,156 +1,564 @@
 //! Malla 3D del jugador armada desde el rig esquelético.
 //!
 //! El rig ([`crate::player_rig`]) decide dónde está cada articulación; acá solo
-//! se unen con cajas y esferas low-poly (el rasterizador no tiene rotaciones
-//! arbitrarias, así que un miembro inclinado se aproxima con tramos cortos
-//! alineados al eje dominante de cada tramo).
+//! se unen con primitivas low-poly: tubos cónicos orientados para los miembros
+//! (brazos, piernas, cuello), esferas achatadas para el torso y la cabeza y
+//! cajas finas para el número, la suela y la nariz. El modelo mira hacia `+x`,
+//! `y` es lateral y `z` arriba, con el origen entre los pies.
+//!
+//! La contextura ([`PlayerBuild`]) varía por jugador: altura, ancho de hombros,
+//! grosor de miembros, tamaño de cabeza, largo de manga y de media, color de
+//! pelo, guantes del arquero y botines. El detalle ([`PlayerDetail`]) recorta la
+//! malla para los jugadores lejanos del partido.
 
 use rb_render::{Color, Mesh3, Vec3};
 
 use crate::player_rig::PlayerRig;
 
+/// Contextura y kit de un jugador, derivados de sus datos.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PlayerBuild {
+    /// Escala vertical del cuerpo (altura).
+    pub height: f32,
+    /// Escala del ancho del torso y los hombros.
+    pub width: f32,
+    /// Escala del grosor de brazos y piernas.
+    pub limbs: f32,
+    /// Escala del tamaño de la cabeza.
+    pub head: f32,
+    /// Es arquero: guantes y manga larga.
+    pub keeper: bool,
+    /// Largo de la manga 0..1 (0 = manga corta, 1 = manga larga).
+    pub sleeve: f32,
+    /// Altura de la media como fracción de la canilla.
+    pub socks: f32,
+    /// Color del pelo.
+    pub hair: Color,
+    /// Peinado: 0 corto, 1 alto, 2 rapado, 3 largo atrás.
+    pub hair_style: u8,
+    /// Color de los guantes (arquero).
+    pub glove: Color,
+    /// Color de los botines.
+    pub boot: Color,
+}
+
+impl Default for PlayerBuild {
+    fn default() -> Self {
+        Self::neutral()
+    }
+}
+
+impl PlayerBuild {
+    /// Contextura promedio: la que usan las capturas y los tests.
+    pub fn neutral() -> Self {
+        Self {
+            height: 1.0,
+            width: 1.0,
+            limbs: 1.0,
+            head: 1.0,
+            keeper: false,
+            sleeve: 0.2,
+            socks: 0.45,
+            hair: Color::rgb(40, 28, 20),
+            hair_style: 0,
+            glove: Color::rgb(232, 232, 238),
+            boot: Color::rgb(24, 24, 28),
+        }
+    }
+
+    /// Contextura determinista a partir del dorsal, la contextura física y la
+    /// velocidad del jugador: dos jugadores distintos se ven distintos, pero
+    /// el mismo jugador se ve igual en cada cuadro.
+    pub fn for_player(number: u8, physical: u8, pace: u8, keeper: bool) -> Self {
+        let hash = (number as u32)
+            .wrapping_mul(2_654_435_761)
+            .wrapping_add(1_013_904_223);
+        let unit = |shift: u32| ((hash >> shift) & 7) as f32 / 7.0;
+        let physical = physical.min(99) as f32 / 99.0;
+        let pace = pace.min(99) as f32 / 99.0;
+        let hair_palette = [
+            Color::rgb(36, 24, 18),
+            Color::rgb(64, 44, 26),
+            Color::rgb(120, 88, 48),
+            Color::rgb(18, 16, 16),
+        ];
+        let boot_palette = [
+            Color::rgb(24, 24, 28),
+            Color::rgb(230, 230, 235),
+            Color::rgb(220, 60, 48),
+            Color::rgb(40, 70, 140),
+        ];
+        let glove_palette = [
+            Color::rgb(240, 240, 80),
+            Color::rgb(235, 235, 240),
+            Color::rgb(60, 200, 220),
+            Color::rgb(230, 90, 60),
+        ];
+        let mut build = Self {
+            height: 0.96 + 0.07 * unit(0) + 0.04 * physical,
+            width: 0.94 + 0.10 * physical,
+            limbs: 0.90 + 0.16 * pace,
+            head: 0.95 + 0.09 * unit(4),
+            keeper,
+            sleeve: if keeper {
+                1.0
+            } else if unit(6) > 0.55 {
+                0.45
+            } else {
+                0.1
+            },
+            socks: 0.38 + 0.16 * unit(7),
+            hair: hair_palette[((hash >> 12) & 3) as usize],
+            hair_style: ((hash >> 9) & 3) as u8,
+            glove: glove_palette[((hash >> 15) & 3) as usize],
+            boot: boot_palette[((hash >> 18) & 3) as usize],
+        };
+        if keeper {
+            // Arqueros típicamente más altos y con guantes bien visibles.
+            build.height = build.height.max(1.02);
+            build.width = build.width.max(1.02);
+        }
+        build
+    }
+}
+
+/// Tono de piel determinista por jugador: variedad de contexturas sin datos
+/// biométricos. `index` distingue jugadores que comparten dorsal.
+pub fn skin_tone(number: u8, index: u32) -> Color {
+    let palette = [
+        Color::rgb(214, 164, 124),
+        Color::rgb(160, 110, 74),
+        Color::rgb(110, 72, 46),
+        Color::rgb(240, 200, 170),
+        Color::rgb(188, 136, 96),
+        Color::rgb(84, 54, 36),
+    ];
+    palette[((number as u32).wrapping_mul(7).wrapping_add(index)) as usize % palette.len()]
+}
+
+/// Nivel de detalle de la malla del jugador.
+///
+/// El partido dibuja 22 jugadores por cuadro: los que están lejos usan la malla
+/// liviana y solo los que ocupan muchos píxeles en pantalla reciben la completa
+/// (cara, manos, bandas del kit, articulaciones redondeadas). Las dos variantes
+/// comparten rig y silueta, así que el cambio de nivel no salta.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PlayerDetail {
+    Low,
+    High,
+}
+
+impl PlayerDetail {
+    /// Alto en píxeles a partir del cual se justifica el detalle completo.
+    pub const HIGH_DETAIL_THRESHOLD: f32 = 60.0;
+
+    /// Elige el nivel según el alto proyectado del jugador en pantalla.
+    pub fn for_screen_height(pixels: f32) -> Self {
+        if pixels.is_finite() && pixels >= Self::HIGH_DETAIL_THRESHOLD {
+            Self::High
+        } else {
+            Self::Low
+        }
+    }
+
+    fn is_high(self) -> bool {
+        self == PlayerDetail::High
+    }
+
+    /// Segmentos de un tubo según el nivel.
+    fn segments(self) -> usize {
+        if self.is_high() {
+            6
+        } else {
+            4
+        }
+    }
+}
+
 fn part(mesh: &mut Mesh3, size: Vec3, center: Vec3, color: Color) {
     mesh.extend_translated(&Mesh3::cuboid(size, color), center);
 }
 
-/// Agrega un miembro (brazo, pierna) como cadena de cajas cortas.
-fn limb(mesh: &mut Mesh3, from: Vec3, to: Vec3, steps: usize, thickness: f32, color: Color) {
-    let steps = steps.max(1);
-    let delta = to - from;
-    for index in 0..steps {
-        let t = (index as f32 + 0.5) / steps as f32;
-        let center = from + delta * t;
-        let segment = delta * (1.0 / steps as f32);
-        let (ax, ay, az) = (segment.x.abs(), segment.y.abs(), segment.z.abs());
-        let size = if ax >= ay && ax >= az {
-            Vec3::new(ax + thickness, thickness, thickness)
-        } else if ay >= az {
-            Vec3::new(thickness, ay + thickness, thickness)
-        } else {
-            Vec3::new(thickness, thickness, az + thickness)
-        };
-        part(mesh, size, center, color);
-    }
+/// Elipsoide: esfera unitaria escalada por eje y trasladada.
+fn ellipsoid(
+    mesh: &mut Mesh3,
+    center: Vec3,
+    radii: Vec3,
+    rings: usize,
+    segments: usize,
+    color: Color,
+) {
+    mesh.extend_translated(&Mesh3::sphere(1.0, rings, segments, color).scaled(radii), center);
 }
 
-/// Malla del jugador: kit, cabeza con pelo, medias, botines y miembros
-/// articulados según el rig.
-pub fn player_mesh(rig: &PlayerRig, kit: Color, skin: Color) -> Mesh3 {
+/// Tramo de miembro: tubo cónico orientado de `from` a `to`.
+fn limb(
+    mesh: &mut Mesh3,
+    from: Vec3,
+    to: Vec3,
+    radius_from: f32,
+    radius_to: f32,
+    segments: usize,
+    color: Color,
+) {
+    mesh.extend(&Mesh3::tube(from, to, radius_from, radius_to, segments, color));
+}
+
+/// Malla del jugador: kit, cabeza con pelo y cara, medias, botines y miembros
+/// articulados según el rig y la contextura.
+pub fn player_mesh(
+    rig: &PlayerRig,
+    kit: Color,
+    skin: Color,
+    build: &PlayerBuild,
+    detail: PlayerDetail,
+) -> Mesh3 {
     let mut mesh = Mesh3::default();
-    let skin_leg = skin.shade(0.96);
+    let b = *build;
+    let high = detail.is_high();
+    let seg = detail.segments();
+    let skin_leg = skin.shade(0.97);
     let sock = kit.shade(1.02);
-    let boot = Color::rgb(24, 24, 28);
-    let sole = Color::rgb(12, 12, 14);
-    let hair = Color::rgb(40, 28, 20);
-    let shorts = kit.shade(0.58);
+    let boot = b.boot;
+    let sole = boot.shade(0.55);
+    let hair = b.hair;
+    let shorts = kit.shade(0.60);
     let trim = kit.lerp(Color::WHITE, 0.55);
+    let collar = kit.lerp(Color::WHITE, 0.72);
 
     // --- Cadera, cintura y pecho ---
-    part(
+    ellipsoid(
         &mut mesh,
-        Vec3::new(0.28, 0.34, 0.20),
-        rig.pelvis,
+        rig.pelvis + Vec3::new(0.0, 0.0, -0.03),
+        Vec3::new(0.125, 0.155 * b.width, 0.10),
+        2,
+        8,
         shorts,
     );
-    let waist = rig.pelvis + (rig.chest - rig.pelvis) * 0.45;
-    part(&mut mesh, Vec3::new(0.23, 0.28, 0.16), waist, kit.shade(0.96));
-    part(
-        &mut mesh,
-        Vec3::new(0.27, 0.36, 0.22),
-        rig.chest,
-        kit,
-    );
-    // Número en la espalda: panel fino de color contrastante.
-    part(
-        &mut mesh,
-        Vec3::new(0.02, 0.13, 0.11),
-        rig.chest + Vec3::new(-0.145, 0.0, 0.0),
-        rb_render::contrast_color(kit).shade(0.85),
-    );
-    // Hombros redondeados.
-    for shoulder in rig.shoulders {
-        part(
-            &mut mesh,
-            Vec3::new(0.17, 0.13, 0.14),
-            shoulder,
-            kit.shade(1.08),
-        );
-    }
-    // Cuello corto.
-    part(
-        &mut mesh,
-        Vec3::new(0.09, 0.09, 0.09),
-        rig.chest + Vec3::new(0.01, 0.0, 0.15),
-        skin.shade(0.86),
-    );
-
-    // --- Cabeza y pelo ---
-    mesh.extend_translated(&Mesh3::sphere(0.115, 4, 8, skin), rig.head);
-    mesh.extend_translated(
-        &Mesh3::sphere(1.0, 3, 6, hair).scaled(Vec3::new(0.118, 0.120, 0.085)),
-        rig.head + Vec3::new(-0.012, 0.0, 0.045),
-    );
-
-    // --- Piernas ---
+    // Piernas del short: acompañan el muslo en cada paso.
     for index in 0..2 {
         let hip = rig.hips[index];
         let knee = rig.knees[index];
-        let foot = rig.feet[index];
-        let thigh_mid = hip + (knee - hip) * 0.45;
-        limb(&mut mesh, hip, thigh_mid, 1, 0.155, shorts.shade(0.94));
-        limb(&mut mesh, thigh_mid, knee, 1, 0.135, skin_leg);
-        // Canilla, media y banda de la media.
-        let sock_top = knee + (foot - knee) * 0.40;
-        limb(&mut mesh, knee, sock_top, 1, 0.12, skin_leg);
-        // La media termina sobre el botín: la caja del último tramo tiene
-        // espesor, así que se corta un poco antes de la planta.
+        let thigh_mid = hip + (knee - hip) * 0.46;
         limb(
             &mut mesh,
-            sock_top,
-            foot + Vec3::new(0.0, 0.0, 0.055),
+            hip,
+            thigh_mid,
+            0.105 * b.limbs,
+            0.088 * b.limbs,
+            seg,
+            shorts.shade(0.94),
+        );
+        if high {
+            // Dobladillo del short.
+            limb(
+                &mut mesh,
+                thigh_mid,
+                thigh_mid + (knee - hip).normalized_or(Vec3::new(0.0, 0.0, -1.0)) * 0.02,
+                0.092,
+                0.090,
+                seg,
+                trim,
+            );
+        }
+    }
+    // Falda de la camiseta: cubre la cintura y sigue el giro del torso.
+    let hem_top = rig.pelvis + (rig.chest - rig.pelvis) * 0.64;
+    let hem_bottom = rig.pelvis + (rig.chest - rig.pelvis) * 0.08;
+    limb(
+        &mut mesh,
+        hem_bottom,
+        hem_top,
+        0.130 * b.width,
+        0.112 * b.width,
+        seg,
+        kit.shade(0.94),
+    );
+    ellipsoid(
+        &mut mesh,
+        rig.chest,
+        Vec3::new(0.125, 0.175 * b.width, 0.145),
+        if high { 3 } else { 2 },
+        8,
+        kit,
+    );
+    if high {
+        ellipsoid(
+            &mut mesh,
+            rig.chest + Vec3::new(0.0, 0.0, 0.09),
+            Vec3::new(0.112, 0.165 * b.width, 0.075),
             2,
-            0.11,
-            sock,
+            8,
+            kit.shade(1.04),
         );
-        part(
+    }
+    // Número en la espalda: panel fino de color contrastante.
+    part(
+        &mut mesh,
+        Vec3::new(0.012, 0.10, 0.12),
+        rig.chest + Vec3::new(-0.118, 0.0, 0.0),
+        rb_render::contrast_color(kit).shade(0.85),
+    );
+
+    // --- Cuello ---
+    let neck_top = rig.head + Vec3::new(-0.005, 0.0, -0.075 * b.head);
+    limb(
+        &mut mesh,
+        rig.neck,
+        neck_top,
+        0.052,
+        0.045,
+        seg,
+        skin.shade(0.94),
+    );
+    if high {
+        // Cuello de la camiseta.
+        limb(
             &mut mesh,
-            Vec3::new(0.13, 0.13, 0.035),
-            sock_top,
-            trim,
-        );
-        // Botín: caña, empeine y suela (la suela queda a la altura del pie).
-        part(
-            &mut mesh,
-            Vec3::new(0.10, 0.10, 0.07),
-            foot + Vec3::new(0.0, 0.0, 0.07),
-            boot,
-        );
-        part(
-            &mut mesh,
-            Vec3::new(0.20, 0.09, 0.055),
-            foot + Vec3::new(0.06, 0.0, 0.04),
-            boot.shade(1.15),
-        );
-        part(
-            &mut mesh,
-            Vec3::new(0.23, 0.10, 0.022),
-            foot + Vec3::new(0.055, 0.0, 0.011),
-            sole,
+            rig.neck + Vec3::new(0.0, 0.0, -0.015),
+            rig.neck + Vec3::new(0.0, 0.0, 0.025),
+            0.062,
+            0.058,
+            seg,
+            collar,
         );
     }
 
-    // --- Brazos ---
+    // --- Cabeza, cara y pelo ---
+    let head = rig.head;
+    let head_r = 0.10 * b.head;
+    ellipsoid(
+        &mut mesh,
+        head,
+        Vec3::new(head_r, head_r * 0.94, head_r * 1.02),
+        if high { 3 } else { 2 },
+        if high { 8 } else { 6 },
+        skin,
+    );
+    if high {
+        // Mandíbula y mentón.
+        ellipsoid(
+            &mut mesh,
+            head + Vec3::new(0.035, 0.0, -0.038),
+            Vec3::new(head_r * 0.72, head_r * 0.80, head_r * 0.55),
+            2,
+            6,
+            skin.shade(0.98),
+        );
+        // Nariz y ojos.
+        part(
+            &mut mesh,
+            Vec3::new(0.035, 0.026, 0.030),
+            head + Vec3::new(head_r * 0.93, 0.0, -0.012),
+            skin.shade(0.93),
+        );
+        for side in [-1.0f32, 1.0] {
+            part(
+                &mut mesh,
+                Vec3::new(0.012, 0.020, 0.013),
+                head + Vec3::new(head_r * 0.88, side * head_r * 0.33, head_r * 0.12),
+                Color::rgb(28, 22, 20),
+            );
+            // Orejas.
+            ellipsoid(
+                &mut mesh,
+                head + Vec3::new(-0.005, side * head_r * 0.95, -0.01),
+                Vec3::new(0.016, 0.012, 0.028),
+                2,
+                4,
+                skin.shade(0.95),
+            );
+        }
+    }
+    // Peinado: casco sobre la nuca y la coronilla, sin tapar la cara.
+    let (cap_offset, cap_radii) = match b.hair_style {
+        1 => (
+            Vec3::new(-0.022, 0.0, 0.065),
+            Vec3::new(head_r * 0.98, head_r * 0.96, head_r * 0.62),
+        ),
+        2 => (
+            Vec3::new(-0.03, 0.0, 0.042),
+            Vec3::new(head_r * 0.92, head_r * 0.90, head_r * 0.32),
+        ),
+        3 => (
+            Vec3::new(-0.035, 0.0, 0.045),
+            Vec3::new(head_r * 1.00, head_r * 0.98, head_r * 0.58),
+        ),
+        _ => (
+            Vec3::new(-0.028, 0.0, 0.050),
+            Vec3::new(head_r * 0.99, head_r * 0.97, head_r * 0.52),
+        ),
+    };
+    ellipsoid(&mut mesh, head + cap_offset, cap_radii, 1, if high { 8 } else { 6 }, hair);
+    if high && b.hair_style == 3 {
+        // Melena corta en la nuca.
+        ellipsoid(
+            &mut mesh,
+            head + Vec3::new(-0.075, 0.0, -0.02),
+            Vec3::new(head_r * 0.55, head_r * 0.75, head_r * 0.60),
+            2,
+            6,
+            hair,
+        );
+    }
+
+    // --- Brazos: manga, brazo, codo, antebrazo y mano/guante ---
     for index in 0..2 {
         let shoulder = rig.shoulders[index];
         let elbow = rig.elbows[index];
         let hand = rig.hands[index];
-        let sleeve_end = shoulder + (elbow - shoulder) * 0.30;
-        limb(&mut mesh, shoulder, sleeve_end, 1, 0.115, kit.shade(1.05));
-        limb(&mut mesh, sleeve_end, elbow, 1, 0.10, skin);
-        limb(&mut mesh, elbow, hand, 1, 0.09, skin.shade(0.96));
-        part(&mut mesh, Vec3::new(0.07, 0.07, 0.07), hand, skin.shade(1.06));
+        let direction = (elbow - shoulder).normalized_or(Vec3::new(0.0, 0.0, -1.0));
+        let sleeve_end = shoulder + direction * (0.10 + 0.14 * b.sleeve);
+        if high {
+            // Hombro redondeado (manga).
+            ellipsoid(
+                &mut mesh,
+                shoulder,
+                Vec3::new(0.066, 0.066, 0.060),
+                2,
+                6,
+                kit.shade(1.06),
+            );
+        }
+        limb(&mut mesh, shoulder, sleeve_end, 0.066, 0.054, seg, kit.shade(1.03));
+        if high {
+            // Puño de la manga.
+            limb(
+                &mut mesh,
+                sleeve_end,
+                sleeve_end + direction * 0.018,
+                0.052,
+                0.050,
+                seg,
+                trim,
+            );
+        }
+        limb(&mut mesh, sleeve_end, elbow, 0.052, 0.044, seg, skin);
+        if high {
+            ellipsoid(
+                &mut mesh,
+                elbow,
+                Vec3::new(0.042, 0.042, 0.042),
+                2,
+                5,
+                skin.shade(0.97),
+            );
+        }
+        limb(&mut mesh, elbow, hand, 0.044, 0.033, seg, skin.shade(0.99));
+        let (hand_radii, hand_color) = if b.keeper {
+            (Vec3::new(0.050, 0.042, 0.055), b.glove)
+        } else {
+            (Vec3::new(0.045, 0.028, 0.045), skin.shade(1.05))
+        };
+        ellipsoid(
+            &mut mesh,
+            hand,
+            hand_radii,
+            if high { 2 } else { 1 },
+            if high { 6 } else { 5 },
+            hand_color,
+        );
     }
 
+    // --- Piernas: muslo, rodilla, canilla, media, botín ---
+    for index in 0..2 {
+        let hip = rig.hips[index];
+        let knee = rig.knees[index];
+        let foot = rig.feet[index];
+        let thigh_mid = hip + (knee - hip) * 0.48;
+        limb(
+            &mut mesh,
+            thigh_mid,
+            knee,
+            0.085 * b.limbs,
+            0.064 * b.limbs,
+            seg,
+            skin_leg,
+        );
+        if high {
+            ellipsoid(
+                &mut mesh,
+                knee,
+                Vec3::new(0.058, 0.055, 0.058),
+                2,
+                5,
+                skin_leg,
+            );
+        }
+        let sock_top = knee + (foot - knee) * b.socks;
+        limb(
+            &mut mesh,
+            knee,
+            sock_top,
+            0.062 * b.limbs,
+            0.050 * b.limbs,
+            seg,
+            skin_leg,
+        );
+        let ankle = foot + Vec3::new(0.0, 0.0, 0.045);
+        limb(
+            &mut mesh,
+            sock_top,
+            ankle,
+            0.052 * b.limbs,
+            0.038 * b.limbs,
+            seg,
+            sock,
+        );
+        if high {
+            // Banda de la media.
+            let sock_dir = (ankle - sock_top).normalized_or(Vec3::new(0.0, 0.0, -1.0));
+            limb(
+                &mut mesh,
+                sock_top,
+                sock_top + sock_dir * 0.024,
+                0.052,
+                0.050,
+                seg,
+                trim,
+            );
+        }
+        // Botín: cuerpo, puntera y suela.
+        ellipsoid(
+            &mut mesh,
+            foot + Vec3::new(0.05, 0.0, 0.052),
+            Vec3::new(0.10, 0.045, 0.048),
+            if high { 2 } else { 1 },
+            if high { 6 } else { 5 },
+            boot,
+        );
+        if high {
+            ellipsoid(
+                &mut mesh,
+                foot + Vec3::new(0.125, 0.0, 0.030),
+                Vec3::new(0.042, 0.036, 0.024),
+                2,
+                5,
+                boot.shade(1.12),
+            );
+            // Talón.
+            ellipsoid(
+                &mut mesh,
+                foot + Vec3::new(-0.02, 0.0, 0.035),
+                Vec3::new(0.030, 0.038, 0.030),
+                1,
+                5,
+                boot.shade(0.9),
+            );
+        }
+        part(
+            &mut mesh,
+            Vec3::new(0.205, 0.075, 0.014),
+            foot + Vec3::new(0.055, 0.0, 0.007),
+            sole,
+        );
+    }
+
+    // Altura: escala vertical alrededor de los pies (el origen está en el
+    // suelo), así un jugador alto se ve alto sin despegar los pies.
+    for vertex in &mut mesh.vertices {
+        vertex.z *= b.height;
+    }
     mesh
 }
 
@@ -161,6 +569,7 @@ mod tests {
     use rb_sim::PlayerPose as SimPose;
 
     const SKIN: Color = Color::rgb(214, 164, 124);
+    const DETAILS: [PlayerDetail; 2] = [PlayerDetail::Low, PlayerDetail::High];
 
     const POSES: [SimPose; 10] = [
         SimPose::Idle,
@@ -191,34 +600,46 @@ mod tests {
 
     #[test]
     fn every_gait_pose_builds_a_valid_mesh() {
-        for pose in POSES {
-            for speed in [0.0f32, 1.2, 4.0, 7.5] {
-                for phase in [0.0f32, 1.3, 2.7, 4.1] {
-                    let gait = GaitInput {
-                        speed,
-                        action: 0.9,
-                        action_weight: 1.0,
-                        dive_side: 0.8,
-                        keeper: pose == SimPose::Dive,
-                        phase,
-                        ..GaitInput::default()
-                    };
-                    let rig = rig_for(pose, &gait);
-                    let mesh = player_mesh(&rig, Color::RED, SKIN);
-                    assert!(!mesh.is_empty(), "{pose:?} {speed} {phase} sin malla");
-                    assert!(mesh.is_valid(), "{pose:?} {speed} {phase} malla inválida");
-                    let (min, max) = bounds(&mesh);
-                    let height = max.z - min.z;
-                    // Barrida y estirada van con el cuerpo bajo: su altura es
-                    // menor a la de un jugador parado.
-                    let min_height = if matches!(pose, SimPose::Slide | SimPose::Dive) {
-                        0.8
-                    } else {
-                        1.3
-                    };
-                    assert!(height > min_height && height < 2.4, "{pose:?} alto {height}");
-                    assert!(min.z > -0.05, "{pose:?} bajo el suelo: {}", min.z);
-                    assert!(max.x - min.x < 2.6 && max.y - min.y < 2.6, "{pose:?}");
+        for detail in DETAILS {
+            for pose in POSES {
+                for speed in [0.0f32, 1.2, 4.0, 7.5] {
+                    for phase in [0.0f32, 1.3, 2.7, 4.1] {
+                        let gait = GaitInput {
+                            speed,
+                            action: 0.9,
+                            action_weight: 1.0,
+                            dive_side: 0.8,
+                            keeper: pose == SimPose::Dive,
+                            phase,
+                            ..GaitInput::default()
+                        };
+                        let rig = rig_for(pose, &gait);
+                        let mesh =
+                            player_mesh(&rig, Color::RED, SKIN, &PlayerBuild::neutral(), detail);
+                        assert!(
+                            !mesh.is_empty(),
+                            "{detail:?} {pose:?} {speed} {phase} sin malla"
+                        );
+                        assert!(
+                            mesh.is_valid(),
+                            "{detail:?} {pose:?} {speed} {phase} malla inválida"
+                        );
+                        let (min, max) = bounds(&mesh);
+                        let height = max.z - min.z;
+                        // Barrida y estirada van con el cuerpo bajo: su altura
+                        // es menor a la de un jugador parado.
+                        let min_height = if matches!(pose, SimPose::Slide | SimPose::Dive) {
+                            0.8
+                        } else {
+                            1.3
+                        };
+                        assert!(
+                            height > min_height && height < 2.4,
+                            "{detail:?} {pose:?} alto {height}"
+                        );
+                        assert!(min.z > -0.05, "{pose:?} bajo el suelo: {}", min.z);
+                        assert!(max.x - min.x < 2.6 && max.y - min.y < 2.6, "{pose:?}");
+                    }
                 }
             }
         }
@@ -236,9 +657,20 @@ mod tests {
             let mut frame = gait;
             frame.phase = step as f32 / 120.0 * std::f32::consts::TAU;
             let rig = rig_for(SimPose::Run, &frame);
-            let mesh = player_mesh(&rig, Color::BLUE, SKIN);
+            let mesh = player_mesh(
+                &rig,
+                Color::BLUE,
+                SKIN,
+                &PlayerBuild::neutral(),
+                PlayerDetail::High,
+            );
             let (min, _) = bounds(&mesh);
-            assert!(min.z > -0.05, "fase {}: malla bajo el suelo {}", frame.phase, min.z);
+            assert!(
+                min.z > -0.05,
+                "fase {}: malla bajo el suelo {}",
+                frame.phase,
+                min.z
+            );
             for index in 0..2 {
                 if rig.is_planted(index) {
                     saw_planted = true;
@@ -269,8 +701,22 @@ mod tests {
                 ..GaitInput::default()
             },
         );
-        let idle_max = bounds(&player_mesh(&idle, Color::RED, SKIN)).1;
-        let kick_max = bounds(&player_mesh(&kick, Color::RED, SKIN)).1;
+        let idle_max = bounds(&player_mesh(
+            &idle,
+            Color::RED,
+            SKIN,
+            &PlayerBuild::neutral(),
+            PlayerDetail::High,
+        ))
+        .1;
+        let kick_max = bounds(&player_mesh(
+            &kick,
+            Color::RED,
+            SKIN,
+            &PlayerBuild::neutral(),
+            PlayerDetail::High,
+        ))
+        .1;
         assert!(
             kick_max.x > idle_max.x + 0.2,
             "remate {:?} vs quieto {:?}",
@@ -287,9 +733,154 @@ mod tests {
             ..GaitInput::default()
         };
         let rig = rig_for(SimPose::Jog, &gait);
-        assert_eq!(
-            player_mesh(&rig, Color::GREEN, SKIN),
-            player_mesh(&rig, Color::GREEN, SKIN)
+        for detail in DETAILS {
+            assert_eq!(
+                player_mesh(&rig, Color::GREEN, SKIN, &PlayerBuild::neutral(), detail),
+                player_mesh(&rig, Color::GREEN, SKIN, &PlayerBuild::neutral(), detail)
+            );
+        }
+    }
+
+    #[test]
+    fn builds_vary_per_player_but_repeat_for_the_same_one() {
+        let a = PlayerBuild::for_player(7, 72, 65, false);
+        let b = PlayerBuild::for_player(7, 72, 65, false);
+        let c = PlayerBuild::for_player(9, 72, 65, false);
+        let keeper = PlayerBuild::for_player(1, 50, 55, true);
+        assert_eq!(a, b, "el mismo jugador se ve igual siempre");
+        assert_ne!(a, c, "dos dorsales distintos no comparten contextura");
+        // Toda contextura queda en rangos humanos.
+        for build in [a, c, keeper] {
+            assert!((0.9..=1.2).contains(&build.height), "alto {}", build.height);
+            assert!((0.9..=1.1).contains(&build.width), "ancho {}", build.width);
+            assert!((0.85..=1.1).contains(&build.limbs), "miembros {}", build.limbs);
+            assert!((0.9..=1.1).contains(&build.head), "cabeza {}", build.head);
+            assert!((0.0..=1.0).contains(&build.sleeve), "manga {}", build.sleeve);
+            assert!((0.3..=0.6).contains(&build.socks), "medias {}", build.socks);
+        }
+        assert!(
+            (keeper.sleeve - 1.0).abs() < 1e-6,
+            "el arquero va de manga larga"
         );
+        assert!(keeper.height >= 1.02, "el arquero es alto: {}", keeper.height);
+    }
+
+    #[test]
+    fn keeper_gets_gloves() {
+        let field = rig_for(
+            SimPose::Idle,
+            &GaitInput {
+                speed: 0.3,
+                ..GaitInput::default()
+            },
+        );
+        let keeper = rig_for(
+            SimPose::Idle,
+            &GaitInput {
+                speed: 0.3,
+                keeper: true,
+                ..GaitInput::default()
+            },
+        );
+        let field_build = PlayerBuild::for_player(1, 50, 55, false);
+        let keeper_build = PlayerBuild::for_player(1, 50, 55, true);
+        assert!(!field_build.keeper && keeper_build.keeper);
+        // La malla del arquero incluye el color de guante; la del jugador no.
+        let keeper_mesh = player_mesh(
+            &keeper,
+            Color::GREEN,
+            SKIN,
+            &keeper_build,
+            PlayerDetail::High,
+        );
+        assert!(keeper_mesh.is_valid());
+        assert!(
+            keeper_mesh.colors.contains(&keeper_build.glove),
+            "el arquero debe verse con guantes"
+        );
+        let field_mesh =
+            player_mesh(&field, Color::GREEN, SKIN, &field_build, PlayerDetail::High);
+        assert!(!field_mesh.colors.contains(&field_build.glove));
+    }
+
+    #[test]
+    fn mesh_stays_low_poly_for_the_match_render() {
+        // Presupuesto de triángulos por jugador: el partido dibuja 22 mallas
+        // por cuadro y el render por software tiene que seguir siendo rápido.
+        let rig = rig_for(
+            SimPose::Run,
+            &GaitInput {
+                speed: 6.0,
+                phase: 1.1,
+                ..GaitInput::default()
+            },
+        );
+        let low = player_mesh(
+            &rig,
+            Color::RED,
+            SKIN,
+            &PlayerBuild::neutral(),
+            PlayerDetail::Low,
+        );
+        let high = player_mesh(
+            &rig,
+            Color::RED,
+            SKIN,
+            &PlayerBuild::neutral(),
+            PlayerDetail::High,
+        );
+        assert!(low.triangle_count() > 180, "muy poca silueta: {low:?}");
+        assert!(
+            low.triangle_count() <= 520,
+            "la malla lejana es cara: {}",
+            low.triangle_count()
+        );
+        assert!(
+            high.triangle_count() <= 1200,
+            "la malla cercana es cara: {}",
+            high.triangle_count()
+        );
+        assert!(high.triangle_count() > low.triangle_count());
+    }
+
+    #[test]
+    fn detail_level_follows_screen_size() {
+        assert_eq!(PlayerDetail::for_screen_height(12.0), PlayerDetail::Low);
+        assert_eq!(PlayerDetail::for_screen_height(59.0), PlayerDetail::Low);
+        assert_eq!(PlayerDetail::for_screen_height(60.0), PlayerDetail::High);
+        assert_eq!(PlayerDetail::for_screen_height(180.0), PlayerDetail::High);
+        assert_eq!(PlayerDetail::for_screen_height(f32::NAN), PlayerDetail::Low);
+    }
+
+    #[test]
+    fn taller_build_makes_a_taller_mesh() {
+        let rig = rig_for(SimPose::Idle, &GaitInput::default());
+        let short = PlayerBuild {
+            height: 0.94,
+            ..PlayerBuild::neutral()
+        };
+        let tall = PlayerBuild {
+            height: 1.10,
+            ..PlayerBuild::neutral()
+        };
+        let short_max = bounds(&player_mesh(
+            &rig,
+            Color::RED,
+            SKIN,
+            &short,
+            PlayerDetail::High,
+        ))
+        .1
+        .z;
+        let tall_max = bounds(&player_mesh(
+            &rig,
+            Color::RED,
+            SKIN,
+            &tall,
+            PlayerDetail::High,
+        ))
+        .1
+        .z;
+        assert!(tall_max > short_max + 0.15, "{tall_max} vs {short_max}");
     }
 }

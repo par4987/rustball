@@ -199,6 +199,13 @@ impl Mesh3 {
         self.colors.push(color);
     }
 
+    fn push_triangle(&mut self, a: Vec3, b: Vec3, c: Vec3, color: Color) {
+        let base = self.vertices.len() as u32;
+        self.vertices.extend([a, b, c]);
+        self.triangles.push([base, base + 1, base + 2]);
+        self.colors.push(color);
+    }
+
     /// Caja centrada en el origen.
     pub fn cuboid(size: Vec3, color: Color) -> Mesh3 {
         let (hx, hy, hz) = (size.x * 0.5, size.y * 0.5, size.z * 0.5);
@@ -318,6 +325,84 @@ impl Mesh3 {
         mesh
     }
 
+    /// Tubo cónico entre dos puntos arbitrarios: cilindro orientado desde
+    /// `from` hasta `to` con radio propio en cada extremo y tapas cerradas.
+    ///
+    /// Es la primitiva de los miembros del jugador (brazos, piernas, cuello):
+    /// a diferencia de [`Mesh3::cylinder`], el eje puede ser cualquier
+    /// dirección, así que un brazo inclinado se dibuja como un tubo continuo y
+    /// no como una cadena de cajas. Los vértices del lado se comparten entre
+    /// caras vecinas para que el sombreado suave del rasterizador redondee el
+    /// miembro.
+    pub fn tube(
+        from: Vec3,
+        to: Vec3,
+        radius_from: f32,
+        radius_to: f32,
+        segments: usize,
+        color: Color,
+    ) -> Mesh3 {
+        let segments = segments.max(3);
+        let axis = to - from;
+        let length = axis.length();
+        if !length.is_finite() || length < 1e-5 {
+            return Mesh3::default();
+        }
+        let radius_from = radius_from.max(0.0);
+        let radius_to = radius_to.max(0.0);
+        if radius_from <= 1e-5 && radius_to <= 1e-5 {
+            return Mesh3::default();
+        }
+        let w = axis * (1.0 / length);
+        // Base ortonormal del plano de la sección, estable para cualquier eje.
+        let helper = if w.z.abs() < 0.9 {
+            Vec3::new(0.0, 0.0, 1.0)
+        } else {
+            Vec3::new(1.0, 0.0, 0.0)
+        };
+        let u = w.cross(helper).normalized_or(Vec3::new(1.0, 0.0, 0.0));
+        let v = w.cross(u).normalized_or(Vec3::new(0.0, 1.0, 0.0));
+        let ring_point = |center: Vec3, radius: f32, angle: f32| {
+            center + u * (radius * angle.cos()) + v * (radius * angle.sin())
+        };
+
+        // Dos anillos de vértices compartidos (extremo inicial y final).
+        let mut mesh = Mesh3::default();
+        for ring in 0..=1 {
+            let (center, radius) = if ring == 0 {
+                (from, radius_from)
+            } else {
+                (to, radius_to)
+            };
+            for segment in 0..=segments {
+                let angle = std::f32::consts::TAU * segment as f32 / segments as f32;
+                mesh.vertices.push(ring_point(center, radius, angle));
+            }
+        }
+        let row = (segments + 1) as u32;
+        for segment in 0..segments as u32 {
+            let a = segment;
+            let b = a + row;
+            // Orden (inicio, inicio+1, fin+1) / (inicio, fin+1, fin) deja la
+            // normal hacia afuera (verificado por los tests de orientación).
+            mesh.triangles.push([a, a + 1, b + 1]);
+            mesh.triangles.push([a, b + 1, b]);
+            mesh.colors.push(color);
+            mesh.colors.push(color.shade(0.96));
+        }
+        // Tapas: abanico desde el centro de cada anillo.
+        let cap = color.shade(1.12);
+        for segment in 0..segments {
+            let top_a = mesh.vertices[row as usize + segment];
+            let top_b = mesh.vertices[row as usize + segment + 1];
+            mesh.push_triangle(to, top_a, top_b, cap);
+            let bottom_a = mesh.vertices[segment];
+            let bottom_b = mesh.vertices[segment + 1];
+            mesh.push_triangle(from, bottom_b, bottom_a, color.shade(0.72));
+        }
+        mesh
+    }
+
     /// Junta otra malla, desplazándola.
     pub fn extend_translated(&mut self, other: &Mesh3, offset: Vec3) {
         let base = self.vertices.len() as u32;
@@ -338,6 +423,11 @@ impl Mesh3 {
                     .unwrap_or(Color::WHITE),
             );
         }
+    }
+
+    /// Junta otra malla tal cual, sin desplazarla.
+    pub fn extend(&mut self, other: &Mesh3) {
+        self.extend_translated(other, Vec3::new(0.0, 0.0, 0.0));
     }
 
     /// Devuelve la malla con sus vértices escalados por eje.
@@ -923,6 +1013,83 @@ mod tests {
             assert!(mesh.is_valid());
         }
         assert_eq!(Mesh3::cuboid(Vec3::new(1.0, 1.0, 1.0), Color::RED).triangle_count(), 12);
+    }
+
+    #[test]
+    fn tube_spans_its_endpoints_with_outward_faces() {
+        // Eje arbitrario (no alineado a ningún plano): un brazo inclinado.
+        let from = Vec3::new(-0.2, 0.1, 0.5);
+        let to = Vec3::new(0.6, -0.4, 1.3);
+        let mesh = Mesh3::tube(from, to, 0.08, 0.05, 6, Color::RED);
+        assert!(!mesh.is_empty());
+        assert!(mesh.is_valid());
+        let axis = to - from;
+        let length = axis.length();
+        let w = axis * (1.0 / length);
+        for vertex in &mesh.vertices {
+            let t = (*vertex - from).dot(w);
+            assert!(t > -0.3 && t < length + 0.3, "vértice fuera del tubo: {t}");
+        }
+        // Cada cara mira hacia afuera: los lados se alejan del eje y las tapas
+        // apuntan en el sentido del eje (inicio hacia atrás, fin hacia adelante).
+        let mut sides = 0;
+        let mut caps = 0;
+        for triangle in &mesh.triangles {
+            let [a, b, c] = (*triangle).map(|index| mesh.vertices[index as usize]);
+            let normal = (b - a).cross(c - a);
+            let centroid = (a + b + c) * (1.0 / 3.0);
+            let is_cap = triangle
+                .iter()
+                .any(|index| mesh.vertices[*index as usize] == from || mesh.vertices[*index as usize] == to);
+            if is_cap {
+                caps += 1;
+                let at_start = triangle
+                    .iter()
+                    .any(|index| mesh.vertices[*index as usize] == from);
+                let expected = if at_start { -1.0 } else { 1.0 };
+                assert!(
+                    normal.dot(w) * expected > 0.0,
+                    "tapa invertida: normal {normal:?}"
+                );
+            } else {
+                sides += 1;
+                let along = (centroid - from).dot(w);
+                let radial = centroid - (from + w * along);
+                assert!(
+                    normal.dot(radial) > 0.0,
+                    "lado invertido: normal {normal:?} radial {radial:?}"
+                );
+            }
+        }
+        assert_eq!(sides, 12);
+        assert_eq!(caps, 12);
+    }
+
+    #[test]
+    fn tube_is_drawn_without_culling() {
+        // Un tubo grueso apoyado en la cancha, con la cámara de transmisión:
+        // las caras del lado visible se dibujan y ninguna queda recortada.
+        let mesh = Mesh3::tube(
+            Vec3::new(0.0, 0.0, 0.0),
+            Vec3::new(0.0, 0.0, 4.0),
+            1.2,
+            0.8,
+            8,
+            Color::GREEN,
+        );
+        let (fb, _depth, stats) = render(&mesh, Transform3::at(Vec3::new(52.5, 34.0, 0.0)));
+        assert!(stats.drawn > 0, "{stats:?}");
+        assert!(stats.culled < 32, "todo recortado: {stats:?}");
+        assert!(fb.pixels().iter().any(|p| *p != 0));
+    }
+
+    #[test]
+    fn degenerate_tube_is_empty_instead_of_invalid() {
+        let same = Vec3::new(1.0, 2.0, 3.0);
+        assert!(Mesh3::tube(same, same, 0.1, 0.1, 6, Color::RED).is_empty());
+        assert!(Mesh3::tube(same, Vec3::new(1.0, 2.0, 4.0), 0.0, 0.0, 6, Color::RED).is_empty());
+        let pipe = Mesh3::tube(same, Vec3::new(1.0, 2.0, 4.0), 0.0, 0.1, 3, Color::RED);
+        assert!(!pipe.is_empty() && pipe.is_valid());
     }
 
     #[test]
