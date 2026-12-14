@@ -78,6 +78,8 @@ pub struct MatchPlayer {
     pub dribble_phase: f32,
     /// Está cubriendo la pelota con el cuerpo entre el balón y un rival.
     pub shielding: bool,
+    /// Ventana de control cerrado: el próximo primer toque es más seguro.
+    pub close_control_timer: f32,
     // -- estadísticas del partido --
     pub goals: u8,
     pub assists: u8,
@@ -124,6 +126,7 @@ impl MatchPlayer {
             slide_dir: Vec2::ZERO,
             dribble_phase: 0.0,
             shielding: false,
+            close_control_timer: 0.0,
             goals: 0,
             assists: 0,
             shots: 0,

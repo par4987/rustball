@@ -16,6 +16,11 @@ use crate::geometry::{self, GoalSide};
 use crate::input::{PlayerInput, ShotKind};
 use crate::player::{build_match_team, MatchPlayer, MatchTeam};
 
+// Acciones de PES (pared, centros, amagues, filigranas, arquero, ...). Vive en
+// un submódulo para que el motor pueda seguir usando sus campos privados.
+#[path = "engine_actions.rs"]
+mod actions;
+
 pub const FIXED_DT: f32 = 1.0 / 60.0;
 /// Velocidad por defecto del reloj de juego: un partido de 90' se juega en
 /// unos 2 minutos y medio de simulación (ritmo comprimido).
@@ -88,6 +93,27 @@ pub struct MatchStats {
     pub injuries: [u32; 2],
     /// Tiempo de posesión por tercio: [equipo][propio, medio, rival].
     pub third_time: [[f32; 3]; 2],
+    // -- métricas de acciones avanzadas (PES) --
+    /// Paredes (uno-dos) iniciadas.
+    pub one_twos: [u32; 2],
+    /// Amagues de tiro/pase.
+    pub fake_shots: [u32; 2],
+    /// Filigranas con el stick derecho.
+    pub skill_moves: [u32; 2],
+    /// Supercancelaciones.
+    pub super_cancels: [u32; 2],
+    /// Presiones pedidas al segundo jugador.
+    pub second_presses: [u32; 2],
+    /// Saques con la mano del arquero (cortos o al hueco).
+    pub keeper_hand_distributions: [u32; 2],
+    /// Saques largos de volea del arquero.
+    pub keeper_punts: [u32; 2],
+    /// Salidas del arquero.
+    pub keeper_rushes: [u32; 2],
+    /// Centros rasos.
+    pub low_crosses: [u32; 2],
+    /// Centros anticipados.
+    pub early_crosses: [u32; 2],
 }
 
 impl MatchStats {
@@ -412,6 +438,13 @@ pub struct MatchEngine {
     pending_penalty: Option<PendingPenalty>,
     /// Segundos de tiempo añadido acumulados en cada mitad (índice = mitad - 1).
     stoppage: [f32; 4],
+    /// Pared pendiente: el que abrió espera la devolución del compañero.
+    one_two: Option<actions::OneTwo>,
+    /// Presión del segundo jugador pedida por el humano de cada equipo.
+    second_press: [Option<actions::SecondPress>; 2],
+    /// Tiempo (s) en el que el arquero no puede volver a tomar la pelota con
+    /// las manos después de soltarla (Ley 12).
+    keeper_release: [f32; 2],
 }
 
 impl MatchEngine {
@@ -471,6 +504,9 @@ impl MatchEngine {
             penalty_retakes: 0,
             pending_penalty: None,
             stoppage: [0.0; 4],
+            one_two: None,
+            second_press: [None, None],
+            keeper_release: [0.0; 2],
         };
         engine.rng = Rng::new(engine.config.seed);
         engine.begin_restart(RestartKind::Kickoff, 0, geometry::CENTER);
@@ -921,7 +957,16 @@ impl MatchEngine {
         }
 
         if self.pending_inputs[slot].switch {
-            self.switch_controlled(slot);
+            let direction = self.pending_inputs[slot].move_dir;
+            // Cambio dirigido: con una dirección elegida se salta al compañero
+            // que está en esa dirección, no al siguiente de la lista.
+            if direction.length_sq() > 0.01 {
+                if !self.switch_controlled_towards(slot, direction) {
+                    self.switch_controlled(slot);
+                }
+            } else {
+                self.switch_controlled(slot);
+            }
         }
         let Some(controlled) = self.controlled_index_slot(slot) else {
             self.pending_inputs[slot].clear_actions();
@@ -929,7 +974,16 @@ impl MatchEngine {
         };
         let input = self.pending_inputs[slot];
 
-        if input.moving() {
+        // Supercancelación: corta la animación en curso antes que nada, para
+        // que el movimiento de este paso mande.
+        if input.super_cancel {
+            self.super_cancel(team, controlled);
+        }
+
+        if input.stop {
+            // Freno en seco: se clava y mira hacia donde pidió.
+            self.brake_player(team, controlled, input.move_dir);
+        } else if input.moving() {
             let pos = self.teams[team].players[controlled].pos;
             let target =
                 geometry::clamp_to_pitch(pos + input.move_dir.normalized_or_zero() * 10.0);
@@ -939,16 +993,47 @@ impl MatchEngine {
             self.teams[team].players[controlled].sprint = false;
         }
 
+        // Presión del segundo jugador: otro compañero va al portador rival.
+        if input.second_press {
+            self.request_second_press(slot);
+        }
+
+        // Acciones del arquero (saques con mano/pie o salida).
+        if let Some(action) = input.keeper_action {
+            if self.keeper_action(team, controlled, action) {
+                self.pending_inputs[slot].clear_actions();
+                return;
+            }
+        }
+
         let owner = PlayerRef {
             team,
             player: controlled,
         };
+        // Pisar la pelota / control cerrado.
+        if input.closed_control {
+            self.step_on_ball(owner);
+        }
         if self.ball.owner == Some(owner) {
             let pos = self.teams[team].players[controlled].pos;
-            if input.shoot {
+            if input.fake {
+                self.fake_gesture(owner, input.move_dir);
+            } else if input.one_two {
+                self.one_two_pass(owner, input.move_dir);
+            } else if input.shoot {
                 let distance = pos.distance(self.attacking_goal(team));
-                let aim = input.move_dir.y.clamp(-1.0, 1.0);
-                self.shoot_aimed_kind(owner, distance, input.shot_power, aim, input.shot_kind);
+                if input.manual_aim {
+                    self.shoot_manual(
+                        owner,
+                        distance,
+                        input.shot_power,
+                        input.move_dir,
+                        input.shot_kind,
+                    );
+                } else {
+                    let aim = input.move_dir.y.clamp(-1.0, 1.0);
+                    self.shoot_aimed_kind(owner, distance, input.shot_power, aim, input.shot_kind);
+                }
             } else if input.through {
                 let aim = if input.move_dir.length_sq() > 0.01 {
                     Some(input.move_dir)
@@ -957,16 +1042,7 @@ impl MatchEngine {
                 };
                 self.through_pass_aimed(owner, aim);
             } else if input.pass {
-                let receiver = if input.move_dir.length_sq() > 0.01 {
-                    self.best_pass_option_towards(team, controlled, input.move_dir, true)
-                } else {
-                    self.best_pass_option(team, controlled, true)
-                };
-                if let Some(receiver) = receiver {
-                    let mate = &self.teams[team].players[receiver];
-                    let mate_pos = geometry::clamp_to_pitch(mate.pos + mate.vel * 0.35);
-                    self.pass_to(owner, mate_pos, Some(receiver), true);
-                }
+                self.human_pass(owner, input.move_dir, input.pass_kind, input.manual_aim);
             }
         } else if input.tackle {
             let direction = if input.move_dir.length_sq() > 0.01 {
@@ -997,7 +1073,12 @@ impl MatchEngine {
         }
         if input.skill {
             if self.ball.owner == Some(owner) {
-                self.knock_on(owner, input.move_dir);
+                let direction = if input.skill_dir.length_sq() > 0.01 {
+                    input.skill_dir
+                } else {
+                    input.move_dir
+                };
+                self.skill_move(owner, direction);
             } else {
                 self.teams[team].players[controlled].burst_timer = 0.35;
             }
@@ -1783,8 +1864,13 @@ impl MatchEngine {
                 p.dive_timer = (p.dive_timer - dt).max(0.0);
                 p.slide_timer = (p.slide_timer - dt).max(0.0);
                 p.decision_timer = (p.decision_timer - dt).max(0.0);
+                p.close_control_timer = (p.close_control_timer - dt).max(0.0);
             }
         }
+
+        // Estado de las acciones que duran varios pasos (pared, segundo
+        // jugador, liberación del arquero).
+        self.tick_action_state(dt);
 
         // El arquero no puede retener la pelota para siempre.
         self.update_keeper_hold(dt);
@@ -1864,6 +1950,9 @@ impl MatchEngine {
                     || (pressing && player.pos.distance(ball_pos) < 12.0);
             }
         }
+
+        // El segundo jugador pedido por el humano va a presionar al portador.
+        self.apply_second_press();
 
         // En una set piece, los rivales deben mantenerse a distancia.
         let set_piece_team = self.set_piece.as_ref().map(|piece| piece.team);
@@ -2420,6 +2509,12 @@ impl MatchEngine {
     /// Saque rápido del arquero: pase seguro a un compañero o despeje largo.
     fn keeper_distribute(&mut self, team: usize, keeper: usize) {
         self.keeper_hold[team] = 0.0;
+        // Variedad de saques con la mano (raso, al hueco, soltar al piso) según
+        // la presión y las opciones. Si no aplica, sigue el saque de siempre.
+        if self.keeper_hand_action(team, keeper) {
+            self.teams[team].players[keeper].action_cooldown = 0.6;
+            return;
+        }
         let owner = PlayerRef { team, player: keeper };
         let pos = self.teams[team].players[keeper].pos;
         let dir = self.teams[team].attacking_dir;
@@ -2451,6 +2546,11 @@ impl MatchEngine {
             (p.pos, p.action_cooldown, p.is_goalkeeper(), owner.team, owner.player)
         };
         if cooldown > 0.0 {
+            return;
+        }
+        // Acciones de PES de la IA (pared, centro raso/anticipado, filigrana,
+        // amague): cada una tiene su probabilidad y contexto.
+        if self.ai_action(owner, dt) {
             return;
         }
         let goal = self.attacking_goal(team);
@@ -4151,6 +4251,11 @@ impl MatchEngine {
                 if p.kick_timer > 0.0 {
                     continue;
                 }
+                // Un arquero que acaba de soltar la pelota no puede volver a
+                // tomarla con las manos hasta que otro jugador la toque.
+                if p.is_goalkeeper() && !self.keeper_can_claim(t) {
+                    continue;
+                }
                 let radius = if airborne {
                     p.control_radius() * 0.7
                 } else {
@@ -4219,12 +4324,16 @@ impl MatchEngine {
             // Primer toque: una pelota rápida puede rebotar.
             let speed = self.ball.speed();
             let control = self.teams[t].players[i].attributes.ball_control as f32;
+            // Control cerrado: se recibe amortiguando y sin rebote.
+            let close_control = self.close_control_receiving(t, i);
             let keep = (0.35 + control / 160.0).clamp(0.3, 0.9)
-                * if airborne { 0.75 } else { 1.0 };
+                * if airborne { 0.75 } else { 1.0 }
+                * if close_control { 1.5 } else { 1.0 };
             if speed > 17.0 || airborne {
                 if !self.rng.chance(keep) {
                     let away = self.ball.velocity.normalized_or(Vec2::X);
-                    self.ball.velocity = away * speed * 0.3
+                    let rebound = if close_control { speed * 0.12 } else { speed * 0.3 };
+                    self.ball.velocity = away * rebound
                         + Vec2::new(
                             self.rng.range_f32(-4.0, 4.0),
                             self.rng.range_f32(-4.0, 4.0),
@@ -4781,7 +4890,12 @@ impl MatchEngine {
         // queda siempre atrás de la jugada. Apura el paso cuando la jugada se
         // le escapa para no quedar descolgado.
         let gap = self.referee.distance(ball);
-        let speed: f32 = (6.5 + (gap - 10.0).max(0.0) * 0.4).clamp(6.5, 13.0);
+        // Si el balón se le escapa (un despeje, un contragolpe), el árbitro
+        // apura el paso: nunca debe quedar descolgado de la jugada.
+        let speed: f32 = (6.5
+            + (gap - 10.0).max(0.0) * 0.6
+            + self.ball.speed() * 0.4)
+            .clamp(6.5, 20.0);
         let focus = self.intercept_point(self.referee, speed);
         // Lejos de la jugada va derecho; cerca se abre en diagonal para tener
         // ángulo de visión (como un árbitro de verdad).
@@ -4801,10 +4915,11 @@ impl MatchEngine {
             self.referee = geometry::clamp_to_pitch(self.referee + step);
             self.referee_facing = delta.normalized_or(self.referee_facing);
         }
-        // Nunca encima del balón.
-        if self.referee.distance(ball) < 2.5 {
+        // Nunca encima del balón: el margen cubre el movimiento del balón en el
+        // resto del paso (puede venir a 30 m/s hacia el árbitro).
+        if self.referee.distance(ball) < 3.2 {
             let away = (self.referee - ball).normalized_or(Vec2::Y);
-            self.referee = geometry::clamp_to_pitch(ball + away * 2.5);
+            self.referee = geometry::clamp_to_pitch(ball + away * 3.2);
         }
     }
 

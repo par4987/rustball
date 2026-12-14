@@ -13,6 +13,40 @@ pub enum ShotKind {
     Chip,
 }
 
+/// Tipo de pase elegido con el modificador de control (stick derecho /
+/// gatillo). `Auto` es el pase contextual de siempre.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum PassKind {
+    #[default]
+    Auto,
+    /// Pase raso al pie.
+    Ground,
+    /// Pase bombeado medido: cae donde está el compañero.
+    Lofted,
+    /// Pase conducido: raso y fuerte, para abrir la línea.
+    Driven,
+    /// Centro raso desde la banda.
+    CrossLow,
+    /// Centro anticipado: llega al espacio antes que el defensor.
+    CrossEarly,
+}
+
+/// Acción del arquero cuando tiene el balón en las manos (o salida al campo
+/// cuando no lo tiene).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KeeperAction {
+    /// Saque largo de volea.
+    Punt,
+    /// Saque raso con la mano al compañero cercano.
+    ThrowShort,
+    /// Saque al hueco: mano fuerte al espacio del que arranca.
+    ThrowThrough,
+    /// Suelta el balón al piso para seguir jugando con el pie.
+    Roll,
+    /// Salida del arquero a cortar el balón.
+    Rush,
+}
+
 /// Estado de los controles en un instante.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct PlayerInput {
@@ -35,6 +69,27 @@ pub struct PlayerInput {
     pub switch: bool,
     /// Toque de gambeta / explosión (se consume una vez).
     pub skill: bool,
+    /// Dirección del stick derecho para las filigranas (si es cero se usa la
+    /// dirección de movimiento).
+    pub skill_dir: Vec2,
+    /// Pared (uno-dos): el compañero devuelve automáticamente.
+    pub one_two: bool,
+    /// Amague de tiro/pase: frena el gesto y permite cambiar de dirección.
+    pub fake: bool,
+    /// Supercancelación: corta la animación en curso.
+    pub super_cancel: bool,
+    /// Pide que otro compañero presione al rival.
+    pub second_press: bool,
+    /// Apuntado manual: el pase/tiro va en la dirección de movimiento.
+    pub manual_aim: bool,
+    /// Control cerrado / pisar la pelota.
+    pub closed_control: bool,
+    /// Freno en seco.
+    pub stop: bool,
+    /// Variante de pase elegida con el modificador.
+    pub pass_kind: PassKind,
+    /// Acción de arquero pedida (si corresponde).
+    pub keeper_action: Option<KeeperAction>,
 }
 
 impl Default for PlayerInput {
@@ -50,6 +105,16 @@ impl Default for PlayerInput {
             tackle: false,
             switch: false,
             skill: false,
+            skill_dir: Vec2::ZERO,
+            one_two: false,
+            fake: false,
+            super_cancel: false,
+            second_press: false,
+            manual_aim: false,
+            closed_control: false,
+            stop: false,
+            pass_kind: PassKind::Auto,
+            keeper_action: None,
         }
     }
 }
@@ -74,6 +139,16 @@ impl PlayerInput {
         self.tackle = false;
         self.switch = false;
         self.skill = false;
+        self.skill_dir = Vec2::ZERO;
+        self.one_two = false;
+        self.fake = false;
+        self.super_cancel = false;
+        self.second_press = false;
+        self.manual_aim = false;
+        self.closed_control = false;
+        self.stop = false;
+        self.pass_kind = PassKind::Auto;
+        self.keeper_action = None;
         self.shot_kind = ShotKind::Normal;
     }
 
@@ -87,6 +162,22 @@ impl PlayerInput {
         self.tackle |= other.tackle;
         self.switch |= other.switch;
         self.skill |= other.skill;
+        self.one_two |= other.one_two;
+        self.fake |= other.fake;
+        self.super_cancel |= other.super_cancel;
+        self.second_press |= other.second_press;
+        self.manual_aim |= other.manual_aim;
+        self.closed_control |= other.closed_control;
+        self.stop |= other.stop;
+        if other.skill_dir.length_sq() > 0.01 {
+            self.skill_dir = other.skill_dir;
+        }
+        if other.pass_kind != PassKind::Auto {
+            self.pass_kind = other.pass_kind;
+        }
+        if other.keeper_action.is_some() {
+            self.keeper_action = other.keeper_action;
+        }
         if other.shoot {
             self.shot_power = other.shot_power.clamp(0.0, 1.0);
             self.shot_kind = other.shot_kind;
@@ -145,5 +236,39 @@ mod tests {
         assert_eq!(pending.shot_kind, ShotKind::Chip);
         pending.clear_actions();
         assert_eq!(pending.shot_kind, ShotKind::Normal);
+    }
+
+    #[test]
+    fn pes_modifiers_accumulate_and_clear() {
+        let mut pending = PlayerInput::default();
+        pending.merge(PlayerInput {
+            one_two: true,
+            skill_dir: Vec2::new(0.0, 1.0),
+            pass_kind: PassKind::CrossEarly,
+            ..Default::default()
+        });
+        pending.merge(PlayerInput {
+            fake: true,
+            super_cancel: true,
+            second_press: true,
+            manual_aim: true,
+            closed_control: true,
+            stop: true,
+            keeper_action: Some(KeeperAction::Punt),
+            ..Default::default()
+        });
+        // Un merge sin modificadores no pisa los ya acumulados.
+        pending.merge(PlayerInput::default());
+        assert!(pending.one_two && pending.fake && pending.super_cancel);
+        assert!(pending.second_press && pending.manual_aim);
+        assert!(pending.closed_control && pending.stop);
+        assert_eq!(pending.skill_dir, Vec2::new(0.0, 1.0));
+        assert_eq!(pending.pass_kind, PassKind::CrossEarly);
+        assert_eq!(pending.keeper_action, Some(KeeperAction::Punt));
+        pending.clear_actions();
+        assert!(!pending.one_two && !pending.fake && !pending.super_cancel);
+        assert_eq!(pending.skill_dir, Vec2::ZERO);
+        assert_eq!(pending.pass_kind, PassKind::Auto);
+        assert_eq!(pending.keeper_action, None);
     }
 }

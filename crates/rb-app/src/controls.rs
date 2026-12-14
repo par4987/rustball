@@ -1,9 +1,25 @@
 //! Perfiles de control del partido: mapeo de teclado y gamepad.
 //!
-//! El perfil activo se cambia con `P` (teclado) o `Back` (gamepad, en pausa) y
-//! se muestra en el HUD y en el menú de pausa. El perfil se aplica al jugador 1
-//! de teclado y a los dos gamepads; el teclado del jugador 2 (bloque numérico)
-//! conserva su mapeo fijo.
+//! El perfil activo se cambia con `P` (teclado) o `Back` (gamepad, en pausa o
+//! durante el partido) y se muestra en el HUD y en el menú de pausa. El perfil
+//! se aplica al jugador 1 de teclado y a los dos gamepads; el teclado del
+//! jugador 2 usa el bloque numérico (`Num0` pasar, `Num1` rematar, `Num2`
+//! hueco, `Num3` quitar, `Num4` sprint, `Num5` cambiar, `Num6` gambeta, `Num7`
+//! pared, `Num8` amague, `Num9` freno, doble `Num0` centro raso) y con el
+//! arquero con balón `Num0`/`Num2`/`Num1`/`Num4` saca con la mano, al hueco,
+//! volea o suelta.
+//!
+//! El mapeo se arma en capas:
+//!
+//! 1. [`ControlProfile::key_actions`] / [`ControlProfile::pad_binding`]: la
+//!    acción base de cada tecla o botón, según el contexto (ataque, defensa o
+//!    arquero).
+//! 2. [`ControlProfile::key_combo_actions`] / [`ControlProfile::pad_action_set`]:
+//!    modificadores mantenidos (combinaciones) que eligen variantes de pase,
+//!    amagues, supercancelación, control cerrado, etc.
+//! 3. [`ControlProfile::pad_stick_actions`]: stick derecho (filigranas y cambio
+//!    dirigido).
+//! 4. [`TapTracker`]: doble toque (centro raso).
 //!
 //! # Perfil `Clásico` (el mapeo histórico)
 //!
@@ -12,61 +28,145 @@
 //! - `J` remate (mantener para cargar); `Shift+J` tiro raso, `Ctrl+J` tiro
 //!   bombeado.
 //! - `I` gambeta, `K` quitar, `Tab` cambiar de jugador.
+//! - `Q` modificador de pase: `Q+Espacio` pared, `Q+L` pase bombeado,
+//!   `Q+K` segundo jugador.
+//! - `Shift+Espacio` pase conducido, `Ctrl+Espacio` pase raso, doble `Espacio`
+//!   centro raso, `Ctrl+L` centro anticipado.
+//! - `Ctrl` apuntado manual con pase/tiro; `Ctrl+flechas` control cerrado;
+//!   `Ctrl` solo freno en seco; `E+Shift` supercancelación.
+//! - `T/F/G/H` stick derecho: filigrana (ataque) o cambio dirigido (defensa).
+//! - Arquero con balón: `Espacio` mano, `L` al hueco, `J` volea, `Shift` suelta;
+//!   sin balón `L` sale a cortar.
 //!
 //! Gamepad (XInput):
 //! - Stick izquierdo mover, `RT` sprint.
 //! - `A` pase, `B` remate (mantener), `X` quitar, `Y` filtrado, `LB` cambiar.
+//! - Combinaciones: `LB+A` pared, `LB+Y` bombeado, `LB+B` centro anticipado,
+//!   `RT+A` conducido, `LT+A` raso (y apuntado manual), `LT+B` amague,
+//!   `LT+X` segundo jugador, `RB+RT` supercancelación, `LT` freno o control
+//!   cerrado según el stick, doble `A` centro raso, stick derecho filigrana o
+//!   cambio dirigido.
+//! - Arquero con balón: `A` mano, `Y` al hueco, `B` volea, `RB` suelta; sin
+//!   balón `Y` sale a cortar.
 //!
-//! # Perfil `PES` (inspirado en PES 2017)
+//! # Perfil `PES` (esquema Tipo 1 de PES 2018 en PC)
 //!
-//! Conserva pase, remate, sprint y cambio, y acerca gambeta, pase bombeado,
-//! tiro raso y quite a los botones que usa PES:
+//! Teclado fiel al esquema **Tipo 1** por defecto de PES 2018 en PC:
 //!
-//! Teclado:
-//! - WASD mover, `Shift` sprint, `Espacio` pase raso, `L` pase filtrado.
-//! - `J` remate (mantener) **y** quitar: igual que el cuadrado de PES, que
-//!   remata cuando tenés la pelota y barre cuando la tiene el rival.
-//! - `B` tiro bombeado (mantener con `J`), `V` tiro raso (mantener con `J`).
-//! - `Q` gambeta, `Tab` cambiar de jugador.
+//! | Función PES | Tecla | Acción en Rustball |
+//! |---|---|---|
+//! | Mover | flechas | `move_dir` |
+//! | A (cruz) | `S` | `pass` con pelota / `tackle` sin ella |
+//! | B (círculo) | `A` | `pass` con pelota / `tackle` sin ella |
+//! | X (cuadrado) | `D` | `shoot` con carga / `second_press` defendiendo |
+//! | Y (triángulo) | `W` | `through` / `keeper Rush` si el arquero sale |
+//! | LB (L1) | `Q` | `switch` defendiendo; modificador atacando |
+//! | RB (R1) | `E` | `sprint`; con `Shift` supercancelación |
+//! | LT (L2) | `Ctrl` | apuntado manual / pase raso / amague |
+//! | RT (R2) | `Shift` | modificador de tiro, freno y control cerrado |
+//! | Stick derecho | `T/G/F/H` (arriba/abajo/izq/der) | `skill` atacando / `switch` defendiendo |
+//! | Tácticas | `Z/X/C/V` | `Z`/`X`/`V` sin acción; `C` es cámara |
 //!
-//! Gamepad (XInput):
-//! - Stick izquierdo mover, `RB` sprint (R1 en PES).
-//! - `A` pase, `Y` pase filtrado, `X` remate (mantener) y quite.
-//! - `B` tiro bombeado (mantener con `X`), `LT` tiro raso (mantener con `X`).
-//! - `RT` gambeta (R2 en PES), `LB` cambiar de jugador.
+//! Combinaciones:
+//! - `Q+S` pared (uno-dos), `Q+W` pase bombeado medido, `Q+A` centro
+//!   anticipado, doble `A` centro raso.
+//! - `Shift+S` pase conducido, `Ctrl+S` pase raso + apuntado manual.
+//! - `Shift+D` tiro colocado ([`ShotKind::Low`]), `Q+D` vaselina
+//!   ([`ShotKind::Chip`]); si se mantienen `Q` y `Shift` gana la vaselina.
+//! - `Ctrl` con pase o tiro: apuntado manual. `Shift+flechas`: control
+//!   cerrado; `Shift` solo: freno en seco. `E+Shift`: supercancelación.
+//! - `D` sin pelota: pedir presión al segundo jugador.
+//! - Arquero con balón: `S` saque con la mano, `W` al hueco, `D` volea larga,
+//!   `E` suelta el balón; sin balón `W` sale a cortar.
+//!
+//! Gamepad: mismo esquema (A pase, B centro, X remate, Y hueco, `LB`
+//! modificador, `RB` sprint, `LT` apuntado manual, `RT` tiro/freno/control
+//! cerrado, stick derecho filigrana o cambio dirigido).
 
 use std::collections::HashSet;
 
 use rb_render::{GamepadButtons, GamepadState, Key};
-use rb_sim::ShotKind;
+use rb_sim::{KeeperAction, PassKind, ShotKind};
 
 /// Umbral a partir del cual un gatillo cuenta como apretado.
 pub const TRIGGER_THRESHOLD: f32 = 0.5;
 
+/// Zona muerta de los sticks para leer direcciones.
+pub const STICK_DEADZONE: f32 = 0.35;
+
+/// Ventana máxima entre dos toques para contar un doble toque, en segundos.
+pub const DOUBLE_TAP_WINDOW: f32 = 0.30;
+
 /// Acción discreta del partido.
+///
+/// Incluye las acciones base (pase, tiro, quite…) y las variantes que se arman
+/// con combinaciones. Un [`ActionSet`] puede contener varias a la vez: el motor
+/// resuelve el contexto (con balón, sin balón, arquero).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ControlAction {
+    // --- Base ---
     Pass,
     Through,
     Shoot,
     Tackle,
     Switch,
     Skill,
+    // --- Modificadores de PES ---
+    OneTwo,
+    Fake,
+    SuperCancel,
+    SecondPress,
+    ManualAim,
+    ClosedControl,
+    Stop,
+    // --- Variantes de pase ---
+    PassGround,
+    PassLofted,
+    PassDriven,
+    CrossLow,
+    CrossEarly,
+    // --- Arquero ---
+    KeeperPunt,
+    KeeperThrowShort,
+    KeeperThrowThrough,
+    KeeperRoll,
+    KeeperRush,
 }
 
 impl ControlAction {
-    /// Todas las acciones, para recorrer mapeos.
-    pub const ALL: [ControlAction; 6] = [
+    /// Todas las acciones, para recorrer mapeos y tests.
+    #[allow(dead_code)] // se usa desde los tests y documenta el mapeo completo.
+    pub const ALL: [ControlAction; 23] = [
         ControlAction::Pass,
         ControlAction::Through,
         ControlAction::Shoot,
         ControlAction::Tackle,
         ControlAction::Switch,
         ControlAction::Skill,
+        ControlAction::OneTwo,
+        ControlAction::Fake,
+        ControlAction::SuperCancel,
+        ControlAction::SecondPress,
+        ControlAction::ManualAim,
+        ControlAction::ClosedControl,
+        ControlAction::Stop,
+        ControlAction::PassGround,
+        ControlAction::PassLofted,
+        ControlAction::PassDriven,
+        ControlAction::CrossLow,
+        ControlAction::CrossEarly,
+        ControlAction::KeeperPunt,
+        ControlAction::KeeperThrowShort,
+        ControlAction::KeeperThrowThrough,
+        ControlAction::KeeperRoll,
+        ControlAction::KeeperRush,
     ];
 }
 
-/// Conjunto de acciones disparadas por una tecla o un botón.
+/// Conjunto de acciones disparadas por una tecla, un botón o una combinación.
+///
+/// Además de los flags lleva la variante de pase, la dirección del stick
+/// derecho (`dir`) y la acción de arquero pedida.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct ActionSet {
     pub pass: bool,
@@ -75,6 +175,19 @@ pub struct ActionSet {
     pub tackle: bool,
     pub switch: bool,
     pub skill: bool,
+    pub one_two: bool,
+    pub fake: bool,
+    pub super_cancel: bool,
+    pub second_press: bool,
+    pub manual_aim: bool,
+    pub closed_control: bool,
+    pub stop: bool,
+    /// Variante de pase pedida con los modificadores.
+    pub pass_kind: PassKind,
+    /// Acción del arquero pedida.
+    pub keeper: Option<KeeperAction>,
+    /// Dirección del stick derecho para la filigrana o el cambio dirigido.
+    pub dir: MoveAxes,
 }
 
 impl ActionSet {
@@ -86,8 +199,19 @@ impl ActionSet {
         tackle: false,
         switch: false,
         skill: false,
+        one_two: false,
+        fake: false,
+        super_cancel: false,
+        second_press: false,
+        manual_aim: false,
+        closed_control: false,
+        stop: false,
+        pass_kind: PassKind::Auto,
+        keeper: None,
+        dir: MoveAxes { x: 0, y: 0 },
     };
 
+    /// Suma una acción al conjunto.
     pub fn set(&mut self, action: ControlAction) {
         match action {
             ControlAction::Pass => self.pass = true,
@@ -96,9 +220,43 @@ impl ActionSet {
             ControlAction::Tackle => self.tackle = true,
             ControlAction::Switch => self.switch = true,
             ControlAction::Skill => self.skill = true,
+            ControlAction::OneTwo => self.one_two = true,
+            ControlAction::Fake => self.fake = true,
+            ControlAction::SuperCancel => self.super_cancel = true,
+            ControlAction::SecondPress => self.second_press = true,
+            ControlAction::ManualAim => self.manual_aim = true,
+            ControlAction::ClosedControl => self.closed_control = true,
+            ControlAction::Stop => self.stop = true,
+            ControlAction::PassGround => {
+                self.pass = true;
+                self.pass_kind = PassKind::Ground;
+            }
+            ControlAction::PassLofted => {
+                self.pass = true;
+                self.pass_kind = PassKind::Lofted;
+            }
+            ControlAction::PassDriven => {
+                self.pass = true;
+                self.pass_kind = PassKind::Driven;
+            }
+            ControlAction::CrossLow => {
+                self.pass = true;
+                self.pass_kind = PassKind::CrossLow;
+            }
+            ControlAction::CrossEarly => {
+                self.pass = true;
+                self.pass_kind = PassKind::CrossEarly;
+            }
+            ControlAction::KeeperPunt => self.keeper = Some(KeeperAction::Punt),
+            ControlAction::KeeperThrowShort => self.keeper = Some(KeeperAction::ThrowShort),
+            ControlAction::KeeperThrowThrough => self.keeper = Some(KeeperAction::ThrowThrough),
+            ControlAction::KeeperRoll => self.keeper = Some(KeeperAction::Roll),
+            ControlAction::KeeperRush => self.keeper = Some(KeeperAction::Rush),
         }
     }
 
+    /// Si el conjunto dispara la acción.
+    #[allow(dead_code)] // API simétrica de `set`, usada en tests.
     pub fn contains(self, action: ControlAction) -> bool {
         match action {
             ControlAction::Pass => self.pass,
@@ -107,6 +265,49 @@ impl ActionSet {
             ControlAction::Tackle => self.tackle,
             ControlAction::Switch => self.switch,
             ControlAction::Skill => self.skill,
+            ControlAction::OneTwo => self.one_two,
+            ControlAction::Fake => self.fake,
+            ControlAction::SuperCancel => self.super_cancel,
+            ControlAction::SecondPress => self.second_press,
+            ControlAction::ManualAim => self.manual_aim,
+            ControlAction::ClosedControl => self.closed_control,
+            ControlAction::Stop => self.stop,
+            ControlAction::PassGround => self.pass && self.pass_kind == PassKind::Ground,
+            ControlAction::PassLofted => self.pass && self.pass_kind == PassKind::Lofted,
+            ControlAction::PassDriven => self.pass && self.pass_kind == PassKind::Driven,
+            ControlAction::CrossLow => self.pass && self.pass_kind == PassKind::CrossLow,
+            ControlAction::CrossEarly => self.pass && self.pass_kind == PassKind::CrossEarly,
+            ControlAction::KeeperPunt => self.keeper == Some(KeeperAction::Punt),
+            ControlAction::KeeperThrowShort => self.keeper == Some(KeeperAction::ThrowShort),
+            ControlAction::KeeperThrowThrough => self.keeper == Some(KeeperAction::ThrowThrough),
+            ControlAction::KeeperRoll => self.keeper == Some(KeeperAction::Roll),
+            ControlAction::KeeperRush => self.keeper == Some(KeeperAction::Rush),
+        }
+    }
+
+    /// Combina otro conjunto (por ejemplo la acción base con la del stick).
+    pub fn merge(&mut self, other: ActionSet) {
+        self.pass |= other.pass;
+        self.through |= other.through;
+        self.shoot |= other.shoot;
+        self.tackle |= other.tackle;
+        self.switch |= other.switch;
+        self.skill |= other.skill;
+        self.one_two |= other.one_two;
+        self.fake |= other.fake;
+        self.super_cancel |= other.super_cancel;
+        self.second_press |= other.second_press;
+        self.manual_aim |= other.manual_aim;
+        self.closed_control |= other.closed_control;
+        self.stop |= other.stop;
+        if other.pass_kind != PassKind::Auto {
+            self.pass_kind = other.pass_kind;
+        }
+        if other.keeper.is_some() {
+            self.keeper = other.keeper;
+        }
+        if other.dir != MoveAxes::default() {
+            self.dir = other.dir;
         }
     }
 
@@ -115,8 +316,140 @@ impl ActionSet {
     }
 }
 
-/// Botón lógico del gamepad, incluidos los gatillos analógicos.
+/// Contexto del jugador controlado para las teclas que PES usa distinto en
+/// ataque, defensa o con el arquero.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KeyContext {
+    /// El equipo humano tiene la pelota.
+    Attacking,
+    /// El equipo humano no tiene la pelota.
+    Defending,
+    /// El jugador controlado es el arquero y tiene el balón en las manos.
+    Keeper,
+    /// El jugador controlado es el arquero sin balón: puede salir a cortar.
+    KeeperRush,
+}
+
+impl KeyContext {
+    /// Contexto según si el equipo humano tiene la pelota.
+    pub fn from_possession(human_has_ball: bool) -> KeyContext {
+        if human_has_ball {
+            KeyContext::Attacking
+        } else {
+            KeyContext::Defending
+        }
+    }
+
+    /// Contexto completo: posesión, si el controlado es arquero y si ese
+    /// arquero tiene el balón.
+    pub fn from_match(
+        human_has_ball: bool,
+        controlled_is_keeper: bool,
+        keeper_has_ball: bool,
+    ) -> KeyContext {
+        if controlled_is_keeper {
+            if keeper_has_ball {
+                KeyContext::Keeper
+            } else {
+                KeyContext::KeeperRush
+            }
+        } else {
+            KeyContext::from_possession(human_has_ball)
+        }
+    }
+}
+
+/// Ejes de movimiento o de stick: `x` a la derecha, `y` hacia arriba, en
+/// `-1..=1`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct MoveAxes {
+    pub x: i8,
+    pub y: i8,
+}
+
+impl MoveAxes {
+    fn from_dirs(right: bool, left: bool, up: bool, down: bool) -> MoveAxes {
+        MoveAxes {
+            x: right as i8 - left as i8,
+            y: up as i8 - down as i8,
+        }
+    }
+
+    /// Dirección de un stick analógico, con zona muerta.
+    pub fn from_stick(x: f32, y: f32) -> MoveAxes {
+        let axis = |value: f32| {
+            if value > STICK_DEADZONE {
+                1
+            } else if value < -STICK_DEADZONE {
+                -1
+            } else {
+                0
+            }
+        };
+        MoveAxes {
+            x: axis(x),
+            y: axis(y),
+        }
+    }
+
+    pub fn is_zero(self) -> bool {
+        self.x == 0 && self.y == 0
+    }
+}
+
+/// Teclas del esquema Tipo 1 de PES 2018 en PC.
+///
+/// Se agrupan acá para que el mapeo y los tests hablen en términos de PES
+/// (`A`, `B`, `X`, `Y`, `LB`…) y no de letras sueltas.
+#[allow(dead_code)] // algunas constantes documentan el esquema aunque no se usen.
+pub mod pes {
+    use rb_render::Key;
+
+    // Cruceta: mover.
+    pub const MOVE_UP: Key = Key::Up;
+    pub const MOVE_DOWN: Key = Key::Down;
+    pub const MOVE_LEFT: Key = Key::Left;
+    pub const MOVE_RIGHT: Key = Key::Right;
+
+    // Botones frontales: S=A, A=B, D=X, W=Y.
+    pub const BUTTON_A: Key = Key::S;
+    pub const BUTTON_B: Key = Key::A;
+    pub const BUTTON_X: Key = Key::D;
+    pub const BUTTON_Y: Key = Key::W;
+
+    // Hombros y gatillos: LB=Q, RB=E, LT=Ctrl, RT=Shift.
+    pub const LB: Key = Key::Q;
+    pub const RB: Key = Key::E;
+    pub const LT: Key = Key::Ctrl;
+    pub const RT: Key = Key::Shift;
+
+    // Stick derecho: T arriba, G abajo, F izquierda, H derecha.
+    pub const RS_UP: Key = Key::T;
+    pub const RS_DOWN: Key = Key::G;
+    pub const RS_LEFT: Key = Key::F;
+    pub const RS_RIGHT: Key = Key::H;
+
+    // Tácticas.
+    pub const TACTICS_1: Key = Key::Z;
+    pub const TACTICS_2: Key = Key::X;
+    pub const TACTICS_3: Key = Key::C;
+    pub const TACTICS_4: Key = Key::V;
+}
+
+/// Dirección del stick derecho según la tecla (`T/G/F/H`), si es una de ellas.
+pub fn right_stick_from_key(key: Key) -> Option<MoveAxes> {
+    match key {
+        pes::RS_UP => Some(MoveAxes { x: 0, y: 1 }),
+        pes::RS_DOWN => Some(MoveAxes { x: 0, y: -1 }),
+        pes::RS_LEFT => Some(MoveAxes { x: -1, y: 0 }),
+        pes::RS_RIGHT => Some(MoveAxes { x: 1, y: 0 }),
+        _ => None,
+    }
+}
+
+/// Botón lógico del gamepad, incluidos los gatillos analógicos.
+#[allow(dead_code)] // el set completo documenta el mapeo aunque no todos se usen.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum PadButton {
     A,
     B,
@@ -126,6 +459,37 @@ pub enum PadButton {
     RightShoulder,
     LeftTrigger,
     RightTrigger,
+    DpadUp,
+    DpadDown,
+    DpadLeft,
+    DpadRight,
+    LeftThumb,
+    RightThumb,
+    Start,
+    Back,
+}
+
+impl PadButton {
+    /// Todos los botones lógicos.
+    #[allow(dead_code)] // se usa desde los tests y documenta el mapeo completo.
+    pub const ALL: [PadButton; 16] = [
+        PadButton::A,
+        PadButton::B,
+        PadButton::X,
+        PadButton::Y,
+        PadButton::LeftShoulder,
+        PadButton::RightShoulder,
+        PadButton::LeftTrigger,
+        PadButton::RightTrigger,
+        PadButton::DpadUp,
+        PadButton::DpadDown,
+        PadButton::DpadLeft,
+        PadButton::DpadRight,
+        PadButton::LeftThumb,
+        PadButton::RightThumb,
+        PadButton::Start,
+        PadButton::Back,
+    ];
 }
 
 /// Estado del gamepad que consume el mapeo.
@@ -134,6 +498,8 @@ pub struct PadState {
     pub buttons: GamepadButtons,
     pub left_trigger: f32,
     pub right_trigger: f32,
+    pub left_stick: (f32, f32),
+    pub right_stick: (f32, f32),
 }
 
 impl PadState {
@@ -142,6 +508,8 @@ impl PadState {
         buttons: GamepadButtons::NONE,
         left_trigger: 0.0,
         right_trigger: 0.0,
+        left_stick: (0.0, 0.0),
+        right_stick: (0.0, 0.0),
     };
 
     pub fn from_gamepad(pad: &GamepadState) -> PadState {
@@ -149,6 +517,8 @@ impl PadState {
             buttons: pad.buttons,
             left_trigger: pad.left_trigger,
             right_trigger: pad.right_trigger,
+            left_stick: pad.left_stick,
+            right_stick: pad.right_stick,
         }
     }
 
@@ -163,7 +533,25 @@ impl PadState {
             PadButton::RightShoulder => self.buttons.right_shoulder,
             PadButton::LeftTrigger => self.left_trigger > TRIGGER_THRESHOLD,
             PadButton::RightTrigger => self.right_trigger > TRIGGER_THRESHOLD,
+            PadButton::DpadUp => self.buttons.dpad_up,
+            PadButton::DpadDown => self.buttons.dpad_down,
+            PadButton::DpadLeft => self.buttons.dpad_left,
+            PadButton::DpadRight => self.buttons.dpad_right,
+            PadButton::LeftThumb => self.buttons.left_thumb,
+            PadButton::RightThumb => self.buttons.right_thumb,
+            PadButton::Start => self.buttons.start,
+            PadButton::Back => self.buttons.back,
         }
+    }
+
+    /// Dirección del stick izquierdo con zona muerta.
+    pub fn left_dir(self) -> MoveAxes {
+        MoveAxes::from_stick(self.left_stick.0, self.left_stick.1)
+    }
+
+    /// Dirección del stick derecho con zona muerta.
+    pub fn right_dir(self) -> MoveAxes {
+        MoveAxes::from_stick(self.right_stick.0, self.right_stick.1)
     }
 }
 
@@ -173,9 +561,25 @@ pub enum ControlProfile {
     /// Mapeo histórico de Rustball.
     #[default]
     Classic,
-    /// Mapeo inspirado en PES 2017.
+    /// Esquema Tipo 1 de PES 2018 en PC.
     Pes,
 }
+
+/// Ayuda del HUD por perfil: resumen de acciones de ataque, defensa y arquero.
+const CLASSIC_HELP: &[&str] = &[
+    "Clásico · WASD/flechas mover · Shift sprint · Espacio pasar · L hueco · J rematar · K quitar · I/T-F-G-H gambeta · Tab cambiar",
+    "Pase: Q+Espacio pared · Shift+Espacio conducido · Ctrl+Espacio raso+apuntado · doble Espacio centro raso · Q+L bombeado · Ctrl+L centro anticipado",
+    "Tiro: Shift+J raso · Ctrl+J bombeado · amague Espacio+J · Ctrl apuntado manual · Ctrl+flechas control cerrado · Ctrl solo freno · E+Shift supercancel",
+    "Defensa: Q+K segundo jugador · T/F/G/H cambio dirigido · Arquero: Espacio mano · L hueco · J volea · Shift suelta · L salida",
+];
+
+/// Ayuda del HUD por perfil: resumen de acciones de ataque, defensa y arquero.
+const PES_HELP: &[&str] = &[
+    "PES · flechas mover · E sprint · S pasar/presionar · A centro/barrida · W hueco · D rematar · Q cambiar · T/F/G/H stick",
+    "Pase: Q+S pared · Q+W bombeado · Q+A centro anticipado · Shift+S conducido · Ctrl+S raso+apuntado · doble A centro raso",
+    "Tiro: Shift+D colocado · Q+D vaselina · amague S+D · Ctrl apuntado manual · Shift+flechas control cerrado · Shift solo freno · E+Shift supercancel",
+    "Defensa: D segundo jugador · T/F/G/H cambio dirigido · Arquero: S mano · W hueco · D volea · E suelta · W salida",
+];
 
 impl ControlProfile {
     /// Nombre corto para mostrar en pantalla.
@@ -194,43 +598,355 @@ impl ControlProfile {
         }
     }
 
-    /// Acciones que dispara una tecla del jugador 1 en el partido.
-    pub fn key_actions(self, key: Key) -> ActionSet {
+    /// Líneas de ayuda del perfil (HUD y pausa).
+    pub fn help_lines(self) -> &'static [&'static str] {
+        match self {
+            ControlProfile::Classic => CLASSIC_HELP,
+            ControlProfile::Pes => PES_HELP,
+        }
+    }
+
+    /// Ejes de movimiento de teclado para la ranura `slot`.
+    ///
+    /// En el perfil PES las flechas son del jugador 1; si hay dos jugadores de
+    /// teclado, el jugador 2 usa `IJKL` para no compartir el movimiento. En el
+    /// perfil Clásico se conserva el reparto histórico (P1 WASD, P2 flechas; un
+    /// solo jugador puede usar ambas).
+    pub fn key_move(self, pressed: &HashSet<Key>, slot: usize, two_player: bool) -> MoveAxes {
+        let has = |key: Key| pressed.contains(&key);
+        match self {
+            ControlProfile::Classic => match slot {
+                0 => MoveAxes::from_dirs(
+                    has(Key::D) || (!two_player && has(Key::Right)),
+                    has(Key::A) || (!two_player && has(Key::Left)),
+                    has(Key::W) || (!two_player && has(Key::Up)),
+                    has(Key::S) || (!two_player && has(Key::Down)),
+                ),
+                _ => MoveAxes::from_dirs(
+                    has(Key::Right),
+                    has(Key::Left),
+                    has(Key::Up),
+                    has(Key::Down),
+                ),
+            },
+            ControlProfile::Pes => match slot {
+                0 => MoveAxes::from_dirs(
+                    has(pes::MOVE_RIGHT),
+                    has(pes::MOVE_LEFT),
+                    has(pes::MOVE_UP),
+                    has(pes::MOVE_DOWN),
+                ),
+                _ => MoveAxes::from_dirs(
+                    has(Key::L),
+                    has(Key::J),
+                    has(Key::I),
+                    has(Key::K),
+                ),
+            },
+        }
+    }
+
+    /// Si alguna tecla apretada acelera al jugador de teclado.
+    ///
+    /// Clásico: `Shift`. PES: `RB` (`E`), porque `Shift` es `RT`.
+    pub fn key_sprint(self, pressed: &HashSet<Key>) -> bool {
+        match self {
+            ControlProfile::Classic => pressed.contains(&Key::Shift),
+            ControlProfile::Pes => pressed.contains(&pes::RB),
+        }
+    }
+
+    /// Teclas de movimiento del perfil (las flechas en PES; WASD y flechas en
+    /// Clásico).
+    fn is_move_key(self, key: Key) -> bool {
+        match self {
+            ControlProfile::Classic => matches!(
+                key,
+                Key::W | Key::A | Key::S | Key::D | Key::Up | Key::Down | Key::Left | Key::Right
+            ),
+            ControlProfile::Pes => matches!(
+                key,
+                Key::Up | Key::Down | Key::Left | Key::Right
+            ),
+        }
+    }
+
+    fn key_move_held(self, held: &HashSet<Key>) -> bool {
+        match self {
+            ControlProfile::Classic => [
+                Key::W,
+                Key::A,
+                Key::S,
+                Key::D,
+                Key::Up,
+                Key::Down,
+                Key::Left,
+                Key::Right,
+            ]
+            .iter()
+            .any(|key| held.contains(key)),
+            ControlProfile::Pes => [Key::Up, Key::Down, Key::Left, Key::Right]
+                .iter()
+                .any(|key| held.contains(key)),
+        }
+    }
+
+    /// Acciones base que dispara una tecla en el partido.
+    ///
+    /// `context` resuelve las teclas que cambian según el equipo tenga o no la
+    /// pelota, y las acciones del arquero cuando el controlado lo es.
+    pub fn key_actions(self, key: Key, context: KeyContext) -> ActionSet {
         let mut actions = ActionSet::NONE;
         match self {
-            ControlProfile::Classic => match key {
-                Key::Space => actions.set(ControlAction::Pass),
-                Key::L => actions.set(ControlAction::Through),
-                Key::J => actions.set(ControlAction::Shoot),
-                Key::K => actions.set(ControlAction::Tackle),
-                Key::I => actions.set(ControlAction::Skill),
-                Key::Tab => actions.set(ControlAction::Switch),
-                _ => {}
-            },
-            ControlProfile::Pes => match key {
-                Key::Space => actions.set(ControlAction::Pass),
-                Key::L => actions.set(ControlAction::Through),
-                // Cuadrado de PES: remate con pelota, barrida sin ella.
-                Key::J => {
-                    actions.set(ControlAction::Shoot);
-                    actions.set(ControlAction::Tackle);
+            ControlProfile::Classic => match context {
+                KeyContext::Keeper => match key {
+                    Key::Space => actions.set(ControlAction::KeeperThrowShort),
+                    Key::L => actions.set(ControlAction::KeeperThrowThrough),
+                    Key::J => actions.set(ControlAction::KeeperPunt),
+                    Key::Shift => actions.set(ControlAction::KeeperRoll),
+                    _ => {}
+                },
+                _ => {
+                    match key {
+                        Key::Space => actions.set(ControlAction::Pass),
+                        Key::L => actions.set(ControlAction::Through),
+                        Key::J => actions.set(ControlAction::Shoot),
+                        Key::K => actions.set(ControlAction::Tackle),
+                        Key::I => actions.set(ControlAction::Skill),
+                        Key::Tab => actions.set(ControlAction::Switch),
+                        _ => {}
+                    }
+                    if context == KeyContext::KeeperRush && key == Key::L {
+                        actions.set(ControlAction::KeeperRush);
+                    }
                 }
-                Key::Q => actions.set(ControlAction::Skill),
-                Key::Tab => actions.set(ControlAction::Switch),
-                _ => {}
+            },
+            ControlProfile::Pes => match context {
+                KeyContext::Keeper => match key {
+                    pes::BUTTON_A => actions.set(ControlAction::KeeperThrowShort),
+                    pes::BUTTON_Y => actions.set(ControlAction::KeeperThrowThrough),
+                    pes::BUTTON_X => actions.set(ControlAction::KeeperPunt),
+                    pes::RB => actions.set(ControlAction::KeeperRoll),
+                    _ => {}
+                },
+                _ => {
+                    match key {
+                        // A (cruz) y B (círculo): con pelota son pase; sin
+                        // pelota, presión y quite. El motor resuelve el
+                        // contexto por posesión.
+                        pes::BUTTON_A | pes::BUTTON_B => {
+                            actions.set(ControlAction::Pass);
+                            actions.set(ControlAction::Tackle);
+                        }
+                        // Y (triángulo): pase al hueco.
+                        pes::BUTTON_Y => actions.set(ControlAction::Through),
+                        // X (cuadrado): remate con carga; defendiendo pide
+                        // presión al segundo jugador.
+                        pes::BUTTON_X => {
+                            if matches!(
+                                context,
+                                KeyContext::Defending | KeyContext::KeeperRush
+                            ) {
+                                actions.set(ControlAction::SecondPress);
+                            } else {
+                                actions.set(ControlAction::Shoot);
+                            }
+                        }
+                        // LB: cambiar de jugador sólo defendiendo; atacando es
+                        // modificador de pase (bombeado, pared, centro).
+                        pes::LB => {
+                            if context != KeyContext::Attacking {
+                                actions.set(ControlAction::Switch);
+                            }
+                        }
+                        // Stick derecho: regate atacando, cambio manual
+                        // defendiendo.
+                        pes::RS_UP | pes::RS_DOWN | pes::RS_LEFT | pes::RS_RIGHT => {
+                            match context {
+                                KeyContext::Attacking => actions.set(ControlAction::Skill),
+                                KeyContext::Defending | KeyContext::KeeperRush => {
+                                    actions.set(ControlAction::Switch)
+                                }
+                                KeyContext::Keeper => {}
+                            }
+                        }
+                        _ => {}
+                    }
+                    if context == KeyContext::KeeperRush && key == pes::BUTTON_Y {
+                        actions.set(ControlAction::KeeperRush);
+                    }
+                }
             },
         }
         actions
     }
 
+    /// Acciones completas de una tecla, ya con las combinaciones de
+    /// modificadores mantenidos (`held` incluye la propia tecla).
+    pub fn key_combo_actions(
+        self,
+        key: Key,
+        held: &HashSet<Key>,
+        context: KeyContext,
+    ) -> ActionSet {
+        let mut actions = self.key_actions(key, context);
+        if context == KeyContext::Keeper {
+            return actions;
+        }
+        let has = |k: Key| held.contains(&k);
+        // Stick derecho del teclado: dirección para la filigrana o el cambio
+        // dirigido. En PES la acción base ya lo resuelve; en Clásico se suma acá.
+        if let Some(dir) = right_stick_from_key(key) {
+            actions.dir = dir;
+            match context {
+                KeyContext::Attacking => actions.set(ControlAction::Skill),
+                KeyContext::Defending | KeyContext::KeeperRush => {
+                    actions.set(ControlAction::Switch)
+                }
+                KeyContext::Keeper => {}
+            }
+        }
+        match self {
+            ControlProfile::Classic => {
+                if key == Key::Space {
+                    if has(Key::Q) {
+                        actions.set(ControlAction::OneTwo);
+                    }
+                    if has(Key::Shift) {
+                        actions.set(ControlAction::PassDriven);
+                    }
+                    if has(Key::Ctrl) {
+                        actions.set(ControlAction::PassGround);
+                    }
+                    if has(Key::J) {
+                        actions.set(ControlAction::Fake);
+                    }
+                }
+                if key == Key::L {
+                    if has(Key::Q) {
+                        actions.through = false;
+                        actions.set(ControlAction::PassLofted);
+                    }
+                    if has(Key::Ctrl) {
+                        actions.through = false;
+                        actions.set(ControlAction::CrossEarly);
+                    }
+                }
+                if key == Key::J && has(Key::Space) {
+                    actions.set(ControlAction::Fake);
+                }
+                if key == Key::K && has(Key::Q) {
+                    actions.set(ControlAction::SecondPress);
+                }
+                if key == Key::Ctrl {
+                    if self.key_move_held(held) {
+                        actions.set(ControlAction::ClosedControl);
+                    } else {
+                        actions.set(ControlAction::Stop);
+                    }
+                }
+                if self.is_move_key(key) && has(Key::Ctrl) {
+                    actions.set(ControlAction::ClosedControl);
+                }
+                if has(Key::Ctrl) && matches!(key, Key::Space | Key::L | Key::J) {
+                    actions.set(ControlAction::ManualAim);
+                }
+                if (key == Key::E && has(Key::Shift)) || (key == Key::Shift && has(Key::E)) {
+                    actions.set(ControlAction::SuperCancel);
+                }
+            }
+            ControlProfile::Pes => {
+                if key == pes::BUTTON_A {
+                    if has(pes::LB) {
+                        actions.set(ControlAction::OneTwo);
+                    }
+                    if has(pes::RT) {
+                        actions.set(ControlAction::PassDriven);
+                    }
+                    if has(pes::LT) {
+                        actions.set(ControlAction::PassGround);
+                    }
+                    if has(pes::BUTTON_X) {
+                        actions.set(ControlAction::Fake);
+                    }
+                }
+                if key == pes::BUTTON_Y && has(pes::LB) {
+                    actions.through = false;
+                    actions.set(ControlAction::PassLofted);
+                }
+                if key == pes::BUTTON_B && has(pes::LB) {
+                    actions.set(ControlAction::CrossEarly);
+                }
+                if key == pes::BUTTON_X && has(pes::BUTTON_A) {
+                    actions.set(ControlAction::Fake);
+                }
+                if key == pes::RT {
+                    if self.key_move_held(held) {
+                        actions.set(ControlAction::ClosedControl);
+                    } else {
+                        actions.set(ControlAction::Stop);
+                    }
+                }
+                if self.is_move_key(key) && has(pes::RT) {
+                    actions.set(ControlAction::ClosedControl);
+                }
+                if has(pes::LT)
+                    && matches!(
+                        key,
+                        pes::BUTTON_A | pes::BUTTON_B | pes::BUTTON_X | pes::BUTTON_Y
+                    )
+                {
+                    actions.set(ControlAction::ManualAim);
+                }
+                if (key == pes::RB && has(pes::RT)) || (key == pes::RT && has(pes::RB)) {
+                    actions.set(ControlAction::SuperCancel);
+                }
+            }
+        }
+        actions
+    }
+
+    /// Si alguna tecla apretada pide apuntado manual (LT / `Ctrl`).
+    pub fn key_manual_aim(self, held: &HashSet<Key>) -> bool {
+        match self {
+            ControlProfile::Classic => held.contains(&Key::Ctrl),
+            ControlProfile::Pes => held.contains(&pes::LT),
+        }
+    }
+
+    /// Tecla de pase que cuenta para el doble toque (centro raso).
+    pub fn key_double_tap_key(self) -> Key {
+        match self {
+            ControlProfile::Classic => Key::Space,
+            ControlProfile::Pes => pes::BUTTON_B,
+        }
+    }
+
+    /// Botón de gamepad que cuenta para el doble toque (centro raso).
+    pub fn pad_double_tap_button(self) -> PadButton {
+        match self {
+            ControlProfile::Classic => PadButton::A,
+            ControlProfile::Pes => PadButton::B,
+        }
+    }
+
+    /// Variante que dispara el doble toque.
+    pub fn double_tap_pass_kind(self) -> PassKind {
+        PassKind::CrossLow
+    }
+
     /// Si alguna tecla apretada carga el remate (se mantiene para cargar).
     pub fn key_shoot_held(self, pressed: &HashSet<Key>) -> bool {
-        pressed
-            .iter()
-            .any(|key| self.key_actions(*key).contains(ControlAction::Shoot))
+        match self {
+            ControlProfile::Classic => pressed.contains(&Key::J),
+            ControlProfile::Pes => pressed.contains(&pes::BUTTON_X),
+        }
     }
 
     /// Tipo de remate según los modificadores apretados en el teclado.
+    ///
+    /// Clásico: `Ctrl` bombeado, `Shift` raso. PES: `LB` (`Q`) vaselina, `RT`
+    /// (`Shift`) tiro colocado; si se mantienen ambos gana la vaselina.
     pub fn key_shot_kind(self, pressed: &HashSet<Key>) -> ShotKind {
         match self {
             ControlProfile::Classic => {
@@ -243,9 +959,9 @@ impl ControlProfile {
                 }
             }
             ControlProfile::Pes => {
-                if pressed.contains(&Key::B) {
+                if pressed.contains(&pes::LB) {
                     ShotKind::Chip
-                } else if pressed.contains(&Key::V) {
+                } else if pressed.contains(&pes::RT) {
                     ShotKind::Low
                 } else {
                     ShotKind::Normal
@@ -254,7 +970,8 @@ impl ControlProfile {
         }
     }
 
-    /// Botón del gamepad que dispara una acción (`None` si el perfil no la usa).
+    /// Botón del gamepad que dispara una acción base (`None` si es una
+    /// combinación o la maneja el stick derecho).
     pub fn pad_binding(self, action: ControlAction) -> Option<PadButton> {
         match self {
             ControlProfile::Classic => match action {
@@ -263,7 +980,7 @@ impl ControlProfile {
                 ControlAction::Shoot => Some(PadButton::B),
                 ControlAction::Tackle => Some(PadButton::X),
                 ControlAction::Switch => Some(PadButton::LeftShoulder),
-                ControlAction::Skill => None,
+                _ => None,
             },
             ControlProfile::Pes => match action {
                 ControlAction::Pass => Some(PadButton::A),
@@ -271,12 +988,13 @@ impl ControlProfile {
                 ControlAction::Shoot => Some(PadButton::X),
                 ControlAction::Tackle => Some(PadButton::X),
                 ControlAction::Switch => Some(PadButton::LeftShoulder),
-                ControlAction::Skill => Some(PadButton::RightTrigger),
+                _ => None,
             },
         }
     }
 
-    /// Acciones disparadas por flancos de botones del gamepad.
+    /// Acciones disparadas por flancos de botones del gamepad (mapeo base).
+    #[allow(dead_code)] // mapeo base documentado; el partido usa `pad_action_set`.
     pub fn pad_actions(self, now: PadState, previous: PadState) -> ActionSet {
         let mut actions = ActionSet::NONE;
         for action in ControlAction::ALL {
@@ -285,6 +1003,199 @@ impl ControlProfile {
                     actions.set(action);
                 }
             }
+        }
+        actions
+    }
+
+    /// Acciones completas del gamepad: base + combinaciones de modificadores.
+    pub fn pad_action_set(
+        self,
+        now: PadState,
+        previous: PadState,
+        context: KeyContext,
+    ) -> ActionSet {
+        use PadButton as P;
+        let mut actions = ActionSet::NONE;
+        let pressed = |button: P| now.is_down(button) && !previous.is_down(button);
+        let held = |button: P| now.is_down(button);
+
+        if context == KeyContext::Keeper {
+            match self {
+                ControlProfile::Classic => {
+                    if pressed(P::A) {
+                        actions.set(ControlAction::KeeperThrowShort);
+                    }
+                    if pressed(P::Y) {
+                        actions.set(ControlAction::KeeperThrowThrough);
+                    }
+                    if pressed(P::B) {
+                        actions.set(ControlAction::KeeperPunt);
+                    }
+                    if pressed(P::RightShoulder) {
+                        actions.set(ControlAction::KeeperRoll);
+                    }
+                }
+                ControlProfile::Pes => {
+                    if pressed(P::A) {
+                        actions.set(ControlAction::KeeperThrowShort);
+                    }
+                    if pressed(P::Y) {
+                        actions.set(ControlAction::KeeperThrowThrough);
+                    }
+                    if pressed(P::X) {
+                        actions.set(ControlAction::KeeperPunt);
+                    }
+                    if pressed(P::RightShoulder) {
+                        actions.set(ControlAction::KeeperRoll);
+                    }
+                }
+            }
+            return actions;
+        }
+        if context == KeyContext::KeeperRush && pressed(P::Y) {
+            actions.set(ControlAction::KeeperRush);
+        }
+        match self {
+            ControlProfile::Classic => {
+                if pressed(P::A) {
+                    actions.set(ControlAction::Pass);
+                }
+                if pressed(P::B) {
+                    actions.set(ControlAction::Shoot);
+                }
+                if pressed(P::X) {
+                    actions.set(ControlAction::Tackle);
+                }
+                if pressed(P::Y) {
+                    actions.set(ControlAction::Through);
+                }
+                if pressed(P::LeftShoulder) {
+                    actions.set(ControlAction::Switch);
+                }
+                if pressed(P::A) {
+                    if held(P::LeftShoulder) {
+                        actions.set(ControlAction::OneTwo);
+                    }
+                    if held(P::RightTrigger) {
+                        actions.set(ControlAction::PassDriven);
+                    }
+                    if held(P::LeftTrigger) {
+                        actions.set(ControlAction::PassGround);
+                        actions.set(ControlAction::ManualAim);
+                    }
+                }
+                if pressed(P::Y) && held(P::LeftShoulder) {
+                    actions.through = false;
+                    actions.set(ControlAction::PassLofted);
+                }
+                if pressed(P::B) {
+                    if held(P::LeftShoulder) {
+                        actions.set(ControlAction::CrossEarly);
+                    }
+                    if held(P::LeftTrigger) {
+                        actions.set(ControlAction::Fake);
+                    }
+                }
+                if pressed(P::X) && held(P::LeftTrigger) {
+                    actions.set(ControlAction::SecondPress);
+                }
+                // En Clásico `LT` hace de `Ctrl`: freno o control cerrado.
+                if pressed(P::LeftTrigger) {
+                    if now.left_dir().is_zero() {
+                        actions.set(ControlAction::Stop);
+                    } else {
+                        actions.set(ControlAction::ClosedControl);
+                    }
+                }
+                if (pressed(P::RightShoulder) && held(P::RightTrigger))
+                    || (pressed(P::RightTrigger) && held(P::RightShoulder))
+                {
+                    actions.set(ControlAction::SuperCancel);
+                }
+            }
+            ControlProfile::Pes => {
+                if pressed(P::A) || pressed(P::B) {
+                    actions.set(ControlAction::Pass);
+                    if matches!(context, KeyContext::Defending | KeyContext::KeeperRush) {
+                        actions.set(ControlAction::Tackle);
+                    }
+                }
+                if pressed(P::Y) {
+                    actions.set(ControlAction::Through);
+                }
+                if pressed(P::X) {
+                    if matches!(context, KeyContext::Defending | KeyContext::KeeperRush) {
+                        actions.set(ControlAction::SecondPress);
+                    } else {
+                        actions.set(ControlAction::Shoot);
+                    }
+                }
+                if pressed(P::LeftShoulder)
+                    && matches!(context, KeyContext::Defending | KeyContext::KeeperRush)
+                {
+                    actions.set(ControlAction::Switch);
+                }
+                if pressed(P::A) {
+                    if held(P::LeftShoulder) {
+                        actions.set(ControlAction::OneTwo);
+                    }
+                    if held(P::RightTrigger) {
+                        actions.set(ControlAction::PassDriven);
+                    }
+                    if held(P::LeftTrigger) {
+                        actions.set(ControlAction::PassGround);
+                    }
+                }
+                if pressed(P::Y) && held(P::LeftShoulder) {
+                    actions.through = false;
+                    actions.set(ControlAction::PassLofted);
+                }
+                if pressed(P::B) && held(P::LeftShoulder) {
+                    actions.set(ControlAction::CrossEarly);
+                }
+                if (pressed(P::X) && held(P::A)) || (pressed(P::A) && held(P::X)) {
+                    actions.set(ControlAction::Fake);
+                }
+                if held(P::LeftTrigger)
+                    && (pressed(P::A) || pressed(P::B) || pressed(P::X) || pressed(P::Y))
+                {
+                    actions.set(ControlAction::ManualAim);
+                }
+                if pressed(P::RightTrigger) {
+                    if now.left_dir().is_zero() {
+                        actions.set(ControlAction::Stop);
+                    } else {
+                        actions.set(ControlAction::ClosedControl);
+                    }
+                }
+                if (pressed(P::RightShoulder) && held(P::RightTrigger))
+                    || (pressed(P::RightTrigger) && held(P::RightShoulder))
+                {
+                    actions.set(ControlAction::SuperCancel);
+                }
+            }
+        }
+        actions
+    }
+
+    /// Acciones del stick derecho del gamepad: filigrana (ataque) o cambio
+    /// dirigido (defensa). Sólo dispara cuando cambia la dirección.
+    pub fn pad_stick_actions(
+        self,
+        now: PadState,
+        previous: PadState,
+        context: KeyContext,
+    ) -> ActionSet {
+        let mut actions = ActionSet::NONE;
+        let dir = now.right_dir();
+        if dir.is_zero() || dir == previous.right_dir() {
+            return actions;
+        }
+        actions.dir = dir;
+        match context {
+            KeyContext::Attacking => actions.set(ControlAction::Skill),
+            KeyContext::Defending | KeyContext::KeeperRush => actions.set(ControlAction::Switch),
+            KeyContext::Keeper => {}
         }
         actions
     }
@@ -304,6 +1215,11 @@ impl ControlProfile {
             .unwrap_or(false)
     }
 
+    /// Si el gamepad pide apuntado manual (`LT`).
+    pub fn pad_manual_aim(self, state: PadState) -> bool {
+        state.is_down(PadButton::LeftTrigger)
+    }
+
     /// Tipo de remate según los modificadores del gamepad.
     pub fn pad_shot_kind(self, state: PadState) -> ShotKind {
         match self {
@@ -321,12 +1237,46 @@ impl ControlProfile {
     }
 }
 
+/// Detector de doble toque para una tecla o botón.
+///
+/// `tap` se llama en cada pulsación nueva (no en las repeticiones de tecla) y
+/// devuelve `true` si la anterior fue hace menos de [`DOUBLE_TAP_WINDOW`].
+#[derive(Debug, Default, Clone, Copy)]
+pub struct TapTracker {
+    last: Option<f32>,
+}
+
+impl TapTracker {
+    pub const WINDOW: f32 = DOUBLE_TAP_WINDOW;
+
+    /// Registra un toque en el instante `now` y dice si es el segundo seguido.
+    pub fn tap(&mut self, now: f32) -> bool {
+        let double = self
+            .last
+            .map(|last| (now - last).abs() <= Self::WINDOW)
+            .unwrap_or(false);
+        // Un tercer toque encadenado no vuelve a contar como doble.
+        self.last = if double { None } else { Some(now) };
+        double
+    }
+
+    /// Olvida el toque anterior.
+    #[allow(dead_code)] // se usa desde los tests.
+    pub fn reset(&mut self) {
+        self.last = None;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     fn keys(list: &[Key]) -> HashSet<Key> {
         list.iter().copied().collect()
+    }
+
+    fn no_keys() -> HashSet<Key> {
+        HashSet::new()
     }
 
     fn pad_with(buttons: GamepadButtons) -> PadState {
@@ -336,38 +1286,553 @@ mod tests {
         }
     }
 
-    #[test]
-    fn classic_keyboard_keeps_the_original_mapping() {
-        let profile = ControlProfile::Classic;
-        assert!(profile.key_actions(Key::Space).pass);
-        assert!(profile.key_actions(Key::L).through);
-        assert!(profile.key_actions(Key::J).shoot);
-        assert!(!profile.key_actions(Key::J).tackle);
-        assert!(profile.key_actions(Key::K).tackle);
-        assert!(profile.key_actions(Key::I).skill);
-        assert!(profile.key_actions(Key::Tab).switch);
-        assert!(profile.key_actions(Key::Q).is_empty());
+    fn pad_state(buttons: &[PadButton], left_stick: (f32, f32)) -> PadState {
+        let mut state = PadState {
+            left_stick,
+            ..PadState::NEUTRAL
+        };
+        for button in buttons {
+            match button {
+                PadButton::A => state.buttons.a = true,
+                PadButton::B => state.buttons.b = true,
+                PadButton::X => state.buttons.x = true,
+                PadButton::Y => state.buttons.y = true,
+                PadButton::LeftShoulder => state.buttons.left_shoulder = true,
+                PadButton::RightShoulder => state.buttons.right_shoulder = true,
+                PadButton::LeftTrigger => state.left_trigger = 0.9,
+                PadButton::RightTrigger => state.right_trigger = 0.9,
+                PadButton::DpadUp => state.buttons.dpad_up = true,
+                PadButton::DpadDown => state.buttons.dpad_down = true,
+                PadButton::DpadLeft => state.buttons.dpad_left = true,
+                PadButton::DpadRight => state.buttons.dpad_right = true,
+                PadButton::LeftThumb => state.buttons.left_thumb = true,
+                PadButton::RightThumb => state.buttons.right_thumb = true,
+                PadButton::Start => state.buttons.start = true,
+                PadButton::Back => state.buttons.back = true,
+            }
+        }
+        state
+    }
+
+    /// Todos los `ActionSet` que producen las entradas de teclado del perfil.
+    fn keyboard_sets(profile: ControlProfile) -> Vec<ActionSet> {
+        let contexts = [
+            KeyContext::Attacking,
+            KeyContext::Defending,
+            KeyContext::Keeper,
+            KeyContext::KeeperRush,
+        ];
+        let all_keys = [
+            Key::Space,
+            Key::L,
+            Key::J,
+            Key::K,
+            Key::I,
+            Key::Tab,
+            Key::Q,
+            Key::E,
+            Key::Shift,
+            Key::Ctrl,
+            Key::W,
+            Key::A,
+            Key::S,
+            Key::D,
+            Key::T,
+            Key::G,
+            Key::F,
+            Key::H,
+            Key::Up,
+            Key::Down,
+            Key::Left,
+            Key::Right,
+        ];
+        let held_sets = [
+            keys(&[]),
+            keys(&[Key::Q]),
+            keys(&[Key::Shift]),
+            keys(&[Key::Ctrl]),
+            keys(&[Key::E]),
+            keys(&[Key::Q, Key::Shift]),
+            keys(&[Key::Ctrl, Key::Shift]),
+            keys(&[Key::J]),
+            keys(&[Key::Space]),
+            keys(&[Key::D]),
+            keys(&[Key::S]),
+            keys(&[Key::A]),
+            keys(&[Key::W]),
+            keys(&[Key::Up]),
+            keys(&[Key::Shift, Key::Up]),
+            keys(&[Key::Ctrl, Key::Up]),
+            keys(&[Key::Q, Key::Up]),
+        ];
+        let mut out = Vec::new();
+        for key in all_keys {
+            for held in &held_sets {
+                for context in contexts {
+                    out.push(profile.key_combo_actions(key, held, context));
+                }
+            }
+        }
+        out
+    }
+
+    /// Todos los `ActionSet` que producen las entradas de gamepad del perfil.
+    fn pad_sets(profile: ControlProfile) -> Vec<ActionSet> {
+        let contexts = [
+            KeyContext::Attacking,
+            KeyContext::Defending,
+            KeyContext::Keeper,
+            KeyContext::KeeperRush,
+        ];
+        let targets = [
+            PadButton::A,
+            PadButton::B,
+            PadButton::X,
+            PadButton::Y,
+            PadButton::LeftShoulder,
+            PadButton::RightShoulder,
+            PadButton::LeftTrigger,
+            PadButton::RightTrigger,
+        ];
+        let modifier_sets: [&[PadButton]; 12] = [
+            &[],
+            &[PadButton::LeftShoulder],
+            &[PadButton::RightTrigger],
+            &[PadButton::LeftTrigger],
+            &[PadButton::RightShoulder],
+            &[PadButton::A],
+            &[PadButton::B],
+            &[PadButton::X],
+            &[PadButton::Y],
+            &[PadButton::LeftShoulder, PadButton::RightTrigger],
+            &[PadButton::LeftShoulder, PadButton::LeftTrigger],
+            &[PadButton::LeftTrigger, PadButton::RightTrigger],
+        ];
+        let mut out = Vec::new();
+        for target in targets {
+            for modifiers in modifier_sets {
+                let mut now_set: Vec<PadButton> = modifiers.to_vec();
+                if !now_set.contains(&target) {
+                    now_set.push(target);
+                }
+                for left_stick in [(0.0, 0.0), (1.0, 0.0), (0.0, 1.0)] {
+                    let now = pad_state(&now_set, left_stick);
+                    let previous = pad_state(modifiers, left_stick);
+                    for context in contexts {
+                        out.push(profile.pad_action_set(now, previous, context));
+                    }
+                }
+            }
+        }
+        // Stick derecho en las cuatro direcciones.
+        for (x, y) in [(1.0, 0.0), (-1.0, 0.0), (0.0, 1.0), (0.0, -1.0)] {
+            let now = PadState {
+                right_stick: (x, y),
+                ..PadState::NEUTRAL
+            };
+            for context in contexts {
+                out.push(profile.pad_stick_actions(now, PadState::NEUTRAL, context));
+            }
+        }
+        out
     }
 
     #[test]
-    fn pes_keyboard_shares_shoot_and_tackle_and_moves_skill() {
+    fn every_action_is_reachable_in_each_profile() {
+        for profile in [ControlProfile::Classic, ControlProfile::Pes] {
+            let mut seen: HashSet<ControlAction> = HashSet::new();
+            for set in keyboard_sets(profile).into_iter().chain(pad_sets(profile)) {
+                for action in ControlAction::ALL {
+                    if set.contains(action) {
+                        seen.insert(action);
+                    }
+                }
+            }
+            // El centro raso sale del doble toque, que se detecta aparte.
+            let mut tap = TapTracker::default();
+            assert!(!tap.tap(0.0));
+            assert!(tap.tap(0.1));
+            assert_eq!(profile.double_tap_pass_kind(), PassKind::CrossLow);
+            seen.insert(ControlAction::CrossLow);
+            for action in ControlAction::ALL {
+                assert!(
+                    seen.contains(&action),
+                    "la acción {action:?} no tiene mapeo en el perfil {:?}",
+                    profile
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn classic_keyboard_keeps_the_original_mapping() {
+        let profile = ControlProfile::Classic;
+        for context in [
+            KeyContext::Attacking,
+            KeyContext::Defending,
+            KeyContext::KeeperRush,
+        ] {
+            assert!(profile.key_actions(Key::Space, context).pass);
+            assert!(profile.key_actions(Key::L, context).through);
+            assert!(profile.key_actions(Key::J, context).shoot);
+            assert!(!profile.key_actions(Key::J, context).tackle);
+            assert!(profile.key_actions(Key::K, context).tackle);
+            assert!(profile.key_actions(Key::I, context).skill);
+            assert!(profile.key_actions(Key::Tab, context).switch);
+            assert!(profile.key_actions(Key::Q, context).is_empty());
+        }
+    }
+
+    #[test]
+    fn pes_face_buttons_map_to_pes_type_1() {
         let profile = ControlProfile::Pes;
-        assert!(profile.key_actions(Key::Space).pass);
-        assert!(profile.key_actions(Key::L).through);
-        let shot = profile.key_actions(Key::J);
-        assert!(shot.shoot && shot.tackle);
-        assert!(profile.key_actions(Key::Q).skill);
-        assert!(profile.key_actions(Key::Tab).switch);
-        // Las teclas viejas de gambeta y quite quedan libres.
-        assert!(profile.key_actions(Key::I).is_empty());
-        assert!(profile.key_actions(Key::K).is_empty());
+        // A (S) y B (A): pase con pelota; quite/presión sin ella.
+        for key in [pes::BUTTON_A, pes::BUTTON_B] {
+            let attacking = profile.key_actions(key, KeyContext::Attacking);
+            assert!(attacking.pass);
+            let defending = profile.key_actions(key, KeyContext::Defending);
+            assert!(defending.tackle);
+        }
+        // Y (W) pase al hueco; X (D) remate.
+        assert!(
+            profile
+                .key_actions(pes::BUTTON_Y, KeyContext::Attacking)
+                .through
+        );
+        assert!(
+            profile
+                .key_actions(pes::BUTTON_X, KeyContext::Attacking)
+                .shoot
+        );
+        // X defendiendo pide presión del segundo jugador, no remata.
+        let defending = profile.key_actions(pes::BUTTON_X, KeyContext::Defending);
+        assert!(defending.second_press);
+        assert!(!defending.shoot);
+    }
+
+    #[test]
+    fn pes_modifier_keys_do_not_fire_base_actions() {
+        let profile = ControlProfile::Pes;
+        // RB es sprint, LT y RT son modificadores: no son acciones base.
+        for key in [pes::RB, pes::LT, pes::RT] {
+            for context in [KeyContext::Attacking, KeyContext::Defending] {
+                assert!(profile.key_actions(key, context).is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn pes_left_bumper_switches_only_when_defending() {
+        let profile = ControlProfile::Pes;
+        assert!(
+            profile
+                .key_actions(pes::LB, KeyContext::Attacking)
+                .is_empty()
+        );
+        assert!(
+            profile
+                .key_actions(pes::LB, KeyContext::Defending)
+                .switch
+        );
+    }
+
+    #[test]
+    fn pes_right_stick_dribbles_or_switches_by_context() {
+        let profile = ControlProfile::Pes;
+        for key in [pes::RS_UP, pes::RS_DOWN, pes::RS_LEFT, pes::RS_RIGHT] {
+            let attacking = profile.key_actions(key, KeyContext::Attacking);
+            assert!(attacking.skill);
+            assert!(!attacking.switch);
+            let defending = profile.key_actions(key, KeyContext::Defending);
+            assert!(defending.switch);
+            assert!(!defending.skill);
+        }
+    }
+
+    #[test]
+    fn right_stick_keys_carry_a_direction() {
+        let expected = [
+            (pes::RS_UP, MoveAxes { x: 0, y: 1 }),
+            (pes::RS_DOWN, MoveAxes { x: 0, y: -1 }),
+            (pes::RS_LEFT, MoveAxes { x: -1, y: 0 }),
+            (pes::RS_RIGHT, MoveAxes { x: 1, y: 0 }),
+        ];
+        for profile in [ControlProfile::Classic, ControlProfile::Pes] {
+            for (key, dir) in expected {
+                let attacking = profile.key_combo_actions(
+                    key,
+                    &keys(&[key]),
+                    KeyContext::Attacking,
+                );
+                assert!(attacking.skill);
+                assert_eq!(attacking.dir, dir, "perfil {profile:?}");
+                let defending = profile.key_combo_actions(
+                    key,
+                    &keys(&[key]),
+                    KeyContext::Defending,
+                );
+                assert!(defending.switch);
+                assert_eq!(defending.dir, dir);
+            }
+        }
+    }
+
+    #[test]
+    fn pes_combos_map_to_pes_2018_actions() {
+        let profile = ControlProfile::Pes;
+        let attacking = KeyContext::Attacking;
+        // Pared: Q+S.
+        let one_two = profile.key_combo_actions(
+            pes::BUTTON_A,
+            &keys(&[pes::BUTTON_A, pes::LB]),
+            attacking,
+        );
+        assert!(one_two.contains(ControlAction::OneTwo));
+        // Pase bombeado: Q+W.
+        let lofted = profile.key_combo_actions(
+            pes::BUTTON_Y,
+            &keys(&[pes::BUTTON_Y, pes::LB]),
+            attacking,
+        );
+        assert!(lofted.contains(ControlAction::PassLofted));
+        assert!(!lofted.through);
+        // Centro anticipado: Q+A.
+        let early = profile.key_combo_actions(
+            pes::BUTTON_B,
+            &keys(&[pes::BUTTON_B, pes::LB]),
+            attacking,
+        );
+        assert!(early.contains(ControlAction::CrossEarly));
+        // Pase conducido: Shift+S.
+        let driven = profile.key_combo_actions(
+            pes::BUTTON_A,
+            &keys(&[pes::BUTTON_A, pes::RT]),
+            attacking,
+        );
+        assert!(driven.contains(ControlAction::PassDriven));
+        // Pase raso + apuntado manual: Ctrl+S.
+        let ground = profile.key_combo_actions(
+            pes::BUTTON_A,
+            &keys(&[pes::BUTTON_A, pes::LT]),
+            attacking,
+        );
+        assert!(ground.contains(ControlAction::PassGround));
+        assert!(ground.manual_aim);
+        // Supercancelación: E+Shift.
+        let cancel = profile.key_combo_actions(
+            pes::RB,
+            &keys(&[pes::RB, pes::RT]),
+            attacking,
+        );
+        assert!(cancel.contains(ControlAction::SuperCancel));
+        // Freno: Shift solo. Control cerrado: Shift + flecha.
+        assert!(
+            profile
+                .key_combo_actions(pes::RT, &keys(&[pes::RT]), attacking)
+                .contains(ControlAction::Stop)
+        );
+        assert!(
+            profile
+                .key_combo_actions(
+                    pes::RT,
+                    &keys(&[pes::RT, Key::Up]),
+                    attacking
+                )
+                .contains(ControlAction::ClosedControl)
+        );
+        // Amague: D+S o S+D.
+        assert!(
+            profile
+                .key_combo_actions(
+                    pes::BUTTON_X,
+                    &keys(&[pes::BUTTON_X, pes::BUTTON_A]),
+                    attacking
+                )
+                .contains(ControlAction::Fake)
+        );
+    }
+
+    #[test]
+    fn classic_combos_map_to_the_same_action_family() {
+        let profile = ControlProfile::Classic;
+        let attacking = KeyContext::Attacking;
+        let one_two = profile.key_combo_actions(
+            Key::Space,
+            &keys(&[Key::Space, Key::Q]),
+            attacking,
+        );
+        assert!(one_two.contains(ControlAction::OneTwo));
+        let lofted =
+            profile.key_combo_actions(Key::L, &keys(&[Key::L, Key::Q]), attacking);
+        assert!(lofted.contains(ControlAction::PassLofted));
+        assert!(!lofted.through);
+        let early =
+            profile.key_combo_actions(Key::L, &keys(&[Key::L, Key::Ctrl]), attacking);
+        assert!(early.contains(ControlAction::CrossEarly));
+        let driven =
+            profile.key_combo_actions(Key::Space, &keys(&[Key::Space, Key::Shift]), attacking);
+        assert!(driven.contains(ControlAction::PassDriven));
+        let ground =
+            profile.key_combo_actions(Key::Space, &keys(&[Key::Space, Key::Ctrl]), attacking);
+        assert!(ground.contains(ControlAction::PassGround));
+        assert!(ground.manual_aim);
+        let second = profile.key_combo_actions(Key::K, &keys(&[Key::K, Key::Q]), attacking);
+        assert!(second.contains(ControlAction::SecondPress));
+        let cancel = profile.key_combo_actions(Key::E, &keys(&[Key::E, Key::Shift]), attacking);
+        assert!(cancel.contains(ControlAction::SuperCancel));
+        assert!(
+            profile
+                .key_combo_actions(Key::Ctrl, &keys(&[Key::Ctrl]), attacking)
+                .contains(ControlAction::Stop)
+        );
+        assert!(
+            profile
+                .key_combo_actions(Key::Ctrl, &keys(&[Key::Ctrl, Key::Up]), attacking)
+                .contains(ControlAction::ClosedControl)
+        );
+    }
+
+    #[test]
+    fn keeper_actions_map_per_profile() {
+        // En Clásico el arquero usa Espacio/L/J/Shift.
+        let classic = ControlProfile::Classic;
+        assert_eq!(
+            classic.key_actions(Key::Space, KeyContext::Keeper).keeper,
+            Some(KeeperAction::ThrowShort)
+        );
+        assert_eq!(
+            classic.key_actions(Key::L, KeyContext::Keeper).keeper,
+            Some(KeeperAction::ThrowThrough)
+        );
+        assert_eq!(
+            classic.key_actions(Key::J, KeyContext::Keeper).keeper,
+            Some(KeeperAction::Punt)
+        );
+        assert_eq!(
+            classic.key_actions(Key::Shift, KeyContext::Keeper).keeper,
+            Some(KeeperAction::Roll)
+        );
+        assert_eq!(
+            classic.key_actions(Key::L, KeyContext::KeeperRush).keeper,
+            Some(KeeperAction::Rush)
+        );
+        // En PES el arquero usa S/W/D/E.
+        let pes = ControlProfile::Pes;
+        assert_eq!(
+            pes.key_actions(pes::BUTTON_A, KeyContext::Keeper).keeper,
+            Some(KeeperAction::ThrowShort)
+        );
+        assert_eq!(
+            pes.key_actions(pes::BUTTON_Y, KeyContext::Keeper).keeper,
+            Some(KeeperAction::ThrowThrough)
+        );
+        assert_eq!(
+            pes.key_actions(pes::BUTTON_X, KeyContext::Keeper).keeper,
+            Some(KeeperAction::Punt)
+        );
+        assert_eq!(
+            pes.key_actions(pes::RB, KeyContext::Keeper).keeper,
+            Some(KeeperAction::Roll)
+        );
+        assert_eq!(
+            pes.key_actions(pes::BUTTON_Y, KeyContext::KeeperRush)
+                .keeper,
+            Some(KeeperAction::Rush)
+        );
+    }
+
+    #[test]
+    fn key_context_resolves_possession_and_keeper() {
+        assert_eq!(
+            KeyContext::from_match(true, false, false),
+            KeyContext::Attacking
+        );
+        assert_eq!(
+            KeyContext::from_match(false, false, false),
+            KeyContext::Defending
+        );
+        assert_eq!(
+            KeyContext::from_match(true, true, true),
+            KeyContext::Keeper
+        );
+        assert_eq!(
+            KeyContext::from_match(false, true, false),
+            KeyContext::KeeperRush
+        );
+    }
+
+    #[test]
+    fn pes_keyboard_moves_with_arrows_and_sprints_with_rb() {
+        let profile = ControlProfile::Pes;
+        assert_eq!(
+            profile.key_move(&keys(&[pes::MOVE_RIGHT]), 0, false),
+            MoveAxes { x: 1, y: 0 }
+        );
+        assert_eq!(
+            profile.key_move(&keys(&[pes::MOVE_UP, pes::MOVE_LEFT]), 0, false),
+            MoveAxes { x: -1, y: 1 }
+        );
+        // WASD son botones, no movimiento.
+        assert_eq!(
+            profile.key_move(
+                &keys(&[pes::BUTTON_Y, pes::BUTTON_B, pes::BUTTON_A, pes::BUTTON_X]),
+                0,
+                false
+            ),
+            MoveAxes::default()
+        );
+        // Sprint: RB (E); RT (Shift) no acelera.
+        assert!(profile.key_sprint(&keys(&[pes::RB])));
+        assert!(!profile.key_sprint(&keys(&[pes::RT])));
+    }
+
+    #[test]
+    fn keyboard_move_splits_between_two_players() {
+        let arrows = keys(&[Key::Right, Key::Up]);
+        let wasd = keys(&[Key::D, Key::W]);
+        // Clásico: P1 WASD; las flechas son de P1 sólo si no hay P2.
+        assert_eq!(
+            ControlProfile::Classic.key_move(&wasd, 0, true),
+            MoveAxes { x: 1, y: 1 }
+        );
+        assert_eq!(
+            ControlProfile::Classic.key_move(&arrows, 0, true),
+            MoveAxes::default()
+        );
+        assert_eq!(
+            ControlProfile::Classic.key_move(&arrows, 0, false),
+            MoveAxes { x: 1, y: 1 }
+        );
+        assert_eq!(
+            ControlProfile::Classic.key_move(&arrows, 1, true),
+            MoveAxes { x: 1, y: 1 }
+        );
+        // PES: las flechas son de P1; con dos jugadores P2 usa IJKL.
+        assert_eq!(
+            ControlProfile::Pes.key_move(&arrows, 0, true),
+            MoveAxes { x: 1, y: 1 }
+        );
+        assert_eq!(
+            ControlProfile::Pes.key_move(&keys(&[Key::I, Key::L]), 1, true),
+            MoveAxes { x: 1, y: 1 }
+        );
+    }
+
+    #[test]
+    fn classic_sprint_is_shift_and_pes_sprint_is_rb() {
+        assert!(ControlProfile::Classic.key_sprint(&keys(&[Key::Shift])));
+        assert!(!ControlProfile::Classic.key_sprint(&keys(&[pes::RB])));
+        assert!(ControlProfile::Pes.key_sprint(&keys(&[pes::RB])));
+        assert!(!ControlProfile::Pes.key_sprint(&keys(&[Key::Shift])));
     }
 
     #[test]
     fn shoot_hold_follows_the_profile_shot_key() {
         assert!(ControlProfile::Classic.key_shoot_held(&keys(&[Key::J])));
-        assert!(ControlProfile::Pes.key_shoot_held(&keys(&[Key::J])));
-        assert!(!ControlProfile::Pes.key_shoot_held(&keys(&[Key::K])));
+        assert!(ControlProfile::Pes.key_shoot_held(&keys(&[pes::BUTTON_X])));
+        // J ya no remata en PES; S (A) no es remate en ningún perfil.
+        assert!(!ControlProfile::Pes.key_shoot_held(&keys(&[Key::J])));
+        assert!(!ControlProfile::Pes.key_shoot_held(&keys(&[pes::BUTTON_A])));
     }
 
     #[test]
@@ -384,18 +1849,36 @@ mod tests {
             ControlProfile::Classic.key_shot_kind(&keys(&[Key::B])),
             ShotKind::Normal
         );
+        // PES: LB (Q) vaselina, RT (Shift) tiro colocado.
         assert_eq!(
-            ControlProfile::Pes.key_shot_kind(&keys(&[Key::B])),
+            ControlProfile::Pes.key_shot_kind(&keys(&[pes::LB])),
             ShotKind::Chip
         );
         assert_eq!(
-            ControlProfile::Pes.key_shot_kind(&keys(&[Key::V])),
+            ControlProfile::Pes.key_shot_kind(&keys(&[pes::RT])),
             ShotKind::Low
         );
         assert_eq!(
-            ControlProfile::Pes.key_shot_kind(&keys(&[Key::Shift])),
+            ControlProfile::Pes.key_shot_kind(&keys(&[Key::B, Key::V])),
             ShotKind::Normal
         );
+        // Si se mantienen LB y RT, gana la vaselina.
+        assert_eq!(
+            ControlProfile::Pes.key_shot_kind(&keys(&[pes::LB, pes::RT])),
+            ShotKind::Chip
+        );
+        assert_eq!(
+            ControlProfile::Pes.key_shot_kind(&no_keys()),
+            ShotKind::Normal
+        );
+    }
+
+    #[test]
+    fn manual_aim_modifiers_per_profile() {
+        assert!(ControlProfile::Classic.key_manual_aim(&keys(&[Key::Ctrl])));
+        assert!(!ControlProfile::Classic.key_manual_aim(&keys(&[Key::Shift])));
+        assert!(ControlProfile::Pes.key_manual_aim(&keys(&[pes::LT])));
+        assert!(!ControlProfile::Pes.key_manual_aim(&keys(&[pes::LB])));
     }
 
     #[test]
@@ -411,8 +1894,11 @@ mod tests {
                 profile.pad_binding(ControlAction::Switch),
                 Some(PadButton::LeftShoulder)
             );
+            // La gambeta y las combinaciones las resuelve el stick/combos.
+            assert_eq!(profile.pad_binding(ControlAction::Skill), None);
+            assert_eq!(profile.pad_binding(ControlAction::OneTwo), None);
         }
-        // Clásico: B remata, X quita, sin botón de gambeta.
+        // Clásico: B remata, X quita.
         assert_eq!(
             ControlProfile::Classic.pad_binding(ControlAction::Shoot),
             Some(PadButton::B)
@@ -421,11 +1907,7 @@ mod tests {
             ControlProfile::Classic.pad_binding(ControlAction::Tackle),
             Some(PadButton::X)
         );
-        assert_eq!(
-            ControlProfile::Classic.pad_binding(ControlAction::Skill),
-            None
-        );
-        // PES: X remata y quita (cuadrado), RT gambetea.
+        // PES: X remata y quita (cuadrado).
         assert_eq!(
             ControlProfile::Pes.pad_binding(ControlAction::Shoot),
             Some(PadButton::X)
@@ -433,10 +1915,6 @@ mod tests {
         assert_eq!(
             ControlProfile::Pes.pad_binding(ControlAction::Tackle),
             Some(PadButton::X)
-        );
-        assert_eq!(
-            ControlProfile::Pes.pad_binding(ControlAction::Skill),
-            Some(PadButton::RightTrigger)
         );
     }
 
@@ -463,6 +1941,93 @@ mod tests {
         // En Clásico X solo quita.
         let actions = ControlProfile::Classic.pad_actions(shoot, PadState::NEUTRAL);
         assert!(actions.tackle && !actions.shoot);
+    }
+
+    #[test]
+    fn pad_combos_map_per_profile() {
+        let pes = ControlProfile::Pes;
+        let attacking = KeyContext::Attacking;
+        // LB+A pared; LB+Y bombeado; LB+B anticipado.
+        let now = pad_state(&[PadButton::A, PadButton::LeftShoulder], (0.0, 0.0));
+        let previous = pad_state(&[PadButton::LeftShoulder], (0.0, 0.0));
+        assert!(pes
+            .pad_action_set(now, previous, attacking)
+            .contains(ControlAction::OneTwo));
+        let now = pad_state(&[PadButton::Y, PadButton::LeftShoulder], (0.0, 0.0));
+        let previous = pad_state(&[PadButton::LeftShoulder], (0.0, 0.0));
+        assert!(pes
+            .pad_action_set(now, previous, attacking)
+            .contains(ControlAction::PassLofted));
+        let now = pad_state(&[PadButton::B, PadButton::LeftShoulder], (0.0, 0.0));
+        let previous = pad_state(&[PadButton::LeftShoulder], (0.0, 0.0));
+        assert!(pes
+            .pad_action_set(now, previous, attacking)
+            .contains(ControlAction::CrossEarly));
+        // X defendiendo: segundo jugador.
+        let now = pad_state(&[PadButton::X], (0.0, 0.0));
+        assert!(pes
+            .pad_action_set(now, PadState::NEUTRAL, KeyContext::Defending)
+            .contains(ControlAction::SecondPress));
+        // Stick derecho: filigrana atacando, cambio dirigido defendiendo.
+        let stick = PadState {
+            right_stick: (0.0, 1.0),
+            ..PadState::NEUTRAL
+        };
+        assert!(pes
+            .pad_stick_actions(stick, PadState::NEUTRAL, attacking)
+            .contains(ControlAction::Skill));
+        assert!(pes
+            .pad_stick_actions(stick, PadState::NEUTRAL, KeyContext::Defending)
+            .contains(ControlAction::Switch));
+        // Sin movimiento del stick no repite.
+        assert!(pes
+            .pad_stick_actions(stick, stick, attacking)
+            .is_empty());
+    }
+
+    #[test]
+    fn pad_keeper_actions_map_per_profile() {
+        let keeper = KeyContext::Keeper;
+        for profile in [ControlProfile::Classic, ControlProfile::Pes] {
+            let a = pad_state(&[PadButton::A], (0.0, 0.0));
+            assert_eq!(
+                profile.pad_action_set(a, PadState::NEUTRAL, keeper).keeper,
+                Some(KeeperAction::ThrowShort)
+            );
+            let y = pad_state(&[PadButton::Y], (0.0, 0.0));
+            assert_eq!(
+                profile.pad_action_set(y, PadState::NEUTRAL, keeper).keeper,
+                Some(KeeperAction::ThrowThrough)
+            );
+            let roll = pad_state(&[PadButton::RightShoulder], (0.0, 0.0));
+            assert_eq!(
+                profile.pad_action_set(roll, PadState::NEUTRAL, keeper).keeper,
+                Some(KeeperAction::Roll)
+            );
+        }
+        // Volea: PES con X, Clásico con B.
+        let x = pad_state(&[PadButton::X], (0.0, 0.0));
+        assert_eq!(
+            ControlProfile::Pes
+                .pad_action_set(x, PadState::NEUTRAL, keeper)
+                .keeper,
+            Some(KeeperAction::Punt)
+        );
+        let b = pad_state(&[PadButton::B], (0.0, 0.0));
+        assert_eq!(
+            ControlProfile::Classic
+                .pad_action_set(b, PadState::NEUTRAL, keeper)
+                .keeper,
+            Some(KeeperAction::Punt)
+        );
+        // Salida: Y sin balón.
+        let y = pad_state(&[PadButton::Y], (0.0, 0.0));
+        assert_eq!(
+            ControlProfile::Pes
+                .pad_action_set(y, PadState::NEUTRAL, KeyContext::KeeperRush)
+                .keeper,
+            Some(KeeperAction::Rush)
+        );
     }
 
     #[test]
@@ -507,6 +2072,96 @@ mod tests {
             ControlProfile::Pes.pad_shot_kind(PadState::NEUTRAL),
             ShotKind::Normal
         );
+        assert!(ControlProfile::Pes.pad_manual_aim(low));
+        assert!(!ControlProfile::Pes.pad_manual_aim(PadState::NEUTRAL));
+    }
+
+    #[test]
+    fn double_tap_tracker_detects_a_second_tap_in_window() {
+        let mut tap = TapTracker::default();
+        assert!(!tap.tap(1.0));
+        // Fuera de la ventana: no cuenta (y pasa a ser el toque anterior).
+        assert!(!tap.tap(1.0 + TapTracker::WINDOW + 0.05));
+        // Dos toques seguidos: cuenta.
+        assert!(tap.tap(1.5));
+        // Un tercer toque encadenado ya no cuenta como doble.
+        assert!(!tap.tap(1.6));
+        tap.reset();
+        assert!(!tap.tap(3.0));
+    }
+
+    #[test]
+    fn stick_directions_use_a_deadzone() {
+        assert_eq!(MoveAxes::from_stick(0.0, 0.0), MoveAxes::default());
+        assert_eq!(
+            MoveAxes::from_stick(0.9, -0.9),
+            MoveAxes { x: 1, y: -1 }
+        );
+        // Justo por debajo de la zona muerta no hay dirección.
+        assert_eq!(
+            MoveAxes::from_stick(STICK_DEADZONE - 0.01, 0.0),
+            MoveAxes::default()
+        );
+        let pad = PadState {
+            left_stick: (0.0, 1.0),
+            right_stick: (-1.0, 0.0),
+            ..PadState::NEUTRAL
+        };
+        assert_eq!(pad.left_dir(), MoveAxes { x: 0, y: 1 });
+        assert_eq!(pad.right_dir(), MoveAxes { x: -1, y: 0 });
+    }
+
+    #[test]
+    fn action_set_merges_and_reports_actions() {
+        let mut set = ActionSet::NONE;
+        assert!(set.is_empty());
+        set.set(ControlAction::PassLofted);
+        assert!(set.pass);
+        assert_eq!(set.pass_kind, PassKind::Lofted);
+        assert!(set.contains(ControlAction::PassLofted));
+        assert!(!set.contains(ControlAction::PassDriven));
+        let mut other = ActionSet::NONE;
+        other.set(ControlAction::Skill);
+        other.dir = MoveAxes { x: 0, y: 1 };
+        set.merge(other);
+        assert!(set.skill);
+        assert_eq!(set.dir, MoveAxes { x: 0, y: 1 });
+        assert_eq!(set.pass_kind, PassKind::Lofted);
+        // Un merge sin variante de pase no pisa la elegida.
+        set.merge(ActionSet::NONE);
+        assert_eq!(set.pass_kind, PassKind::Lofted);
+    }
+
+    #[test]
+    fn help_lines_exist_for_each_profile() {
+        // La ayuda tiene que cubrir las familias nuevas en ambos perfiles.
+        let families = [
+            "pared",
+            "centro raso",
+            "centro anticipado",
+            "bombeado",
+            "conducido",
+            "amague",
+            "control cerrado",
+            "freno",
+            "supercancel",
+            "segundo jugador",
+            "cambio dirigido",
+            "apuntado manual",
+            "Arquero",
+        ];
+        for profile in [ControlProfile::Classic, ControlProfile::Pes] {
+            let lines = profile.help_lines();
+            assert!(!lines.is_empty());
+            assert!(lines.iter().all(|line| !line.is_empty()));
+            let joined = lines.join(" ");
+            for family in families {
+                assert!(
+                    joined.contains(family),
+                    "la ayuda de {profile:?} no menciona {family:?}: {joined}"
+                );
+            }
+        }
     }
 
     #[test]

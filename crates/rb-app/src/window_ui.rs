@@ -24,13 +24,15 @@ use rb_render::{
     WeatherStyle, Window,
 };
 use rb_render::model3d::{corner_flag_mesh, goal_frame_mesh, goal_net_mesh, PLAYER_HEIGHT};
-use rb_sim::{MatchConfig, MatchEngine, MatchEventKind, MatchPlayer, MatchScore, PlayerInput};
+use rb_sim::{KeeperAction, MatchConfig, MatchEngine, MatchEventKind, MatchPlayer, MatchScore, PlayerInput};
 use rb_sim::geometry::{PITCH_LENGTH, PITCH_WIDTH};
 use rb_ui::{
     Action, AppState, Command, MatchReport, MenuItem, Message, PromptTarget, Screen, TeamField,
 };
 
-use crate::controls::{ControlProfile, PadState};
+use crate::controls::{
+    ActionSet, ControlAction, ControlProfile, KeyContext, MoveAxes, PadState, TapTracker,
+};
 use crate::hud_rules::{
     added_time_banner, clock_added_time, draw_event_banner, draw_event_feed,
     goal_disallowed_reason_label, FEED_LIFETIME, FEED_LINES,
@@ -2000,6 +2002,7 @@ enum PauseView {
     SubsOut,
     SubsIn { out: usize },
     Tactics,
+    Controls,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2030,8 +2033,14 @@ impl PauseMenu {
         }
     }
 
-    fn main_items() -> [&'static str; 4] {
-        ["Continuar", "Sustituciones", "Táctica", "Salir del partido"]
+    fn main_items() -> [&'static str; 5] {
+        [
+            "Continuar",
+            "Sustituciones",
+            "Táctica",
+            "Controles",
+            "Salir del partido",
+        ]
     }
 
     fn list_len(&self, engine: &MatchEngine) -> usize {
@@ -2045,6 +2054,7 @@ impl PauseMenu {
                 .count(),
             PauseView::SubsIn { .. } => engine.teams[team].bench_indices().len(),
             PauseView::Tactics => TACTIC_FIELDS.len(),
+            PauseView::Controls => 0,
         }
     }
 
@@ -2087,6 +2097,12 @@ impl PauseMenu {
                     self.message = None;
                     PauseAction::Redraw
                 }
+                3 => {
+                    self.view = PauseView::Controls;
+                    self.cursor = 0;
+                    self.message = None;
+                    PauseAction::Redraw
+                }
                 _ => PauseAction::Quit,
             },
             PauseView::SubsOut => {
@@ -2120,6 +2136,7 @@ impl PauseMenu {
                 PauseAction::Redraw
             }
             PauseView::Tactics => PauseAction::Redraw,
+            PauseView::Controls => PauseAction::Redraw,
         }
     }
 
@@ -2355,6 +2372,27 @@ fn draw_pause_menu(
                 );
             }
         }
+        PauseView::Controls => {
+            text::draw_text(
+                fb,
+                content_x,
+                content_y - 28,
+                "Controles del perfil activo",
+                theme.dim,
+                1,
+            );
+            let line_height = text::text_height(1) + 10;
+            for (index, line) in profile.help_lines().iter().enumerate() {
+                text::draw_text(
+                    fb,
+                    content_x,
+                    content_y + index as i32 * line_height,
+                    line,
+                    theme.text,
+                    1,
+                );
+            }
+        }
     }
 
     if let Some(message) = &menu.message {
@@ -2363,6 +2401,10 @@ fn draw_pause_menu(
     let footer = match menu.view {
         PauseView::Tactics => format!(
             "Perfil {} (P/Back cambia) · W/S elegir · A/D ajustar · Esc volver",
+            profile.label()
+        ),
+        PauseView::Controls => format!(
+            "Perfil {} (P/Back cambia) · Esc volver",
             profile.label()
         ),
         _ => format!(
@@ -2510,6 +2552,70 @@ fn place_kickoff_kicker(engine: &mut MatchEngine, kicking: usize) {
     }
 }
 
+/// Contexto de control de la ranura `slot`: posesión del equipo humano, si el
+/// jugador controlado es arquero y si ese arquero tiene el balón.
+///
+/// El perfil PES usa el contexto para resolver `LB` y el stick derecho
+/// (modificadores atacando, cambio de jugador defendiendo) y para cambiar los
+/// botones del arquero.
+fn key_context(engine: &MatchEngine, slot: usize) -> KeyContext {
+    let team = engine.human_team_slot(slot);
+    let controlled = engine.controlled_index_slot(slot);
+    let keeper = match (team, controlled) {
+        (Some(team), Some(index)) => engine.teams[team].players[index].is_goalkeeper(),
+        _ => false,
+    };
+    let human_has_ball = match (team, engine.ball.owner) {
+        (Some(team), Some(owner)) => owner.team == team,
+        _ => false,
+    };
+    // En una pelota parada manda el ejecutor: los botones de arquero no aplican.
+    if engine.set_piece_state().is_some() {
+        return KeyContext::from_possession(human_has_ball);
+    }
+    let keeper_has_ball = match (team, controlled, engine.ball.owner) {
+        (Some(team), Some(index), Some(owner)) => {
+            owner.team == team && owner.player == index
+        }
+        _ => false,
+    };
+    KeyContext::from_match(human_has_ball, keeper, keeper_has_ball)
+}
+
+/// Traduce un [`ActionSet`] al [`PlayerInput`] que consume el motor.
+///
+/// El remate no se manda acá: se carga mientras se mantiene la tecla y se
+/// dispara al soltarla (ver el bucle del partido). La dirección del stick
+/// derecho se usa como `skill_dir`; si pide un cambio de jugador dirigido, se
+/// encola para aplicarlo después del movimiento del frame.
+fn action_input(actions: ActionSet, move_dir: Vec2, switch_dir: &mut MoveAxes) -> PlayerInput {
+    let dir = Vec2::new(actions.dir.x as f32, actions.dir.y as f32);
+    let mut switch = actions.switch;
+    if switch && !actions.dir.is_zero() {
+        *switch_dir = actions.dir;
+        switch = false;
+    }
+    PlayerInput {
+        move_dir,
+        pass: actions.pass,
+        through: actions.through,
+        tackle: actions.tackle,
+        switch,
+        skill: actions.skill,
+        one_two: actions.one_two,
+        fake: actions.fake,
+        super_cancel: actions.super_cancel,
+        second_press: actions.second_press,
+        manual_aim: actions.manual_aim,
+        closed_control: actions.closed_control,
+        stop: actions.stop,
+        pass_kind: actions.pass_kind,
+        keeper_action: actions.keeper,
+        skill_dir: dir,
+        ..Default::default()
+    }
+}
+
 fn play_match(
     window: &mut Window,
     fb: &mut Framebuffer,
@@ -2576,6 +2682,15 @@ fn play_match(
     let mut last = Instant::now();
     let mut shoot_hold = 0.0f32;
     let mut shoot_hold2 = 0.0f32;
+    // Un amague o una acción de arquero cancelan la carga del remate en curso.
+    let mut shoot_cancelled = false;
+    let mut shoot_cancelled2 = false;
+    // Doble toque del pase: centro raso. Uno por jugador de teclado y por pad.
+    let mut keyboard_taps = [TapTracker::default(); 2];
+    let mut pad_taps = [TapTracker::default(); 2];
+    // Cambio dirigido pedido con el stick derecho: se aplica al final del frame.
+    let mut queued_switch_dir = [MoveAxes::default(); 2];
+    let mut pad_shoot_cancelled = [false; 2];
     let mut shootout_aim = Vec2::ZERO;
     let mut shootout_dive = Vec2::ZERO;
     let mut pad_states = [PadState::NEUTRAL; 2];
@@ -2616,6 +2731,8 @@ fn play_match(
                 InputEvent::Close => break 'match_loop engine.result().unwrap_or_default(),
                 InputEvent::Resize { width, height } => fb.resize(width, height),
                 InputEvent::KeyDown(key) => {
+                    // Las repeticiones de tecla de Windows no cuentan como toque nuevo.
+                    let fresh = !pressed.contains(&key);
                     pressed.insert(key);
                     if intro_active {
                         match key {
@@ -2703,14 +2820,67 @@ fn play_match(
                             profile = profile.next();
                             banner = Some((format!("Perfil de control: {}", profile.label()), 1.6));
                         }
-                        Key::Num0 => engine.apply_input_slot(1, PlayerInput {
-                            pass: true,
-                            ..Default::default()
-                        }),
-                        Key::Num2 => engine.apply_input_slot(1, PlayerInput {
-                            through: true,
-                            ..Default::default()
-                        }),
+                        Key::Num0 => {
+                            // P2 de teclado: con el balón en manos del arquero
+                            // el bloque numérico juega el saque; si no, pasa
+                            // (doble toque = centro raso).
+                            let context = key_context(&engine, 1);
+                            let mut input = if context == KeyContext::Keeper {
+                                PlayerInput {
+                                    keeper_action: Some(KeeperAction::ThrowShort),
+                                    ..Default::default()
+                                }
+                            } else {
+                                PlayerInput {
+                                    pass: true,
+                                    ..Default::default()
+                                }
+                            };
+                            if context != KeyContext::Keeper
+                                && fresh
+                                && keyboard_taps[1].tap(visual_time)
+                            {
+                                input.pass_kind = profile.double_tap_pass_kind();
+                            }
+                            engine.apply_input_slot(1, input);
+                        }
+                        Key::Num2 => {
+                            let context = key_context(&engine, 1);
+                            let mut input = PlayerInput {
+                                through: true,
+                                ..Default::default()
+                            };
+                            match context {
+                                KeyContext::Keeper => {
+                                    input.through = false;
+                                    input.keeper_action = Some(KeeperAction::ThrowThrough);
+                                }
+                                KeyContext::KeeperRush => {
+                                    input.keeper_action = Some(KeeperAction::Rush);
+                                }
+                                _ => {}
+                            }
+                            engine.apply_input_slot(1, input);
+                        }
+                        Key::Num1 if two_player
+                            && key_context(&engine, 1) == KeyContext::Keeper =>
+                        {
+                            // Volea larga: se ejecuta al presionar y cancela la
+                            // carga del remate de P2.
+                            shoot_hold2 = 0.0;
+                            shoot_cancelled2 = true;
+                            engine.apply_input_slot(1, PlayerInput {
+                                keeper_action: Some(KeeperAction::Punt),
+                                ..Default::default()
+                            });
+                        }
+                        Key::Num4 if key_context(&engine, 1) == KeyContext::Keeper => {
+                            // Suelta el balón al piso para jugar con el pie.
+                            engine.apply_input_slot(1, PlayerInput {
+                                keeper_action: Some(KeeperAction::Roll),
+                                ..Default::default()
+                            });
+                        }
                         Key::Num3 => engine.apply_input_slot(1, PlayerInput {
                             tackle: true,
                             ..Default::default()
@@ -2723,18 +2893,55 @@ fn play_match(
                             skill: true,
                             ..Default::default()
                         }),
+                        Key::Num7 => engine.apply_input_slot(1, PlayerInput {
+                            one_two: true,
+                            ..Default::default()
+                        }),
+                        Key::Num8 => {
+                            // Amague: también cancela el remate de P2 en curso.
+                            shoot_hold2 = 0.0;
+                            shoot_cancelled2 = true;
+                            engine.apply_input_slot(1, PlayerInput {
+                                fake: true,
+                                ..Default::default()
+                            });
+                        }
+                        Key::Num9 => engine.apply_input_slot(1, PlayerInput {
+                            stop: true,
+                            ..Default::default()
+                        }),
                         other => {
-                            // Mapeo del jugador 1 según el perfil activo.
-                            let actions = profile.key_actions(other);
+                            // Mapeo del jugador 1 según el perfil activo, el
+                            // contexto (ataque, defensa, arquero) y las
+                            // combinaciones de modificadores mantenidos.
+                            let context = key_context(&engine, 0);
+                            let mut actions =
+                                profile.key_combo_actions(other, &pressed, context);
+                            if fresh
+                                && other == profile.key_double_tap_key()
+                                && keyboard_taps[0].tap(visual_time)
+                            {
+                                actions.set(ControlAction::CrossLow);
+                            }
                             if !actions.is_empty() {
-                                engine.apply_input_slot(0, PlayerInput {
-                                    pass: actions.pass,
-                                    through: actions.through,
-                                    tackle: actions.tackle,
-                                    switch: actions.switch,
-                                    skill: actions.skill,
-                                    ..Default::default()
-                                });
+                                if actions.fake
+                                    || actions.keeper.is_some()
+                                    || actions.pass_kind != rb_sim::PassKind::Auto
+                                {
+                                    // Amague, saque del arquero o pase con
+                                    // variante: no queda un remate cargado.
+                                    shoot_hold = 0.0;
+                                    shoot_cancelled = true;
+                                }
+                                let axes = profile.key_move(&pressed, 0, two_player);
+                                let move_dir =
+                                    Vec2::new(axes.x as f32, axes.y as f32);
+                                let input = action_input(
+                                    actions,
+                                    move_dir,
+                                    &mut queued_switch_dir[0],
+                                );
+                                engine.apply_input_slot(0, input);
                             }
                         }
                     }
@@ -2860,7 +3067,7 @@ fn play_match(
                             shootout_aim.x.clamp(-1.2, 1.2),
                             shootout_aim.y.clamp(-1.2, 1.2),
                         );
-                        if pressed.contains(&Key::J) {
+                        if profile.key_shoot_held(&pressed) {
                             shoot_hold = (shoot_hold + dt).min(1.0);
                         } else if shoot_hold > 0.0 {
                             engine.submit_shootout(
@@ -2881,7 +3088,7 @@ fn play_match(
                             if pressed.contains(&Key::W) || pressed.contains(&Key::Up) {
                                 shootout_dive = Vec2::ZERO;
                             }
-                            if pressed.contains(&Key::J) {
+                            if profile.key_shoot_held(&pressed) {
                                 engine.set_shootout_dive(shootout_dive);
                             }
                         }
@@ -2891,67 +3098,72 @@ fn play_match(
                     }
                 }
             } else {
-            let right = pressed.contains(&Key::D)
-                || (!two_player && pressed.contains(&Key::Right));
-            let left = pressed.contains(&Key::A)
-                || (!two_player && pressed.contains(&Key::Left));
-            let up = pressed.contains(&Key::W) || (!two_player && pressed.contains(&Key::Up));
-            let down = pressed.contains(&Key::S)
-                || (!two_player && pressed.contains(&Key::Down));
-            let move_dir = (Vec2::new(
-                (right as i32 - left as i32) as f32,
-                (up as i32 - down as i32) as f32,
-            ) + pad_dir(0))
+            let move_axes = profile.key_move(&pressed, 0, two_player);
+            let move_dir = (Vec2::new(move_axes.x as f32, move_axes.y as f32) + pad_dir(0))
                 .clamp_length(1.0);
 
             // Remate con carga: mantener la tecla de tiro del perfil y soltar.
+            // Un amague o una acción de arquero cancelan la carga en curso.
             if profile.key_shoot_held(&pressed) {
-                shoot_hold = (shoot_hold + dt).min(1.0);
+                if !shoot_cancelled {
+                    shoot_hold = (shoot_hold + dt).min(1.0);
+                }
             } else if shoot_hold > 0.0 {
-                let power = (shoot_hold / 0.8).clamp(0.15, 1.0);
-                let shot_kind = profile.key_shot_kind(&pressed);
-                engine.apply_input_slot(
-                    0,
-                    PlayerInput {
-                        shoot: true,
-                        shot_power: power,
-                        shot_kind,
-                        ..Default::default()
-                    },
-                );
+                if !shoot_cancelled {
+                    let power = (shoot_hold / 0.8).clamp(0.15, 1.0);
+                    let shot_kind = profile.key_shot_kind(&pressed);
+                    engine.apply_input_slot(
+                        0,
+                        PlayerInput {
+                            shoot: true,
+                            shot_power: power,
+                            shot_kind,
+                            manual_aim: profile.key_manual_aim(&pressed),
+                            ..Default::default()
+                        },
+                    );
+                }
                 shoot_hold = 0.0;
+                shoot_cancelled = false;
+            } else {
+                shoot_cancelled = false;
             }
 
             engine.apply_input_slot(
                 0,
                 PlayerInput {
                     move_dir,
-                    sprint: pressed.contains(&Key::Shift) || pad_sprint(0),
+                    sprint: profile.key_sprint(&pressed) || pad_sprint(0),
                     ..Default::default()
                 },
             );
 
+            let mut move_dir2 = Vec2::ZERO;
             if two_player {
-                let move_dir2 = (Vec2::new(
-                    (pressed.contains(&Key::Right) as i32
-                        - pressed.contains(&Key::Left) as i32) as f32,
-                    (pressed.contains(&Key::Up) as i32
-                        - pressed.contains(&Key::Down) as i32) as f32,
-                ) + pad_dir(1))
-                    .clamp_length(1.0);
+                let move_axes2 = profile.key_move(&pressed, 1, true);
+                move_dir2 =
+                    (Vec2::new(move_axes2.x as f32, move_axes2.y as f32) + pad_dir(1))
+                        .clamp_length(1.0);
                 // Remate del jugador 2 con carga.
                 if pressed.contains(&Key::Num1) {
-                    shoot_hold2 = (shoot_hold2 + dt).min(1.0);
+                    if !shoot_cancelled2 {
+                        shoot_hold2 = (shoot_hold2 + dt).min(1.0);
+                    }
                 } else if shoot_hold2 > 0.0 {
-                    engine.apply_input_slot(
-                        1,
-                        PlayerInput {
-                            shoot: true,
-                            shot_power: (shoot_hold2 / 0.8).clamp(0.15, 1.0),
-                            ..Default::default()
-                        },
-                    );
+                    if !shoot_cancelled2 {
+                        engine.apply_input_slot(
+                            1,
+                            PlayerInput {
+                                shoot: true,
+                                shot_power: (shoot_hold2 / 0.8).clamp(0.15, 1.0),
+                                ..Default::default()
+                            },
+                        );
+                    }
                     shoot_hold2 = 0.0;
+                    shoot_cancelled2 = false;
+                } else {
+                    shoot_cancelled2 = false;
                 }
                 engine.apply_input_slot(
                     1,
@@ -2963,46 +3175,61 @@ fn play_match(
                 );
             }
 
-            // Acciones del gamepad según el perfil activo.
+            // Acciones del gamepad según el perfil activo: base, combinaciones
+            // y stick derecho.
             for slot in 0..2 {
                 let Some(pad) = pads[slot].as_ref() else {
                     continue;
                 };
                 let previous = pad_states[slot];
                 let now = PadState::from_gamepad(pad);
-                let actions = profile.pad_actions(now, previous);
-                let mut action = PlayerInput::default();
-                if actions.pass {
-                    action.pass = true;
+                let context = key_context(&engine, slot);
+                let mut actions = profile.pad_action_set(now, previous, context);
+                actions.merge(profile.pad_stick_actions(now, previous, context));
+                // Doble toque del botón de pase: centro raso.
+                let double_button = profile.pad_double_tap_button();
+                if now.is_down(double_button)
+                    && !previous.is_down(double_button)
+                    && pad_taps[slot].tap(visual_time)
+                {
+                    actions.set(ControlAction::CrossLow);
                 }
-                if actions.through {
-                    action.through = true;
-                }
-                if actions.tackle {
-                    action.tackle = true;
-                }
-                if actions.switch {
-                    action.switch = true;
-                }
-                if actions.skill {
-                    action.skill = true;
-                }
-                if action != PlayerInput::default() {
-                    engine.apply_input_slot(slot, action);
+                if !actions.is_empty() {
+                    if actions.fake
+                        || actions.keeper.is_some()
+                        || actions.pass_kind != rb_sim::PassKind::Auto
+                    {
+                        // Amague, saque del arquero o pase con variante: no
+                        // queda un remate cargado pendiente.
+                        pad_shoot_hold[slot] = 0.0;
+                        pad_shoot_cancelled[slot] = true;
+                    }
+                    let fallback = if slot == 0 { move_dir } else { move_dir2 };
+                    let input =
+                        action_input(actions, fallback, &mut queued_switch_dir[slot]);
+                    engine.apply_input_slot(slot, input);
                 }
                 if profile.pad_shoot_held(now) {
-                    pad_shoot_hold[slot] = (pad_shoot_hold[slot] + dt).min(1.0);
+                    if !pad_shoot_cancelled[slot] {
+                        pad_shoot_hold[slot] = (pad_shoot_hold[slot] + dt).min(1.0);
+                    }
                 } else if pad_shoot_hold[slot] > 0.0 {
-                    engine.apply_input_slot(
-                        slot,
-                        PlayerInput {
-                            shoot: true,
-                            shot_power: (pad_shoot_hold[slot] / 0.8).clamp(0.15, 1.0),
-                            shot_kind: profile.pad_shot_kind(now),
-                            ..Default::default()
-                        },
-                    );
+                    if !pad_shoot_cancelled[slot] {
+                        engine.apply_input_slot(
+                            slot,
+                            PlayerInput {
+                                shoot: true,
+                                shot_power: (pad_shoot_hold[slot] / 0.8).clamp(0.15, 1.0),
+                                shot_kind: profile.pad_shot_kind(now),
+                                manual_aim: profile.pad_manual_aim(now),
+                                ..Default::default()
+                            },
+                        );
+                    }
                     pad_shoot_hold[slot] = 0.0;
+                    pad_shoot_cancelled[slot] = false;
+                } else {
+                    pad_shoot_cancelled[slot] = false;
                 }
                 // `Back` rota el perfil de control durante el partido.
                 if slot == 0 && now.buttons.back && !previous.buttons.back {
@@ -3010,6 +3237,23 @@ fn play_match(
                     banner = Some((format!("Perfil de control: {}", profile.label()), 1.6));
                 }
                 pad_states[slot] = now;
+            }
+
+            // Cambio dirigido con el stick derecho: se aplica al final para que
+            // la dirección no la pise el movimiento del frame.
+            for slot in 0..2 {
+                let dir = queued_switch_dir[slot];
+                if !dir.is_zero() {
+                    engine.apply_input_slot(
+                        slot,
+                        PlayerInput {
+                            switch: true,
+                            move_dir: Vec2::new(dir.x as f32, dir.y as f32),
+                            ..Default::default()
+                        },
+                    );
+                    queued_switch_dir[slot] = MoveAxes::default();
+                }
             }
 
             }
@@ -4353,38 +4597,47 @@ fn render_match(
     apply_post(fb, &PostStyle::default());
     draw_hud(fb, &hud, &sprites, Some(engine.ball.pos));
 
-    // Ayuda del HUD: mapeo del perfil activo (se rota con P).
-    let profile_keys = match profile {
-        ControlProfile::Classic => {
-            "Espacio pasar · L filtrado · J rematar (mantener; Shift+J bajo, Ctrl+J bombeado) · I gambeta · K quitar · Tab cambiar"
-        }
-        ControlProfile::Pes => {
-            "Espacio pasar · L filtrado · J rematar/quitar (mantener; V raso, B bombeado) · Q gambeta · Tab cambiar"
-        }
+    // Ayuda del HUD: mapeo del perfil activo (se rota con P) en varias líneas.
+    let p1_move = match profile {
+        ControlProfile::Classic => "WASD",
+        ControlProfile::Pes => "flechas",
     };
     let hint = if engine.human_count() > 1 {
+        let p2_move = match profile {
+            ControlProfile::Classic => "flechas",
+            // En PES las flechas son del jugador 1.
+            ControlProfile::Pes => "IJKL",
+        };
         format!(
-            "P1: WASD · {profile_keys}  |  P2: flechas · Num0 pasar · Num1 rematar · Num3 quitar · Num5 cambiar · Esc pausa"
+            "P1: {p1_move} mover  |  P2: {p2_move} mover · Num0 pasar · Num1 rematar · Num3 quitar · Num5 cambiar · Esc pausa"
         )
     } else if engine.fixed_human_player(0).is_some() {
         format!(
-            "Modo jugador: un solo jugador · WASD mover · {profile_keys} · C cámara · P perfil · Esc pausa"
+            "Modo jugador: un solo jugador · {p1_move} mover · C cámara · P perfil · Esc pausa"
         )
     } else if engine.set_piece_state().is_some() {
-        "Set piece: WASD apuntar · Espacio pasar · J rematar (mantener) · P perfil · Esc pausa"
-            .to_string()
+        match profile {
+            ControlProfile::Classic => {
+                "Set piece: WASD apuntar · Espacio pasar · J rematar (mantener) · P perfil · Esc pausa"
+                    .to_string()
+            }
+            ControlProfile::Pes => {
+                "Set piece: flechas apuntar · S pasar · D rematar (mantener) · P perfil · Esc pausa"
+                    .to_string()
+            }
+        }
     } else {
-        format!("WASD mover · {profile_keys} · C cámara · P perfil · Esc pausa")
+        format!("{p1_move} mover · C cámara · P perfil · Esc pausa")
     };
     let hint = format!("[Perfil {}] {hint}", profile.label());
-    text::draw_text(
-        fb,
-        16,
-        fb.height() as i32 - 19,
-        &hint,
-        Color::rgb(230, 240, 235),
-        1,
-    );
+    let bottom = fb.height() as i32 - 19;
+    text::draw_text(fb, 16, bottom, &hint, Color::rgb(230, 240, 235), 1);
+    // Líneas de acciones del perfil, de abajo hacia arriba.
+    let mut y = bottom;
+    for line in profile.help_lines().iter().rev() {
+        y -= 13;
+        text::draw_text(fb, 16, y, line, Color::rgb(170, 190, 180), 1);
+    }
 }
 
 /// Texto para el feed del partido y si merece un cartel grande.
@@ -8338,6 +8591,44 @@ mod tests {
         assert!(!engine.set_human_team_slot(1, None));
         menu.cycle_team_slot(&engine);
         assert_eq!(menu.team_slot, 0);
+    }
+
+    #[test]
+    fn pause_menu_opens_the_controls_page() {
+        let mut engine = engine_for_pause();
+        let mut menu = PauseMenu::new();
+        menu.cursor = 3;
+        assert_eq!(menu.activate(&mut engine), PauseAction::Redraw);
+        assert_eq!(menu.view, PauseView::Controls);
+        // La página es sólo informativa: no tiene lista navegable.
+        assert_eq!(menu.list_len(&engine), 0);
+        menu.up(&engine);
+        assert_eq!(menu.cursor, 0);
+        assert!(!menu.back());
+        assert_eq!(menu.view, PauseView::Main);
+    }
+
+    #[test]
+    fn action_input_maps_combo_fields() {
+        let mut queued = MoveAxes::default();
+        let mut actions = ActionSet::NONE;
+        actions.set(ControlAction::PassLofted);
+        actions.set(ControlAction::Skill);
+        actions.dir = MoveAxes { x: 1, y: 0 };
+        let input = action_input(actions, Vec2::new(0.0, 1.0), &mut queued);
+        assert!(input.pass);
+        assert_eq!(input.pass_kind, rb_sim::PassKind::Lofted);
+        assert!(input.skill);
+        assert_eq!(input.skill_dir, Vec2::new(1.0, 0.0));
+        assert_eq!(input.move_dir, Vec2::new(0.0, 1.0));
+        assert!(!input.shoot, "el remate se dispara al soltar");
+        // Un cambio dirigido se encola y no se manda en el acto.
+        let mut actions = ActionSet::NONE;
+        actions.switch = true;
+        actions.dir = MoveAxes { x: 0, y: -1 };
+        let input = action_input(actions, Vec2::ZERO, &mut queued);
+        assert!(!input.switch);
+        assert_eq!(queued, MoveAxes { x: 0, y: -1 });
     }
 
     #[test]
