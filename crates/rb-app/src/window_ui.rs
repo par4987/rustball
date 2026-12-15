@@ -6,7 +6,10 @@ use std::io;
 use std::path::PathBuf;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use rb_audio::{AmbienceKind, AudioEngine, CrowdMood, CrowdReaction, Sound};
+use rb_audio::{
+    AmbienceKind, AudioBus, AudioEngine, CrowdMood, CrowdReaction, MatchOutcome, Scoreline, Sound,
+    StadiumEvent, StandVoice, TournamentNarrative,
+};
 use rb_comp::{Season, SeasonConfig, SeasonMatch};
 use rb_core::json::Json;
 use rb_core::math::Vec2;
@@ -25,8 +28,8 @@ use rb_render::{
 use rb_render::menu as vmenu;
 use rb_sim::geometry::{PITCH_LENGTH, PITCH_WIDTH};
 use rb_sim::{
-    KeeperAction, MatchConfig, MatchEngine, MatchEventKind, MatchPlayer, MatchScore, PlayerInput,
-    RestartKind,
+    KeeperAction, MatchConfig, MatchEngine, MatchEvent, MatchEventKind, MatchPlayer, MatchScore,
+    PlayerInput, RestartKind,
 };
 use rb_ui::{
     Action, AppState, CoachMode, CoachWatcher, Command, GamePlanBook,
@@ -39,11 +42,16 @@ use crate::controls::{
     action_key_block, numpad_actions, ActionSet, ControlAction, ControlProfile, KeyContext,
     MoveAxes, PadState, TapTracker, NUMPAD_PASS, NUMPAD_SHOOT, NUMPAD_SPRINT,
 };
-use crate::display::{DisplayConfig, DisplayMenu};
+use crate::display::{DisplayConfig, DisplayMenu, DisplayOption};
 use crate::hud_rules::{
     added_time_banner, clock_added_time, draw_event_banner, draw_event_feed,
     draw_penalty_execution, draw_penalty_result, draw_set_piece_hud, goal_disallowed_reason_label,
     set_piece_hint, FEED_LIFETIME, FEED_LINES,
+};
+use crate::match_wire::{
+    classify_restart, draw_kit_swatches, draw_restart_card, draw_subtitles,
+    narrative_context, outcome_for, round_label, CommentarySettings, MatchKitColors,
+    MatchNarrative, NarrativeSession, RestartCards, RestartNotice, SubtitleFeed, TeamForm,
 };
 use crate::player_anim::{apply_pose, PoseAnimator, PoseContext};
 
@@ -119,6 +127,7 @@ pub fn run(world: World, max_frames: Option<u32>) -> io::Result<()> {
                 &setup,
                 false,
                 state.coach.enabled(CoachMode::Friendly),
+                &MatchNarrative::friendly(),
                 &mut audio,
             );
             return Ok(());
@@ -563,6 +572,45 @@ fn play_legend_round(
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_nanos() as u64;
+    // Contexto de torneo para el relato: ronda, puesto y últimos resultados
+    // del club tomados de la carrera de la leyenda.
+    let narrative = {
+        let legend = state.legend.as_ref().expect("leyenda activa");
+        let position = legend.position(&state.world);
+        let results: Vec<MatchOutcome> = legend
+            .matches
+            .iter()
+            .filter(|played| played.home == club || played.away == club)
+            .map(|played| {
+                outcome_for(
+                    &rb_comp::MatchResult::new(played.home_goals, played.away_goals),
+                    played.home,
+                    club,
+                )
+            })
+            .collect();
+        let form = TeamForm::from_played((position > 0).then_some(position as u8), None, results);
+        let competition_name = state
+            .world
+            .competition(competition)
+            .map(|competition| competition.name.clone())
+            .unwrap_or_default();
+        MatchNarrative {
+            tournament: Some(
+                TournamentNarrative::new(round_label(&scheduled)).with_name(competition_name),
+            ),
+            home_form: if scheduled.home == club {
+                form.clone()
+            } else {
+                TeamForm::default()
+            },
+            away_form: if scheduled.home == club {
+                TeamForm::default()
+            } else {
+                form
+            },
+        }
+    };
     let score = play_match(
         window,
         fb,
@@ -576,6 +624,7 @@ fn play_legend_round(
         &rb_ui::MultiplayerSetup::default(),
         false,
         state.coach.enabled(CoachMode::Career),
+        &narrative,
         audio,
     )?;
     let _ = state.advance_legend_round_with(Some(score.to_result()));
@@ -594,10 +643,10 @@ fn play_career_round(
 ) -> io::Result<bool> {
     let fixture = state.career.as_ref().and_then(|career| {
         career
-            .next_match()
-            .filter(|scheduled| Some(scheduled.date) == career.next_date())
+            .next_match_fixture()
+            .filter(|(_, _, scheduled)| Some(scheduled.date) == career.next_date())
     });
-    let Some(scheduled) = fixture else {
+    let Some((competition, _, scheduled)) = fixture else {
         return Ok(false);
     };
     let career = state.career.as_ref().expect("carrera activa");
@@ -607,6 +656,23 @@ fn play_career_round(
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_nanos() as u64;
+    // Contexto del torneo para el relato (ronda, tabla, racha y últimos
+    // resultados del equipo en la temporada de la carrera).
+    let narrative = {
+        let competition_name = state
+            .world
+            .competition(competition)
+            .map(|competition| competition.name.clone())
+            .unwrap_or_default();
+        MatchNarrative::from_season(
+            career.season_state(),
+            competition,
+            scheduled.home,
+            scheduled.away,
+            round_label(&scheduled),
+            competition_name,
+        )
+    };
     let mut info = PreMatchInfo {
         title: "Previa de la jornada".into(),
         breadcrumb: String::new(),
@@ -655,6 +721,7 @@ fn play_career_round(
             &rb_ui::MultiplayerSetup::default(),
             false,
             state.coach.enabled(CoachMode::Career),
+            &narrative,
             audio,
         )?,
         PreMatchChoice::Simulate(score) => score,
@@ -701,6 +768,7 @@ fn launch_friendly(
         &setup,
         launch.player_lock,
         state.coach.enabled(CoachMode::Friendly),
+        &MatchNarrative::friendly(),
         audio,
     )?;
     state.last_match = Some(MatchReport {
@@ -950,6 +1018,13 @@ pub fn snapshot(world: World, dir: &str) -> io::Result<()> {
     // Para QA, usar equipos con plantel completo.
     ids.sort_by_key(|id| std::cmp::Reverse(world.players_of(*id).len()));
     if ids.len() >= 2 {
+        // Camisetas sin choque: todas las capturas del partido usan los
+        // colores que rb-ui resuelve para estos dos equipos.
+        let kit_colors = MatchKitColors::for_match(&world, ids[0], ids[1]);
+        let home_color = kit_colors.home;
+        let away_color = kit_colors.away;
+        let home_gk = kit_colors.home_goalkeeper;
+        let away_gk = kit_colors.away_goalkeeper;
         let config = MatchConfig {
             home: ids[0],
             away: ids[1],
@@ -984,10 +1059,10 @@ pub fn snapshot(world: World, dir: &str) -> io::Result<()> {
                 &engine,
                 &engine.teams[0].name,
                 &engine.teams[1].name,
-                Color::rgb(200, 48, 48),
-                Color::rgb(48, 96, 200),
-                Color::rgb(0, 170, 0),
-                Color::rgb(255, 136, 0),
+                home_color,
+                away_color,
+                home_gk,
+                away_gk,
                 CameraMode::Broadcast,
                 world.settings.camera_height,
                 engine.ball.pos,
@@ -1013,10 +1088,10 @@ pub fn snapshot(world: World, dir: &str) -> io::Result<()> {
                 &engine,
                 &engine.teams[0].name,
                 &engine.teams[1].name,
-                Color::rgb(200, 48, 48),
-                Color::rgb(48, 96, 200),
-                Color::rgb(0, 170, 0),
-                Color::rgb(255, 136, 0),
+                home_color,
+                away_color,
+                home_gk,
+                away_gk,
                 mode,
                 world.settings.camera_height,
                 engine.ball.pos,
@@ -1041,10 +1116,10 @@ pub fn snapshot(world: World, dir: &str) -> io::Result<()> {
             &engine,
             &engine.teams[0].name,
             &engine.teams[1].name,
-            Color::rgb(200, 48, 48),
-            Color::rgb(48, 96, 200),
-            Color::rgb(0, 170, 0),
-            Color::rgb(255, 136, 0),
+            home_color,
+            away_color,
+            home_gk,
+            away_gk,
             CameraMode::Close,
             world.settings.camera_height,
             engine.referee_position().0,
@@ -1078,10 +1153,10 @@ pub fn snapshot(world: World, dir: &str) -> io::Result<()> {
         let mut closeup_animator = PoseAnimator::new();
         warm_up_referee(&mut closeup_animator, &engine, 45);
         let referee_shirt = crate::player_model::referee_shirt_color(&[
-            Color::rgb(200, 48, 48),
-            Color::rgb(48, 96, 200),
-            Color::rgb(0, 170, 0),
-            Color::rgb(255, 136, 0),
+            home_color,
+            away_color,
+            home_gk,
+            away_gk,
         ]);
         render_referee_closeup(
             &mut match_fb,
@@ -1246,10 +1321,10 @@ pub fn snapshot(world: World, dir: &str) -> io::Result<()> {
                 &preview_engine,
                 &preview_engine.teams[0].name,
                 &preview_engine.teams[1].name,
-                Color::rgb(200, 48, 48),
-                Color::rgb(48, 96, 200),
-                Color::rgb(0, 170, 0),
-                Color::rgb(255, 136, 0),
+                home_color,
+                away_color,
+                home_gk,
+                away_gk,
                 CameraMode::Broadcast,
                 world.settings.camera_height,
                 preview_engine.ball.pos,
@@ -1299,10 +1374,10 @@ pub fn snapshot(world: World, dir: &str) -> io::Result<()> {
             &multi_engine,
             &multi_engine.teams[0].name,
             &multi_engine.teams[1].name,
-            Color::rgb(200, 48, 48),
-            Color::rgb(48, 96, 200),
-            Color::rgb(0, 170, 0),
-            Color::rgb(255, 136, 0),
+            home_color,
+            away_color,
+            home_gk,
+            away_gk,
             CameraMode::Broadcast,
             world.settings.camera_height,
             multi_engine.ball.pos,
@@ -1333,10 +1408,10 @@ pub fn snapshot(world: World, dir: &str) -> io::Result<()> {
                 &engine,
                 &engine.teams[0].name,
                 &engine.teams[1].name,
-                Color::rgb(200, 48, 48),
-                Color::rgb(48, 96, 200),
-                Color::rgb(0, 170, 0),
-                Color::rgb(255, 136, 0),
+                home_color,
+                away_color,
+                home_gk,
+                away_gk,
                 CameraMode::Broadcast,
                 world.settings.camera_height,
                 engine.ball.pos,
@@ -1368,10 +1443,10 @@ pub fn snapshot(world: World, dir: &str) -> io::Result<()> {
             &engine,
             &engine.teams[0].name,
             &engine.teams[1].name,
-            Color::rgb(200, 48, 48),
-            Color::rgb(48, 96, 200),
-            Color::rgb(0, 170, 0),
-            Color::rgb(255, 136, 0),
+            home_color,
+            away_color,
+            home_gk,
+            away_gk,
             CameraMode::Broadcast,
             world.settings.camera_height,
             engine.ball.pos,
@@ -1428,8 +1503,8 @@ pub fn snapshot(world: World, dir: &str) -> io::Result<()> {
         let intro = rb_render::MatchIntro {
             home_name: engine.teams[0].name.as_str(),
             away_name: engine.teams[1].name.as_str(),
-            home_color: Color::rgb(200, 48, 48),
-            away_color: Color::rgb(48, 96, 200),
+            home_color,
+            away_color,
             home_formation: engine.teams[0].formation.name.as_str(),
             away_formation: engine.teams[1].formation.name.as_str(),
             stadium: stadium.as_str(),
@@ -1450,7 +1525,7 @@ pub fn snapshot(world: World, dir: &str) -> io::Result<()> {
             .unwrap_or_else(|| ("Julián Pérez".to_string(), 10, engine.ball.pos));
         let celebration = Celebration {
             team_name: engine.teams[0].name.clone(),
-            color: Color::rgb(200, 48, 48),
+            color: home_color,
             scorer: scorer.0.clone(),
             minute: 63.0,
             timer: CELEBRATION_SECONDS - 1.2,
@@ -1464,10 +1539,10 @@ pub fn snapshot(world: World, dir: &str) -> io::Result<()> {
             &mut match_fb,
             &engine,
             &celebration,
-            Color::rgb(200, 48, 48),
-            Color::rgb(48, 96, 200),
-            Color::rgb(0, 170, 0),
-            Color::rgb(255, 136, 0),
+            home_color,
+            away_color,
+            home_gk,
+            away_gk,
             world.settings.camera_height,
             6.0,
         );
@@ -1480,10 +1555,10 @@ pub fn snapshot(world: World, dir: &str) -> io::Result<()> {
             &mut match_fb,
             &engine,
             &late_celebration,
-            Color::rgb(200, 48, 48),
-            Color::rgb(48, 96, 200),
-            Color::rgb(0, 170, 0),
-            Color::rgb(255, 136, 0),
+            home_color,
+            away_color,
+            home_gk,
+            away_gk,
             world.settings.camera_height,
             9.0,
         );
@@ -1497,7 +1572,7 @@ pub fn snapshot(world: World, dir: &str) -> io::Result<()> {
             timer: 0.0,
             scorer: scorer.0.clone(),
             team_name: engine.teams[0].name.clone(),
-            team_color: Color::rgb(200, 48, 48),
+            team_color: home_color,
             minute: 63.0,
             scorer_team: 0,
             scorer_number: Some(scorer.1),
@@ -1507,10 +1582,10 @@ pub fn snapshot(world: World, dir: &str) -> io::Result<()> {
             &replay,
             &engine.teams[0].name,
             &engine.teams[1].name,
-            Color::rgb(200, 48, 48),
-            Color::rgb(48, 96, 200),
-            Color::rgb(0, 170, 0),
-            Color::rgb(255, 136, 0),
+            home_color,
+            away_color,
+            home_gk,
+            away_gk,
             &engine,
             8.0,
         );
@@ -1538,10 +1613,10 @@ pub fn snapshot(world: World, dir: &str) -> io::Result<()> {
                 &info,
                 &engine.teams[0].name,
                 &engine.teams[1].name,
-                Color::rgb(200, 48, 48),
-                Color::rgb(48, 96, 200),
-                Color::rgb(0, 170, 0),
-                Color::rgb(255, 136, 0),
+                home_color,
+                away_color,
+                home_gk,
+                away_gk,
                 Vec2::new(0.0, 0.35),
                 Vec2::ZERO,
                 Some(0),
@@ -1570,8 +1645,8 @@ pub fn snapshot(world: World, dir: &str) -> io::Result<()> {
             &summary_engine,
             &engine.teams[0].name,
             &engine.teams[1].name,
-            Color::rgb(200, 48, 48),
-            Color::rgb(48, 96, 200),
+            home_color,
+            away_color,
             &theme,
         );
         write_bmp(&match_fb, &format!("{dir}/summary.bmp"))?;
@@ -1608,10 +1683,10 @@ pub fn snapshot(world: World, dir: &str) -> io::Result<()> {
                 &set_piece_engine,
                 &engine.teams[0].name,
                 &engine.teams[1].name,
-                Color::rgb(200, 48, 48),
-                Color::rgb(48, 96, 200),
-                Color::rgb(0, 170, 0),
-                Color::rgb(255, 136, 0),
+                home_color,
+                away_color,
+                home_gk,
+                away_gk,
                 CameraMode::Broadcast,
                 world.settings.camera_height,
                 set_piece_engine.ball.pos,
@@ -1679,9 +1754,9 @@ pub fn snapshot(world: World, dir: &str) -> io::Result<()> {
                 let py = 30.0 + (index / 5) as f32 * 7.0;
                 let rig = crate::player_rig::rig_for(sim_pose, &qa_gait(index, sim_pose));
                 let color = if index % 2 == 0 {
-                    Color::rgb(200, 48, 48)
+                    home_color
                 } else {
-                    Color::rgb(48, 96, 200)
+                    away_color
                 };
                 let mesh = crate::player_model::player_mesh(
                     &rig,
@@ -1726,9 +1801,9 @@ pub fn snapshot(world: World, dir: &str) -> io::Result<()> {
                 let py = 30.0 + (index / 5) as f32 * 6.0;
                 let rig = crate::player_rig::rig_for(sim_pose, &qa_gait(index, sim_pose));
                 let color = if index % 2 == 0 {
-                    Color::rgb(200, 48, 48)
+                    home_color
                 } else {
-                    Color::rgb(48, 96, 200)
+                    away_color
                 };
                 let mesh = crate::player_model::player_mesh(
                     &rig,
@@ -1806,9 +1881,9 @@ pub fn snapshot(world: World, dir: &str) -> io::Result<()> {
                     },
                 );
                 let kit = if index % 2 == 0 {
-                    Color::rgb(200, 48, 48)
+                    home_color
                 } else {
-                    Color::rgb(48, 96, 200)
+                    away_color
                 };
                 let mesh = crate::player_model::player_mesh(
                     &rig,
@@ -1877,10 +1952,10 @@ pub fn snapshot(world: World, dir: &str) -> io::Result<()> {
                 engine,
                 &engine.teams[0].name,
                 &engine.teams[1].name,
-                Color::rgb(200, 48, 48),
-                Color::rgb(48, 96, 200),
-                Color::rgb(0, 170, 0),
-                Color::rgb(255, 136, 0),
+                home_color,
+                away_color,
+                home_gk,
+                away_gk,
                 CameraMode::Broadcast,
                 world.settings.camera_height,
                 engine.ball.pos,
@@ -2021,9 +2096,9 @@ pub fn snapshot(world: World, dir: &str) -> io::Result<()> {
                         ..crate::player_rig::GaitInput::default()
                     };
                     let color = if column % 2 == 0 {
-                        Color::rgb(200, 48, 48)
+                        home_color
                     } else {
-                        Color::rgb(48, 96, 200)
+                        away_color
                     };
                     let build = crate::player_model::PlayerBuild::for_player(
                         column as u8 * 5 + 2,
@@ -2063,9 +2138,9 @@ pub fn snapshot(world: World, dir: &str) -> io::Result<()> {
                         ..crate::player_rig::GaitInput::default()
                     };
                     let color = if column % 2 == 0 {
-                        Color::rgb(200, 48, 48)
+                        home_color
                     } else {
-                        Color::rgb(48, 96, 200)
+                        away_color
                     };
                     let build = crate::player_model::PlayerBuild::for_player(
                         column as u8 * 5 + 4,
@@ -2125,9 +2200,9 @@ pub fn snapshot(world: World, dir: &str) -> io::Result<()> {
                         ..crate::player_rig::GaitInput::default()
                     };
                     let color = if column % 2 == 0 {
-                        Color::rgb(200, 48, 48)
+                        home_color
                     } else {
-                        Color::rgb(48, 96, 200)
+                        away_color
                     };
                     let build = crate::player_model::PlayerBuild::for_player(
                         column as u8 * 6 + 3,
@@ -2141,6 +2216,177 @@ pub fn snapshot(world: World, dir: &str) -> io::Result<()> {
             draw_rig_row(&mut row_fb, &rig_strip_camera(), &rigs, yaw);
             write_bmp(&row_fb, &format!("{dir}/action_{slug}.bmp"))?;
         }
+
+        // Relato en pantalla, carteles de reglamento y kits sin choque.
+        snapshot_commentary(dir, &world, &engine, &mut match_fb)?;
+    }
+    Ok(())
+}
+
+/// Capturas de QA del relato en pantalla, los carteles de reinicio y los kits
+/// elegidos para el partido. Se dibujan sin ventana, con el mismo código que
+/// usa el partido jugable.
+fn snapshot_commentary(
+    dir: &str,
+    world: &World,
+    engine: &MatchEngine,
+    fb: &mut Framebuffer,
+) -> io::Result<()> {
+    let home = engine.teams[0].team_id;
+    let away = engine.teams[1].team_id;
+    let theme = menu_theme();
+
+    // Kits del partido lado a lado, con origen y distancia perceptual.
+    let mut kits_fb = Framebuffer::new(1280, 720);
+    draw_kit_swatches(&mut kits_fb, world, home, away);
+    write_bmp(&kits_fb, &format!("{dir}/kits_swatches.bmp"))?;
+
+    // Ajustes del relato tal como se editan desde el menú de pantalla (F10).
+    let display = DisplayConfig::default();
+    let mut settings_menu = DisplayMenu::new(&display, &[(1920, 1080), (1280, 720)], (1920, 1080));
+    if let Some(index) = settings_menu
+        .options
+        .iter()
+        .position(|option| matches!(option, DisplayOption::CommentaryEnabled))
+    {
+        settings_menu.cursor = index;
+    }
+    let mut settings_fb = Framebuffer::new(1280, 720);
+    draw_menu_background(&mut settings_fb, &theme);
+    draw_display_overlay(&mut settings_fb, &theme, &settings_menu, &display);
+    write_bmp(&settings_fb, &format!("{dir}/commentary_settings.bmp"))?;
+
+    // Cuadro de partido con los kits elegidos: base de las capturas del relato.
+    let kit_colors = MatchKitColors::for_match(world, home, away);
+    let mut animator = PoseAnimator::new();
+    warm_up_animator(&mut animator, engine, 45);
+    render_match(
+        fb,
+        engine,
+        &engine.teams[0].name,
+        &engine.teams[1].name,
+        kit_colors.home,
+        kit_colors.away,
+        kit_colors.home_goalkeeper,
+        kit_colors.away_goalkeeper,
+        CameraMode::Broadcast,
+        world.settings.camera_height,
+        engine.ball.pos,
+        ControlProfile::default(),
+        &rb_ui::MultiplayerSetup::default(),
+        3.0,
+        &[],
+        &mut animator,
+        1.0 / 60.0,
+        0.0,
+        None,
+    );
+    let base: Vec<u32> = fb.pixels().to_vec();
+
+    // Relato: contexto de torneo y estadísticas del partido pasados por el
+    // mismo motor que en juego.
+    let narrative = MatchNarrative {
+        tournament: Some(
+            TournamentNarrative::new("Fecha 7").with_name("Liga Nacional de Ejemplo"),
+        ),
+        home_form: TeamForm::from_played(
+            Some(3),
+            Some(14),
+            [MatchOutcome::Win, MatchOutcome::Win, MatchOutcome::Draw],
+        ),
+        away_form: TeamForm::from_played(Some(8), Some(9), [MatchOutcome::Loss, MatchOutcome::Draw]),
+    };
+    let mut audio = AudioEngine::silent();
+    let settings = CommentarySettings::default();
+    audio.narrative_mut().set_max_lines(settings.max_lines());
+    let context = narrative_context(
+        engine,
+        &narrative,
+        vec![StadiumEvent::Goal { home: true }, StadiumEvent::Corner],
+    );
+    let lines = audio.observe_narrative(&context);
+    let mut feed = SubtitleFeed::default();
+    for line in &lines {
+        feed.push_line(line);
+    }
+    feed.tick(0.3);
+    draw_subtitles(fb, &feed, settings, false);
+    write_bmp(fb, &format!("{dir}/commentary_subtitles.bmp"))?;
+
+    // Con el relato apagado no queda ningún subtítulo sobre el mismo cuadro.
+    fb.pixels_mut().copy_from_slice(&base);
+    draw_subtitles(
+        fb,
+        &feed,
+        CommentarySettings {
+            enabled: false,
+            ..settings
+        },
+        false,
+    );
+    write_bmp(fb, &format!("{dir}/commentary_off.bmp"))?;
+
+    // Carteles de reglamento: cada tipo sobre el mismo cuadro del partido.
+    let team = engine.teams[0].team_id;
+    let player = engine.teams[0]
+        .players
+        .first()
+        .map(|player| player.player_id)
+        .unwrap_or(PlayerId(0));
+    let minute = engine.clock.elapsed / 60.0;
+    let cases: [(&str, RestartKind, Option<MatchEventKind>); 7] = [
+        (
+            "kickoff",
+            RestartKind::Kickoff,
+            Some(MatchEventKind::Kickoff { team }),
+        ),
+        (
+            "throw_in",
+            RestartKind::ThrowIn,
+            Some(MatchEventKind::ThrowIn { team }),
+        ),
+        (
+            "corner",
+            RestartKind::Corner,
+            Some(MatchEventKind::Corner { team }),
+        ),
+        (
+            "foul",
+            RestartKind::FreeKick,
+            Some(MatchEventKind::Foul { team, player }),
+        ),
+        (
+            "yellow",
+            RestartKind::FreeKick,
+            Some(MatchEventKind::YellowCard { team, player }),
+        ),
+        (
+            "offside",
+            RestartKind::FreeKick,
+            Some(MatchEventKind::Offside { team, player }),
+        ),
+        (
+            "penalty",
+            RestartKind::Penalty,
+            Some(MatchEventKind::PenaltyAwarded { team }),
+        ),
+    ];
+    for (slug, restart, cause) in cases {
+        fb.pixels_mut().copy_from_slice(&base);
+        let events: Vec<MatchEvent> = cause
+            .map(|kind| MatchEvent { minute, kind })
+            .into_iter()
+            .collect();
+        let classification = classify_restart(restart, &events, engine.clock.elapsed);
+        let notice = RestartNotice {
+            kind: classification.kind,
+            title: classification.kind.label(),
+            detail: engine.teams[0].short_name.clone(),
+            remaining: 1.1,
+            duration: 2.2,
+        };
+        draw_restart_card(fb, &notice);
+        write_bmp(fb, &format!("{dir}/restart_{slug}.bmp"))?;
     }
     Ok(())
 }
@@ -3836,7 +4082,15 @@ fn draw_display_overlay(
     let panel_h = (height - 120).clamp(200, 560);
     let x = (width - panel_w) / 2;
     let y = (height - panel_h) / 2;
-    draw_pes_panel(fb, theme, x, y, panel_w, panel_h, Some("PANTALLA"));
+    draw_pes_panel(
+        fb,
+        theme,
+        x,
+        y,
+        panel_w,
+        panel_h,
+        Some("PANTALLA Y RELATO"),
+    );
 
     let row_h = 30;
     let list_top = y + 46;
@@ -3922,6 +4176,14 @@ fn kit_color(world: &World, team: TeamId, goalkeeper: bool) -> Color {
             })
         })
         .unwrap_or(Color::rgb(200, 48, 48))
+}
+
+/// Guarda los ajustes del relato junto a las preferencias de la app.
+fn persist_commentary(settings: CommentarySettings) {
+    let dir = rb_ui::saves_dir();
+    let mut display = DisplayConfig::load(&dir).unwrap_or_default();
+    display.commentary = settings;
+    let _ = display.save(&dir);
 }
 
 fn team_name(world: &World, team: TeamId) -> String {
@@ -4593,6 +4855,15 @@ fn draw_pause_menu(
                     1,
                 );
             }
+            // Teclas del relato en pantalla, junto al resto de controles.
+            text::draw_text(
+                fb,
+                content_x,
+                content_y + (offset + active.len() as i32 + 1) * line_height,
+                "Relato: N prende/apaga · V subtítulos · F6/F7 volumen",
+                theme.dim,
+                1,
+            );
         }
     }
 
@@ -6373,6 +6644,7 @@ fn play_match(
     controls: &rb_ui::MultiplayerSetup,
     player_lock: bool,
     coach: bool,
+    narrative: &MatchNarrative,
     audio: &mut AudioEngine,
 ) -> io::Result<MatchScore> {
     let config = MatchConfig {
@@ -6427,10 +6699,13 @@ fn play_match(
         .team(home)
         .map(|team| team.stadium.clone())
         .unwrap_or_default();
-    let home_color = kit_color(world, home, false);
-    let away_color = kit_color(world, away, false);
-    let home_gk = kit_color(world, home, true);
-    let away_gk = kit_color(world, away, true);
+    // Camisetas sin choque: rb-ui resuelve los cuatro colores del partido
+    // (campo y arquero de cada equipo) en vez de usar los crudos del equipo.
+    let kit_colors = MatchKitColors::for_match(world, home, away);
+    let home_color = kit_colors.home;
+    let away_color = kit_colors.away;
+    let home_gk = kit_colors.home_goalkeeper;
+    let away_gk = kit_colors.away_goalkeeper;
 
     let theme = menu_theme();
     let mut pressed: HashSet<Key> = HashSet::new();
@@ -6483,9 +6758,24 @@ fn play_match(
     let mut transition = rb_render::SceneTransition::new();
     let mut intro_active = smoke_frames.is_none();
     let mut intro_timer = MATCH_INTRO_SECONDS;
+    // La música de menú se retoma al salir del partido; la tribuna y los
+    // cantos del partido arrancan acá y se apagan al final.
+    let menu_music_was_playing = audio.is_menu_music_playing();
     audio.stop_menu_music();
+    audio.set_commentary_teams(home_name.clone(), away_name.clone());
+    let mut commentary = DisplayConfig::load(&rb_ui::saves_dir())
+        .map(|display| display.commentary)
+        .unwrap_or_default();
+    let mut narrative_session = NarrativeSession::new(commentary);
+    narrative_session.apply_audio(audio);
+    audio.set_stand_voice(match engine.human_team() {
+        Some(1) => StandVoice::Away,
+        _ => StandVoice::Home,
+    });
+    audio.set_auto_chant(true);
     audio.set_crowd_mood(CrowdMood::Calm);
     audio.start_crowd();
+    let mut restart_cards = RestartCards::default();
     let mut mood_timer = 0.0f32;
     let mut visual_time = 0.0f32;
     // Decisiones de pelota parada (apuntado, palo, potencia) y cartel del penal.
@@ -6676,6 +6966,54 @@ fn play_match(
                             banner = Some(Banner::new(
                                 format!("Perfil de control: {}", profile.label()),
                                 1.6,
+                            ));
+                        }
+                        // Relato en pantalla: prender/apagar, subtítulos y
+                        // volumen, sin salir del partido.
+                        Key::N => {
+                            commentary = commentary.toggled_enabled();
+                            narrative_session.set_settings(commentary, audio);
+                            persist_commentary(commentary);
+                            banner = Some(Banner::new(
+                                format!(
+                                    "Relato: {}",
+                                    if commentary.enabled {
+                                        "activado"
+                                    } else {
+                                        "desactivado"
+                                    }
+                                ),
+                                1.6,
+                            ));
+                        }
+                        Key::V => {
+                            commentary = commentary.toggled_subtitles();
+                            narrative_session.set_settings(commentary, audio);
+                            persist_commentary(commentary);
+                            banner = Some(Banner::new(
+                                format!(
+                                    "Subtítulos: {}",
+                                    if commentary.subtitles { "sí" } else { "no" }
+                                ),
+                                1.6,
+                            ));
+                        }
+                        Key::F6 => {
+                            commentary = commentary.stepped_volume(-1);
+                            narrative_session.set_settings(commentary, audio);
+                            persist_commentary(commentary);
+                            banner = Some(Banner::new(
+                                format!("Volumen del relato: {}%", commentary.volume_percent()),
+                                1.4,
+                            ));
+                        }
+                        Key::F7 => {
+                            commentary = commentary.stepped_volume(1);
+                            narrative_session.set_settings(commentary, audio);
+                            persist_commentary(commentary);
+                            banner = Some(Banner::new(
+                                format!("Volumen del relato: {}%", commentary.volume_percent()),
+                                1.4,
                             ));
                         }
                         other => {
@@ -7310,6 +7648,8 @@ fn play_match(
                     }
                     feed.push((description, 0.0));
                 }
+                // El relato con contexto recibe los hechos que tienen voz propia.
+                narrative_session.push_event(&engine, &event.kind);
             }
             event_index = engine.events().len();
             mood_timer = (mood_timer - dt).max(0.0);
@@ -7332,6 +7672,14 @@ fn play_match(
 
         // Envejecer feed, cartel, momentos y transición.
         let frame_dt = 0.016;
+        // Relato en pantalla: observa el partido cada tanto, drena la cola de
+        // relato, expira subtítulos y ajusta la tribuna al volumen elegido.
+        narrative_session.tick(audio, &engine, narrative, frame_dt);
+        audio.set_scoreline(Scoreline::new(engine.teams[0].score, engine.teams[1].score));
+        audio.set_bus_volume(
+            AudioBus::Crowd,
+            commentary.crowd_duck_gain(narrative_session.subtitle_active()),
+        );
         for entry in feed.iter_mut() {
             entry.1 += frame_dt;
         }
@@ -7478,19 +7826,39 @@ fn play_match(
             draw_referee_card(fb, &camera, &engine, color, progress);
         }
 
-        // Cartel de gol/tarjeta, feed y barra de momentos.
+        // Cartel de gol/tarjeta, feed y barra de momentos. El cartel de
+        // reglamento de la pausa de escena manda: no se pisan.
+        let restart_card = if pause.is_none() && celebration.is_none() && replay.is_none() {
+            restart_cards.update(&engine).cloned()
+        } else {
+            None
+        };
         if let Some(current) = &banner {
-            match current.kind {
-                Some(kind) => {
-                    rb_render::draw_moment_banner(fb, kind, &current.text, current.progress())
+            if restart_card.is_none() {
+                match current.kind {
+                    Some(kind) => {
+                        rb_render::draw_moment_banner(fb, kind, &current.text, current.progress())
+                    }
+                    None => draw_event_banner(fb, &current.text),
                 }
-                None => draw_event_banner(fb, &current.text),
             }
         }
         draw_event_feed(fb, &feed);
         if replay.is_none() && celebration.is_none() {
             let moments_x = fb.width() as i32 - 450;
             rb_render::draw_moment_bar(fb, &moments, moments_x, 64);
+        }
+        if let Some(notice) = &restart_card {
+            draw_restart_card(fb, notice);
+        }
+        // Subtítulos del relator: abajo y sin tapar el marcador.
+        if pause.is_none() {
+            draw_subtitles(
+                fb,
+                narrative_session.feed(),
+                commentary,
+                engine.set_piece_state().is_some(),
+            );
         }
 
         // Barras de potencia de remate (una por ranura humana).
@@ -7545,7 +7913,12 @@ fn play_match(
     };
 
     audio.stop_crowd();
+    audio.set_stand_chant(None);
+    audio.set_bus_volume(AudioBus::Crowd, 1.0);
     audio.set_weather_ambience(None);
+    if menu_music_was_playing {
+        audio.start_menu_music();
+    }
     Ok(final_score)
 }
 
@@ -10386,6 +10759,8 @@ fn training_mode(
     let Some(team) = team else {
         return Ok(());
     };
+    // El entrenamiento corta la música de menú; al salir se retoma.
+    let menu_music_was_playing = audio.is_menu_music_playing();
     audio.stop_menu_music();
     let player_color = kit_color(&state.world, team, false);
     let gk_color = kit_color(&state.world, team, true);
@@ -10423,6 +10798,9 @@ fn training_mode(
         engine.drill.label(),
         engine.score
     )));
+    if menu_music_was_playing {
+        audio.start_menu_music();
+    }
     Ok(())
 }
 
@@ -11165,7 +11543,6 @@ fn play_competition_mode(
         state.message = Some(Message::err("la competición necesita al menos 2 equipos"));
         return Ok(());
     }
-    audio.stop_menu_music();
     let rules = competition.rules.clone();
     let save_dir = state.save_dir.clone();
     let fresh_seed = || {
@@ -11302,6 +11679,16 @@ fn play_competition_mode(
                     } else {
                         "VISITANTE".into()
                     };
+                    // Contexto de torneo para el relato: ronda, tabla, racha y
+                    // últimos resultados de los dos equipos en la temporada.
+                    let narrative = MatchNarrative::from_season(
+                        &season,
+                        competition_id,
+                        scheduled.home,
+                        scheduled.away,
+                        round_label(&scheduled),
+                        competition.name.clone(),
+                    );
                     let score = match pre_match_screen(
                         window,
                         fb,
@@ -11325,6 +11712,7 @@ fn play_competition_mode(
                             &rb_ui::MultiplayerSetup::default(),
                             false,
                             state.coach.enabled(CoachMode::Competition),
+                            &narrative,
                             audio,
                         )?,
                         PreMatchChoice::Simulate(score) => score,

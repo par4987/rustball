@@ -22,6 +22,8 @@ use rb_render::{
 };
 use rb_ui::CoachSettings;
 
+use crate::match_wire::CommentarySettings;
+
 /// Nombre del archivo de configuración de pantalla dentro de `saves/`.
 pub const DISPLAY_FILE: &str = "display.json";
 
@@ -30,13 +32,15 @@ pub const DISPLAY_FILE: &str = "display.json";
 /// El modelo del juego (`rb_data::GameSettings`) guarda lo que afecta a la
 /// partida; las preferencias de la aplicación (pantalla y entrenador dinámico
 /// del rival) se persisten acá, en `saves/display.json`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct DisplayConfig {
     pub fullscreen: bool,
     pub width: u32,
     pub height: u32,
     /// Entrenador dinámico del rival por modo de juego.
     pub coach: CoachSettings,
+    /// Relato en pantalla: interruptor, subtítulos y volumen.
+    pub commentary: CommentarySettings,
 }
 
 impl Default for DisplayConfig {
@@ -49,6 +53,7 @@ impl Default for DisplayConfig {
             width: 1280,
             height: 720,
             coach: CoachSettings::default(),
+            commentary: CommentarySettings::default(),
         }
     }
 }
@@ -78,6 +83,7 @@ impl DisplayConfig {
             ("width".into(), Json::Num(self.width as f64)),
             ("height".into(), Json::Num(self.height as f64)),
             ("coach".into(), self.coach.to_json()),
+            ("commentary".into(), self.commentary.to_json()),
         ])
     }
 
@@ -89,6 +95,10 @@ impl DisplayConfig {
             .get("coach")
             .map(CoachSettings::from_json)
             .unwrap_or_default();
+        let commentary = json
+            .get("commentary")
+            .map(CommentarySettings::from_json)
+            .unwrap_or_default();
         if !is_valid_resolution(width, height) {
             return None;
         }
@@ -97,6 +107,7 @@ impl DisplayConfig {
             width,
             height,
             coach,
+            commentary,
         })
     }
 
@@ -108,6 +119,7 @@ impl DisplayConfig {
             width: settings.resolution_width.clamp(640, 3840),
             height: settings.resolution_height.clamp(360, 2160),
             coach: CoachSettings::default(),
+            commentary: CommentarySettings::default(),
         }
     }
 
@@ -142,6 +154,12 @@ pub enum DisplayOption {
     Fullscreen,
     /// Resolución lógica de render.
     Resolution(u32, u32),
+    /// Prende/apaga el relato del partido.
+    CommentaryEnabled,
+    /// Prende/apaga los subtítulos del relato.
+    CommentarySubtitles,
+    /// Volumen del relato (cicla 0 → 100%).
+    CommentaryVolume,
 }
 
 /// Menú de pantalla: lista de opciones y cursor.
@@ -155,7 +173,12 @@ pub struct DisplayMenu {
 impl DisplayMenu {
     /// Arma el menú con las resoluciones del monitor y la configuración actual.
     pub fn new(config: &DisplayConfig, monitor: &[(u32, u32)], native: (u32, u32)) -> Self {
-        let mut options = vec![DisplayOption::Fullscreen];
+        let mut options = vec![
+            DisplayOption::Fullscreen,
+            DisplayOption::CommentaryEnabled,
+            DisplayOption::CommentarySubtitles,
+            DisplayOption::CommentaryVolume,
+        ];
         options.extend(
             resolution_options(monitor, native)
                 .into_iter()
@@ -191,6 +214,28 @@ impl DisplayMenu {
                     resolution_label((*width, *height), self.native)
                 )
             }
+            Some(DisplayOption::CommentaryEnabled) => format!(
+                "Relato: {}",
+                if config.commentary.enabled {
+                    "sí"
+                } else {
+                    "no"
+                }
+            ),
+            Some(DisplayOption::CommentarySubtitles) => format!(
+                "Subtítulos del relato: {}",
+                if config.commentary.subtitles {
+                    "sí"
+                } else {
+                    "no"
+                }
+            ),
+            Some(DisplayOption::CommentaryVolume) => {
+                format!(
+                    "Volumen del relato: {}%",
+                    config.commentary.volume_percent()
+                )
+            }
             None => String::new(),
         }
     }
@@ -216,6 +261,15 @@ impl DisplayMenu {
                 config.width = width;
                 config.height = height;
                 config.fullscreen = true;
+            }
+            Some(DisplayOption::CommentaryEnabled) => {
+                config.commentary = config.commentary.toggled_enabled()
+            }
+            Some(DisplayOption::CommentarySubtitles) => {
+                config.commentary = config.commentary.toggled_subtitles()
+            }
+            Some(DisplayOption::CommentaryVolume) => {
+                config.commentary = config.commentary.cycled_volume()
             }
             None => {}
         }
@@ -254,6 +308,11 @@ mod tests {
                 competition: false,
                 career: true,
             },
+            commentary: CommentarySettings {
+                enabled: false,
+                subtitles: true,
+                volume: 0.4,
+            },
         };
         assert_eq!(DisplayConfig::from_json(&config.to_json()), Some(config));
 
@@ -286,6 +345,7 @@ mod tests {
         ]);
         let parsed = DisplayConfig::from_json(&legacy).unwrap();
         assert_eq!(parsed.coach, CoachSettings::default());
+        assert_eq!(parsed.commentary, CommentarySettings::default());
     }
 
     #[test]
@@ -313,9 +373,37 @@ mod tests {
                 fullscreen: true,
                 width: 1600,
                 height: 900,
-                coach: CoachSettings::default()
+                coach: CoachSettings::default(),
+                commentary: CommentarySettings::default(),
             }
         );
+    }
+
+    #[test]
+    fn commentary_options_are_edited_from_the_overlay_menu() {
+        let mut config = DisplayConfig::default();
+        let mut menu = DisplayMenu::new(&config, &[(1920, 1080)], (1920, 1080));
+        let index = |menu: &DisplayMenu, option: DisplayOption| {
+            menu.options.iter().position(|item| *item == option).unwrap()
+        };
+
+        menu.cursor = index(&menu, DisplayOption::CommentaryEnabled);
+        assert!(menu.activate(&mut config));
+        assert!(!config.commentary.enabled);
+        assert!(menu.label(menu.cursor, &config).contains("no"));
+
+        menu.cursor = index(&menu, DisplayOption::CommentarySubtitles);
+        assert!(menu.activate(&mut config));
+        assert!(!config.commentary.subtitles);
+
+        menu.cursor = index(&menu, DisplayOption::CommentaryVolume);
+        let before = config.commentary.volume;
+        assert!(menu.activate(&mut config));
+        assert!(config.commentary.volume > before);
+        // Después del máximo vuelve al mínimo.
+        config.commentary.volume = 1.0;
+        assert!(menu.activate(&mut config));
+        assert_eq!(config.commentary.volume, 0.0);
     }
 
     #[test]

@@ -5,6 +5,7 @@ mod console;
 mod controls;
 mod display;
 mod hud_rules;
+mod match_wire;
 mod player_anim;
 mod player_model;
 mod player_rig;

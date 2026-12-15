@@ -257,22 +257,13 @@ fn watch(
 
     let home_name = world.team(home).map(|t| t.name.clone()).unwrap_or_default();
     let away_name = world.team(away).map(|t| t.name.clone()).unwrap_or_default();
-    let kit_color = |team: rb_data::TeamId, gk: bool| {
-        world
-            .team(team)
-            .and_then(|t| {
-                Color::from_hex(if gk {
-                    &t.colors.goalkeeper
-                } else {
-                    &t.colors.primary
-                })
-            })
-            .unwrap_or(Color::rgb(200, 48, 48))
-    };
-    let home_color = kit_color(home, false);
-    let away_color = kit_color(away, false);
-    let home_gk_color = kit_color(home, true);
-    let away_gk_color = kit_color(away, true);
+    // Camisetas sin choque para el partido IA vs IA: rb-ui resuelve los
+    // cuatro colores del partido en vez de usar los crudos del equipo.
+    let kit_colors = crate::match_wire::MatchKitColors::for_match(&world, home, away);
+    let home_color = kit_colors.home;
+    let away_color = kit_colors.away;
+    let home_gk_color = kit_colors.home_goalkeeper;
+    let away_gk_color = kit_colors.away_goalkeeper;
 
     let mut window = match rb_render::Window::open(1280, 720, "Rustball · Partido demo") {
         Ok(window) => window,
