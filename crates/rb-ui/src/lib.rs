@@ -12,6 +12,7 @@ pub mod contracts;
 pub mod edit_fields;
 pub mod editor;
 pub mod fields;
+pub mod gameplan;
 pub mod legend;
 pub mod lineup;
 pub mod match_mode;
@@ -50,6 +51,10 @@ pub use editor::{
     parse_color, position_options, AttributeKind, Editor, ATTRIBUTES, POSITIONS,
 };
 pub use fields::{parse_bool, parse_choice, parse_integer, require_text, ValueKind};
+pub use gameplan::{
+    GamePlanBook, GamePlanLayout, GamePlanState, PlanHit, PlanInput, PlanMenu, PlanOutcome,
+    PlanField, PlanPlayer, PlanRow, RoleField, SavedGamePlan, GAMEPLAN_FILE, GAMEPLAN_HEADER,
+};
 pub use legend::{
     legends_dir, LegendCareer, LegendField, LegendMatch, LegendPlayer, LegendSeasonRecord,
     LegendSetup, LegendStats, LegendSummary, NationalCallup, NationalCareer, TransferOffer,

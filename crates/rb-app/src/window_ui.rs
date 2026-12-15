@@ -3,6 +3,7 @@
 
 use std::collections::{HashSet, VecDeque};
 use std::io;
+use std::path::PathBuf;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use rb_audio::{AmbienceKind, AudioEngine, CrowdMood, CrowdReaction, Sound};
@@ -31,7 +32,9 @@ use rb_sim::{
 };
 use rb_sim::geometry::{PITCH_LENGTH, PITCH_WIDTH};
 use rb_ui::{
-    Action, AppState, Command, MatchReport, MenuItem, Message, PromptTarget, Screen, TeamField,
+    Action, AppState, Command, GamePlanBook, GamePlanLayout, GamePlanState, MatchReport,
+    MenuItem, Message, PlanField, PlanHit, PlanInput, PlanMenu, PlanOutcome, PlanRow, PromptTarget,
+    RoleField, Screen, TeamField,
 };
 
 use crate::controls::{
@@ -868,6 +871,50 @@ pub fn snapshot(world: World, dir: &str) -> io::Result<()> {
             );
             write_bmp(&match_fb, &format!("{dir}/camera_{}.bmp", mode.slug()))?;
         }
+
+        // Pantalla de estrategia: panel rápido de pausa y Game Plan completo
+        // (con y sin el menú de roles de balón parado abierto).
+        let mut tactics_fb = Framebuffer::new(1280, 720);
+        let mut pause_menu = PauseMenu::new();
+        pause_menu.view = PauseView::Tactics;
+        draw_pause_menu(
+            &mut tactics_fb,
+            &engine,
+            &pause_menu,
+            &theme,
+            ControlProfile::default(),
+            &rb_ui::MultiplayerSetup::default(),
+        );
+        write_bmp(&tactics_fb, &format!("{dir}/tactics_quick.bmp"))?;
+
+        pause_menu.open_plan(&engine);
+        if let Some(plan) = pause_menu.plan.as_mut() {
+            plan.select_player(6);
+            plan.focus_on_row(PlanRow::Duty);
+        }
+        draw_pause_menu(
+            &mut tactics_fb,
+            &engine,
+            &pause_menu,
+            &theme,
+            ControlProfile::default(),
+            &rb_ui::MultiplayerSetup::default(),
+        );
+        write_bmp(&tactics_fb, &format!("{dir}/tactics_plan.bmp"))?;
+
+        if let Some(plan) = pause_menu.plan.as_mut() {
+            plan.menu = Some(PlanMenu::CornerRole);
+            plan.menu_cursor = 2;
+        }
+        draw_pause_menu(
+            &mut tactics_fb,
+            &engine,
+            &pause_menu,
+            &theme,
+            ControlProfile::default(),
+            &rb_ui::MultiplayerSetup::default(),
+        );
+        write_bmp(&tactics_fb, &format!("{dir}/tactics_plan_roles.bmp"))?;
 
         // Multijugador local: 2v2 con cuatro ranuras humanas y su HUD.
         let mut multi_engine = MatchEngine::new(
@@ -2857,6 +2904,7 @@ enum PauseView {
     SubsOut,
     SubsIn { out: usize },
     Tactics,
+    GamePlan,
     Controls,
 }
 
@@ -2874,9 +2922,48 @@ struct PauseMenu {
     message: Option<String>,
     /// Ranura de jugador humano cuyas sustituciones/tácticas se administran.
     team_slot: usize,
+    /// Estrategia completa abierta: cancha, panel, deberes y balón parado.
+    plan: Option<GamePlanState>,
+    /// Planes guardados por equipo (persistencia con encode/decode).
+    plan_book: GamePlanBook,
+    /// Directorio de guardado; `None` en tests para no tocar el disco.
+    save_dir: Option<PathBuf>,
+    /// Última dirección del stick del gamepad, para repetir por cambio.
+    pad_stick: (i32, i32),
 }
 
-const TACTIC_FIELDS: [&str; 5] = ["Ataque", "Presión", "Ritmo", "Amplitud", "Línea defensiva"];
+/// Filas del panel rápido de pausa: las cinco clásicas y las instrucciones
+/// avanzadas del Game Plan.
+const TACTIC_ROWS: [&str; 11] = [
+    "Ataque",
+    "Presión",
+    "Ritmo",
+    "Amplitud",
+    "Línea defensiva",
+    "Estilo",
+    "Marcaje",
+    "Trampa offside",
+    "Agresividad",
+    "Apoyo al ataque",
+    "Fluidez",
+];
+
+/// Suma `delta` a un valor 0..100 del panel clásico de tácticas.
+fn step_tactic(value: &mut u8, delta: i32) {
+    *value = (*value as i32 + delta).clamp(0, 100) as u8;
+}
+
+/// Atajo numérico de preset en la estrategia (1-5).
+fn preset_from_key(key: Key) -> Option<usize> {
+    match key {
+        Key::Num1 => Some(0),
+        Key::Num2 => Some(1),
+        Key::Num3 => Some(2),
+        Key::Num4 => Some(3),
+        Key::Num5 => Some(4),
+        _ => None,
+    }
+}
 
 impl PauseMenu {
     fn new() -> Self {
@@ -2885,14 +2972,29 @@ impl PauseMenu {
             cursor: 0,
             message: None,
             team_slot: 0,
+            plan: None,
+            plan_book: GamePlanBook::new(),
+            save_dir: None,
+            pad_stick: (0, 0),
         }
     }
 
-    fn main_items() -> [&'static str; 5] {
+    /// Menú de pausa de un partido real: carga y guarda el Game Plan en
+    /// `saves/gameplans.txt`.
+    fn in_match() -> Self {
+        let dir = rb_ui::saves_dir();
+        let mut menu = Self::new();
+        menu.plan_book = GamePlanBook::load(&dir);
+        menu.save_dir = Some(dir);
+        menu
+    }
+
+    fn main_items() -> [&'static str; 6] {
         [
             "Continuar",
             "Sustituciones",
-            "Táctica",
+            "Táctica rápida",
+            "Estrategia completa",
             "Controles",
             "Salir del partido",
         ]
@@ -2908,7 +3010,8 @@ impl PauseMenu {
                 .filter(|p| p.on_pitch && !p.sent_off)
                 .count(),
             PauseView::SubsIn { .. } => engine.teams[team].bench_indices().len(),
-            PauseView::Tactics => TACTIC_FIELDS.len(),
+            PauseView::Tactics => TACTIC_ROWS.len(),
+            PauseView::GamePlan => self.plan.as_ref().map(|plan| plan.targets().len()).unwrap_or(0),
             PauseView::Controls => 0,
         }
     }
@@ -2953,6 +3056,10 @@ impl PauseMenu {
                     PauseAction::Redraw
                 }
                 3 => {
+                    self.open_plan(engine);
+                    PauseAction::Redraw
+                }
+                4 => {
                     self.view = PauseView::Controls;
                     self.cursor = 0;
                     self.message = None;
@@ -2990,7 +3097,12 @@ impl PauseMenu {
                 }
                 PauseAction::Redraw
             }
-            PauseView::Tactics => PauseAction::Redraw,
+            PauseView::Tactics => {
+                // Enter desde la táctica rápida abre la estrategia completa.
+                self.open_plan(engine);
+                PauseAction::Redraw
+            }
+            PauseView::GamePlan => PauseAction::Redraw,
             PauseView::Controls => PauseAction::Redraw,
         }
     }
@@ -3000,15 +3112,178 @@ impl PauseMenu {
             return;
         }
         let team = engine.human_team_slot(self.team_slot).unwrap_or(0);
-        let tactics = &mut engine.teams[team].tactics;
-        let field: &mut u8 = match self.cursor {
-            0 => &mut tactics.attacking,
-            1 => &mut tactics.pressing,
-            2 => &mut tactics.tempo,
-            3 => &mut tactics.width,
-            _ => &mut tactics.defensive_line,
+        match self.cursor {
+            0 => step_tactic(&mut engine.teams[team].tactics.attacking, delta),
+            1 => step_tactic(&mut engine.teams[team].tactics.pressing, delta),
+            2 => step_tactic(&mut engine.teams[team].tactics.tempo, delta),
+            3 => step_tactic(&mut engine.teams[team].tactics.width, delta),
+            4 => step_tactic(&mut engine.teams[team].tactics.defensive_line, delta),
+            5..=10 => {
+                // Las instrucciones avanzadas viven en `TeamInstructions` y el
+                // motor las superpone al panel clásico.
+                let mut instructions = engine.instructions(team);
+                let clicks = delta.signum();
+                match self.cursor {
+                    5 => {
+                        PlanField::Style.step(&mut instructions, clicks);
+                    }
+                    6 => {
+                        PlanField::Marking.step(&mut instructions, clicks);
+                    }
+                    7 => {
+                        PlanField::OffsideTrap.step(&mut instructions, clicks);
+                    }
+                    8 => {
+                        PlanField::TackleAggression.step(&mut instructions, clicks);
+                    }
+                    9 => {
+                        PlanField::AttackSupport.step(&mut instructions, clicks);
+                    }
+                    _ => {
+                        PlanField::Fluidity.step(&mut instructions, clicks);
+                    }
+                }
+                engine.set_instructions(team, instructions);
+            }
+            _ => {}
+        }
+    }
+
+    /// Abre la pantalla de estrategia completa con el equipo que se administra.
+    fn open_plan(&mut self, engine: &MatchEngine) {
+        let team = engine.human_team_slot(self.team_slot).unwrap_or(0);
+        self.plan = Some(GamePlanState::from_engine(engine, team));
+        self.view = PauseView::GamePlan;
+        self.cursor = 0;
+        self.message = None;
+    }
+
+    /// Procesa una acción del Game Plan y sincroniza el motor.
+    fn plan_input(&mut self, engine: &mut MatchEngine, input: PlanInput) {
+        let outcome = match self.plan.as_mut() {
+            Some(plan) => {
+                let outcome = plan.input(input);
+                plan.apply_to_engine(engine);
+                outcome
+            }
+            None => PlanOutcome::None,
         };
-        *field = (*field as i32 + delta).clamp(0, 100) as u8;
+        self.handle_plan_outcome(engine, outcome);
+    }
+
+    /// Clic del mouse en la pantalla de estrategia.
+    fn plan_click(
+        &mut self,
+        engine: &mut MatchEngine,
+        width: i32,
+        height: i32,
+        x: i32,
+        y: i32,
+    ) {
+        let outcome = {
+            let Some(plan) = self.plan.as_mut() else {
+                return;
+            };
+            let hit = GamePlanLayout::new(width, height, plan).hit(x, y);
+            let Some(hit) = hit else {
+                return;
+            };
+            let outcome = plan.click(hit);
+            plan.apply_to_engine(engine);
+            outcome
+        };
+        self.handle_plan_outcome(engine, outcome);
+    }
+
+    /// Hover del mouse: resalta la fila o el token bajo el cursor.
+    fn plan_hover(&mut self, width: i32, height: i32, x: i32, y: i32) {
+        let Some(plan) = self.plan.as_mut() else {
+            return;
+        };
+        let layout = GamePlanLayout::new(width, height, plan);
+        plan.hover_at(&layout, x, y);
+    }
+
+    /// Arrastre de un slider con el botón izquierdo apretado.
+    fn plan_drag(
+        &mut self,
+        engine: &mut MatchEngine,
+        width: i32,
+        height: i32,
+        x: i32,
+        y: i32,
+    ) {
+        let Some(plan) = self.plan.as_mut() else {
+            return;
+        };
+        let layout = GamePlanLayout::new(width, height, plan);
+        plan.drag_to(&layout, x, y);
+        plan.apply_to_engine(engine);
+    }
+
+    fn plan_end_drag(&mut self) {
+        if let Some(plan) = self.plan.as_mut() {
+            plan.end_drag();
+        }
+    }
+
+    /// Aplica el preset `index` desde un atajo de teclado (1-5).
+    fn plan_apply_preset(&mut self, engine: &mut MatchEngine, index: usize) {
+        let Some(plan) = self.plan.as_mut() else {
+            return;
+        };
+        if let Some(preset) = rb_sim::TacticalPreset::ALL.get(index) {
+            plan.apply_preset(*preset);
+            plan.apply_to_engine(engine);
+        }
+    }
+
+    fn handle_plan_outcome(&mut self, engine: &mut MatchEngine, outcome: PlanOutcome) {
+        match outcome {
+            PlanOutcome::None => {}
+            PlanOutcome::Save => self.plan_save(),
+            PlanOutcome::Load => self.plan_load(engine),
+            PlanOutcome::Close => {
+                self.plan_save();
+                self.plan = None;
+                self.view = PauseView::Main;
+                self.cursor = 3;
+            }
+        }
+    }
+
+    /// Persiste instrucciones y órdenes del equipo con `encode`/`decode`.
+    fn plan_save(&mut self) {
+        let Some(plan) = self.plan.as_ref() else {
+            return;
+        };
+        let team = plan.team_id;
+        let saved = plan.to_saved();
+        self.plan_book.set(team, saved);
+        let message = match &self.save_dir {
+            Some(dir) => match self.plan_book.save(dir) {
+                Ok(_) => "Plan guardado.".to_string(),
+                Err(error) => error,
+            },
+            None => "Plan actualizado en memoria.".to_string(),
+        };
+        if let Some(plan) = self.plan.as_mut() {
+            plan.message = Some(message);
+        }
+    }
+
+    /// Recupera el plan guardado del equipo y lo aplica al motor.
+    fn plan_load(&mut self, engine: &mut MatchEngine) {
+        let Some(plan) = self.plan.as_mut() else {
+            return;
+        };
+        let Some(saved) = self.plan_book.get(plan.team_id).cloned() else {
+            plan.message = Some("No hay plan guardado para este equipo.".into());
+            return;
+        };
+        plan.apply_saved(&saved);
+        plan.message = Some("Plan cargado.".into());
+        plan.apply_to_engine(engine);
     }
 
     /// Alterna la ranura administrada cuando hay más de un jugador humano.
@@ -3047,6 +3322,11 @@ fn draw_pause_menu(
     profile: ControlProfile,
     controls: &rb_ui::MultiplayerSetup,
 ) {
+    // La estrategia completa ocupa toda la pantalla y tiene su propio dibujo.
+    if menu.view == PauseView::GamePlan {
+        draw_game_plan(fb, engine, menu, theme);
+        return;
+    }
     let w = (fb.width() as i32 * 7) / 10;
     let h = (fb.height() as i32 * 7) / 10;
     let x = (fb.width() as i32 - w) / 2;
@@ -3195,24 +3475,23 @@ fn draw_pause_menu(
             );
         }
         PauseView::Tactics => {
-            let tactics = &engine.teams[team].tactics;
-            let values = [
-                tactics.attacking,
-                tactics.pressing,
-                tactics.tempo,
-                tactics.width,
-                tactics.defensive_line,
-            ];
-            for (index, (label, value)) in TACTIC_FIELDS.iter().zip(values.iter()).enumerate() {
+            for (index, (label, value, bar)) in
+                quick_tactic_rows(engine, team).iter().enumerate()
+            {
                 let selected = index == menu.cursor;
-                let filled = (*value as usize) / 5;
-                let line = format!(
-                    "{:<16} {:>3}  [{}{}]",
-                    label,
-                    value,
-                    "#".repeat(filled),
-                    "·".repeat(20 - filled)
-                );
+                let line = match bar {
+                    Some(fill) => {
+                        let filled = (*fill as usize / 5).min(20);
+                        format!(
+                            "{:<18} {:>3}  [{}{}]",
+                            label,
+                            value,
+                            "#".repeat(filled),
+                            "·".repeat(20 - filled)
+                        )
+                    }
+                    None => format!("{:<18} {}", label, value),
+                };
                 if selected {
                     fb.fill_rounded_rect(
                         content_x - 10,
@@ -3233,6 +3512,7 @@ fn draw_pause_menu(
                 );
             }
         }
+        PauseView::GamePlan => {}
         PauseView::Controls => {
             text::draw_text(
                 fb,
@@ -3275,7 +3555,7 @@ fn draw_pause_menu(
     }
     let footer = match menu.view {
         PauseView::Tactics => format!(
-            "Perfil {} (P/Back cambia) · W/S elegir · A/D ajustar · Esc volver",
+            "Perfil {} (P/Back cambia) · W/S elegir · A/D ajustar · Enter estrategia completa · Esc volver",
             profile.label()
         ),
         PauseView::Controls => format!(
@@ -3290,6 +3570,534 @@ fn draw_pause_menu(
     text::draw_text(fb, content_x, y + h - 36, &footer, theme.dim, 1);
 }
 
+/// Filas del panel rápido de pausa: (etiqueta, valor visible, relleno 0..100 de
+/// la barra). Las filas sin barra son elecciones de texto (estilo, marcaje,
+/// trampa).
+fn quick_tactic_rows(engine: &MatchEngine, team: usize) -> Vec<(String, String, Option<u8>)> {
+    let tactics = &engine.teams[team].tactics;
+    let instructions = engine.instructions(team);
+    let support = instructions.support_level();
+    vec![
+        (TACTIC_ROWS[0].into(), tactics.attacking.to_string(), Some(tactics.attacking)),
+        (TACTIC_ROWS[1].into(), tactics.pressing.to_string(), Some(tactics.pressing)),
+        (TACTIC_ROWS[2].into(), tactics.tempo.to_string(), Some(tactics.tempo)),
+        (TACTIC_ROWS[3].into(), tactics.width.to_string(), Some(tactics.width)),
+        (
+            TACTIC_ROWS[4].into(),
+            tactics.defensive_line.to_string(),
+            Some(tactics.defensive_line),
+        ),
+        (TACTIC_ROWS[5].into(), instructions.style.label().to_string(), None),
+        (TACTIC_ROWS[6].into(), instructions.marking.label().to_string(), None),
+        (
+            TACTIC_ROWS[7].into(),
+            if instructions.offside_trap { "sí" } else { "no" }.to_string(),
+            None,
+        ),
+        (
+            TACTIC_ROWS[8].into(),
+            instructions.tackle_aggression.to_string(),
+            Some(instructions.tackle_aggression),
+        ),
+        (
+            TACTIC_ROWS[9].into(),
+            support.to_string(),
+            Some((support - 1) * 50),
+        ),
+        (
+            TACTIC_ROWS[10].into(),
+            instructions.fluidity.min(100).to_string(),
+            Some(instructions.fluidity.min(100)),
+        ),
+    ]
+}
+
+// ---------------------------------------------------------------------------
+// Pantalla de estrategia completa (Game Plan)
+// ---------------------------------------------------------------------------
+
+/// ¿El mouse está sobre la fila?
+fn plan_hover_row(plan: &GamePlanState, row: PlanRow) -> bool {
+    match plan.hover {
+        Some(PlanHit::Row(hit)) => hit == row,
+        Some(PlanHit::Slider { field, .. }) => row == PlanRow::Field(field),
+        _ => false,
+    }
+}
+
+/// Fondo de una fila del panel: resaltada si tiene foco o hover.
+fn draw_plan_row_frame(
+    fb: &mut Framebuffer,
+    theme: &Theme,
+    rect: rb_core::math::Rect,
+    focused: bool,
+    hovered: bool,
+) {
+    let x = rect.min.x as i32;
+    let y = rect.min.y as i32;
+    let w = rect.width() as i32;
+    let h = rect.height() as i32;
+    let fill = if focused {
+        theme.accent.shade(0.28)
+    } else if hovered {
+        theme.panel.lerp(theme.accent, 0.20)
+    } else {
+        theme.panel.lerp(theme.background, 0.35)
+    };
+    fb.fill_rounded_rect(x, y, w, h, 5, fill);
+    if focused {
+        fb.fill_rect(x, y, 4, h, GOLD);
+    }
+}
+
+/// Pantalla completa de estrategia: cancha con el once, panel de instrucciones,
+/// ficha del jugador, menú contextual y ayuda de controles.
+fn draw_game_plan(
+    fb: &mut Framebuffer,
+    _engine: &MatchEngine,
+    menu: &PauseMenu,
+    theme: &Theme,
+) {
+    let Some(plan) = menu.plan.as_ref() else {
+        return;
+    };
+    let width = fb.width() as i32;
+    let height = fb.height() as i32;
+    let layout = GamePlanLayout::new(width, height, plan);
+    draw_menu_background(fb, theme);
+
+    let context = plan
+        .active_preset()
+        .map(|preset| preset.label().to_string())
+        .unwrap_or_else(|| "personalizado".into());
+    let breadcrumb = format!(
+        "PAUSA · ESTRATEGIA · {} · {}",
+        if plan.team == 0 { "LOCAL" } else { "VISITANTE" },
+        plan.team_name
+    );
+    draw_pes_header(fb, theme, "Estrategia", &breadcrumb, &context);
+
+    // Cancha con el once y los que suben al área.
+    let pitch = layout.pitch;
+    draw_pes_panel(
+        fb,
+        theme,
+        pitch.min.x as i32 - 10,
+        pitch.min.y as i32 - 10,
+        pitch.width() as i32 + 20,
+        pitch.height() as i32 + 20,
+        None,
+    );
+    draw_vertical_pitch(
+        fb,
+        pitch.min.x as i32,
+        pitch.min.y as i32,
+        pitch.width() as i32,
+        pitch.height() as i32,
+    );
+    // Rótulo sobre la cancha, sin tapar las líneas del arco.
+    let title = "ONCE EN CANCHA";
+    let title_x = pitch.min.x as i32 + 8;
+    let title_y = pitch.min.y as i32 + 8;
+    fb.fill_rounded_rect(
+        title_x - 5,
+        title_y - 4,
+        text::text_width(title, 1) + 12,
+        15,
+        4,
+        Color::rgb(6, 12, 22),
+    );
+    text::draw_text(fb, title_x, title_y, title, theme.text, 1);
+    draw_plan_tokens(fb, theme, plan, &layout);
+
+    // Panel de instrucciones y ficha del jugador.
+    let panel = layout.panel;
+    draw_pes_panel(
+        fb,
+        theme,
+        panel.min.x as i32,
+        panel.min.y as i32,
+        panel.width() as i32,
+        panel.height() as i32,
+        None,
+    );
+    draw_plan_panel(fb, theme, plan, &layout);
+
+    // Ayuda en pantalla según el contexto.
+    let hints: &[(&str, &str)] = if plan.menu.is_some() {
+        &[
+            ("W/S", "ELEGIR"),
+            ("ENTER", "CONFIRMAR"),
+            ("ESC", "CANCELAR"),
+            ("MOUSE", "CLIC"),
+        ]
+    } else if plan.focus_pitch {
+        &[
+            ("FLECHAS", "ELEGIR JUGADOR"),
+            ("TAB", "PANEL"),
+            ("ENTER", "FICHA"),
+            ("1-5", "PRESET"),
+            ("G/L", "GUARDAR/CARGAR"),
+            ("ESC", "PAUSA"),
+        ]
+    } else {
+        &[
+            ("W/S", "MOVER"),
+            ("A/D", "AJUSTAR"),
+            ("ENTER", "ABRIR"),
+            ("TAB", "CANCHA"),
+            ("1-5", "PRESET"),
+            ("G/L", "GUARDAR/CARGAR"),
+            ("ESC", "PAUSA"),
+        ]
+    };
+    draw_hint_bar(fb, theme, hints);
+}
+
+/// Tokens del once: dorsal, nombre, selección, hover, marca al hombre y
+/// triángulo de "sube al área" en córner.
+fn draw_plan_tokens(
+    fb: &mut Framebuffer,
+    theme: &Theme,
+    plan: &GamePlanState,
+    layout: &GamePlanLayout,
+) {
+    let runners = plan.box_runners();
+    for (index, player) in plan.players.iter().enumerate() {
+        let Some(rect) = layout.tokens.get(index) else {
+            continue;
+        };
+        let cx = rect.center().x as i32;
+        let cy = rect.center().y as i32;
+        let selected = index == plan.selected;
+        let hovered = plan.hover == Some(PlanHit::Token(index));
+        if selected {
+            fb.draw_circle(cx, cy, 21, GOLD);
+        } else if hovered {
+            fb.draw_circle(cx, cy, 21, theme.accent);
+        }
+        let base = if player.is_goalkeeper() {
+            Color::rgb(236, 190, 48)
+        } else if selected {
+            GOLD
+        } else {
+            theme.accent.shade(0.55)
+        };
+        fb.fill_circle(cx, cy, 16, base);
+        fb.draw_circle(cx, cy, 16, Color::rgb(8, 12, 20));
+        let number = player.number.to_string();
+        text::draw_text(
+            fb,
+            cx - text::text_width(&number, 1) / 2,
+            cy - 3,
+            &number,
+            Color::BLACK,
+            1,
+        );
+        let name = text::truncate(&player.name, 68, 1);
+        text::draw_text(
+            fb,
+            cx - text::text_width(&name, 1) / 2,
+            cy + 20,
+            &name,
+            if selected { GOLD } else { theme.text },
+            1,
+        );
+        if runners.contains(&index) {
+            fb.fill_polygon(
+                &[(cx, cy - 32), (cx - 5, cy - 25), (cx + 5, cy - 25)],
+                GOLD,
+            );
+        }
+        if matches!(plan.orders.duty(player.id), rb_sim::PlayerDuty::ManMark(_)) {
+            fb.fill_circle(cx + 15, cy - 12, 7, Color::rgb(226, 72, 72));
+            text::draw_text(fb, cx + 13, cy - 15, "M", Color::WHITE, 1);
+        }
+    }
+}
+
+/// Panel lateral: sliders, elecciones, presets, ficha del jugador, menú
+/// contextual y botones.
+fn draw_plan_panel(
+    fb: &mut Framebuffer,
+    theme: &Theme,
+    plan: &GamePlanState,
+    layout: &GamePlanLayout,
+) {
+    let panel = layout.panel;
+    let px = panel.min.x as i32 + 16;
+    let py = panel.min.y as i32 + 16;
+    text::draw_text(fb, px, py, "INSTRUCCIONES DE EQUIPO", theme.dim, 1);
+    let focused_row = if plan.focus_pitch {
+        None
+    } else {
+        Some(plan.focused())
+    };
+
+    for field in PlanField::ALL {
+        let Some(rect) = layout.field(field) else {
+            continue;
+        };
+        let row = PlanRow::Field(field);
+        let focused = focused_row == Some(row);
+        let hovered = plan_hover_row(plan, row);
+        draw_plan_row_frame(fb, theme, rect, focused, hovered);
+        text::draw_text(
+            fb,
+            rect.min.x as i32 + 8,
+            rect.min.y as i32 + 9,
+            field.label(),
+            theme.text,
+            1,
+        );
+        let mut value = field.value_text(&plan.instructions);
+        if field.is_slider() {
+            value = text::truncate(&value, 70, 1);
+        }
+        let value_x = (rect.max.x as i32 - 8 - text::text_width(&value, 1))
+            .max(rect.min.x as i32 + 8);
+        text::draw_text(
+            fb,
+            value_x,
+            rect.min.y as i32 + 9,
+            &value,
+            if focused { GOLD } else { theme.dim },
+            1,
+        );
+        if let Some(bar) = layout.slider_bar(field) {
+            let bar_x = bar.min.x as i32;
+            let bar_y = bar.min.y as i32;
+            let bar_w = bar.width() as i32;
+            let bar_h = bar.height() as i32;
+            fb.fill_rounded_rect(bar_x, bar_y, bar_w, bar_h, 3, Color::rgb(6, 12, 22));
+            let fill = (bar_w as f32 * field.fraction(&plan.instructions)) as i32;
+            if fill > 0 {
+                fb.fill_rounded_rect(
+                    bar_x,
+                    bar_y,
+                    fill.max(3),
+                    bar_h,
+                    3,
+                    if focused { GOLD } else { theme.accent },
+                );
+            }
+            fb.draw_rect(bar_x, bar_y, bar_w, bar_h, theme.panel_border);
+        }
+    }
+
+    // Chips de preset: el activo se resalta; al editar deja de estarlo.
+    for (index, preset) in rb_sim::TacticalPreset::ALL.iter().enumerate() {
+        let row = PlanRow::Preset(index);
+        let Some(rect) = layout.row(row) else {
+            continue;
+        };
+        let focused = focused_row == Some(row);
+        let hovered = plan_hover_row(plan, row);
+        let active = plan.active_preset() == Some(*preset);
+        draw_button(
+            fb,
+            theme,
+            rect.min.x as i32,
+            rect.min.y as i32,
+            rect.width() as i32,
+            rect.height() as i32,
+            preset.label(),
+            focused || hovered || active,
+            active,
+        );
+    }
+
+    // Resumen y leyenda en el espacio libre de la columna izquierda.
+    let summary_y = layout
+        .field(PlanField::Fluidity)
+        .map(|rect| rect.max.y as i32 + 14)
+        .unwrap_or(0);
+    let limit = layout
+        .row(PlanRow::Save)
+        .map(|rect| rect.min.y as i32 - 8)
+        .unwrap_or(summary_y);
+    if summary_y > 0 && limit - summary_y >= 30 {
+        text::draw_text(fb, px, summary_y, "RESUMEN", theme.dim, 1);
+        text::draw_text(
+            fb,
+            px,
+            summary_y + 16,
+            &format!(
+                "Acompañan al ataque: {} · Al área en córner: {}",
+                plan.instructions.support_joiners(),
+                plan.box_runners().len()
+            ),
+            theme.text,
+            1,
+        );
+        if limit - summary_y >= 50 {
+            text::draw_text(
+                fb,
+                px,
+                summary_y + 32,
+                &format!(
+                    "Presión {} · Línea {} · Fluidez {} · Apoyo {}",
+                    plan.instructions.pressing.label(),
+                    plan.instructions.defensive_line,
+                    plan.instructions.fluidity,
+                    plan.instructions.support_level()
+                ),
+                theme.dim,
+                1,
+            );
+        }
+        if limit - summary_y >= 68 {
+            text::draw_text(
+                fb,
+                px,
+                summary_y + 48,
+                "▲ sube al área en córner · M marca al hombre",
+                theme.dim,
+                1,
+            );
+        }
+    }
+
+    // Ficha del jugador elegido.
+    let detail = layout.detail;
+    let dx = detail.min.x as i32;
+    let dy = detail.min.y as i32;
+    text::draw_text(fb, dx, dy, "JUGADOR ELEGIDO", theme.dim, 1);
+    if let Some(player) = plan.selected_player() {
+        text::draw_text(
+            fb,
+            dx,
+            dy + 16,
+            &text::truncate(
+                &format!("#{} {}", player.number, player.name),
+                detail.width() as i32,
+                2,
+            ),
+            theme.text,
+            2,
+        );
+        text::draw_text(
+            fb,
+            dx,
+            dy + 34,
+            &format!("{} · juego aéreo {:.0}", player.position.short(), player.aerial),
+            theme.dim,
+            1,
+        );
+    }
+    let player_rows = [
+        (PlanRow::Duty, "Deber", plan.duty_text()),
+        (PlanRow::CornerRole, "Córner", plan.role_text(RoleField::Corner)),
+        (
+            PlanRow::FreeKickRole,
+            "Tiro libre",
+            plan.role_text(RoleField::FreeKick),
+        ),
+    ];
+    for (row, label, value) in player_rows {
+        let Some(rect) = layout.row(row) else {
+            continue;
+        };
+        let focused = focused_row == Some(row);
+        let hovered = plan_hover_row(plan, row);
+        draw_plan_row_frame(fb, theme, rect, focused, hovered);
+        text::draw_text(
+            fb,
+            rect.min.x as i32 + 8,
+            rect.min.y as i32 + 9,
+            label,
+            theme.text,
+            1,
+        );
+        let value = text::truncate(&value, rect.width() as i32 - 80, 1);
+        text::draw_text(
+            fb,
+            rect.max.x as i32 - 8 - text::text_width(&value, 1),
+            rect.min.y as i32 + 9,
+            &value,
+            if focused { GOLD } else { theme.dim },
+            1,
+        );
+    }
+
+    // Menú contextual modal encima de la ficha.
+    if let Some(menu_rect) = layout.menu {
+        let mx = menu_rect.min.x as i32;
+        let my = menu_rect.min.y as i32;
+        let mw = menu_rect.width() as i32;
+        let mh = menu_rect.height() as i32;
+        fb.fill_rounded_rect(mx, my, mw, mh, 8, Color::rgb(6, 12, 22));
+        fb.draw_rect(mx, my, mw, mh, theme.accent);
+        let options = plan.menu_options();
+        for (index, rect) in layout.menu_options.iter().enumerate() {
+            let selected = index == plan.menu_cursor;
+            let hovered = plan.hover == Some(PlanHit::MenuOption(index));
+            if selected || hovered {
+                fb.fill_rounded_rect(
+                    rect.min.x as i32,
+                    rect.min.y as i32,
+                    rect.width() as i32,
+                    rect.height() as i32,
+                    4,
+                    if selected {
+                        theme.accent.shade(0.35)
+                    } else {
+                        theme.panel_border
+                    },
+                );
+            }
+            let label = options.get(index).cloned().unwrap_or_default();
+            text::draw_text(
+                fb,
+                rect.min.x as i32 + 8,
+                rect.min.y as i32 + 8,
+                &text::truncate(&label, rect.width() as i32 - 20, 1),
+                if selected { GOLD } else { theme.text },
+                1,
+            );
+        }
+    }
+
+    // Botones de persistencia y salida.
+    for (row, label) in [
+        (PlanRow::Save, "GUARDAR (G)"),
+        (PlanRow::Load, "CARGAR (L)"),
+        (PlanRow::Close, "VOLVER (ESC)"),
+    ] {
+        let Some(rect) = layout.row(row) else {
+            continue;
+        };
+        let focused = focused_row == Some(row);
+        let hovered = plan_hover_row(plan, row);
+        draw_button(
+            fb,
+            theme,
+            rect.min.x as i32,
+            rect.min.y as i32,
+            rect.width() as i32,
+            rect.height() as i32,
+            label,
+            focused || hovered,
+            row == PlanRow::Close,
+        );
+    }
+
+    if let Some(message) = &plan.message {
+        let y = layout
+            .row(PlanRow::Save)
+            .map(|rect| rect.min.y as i32 - 18)
+            .unwrap_or(panel.max.y as i32 - 60);
+        text::draw_text(
+            fb,
+            px,
+            y,
+            &text::truncate(message, panel.width() as i32 - 32, 1),
+            theme.success,
+            1,
+        );
+    }
+}
+
 /// Traduce el estado del gamepad a acciones del menú de pausa.
 fn pause_pad_action(
     menu: &mut PauseMenu,
@@ -3298,6 +4106,63 @@ fn pause_pad_action(
     previous: GamepadButtons,
 ) -> PauseAction {
     let buttons = pad.buttons;
+    // En la estrategia completa el gamepad navega el Game Plan: D-pad/stick
+    // mueven, A confirma, B vuelve y LB/RB cambian de preset.
+    if menu.view == PauseView::GamePlan {
+        let mut input = None;
+        if buttons.dpad_up && !previous.dpad_up {
+            input = Some(PlanInput::Up);
+        } else if buttons.dpad_down && !previous.dpad_down {
+            input = Some(PlanInput::Down);
+        } else if buttons.dpad_left && !previous.dpad_left {
+            input = Some(PlanInput::Left);
+        } else if buttons.dpad_right && !previous.dpad_right {
+            input = Some(PlanInput::Right);
+        }
+        // Stick izquierdo: se repite sólo cuando cambia de dirección.
+        let stick = (
+            if pad.left_stick.0 > 0.5 {
+                1
+            } else if pad.left_stick.0 < -0.5 {
+                -1
+            } else {
+                0
+            },
+            if pad.left_stick.1 > 0.5 {
+                1
+            } else if pad.left_stick.1 < -0.5 {
+                -1
+            } else {
+                0
+            },
+        );
+        if input.is_none() && stick != menu.pad_stick && stick != (0, 0) {
+            input = match stick {
+                (0, -1) => Some(PlanInput::Up),
+                (0, 1) => Some(PlanInput::Down),
+                (-1, 0) => Some(PlanInput::Left),
+                (1, 0) => Some(PlanInput::Right),
+                _ => None,
+            };
+        }
+        menu.pad_stick = stick;
+        if buttons.a && !previous.a {
+            input = Some(PlanInput::Confirm);
+        }
+        if buttons.b && !previous.b {
+            input = Some(PlanInput::Back);
+        }
+        if buttons.left_shoulder && !previous.left_shoulder {
+            input = Some(PlanInput::PresetPrev);
+        }
+        if buttons.right_shoulder && !previous.right_shoulder {
+            input = Some(PlanInput::PresetNext);
+        }
+        if let Some(input) = input {
+            menu.plan_input(engine, input);
+        }
+        return PauseAction::Redraw;
+    }
     if buttons.dpad_up && !previous.dpad_up {
         menu.up(engine);
     }
@@ -3904,6 +4769,52 @@ fn play_match(
                         }
                         continue;
                     }
+                    // La estrategia completa maneja sus propias teclas.
+                    if pause
+                        .as_ref()
+                        .map(|menu| menu.view == PauseView::GamePlan)
+                        .unwrap_or(false)
+                    {
+                        let plan_input = match key {
+                            Key::Up | Key::W => Some(PlanInput::Up),
+                            Key::Down | Key::S => Some(PlanInput::Down),
+                            Key::Left | Key::A => Some(PlanInput::Left),
+                            Key::Right | Key::D => Some(PlanInput::Right),
+                            Key::Enter | Key::Space => Some(PlanInput::Confirm),
+                            Key::Escape | Key::Backspace | Key::B => Some(PlanInput::Back),
+                            Key::Tab => Some(PlanInput::Tab),
+                            Key::Q => break 'match_loop engine.result().unwrap_or_default(),
+                            _ => None,
+                        };
+                        if let Some(input) = plan_input {
+                            if let Some(menu) = pause.as_mut() {
+                                menu.plan_input(&mut engine, input);
+                            }
+                            continue;
+                        }
+                        if let Some(index) = preset_from_key(key) {
+                            if let Some(menu) = pause.as_mut() {
+                                menu.plan_apply_preset(&mut engine, index);
+                            }
+                        } else {
+                            match key {
+                                Key::G | Key::F5 => {
+                                    if let Some(menu) = pause.as_mut() {
+                                        menu.plan_save();
+                                    }
+                                }
+                                Key::L | Key::F9 => {
+                                    if let Some(menu) = pause.as_mut() {
+                                        menu.plan_load(&mut engine);
+                                    }
+                                }
+                                Key::M => audio.set_muted(!audio.is_muted()),
+                                Key::P => profile = profile.next(),
+                                _ => {}
+                            }
+                        }
+                        continue;
+                    }
                     let pause_action = pause.as_mut().map(|menu| match key {
                         Key::Up | Key::W => {
                             menu.up(&engine);
@@ -3960,7 +4871,7 @@ fn play_match(
                     if engine.set_piece_state().is_some() {
                         match key {
                             Key::Escape => {
-                                pause = Some(PauseMenu::new());
+                                pause = Some(PauseMenu::in_match());
                                 shoot_hold = [0.0; rb_sim::MAX_HUMAN_SLOTS];
                             }
                             Key::M => audio.set_muted(!audio.is_muted()),
@@ -3987,7 +4898,7 @@ fn play_match(
                             if engine.finished() {
                                 break 'match_loop engine.result().unwrap_or_default();
                             }
-                            pause = Some(PauseMenu::new());
+                            pause = Some(PauseMenu::in_match());
                             shoot_hold = [0.0; rb_sim::MAX_HUMAN_SLOTS];
                         }
                         Key::Enter => {
@@ -4081,18 +4992,52 @@ fn play_match(
                 InputEvent::KeyUp(key) => {
                     pressed.remove(&key);
                 }
-                InputEvent::MouseMove { x, y } => mouse = (x, y),
+                InputEvent::MouseMove { x, y } => {
+                    mouse = (x, y);
+                    // En la estrategia el mouse hace hover y arrastra sliders.
+                    if let Some(menu) = pause.as_mut() {
+                        if menu.view == PauseView::GamePlan {
+                            if mouse_left_down {
+                                menu.plan_drag(
+                                    &mut engine,
+                                    fb.width() as i32,
+                                    fb.height() as i32,
+                                    x,
+                                    y,
+                                );
+                            } else {
+                                menu.plan_hover(fb.width() as i32, fb.height() as i32, x, y);
+                            }
+                        }
+                    }
+                }
                 InputEvent::MouseDown { button, x, y } => {
                     mouse = (x, y);
                     if button == MouseButton::Left {
                         mouse_left_down = true;
                     }
                     mouse_click = Some(button);
+                    if button == MouseButton::Left {
+                        if let Some(menu) = pause.as_mut() {
+                            if menu.view == PauseView::GamePlan {
+                                menu.plan_click(
+                                    &mut engine,
+                                    fb.width() as i32,
+                                    fb.height() as i32,
+                                    x,
+                                    y,
+                                );
+                            }
+                        }
+                    }
                 }
                 InputEvent::MouseUp { button, x, y } => {
                     mouse = (x, y);
                     if button == MouseButton::Left {
                         mouse_left_down = false;
+                        if let Some(menu) = pause.as_mut() {
+                            menu.plan_end_drag();
+                        }
                     }
                 }
             }
@@ -4415,7 +5360,7 @@ fn play_match(
                 }
                 // El botón de pausa de cualquier pad abre la pausa.
                 if now.buttons.start && !previous.buttons.start && pause.is_none() {
-                    pause = Some(PauseMenu::new());
+                    pause = Some(PauseMenu::in_match());
                     shoot_hold = [0.0; rb_sim::MAX_HUMAN_SLOTS];
                 }
                 pad_states[index] = now;
@@ -10241,7 +11186,7 @@ mod tests {
     fn pause_menu_opens_the_controls_page() {
         let mut engine = engine_for_pause();
         let mut menu = PauseMenu::new();
-        menu.cursor = 3;
+        menu.cursor = 4;
         assert_eq!(menu.activate(&mut engine), PauseAction::Redraw);
         assert_eq!(menu.view, PauseView::Controls);
         // La página es sólo informativa: no tiene lista navegable.
@@ -10250,6 +11195,270 @@ mod tests {
         assert_eq!(menu.cursor, 0);
         assert!(!menu.back());
         assert_eq!(menu.view, PauseView::Main);
+    }
+
+    #[test]
+    fn pause_quick_tactics_edits_advanced_instructions() {
+        let mut engine = engine_for_pause();
+        let mut menu = PauseMenu::new();
+        menu.cursor = 2;
+        menu.activate(&mut engine);
+        assert_eq!(menu.view, PauseView::Tactics);
+        assert_eq!(menu.list_len(&engine), TACTIC_ROWS.len());
+        assert_eq!(quick_tactic_rows(&engine, 0).len(), TACTIC_ROWS.len());
+
+        // Estilo, marcaje y trampa se eligen con A/D.
+        menu.cursor = 5;
+        let before = engine.instructions(0).style;
+        menu.adjust(&mut engine, 5);
+        assert_ne!(engine.instructions(0).style, before);
+        menu.cursor = 6;
+        let before = engine.instructions(0).marking;
+        menu.adjust(&mut engine, 5);
+        assert_ne!(engine.instructions(0).marking, before);
+        menu.cursor = 7;
+        let before = engine.instructions(0).offside_trap;
+        menu.adjust(&mut engine, 5);
+        assert_eq!(engine.instructions(0).offside_trap, !before);
+        assert_eq!(engine.teams[0].tactics.offside_trap, !before);
+
+        // Agresividad, apoyo y fluidez: valores acotados y visibles.
+        menu.cursor = 8;
+        let before = engine.instructions(0).tackle_aggression;
+        menu.adjust(&mut engine, -5);
+        assert_eq!(
+            engine.instructions(0).tackle_aggression,
+            before.saturating_sub(5)
+        );
+        menu.cursor = 9;
+        menu.adjust(&mut engine, 5);
+        assert!(engine.instructions(0).attack_support <= 3);
+        menu.cursor = 10;
+        for _ in 0..40 {
+            menu.adjust(&mut engine, 5);
+        }
+        assert_eq!(engine.instructions(0).fluidity, 100);
+
+        // Enter en la táctica rápida abre la estrategia completa.
+        menu.activate(&mut engine);
+        assert_eq!(menu.view, PauseView::GamePlan);
+        assert!(menu.plan.is_some());
+    }
+
+    #[test]
+    fn pause_opens_the_full_strategy_screen_and_closes_back_to_pause() {
+        let mut engine = engine_for_pause();
+        let mut menu = PauseMenu::new();
+        menu.cursor = 3;
+        assert_eq!(menu.activate(&mut engine), PauseAction::Redraw);
+        assert_eq!(menu.view, PauseView::GamePlan);
+        let plan = menu.plan.as_ref().expect("plan abierto");
+        assert_eq!(plan.team, 0);
+        assert_eq!(plan.players.len(), 11);
+        assert_eq!(plan.rivals.len(), 10);
+
+        menu.plan_input(&mut engine, PlanInput::Back);
+        assert_eq!(menu.view, PauseView::Main);
+        assert!(menu.plan.is_none());
+        assert_eq!(menu.cursor, 3);
+    }
+
+    #[test]
+    fn strategy_keyboard_changes_reach_the_engine() {
+        let mut engine = engine_for_pause();
+        let mut menu = PauseMenu::new();
+        menu.open_plan(&engine);
+        menu.plan.as_mut().unwrap().focus_on_row(PlanRow::Field(
+            PlanField::Fluidity,
+        ));
+        let before = engine.instructions(0).fluidity;
+        menu.plan_input(&mut engine, PlanInput::Right);
+        assert_eq!(
+            engine.instructions(0).fluidity,
+            (before + 5).min(100)
+        );
+
+        // Un preset se aplica con un atajo numérico y se escribe en el motor.
+        menu.plan_apply_preset(&mut engine, 3);
+        assert_eq!(
+            engine.instructions(0),
+            rb_sim::TacticalPreset::HighPress.instructions()
+        );
+        assert_eq!(
+            menu.plan.as_ref().unwrap().active_preset(),
+            Some(rb_sim::TacticalPreset::HighPress)
+        );
+    }
+
+    #[test]
+    fn strategy_mouse_hoveres_clicks_and_drags() {
+        let mut engine = engine_for_pause();
+        let mut menu = PauseMenu::new();
+        menu.open_plan(&engine);
+        let layout = GamePlanLayout::new(1280, 720, menu.plan.as_ref().unwrap());
+
+        // Hover sobre un token.
+        let token = layout.tokens[0];
+        menu.plan_hover(
+            1280,
+            720,
+            token.center().x as i32,
+            token.center().y as i32,
+        );
+        assert_eq!(menu.plan.as_ref().unwrap().hover, Some(PlanHit::Token(0)));
+
+        // Clic y arrastre sobre la barra de un slider.
+        let bar = layout.slider_bar(PlanField::DefensiveLine).unwrap();
+        menu.plan_click(&mut engine, 1280, 720, bar.min.x as i32 + 4, bar.center().y as i32);
+        assert!(menu.plan.as_ref().unwrap().dragging.is_some());
+        let x = (bar.min.x + bar.width() * 0.8) as i32;
+        menu.plan_drag(&mut engine, 1280, 720, x, bar.center().y as i32);
+        assert_eq!(engine.instructions(0).defensive_line, 80);
+        menu.plan_end_drag();
+        assert!(menu.plan.as_ref().unwrap().dragging.is_none());
+
+        // Clic en la fila "Deber" abre el menú y una opción lo aplica.
+        let duty = layout.row(PlanRow::Duty).unwrap();
+        menu.plan_click(&mut engine, 1280, 720, duty.center().x as i32, duty.center().y as i32);
+        assert_eq!(menu.plan.as_ref().unwrap().menu, Some(PlanMenu::Duty));
+        let layout = GamePlanLayout::new(1280, 720, menu.plan.as_ref().unwrap());
+        let option = layout.menu_options[1];
+        menu.plan_click(
+            &mut engine,
+            1280,
+            720,
+            option.center().x as i32,
+            option.center().y as i32,
+        );
+        let plan = menu.plan.as_ref().unwrap();
+        let id = plan.selected_id().unwrap();
+        assert_eq!(engine.orders(0).duty(id), rb_sim::PlayerDuty::StayBack);
+    }
+
+    #[test]
+    fn strategy_gamepad_navigates_and_adjusts() {
+        let mut engine = engine_for_pause();
+        let mut menu = PauseMenu::new();
+        menu.open_plan(&engine);
+
+        let down = rb_render::GamepadState {
+            buttons: GamepadButtons {
+                dpad_down: true,
+                ..GamepadButtons::NONE
+            },
+            ..Default::default()
+        };
+        pause_pad_action(&mut menu, &mut engine, &down, GamepadButtons::NONE);
+        assert_eq!(
+            menu.plan.as_ref().unwrap().focused(),
+            PlanRow::Field(PlanField::DefensiveLine)
+        );
+
+        let before = engine.instructions(0).defensive_line;
+        let right = rb_render::GamepadState {
+            buttons: GamepadButtons {
+                dpad_right: true,
+                ..GamepadButtons::NONE
+            },
+            ..Default::default()
+        };
+        pause_pad_action(&mut menu, &mut engine, &right, GamepadButtons::NONE);
+        assert_eq!(
+            engine.instructions(0).defensive_line,
+            (before + 5).min(100)
+        );
+
+        // LB/RB cambian de preset.
+        let shoulder = rb_render::GamepadState {
+            buttons: GamepadButtons {
+                right_shoulder: true,
+                ..GamepadButtons::NONE
+            },
+            ..Default::default()
+        };
+        pause_pad_action(&mut menu, &mut engine, &shoulder, GamepadButtons::NONE);
+        assert!(menu.plan.as_ref().unwrap().active_preset().is_some());
+    }
+
+    #[test]
+    fn strategy_persists_instructions_and_orders_per_team() {
+        let dir = std::env::temp_dir().join(format!(
+            "rustball-plan-app-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut engine = engine_for_pause();
+        let mut menu = PauseMenu::new();
+        menu.save_dir = Some(dir.clone());
+        menu.open_plan(&engine);
+        let (mark_id, corner_id) = {
+            let plan = menu.plan.as_mut().unwrap();
+            plan.instructions.fluidity = 77;
+            plan.instructions.attack_support = 3;
+            plan.orders
+                .set_duty(plan.players[4].id, rb_sim::PlayerDuty::StayBack);
+            plan.orders
+                .set_corner_role(plan.players[7].id, Some(rb_sim::SetPieceRole::NearPost));
+            (plan.players[4].id, plan.players[7].id)
+        };
+        menu.plan_save();
+        assert!(GamePlanBook::path(&dir).exists());
+
+        // Otra pausa carga el libro del disco y recupera el plan completo.
+        let mut other = PauseMenu::new();
+        other.save_dir = Some(dir.clone());
+        other.plan_book = GamePlanBook::load(&dir);
+        other.open_plan(&engine);
+        other.plan_load(&mut engine);
+        let plan = other.plan.as_ref().unwrap();
+        assert_eq!(plan.instructions.fluidity, 77);
+        assert_eq!(plan.instructions.attack_support, 3);
+        assert_eq!(engine.instructions(0).fluidity, 77);
+        assert_eq!(
+            engine.orders(0).duty(mark_id),
+            rb_sim::PlayerDuty::StayBack
+        );
+        assert_eq!(
+            engine.orders(0).corner_role(corner_id),
+            Some(rb_sim::SetPieceRole::NearPost)
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn strategy_screen_and_quick_panel_draw_without_a_window() {
+        let engine = engine_for_pause();
+        let theme = menu_theme();
+        let mut menu = PauseMenu::new();
+        menu.open_plan(&engine);
+        if let Some(plan) = menu.plan.as_mut() {
+            plan.orders
+                .set_corner_role(plan.players[6].id, Some(rb_sim::SetPieceRole::NearPost));
+        }
+        let mut fb = Framebuffer::new(1280, 720);
+        draw_game_plan(&mut fb, &engine, &menu, &theme);
+        let first = fb.pixels()[0];
+        assert!(fb.pixels().iter().any(|pixel| *pixel != first), "dibuja algo");
+        let layout = GamePlanLayout::new(1280, 720, menu.plan.as_ref().unwrap());
+        assert_eq!(layout.tokens.len(), 11);
+        assert!(layout.row(PlanRow::Save).is_some());
+
+        menu.view = PauseView::Tactics;
+        let mut quick = Framebuffer::new(1280, 720);
+        draw_pause_menu(
+            &mut quick,
+            &engine,
+            &menu,
+            &theme,
+            ControlProfile::default(),
+            &rb_ui::MultiplayerSetup::default(),
+        );
+        let first = quick.pixels()[0];
+        assert!(quick.pixels().iter().any(|pixel| *pixel != first));
     }
 
     #[test]

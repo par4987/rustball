@@ -7,6 +7,7 @@ use rb_data::{
 
 use crate::ai::AiRole;
 use crate::geometry;
+use crate::tactics::header_rating;
 
 /// Multiplicador de velocidad cuando el jugador corre a fondo (sprint).
 pub const SPRINT_SPEED_FACTOR: f32 = 1.16;
@@ -39,6 +40,8 @@ pub struct MatchPlayer {
     pub number: u8,
     pub position: Position,
     pub attributes: Attributes,
+    /// Altura real del jugador (cm): pesa en el juego aéreo.
+    pub height_cm: u16,
     pub on_pitch: bool,
     pub sent_off: bool,
     pub stamina: f32,
@@ -103,6 +106,7 @@ impl MatchPlayer {
             number: player.number,
             position: player.position,
             attributes: player.attributes,
+            height_cm: player.height_cm,
             on_pitch: false,
             sent_off: false,
             stamina: (player.condition as f32 / 100.0).clamp(0.2, 1.0),
@@ -196,6 +200,11 @@ impl MatchPlayer {
 
     pub fn control_radius(&self) -> f32 {
         0.85 + (self.attributes.ball_control as f32 / 99.0) * 0.55
+    }
+
+    /// Puntaje de juego aéreo: altura, físico y definición.
+    pub fn header_rating(&self) -> f32 {
+        header_rating(self.height_cm, self.attributes.physical, self.attributes.finishing)
     }
 
     pub fn effective_speed(&self) -> f32 {

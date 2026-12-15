@@ -17,12 +17,29 @@
 //! | [`marking`](TeamInstructions::marking) | zonal / al hombre | Zonal: cada defensor cuida su zona entre el balón y el arco. Al hombre: sale a pegarse al rival más cercano. |
 //! | [`offside_trap`](TeamInstructions::offside_trap) | sí / no | La línea sube para dejar al rival en offside. Riesgo: si el rival rompe la línea queda mano a mano. |
 //! | [`tackle_aggression`](TeamInstructions::tackle_aggression) | 0..100 | Agresividad de las entradas: más intentos de quite y de barrida (y más faltas posibles). |
+//! | [`attack_support`](TeamInstructions::attack_support) | 1..3 | Cuántos jugadores acompañan cada ataque: 1 conservador, 2 equilibrado, 3 agresivo. También fija cuántos atacantes poblan el área en córners y tiros libres ofensivos. |
+//! | [`fluidity`](TeamInstructions::fluidity) | 0..100 | 0 = formación rígida: cada uno mantiene su puesto. 100 = formación fluida: los jugadores intercambian zonas y cubren los huecos que deja el que sube. |
 //!
 //! La `MatchTeam::tactics` de [`rb_data`] sigue mandando sobre presión,
 //! línea, amplitud, ritmo y trampa: el panel de tácticas del juego puede
 //! editarlas en vivo y el motor las superpone a las instrucciones base. El
-//! estilo, el marcaje y la agresividad de entradas son específicos de estas
-//! instrucciones.
+//! estilo, el marcaje, la agresividad de entradas, el apoyo al ataque y la
+//! fluidez son específicos de estas instrucciones.
+//!
+//! `rb_data::Tactics` todavía no tiene campos para las instrucciones
+//! avanzadas. Para no inventar una proyección que corrompa el panel clásico,
+//! [`TeamInstructions::encode`] y [`TeamInstructions::decode`] ofrecen un
+//! formato de texto estable para que la app las guarde donde pueda, y las
+//! asignaciones por jugador se serializan con
+//! [`TeamOrders::encode`] / [`TeamOrders::decode`].
+//!
+//! # Instrucciones por jugador ([`TeamOrders`])
+//!
+//! | Dato | Valores | Efecto |
+//! |---|---|---|
+//! | [`PlayerDuty`] | por defecto / quedarse atrás / subir siempre / marcar al hombre | Cambia el puesto base del jugador, si se suma al ataque y a quién sigue cuando el rival tiene el balón. |
+//! | `corner_role` | ejecutor, primer palo, segundo palo, punto penal, frontal, rebote, pase corto, quedarse | Función en un córner. Sin asignación manual, el motor elige a los mejores cabeceadores. |
+//! | `free_kick_role` | los mismos roles | Función en un tiro libre ofensivo. |
 //!
 //! # Presets ([`TacticalPreset`])
 //!
@@ -52,7 +69,7 @@
 //! assert_eq!(engine.instructions(0).style, rb_sim::PlayingStyle::Possession);
 //! ```
 
-use rb_data::Tactics;
+use rb_data::{PlayerId, Tactics};
 
 /// Intensidad con la que el equipo presiona sin balón.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -169,6 +186,11 @@ pub struct TeamInstructions {
     pub offside_trap: bool,
     /// Agresividad de las entradas (0..100).
     pub tackle_aggression: u8,
+    /// Nivel de "sumarse al ataque" (1..3): cuántos jugadores acompañan cada
+    /// ataque y cuántos pueblan el área a balón parado ofensivo.
+    pub attack_support: u8,
+    /// Fluidez de la formación (0..100): 0 rígida, 100 fluida.
+    pub fluidity: u8,
 }
 
 impl Default for TeamInstructions {
@@ -200,6 +222,10 @@ impl TeamInstructions {
             marking: MarkingScheme::Zonal,
             offside_trap: tactics.offside_trap,
             tackle_aggression: ((tactics.pressing as u16 + tactics.attacking as u16) / 2) as u8,
+            attack_support: attack_support_from_attacking(tactics.attacking),
+            // `Tactics` no sabe de fluidez: por defecto se juega rígido y la
+            // app lo cambia con la API avanzada.
+            fluidity: 0,
         }
     }
 
@@ -219,10 +245,31 @@ impl TeamInstructions {
         self.tackle_aggression as f32 / 100.0
     }
 
+    /// Nivel de apoyo al ataque acotado a 1..3.
+    pub fn support_level(self) -> u8 {
+        self.attack_support.clamp(ATTACK_SUPPORT_MIN, ATTACK_SUPPORT_MAX)
+    }
+
+    /// Cuántos jugadores de campo acompañan cada ataque (sin contar al que
+    /// lleva el balón).
+    pub fn support_joiners(self) -> usize {
+        support_joiners(self.support_level())
+    }
+
+    /// Cuántos atacantes pueblan el área en un córner.
+    pub fn corner_runners(self) -> usize {
+        corner_box_runners(self.support_level())
+    }
+
+    /// Fluidez normalizada (0..1).
+    pub fn fluidity_factor(self) -> f32 {
+        self.fluidity.min(100) as f32 / 100.0
+    }
+
     /// Resumen legible para reportes y documentación.
     pub fn summary(self) -> String {
         format!(
-            "presión {}, línea {}, amplitud {}, ritmo {}, estilo {}, marcaje {}, trampa {}, entradas {}",
+            "presión {}, línea {}, amplitud {}, ritmo {}, estilo {}, marcaje {}, trampa {}, entradas {}, apoyo {}, fluidez {}",
             self.pressing.label(),
             self.defensive_line,
             self.width,
@@ -231,7 +278,80 @@ impl TeamInstructions {
             self.marking.label(),
             if self.offside_trap { "sí" } else { "no" },
             self.tackle_aggression,
+            self.support_level(),
+            self.fluidity,
         )
+    }
+
+    /// Serializa las instrucciones a un formato de texto estable (para
+    /// guardarlas junto al equipo, ya que `rb_data::Tactics` no tiene los
+    /// campos avanzados).
+    pub fn encode(self) -> String {
+        let style = match self.style {
+            PlayingStyle::Balanced => 0,
+            PlayingStyle::Possession => 1,
+            PlayingStyle::Counter => 2,
+        };
+        let marking = match self.marking {
+            MarkingScheme::Zonal => 0,
+            MarkingScheme::Man => 1,
+        };
+        format!(
+            "v1,{},{},{},{},{},{},{},{},{},{}",
+            self.pressing.value(),
+            self.defensive_line.min(100),
+            self.width.min(100),
+            self.tempo.min(100),
+            style,
+            marking,
+            u8::from(self.offside_trap),
+            self.tackle_aggression.min(100),
+            self.support_level(),
+            self.fluidity.min(100),
+        )
+    }
+
+    /// Lee el formato de [`TeamInstructions::encode`].
+    pub fn decode(text: &str) -> Option<Self> {
+        let mut parts = text.trim().split(',');
+        if parts.next()? != "v1" {
+            return None;
+        }
+        let pressing = PressingLevel::from_u8(parse_u8(parts.next()?)?);
+        let defensive_line = parse_u8(parts.next()?)?.min(100);
+        let width = parse_u8(parts.next()?)?.min(100);
+        let tempo = parse_u8(parts.next()?)?.min(100);
+        let style = match parse_u8(parts.next()?)? {
+            0 => PlayingStyle::Balanced,
+            1 => PlayingStyle::Possession,
+            2 => PlayingStyle::Counter,
+            _ => return None,
+        };
+        let marking = match parse_u8(parts.next()?)? {
+            0 => MarkingScheme::Zonal,
+            1 => MarkingScheme::Man,
+            _ => return None,
+        };
+        let offside_trap = parse_u8(parts.next()?)? != 0;
+        let tackle_aggression = parse_u8(parts.next()?)?.min(100);
+        let attack_support =
+            parse_u8(parts.next()?)?.clamp(ATTACK_SUPPORT_MIN, ATTACK_SUPPORT_MAX);
+        let fluidity = parse_u8(parts.next()?)?.min(100);
+        if parts.next().is_some() {
+            return None;
+        }
+        Some(Self {
+            pressing,
+            defensive_line,
+            width,
+            tempo,
+            style,
+            marking,
+            offside_trap,
+            tackle_aggression,
+            attack_support,
+            fluidity,
+        })
     }
 }
 
@@ -325,6 +445,8 @@ impl TacticalPreset {
                 marking: MarkingScheme::Zonal,
                 offside_trap: false,
                 tackle_aggression: 50,
+                attack_support: 2,
+                fluidity: 0,
             },
             TacticalPreset::TikiTaka => TeamInstructions {
                 pressing: PressingLevel::High,
@@ -335,6 +457,8 @@ impl TacticalPreset {
                 marking: MarkingScheme::Zonal,
                 offside_trap: false,
                 tackle_aggression: 40,
+                attack_support: 2,
+                fluidity: 80,
             },
             TacticalPreset::CounterAttack => TeamInstructions {
                 pressing: PressingLevel::Low,
@@ -345,6 +469,8 @@ impl TacticalPreset {
                 marking: MarkingScheme::Zonal,
                 offside_trap: false,
                 tackle_aggression: 55,
+                attack_support: 1,
+                fluidity: 30,
             },
             TacticalPreset::HighPress => TeamInstructions {
                 pressing: PressingLevel::High,
@@ -355,6 +481,8 @@ impl TacticalPreset {
                 marking: MarkingScheme::Zonal,
                 offside_trap: true,
                 tackle_aggression: 85,
+                attack_support: 3,
+                fluidity: 65,
             },
             TacticalPreset::Catenaccio => TeamInstructions {
                 pressing: PressingLevel::Low,
@@ -365,6 +493,8 @@ impl TacticalPreset {
                 marking: MarkingScheme::Zonal,
                 offside_trap: false,
                 tackle_aggression: 65,
+                attack_support: 1,
+                fluidity: 20,
             },
         }
     }
@@ -388,6 +518,11 @@ impl MatchPlan {
         Self { home, away }
     }
 
+    /// Plan con instrucciones ya armadas para cada equipo.
+    pub fn from_instructions(home: TeamInstructions, away: TeamInstructions) -> Self {
+        Self { home, away }
+    }
+
     /// Plan a partir de un preset por equipo.
     pub fn from_presets(home: TacticalPreset, away: TacticalPreset) -> Self {
         Self {
@@ -406,9 +541,399 @@ impl MatchPlan {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Instrucciones avanzadas: apoyo al ataque, fluidez, balón parado y órdenes
+// por jugador.
+// ---------------------------------------------------------------------------
+
+/// Mínimo del nivel de apoyo al ataque.
+pub const ATTACK_SUPPORT_MIN: u8 = 1;
+/// Máximo del nivel de apoyo al ataque.
+pub const ATTACK_SUPPORT_MAX: u8 = 3;
+
+/// Deriva el nivel de apoyo al ataque de la actitud clásica (0..100).
+pub fn attack_support_from_attacking(attacking: u8) -> u8 {
+    match attacking {
+        0..=40 => 1,
+        41..=60 => 2,
+        _ => 3,
+    }
+}
+
+/// Cuántos jugadores de campo acompañan cada ataque según el nivel: 2, 4 o 6
+/// (sin contar al que lleva el balón ni al arquero).
+pub fn support_joiners(level: u8) -> usize {
+    match level.clamp(ATTACK_SUPPORT_MIN, ATTACK_SUPPORT_MAX) {
+        1 => 2,
+        2 => 4,
+        _ => 6,
+    }
+}
+
+/// Cuántos atacantes pueblan el área en un córner según el nivel: 3, 5 o 6.
+pub fn corner_box_runners(level: u8) -> usize {
+    match level.clamp(ATTACK_SUPPORT_MIN, ATTACK_SUPPORT_MAX) {
+        1 => 3,
+        2 => 5,
+        _ => 6,
+    }
+}
+
+/// Puntaje de juego aéreo de un jugador (0..): altura, físico y definición.
+/// Es el criterio con el que se eligen los que suben al área si no hay
+/// selección manual.
+pub fn header_rating(height_cm: u16, physical: u8, finishing: u8) -> f32 {
+    height_cm as f32 * 0.45 + physical as f32 * 0.40 + finishing as f32 * 0.15
+}
+
+fn parse_u8(text: &str) -> Option<u8> {
+    text.trim().parse().ok()
+}
+
+/// Rol de un jugador en un córner o tiro libre ofensivo.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Default)]
+pub enum SetPieceRole {
+    /// Ejecuta el centro.
+    Taker,
+    /// Ataca el primer palo.
+    NearPost,
+    /// Ataca el segundo palo.
+    #[default]
+    FarPost,
+    /// Se planta en el punto penal.
+    PenaltySpot,
+    /// Espera en la frontal del área.
+    EdgeOfBox,
+    /// Va por el rebote.
+    Rebound,
+    /// Ofrece el pase corto.
+    ShortPass,
+    /// Se queda atrás por precaución.
+    StayBack,
+    /// Llega en segunda ola.
+    SecondWave,
+}
+
+impl SetPieceRole {
+    pub const ALL: [SetPieceRole; 9] = [
+        SetPieceRole::Taker,
+        SetPieceRole::NearPost,
+        SetPieceRole::FarPost,
+        SetPieceRole::PenaltySpot,
+        SetPieceRole::EdgeOfBox,
+        SetPieceRole::Rebound,
+        SetPieceRole::ShortPass,
+        SetPieceRole::StayBack,
+        SetPieceRole::SecondWave,
+    ];
+
+    /// Roles que atacan el área en un córner.
+    pub const BOX_ROLES: [SetPieceRole; 6] = [
+        SetPieceRole::NearPost,
+        SetPieceRole::FarPost,
+        SetPieceRole::PenaltySpot,
+        SetPieceRole::EdgeOfBox,
+        SetPieceRole::Rebound,
+        SetPieceRole::SecondWave,
+    ];
+
+    /// Etiqueta corta en español.
+    pub fn label(self) -> &'static str {
+        match self {
+            SetPieceRole::Taker => "ejecutor",
+            SetPieceRole::NearPost => "primer palo",
+            SetPieceRole::FarPost => "segundo palo",
+            SetPieceRole::PenaltySpot => "punto penal",
+            SetPieceRole::EdgeOfBox => "frontal",
+            SetPieceRole::Rebound => "rebote",
+            SetPieceRole::ShortPass => "pase corto",
+            SetPieceRole::StayBack => "quedarse",
+            SetPieceRole::SecondWave => "segunda ola",
+        }
+    }
+
+    /// Nombre estable en minúsculas con guiones.
+    pub fn name(self) -> &'static str {
+        match self {
+            SetPieceRole::Taker => "taker",
+            SetPieceRole::NearPost => "near-post",
+            SetPieceRole::FarPost => "far-post",
+            SetPieceRole::PenaltySpot => "penalty-spot",
+            SetPieceRole::EdgeOfBox => "edge-of-box",
+            SetPieceRole::Rebound => "rebound",
+            SetPieceRole::ShortPass => "short-pass",
+            SetPieceRole::StayBack => "stay-back",
+            SetPieceRole::SecondWave => "second-wave",
+        }
+    }
+
+    /// Código numérico estable para serializar.
+    pub fn code(self) -> u8 {
+        match self {
+            SetPieceRole::Taker => 1,
+            SetPieceRole::NearPost => 2,
+            SetPieceRole::FarPost => 3,
+            SetPieceRole::PenaltySpot => 4,
+            SetPieceRole::EdgeOfBox => 5,
+            SetPieceRole::Rebound => 6,
+            SetPieceRole::ShortPass => 7,
+            SetPieceRole::StayBack => 8,
+            SetPieceRole::SecondWave => 9,
+        }
+    }
+
+    pub fn from_code(code: u8) -> Option<Self> {
+        SetPieceRole::ALL
+            .iter()
+            .copied()
+            .find(|role| role.code() == code)
+    }
+
+    /// Interpreta un nombre escrito a mano (`"near-post"`, `"primer palo"`, ...).
+    pub fn from_name(name: &str) -> Option<Self> {
+        let normalized = normalize_name(name);
+        SetPieceRole::ALL.into_iter().find(|role| {
+            normalize_name(role.name()) == normalized || normalize_name(role.label()) == normalized
+        })
+    }
+
+    /// ¿Ataca el área?
+    pub fn is_box(self) -> bool {
+        SetPieceRole::BOX_ROLES.contains(&self)
+    }
+}
+
+/// Instrucción individual que cambia el comportamiento de la IA.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PlayerDuty {
+    /// Lo que pide su puesto y la táctica del equipo.
+    #[default]
+    Default,
+    /// No se suma al ataque y se queda por precaución.
+    StayBack,
+    /// Sube siempre, incluso cuando la táctica lo haría esperar.
+    AlwaysAttack,
+    /// Marcaje al hombre asignado.
+    ManMark(PlayerId),
+}
+
+impl PlayerDuty {
+    pub fn label(self) -> &'static str {
+        match self {
+            PlayerDuty::Default => "por defecto",
+            PlayerDuty::StayBack => "quedarse atrás",
+            PlayerDuty::AlwaysAttack => "subir siempre",
+            PlayerDuty::ManMark(_) => "marcar al hombre",
+        }
+    }
+}
+
+/// Órdenes de un jugador: qué hace en el juego abierto y qué rol cumple a
+/// balón parado ofensivo.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PlayerOrder {
+    pub player: PlayerId,
+    pub duty: PlayerDuty,
+    pub corner_role: Option<SetPieceRole>,
+    pub free_kick_role: Option<SetPieceRole>,
+}
+
+impl PlayerOrder {
+    pub fn new(player: PlayerId) -> Self {
+        Self {
+            player,
+            duty: PlayerDuty::Default,
+            corner_role: None,
+            free_kick_role: None,
+        }
+    }
+
+    /// ¿Tiene algo configurado?
+    pub fn is_empty(&self) -> bool {
+        self.duty == PlayerDuty::Default
+            && self.corner_role.is_none()
+            && self.free_kick_role.is_none()
+    }
+}
+
+/// Órdenes por jugador de un equipo. Se guardan por [`PlayerId`], así
+/// sobreviven a las sustituciones, y se serializan en orden de id para que el
+/// guardado sea determinista.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct TeamOrders {
+    orders: Vec<PlayerOrder>,
+}
+
+impl TeamOrders {
+    /// Lista vacía: todo el equipo juega con las reglas generales.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Todas las órdenes guardadas, ordenadas por id de jugador.
+    pub fn entries(&self) -> &[PlayerOrder] {
+        &self.orders
+    }
+
+    pub fn len(&self) -> usize {
+        self.orders.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.orders.is_empty()
+    }
+
+    pub fn get(&self, player: PlayerId) -> Option<&PlayerOrder> {
+        self.orders
+            .binary_search_by_key(&player, |order| order.player)
+            .ok()
+            .map(|index| &self.orders[index])
+    }
+
+    fn get_or_insert(&mut self, player: PlayerId) -> &mut PlayerOrder {
+        let index = match self
+            .orders
+            .binary_search_by_key(&player, |order| order.player)
+        {
+            Ok(index) => index,
+            Err(index) => {
+                self.orders.insert(index, PlayerOrder::new(player));
+                index
+            }
+        };
+        &mut self.orders[index]
+    }
+
+    fn prune(&mut self, player: PlayerId) {
+        if let Some(order) = self.get(player) {
+            if order.is_empty() {
+                self.orders.retain(|order| order.player != player);
+            }
+        }
+    }
+
+    pub fn duty(&self, player: PlayerId) -> PlayerDuty {
+        self.get(player).map(|order| order.duty).unwrap_or_default()
+    }
+
+    pub fn corner_role(&self, player: PlayerId) -> Option<SetPieceRole> {
+        self.get(player).and_then(|order| order.corner_role)
+    }
+
+    pub fn free_kick_role(&self, player: PlayerId) -> Option<SetPieceRole> {
+        self.get(player).and_then(|order| order.free_kick_role)
+    }
+
+    pub fn set_duty(&mut self, player: PlayerId, duty: PlayerDuty) {
+        self.get_or_insert(player).duty = duty;
+        self.prune(player);
+    }
+
+    pub fn set_corner_role(&mut self, player: PlayerId, role: Option<SetPieceRole>) {
+        self.get_or_insert(player).corner_role = role;
+        self.prune(player);
+    }
+
+    pub fn set_free_kick_role(&mut self, player: PlayerId, role: Option<SetPieceRole>) {
+        self.get_or_insert(player).free_kick_role = role;
+        self.prune(player);
+    }
+
+    /// Borra las órdenes de un jugador.
+    pub fn clear(&mut self, player: PlayerId) {
+        self.orders.retain(|order| order.player != player);
+    }
+
+    /// Serializa a texto: `id,duty,target,corner,fk;...`.
+    pub fn encode(&self) -> String {
+        let mut out = String::new();
+        for (index, order) in self.orders.iter().enumerate() {
+            if index > 0 {
+                out.push(';');
+            }
+            let (duty, target) = match order.duty {
+                PlayerDuty::Default => (0, 0),
+                PlayerDuty::StayBack => (1, 0),
+                PlayerDuty::AlwaysAttack => (2, 0),
+                PlayerDuty::ManMark(player) => (3, player.raw()),
+            };
+            out.push_str(&format!(
+                "{},{},{},{},{}",
+                order.player.raw(),
+                duty,
+                target,
+                order.corner_role.map(|role| role.code()).unwrap_or(0),
+                order.free_kick_role.map(|role| role.code()).unwrap_or(0),
+            ));
+        }
+        out
+    }
+
+    /// Lee el formato de [`TeamOrders::encode`].
+    pub fn decode(text: &str) -> Option<Self> {
+        let mut orders = TeamOrders::new();
+        let text = text.trim();
+        if text.is_empty() {
+            return Some(orders);
+        }
+        for entry in text.split(';') {
+            let fields: Vec<&str> = entry.split(',').collect();
+            if fields.len() != 5 {
+                return None;
+            }
+            let player = PlayerId(parse_u32(fields[0])?);
+            let duty = match parse_u8(fields[1])? {
+                0 => PlayerDuty::Default,
+                1 => PlayerDuty::StayBack,
+                2 => PlayerDuty::AlwaysAttack,
+                3 => PlayerDuty::ManMark(PlayerId(parse_u32(fields[2])?)),
+                _ => return None,
+            };
+            let corner_role = match parse_u8(fields[3])? {
+                0 => None,
+                code => Some(SetPieceRole::from_code(code)?),
+            };
+            let free_kick_role = match parse_u8(fields[4])? {
+                0 => None,
+                code => Some(SetPieceRole::from_code(code)?),
+            };
+            let mut order = PlayerOrder::new(player);
+            order.duty = duty;
+            order.corner_role = corner_role;
+            order.free_kick_role = free_kick_role;
+            if !order.is_empty() {
+                orders.orders.push(order);
+            }
+        }
+        orders.orders.sort_by_key(|order| order.player);
+        orders.orders.dedup_by_key(|order| order.player);
+        Some(orders)
+    }
+}
+
+fn parse_u32(text: &str) -> Option<u32> {
+    text.trim().parse().ok()
+}
+
+/// Normaliza un nombre para comparar: minúsculas, sin acentos y con guiones.
+fn normalize_name(name: &str) -> String {
+    name.to_lowercase()
+        .replace(['á', 'à', 'ä'], "a")
+        .replace(['é', 'è', 'ë'], "e")
+        .replace(['í', 'ì', 'ï'], "i")
+        .replace(['ó', 'ò', 'ö'], "o")
+        .replace(['ú', 'ù', 'ü'], "u")
+        .chars()
+        .map(|c| if c == ' ' || c == '_' { '-' } else { c })
+        .collect::<String>()
+        .trim_matches('-')
+        .to_string()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rb_data::PlayerId;
 
     #[test]
     fn pressing_levels_round_trip_through_values() {
@@ -484,8 +1009,104 @@ mod tests {
     #[test]
     fn summary_mentions_every_instruction() {
         let text = TacticalPreset::HighPress.instructions().summary();
-        for needle in ["presión", "línea", "amplitud", "ritmo", "estilo", "marcaje", "trampa", "entradas"] {
+        for needle in ["presión", "línea", "amplitud", "ritmo", "estilo", "marcaje", "trampa", "entradas", "apoyo", "fluidez"] {
             assert!(text.contains(needle), "falta {needle} en {text}");
         }
+    }
+
+    #[test]
+    fn attack_support_levels_scale_joiners_and_corner_runners() {
+        assert_eq!(support_joiners(1), 2);
+        assert_eq!(support_joiners(2), 4);
+        assert_eq!(support_joiners(3), 6);
+        assert_eq!(support_joiners(0), support_joiners(1), "se acota abajo");
+        assert_eq!(support_joiners(200), support_joiners(3), "se acota arriba");
+        assert_eq!(corner_box_runners(1), 3);
+        assert_eq!(corner_box_runners(2), 5);
+        assert_eq!(corner_box_runners(3), 6);
+        for level in 1..3 {
+            assert!(support_joiners(level) < support_joiners(level + 1));
+            assert!(corner_box_runners(level) < corner_box_runners(level + 1));
+        }
+        // El nivel se deriva de la actitud clásica y es monótono.
+        assert_eq!(attack_support_from_attacking(20), 1);
+        assert_eq!(attack_support_from_attacking(50), 2);
+        assert_eq!(attack_support_from_attacking(90), 3);
+        // Los presets documentados usan niveles distintos.
+        assert_eq!(TacticalPreset::Catenaccio.instructions().support_level(), 1);
+        assert_eq!(TacticalPreset::HighPress.instructions().support_level(), 3);
+        assert!(TacticalPreset::TikiTaka.instructions().fluidity_factor() > 0.5);
+    }
+
+    #[test]
+    fn instructions_codec_round_trips() {
+        for preset in TacticalPreset::ALL {
+            let instructions = preset.instructions();
+            let back = TeamInstructions::decode(&instructions.encode()).expect("decodifica");
+            assert_eq!(back, instructions, "preset {preset:?}");
+        }
+        assert_eq!(TeamInstructions::decode("v1"), None);
+        assert_eq!(TeamInstructions::decode("basura"), None);
+        assert_eq!(
+            TeamInstructions::decode("v1,50,50,50,50,9,0,0,50,2,50"),
+            None,
+            "estilo inválido"
+        );
+    }
+
+    #[test]
+    fn team_orders_store_roles_and_round_trip() {
+        let a = PlayerId(7);
+        let b = PlayerId(3);
+        let mut orders = TeamOrders::new();
+        assert!(orders.is_empty());
+        orders.set_duty(a, PlayerDuty::ManMark(b));
+        orders.set_corner_role(a, Some(SetPieceRole::NearPost));
+        orders.set_free_kick_role(b, Some(SetPieceRole::EdgeOfBox));
+        orders.set_duty(b, PlayerDuty::StayBack);
+        assert_eq!(orders.duty(a), PlayerDuty::ManMark(b));
+        assert_eq!(orders.corner_role(a), Some(SetPieceRole::NearPost));
+        assert_eq!(orders.free_kick_role(b), Some(SetPieceRole::EdgeOfBox));
+        // Las entradas quedan ordenadas por id para guardar determinista.
+        let ids: Vec<u32> = orders.entries().iter().map(|o| o.player.raw()).collect();
+        assert_eq!(ids, vec![3, 7]);
+        let back = TeamOrders::decode(&orders.encode()).expect("decodifica");
+        assert_eq!(back, orders);
+        // Volver a un valor neutro borra la entrada.
+        orders.set_duty(a, PlayerDuty::Default);
+        orders.set_corner_role(a, None);
+        assert_eq!(orders.len(), 1);
+        // Texto vacío = equipo sin órdenes; texto roto = error.
+        assert_eq!(TeamOrders::decode(""), Some(TeamOrders::new()));
+        assert_eq!(TeamOrders::decode("7,9,0,0,0"), None);
+        assert_eq!(TeamOrders::decode("7,0,0"), None);
+    }
+
+    #[test]
+    fn set_piece_roles_parse_names_and_codes() {
+        for role in SetPieceRole::ALL {
+            assert_eq!(SetPieceRole::from_code(role.code()), Some(role));
+            assert_eq!(SetPieceRole::from_name(role.name()), Some(role));
+            assert_eq!(SetPieceRole::from_name(role.label()), Some(role));
+        }
+        assert_eq!(
+            SetPieceRole::from_name("Primer Palo"),
+            Some(SetPieceRole::NearPost)
+        );
+        assert_eq!(SetPieceRole::from_name("nada"), None);
+        assert!(SetPieceRole::NearPost.is_box());
+        assert!(SetPieceRole::SecondWave.is_box());
+        assert!(!SetPieceRole::Taker.is_box());
+        assert!(!SetPieceRole::StayBack.is_box());
+        assert_eq!(SetPieceRole::BOX_ROLES.len(), 6);
+    }
+
+    #[test]
+    fn header_rating_rewards_height_physical_and_finishing() {
+        let base = header_rating(180, 60, 60);
+        assert!(header_rating(195, 60, 60) > base, "más alto gana");
+        assert!(header_rating(180, 90, 60) > base, "más físico gana");
+        assert!(header_rating(180, 60, 90) > base, "mejor definición gana");
+        assert!(header_rating(160, 20, 20) < base);
     }
 }

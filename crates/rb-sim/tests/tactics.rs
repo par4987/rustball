@@ -3,8 +3,8 @@
 
 use rb_data::{CompetitionRules, TeamId, World};
 use rb_sim::{
-    MarkingScheme, MatchConfig, MatchEngine, PlayingStyle, PressingLevel, TacticalPreset,
-    TeamInstructions,
+    geometry, MarkingScheme, MatchConfig, MatchEngine, PlayerDuty, PlayerRef, PlayingStyle,
+    PressingLevel, SetPieceRole, TacticalPreset, TeamInstructions, TeamOrders,
 };
 
 fn sample_ids(world: &World) -> Vec<TeamId> {
@@ -131,6 +131,34 @@ fn play(world: &World, ids: &[TeamId], instructions: TeamInstructions, seed: u64
 
 fn balanced() -> TeamInstructions {
     TacticalPreset::Balanced.instructions()
+}
+
+#[derive(Default)]
+struct Shape {
+    distance_sum: f32,
+    samples: u32,
+}
+
+/// Juega partidos completos y mide qué tan lejos de su puesto anda cada uno
+/// (fluidez) y cuánto se adelanta el equipo cuando tiene la pelota (apoyo).
+fn play_shape(world: &World, ids: &[TeamId], instructions: TeamInstructions, seeds: u64) -> Shape {
+    let mut shape = Shape::default();
+    for seed in 0..seeds {
+        let mut e = engine(world, ids, seed);
+        e.set_instructions(0, instructions);
+        while !e.finished() {
+            e.step(1.0 / 60.0);
+            for p in e.teams[0]
+                .players
+                .iter()
+                .filter(|p| p.on_pitch && !p.sent_off && !p.is_goalkeeper())
+            {
+                shape.distance_sum += p.pos.distance(e.teams[0].formation_base(p));
+                shape.samples += 1;
+            }
+        }
+    }
+    shape
 }
 
 #[test]
@@ -359,4 +387,140 @@ fn marking_and_width_instructions_are_accepted_by_a_real_match() {
     assert!(e.finished());
     let result = e.result().unwrap();
     assert!(result.home_goals <= 10 && result.away_goals <= 10);
+}
+
+#[test]
+fn attack_support_level_sets_how_many_join() {
+    let world = World::sample();
+    let ids = sample_ids(&world);
+    let mut e = engine(&world, &ids, 5);
+    let carrier = e.teams[0]
+        .on_pitch()
+        .find(|(_, p)| !p.is_goalkeeper())
+        .map(|(index, _)| index)
+        .unwrap();
+    e.ball.owner = Some(PlayerRef {
+        team: 0,
+        player: carrier,
+    });
+    for (level, expected) in [(1u8, 2usize), (2, 4), (3, 6)] {
+        e.set_instructions(
+            0,
+            TeamInstructions {
+                attack_support: level,
+                ..balanced()
+            },
+        );
+        assert_eq!(
+            e.attack_joiners(0),
+            expected,
+            "nivel {level}: acompañan {expected}"
+        );
+    }
+}
+
+#[test]
+fn fluidity_moves_players_away_from_their_posts() {
+    let world = World::sample();
+    let ids = sample_ids(&world);
+    let rigid = play_shape(
+        &world,
+        &ids,
+        TeamInstructions {
+            fluidity: 0,
+            ..balanced()
+        },
+        2,
+    );
+    let fluid = play_shape(
+        &world,
+        &ids,
+        TeamInstructions {
+            fluidity: 100,
+            ..balanced()
+        },
+        2,
+    );
+    let rigid_avg = rigid.distance_sum / rigid.samples.max(1) as f32;
+    let fluid_avg = fluid.distance_sum / fluid.samples.max(1) as f32;
+    assert!(
+        fluid_avg > rigid_avg * 1.1,
+        "la formación fluida cubre más terreno: {fluid_avg} vs {rigid_avg}"
+    );
+}
+
+#[test]
+fn manual_set_piece_roles_are_kept_by_the_engine() {
+    let world = World::sample();
+    let ids = sample_ids(&world);
+    let mut e = engine(&world, &ids, 9);
+    let target = e.teams[0]
+        .on_pitch_indices()
+        .into_iter()
+        .filter(|index| !e.teams[0].players[*index].is_goalkeeper())
+        .last()
+        .unwrap();
+    let target_id = e.teams[0].players[target].player_id;
+    e.set_corner_role(0, target, Some(SetPieceRole::NearPost));
+    let plan = e.corner_assignments(0);
+    assert!(
+        plan.iter()
+            .any(|assignment| assignment.role == SetPieceRole::NearPost
+                && assignment.player_id == target_id),
+        "el primer palo manual se respeta"
+    );
+    // La orden es de ese equipo: el rival no la hereda.
+    assert_eq!(e.orders(1).corner_role(target_id), None);
+}
+
+#[test]
+fn player_orders_apply_from_match_config() {
+    let world = World::sample();
+    let ids = sample_ids(&world);
+    let player = world.players_of(ids[0])[0].id;
+    let mut home = TeamOrders::new();
+    home.set_duty(player, PlayerDuty::StayBack);
+    home.set_corner_role(player, Some(SetPieceRole::Taker));
+    let setup = MatchConfig::friendly(&world, ids[0], ids[1], 11)
+        .with_team_orders(home.clone(), TeamOrders::new());
+    let e = MatchEngine::from_setup(&world, setup);
+    assert_eq!(e.orders(0), &home);
+    assert!(e.orders(1).is_empty());
+    assert_eq!(e.orders(0).duty(player), PlayerDuty::StayBack);
+    assert_eq!(e.orders(0).corner_role(player), Some(SetPieceRole::Taker));
+}
+
+#[test]
+fn advanced_instructions_keep_the_score_sane() {
+    let world = World::sample();
+    let ids = sample_ids(&world);
+    for seed in 0..2 {
+        let mut e = engine(&world, &ids, seed);
+        let mut home = TacticalPreset::HighPress.instructions();
+        home.attack_support = 3;
+        home.fluidity = 100;
+        let mut away = TacticalPreset::CounterAttack.instructions();
+        away.attack_support = 3;
+        away.fluidity = 90;
+        e.set_instructions(0, home);
+        e.set_instructions(1, away);
+        let defender = e.teams[0]
+            .on_pitch_indices()
+            .into_iter()
+            .find(|index| e.teams[0].players[*index].position.is_defender())
+            .unwrap();
+        let marked = e.teams[1]
+            .on_pitch_indices()
+            .into_iter()
+            .find(|index| !e.teams[1].players[*index].is_goalkeeper())
+            .unwrap();
+        let marked_id = e.teams[1].players[marked].player_id;
+        e.set_player_duty(0, defender, PlayerDuty::ManMark(marked_id));
+        e.simulate_to_end();
+        let result = e.result().expect("terminó");
+        assert!(
+            result.home_goals <= 10 && result.away_goals <= 10,
+            "marcador roto: {result:?}"
+        );
+    }
 }

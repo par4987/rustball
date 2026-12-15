@@ -18,7 +18,8 @@ use crate::player::{
     build_match_team, MatchPlayer, MatchTeam, BURST_SPEED_FACTOR, SPRINT_SPEED_FACTOR,
 };
 use crate::tactics::{
-    MarkingScheme, MatchPlan, PlayingStyle, PressingLevel, TacticalPreset, TeamInstructions,
+    corner_box_runners, support_joiners, MarkingScheme, MatchPlan, PlayerDuty, PlayingStyle,
+    PressingLevel, SetPieceRole, TacticalPreset, TeamInstructions, TeamOrders,
 };
 
 // Acciones de PES (pared, centros, amagues, filigranas, arquero, ...). Vive en
@@ -81,6 +82,17 @@ impl MatchConfig {
         MatchSetup {
             config: self,
             plan: Some(plan),
+            orders: None,
+        }
+    }
+
+    /// Órdenes por jugador (instrucciones individuales y roles a balón parado)
+    /// sin tocar las instrucciones de equipo.
+    pub fn with_team_orders(self, home: TeamOrders, away: TeamOrders) -> MatchSetup {
+        MatchSetup {
+            config: self,
+            plan: None,
+            orders: Some([home, away]),
         }
     }
 }
@@ -91,6 +103,8 @@ impl MatchConfig {
 pub struct MatchSetup {
     pub config: MatchConfig,
     pub plan: Option<MatchPlan>,
+    /// Órdenes por jugador de cada equipo (0 = local, 1 = visitante).
+    pub orders: Option<[TeamOrders; 2]>,
 }
 
 impl MatchSetup {
@@ -99,12 +113,69 @@ impl MatchSetup {
         Self {
             config,
             plan: None,
+            orders: None,
         }
+    }
+
+    /// Agrega órdenes por jugador al plan.
+    pub fn with_orders(mut self, home: TeamOrders, away: TeamOrders) -> Self {
+        self.orders = Some([home, away]);
+        self
     }
 
     /// Construye el motor del partido.
     pub fn engine(self, world: &World) -> MatchEngine {
         MatchEngine::from_setup(world, self)
+    }
+}
+
+/// Reparto de un balón parado ofensivo: qué jugador cumple qué rol y dónde.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SetPieceAssignment {
+    pub team: usize,
+    /// Índice en la plantilla del equipo.
+    pub player: usize,
+    pub player_id: PlayerId,
+    pub role: SetPieceRole,
+    pub spot: Vec2,
+}
+
+/// Geometría de un córner (o tiro libre ofensivo) para ubicar cada rol.
+struct CornerGeometry {
+    line_x: f32,
+    goal_y: f32,
+    near_side: f32,
+    inward: f32,
+    corner: Vec2,
+    to_field: Vec2,
+    run: Vec2,
+}
+
+impl CornerGeometry {
+    /// Punto de cada rol. `None` para roles que no se ubican acá.
+    fn spot(&self, role: SetPieceRole) -> Option<Vec2> {
+        let near = self.near_side;
+        let (depth, lateral) = match role {
+            SetPieceRole::NearPost => (4.5, near * 2.2),
+            SetPieceRole::FarPost => (7.0, -near * 3.2),
+            SetPieceRole::PenaltySpot => (10.5, near * 0.6),
+            SetPieceRole::EdgeOfBox => (13.5, -near * 1.4),
+            SetPieceRole::Rebound => (8.2, near * 6.2),
+            SetPieceRole::SecondWave => (14.8, near * 5.5),
+            SetPieceRole::ShortPass => {
+                return Some(self.corner + self.to_field * 8.5);
+            }
+            SetPieceRole::Taker => {
+                return Some(self.corner + Vec2::new(self.inward * 0.7, near * -0.7));
+            }
+            SetPieceRole::StayBack => {
+                return Some(Vec2::new(
+                    self.line_x + self.inward * 52.5,
+                    self.goal_y - near * 10.0,
+                ));
+            }
+        };
+        Some(Vec2::new(self.line_x + self.inward * depth, self.goal_y + lateral) + self.run)
     }
 }
 
@@ -502,6 +573,9 @@ pub struct MatchEngine {
     pub config: MatchConfig,
     /// Instrucciones tácticas base de cada equipo (Game Plan).
     pub instructions: [TeamInstructions; 2],
+    /// Órdenes por jugador de cada equipo (instrucciones individuales y
+    /// roles a balón parado), guardadas por [`rb_data::PlayerId`].
+    pub orders: [TeamOrders; 2],
     weather: Weather,
     pub teams: [MatchTeam; 2],
     pub ball: MatchBall,
@@ -596,6 +670,7 @@ impl MatchEngine {
         let mut engine = Self {
             config,
             instructions,
+            orders: [TeamOrders::new(), TeamOrders::new()],
             weather: Weather::Clear,
             teams,
             ball: MatchBall::new(),
@@ -658,10 +733,18 @@ impl MatchEngine {
     /// Crea el motor desde una configuración con plan táctico: es el camino
     /// para aplicar presets de estilo elegidos desde [`MatchConfig`].
     pub fn from_setup(world: &World, setup: MatchSetup) -> Self {
-        let mut engine = Self::new(world, setup.config);
-        if let Some(plan) = setup.plan {
+        let MatchSetup {
+            config,
+            plan,
+            orders,
+        } = setup;
+        let mut engine = Self::new(world, config);
+        if let Some(plan) = plan {
             engine.set_instructions(0, plan.home);
             engine.set_instructions(1, plan.away);
+        }
+        if let Some(orders) = orders {
+            engine.orders = orders;
         }
         engine
     }
@@ -786,6 +869,71 @@ impl MatchEngine {
     /// Aplica un preset de estilo a un equipo.
     pub fn set_team_preset(&mut self, team: usize, preset: TacticalPreset) {
         self.set_instructions(team, preset.instructions());
+    }
+
+    /// Órdenes por jugador del equipo (0 = local, 1 = visitante).
+    pub fn orders(&self, team: usize) -> &TeamOrders {
+        &self.orders[team.min(1)]
+    }
+
+    /// Reemplaza las órdenes por jugador de un equipo.
+    pub fn set_orders(&mut self, team: usize, orders: TeamOrders) {
+        if team > 1 {
+            return;
+        }
+        self.orders[team] = orders;
+    }
+
+    /// Índice en la plantilla del partido del jugador con ese id (también
+    /// cuenta al banco).
+    pub fn player_index(&self, team: usize, player: PlayerId) -> Option<usize> {
+        self.teams[team]
+            .players
+            .iter()
+            .position(|p| p.player_id == player)
+    }
+
+    /// Instrucción individual de un jugador (por índice en la plantilla).
+    pub fn set_player_duty(&mut self, team: usize, player_index: usize, duty: PlayerDuty) {
+        if team > 1 {
+            return;
+        }
+        let Some(player) = self.teams[team].players.get(player_index).map(|p| p.player_id) else {
+            return;
+        };
+        self.orders[team].set_duty(player, duty);
+    }
+
+    /// Rol de córner de un jugador (por índice en la plantilla).
+    pub fn set_corner_role(
+        &mut self,
+        team: usize,
+        player_index: usize,
+        role: Option<SetPieceRole>,
+    ) {
+        if team > 1 {
+            return;
+        }
+        let Some(player) = self.teams[team].players.get(player_index).map(|p| p.player_id) else {
+            return;
+        };
+        self.orders[team].set_corner_role(player, role);
+    }
+
+    /// Rol de tiro libre ofensivo de un jugador (por índice en la plantilla).
+    pub fn set_free_kick_role(
+        &mut self,
+        team: usize,
+        player_index: usize,
+        role: Option<SetPieceRole>,
+    ) {
+        if team > 1 {
+            return;
+        }
+        let Some(player) = self.teams[team].players.get(player_index).map(|p| p.player_id) else {
+            return;
+        };
+        self.orders[team].set_free_kick_role(player, role);
     }
 
     /// Aplica un preset a cada equipo: `home` al local y `away` al visitante.
@@ -1714,6 +1862,7 @@ impl MatchEngine {
         // cuando lo ejecuta el humano.
         if kind == RestartKind::FreeKick {
             self.setup_wall(team);
+            self.setup_free_kick_attack(team);
         }
     }
 
@@ -1819,6 +1968,243 @@ impl MatchEngine {
         }
     }
 
+    /// Reparto de un balón parado ofensivo: jugador, rol y punto.
+    pub fn corner_assignments(&self, attacking: usize) -> Vec<SetPieceAssignment> {
+        self.corner_assignments_at(attacking, 0.0, self.ball.pos)
+    }
+
+    fn corner_assignments_at(
+        &self,
+        attacking: usize,
+        progress: f32,
+        corner: Vec2,
+    ) -> Vec<SetPieceAssignment> {
+        let dir = self.teams[attacking].attacking_dir;
+        let side = geometry::attacking_goal(dir);
+        let line_x = side.x();
+        let goal_y = geometry::CENTER.y;
+        let corner = geometry::clamp_to_pitch(corner);
+        let near_side = if corner.y < goal_y { -1.0 } else { 1.0 };
+        let inward = -dir;
+        let progress = progress.clamp(0.0, 1.0);
+        let run = Vec2::new(dir * progress * 1.4, -near_side * progress * 0.9);
+        let to_field = (geometry::CENTER - corner).normalized_or(Vec2::X);
+        let geometry = CornerGeometry {
+            line_x,
+            goal_y,
+            near_side,
+            inward,
+            corner,
+            to_field,
+            run,
+        };
+        self.set_piece_roles(attacking, RestartKind::Corner)
+            .into_iter()
+            .filter_map(|(player, role)| {
+                let spot = geometry.spot(role)?;
+                Some(SetPieceAssignment {
+                    team: attacking,
+                    player,
+                    player_id: self.teams[attacking].players[player].player_id,
+                    role,
+                    spot: geometry::clamp_to_pitch(spot),
+                })
+            })
+            .collect()
+    }
+
+    /// Elige qué jugador cumple cada rol de balón parado ofensivo: primero las
+    /// asignaciones manuales del equipo y después, por orden de cabeceo, los
+    /// mejores para cada puesto. El ejecutor, el pase corto y el que se queda
+    /// se eligen por técnica y por precaución.
+    fn set_piece_roles(
+        &self,
+        attacking: usize,
+        kind: RestartKind,
+    ) -> Vec<(usize, SetPieceRole)> {
+        let instructions = self.instructions(attacking);
+        let orders = &self.orders[attacking];
+        // Candidatos: jugadores de campo en cancha, del mejor al peor cabeceador.
+        let mut candidates: Vec<usize> = self.teams[attacking]
+            .players
+            .iter()
+            .enumerate()
+            .filter(|(_, p)| p.on_pitch && !p.sent_off && !p.is_goalkeeper())
+            .map(|(i, _)| i)
+            .collect();
+        candidates.sort_by(|a, b| {
+            let pa = &self.teams[attacking].players[*a];
+            let pb = &self.teams[attacking].players[*b];
+            pb.header_rating()
+                .partial_cmp(&pa.header_rating())
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then(pa.formation_slot.cmp(&pb.formation_slot))
+                .then(a.cmp(b))
+        });
+        let manual = |index: usize| match kind {
+            RestartKind::Corner => orders.corner_role(self.teams[attacking].players[index].player_id),
+            RestartKind::FreeKick => {
+                orders.free_kick_role(self.teams[attacking].players[index].player_id)
+            }
+            _ => None,
+        };
+        let mut used = vec![false; self.teams[attacking].players.len()];
+        let mut assigned: Vec<(usize, SetPieceRole)> = Vec::new();
+        // Primero se reservan las asignaciones manuales que no son de área: el
+        // ejecutor, el pase corto y el que se queda elegidos a mano no deben
+        // ser absorbidos por el reparto automático del área.
+        for role in [
+            SetPieceRole::Taker,
+            SetPieceRole::ShortPass,
+            SetPieceRole::StayBack,
+        ] {
+            if let Some(index) = candidates
+                .iter()
+                .copied()
+                .find(|index| !used[*index] && manual(*index) == Some(role))
+            {
+                used[index] = true;
+                assigned.push((index, role));
+            }
+        }
+        let find_manual = |used: &[bool], role: SetPieceRole| -> Option<usize> {
+            candidates
+                .iter()
+                .copied()
+                .find(|index| !used[*index] && manual(*index) == Some(role))
+        };
+
+        // Roles de área: los que pide el nivel de apoyo, más los manuales.
+        let mut wanted: Vec<SetPieceRole> = SetPieceRole::BOX_ROLES
+            .iter()
+            .copied()
+            .take(corner_box_runners(instructions.support_level()))
+            .collect();
+        for index in &candidates {
+            if let Some(role) = manual(*index) {
+                if role.is_box() && !wanted.contains(&role) {
+                    wanted.push(role);
+                }
+            }
+        }
+        for role in wanted {
+            let chosen = find_manual(&used, role).or_else(|| {
+                candidates
+                    .iter()
+                    .copied()
+                    .find(|index| !used[*index])
+            });
+            if let Some(index) = chosen {
+                used[index] = true;
+                assigned.push((index, role));
+            }
+        }
+
+        // Ejecutor: el mejor centro del equipo.
+        let taker = if assigned.iter().any(|(_, role)| *role == SetPieceRole::Taker) {
+            None
+        } else {
+            find_manual(&used, SetPieceRole::Taker).or_else(|| {
+            candidates
+                .iter()
+                .copied()
+                .filter(|index| !used[*index])
+                .max_by(|a, b| {
+                    let pa = &self.teams[attacking].players[*a];
+                    let pb = &self.teams[attacking].players[*b];
+                    let score = |p: &MatchPlayer| {
+                        p.attributes.passing as f32 * 0.6
+                            + p.attributes.vision as f32 * 0.25
+                            + p.attributes.ball_control as f32 * 0.15
+                    };
+                    score(pa)
+                        .partial_cmp(&score(pb))
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                        .then(b.cmp(a))
+                })
+            })
+        };
+        if let Some(index) = taker {
+            used[index] = true;
+            assigned.push((index, SetPieceRole::Taker));
+        }
+
+        // Pase corto: un pie técnico, no un cabeceador.
+        let short = if assigned
+            .iter()
+            .any(|(_, role)| *role == SetPieceRole::ShortPass)
+        {
+            None
+        } else {
+            find_manual(&used, SetPieceRole::ShortPass).or_else(|| {
+            candidates
+                .iter()
+                .copied()
+                .filter(|index| !used[*index])
+                .max_by(|a, b| {
+                    let pa = &self.teams[attacking].players[*a];
+                    let pb = &self.teams[attacking].players[*b];
+                    let score = |p: &MatchPlayer| {
+                        p.attributes.passing as f32 * 0.5
+                            + p.attributes.ball_control as f32 * 0.3
+                            + p.attributes.dribbling as f32 * 0.2
+                    };
+                    score(pa)
+                        .partial_cmp(&score(pb))
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                        .then(b.cmp(a))
+                })
+            })
+        };
+        if let Some(index) = short {
+            used[index] = true;
+            assigned.push((index, SetPieceRole::ShortPass));
+        }
+
+        // El que se queda: un defensor, preferentemente el que peor cabecea.
+        let stay = if assigned
+            .iter()
+            .any(|(_, role)| *role == SetPieceRole::StayBack)
+        {
+            None
+        } else {
+            find_manual(&used, SetPieceRole::StayBack).or_else(|| {
+            candidates
+                .iter()
+                .copied()
+                .filter(|index| !used[*index])
+                .min_by(|a, b| {
+                    let pa = &self.teams[attacking].players[*a];
+                    let pb = &self.teams[attacking].players[*b];
+                    let rank = |p: &MatchPlayer| {
+                        (
+                            u8::from(!p.position.is_defender()),
+                            p.header_rating(),
+                            p.formation_slot,
+                            p.player_id.raw(),
+                        )
+                    };
+                    rank(pa)
+                        .0
+                        .cmp(&rank(pb).0)
+                        .then(
+                            rank(pa)
+                                .1
+                                .partial_cmp(&rank(pb).1)
+                                .unwrap_or(std::cmp::Ordering::Equal),
+                        )
+                        .then(rank(pa).2.cmp(&rank(pb).2))
+                        .then(rank(pa).3.cmp(&rank(pb).3))
+                })
+            })
+        };
+        if let Some(index) = stay {
+            assigned.push((index, SetPieceRole::StayBack));
+        }
+
+        assigned
+    }
+
     /// Reparto de posiciones de un córner para ambos equipos, con el avance de
     /// la jugada (`progress` 0..1): los atacantes se abren hacia el arco y los
     /// marcadores los acompañan. Devuelve `(equipo, jugador, punto)`.
@@ -1831,57 +2217,12 @@ impl MatchEngine {
         let corner = geometry::clamp_to_pitch(self.ball.pos);
         let near_side = if corner.y < goal_y { -1.0 } else { 1.0 };
         let inward = -dir;
-        let progress = progress.clamp(0.0, 1.0);
-        // El desmarque: los atacantes ganan el centro del área mientras el
-        // ejecutor demora el centro.
-        let run = Vec2::new(dir * progress * 1.4, -near_side * progress * 0.9);
-
-        let mut attackers: Vec<usize> = self.teams[attacking]
-            .players
-            .iter()
-            .enumerate()
-            .filter(|(_, p)| p.on_pitch && !p.sent_off && !p.is_goalkeeper())
-            .map(|(i, _)| i)
-            .collect();
-        attackers.sort_by_key(|i| {
-            let p = &self.teams[attacking].players[*i];
-            let priority = match p.role {
-                crate::ai::AiRole::Attacker => 0,
-                crate::ai::AiRole::Midfielder => 1,
-                crate::ai::AiRole::Defender => 2,
-                crate::ai::AiRole::Goalkeeper => 3,
-            };
-            (priority, p.formation_slot, *i)
-        });
-
-        // Zonas de ataque dentro del área: (profundidad desde la línea, corrimiento
-        // lateral respecto del centro del arco) en el lado del córner.
-        let attack_offsets = [
-            (4.5, near_side * 2.2),  // primer palo
-            (7.0, -near_side * 3.2), // segundo palo
-            (10.5, near_side * 0.6), // punto penal
-            (13.5, -near_side * 1.4),// frontal del área
-            (8.2, near_side * 6.2),  // zona de rebote
-        ];
-        let mut plan: Vec<(usize, usize, Vec2)> = Vec::new();
-        for (rank, (depth, lateral)) in attack_offsets.iter().enumerate() {
-            if let Some(i) = attackers.get(rank) {
-                let base = Vec2::new(line_x + inward * depth, goal_y + *lateral);
-                plan.push((attacking, *i, geometry::clamp_to_pitch(base + run)));
-            }
-        }
-        // Pase corto y ejecutor: el ejecutor queda pegado a la esquina.
         let to_field = (geometry::CENTER - corner).normalized_or(Vec2::X);
-        if let Some(i) = attackers.get(5) {
-            plan.push((attacking, *i, geometry::clamp_to_pitch(corner + to_field * 8.5)));
-        }
-        if let Some(i) = attackers.get(6) {
-            plan.push((
-                attacking,
-                *i,
-                geometry::clamp_to_pitch(corner + Vec2::new(inward * 0.7, near_side * -0.7)),
-            ));
-        }
+        let assignments = self.corner_assignments_at(attacking, progress, corner);
+        let mut plan: Vec<(usize, usize, Vec2)> = assignments
+            .iter()
+            .map(|assignment| (attacking, assignment.player, assignment.spot))
+            .collect();
 
         let mut defenders: Vec<usize> = self.teams[defending]
             .players
@@ -1901,10 +2242,10 @@ impl MatchEngine {
             (priority, p.formation_slot, *i)
         });
         // Un marcador por atacante del área, del lado del arco (gol-side).
-        let box_spots: Vec<Vec2> = plan
+        let box_spots: Vec<Vec2> = assignments
             .iter()
-            .take(attack_offsets.len())
-            .map(|(_, _, spot)| *spot)
+            .filter(|assignment| assignment.role.is_box())
+            .map(|assignment| assignment.spot)
             .collect();
         for (rank, attacker_spot) in box_spots.iter().enumerate() {
             if let Some(d) = defenders.get(rank) {
@@ -2109,7 +2450,8 @@ impl MatchEngine {
                 let taker = if kind == RestartKind::GoalKick {
                     self.teams[team].goalkeeper_index()
                 } else {
-                    self.nearest_outfield(team, spot)
+                    self.assigned_taker(team, kind)
+                        .or_else(|| self.nearest_outfield(team, spot))
                         .or_else(|| self.nearest_player(team, spot))
                 };
                 let Some(i) = taker else {
@@ -2197,7 +2539,9 @@ impl MatchEngine {
         let taker = if kind == RestartKind::GoalKick {
             self.teams[team].goalkeeper_index().unwrap_or(0)
         } else {
-            self.nearest_outfield(team, spot).unwrap_or(0)
+            self.assigned_taker(team, kind)
+                .or_else(|| self.nearest_outfield(team, spot))
+                .unwrap_or(0)
         };
         let dir = self.teams[team].attacking_dir;
         let behind = spot - Vec2::new(dir, 0.0).normalized_or(Vec2::X) * 0.9;
@@ -2430,6 +2774,70 @@ impl MatchEngine {
             player.target = spot;
             player.vel = Vec2::ZERO;
         }
+    }
+
+    /// Tiro libre ofensivo: puebla el área con los roles elegidos, igual que un
+    /// córner pero sin ejecutor ni pase corto. El ejecutor lo elige
+    /// [`MatchEngine::execute_restart`].
+    fn setup_free_kick_attack(&mut self, attacking: usize) {
+        let dir = self.teams[attacking].attacking_dir;
+        let goal = geometry::goal_center(geometry::attacking_goal(dir));
+        let ball = self.ball.pos;
+        // Sólo tiene sentido cerca del arco rival y en su campo.
+        if ball.distance(goal) > 38.0 || (ball.x - geometry::CENTER.x) * dir < -5.0 {
+            return;
+        }
+        let playable = self.human_count() > 0;
+        let near_side = if ball.y < geometry::CENTER.y { -1.0 } else { 1.0 };
+        let geometry = CornerGeometry {
+            line_x: geometry::attacking_goal(dir).x(),
+            goal_y: geometry::CENTER.y,
+            near_side,
+            inward: -dir,
+            corner: ball,
+            to_field: (geometry::CENTER - ball).normalized_or(Vec2::X),
+            run: Vec2::ZERO,
+        };
+        for (index, role) in self.set_piece_roles(attacking, RestartKind::FreeKick) {
+            if !role.is_box() {
+                continue;
+            }
+            let Some(spot) = geometry.spot(role) else {
+                continue;
+            };
+            let spot = geometry::clamp_to_pitch(spot);
+            let p = &mut self.teams[attacking].players[index];
+            if playable {
+                p.pos = spot;
+                p.vel = Vec2::ZERO;
+            }
+            p.target = spot;
+            p.sprint = true;
+        }
+    }
+
+    /// Ejecutor elegido a mano para un córner o tiro libre, si lo hay.
+    fn assigned_taker(&self, team: usize, kind: RestartKind) -> Option<usize> {
+        self.teams[team]
+            .players
+            .iter()
+            .enumerate()
+            .find(|(_, p)| {
+                p.on_pitch
+                    && !p.sent_off
+                    && match kind {
+                        RestartKind::Corner => {
+                            self.orders[team].corner_role(p.player_id)
+                                == Some(SetPieceRole::Taker)
+                        }
+                        RestartKind::FreeKick => {
+                            self.orders[team].free_kick_role(p.player_id)
+                                == Some(SetPieceRole::Taker)
+                        }
+                        _ => false,
+                    }
+            })
+            .map(|(index, _)| index)
     }
 
     fn take_set_piece(
@@ -3144,7 +3552,15 @@ impl MatchEngine {
                 target += Vec2::new(dir * 8.0, 0.0);
             }
             let advanced = (ball.x - geometry::CENTER.x) * dir > 12.0;
-            if advanced {
+            // Nivel de apoyo al ataque: sólo los primeros jugadores del equipo
+            // acompañan la jugada; el resto sostiene su puesto.
+            let support_level = self.instructions(team).support_level();
+            let joiner = self.is_attack_joiner(team, index);
+            // El nivel 2 reproduce el comportamiento clásico del motor; 1 y 3
+            // lo ajustan para que el nivel signifique algo sin romper el
+            // equilibrio histórico.
+            let legacy = support_level == 2;
+            if advanced && (joiner || legacy) {
                 // Laterales que se suman al ataque por su banda.
                 if matches!(
                     p.position,
@@ -3162,10 +3578,34 @@ impl MatchEngine {
                     target += Vec2::new(dir * 5.0, 0.0);
                 }
             }
+            // El delantero ya tiene su lógica de línea de offside: no se lo
+            // empuja desde acá o quedaría adelantado.
+            if p.role != crate::ai::AiRole::Attacker {
+                if joiner {
+                    // Cuanto más apoyo, más metros acompaña cada uno.
+                    target += Vec2::new(dir * (support_level as f32 - 2.0) * 4.0, 0.0);
+                } else if advanced && !legacy {
+                    // El que no se suma no se queda colgado arriba.
+                    target -= Vec2::new(dir * 2.0, 0.0);
+                }
+            }
             return geometry::clamp_to_pitch(target);
         }
 
         if possession.is_some() {
+            // Instrucción individual: marcaje al hombre asignado.
+            if let PlayerDuty::ManMark(marked) = self.orders[team].duty(p.player_id) {
+                if let Some(opponent) = self.teams[1 - team]
+                    .players
+                    .iter()
+                    .find(|q| q.on_pitch && !q.sent_off && q.player_id == marked)
+                {
+                    let own_goal = geometry::goal_center(self.defending_goal_side(team));
+                    let target = opponent.pos
+                        + (own_goal - opponent.pos).normalized_or(Vec2::new(-dir, 0.0)) * 0.9;
+                    return geometry::clamp_to_pitch(target);
+                }
+            }
             // Cobertura: el segundo defensor más cercano se ubica entre la
             // pelota y el arco propio.
             if p.position.is_defender() && self.is_second_closest_defender(team, index) {
@@ -3344,7 +3784,103 @@ impl MatchEngine {
                 }
             }
         }
+        // Instrucción individual: quedarse atrás repliega el puesto; subir
+        // siempre lo adelanta, juegue el equipo con balón o sin él.
+        match self.orders[team].duty(player.player_id) {
+            PlayerDuty::StayBack => base.x -= dir * 6.0,
+            PlayerDuty::AlwaysAttack => base.x += dir * 6.0,
+            _ => {}
+        }
+        // Fluidez: con una formación fluida el equipo se corre a la zona del
+        // balón y cada jugador cubre el hueco que deja el que se fue, en vez de
+        // quedarse clavado en su puesto.
+        let fluidity = plan.fluidity_factor();
+        if fluidity > 0.0 {
+            let mut sum = Vec2::ZERO;
+            let mut count = 0u32;
+            for mate in self.teams[team]
+                .players
+                .iter()
+                .filter(|q| q.on_pitch && !q.sent_off && !q.is_goalkeeper())
+            {
+                sum += self.teams[team].formation_base(mate);
+                count += 1;
+            }
+            if count > 0 {
+                let centroid = sum / count as f32;
+                let zone = self.ball.pos.lerp(centroid, 0.45);
+                base = base.lerp(zone, fluidity * 0.40);
+                base.y += (self.ball.pos.y - base.y) * fluidity * 0.15;
+            }
+        }
         geometry::clamp_to_pitch(base)
+    }
+
+    /// ¿Este jugador acompaña el ataque? Lo deciden el nivel de apoyo del
+    /// equipo y su instrucción individual: los que se quedan atrás no suben y
+    /// los que suben siempre no esperan turno. Si no hay instrucción especial,
+    /// entran los primeros del equipo por rol ofensivo y cercanía al balón.
+    fn is_attack_joiner(&self, team: usize, index: usize) -> bool {
+        let p = &self.teams[team].players[index];
+        if p.is_goalkeeper() {
+            return false;
+        }
+        if self
+            .ball
+            .owner
+            .map(|owner| owner.team == team && owner.player == index)
+            .unwrap_or(false)
+        {
+            return false;
+        }
+        match self.orders[team].duty(p.player_id) {
+            PlayerDuty::StayBack => return false,
+            PlayerDuty::AlwaysAttack => return true,
+            _ => {}
+        }
+        let limit = support_joiners(self.instructions(team).support_level());
+        let mut teammates: Vec<(usize, u8, f32)> = self.teams[team]
+            .players
+            .iter()
+            .enumerate()
+            .filter(|(i, q)| {
+                q.on_pitch
+                    && !q.sent_off
+                    && !q.is_goalkeeper()
+                    && !self
+                        .ball
+                        .owner
+                        .map(|owner| owner.team == team && owner.player == *i)
+                        .unwrap_or(false)
+            })
+            .map(|(i, q)| {
+                let role_rank = match q.role {
+                    crate::ai::AiRole::Attacker => 0,
+                    crate::ai::AiRole::Midfielder => 1,
+                    crate::ai::AiRole::Defender => 2,
+                    crate::ai::AiRole::Goalkeeper => 3,
+                };
+                (i, role_rank, q.pos.distance(self.ball.pos))
+            })
+            .collect();
+        teammates.sort_by(|a, b| {
+            a.1.cmp(&b.1)
+                .then(a.2.partial_cmp(&b.2).unwrap_or(std::cmp::Ordering::Equal))
+                .then(a.0.cmp(&b.0))
+        });
+        teammates
+            .iter()
+            .take(limit)
+            .any(|(i, _, _)| *i == index)
+    }
+
+    /// Cuántos jugadores del equipo se están sumando al ataque en este
+    /// momento (sin contar al que lleva el balón ni al arquero).
+    pub fn attack_joiners(&self, team: usize) -> usize {
+        let team = team.min(1);
+        (0..self.teams[team].players.len())
+            .filter(|index| self.is_attack_joiner(team, *index))
+            .count()
     }
 
     /// x del rival más adelantado (sin arqueros) en dirección a nuestro arco.
@@ -11574,5 +12110,261 @@ mod tests {
             after.distance(goal) < before.distance(goal),
             "el atacante ataca el centro: {before:?} -> {after:?}"
         );
+    }
+
+    #[test]
+    fn corner_auto_selection_picks_the_best_headers() {
+        let mut e = engine(CompetitionRules::standard(), 1201);
+        e.begin_restart(RestartKind::Corner, 0, Vec2::new(geometry::PITCH_LENGTH, 0.0));
+        let plan = e.corner_assignments(0);
+        let box_players: Vec<usize> = plan
+            .iter()
+            .filter(|assignment| assignment.role.is_box())
+            .map(|assignment| assignment.player)
+            .collect();
+        assert_eq!(box_players.len(), 5, "nivel 2 puebla el área con cinco");
+        let assigned: Vec<usize> = plan.iter().map(|assignment| assignment.player).collect();
+        let worst_selected = box_players
+            .iter()
+            .map(|index| e.teams[0].players[*index].header_rating())
+            .fold(f32::MAX, f32::min);
+        for (index, p) in e.teams[0].players.iter().enumerate() {
+            if p.on_pitch && !p.sent_off && !p.is_goalkeeper() && !assigned.contains(&index) {
+                assert!(
+                    p.header_rating() <= worst_selected + 1e-3,
+                    "quedó afuera un mejor cabeceador que los elegidos: {index}"
+                );
+            }
+        }
+        let best = e.teams[0]
+            .players
+            .iter()
+            .enumerate()
+            .filter(|(_, p)| p.on_pitch && !p.sent_off && !p.is_goalkeeper())
+            .max_by(|a, b| {
+                a.1.header_rating()
+                    .partial_cmp(&b.1.header_rating())
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            })
+            .map(|(index, _)| index)
+            .unwrap();
+        assert!(
+            box_players.contains(&best),
+            "el mejor cabeceador ataca el área"
+        );
+        let mut unique = assigned.clone();
+        unique.sort_unstable();
+        unique.dedup();
+        assert_eq!(unique.len(), assigned.len(), "nadie cumple dos roles");
+    }
+
+    #[test]
+    fn manual_corner_roles_win_over_automatic_selection() {
+        let mut e = engine(CompetitionRules::standard(), 1202);
+        let outfield: Vec<usize> = e.teams[0]
+            .on_pitch_indices()
+            .into_iter()
+            .filter(|index| !e.teams[0].players[*index].is_goalkeeper())
+            .collect();
+        let header = |index: usize| e.teams[0].players[index].header_rating();
+        let worst = *outfield
+            .iter()
+            .min_by(|a, b| header(**a).partial_cmp(&header(**b)).unwrap())
+            .unwrap();
+        let crosser = *outfield
+            .iter()
+            .filter(|index| **index != worst)
+            .max_by_key(|index| e.teams[0].players[**index].attributes.passing)
+            .unwrap();
+        e.set_corner_role(0, worst, Some(SetPieceRole::NearPost));
+        e.set_corner_role(0, crosser, Some(SetPieceRole::Taker));
+        e.begin_restart(RestartKind::Corner, 0, Vec2::new(geometry::PITCH_LENGTH, 0.0));
+        let plan = e.corner_assignments(0);
+        assert_eq!(
+            plan.iter()
+                .find(|assignment| assignment.role == SetPieceRole::NearPost)
+                .map(|assignment| assignment.player),
+            Some(worst),
+            "la asignación manual al primer palo manda"
+        );
+        assert_eq!(
+            plan.iter()
+                .find(|assignment| assignment.role == SetPieceRole::Taker)
+                .map(|assignment| assignment.player),
+            Some(crosser),
+            "el ejecutor elegido a mano manda"
+        );
+    }
+
+    #[test]
+    fn corner_runners_follow_the_attack_support_level() {
+        let mut e = engine(CompetitionRules::standard(), 1203);
+        e.begin_restart(RestartKind::Corner, 0, Vec2::new(geometry::PITCH_LENGTH, 0.0));
+        let runners = |e: &MatchEngine| {
+            e.corner_assignments(0)
+                .iter()
+                .filter(|assignment| assignment.role.is_box())
+                .count()
+        };
+        let mut instructions = e.base_instructions(0);
+        instructions.attack_support = 1;
+        e.set_instructions(0, instructions);
+        assert_eq!(runners(&e), 3);
+        instructions.attack_support = 2;
+        e.set_instructions(0, instructions);
+        assert_eq!(runners(&e), 5);
+        instructions.attack_support = 3;
+        e.set_instructions(0, instructions);
+        assert_eq!(runners(&e), 6);
+    }
+
+    #[test]
+    fn free_kick_attack_fills_the_box_and_scales_with_support() {
+        let box_count = |level: u8| {
+            let mut e = engine(CompetitionRules::standard(), 1204);
+            let mut instructions = e.base_instructions(0);
+            instructions.attack_support = level;
+            e.set_instructions(0, instructions);
+            e.begin_restart(RestartKind::FreeKick, 0, Vec2::new(80.0, 34.0));
+            let side = geometry::attacking_goal(e.teams[0].attacking_dir);
+            e.teams[0]
+                .players
+                .iter()
+                .filter(|p| {
+                    p.on_pitch
+                        && !p.sent_off
+                        && !p.is_goalkeeper()
+                        && geometry::in_penalty_area(p.target, side)
+                })
+                .count()
+        };
+        assert_eq!(box_count(1), 3, "nivel 1 manda tres al área");
+        assert_eq!(box_count(2), 5, "nivel 2 manda cinco al área");
+        assert_eq!(box_count(3), 6, "nivel 3 suma la segunda ola");
+    }
+
+    #[test]
+    fn man_marking_follows_the_assigned_opponent() {
+        let mut e = engine(CompetitionRules::standard(), 1205);
+        let defender = e.teams[0]
+            .on_pitch_indices()
+            .into_iter()
+            .find(|index| e.teams[0].players[*index].position.is_defender())
+            .unwrap();
+        let marked = e.teams[1]
+            .on_pitch_indices()
+            .into_iter()
+            .find(|index| !e.teams[1].players[*index].is_goalkeeper())
+            .unwrap();
+        let marked_id = e.teams[1].players[marked].player_id;
+        e.set_player_duty(0, defender, PlayerDuty::ManMark(marked_id));
+        e.teams[1].players[marked].pos = Vec2::new(70.0, 18.0);
+        e.ball.pos = e.teams[1].players[marked].pos;
+        e.ball.owner = Some(PlayerRef {
+            team: 1,
+            player: marked,
+        });
+        let target = e.compute_target(0, defender, None, Some(1));
+        let opponent = e.teams[1].players[marked].pos;
+        assert!(
+            target.distance(opponent) < 3.0,
+            "sigue al marcado: {target:?} vs {opponent:?}"
+        );
+        // Del lado del arco propio, no encima del rival.
+        let own_goal = geometry::goal_center(geometry::defending_goal(e.teams[0].attacking_dir));
+        assert!(
+            target.distance(own_goal) < opponent.distance(own_goal),
+            "marca por delante del rival"
+        );
+    }
+
+    #[test]
+    fn individual_duties_shift_the_formation_base() {
+        let mut e = engine(CompetitionRules::standard(), 1206);
+        let index = e.teams[0]
+            .on_pitch_indices()
+            .into_iter()
+            .find(|index| !e.teams[0].players[*index].is_goalkeeper())
+            .unwrap();
+        let base = |e: &MatchEngine| {
+            let p = &e.teams[0].players[index];
+            e.tactical_base(0, p, true)
+        };
+        let neutral = base(&e);
+        e.set_player_duty(0, index, PlayerDuty::AlwaysAttack);
+        let attacking = base(&e);
+        assert!(
+            attacking.x > neutral.x,
+            "subir siempre adelanta: {attacking:?} vs {neutral:?}"
+        );
+        e.set_player_duty(0, index, PlayerDuty::StayBack);
+        let staying = base(&e);
+        assert!(
+            staying.x < neutral.x,
+            "quedarse atrás repliega: {staying:?} vs {neutral:?}"
+        );
+    }
+
+    #[test]
+    fn fluid_formation_covers_toward_the_ball() {
+        let mut e = engine(CompetitionRules::standard(), 1207);
+        e.ball.pos = Vec2::new(80.0, 10.0);
+        let index = e.teams[0]
+            .on_pitch_indices()
+            .into_iter()
+            .find(|index| e.teams[0].players[*index].position.is_defender())
+            .unwrap();
+        let base = |e: &MatchEngine| {
+            let p = &e.teams[0].players[index];
+            e.tactical_base(0, p, true)
+        };
+        let rigid = base(&e);
+        let mut instructions = e.base_instructions(0);
+        instructions.fluidity = 100;
+        e.set_instructions(0, instructions);
+        let fluid = base(&e);
+        assert!(
+            fluid.distance(e.ball.pos) < rigid.distance(e.ball.pos),
+            "la formación fluida cubre hacia el balón: {fluid:?} vs {rigid:?}"
+        );
+    }
+
+    #[test]
+    fn attack_support_changes_how_many_targets_advance() {
+        let mut e = engine(CompetitionRules::standard(), 1208);
+        let carrier = e.teams[0]
+            .on_pitch_indices()
+            .into_iter()
+            .find(|index| !e.teams[0].players[*index].is_goalkeeper())
+            .unwrap();
+        e.teams[0].players[carrier].pos = Vec2::new(70.0, 34.0);
+        e.ball.pos = Vec2::new(70.0, 34.0);
+        e.ball.owner = Some(PlayerRef {
+            team: 0,
+            player: carrier,
+        });
+        let sum = |e: &MatchEngine| -> f32 {
+            e.teams[0]
+                .players
+                .iter()
+                .enumerate()
+                .filter(|(index, p)| {
+                    p.on_pitch && !p.sent_off && !p.is_goalkeeper() && *index != carrier
+                })
+                .map(|(index, _)| e.compute_target(0, index, None, Some(0)).x)
+                .sum()
+        };
+        let mut instructions = e.base_instructions(0);
+        instructions.attack_support = 1;
+        e.set_instructions(0, instructions);
+        let low = sum(&e);
+        instructions.attack_support = 3;
+        e.set_instructions(0, instructions);
+        let high = sum(&e);
+        assert!(
+            high > low + 10.0,
+            "el nivel 3 adelanta más objetivos que el 1: {high} vs {low}"
+        );
+        assert_eq!(e.attack_joiners(0), 6);
     }
 }
