@@ -1,0 +1,73 @@
+# Publicación de Rustball en la Contextmaxxing Competition
+
+Fecha límite: **martes 15 de diciembre de 2026, 23:59 PT**.
+En hora de Argentina (UTC-3) eso es **miércoles 16 de diciembre, 04:59**.
+
+## Checklist
+
+- [x] Proyecto construido con SubQ Savant.
+- [x] Repo público: https://github.com/par4987/rustball
+- [x] README con la sección "Cómo se construyó" (uso de Savant).
+- [x] Demo y capturas en `docs/media/`.
+- [x] Sin material propietario en el repo (ver `docs/DATOS_REALES.md`).
+- [ ] Post en X.
+- [ ] Formulario de entrada.
+
+## Post listo para pegar (inglés, corto)
+
+```
+Rustball: a complete football game in Rust - own engine, 3D renderer, UI, audio, career modes and editor.
+
+Built with @subquadratic Savant inside DeepSeek Harness, working the whole repo at once (no chunking).
+
+Repo: github.com/par4987/rustball
+
+#BuiltWithSavant #contest
+```
+
+## Post (español, si preferís)
+
+```
+Rustball: un juego de fútbol completo en Rust, con motor, render 3D, UI, audio, carrera y editor propios.
+
+Lo construimos con Savant de @subquadratic dentro de DeepSeek Harness, trabajando el repo entero de una vez (sin chunking).
+
+Repo: github.com/par4987/rustball
+
+#BuiltWithSavant #contest
+```
+
+## Alt text de la imagen
+
+```
+Captura de Rustball: partido de fútbol 3D con estadio nocturno, HUD con marcador y radar, jugadores low-poly y el árbitro en cancha.
+```
+
+## Respuesta al post (opcional)
+
+```
+Más capturas y la demo animada: github.com/par4987/rustball/tree/main/docs/media
+```
+
+## Descripción para el formulario (≤500 caracteres)
+
+```
+Rustball is a complete offline football game written in Rust: own match engine (physics, AI, full rulebook), software + wgpu renderer, tactics system, commentary, local multiplayer up to 2v2, career, legend mode, competitions and editor. Built end-to-end with SubQ Savant inside DeepSeek Harness, working over the entire workspace at once without chunking the codebase.
+```
+
+## Datos que pide el formulario
+
+- Nombre y apellido, email, país de residencia.
+- Nombre del proyecto: `Rustball`.
+- Descripción corta (la de arriba).
+- Link del repo público: `https://github.com/par4987/rustball`
+- Link del post de X: (se completa después de publicarlo)
+- Confirmar 18+ y aceptar las Official Rules.
+
+## Antes de publicar
+
+1. Confirmar que el árbol de trabajo quedó commiteado y pusheado.
+2. Adjuntar `docs/media/demo.gif` (o una captura de partido) al post.
+3. Etiquetar `@subquadratic` y usar `#BuiltWithSavant #contest`.
+4. No borrar el post hasta que anuncien los ganadores.
+5. Completar el formulario inmediatamente después del post.

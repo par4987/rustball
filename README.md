@@ -129,12 +129,15 @@ MIT OR Apache-2.0. Ver [LICENSE-MIT](LICENSE-MIT) y [LICENSE-APACHE](LICENSE-APA
 
 ## Cómo se construyó
 
-El proyecto se desarrolló desde **DeepSeek Harness** usando **SubQ Savant** como
-agente de código. Savant trabajó sobre el workspace completo en una sola sesión
-larga, sin chunking del código: migración del render 3D al pipeline GPU de wgpu
-(manteniendo el rasterizador por software como fallback), eliminación de las
-dependencias de datos propietarias, reescritura de gráficos y verificación
-continua con la suite de tests del workspace.
+El proyecto se desarrolló desde **DeepSeek Harness** usando **SubQ Savant 1.4**
+como agente de código. Savant trabajó sobre el workspace completo en una sola
+sesión larga, sin chunking del código: migración del render 3D al pipeline GPU de
+wgpu (manteniendo el rasterizador por software como fallback), eliminación de las
+dependencias de datos propietarias, reescritura de gráficos y animación, motor de
+reglas completo, tácticas, relato del partido, multijugador local y editor, con
+verificación continua contra la suite de tests del workspace. También se usó para
+extraer inteligencia de una instalación local de PES 2017, documentada en
+`docs/PES_INTELIGENCIA.md` y `docs/PES_INTELIGENCIA_2.md`.
 
 ![Partido](docs/media/match_play.png)
 
