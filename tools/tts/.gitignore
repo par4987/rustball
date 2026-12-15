@@ -2,3 +2,4 @@
 # Se regeneran con `python download_tts.py` (ver README.md).
 /piper/
 /models/*.onnx
+muestra.wav
