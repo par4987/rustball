@@ -9,6 +9,7 @@ mod match_wire;
 mod player_anim;
 mod player_model;
 mod player_rig;
+mod scene3d;
 mod window_ui;
 
 fn main() {

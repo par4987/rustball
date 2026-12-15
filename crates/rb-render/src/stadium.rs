@@ -470,8 +470,10 @@ fn draw_crowd(
     // El público cubre toda la tribuna (no sólo el tramo del campo): así las
     // bandejas laterales no quedan vacías cuando la cámara se abre.
     let stand_span = STAND_X1 - STAND_X0;
-    let seats = (stand_span / 1.4).round().max(1.0) as u32;
-    let rows = 6u32;
+    // Asientos cada 1.15 m y ocho filas por grada: a distancia de transmisión
+    // la tribuna se lee llena y no como puntos sueltos.
+    let seats = (stand_span / 1.15).round().max(1.0) as u32;
+    let rows = 8u32;
     let palette = style.crowd_colors.len();
     // La animación sale del tiempo y de hashes estables, sin RNG con estado:
     // el mismo tiempo siempre produce el mismo cuadro. El color cambia por

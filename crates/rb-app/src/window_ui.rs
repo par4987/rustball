@@ -18,12 +18,11 @@ use rb_core::weather::Weather;
 use rb_data::{CompetitionId, CompetitionKind, CompetitionRules, PlayerId, TeamId, World};
 use rb_render::model3d::{corner_flag_mesh, goal_frame_mesh, goal_net_mesh, PLAYER_HEIGHT};
 use rb_render::{
-    apply_post, draw_background, draw_ball, draw_ball_trail, draw_footer, draw_header, draw_hud,
-    draw_lines, draw_match_view, draw_match_view_at, draw_match_view_full_without_referee,
-    draw_menu, draw_message, draw_overlay, draw_panel,
-    draw_players, draw_prompt, draw_weather, text, BallSprite, BallTrailStyle, Camera,
-    CelebrationStyle, Color, Framebuffer, GamepadButtons, HudState, InputEvent, Key, MouseButton,
-    PlayerSprite, PostStyle, StadiumStyle, Theme, WeatherStyle, Window,
+    apply_post, draw_background, draw_ball_trail, draw_footer, draw_header, draw_hud, draw_lines,
+    draw_match_view, draw_match_view_at, draw_match_view_full_without_referee, draw_menu,
+    draw_message, draw_overlay, draw_panel, draw_prompt, draw_weather, text, BallTrailStyle,
+    Camera, CelebrationStyle, Color, Framebuffer, GamepadButtons, HudState, InputEvent, Key,
+    MouseButton, PlayerSprite, PostStyle, StadiumStyle, Theme, WeatherStyle, Window,
 };
 use rb_render::menu as vmenu;
 use rb_sim::geometry::{PITCH_LENGTH, PITCH_WIDTH};
@@ -54,6 +53,8 @@ use crate::match_wire::{
     MatchNarrative, NarrativeSession, RestartCards, RestartNotice, SubtitleFeed, TeamForm,
 };
 use crate::player_anim::{apply_pose, PoseAnimator, PoseContext};
+use crate::player_rig::{celebration_rig, rig_from_context, CelebrationGait};
+use crate::scene3d::{Figure3D, Scene3D};
 
 /// Opciones de lanzamiento de un partido desde los menús.
 #[derive(Debug, Clone, Copy, Default)]
@@ -1545,6 +1546,7 @@ pub fn snapshot(world: World, dir: &str) -> io::Result<()> {
             away_gk,
             world.settings.camera_height,
             6.0,
+            None,
         );
         write_bmp(&match_fb, &format!("{dir}/celebration.bmp"))?;
         let late_celebration = Celebration {
@@ -1561,33 +1563,67 @@ pub fn snapshot(world: World, dir: &str) -> io::Result<()> {
             away_gk,
             world.settings.camera_height,
             9.0,
+            None,
         );
         write_bmp(&match_fb, &format!("{dir}/celebration_late.bmp"))?;
 
         // Repetición del gol: cámara cercana al autor, ángulo, velocidad y REP.
+        // Motor propio en juego activo: el del partido ya está en el descuento y
+        // la jugada quedaría lejos del encuadre.
+        let mut replay_engine = MatchEngine::new(
+            &world,
+            MatchConfig {
+                home: ids[0],
+                away: ids[1],
+                rules: CompetitionRules::standard(),
+                physics: world.physics,
+                seed: 23,
+            },
+        );
+        replay_engine.set_time_scale(20.0);
+        replay_engine.set_weather(Weather::Rain);
+        // Avanzar hasta una jugada en mitad de cancha: la repetición de QA
+        // muestra el grupo de jugadores, no un saque contra una banda.
+        let mut steps = 0;
+        while (replay_engine.ball.pos.x < 30.0 || replay_engine.ball.pos.x > 75.0) && steps < 2400 {
+            replay_engine.step(1.0 / 60.0);
+            steps += 1;
+        }
+        let replay_scorer = replay_engine.teams[0]
+            .players
+            .iter()
+            .find(|player| player.on_pitch && !player.sent_off && !player.is_goalkeeper())
+            .map(|player| (player.name.clone(), player.number));
         let replay = ReplayState {
             // Dos cuadros iguales con índice 1: progreso 0.5 para la captura.
-            frames: vec![capture_frame(&engine), capture_frame(&engine)],
+            frames: vec![
+                capture_frame(&replay_engine),
+                capture_frame(&replay_engine),
+            ],
             index: 1,
             timer: 0.0,
-            scorer: scorer.0.clone(),
-            team_name: engine.teams[0].name.clone(),
+            scorer: replay_scorer
+                .as_ref()
+                .map(|(name, _)| name.clone())
+                .unwrap_or_default(),
+            team_name: replay_engine.teams[0].name.clone(),
             team_color: home_color,
-            minute: 63.0,
+            minute: replay_engine.clock.elapsed / 60.0,
             scorer_team: 0,
-            scorer_number: Some(scorer.1),
+            scorer_number: replay_scorer.map(|(_, number)| number),
         };
         render_replay(
             &mut match_fb,
             &replay,
-            &engine.teams[0].name,
-            &engine.teams[1].name,
+            &replay_engine.teams[0].name,
+            &replay_engine.teams[1].name,
             home_color,
             away_color,
             home_gk,
             away_gk,
-            &engine,
+            &replay_engine,
             8.0,
+            None,
         );
         write_bmp(&match_fb, &format!("{dir}/replay.bmp"))?;
 
@@ -7757,6 +7793,11 @@ fn play_match(
                 away_gk,
                 world.settings.camera_height,
                 visual_time,
+                if collect_gpu {
+                    Some(&mut gpu_meshes)
+                } else {
+                    None
+                },
             );
         } else if let Some(state) = &replay {
             render_replay(
@@ -7770,6 +7811,11 @@ fn play_match(
                 away_gk,
                 &engine,
                 visual_time,
+                if collect_gpu {
+                    Some(&mut gpu_meshes)
+                } else {
+                    None
+                },
             );
         } else {
             let trail: Vec<Vec2> = history
@@ -7933,8 +7979,21 @@ struct ReplayFrame {
     ball: Vec2,
     ball_height: f32,
     ball_rotation: f32,
-    /// (equipo, dorsal, posición, es arquero, orientación, velocidad)
-    players: Vec<(usize, u8, Vec2, bool, Vec2, f32)>,
+    players: Vec<ReplayPlayer>,
+}
+
+/// Jugador guardado en un frame de repetición: todo lo que hace falta para
+/// reconstruir su rig 3D igual que en el partido, sin animador con estado.
+#[derive(Debug, Clone)]
+struct ReplayPlayer {
+    team: usize,
+    number: u8,
+    pos: Vec2,
+    keeper: bool,
+    facing: Vec2,
+    pose: rb_sim::PlayerPose,
+    context: PoseContext,
+    build: crate::player_model::PlayerBuild,
 }
 
 #[derive(Debug, Clone)]
@@ -8090,14 +8149,21 @@ fn capture_frame(engine: &MatchEngine) -> ReplayFrame {
     for (team_index, team) in engine.teams.iter().enumerate() {
         for player in team.players.iter() {
             if player.on_pitch && !player.sent_off {
-                players.push((
-                    team_index,
-                    player.number,
-                    player.pos,
-                    player.is_goalkeeper(),
-                    player.facing,
-                    (player.vel.length() / 8.0).clamp(0.0, 1.0),
-                ));
+                players.push(ReplayPlayer {
+                    team: team_index,
+                    number: player.number,
+                    pos: player.pos,
+                    keeper: player.is_goalkeeper(),
+                    facing: player.facing,
+                    pose: player.pose(),
+                    context: PoseContext::from_player(player, engine.ball.pos),
+                    build: crate::player_model::PlayerBuild::for_player(
+                        player.number,
+                        player.attributes.physical,
+                        player.attributes.pace,
+                        player.is_goalkeeper(),
+                    ),
+                });
             }
         }
     }
@@ -8107,6 +8173,44 @@ fn capture_frame(engine: &MatchEngine) -> ReplayFrame {
         ball_rotation: engine.ball.rotation,
         players,
     }
+}
+
+/// Centro de la jugada para encuadrar una repetición: promedio ponderado de los
+/// jugadores cercanos al balón, mezclado con la posición del balón.
+fn replay_focus(players: &[ReplayPlayer], ball: Vec2) -> Vec2 {
+    const REACH: f32 = 16.0;
+    let mut sum = Vec2::ZERO;
+    let mut weight = 0.0f32;
+    for player in players {
+        let distance = (player.pos - ball).length();
+        if distance < REACH {
+            let w = 1.0 - distance / REACH;
+            sum = sum + player.pos * w;
+            weight += w;
+        }
+    }
+    if weight <= 1e-4 {
+        ball
+    } else {
+        ball.lerp(sum * (1.0 / weight), 0.5)
+    }
+}
+
+/// Radio de la jugada alrededor del foco: percentil alto de las distancias de
+/// los jugadores, para encuadrar el grupo sin que un arquero lejano abra de
+/// más la cámara.
+fn replay_spread(players: &[ReplayPlayer], focus: Vec2) -> f32 {
+    let mut distances: Vec<f32> = players
+        .iter()
+        .map(|player| (player.pos - focus).length())
+        .filter(|distance| distance.is_finite())
+        .collect();
+    if distances.is_empty() {
+        return 8.0;
+    }
+    distances.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    let index = ((distances.len() as f32 * 0.72) as usize).min(distances.len() - 1);
+    distances[index].clamp(4.0, 30.0)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -8121,45 +8225,138 @@ fn render_replay(
     away_gk: Color,
     engine: &MatchEngine,
     time: f32,
+    mut gpu_meshes: Option<&mut Vec<rb_render::gpu::GpuVertex>>,
 ) {
     let Some(frame) = state.frames.get(state.index) else {
         return;
+    };
+    // Interpolación entre cuadros: la repetición se reproduce a 30 cuadros por
+    // segundo sobre una pantalla de 60, así que mezclar el cuadro actual con el
+    // siguiente da movimiento continuo en vez de saltos.
+    let next = state.frames.get(state.index + 1);
+    let mix = if next.is_some() {
+        (state.timer * 30.0).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let ball = match next {
+        Some(next) => frame.ball.lerp(next.ball, mix),
+        None => frame.ball,
+    };
+    let ball_height = match next {
+        Some(next) => frame.ball_height + (next.ball_height - frame.ball_height) * mix,
+        None => frame.ball_height,
+    };
+    let ball_rotation = match next {
+        Some(next) => frame.ball_rotation + (next.ball_rotation - frame.ball_rotation) * mix,
+        None => frame.ball_rotation,
     };
     let progress = state.progress();
     fb.clear(Color::rgb(18, 70, 34));
     // La cámara se acerca al autor del gol (o al balón si no se conoce).
     let scorer_pos = state.scorer_number.and_then(|number| {
-        frame
+        let current = frame
             .players
             .iter()
-            .find(|(team, squad, ..)| *team == state.scorer_team && *squad == number)
-            .map(|player| player.2)
+            .find(|player| player.team == state.scorer_team && player.number == number)?;
+        let next_pos = next
+            .and_then(|next| {
+                next.players
+                    .iter()
+                    .find(|player| player.team == state.scorer_team && player.number == number)
+            })
+            .map(|player| player.pos)
+            .unwrap_or(current.pos);
+        Some(current.pos.lerp(next_pos, mix))
     });
-    let camera = rb_render::replay_camera(frame.ball, scorer_pos, progress);
+    // Centro de la jugada: el balón pesa, pero los jugadores que lo rodean
+    // arrastran el encuadre. Sin esto la cámara mira el balón y deja al grupo
+    // afuera cuando la jugada se dispersa.
+    // El goleador pesa un poco en el encuadre, pero manda el grupo.
+    let group = replay_focus(&frame.players, ball);
+    let focus = match scorer_pos {
+        Some(scorer) => group.lerp(scorer, 0.20),
+        None => group,
+    };
+    let spread = replay_spread(&frame.players, focus);
+    let camera = rb_render::replay_camera_framed(focus, None, progress, spread);
     draw_match_view_at(fb, &camera, &StadiumStyle::default(), time);
 
+    // La repetición usa el mismo modelo 3D que el partido: nada de figuras 2D
+    // deformes. La fase del ciclo sale del cuadro reproducido y del dorsal.
+    let mut figures: Vec<Figure3D> = Vec::with_capacity(frame.players.len());
     let sprites: Vec<PlayerSprite> = frame
         .players
         .iter()
-        .map(|(team, number, pos, goalkeeper, facing, speed)| {
-            let color = match (team, goalkeeper) {
+        .enumerate()
+        .map(|(index, player)| {
+            let color = match (player.team, player.keeper) {
                 (0, true) => home_gk,
                 (0, false) => home_color,
                 (_, true) => away_gk,
                 (_, false) => away_color,
             };
-            let stride = ((time * 9.0 + *number as f32).sin().abs()) * speed;
-            PlayerSprite::new(*pos, *number, color)
-                .with_facing(*facing)
-                .with_stride(stride)
+            let following = next.and_then(|next| {
+                next.players
+                    .iter()
+                    .find(|other| other.team == player.team && other.number == player.number)
+            });
+            let position = following
+                .map(|other| player.pos.lerp(other.pos, mix))
+                .unwrap_or(player.pos);
+            let facing = following
+                .map(|other| player.facing.lerp(other.facing, mix).normalized_or(player.facing))
+                .unwrap_or(player.facing);
+            let context = following
+                .map(|other| PoseContext {
+                    speed: player.context.speed
+                        + (other.context.speed - player.context.speed) * mix,
+                    lateral: player.context.lateral
+                        + (other.context.lateral - player.context.lateral) * mix,
+                    move_dir: player.context.move_dir.lerp(other.context.move_dir, mix),
+                    dive_side: player.context.dive_side
+                        + (other.context.dive_side - player.context.dive_side) * mix,
+                    action: player.context.action
+                        + (other.context.action - player.context.action) * mix,
+                    ball: player.context.ball.lerp(other.context.ball, mix),
+                    close_control: player.context.close_control
+                        + (other.context.close_control - player.context.close_control) * mix,
+                    dribble_phase: player.context.dribble_phase
+                        + (other.context.dribble_phase - player.context.dribble_phase) * mix,
+                    ..player.context
+                })
+                .unwrap_or(player.context);
+            let action_weight = if matches!(
+                player.pose,
+                rb_sim::PlayerPose::Kick
+                    | rb_sim::PlayerPose::Header
+                    | rb_sim::PlayerPose::Slide
+                    | rb_sim::PlayerPose::Dive
+            ) {
+                1.0
+            } else {
+                0.0
+            };
+            let phase = state.index as f32 * 0.26 + player.number as f32 * 0.7;
+            let rig = rig_from_context(player.pose, &context, phase, action_weight);
+            figures.push(Figure3D::new(
+                position,
+                facing,
+                color,
+                crate::player_model::skin_tone(player.number, index as u32),
+                player.build,
+                rig,
+            ));
+            // El marcador y el radar siguen usando el sprite plano.
+            PlayerSprite::new(position, player.number, color).with_facing(facing)
         })
         .collect();
-    draw_players(fb, &camera, &sprites);
-    draw_ball(
-        fb,
-        &camera,
-        &BallSprite::new(frame.ball, frame.ball_height).with_rotation(frame.ball_rotation),
-    );
+    {
+        let mut scene = Scene3D::new(fb, camera, gpu_meshes.as_deref_mut())
+            .with_lighting(rb_render::Lighting::for_weather(engine.weather()));
+        scene.figures(&figures);
+        scene.ball_rotated(ball, ball_height, ball_rotation);
+    }
     draw_weather(fb, engine.weather(), &WeatherStyle::default(), time);
 
     // Post-proceso de la escena (antes del HUD para no tocar texto ni paneles).
@@ -8209,6 +8406,7 @@ fn render_celebration(
     away_gk: Color,
     camera_height: f32,
     time: f32,
+    mut gpu_meshes: Option<&mut Vec<rb_render::gpu::GpuVertex>>,
 ) {
     fb.clear(Color::rgb(18, 70, 34));
     let elapsed = celebration.elapsed();
@@ -8219,7 +8417,15 @@ fn render_celebration(
     let camera = base.lerp(&close, blend);
     draw_match_view_at(fb, &camera, &StadiumStyle::default(), time);
 
-    let mut sprites: Vec<PlayerSprite> = Vec::with_capacity(22);
+    // Misma malla 3D que el partido: el festejo no cambia de modelo. El equipo
+    // que festeja usa el rig de festejo (brazos arriba o carrera en círculo) y
+    // el rival sigue con su pose de juego.
+    let mut figures: Vec<Figure3D> = Vec::with_capacity(22);
+    let mut index = 0usize;
+    let mut celebrating = 0usize;
+    // Los compañeros corren hacia el goleador durante el primer segundo: el
+    // festejo se lee como un grupo, no como jugadores dispersos por la cancha.
+    let gather = rb_render::smoothstep(elapsed / 0.9);
     for (team_index, team) in engine.teams.iter().enumerate() {
         for player in team.players.iter() {
             if !player.on_pitch || player.sent_off {
@@ -8231,27 +8437,83 @@ fn render_celebration(
                 (_, true) => away_gk,
                 (_, false) => away_color,
             };
-            let sprite = PlayerSprite::new(player.pos, player.number, kit)
-                .with_facing(player.facing)
-                .with_stride((player.vel.length() / 8.0).clamp(0.0, 1.0));
-            if team_index == celebration.team_index {
-                sprites.push(rb_render::celebrate_player(
-                    sprite,
+            let context = PoseContext::from_player(player, engine.ball.pos);
+            let build = crate::player_model::PlayerBuild::for_player(
+                player.number,
+                player.attributes.physical,
+                player.attributes.pace,
+                player.is_goalkeeper(),
+            );
+            let (position, facing, rig) = if team_index == celebration.team_index {
+                let pose = rb_render::celebration_pose(
                     celebration.style,
                     elapsed,
                     player.number as u32,
-                ));
+                );
+                let is_scorer = celebration.scorer_number == Some(player.number);
+                let anchor = if is_scorer {
+                    celebration.scorer_pos
+                } else {
+                    let angle = celebrating as f32 * 2.399;
+                    let radius = 1.7 + 0.45 * (celebrating % 3) as f32;
+                    celebration.scorer_pos + Vec2::from_angle(angle) * radius
+                };
+                // El goleador se queda en el lugar; el resto converge hacia él.
+                let position = if is_scorer {
+                    anchor
+                } else {
+                    player.pos.lerp(anchor, gather * 0.9)
+                };
+                celebrating += 1;
+                // El ciclo de piernas avanza con el reloj y el dorsal desfasa
+                // a cada jugador: el grupo no corre al unísono.
+                let phase = elapsed * 9.0 + player.number as f32 * 0.9;
+                let motion = CelebrationGait {
+                    arm_raise: pose.arm_raise,
+                    hop: pose.hop,
+                    lean: pose.lean,
+                    stride: pose.stride,
+                    phase,
+                    time: elapsed + player.number as f32 * 0.17,
+                };
+                let rig = celebration_rig(&motion, player.is_goalkeeper());
+                // Pequeño vaivén propio de cada festejo alrededor del ancla.
+                let position = position + pose.offset * 0.55;
+                (position, pose.facing, rig)
             } else {
-                sprites.push(sprite);
-            }
+                let action_weight = if matches!(
+                    player.pose(),
+                    rb_sim::PlayerPose::Kick
+                        | rb_sim::PlayerPose::Header
+                        | rb_sim::PlayerPose::Slide
+                        | rb_sim::PlayerPose::Dive
+                ) {
+                    1.0
+                } else {
+                    0.0
+                };
+                let phase = (time * 8.0 + player.number as f32 * 0.7)
+                    % std::f32::consts::TAU;
+                let rig = rig_from_context(player.pose(), &context, phase, action_weight);
+                (player.pos, player.facing, rig)
+            };
+            figures.push(Figure3D::new(
+                position,
+                facing,
+                kit,
+                crate::player_model::skin_tone(player.number, index as u32),
+                build,
+                rig,
+            ));
+            index += 1;
         }
     }
-    draw_players(fb, &camera, &sprites);
-    draw_ball(
-        fb,
-        &camera,
-        &BallSprite::new(engine.ball.pos, engine.ball.height),
-    );
+    {
+        let mut scene = Scene3D::new(fb, camera, gpu_meshes.as_deref_mut())
+            .with_lighting(rb_render::Lighting::for_weather(engine.weather()));
+        scene.figures(&figures);
+        scene.ball(engine.ball.pos, engine.ball.height);
+    }
     draw_weather(fb, engine.weather(), &WeatherStyle::default(), time);
     apply_post(fb, &PostStyle::default());
 
@@ -8497,10 +8759,12 @@ fn render_shootout(
     mut gpu_meshes: Option<&mut Vec<rb_render::gpu::GpuVertex>>,
 ) {
     fb.clear(Color::rgb(18, 70, 34));
+    // Cámara baja detrás del pateador: entran el jugador completo, el arco y el
+    // arquero en un plano de penal de transmisión.
     let camera = Camera::new(
-        rb_render::Vec3::new(94.0, -18.0, 9.0),
+        rb_render::Vec3::new(85.0, 33.0, 2.6),
         rb_render::Vec3::new(103.0, 34.0, 1.5),
-        50f32.to_radians(),
+        42f32.to_radians(),
     );
     draw_match_view_at(fb, &camera, &StadiumStyle::default(), 0.0);
 
@@ -8559,27 +8823,8 @@ fn render_shootout(
             .with_facing(Vec2::new(-1.0, 0.0)),
         keeper_pose,
     );
-    // Jugadores 3D en la tanda.
-    let mut depth3d = rb_render::DepthBuffer::new(fb.width(), fb.height());
-    let lighting3d = rb_render::Lighting::default();
-    let viewport3d = (fb.width() as u32, fb.height() as u32);
-    // Con GPU activa se emiten vértices; si no, se dibuja por software.
-    macro_rules! emit_mesh {
-        ($mesh:expr, $transform:expr) => {
-            match gpu_meshes.as_deref_mut() {
-                Some(out) => out.extend(rb_render::gpu::mesh_to_gpu_vertices(
-                    $mesh,
-                    $transform,
-                    &camera,
-                    viewport3d,
-                    &lighting3d,
-                )),
-                None => {
-                    rb_render::draw_mesh(fb, &mut depth3d, &camera, $mesh, $transform, &lighting3d);
-                }
-            }
-        };
-    }
+    // Jugadores 3D en la tanda, con el mismo modelo y camino que el partido.
+    let mut figures: Vec<Figure3D> = Vec::with_capacity(2);
     for (sprite, _pose, rig, build) in [
         (
             shooter,
@@ -8594,22 +8839,21 @@ fn render_shootout(
             crate::player_model::PlayerBuild::for_player(1, 58, 52, true),
         ),
     ] {
-        let mesh = crate::player_model::player_mesh(
-            &rig,
+        figures.push(Figure3D::new(
+            sprite.position,
+            sprite.facing,
             sprite.kit,
             rb_render::DEFAULT_SKIN_TONE,
-            &build,
-            crate::player_model::PlayerDetail::High,
-        );
-        let yaw = sprite.facing.y.atan2(sprite.facing.x);
-        let transform = rb_render::Transform3::new(
-            rb_render::Vec3::new(sprite.position.x, sprite.position.y, 0.0),
-            yaw,
-            1.0,
-        );
-        emit_mesh!(&mesh, &transform);
+            build,
+            rig,
+        ));
     }
-    draw_ball(fb, &camera, &BallSprite::new(Vec2::new(94.6, 34.0), 0.0));
+    {
+        let mut scene = Scene3D::new(fb, camera, gpu_meshes.as_deref_mut());
+        scene.figures(&figures);
+        // Balón quieto en el punto del penal, con la misma esfera 3D.
+        scene.ball(Vec2::new(94.6, 34.0), 0.0);
+    }
 
     // Mira sobre el arco.
     let viewport = (fb.width() as u32, fb.height() as u32);
@@ -8916,28 +9160,9 @@ fn render_match(
             }
         }
     }
-    // Jugadores en 3D: mallas low-poly con z-buffer sobre la cancha.
-    let mut depth3d = rb_render::DepthBuffer::new(fb.width(), fb.height());
-    let lighting3d = rb_render::Lighting::default();
-    let viewport3d = (fb.width() as u32, fb.height() as u32);
-    // Con GPU activa se emiten vértices para el pipeline 3D; si no, se dibuja
-    // por software en el framebuffer con el mismo z-buffer.
-    macro_rules! emit_mesh {
-        ($mesh:expr, $transform:expr) => {
-            match gpu_meshes.as_deref_mut() {
-                Some(out) => out.extend(rb_render::gpu::mesh_to_gpu_vertices(
-                    $mesh,
-                    $transform,
-                    &camera,
-                    viewport3d,
-                    &lighting3d,
-                )),
-                None => {
-                    rb_render::draw_mesh(fb, &mut depth3d, &camera, $mesh, $transform, &lighting3d);
-                }
-            }
-        };
-    }
+    // Jugadores y árbitro en 3D: misma malla, mismo z-buffer y mismo LOD que
+    // el resto de las escenas.
+    let mut figures: Vec<Figure3D> = Vec::with_capacity(sprites.len() + 1);
     for (index, ((sprite, pose), rig)) in sprites
         .iter()
         .zip(poses.iter())
@@ -8945,31 +9170,17 @@ fn render_match(
         .enumerate()
     {
         let skin = crate::player_model::skin_tone(sprite.number, index as u32);
-        // Nivel de detalle por tamaño en pantalla: los jugadores lejanos usan
-        // la malla liviana y los cercanos la completa.
-        let screen_height = camera
-            .project(sprite.position, viewport3d)
-            .map(|projected| PLAYER_HEIGHT * projected.scale)
-            .unwrap_or(0.0);
-        let detail = crate::player_model::PlayerDetail::for_screen_height(screen_height);
-        let mesh = crate::player_model::player_mesh(rig, sprite.kit, skin, &builds[index], detail);
-        let yaw = sprite.facing.y.atan2(sprite.facing.x);
-        let transform = rb_render::Transform3::new(
-            rb_render::Vec3::new(sprite.position.x, sprite.position.y, 0.0),
-            yaw,
-            1.0,
-        );
-        // Sombra proyectada según la dirección de la luz del estadio, con la
-        // misma iluminación que sombrea la malla 3D.
-        rb_render::draw_projected_shadow(
-            fb,
-            &camera,
+        let mut figure = Figure3D::new(
             sprite.position,
-            PLAYER_HEIGHT * 0.9 * (1.0 + pose.lift * 0.8),
-            0.42,
-            &lighting3d,
+            sprite.facing,
+            sprite.kit,
+            skin,
+            builds[index],
+            *rig,
         );
-        emit_mesh!(&mesh, &transform);
+        // La sombra acompaña el salto/estirada de la pose suavizada.
+        figure.lift = pose.lift;
+        figures.push(figure);
     }
     // Árbitro: la misma malla y el mismo rig que un jugador, con camiseta
     // contrastante, short y medias negros. Su posición y orientación son las de
@@ -8986,75 +9197,42 @@ fn render_match(
     let referee_shirt = crate::player_model::referee_shirt_color(&[
         home_color, away_color, home_gk, away_gk,
     ]);
-    let referee_screen_height = camera
-        .project(referee_pos, viewport3d)
-        .map(|projected| PLAYER_HEIGHT * projected.scale)
-        .unwrap_or(0.0);
-    let referee_detail =
-        crate::player_model::PlayerDetail::for_screen_height(referee_screen_height);
-    let referee_mesh =
-        crate::player_model::referee_mesh(&referee_rig, referee_shirt, referee_detail);
-    let referee_yaw = referee_facing.y.atan2(referee_facing.x);
-    let referee_transform = rb_render::Transform3::new(
-        rb_render::Vec3::new(referee_pos.x, referee_pos.y, 0.0),
-        referee_yaw,
-        1.0,
-    );
-    rb_render::draw_projected_shadow(
-        fb,
-        &camera,
+    figures.push(Figure3D::new(
         referee_pos,
-        PLAYER_HEIGHT * 0.9,
-        0.40,
-        &lighting3d,
-    );
-    emit_mesh!(&referee_mesh, &referee_transform);
-    // Arcos y banderines en 3D sobre las líneas de fondo y esquinas.
-    let goal_frame = goal_frame_mesh();
-    let goal_y = PITCH_WIDTH / 2.0;
-    let yaw = std::f32::consts::FRAC_PI_2;
-    for gx in [0.0, PITCH_LENGTH] {
-        let transform = rb_render::Transform3::new(rb_render::Vec3::new(gx, goal_y, 0.0), yaw, 1.0);
-        emit_mesh!(&goal_frame, &transform);
-    }
-    // Red de los arcos en 3D.
-    let goal_net = goal_net_mesh();
-    for gx in [0.0, PITCH_LENGTH] {
-        let transform = rb_render::Transform3::new(rb_render::Vec3::new(gx, goal_y, 0.0), yaw, 1.0);
-        emit_mesh!(&goal_net, &transform);
-    }
-    let corner_flag = corner_flag_mesh();
-    for (cx, cy) in [
-        (0.0, 0.0),
-        (PITCH_LENGTH, 0.0),
-        (0.0, PITCH_WIDTH),
-        (PITCH_LENGTH, PITCH_WIDTH),
-    ] {
-        let transform = rb_render::Transform3::at(rb_render::Vec3::new(cx, cy, 0.0));
-        emit_mesh!(&corner_flag, &transform);
-    }
+        referee_facing,
+        referee_shirt,
+        crate::player_model::REFEREE_SKIN,
+        crate::player_model::referee_build(),
+        referee_rig,
+    ));
+
     draw_ball_trail(fb, &camera, trail, &BallTrailStyle::default());
-    // Balón como esfera 3D en el mismo z-buffer que los jugadores.
-    if let Some(projected) =
-        camera.project(engine.ball.pos, (fb.width() as u32, fb.height() as u32))
     {
-        let radius = 0.11f32.max(3.0 / projected.scale.max(1.0));
-        let ball_mesh = rb_render::model3d::ball_mesh(radius);
-        let transform = rb_render::Transform3::at(rb_render::Vec3::new(
-            engine.ball.pos.x,
-            engine.ball.pos.y,
-            radius + engine.ball.height,
-        ));
-        emit_mesh!(&ball_mesh, &transform);
-        // Sombra proyectada del balón según la luz del estadio.
-        rb_render::draw_projected_shadow(
-            fb,
-            &camera,
-            engine.ball.pos,
-            engine.ball.height + radius,
-            0.12,
-            &lighting3d,
-        );
+        let mut scene = Scene3D::new(fb, camera, gpu_meshes.as_deref_mut())
+            .with_lighting(rb_render::Lighting::for_weather(engine.weather()));
+        scene.figures(&figures);
+        // Arcos, red y banderines en 3D sobre las líneas de fondo y esquinas.
+        let goal_frame = goal_frame_mesh();
+        let goal_net = goal_net_mesh();
+        let goal_y = PITCH_WIDTH / 2.0;
+        let yaw = std::f32::consts::FRAC_PI_2;
+        for gx in [0.0, PITCH_LENGTH] {
+            let transform =
+                rb_render::Transform3::new(rb_render::Vec3::new(gx, goal_y, 0.0), yaw, 1.0);
+            scene.mesh(&goal_frame, &transform);
+            scene.mesh(&goal_net, &transform);
+        }
+        let corner_flag = corner_flag_mesh();
+        for (cx, cy) in [
+            (0.0, 0.0),
+            (PITCH_LENGTH, 0.0),
+            (0.0, PITCH_WIDTH),
+            (PITCH_LENGTH, PITCH_WIDTH),
+        ] {
+            let transform = rb_render::Transform3::at(rb_render::Vec3::new(cx, cy, 0.0));
+            scene.mesh(&corner_flag, &transform);
+        }
+        scene.ball_rotated(engine.ball.pos, engine.ball.height, engine.ball.rotation);
     }
     let weather_label = engine.weather().label();
     let weather_width = text::text_width(weather_label, 1);
@@ -10985,10 +11163,12 @@ fn render_training(
     // Mismo encuadre bajo y cercano que el partido, acotado a la cancha.
     let fx = focus.x.clamp(0.0, PITCH_LENGTH);
     let fy = focus.y.clamp(-2.0, PITCH_WIDTH + 2.0);
+    // Cámara pegada al punto de acción: en el entrenamiento importa ver el
+    // cuerpo del jugador y el balón, con la tribuna asomando arriba.
     let camera = Camera::new(
-        rb_render::Vec3::new(fx, -9.0, 7.0),
-        rb_render::Vec3::new(fx, fy, 0.0),
-        34f32.to_radians(),
+        rb_render::Vec3::new(fx, fy - 10.0, 4.5),
+        rb_render::Vec3::new(fx, fy, 1.0),
+        38f32.to_radians(),
     );
     draw_match_view(fb, &camera, &StadiumStyle::default());
 
@@ -11068,27 +11248,9 @@ fn render_training(
         ));
         poses.push(pose);
     }
-    // Jugadores 3D también en el entrenamiento.
-    let mut depth3d = rb_render::DepthBuffer::new(fb.width(), fb.height());
-    let lighting3d = rb_render::Lighting::default();
-    let viewport3d = (fb.width() as u32, fb.height() as u32);
-    // Con GPU activa se emiten vértices; si no, se dibuja por software.
-    macro_rules! emit_mesh {
-        ($mesh:expr, $transform:expr) => {
-            match gpu_meshes.as_deref_mut() {
-                Some(out) => out.extend(rb_render::gpu::mesh_to_gpu_vertices(
-                    $mesh,
-                    $transform,
-                    &camera,
-                    viewport3d,
-                    &lighting3d,
-                )),
-                None => {
-                    rb_render::draw_mesh(fb, &mut depth3d, &camera, $mesh, $transform, &lighting3d);
-                }
-            }
-        };
-    }
+    // Jugadores 3D también en el entrenamiento, con el mismo camino que el
+    // partido: mismo modelo, mismo z-buffer y mismo LOD.
+    let mut figures: Vec<Figure3D> = Vec::with_capacity(sprites.len());
     for (index, ((sprite, _pose), rig)) in sprites
         .iter()
         .zip(poses.iter())
@@ -11101,26 +11263,20 @@ fn render_training(
             60,
             engine.drill == rb_sim::TrainingDrill::Goalkeeping && sprite.kit == gk_color,
         );
-        let mesh = crate::player_model::player_mesh(
-            rig,
+        figures.push(Figure3D::new(
+            sprite.position,
+            sprite.facing,
             sprite.kit,
             crate::player_model::skin_tone(sprite.number, index as u32),
-            &build,
-            crate::player_model::PlayerDetail::High,
-        );
-        let yaw = sprite.facing.y.atan2(sprite.facing.x);
-        let transform = rb_render::Transform3::new(
-            rb_render::Vec3::new(sprite.position.x, sprite.position.y, 0.0),
-            yaw,
-            1.0,
-        );
-        emit_mesh!(&mesh, &transform);
+            build,
+            *rig,
+        ));
     }
-    draw_ball(
-        fb,
-        &camera,
-        &BallSprite::new(engine.ball.pos, engine.ball.height).with_rotation(engine.ball.rotation),
-    );
+    {
+        let mut scene = Scene3D::new(fb, camera, gpu_meshes.as_deref_mut());
+        scene.figures(&figures);
+        scene.ball_rotated(engine.ball.pos, engine.ball.height, engine.ball.rotation);
+    }
 
     // Post-proceso de la escena, antes del HUD del ejercicio.
     apply_post(fb, &PostStyle::default());
@@ -13429,7 +13585,74 @@ mod tests {
         let frame = capture_frame(&engine);
         assert_eq!(frame.players.len(), 22);
         assert_eq!(frame.ball, engine.ball.pos);
-        assert!(frame.players.iter().filter(|p| p.3).count() == 2);
+        assert!(frame.players.iter().filter(|p| p.keeper).count() == 2);
+    }
+
+    #[test]
+    fn replay_draws_the_3d_figures_over_the_pitch() {
+        // La repetición usa el mismo modelo 3D que el partido: cambiar el kit
+        // tiene que cambiar píxeles en el centro de la cancha (donde están los
+        // jugadores), no sólo en el HUD.
+        let world = World::sample();
+        let ids: Vec<TeamId> = world.teams.keys().copied().collect();
+        let mut engine = MatchEngine::new(
+            &world,
+            MatchConfig {
+                home: ids[0],
+                away: ids[1],
+                rules: CompetitionRules::standard(),
+                physics: world.physics,
+                seed: 8,
+            },
+        );
+        engine.set_time_scale(20.0);
+        for _ in 0..180 {
+            engine.step(1.0 / 60.0);
+        }
+        let frame = capture_frame(&engine);
+        let state = ReplayState {
+            frames: vec![frame.clone(), frame],
+            index: 1,
+            timer: 0.0,
+            scorer: String::new(),
+            team_name: String::new(),
+            team_color: Color::RED,
+            minute: 12.0,
+            scorer_team: 0,
+            scorer_number: None,
+        };
+        let render = |home: Color, away: Color| {
+            let mut fb = Framebuffer::new(640, 360);
+            render_replay(
+                &mut fb,
+                &state,
+                "LOCAL",
+                "VISITANTE",
+                home,
+                away,
+                Color::GREEN,
+                Color::rgb(255, 136, 0),
+                &engine,
+                1.0,
+                None,
+            );
+            fb.pixels().to_vec()
+        };
+        let red = render(Color::rgb(220, 30, 30), Color::rgb(30, 60, 220));
+        let blue = render(Color::rgb(30, 60, 220), Color::rgb(220, 30, 30));
+        // Zona de la cancha sin HUD: arriba queda el marcador y abajo la ayuda.
+        let mut changed = 0usize;
+        for y in 90..300 {
+            for x in 0..640 {
+                if red[y * 640 + x] != blue[y * 640 + x] {
+                    changed += 1;
+                }
+            }
+        }
+        assert!(
+            changed > 400,
+            "la repetición no dibuja figuras 3D: {changed} píxeles cambiaron"
+        );
     }
 
     #[test]

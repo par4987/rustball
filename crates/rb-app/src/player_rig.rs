@@ -29,9 +29,9 @@ const SHOULDER_HALF_WIDTH: f32 = 0.19;
 /// Altura del centro del pecho sobre la cadera.
 const TORSO_HEIGHT: f32 = 0.33;
 /// Elevación de los hombros sobre el centro del pecho.
-const SHOULDER_RISE: f32 = 0.15;
+const SHOULDER_RISE: f32 = 0.165;
 /// Altura del centro de la cabeza sobre el pecho.
-const HEAD_HEIGHT: f32 = 0.345;
+const HEAD_HEIGHT: f32 = 0.325;
 
 const SPEED_RATE: f32 = 12.0;
 const ACCEL_RATE: f32 = 9.0;
@@ -665,10 +665,11 @@ fn locomotion_rig(pose: SimPose, gait: &GaitInput) -> PlayerRig {
         for index in 0..2 {
             let side = side_sign(index);
             rig.feet[index].y = side * (HIP_HALF_WIDTH + 0.06);
-            rig.hands[index] = rig.chest + Vec3::new(0.16, side * 0.38, -0.10);
-            rig.elbows[index] = rig.shoulders[index]
-                + (rig.hands[index] - rig.shoulders[index]) * 0.5
-                + Vec3::new(-0.02, side * 0.06, -0.05);
+            // Manos adelante y a la altura de la cintura, codos abajo y afuera:
+            // la postura de espera del arquero, no una T con los brazos caídos.
+            rig.hands[index] = rig.chest + Vec3::new(0.26, side * 0.34, -0.04);
+            rig.elbows[index] =
+                rig.shoulders[index] + Vec3::new(0.06, side * 0.16, -0.16);
         }
         rig.chest = rig.chest + Vec3::new(0.04, 0.0, -0.02);
         rig.neck = rig.neck + Vec3::new(0.04, 0.0, -0.02);
@@ -847,6 +848,150 @@ pub fn rig_for(pose: SimPose, gait: &GaitInput) -> PlayerRig {
     let action = action_rig(base, pose, gait);
     let mut rig = lerp_rig(base, action, weight);
     rig.lift = action.lift * weight;
+    rig
+}
+
+/// Rig armado desde los datos guardados de un jugador (repeticiones y
+/// escenas de presentación).
+///
+/// A diferencia del animador en vivo no guarda estado: la fase del ciclo la
+/// elige la escena a partir del cuadro reproducido y del dorsal, así el mismo
+/// cuadro de una repetición siempre da exactamente la misma pose.
+pub fn rig_from_context(
+    pose: SimPose,
+    context: &PoseContext,
+    phase: f32,
+    action_weight: f32,
+) -> PlayerRig {
+    let gait = GaitInput {
+        speed: if context.speed.is_finite() {
+            context.speed.max(0.0)
+        } else {
+            0.0
+        },
+        max_speed: context.max_speed.max(0.1),
+        lateral: context.lateral,
+        move_dir: context.move_dir,
+        dive_side: context.dive_side,
+        action: context.action,
+        action_weight: clamp01(action_weight),
+        keeper: context.keeper,
+        ball: context.ball,
+        close_control: context.close_control,
+        dribble_phase: context.dribble_phase,
+        phase: if phase.is_finite() { phase } else { 0.0 },
+        time: if phase.is_finite() { phase * 0.4 } else { 0.0 },
+        ..GaitInput::default()
+    };
+    rig_for(pose, &gait)
+}
+
+/// Parámetros de un festejo en un instante: los calcula la presentación a
+/// partir del estilo y del tiempo, y el rig los traduce a articulaciones.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CelebrationGait {
+    /// Brazos levantados 0..1.
+    pub arm_raise: f32,
+    /// Salto 0..1 (los pies despegan).
+    pub hop: f32,
+    /// Inclinación lateral -1..1: al correr en círculo el torso entra al giro.
+    pub lean: f32,
+    /// Zancada de carrera 0..1.
+    pub stride: f32,
+    /// Fase del ciclo de marcha en radianes.
+    pub phase: f32,
+    /// Reloj del festejo en segundos (ondulación de brazos y torso).
+    pub time: f32,
+}
+
+impl Default for CelebrationGait {
+    fn default() -> Self {
+        Self {
+            arm_raise: 0.0,
+            hop: 0.0,
+            lean: 0.0,
+            stride: 0.0,
+            phase: 0.0,
+            time: 0.0,
+        }
+    }
+}
+
+/// Rig de un festejo: las piernas siguen la marcha (o quedan plantadas) y los
+/// brazos suben por encima de la cabeza, con salto e inclinación.
+///
+/// Es una pose completa y determinista como [`rig_for`]: sirve igual para el
+/// festejo en vivo, una repetición o una captura de QA.
+pub fn celebration_rig(motion: &CelebrationGait, keeper: bool) -> PlayerRig {
+    let hop = clamp01(motion.hop) * 0.26;
+    let stride = clamp01(motion.stride);
+    let gait = GaitInput {
+        speed: 0.25 + 3.4 * stride,
+        max_speed: 8.0,
+        keeper,
+        phase: if motion.phase.is_finite() {
+            motion.phase.rem_euclid(TAU)
+        } else {
+            0.0
+        },
+        time: if motion.time.is_finite() {
+            motion.time
+        } else {
+            0.0
+        },
+        ..GaitInput::default()
+    };
+    let mut rig = locomotion_rig(SimPose::Run, &gait);
+    // El salto sube el cuerpo; los pies despegan la mitad para que las
+    // rodillas se doblen en vez de estirarse como una tabla.
+    let lift = Vec3::new(0.0, 0.0, hop);
+    rig.pelvis = rig.pelvis + lift;
+    rig.chest = rig.chest + lift;
+    rig.neck = rig.neck + lift;
+    rig.head = rig.head + lift;
+    for index in 0..2 {
+        rig.hips[index] = rig.hips[index] + lift;
+        rig.shoulders[index] = rig.shoulders[index] + lift;
+        rig.feet[index] = rig.feet[index] + Vec3::new(0.0, 0.0, hop * 0.55);
+    }
+    // Inclinación: el torso se corre hacia el lado y la cabeza acompaña.
+    let lean = if motion.lean.is_finite() {
+        motion.lean.clamp(-1.0, 1.0)
+    } else {
+        0.0
+    };
+    rig.chest = rig.chest + Vec3::new(0.0, lean * 0.06, 0.0);
+    rig.neck = rig.neck + Vec3::new(0.0, lean * 0.09, 0.0);
+    rig.head = rig.head + Vec3::new(0.0, lean * 0.13, 0.0);
+    for index in 0..2 {
+        rig.shoulders[index] = rig.shoulders[index] + Vec3::new(0.0, lean * 0.06, 0.0);
+    }
+    // Brazos: de colgados a arriba según `arm_raise`, con el codo afuera, la
+    // mano sobre la cabeza y una ondulación lenta por lado para que el festejo
+    // respire en vez de quedar congelado.
+    let raise = clamp01(motion.arm_raise);
+    let clock = if motion.time.is_finite() {
+        motion.time
+    } else {
+        0.0
+    };
+    for index in 0..2 {
+        let side = side_sign(index);
+        let wave = (clock * 5.0 + index as f32 * 1.9).sin();
+        let shoulder = rig.shoulders[index];
+        let rest_elbow = shoulder + Vec3::new(-0.01, side * 0.02, -0.26);
+        let rest_hand = rest_elbow + Vec3::new(0.03, side * 0.01, -0.24);
+        let up_elbow = shoulder + Vec3::new(0.02, side * 0.13, 0.10);
+        let up_hand = shoulder + Vec3::new(0.06, side * 0.24, 0.50);
+        rig.elbows[index] = mix3(rest_elbow, up_elbow, raise);
+        rig.hands[index] = mix3(rest_hand, up_hand, raise)
+            + Vec3::new(0.02 * wave * raise, 0.03 * wave * raise, 0.03 * wave * raise);
+    }
+    for index in 0..2 {
+        rig.knees[index] = leg_chain(rig.hips[index], rig.feet[index]);
+        rig.feet[index].z = rig.feet[index].z.max(0.0);
+    }
+    rig.lift = hop;
     rig
 }
 
@@ -1584,5 +1729,90 @@ mod tests {
             );
             assert!(rig.is_sane(), "asimetría {bias}");
         }
+    }
+
+    #[test]
+    fn celebration_rig_raises_arms_hops_and_stays_sane() {
+        let still = celebration_rig(&CelebrationGait::default(), false);
+        let motion = CelebrationGait {
+            arm_raise: 1.0,
+            hop: 1.0,
+            lean: 0.6,
+            stride: 0.9,
+            phase: 1.2,
+            time: 0.4,
+        };
+        let celebrating = celebration_rig(&motion, false);
+        // Manos por encima de la cabeza, bien lejos de la pose relajada.
+        for index in 0..2 {
+            assert!(
+                celebrating.hands[index].z > celebrating.head.z,
+                "mano {:?} bajo la cabeza {:?}",
+                celebrating.hands[index],
+                celebrating.head
+            );
+            assert!(
+                celebrating.hands[index].z > still.hands[index].z + 0.3,
+                "el brazo no subió"
+            );
+        }
+        // El salto despega los pies y sube la cadera.
+        assert!(
+            celebrating.pelvis.z > still.pelvis.z + 0.15,
+            "{} vs {}",
+            celebrating.pelvis.z,
+            still.pelvis.z
+        );
+        assert!(celebrating.feet.iter().all(|foot| foot.z > 0.05));
+        assert!(celebrating.is_sane());
+        // Determinista: el mismo instante da el mismo rig.
+        assert_eq!(celebrating, celebration_rig(&motion, false));
+        // Valores raros: no entra en pánico ni devuelve articulaciones NaN.
+        let odd = celebration_rig(
+            &CelebrationGait {
+                arm_raise: f32::NAN,
+                hop: f32::INFINITY,
+                lean: f32::NAN,
+                stride: -3.0,
+                phase: f32::NAN,
+                time: f32::INFINITY,
+            },
+            true,
+        );
+        assert!(odd.is_sane());
+        // El arquero conserva su base pero también festeja con los brazos.
+        let keeper = celebration_rig(&motion, true);
+        assert!(keeper.hands[0].z > keeper.head.z);
+    }
+
+    #[test]
+    fn rig_from_context_matches_the_live_rig() {
+        let context = PoseContext {
+            speed: 5.0,
+            max_speed: 8.0,
+            lateral: 0.4,
+            move_dir: rb_core::math::Vec2::new(1.0, 0.2),
+            action: 0.5,
+            ..PoseContext::default()
+        };
+        let phase = 1.3f32;
+        let expected = rig_for(
+            SimPose::Run,
+            &GaitInput {
+                speed: 5.0,
+                max_speed: 8.0,
+                lateral: 0.4,
+                move_dir: rb_core::math::Vec2::new(1.0, 0.2),
+                action: 0.5,
+                phase,
+                time: phase * 0.4,
+                ..GaitInput::default()
+            },
+        );
+        assert_eq!(rig_from_context(SimPose::Run, &context, phase, 0.0), expected);
+        // Es determinista y la acción con peso extiende la pierna de remate.
+        let kick = rig_from_context(SimPose::Kick, &context, phase, 1.0);
+        assert_eq!(kick, rig_from_context(SimPose::Kick, &context, phase, 1.0));
+        assert!(kick.feet[1].x > expected.feet[1].x + 0.2);
     }
 }

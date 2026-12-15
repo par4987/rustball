@@ -12,6 +12,9 @@
 //!   sonidos y la reacción correctos.
 //! - [`Commentary`] y [`CommentaryLine`]: relato del partido como cola de
 //!   líneas de texto con timestamp (la app las muestra en el HUD).
+//! - [`VoiceEngine`], [`VoiceBackend`], [`VoiceCache`] y [`VoiceQueue`]: voz
+//!   sintetizada del relato (Piper TTS neuronal local, SAPI de Windows o
+//!   texto) con caché por frase, cola por prioridad y prefijo dinámico.
 //! - [`NarrativeContext`] y [`NarrativeEngine`]: relato inteligente que comenta
 //!   el contexto del partido (posesión, pases, dureza, ritmo, momentum, torneo)
 //!   además de los hechos puntuales.
@@ -19,7 +22,7 @@
 //! - [`Chant`] y [`StandVoice`]: cantos de tribuna con variación por equipo y
 //!   momento.
 //! - [`AudioBus`]: volumen y mute independientes por bus (efectos, tribuna,
-//!   canto, clima, música).
+//!   canto, clima, música, voz).
 //! - [`MenuTrack`]: pistas de música de menú que rotan sin cortar el loop.
 //! - [`render_sound`], [`render_crowd_loop_for`], [`render_ambience_loop`],
 //!   [`render_chant_loop`], [`render_menu_music`] y
@@ -27,7 +30,9 @@
 //!   dispositivo.
 //!
 //! La mezcla es dinámica: el ambiente se agacha (ducking) mientras suenan los
-//! efectos de juego y reacciona al marcador, así nunca tapa lo importante.
+//! efectos de juego y reacciona al marcador, así nunca tapa lo importante. La
+//! voz del relato tiene su propio bus: agacha el ambiente para ser inteligible
+//! y a su vez se agacha bajo los efectos para no taparlos.
 //!
 //! En Windows el backend usa Win32 `waveOut` (winmm) por FFI directa con triple
 //! buffering; en otras plataformas el motor sigue funcionando pero sin salida.
@@ -38,6 +43,7 @@ mod mixer;
 mod narrative;
 mod stadium;
 mod synth;
+mod voice;
 mod wav;
 
 pub use commentary::{Commentary, CommentaryLine, COMMENTARY_QUEUE_CAPACITY, COMMENTARY_VARIANTS};
@@ -54,7 +60,16 @@ pub use synth::{
     render_menu_music, render_menu_music_track, MenuTrack, AMBIENCE_LOOP_SECONDS,
     CHANT_LOOP_SECONDS, CROWD_LOOP_SECONDS, MENU_MUSIC_LOOP_SECONDS,
 };
-pub use wav::encode_wav;
+#[cfg(windows)]
+pub use voice::SapiTts;
+pub use voice::{
+    choose_backend, line_priority, model_sample_rate, normalize_text, parse_model_sample_rate,
+    pick_model, PiperTts, SilentTts, TtsPreference, TtsProvider, VoiceBackend, VoiceCache,
+    VoiceClip, VoiceEngine, VoiceQueue, VoiceRequest, PIPER_DEFAULT_SAMPLE_RATE,
+    VOICE_CACHE_CAPACITY, VOICE_MAX_FAILURES, VOICE_PRIORITY_NORMAL, VOICE_QUEUE_CAPACITY,
+    VOICE_SEGMENT_GAP_SECONDS,
+};
+pub use wav::{decode_wav, encode_wav, pcm16le_to_f32, resample_linear, DecodedWav};
 
 use backend::Backend;
 use mixer::Mixer;
@@ -174,11 +189,13 @@ pub enum AudioBus {
     Ambience,
     /// Música de menú.
     Music,
+    /// Voz sintetizada del relato.
+    Voice,
 }
 
 impl AudioBus {
     /// Cantidad de buses.
-    pub const COUNT: usize = 6;
+    pub const COUNT: usize = 7;
 
     /// Todos los buses.
     pub const ALL: [AudioBus; AudioBus::COUNT] = [
@@ -188,6 +205,7 @@ impl AudioBus {
         AudioBus::Chant,
         AudioBus::Ambience,
         AudioBus::Music,
+        AudioBus::Voice,
     ];
 
     /// Índice estable del bus.
@@ -199,6 +217,7 @@ impl AudioBus {
             AudioBus::Chant => 3,
             AudioBus::Ambience => 4,
             AudioBus::Music => 5,
+            AudioBus::Voice => 6,
         }
     }
 
@@ -211,6 +230,7 @@ impl AudioBus {
             AudioBus::Chant => "Cantos",
             AudioBus::Ambience => "Clima",
             AudioBus::Music => "Música",
+            AudioBus::Voice => "Voz",
         }
     }
 }
@@ -389,6 +409,7 @@ pub struct AudioEngine {
     backend: Option<Backend>,
     commentary: Commentary,
     narrative: NarrativeEngine,
+    voice: VoiceEngine,
 }
 
 impl AudioEngine {
@@ -401,6 +422,7 @@ impl AudioEngine {
             backend: Some(backend),
             commentary: Commentary::new(),
             narrative: NarrativeEngine::new(),
+            voice: VoiceEngine::from_environment(SAMPLE_RATE),
         })
     }
 
@@ -413,6 +435,7 @@ impl AudioEngine {
             backend: None,
             commentary: Commentary::new(),
             narrative: NarrativeEngine::new(),
+            voice: VoiceEngine::silent(SAMPLE_RATE),
         }
     }
 
@@ -549,8 +572,62 @@ impl AudioEngine {
     }
 
     /// Próxima línea de relato cuyo timestamp ya pasó, si hay alguna.
+    ///
+    /// Si la voz está prendida, la línea también se encola para decirla (ver
+    /// [`AudioEngine::speak_line`]).
     pub fn next_commentary(&mut self, now: f32) -> Option<CommentaryLine> {
-        self.commentary.next_due(now)
+        let line = self.commentary.next_due(now)?;
+        self.voice.enqueue_line(&line);
+        Some(line)
+    }
+
+    /// Encola una línea del relato para que se diga con voz sintetizada.
+    ///
+    /// El motor se elige según el entorno (Piper, SAPI o texto; ver
+    /// [`VoiceEngine`]). Devuelve `false` si la voz está apagada o la línea no
+    /// tiene texto.
+    pub fn speak_line(&mut self, line: &CommentaryLine) -> bool {
+        self.voice.enqueue_line(line)
+    }
+
+    /// Encola un texto suelto para la voz, con prioridad normal.
+    pub fn speak_text(&mut self, text: impl Into<String>) -> bool {
+        self.voice.enqueue_text(text, VOICE_PRIORITY_NORMAL)
+    }
+
+    /// Motor de voz del relato.
+    pub fn voice(&self) -> &VoiceEngine {
+        &self.voice
+    }
+
+    /// Motor de voz del relato, mutable (para configurarlo).
+    pub fn voice_mut(&mut self) -> &mut VoiceEngine {
+        &mut self.voice
+    }
+
+    /// Prende o apaga la voz (apagada, el relato sigue como texto).
+    pub fn set_voice_enabled(&mut self, enabled: bool) {
+        self.voice.set_enabled(enabled);
+    }
+
+    /// ¿La voz está prendida?
+    pub fn is_voice_enabled(&self) -> bool {
+        self.voice.is_enabled()
+    }
+
+    /// Motor de voz elegido (Piper, SAPI o texto).
+    pub fn voice_backend(&self) -> VoiceBackend {
+        self.voice.backend()
+    }
+
+    /// Prefijo dinámico (equipo/jugador) para las líneas que se encolan solas.
+    pub fn set_voice_prefix(&mut self, prefix: impl Into<String>) {
+        self.voice.set_prefix(prefix);
+    }
+
+    /// Quita el prefijo dinámico de la voz.
+    pub fn clear_voice_prefix(&mut self) {
+        self.voice.clear_prefix();
     }
 
     /// Relato (cola de líneas con timestamp).
@@ -711,6 +788,7 @@ impl AudioEngine {
 
     /// Bombea buffers pendientes; llamar una vez por frame.
     pub fn update(&mut self) {
+        self.pump_voice();
         match &mut self.backend {
             Some(backend) => backend.pump(&mut self.mixer),
             None => {
@@ -719,6 +797,16 @@ impl AudioEngine {
                 let mut scratch = [0i16; backend::BLOCK_FRAMES];
                 self.mixer.mix_into(&mut scratch);
             }
+        }
+    }
+
+    /// Pasa el próximo clip de voz al mezclador si terminó el anterior.
+    fn pump_voice(&mut self) {
+        if !self.voice.is_enabled() || self.mixer.speech_pending() {
+            return;
+        }
+        if let Some(clip) = self.voice.next_clip() {
+            self.mixer.play_speech(clip.samples);
         }
     }
 }
@@ -1272,5 +1360,109 @@ mod tests {
             engine.update();
         }
         assert!(!engine.is_active());
+    }
+
+    /// Proveedor TTS de prueba: registra el texto y devuelve un clip corto.
+    struct TestTts {
+        log: std::rc::Rc<std::cell::RefCell<Vec<String>>>,
+    }
+
+    impl TtsProvider for TestTts {
+        fn name(&self) -> &'static str {
+            "test"
+        }
+
+        fn synthesize(&mut self, text: &str, _sample_rate: u32) -> Option<Vec<f32>> {
+            self.log.borrow_mut().push(text.to_string());
+            Some(vec![0.5; 64])
+        }
+    }
+
+    fn engine_with_test_tts() -> (AudioEngine, std::rc::Rc<std::cell::RefCell<Vec<String>>>) {
+        let log = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let mut engine = AudioEngine::silent();
+        engine
+            .voice_mut()
+            .set_provider(VoiceBackend::Piper, Box::new(TestTts { log: log.clone() }));
+        (engine, log)
+    }
+
+    #[test]
+    fn engine_auto_speaks_drained_commentary() {
+        let (mut engine, log) = engine_with_test_tts();
+        assert_eq!(engine.voice_backend(), VoiceBackend::Piper);
+        assert!(engine.is_voice_enabled());
+        let line = engine
+            .call_event(StadiumEvent::Goal { home: true }, 600.0)
+            .expect("el relato está prendido");
+        assert!(engine.next_commentary(line.at - 0.01).is_none());
+        assert_eq!(engine.next_commentary(line.at), Some(line.clone()));
+        assert_eq!(engine.voice().pending(), 1);
+        engine.update();
+        assert_eq!(engine.voice().played(), 1);
+        assert_eq!(log.borrow().as_slice(), std::slice::from_ref(&line.text));
+        for _ in 0..256 {
+            engine.update();
+        }
+        assert!(!engine.is_active());
+    }
+
+    #[test]
+    fn engine_voice_can_be_disabled() {
+        let (mut engine, _log) = engine_with_test_tts();
+        engine.set_voice_enabled(false);
+        assert!(!engine.is_voice_enabled());
+        let line = engine
+            .call_event(StadiumEvent::Corner, 10.0)
+            .expect("el relato está prendido");
+        assert_eq!(engine.next_commentary(line.at), Some(line));
+        assert_eq!(engine.voice().pending(), 0);
+        assert!(!engine.speak_text("hola"));
+        engine.set_voice_enabled(true);
+        assert!(engine.speak_text("hola"));
+        assert_eq!(engine.voice().pending(), 1);
+    }
+
+    #[test]
+    fn engine_without_tts_degrades_to_text() {
+        let mut engine = AudioEngine::silent();
+        assert_eq!(engine.voice_backend(), VoiceBackend::TextOnly);
+        assert!(!engine.voice().is_available());
+        assert!(!engine.speak_text("hola"));
+        let line = engine
+            .call_event(StadiumEvent::Foul, 3.0)
+            .expect("el relato está prendido");
+        assert_eq!(engine.next_commentary(line.at), Some(line));
+        engine.update();
+        assert_eq!(engine.voice().pending(), 0);
+        assert_eq!(engine.voice().failed(), 0);
+    }
+
+    #[test]
+    fn engine_voice_prefix_is_dynamic_and_cached() {
+        let (mut engine, log) = engine_with_test_tts();
+        engine.set_voice_prefix("Río Plate");
+        assert!(engine.speak_text("buen pase"));
+        engine.clear_voice_prefix();
+        assert!(engine.speak_text("buen pase"));
+        for _ in 0..8 {
+            engine.update();
+        }
+        assert_eq!(engine.voice().played(), 2);
+        // La frase se sintetizó una sola vez; el prefijo, una.
+        let log = log.borrow();
+        assert_eq!(log.iter().filter(|text| *text == "buen pase").count(), 1);
+        assert_eq!(log.iter().filter(|text| *text == "Río Plate").count(), 1);
+        assert_eq!(log.len(), 2);
+    }
+
+    #[test]
+    fn engine_voice_bus_volume_and_mute() {
+        let mut engine = AudioEngine::silent();
+        assert_eq!(engine.bus_volume(AudioBus::Voice), 1.0);
+        engine.set_bus_volume(AudioBus::Voice, 0.4);
+        assert_eq!(engine.bus_volume(AudioBus::Voice), 0.4);
+        engine.set_bus_muted(AudioBus::Voice, true);
+        assert!(engine.bus_muted(AudioBus::Voice));
     }
 }

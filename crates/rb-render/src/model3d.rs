@@ -400,7 +400,14 @@ fn icosahedron_directions() -> [Vec3; 12] {
 /// cada triángulo según su cercanía a las 12 direcciones del icosaedro, sin
 /// vértices duplicados.
 pub fn ball_mesh(radius: f32) -> Mesh3 {
-    let mut mesh = Mesh3::sphere(radius.max(0.01), 8, 12, Color::WHITE);
+    ball_mesh_lod(radius, 8, 12)
+}
+
+/// Balón con resolución elegible: `rings` y `segments` controlan cuántos
+/// triángulos tiene la esfera. De cerca se suben para que no se vea facetado;
+/// de lejos se bajan para no gastar en un balón de pocos píxeles.
+pub fn ball_mesh_lod(radius: f32, rings: usize, segments: usize) -> Mesh3 {
+    let mut mesh = Mesh3::sphere(radius.max(0.01), rings.max(3), segments.max(4), Color::WHITE);
     let panels = icosahedron_directions();
     for (index, triangle) in mesh.triangles.iter().enumerate() {
         let centroid = triangle

@@ -1104,7 +1104,43 @@ pub fn replay_camera(ball: Vec2, scorer: Option<Vec2>, progress: f32) -> Camera 
     };
     // Cada ángulo gira el encuadre alrededor de la mirada al centro.
     let swing = [0.55, -0.35, 0.95][replay_angle_index(p)] + 0.08 * (p * 6.0).sin();
-    framing_camera(focus, swing, 16.0 - 7.0 * p, 5.5 - 2.0 * p, 38.0)
+    // Se cierra hacia el gol: el último ángulo es un plano cercano del autor.
+    framing_camera(focus, swing, 13.5 - 5.5 * p, 4.6 - 1.5 * p, 38.0)
+}
+
+/// Cámara de repetición que además encuadra el tamaño del grupo.
+///
+/// `spread` es el radio (metros) que ocupa la jugada alrededor del foco: con
+/// una jugada desparramada la cámara se aleja lo justo para que los jugadores
+/// entren en el cuadro horizontal 16:9, y con una jugada compacta se queda en
+/// el plano cerrado de [`replay_camera`]. Nunca se acerca más que la base.
+pub fn replay_camera_framed(
+    ball: Vec2,
+    scorer: Option<Vec2>,
+    progress: f32,
+    spread: f32,
+) -> Camera {
+    let base = replay_camera(ball, scorer, progress);
+    let spread = if spread.is_finite() {
+        spread.clamp(2.0, 60.0)
+    } else {
+        8.0
+    };
+    let tan_v = (base.fov_y * 0.5).tan().max(0.05);
+    let tan_h = tan_v * (16.0 / 9.0);
+    // Un 10% de margen para que nadie quede pegado al borde.
+    let needed = spread / tan_h * 1.10;
+    let current = (base.eye - base.target).length().max(0.1);
+    if needed <= current {
+        return base;
+    }
+    let direction = (base.eye - base.target) * (1.0 / current);
+    Camera {
+        eye: base.target + direction * needed,
+        target: base.target,
+        fov_y: base.fov_y,
+        near: base.near,
+    }
 }
 
 /// Datos del cartel de repetición.
@@ -1205,9 +1241,12 @@ pub fn draw_replay_badge(fb: &mut Framebuffer, badge: &ReplayBadge, time: f32) {
 pub fn celebration_camera(scorer: Vec2, time: f32) -> Camera {
     let time = non_negative(time);
     let swing = 0.35 + 0.55 * (time * 0.55).sin();
-    let radius = 13.0 - 2.0 * smooth(time / 3.0);
-    let height = 4.2 + 0.8 * (time * 0.7).sin();
-    framing_camera(scorer, swing, radius, height, 42.0)
+    // Plano medio del grupo que festeja: afuera del círculo de jugadores, a
+    // altura de transmisión, para que nadie quede cortado por el borde ni por
+    // la banda inferior del cartel de gol.
+    let radius = 15.0 - 2.0 * smooth(time / 3.0);
+    let height = 6.0 - 0.8 * smooth(time / 3.0);
+    framing_camera(scorer, swing, radius, height, 38.0)
 }
 
 /// Dibuja el cartel del festejo: banda inferior con "¡GOL!", equipo, goleador
@@ -2076,6 +2115,32 @@ mod tests {
                     assert!(camera.project(focus, (320, 180)).is_some());
                 }
             }
+        }
+    }
+
+    #[test]
+    fn replay_camera_framed_pulls_back_for_a_spread_group() {
+        let ball = Vec2::new(52.5, 34.0);
+        let distance = |camera: &Camera| (camera.eye - camera.target).length();
+        let base = replay_camera(ball, None, 0.5);
+        // Un grupo chico no aleja la cámara; uno desparramado sí.
+        let tight = replay_camera_framed(ball, None, 0.5, 4.0);
+        let wide = replay_camera_framed(ball, None, 0.5, 25.0);
+        assert!(distance(&tight) <= distance(&base) + 1e-3);
+        assert!(distance(&wide) > distance(&base) + 1.0);
+        // Determinista, con el mismo foco y sin valores raros.
+        assert_eq!(wide, replay_camera_framed(ball, None, 0.5, 25.0));
+        assert_eq!(wide.target, base.target);
+        for spread in [f32::NAN, -5.0, 0.0, 1.0e9] {
+            let camera = replay_camera_framed(ball, Some(Vec2::new(30.0, 20.0)), 0.3, spread);
+            assert!(
+                camera.eye.x.is_finite()
+                    && camera.eye.y.is_finite()
+                    && camera.eye.z.is_finite(),
+                "spread {spread}: ojo {:?}",
+                camera.eye
+            );
+            assert!(camera.project_point(camera.target, (320, 180)).is_some());
         }
     }
 

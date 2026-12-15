@@ -1,0 +1,4 @@
+# Binario y modelos descargados: pesan decenas de MB y tienen licencia propia.
+# Se regeneran con `python download_tts.py` (ver README.md).
+/piper/
+/models/*.onnx

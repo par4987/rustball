@@ -4,6 +4,8 @@
 //! maestro y el mute, y entrega buffers PCM 16-bit listos para el backend.
 //! No conoce el dispositivo: es puro estado + procesamiento de muestras.
 
+use std::collections::VecDeque;
+
 use crate::stadium::{Chant, Scoreline, StandVoice};
 use crate::synth::{
     render_ambience_loop, render_chant_loop, render_crowd_loop_for, render_menu_music_track,
@@ -36,6 +38,14 @@ const CROWD_DUCK_DEPTH: f32 = 0.60;
 const AMBIENCE_DUCK_DEPTH: f32 = 0.30;
 /// Cuánto baja el canto con la tensión máxima: la tribuna tensa canta menos.
 const CHANT_TENSION_DEPTH: f32 = 0.35;
+/// Cuánto agacha el ambiente (tribuna, canto, música, clima) mientras habla la voz.
+const VOICE_AMBIENCE_DUCK_DEPTH: f32 = 0.55;
+/// Cuánto se agacha la voz bajo los efectos de juego para no taparlos.
+const VOICE_FX_DUCK_DEPTH: f32 = 0.35;
+/// Segundos que tarda la voz en entrar o salir (evita clicks).
+const VOICE_RAMP_SECONDS: f32 = 0.02;
+/// Segundos que tarda el ducking del ambiente por la voz.
+const VOICE_DUCK_RAMP_SECONDS: f32 = 0.15;
 /// Techo de la mezcla: deja margen para no tocar el fondo de escala.
 const MASTER_LIMIT: f32 = 0.995;
 /// Punto a partir del cual el limitador satura suavemente.
@@ -45,6 +55,65 @@ const LIMIT_KNEE: f32 = 0.7;
 struct Voice {
     samples: Vec<f32>,
     position: usize,
+}
+
+/// Voz del relato: clips PCM que suenan de a uno, con rampa y ducking.
+///
+/// La prioridad de los pedidos la resuelve [`VoiceEngine`](crate::VoiceEngine)
+/// antes de encolarlos acá; el mezclador solo reproduce en orden.
+#[derive(Default)]
+struct Speech {
+    /// Clip sonando ahora (vacío = sin voz).
+    samples: Vec<f32>,
+    position: usize,
+    /// Clips esperando turno.
+    pending: VecDeque<Vec<f32>>,
+    /// Rampa de entrada/salida de la voz.
+    gain: f32,
+    /// Rampa del ducking que la voz hace sobre el ambiente.
+    duck: f32,
+}
+
+impl Speech {
+    /// ¿Hay un clip sonando?
+    fn is_playing(&self) -> bool {
+        self.position < self.samples.len()
+    }
+
+    /// ¿Hay voz sonando o esperando?
+    fn has_work(&self) -> bool {
+        self.is_playing() || !self.pending.is_empty()
+    }
+
+    /// Encola un clip (si no hay nada sonando, arranca ya).
+    fn push(&mut self, samples: Vec<f32>) {
+        if samples.is_empty() {
+            return;
+        }
+        if self.samples.is_empty() {
+            self.samples = samples;
+            self.position = 0;
+        } else {
+            self.pending.push_back(samples);
+        }
+    }
+
+    /// Si el clip actual terminó, arranca el siguiente.
+    fn advance(&mut self) {
+        if self.position < self.samples.len() {
+            return;
+        }
+        match self.pending.pop_front() {
+            Some(next) => {
+                self.samples = next;
+                self.position = 0;
+            }
+            None => {
+                self.samples.clear();
+                self.position = 0;
+            }
+        }
+    }
 }
 
 /// Ambiente de tribuna por capas: una capa por humor, crossfadeadas.
@@ -203,6 +272,8 @@ pub struct Mixer {
     stand_voice: StandVoice,
     /// Pista de música de menú pedida.
     menu_track: MenuTrack,
+    /// Voz del relato.
+    speech: Speech,
     /// Volumen por bus (el maestro vive en `volume`).
     bus_volumes: [f32; AudioBus::COUNT],
     /// Mute por bus (el maestro vive en `muted`).
@@ -234,6 +305,7 @@ impl Mixer {
             auto_chant: false,
             stand_voice: StandVoice::Home,
             menu_track: MenuTrack::Main,
+            speech: Speech::default(),
             bus_volumes: [1.0; AudioBus::COUNT],
             bus_muted: [false; AudioBus::COUNT],
             scoreline: Scoreline::DRAW,
@@ -314,6 +386,19 @@ impl Mixer {
             samples: render_sound(sound, self.sample_rate),
             position: 0,
         });
+    }
+
+    /// Encola un clip de voz (PCM mono en `[-1, 1]` a la frecuencia del motor).
+    ///
+    /// Los clips se reproducen de a uno, en orden de llegada: la prioridad la
+    /// resuelve la capa de voz antes de encolarlos.
+    pub fn play_speech(&mut self, samples: Vec<f32>) {
+        self.speech.push(samples);
+    }
+
+    /// ¿Hay voz sonando o esperando turno?
+    pub fn speech_pending(&self) -> bool {
+        self.speech.has_work()
     }
 
     /// Arranca (o retoma) el ambiente de tribuna en loop.
@@ -548,6 +633,8 @@ impl Mixer {
     /// ¿Queda algo sonando o por sonar?
     pub fn is_active(&self) -> bool {
         !self.voices.is_empty()
+            || self.speech.has_work()
+            || self.speech.gain > 0.0
             || self
                 .crowd
                 .as_ref()
@@ -590,6 +677,8 @@ impl Mixer {
         let tension_step = 1.0 / (sr * TENSION_RAMP_SECONDS).max(1.0);
         let duck_attack = 1.0 / (sr * DUCK_ATTACK_SECONDS).max(1.0);
         let duck_release = 1.0 / (sr * DUCK_RELEASE_SECONDS).max(1.0);
+        let voice_ramp = 1.0 / (sr * VOICE_RAMP_SECONDS).max(1.0);
+        let voice_duck_ramp = 1.0 / (sr * VOICE_DUCK_RAMP_SECONDS).max(1.0);
 
         // El marcador sesga la intensidad de la tribuna (más agitada si el
         // local pierde) y el humor del canto.
@@ -609,6 +698,7 @@ impl Mixer {
         let chant_gain = self.bus_gain(AudioBus::Chant);
         let music_gain = self.bus_gain(AudioBus::Music);
         let ambience_gain = self.bus_gain(AudioBus::Ambience);
+        let voice_gain = self.bus_gain(AudioBus::Voice);
         // Si la rotación automática cambia el canto, se refleja al terminar.
         let mut rotated_chant = None;
 
@@ -628,6 +718,31 @@ impl Mixer {
             ramp_toward(&mut self.duck, duck_target, duck_step);
             let duck_crowd = 1.0 - CROWD_DUCK_DEPTH * self.duck;
             let duck_ambience = 1.0 - AMBIENCE_DUCK_DEPTH * self.duck;
+
+            // Voz del relato: un clip por vez, con rampa y ducking cruzado.
+            // La voz agacha el ambiente para ser inteligible, pero se agacha
+            // bajo los efectos de juego para no taparlos.
+            self.speech.advance();
+            let speech_playing = self.speech.is_playing();
+            ramp_toward(
+                &mut self.speech.gain,
+                if speech_playing { 1.0 } else { 0.0 },
+                voice_ramp,
+            );
+            ramp_toward(
+                &mut self.speech.duck,
+                if speech_playing { 1.0 } else { 0.0 },
+                voice_duck_ramp,
+            );
+            let voice_ambience_duck = 1.0 - VOICE_AMBIENCE_DUCK_DEPTH * self.speech.duck;
+            let voice_fx_duck = 1.0 - VOICE_FX_DUCK_DEPTH * self.duck;
+            if speech_playing {
+                acc += self.speech.samples[self.speech.position]
+                    * self.speech.gain
+                    * voice_gain
+                    * voice_fx_duck;
+                self.speech.position += 1;
+            }
 
             // One-shots: avanzan siempre, incluso en mute, para que terminen.
             let mut i = 0;
@@ -653,7 +768,7 @@ impl Mixer {
                     for (samples, level) in crowd.loops.iter().zip(crowd.levels.iter()) {
                         layer += samples[crowd.position] * level;
                     }
-                    acc += layer * crowd.gain * duck_crowd * crowd_gain;
+                    acc += layer * crowd.gain * duck_crowd * voice_ambience_duck * crowd_gain;
                 }
                 crowd.position = (crowd.position + 1) % crowd.loops[0].len();
             }
@@ -667,6 +782,7 @@ impl Mixer {
                         * chant.gain
                         * tension_gain
                         * duck_crowd
+                        * voice_ambience_duck
                         * chant_gain;
                 }
                 chant.position += 1;
@@ -695,7 +811,11 @@ impl Mixer {
             if let Some(music) = &mut self.music {
                 ramp_toward(&mut music.gain, music.target, music_ramp);
                 if music.gain > 0.0 {
-                    acc += music.samples[music.position] * music.gain * duck_crowd * music_gain;
+                    acc += music.samples[music.position]
+                        * music.gain
+                        * duck_crowd
+                        * voice_ambience_duck
+                        * music_gain;
                 }
                 music.position += 1;
                 if music.position >= music.samples.len() {
@@ -715,6 +835,7 @@ impl Mixer {
                     acc += ambience.samples[ambience.position]
                         * ambience.gain
                         * duck_ambience
+                        * voice_ambience_duck
                         * ambience_gain;
                 }
                 ambience.position = (ambience.position + 1) % ambience.samples.len();
@@ -816,6 +937,18 @@ impl Mixer {
     #[cfg(test)]
     fn playing_menu_track(&self) -> Option<MenuTrack> {
         self.music.as_ref().map(|music| music.track)
+    }
+
+    /// Ducking actual de la voz sobre el ambiente (para tests).
+    #[cfg(test)]
+    fn speech_duck(&self) -> f32 {
+        self.speech.duck
+    }
+
+    /// Posición dentro del clip de voz (para tests).
+    #[cfg(test)]
+    fn speech_position(&self) -> usize {
+        self.speech.position
     }
 }
 
@@ -1324,5 +1457,108 @@ mod tests {
         setup(&mut a);
         setup(&mut b);
         assert_eq!(mix(&mut a, 4_096), mix(&mut b, 4_096));
+    }
+
+    #[test]
+    fn speech_clips_play_in_order_and_release() {
+        let mut mixer = Mixer::new(8_000);
+        mixer.play_speech(vec![0.5; 512]);
+        mixer.play_speech(vec![-0.25; 512]);
+        assert!(mixer.speech_pending());
+        let first = mix(&mut mixer, 512);
+        assert!(first.iter().any(|sample| *sample > 0));
+        // El segundo clip entra justo al terminar el primero.
+        let second = mix(&mut mixer, 512);
+        assert!(second.iter().any(|sample| *sample < 0));
+        let _ = mix(&mut mixer, 1_024);
+        assert!(!mixer.speech_pending());
+        assert_eq!(mixer.speech_position(), 0);
+        // Un clip vacío no encola nada.
+        mixer.play_speech(Vec::new());
+        assert!(!mixer.speech_pending());
+    }
+
+    #[test]
+    fn voice_bus_volume_and_mute_scale_speech() {
+        let energy = |volume: f32, muted: bool| {
+            let mut mixer = Mixer::new(8_000);
+            mixer.set_bus_volume(AudioBus::Voice, volume);
+            mixer.set_bus_muted(AudioBus::Voice, muted);
+            mixer.play_speech(vec![0.5; 2_000]);
+            let out = mix(&mut mixer, 2_000);
+            out.iter().map(|sample| (*sample as i64).abs()).sum::<i64>()
+        };
+        let full = energy(1.0, false);
+        let half = energy(0.5, false);
+        let muted = energy(1.0, true);
+        assert!(full > 0, "la voz quedó muda al máximo");
+        assert!(half > 0 && half < full, "bajar el bus no bajó la energía");
+        assert_eq!(muted, 0, "el bus muteado no silenció la voz");
+    }
+
+    #[test]
+    fn speech_ducks_the_ambience() {
+        let sr = 8_000;
+        let crowd = |with_speech: bool| {
+            let mut mixer = Mixer::new(sr);
+            mixer.start_crowd();
+            mixer.set_crowd_intensity(1.0);
+            let _ = mix(&mut mixer, 4_000); // deja entrar la tribuna
+            if with_speech {
+                // Bus de voz muteado: solo importa el ducking, no su audio.
+                mixer.set_bus_muted(AudioBus::Voice, true);
+                mixer.play_speech(vec![0.5; sr as usize]);
+            }
+            let level = rms(&mix(&mut mixer, 4_000));
+            (level, mixer.speech_duck())
+        };
+        let (without, duck_without) = crowd(false);
+        let (with, duck_with) = crowd(true);
+        assert!(without > 0.0, "la tribuna quedó muda");
+        assert_eq!(duck_without, 0.0);
+        assert!(duck_with > 0.9, "el ducking no llegó a su objetivo");
+        assert!(
+            with < without * 0.8,
+            "la voz no agachó la tribuna: {with} vs {without}"
+        );
+    }
+
+    #[test]
+    fn game_effects_duck_the_voice() {
+        let sr = 8_000;
+        let voice = |with_effect: bool| {
+            let mut mixer = Mixer::new(sr);
+            // El efecto se mutea: solo importa su ducking sobre la voz.
+            mixer.set_bus_muted(AudioBus::Effects, true);
+            mixer.play_speech(vec![0.5; sr as usize]);
+            if with_effect {
+                mixer.play(Sound::Whistle);
+            }
+            rms(&mix(&mut mixer, 2_000))
+        };
+        let without = voice(false);
+        let with = voice(true);
+        assert!(without > 0.0);
+        assert!(
+            with < without * 0.9,
+            "el efecto no agachó la voz: {with} vs {without}"
+        );
+    }
+
+    #[test]
+    fn mixing_with_voice_is_deterministic() {
+        let setup = |mixer: &mut Mixer| {
+            mixer.start_crowd();
+            mixer.play_speech(vec![0.4; 1_000]);
+            mixer.play_speech(vec![-0.2; 700]);
+            mixer.play(Sound::Goal);
+        };
+        let mut a = Mixer::new(8_000);
+        let mut b = Mixer::new(8_000);
+        setup(&mut a);
+        setup(&mut b);
+        for _ in 0..4 {
+            assert_eq!(mix(&mut a, 512), mix(&mut b, 512));
+        }
     }
 }

@@ -111,6 +111,36 @@ pub fn surface_for_weather(weather: Weather) -> crate::fx::SurfaceStyle {
     crate::fx::SurfaceStyle::wet(weather_wetness(weather))
 }
 
+impl crate::raster3d::Lighting {
+    /// Luz del estadio según el clima.
+    ///
+    /// Con lluvia la luz se enfría y se aplana (menos direccional, más
+    /// ambiente) y la niebla entra antes; con nieve el ambiente sube y la luz
+    /// queda gris. En seco se usa la luz nocturna de estadio por defecto.
+    pub fn for_weather(weather: Weather) -> Self {
+        let base = Self::default();
+        match weather {
+            Weather::Clear => base,
+            Weather::Rain => Self {
+                ambient: 0.46,
+                diffuse: 0.58,
+                fog_color: Color::rgb(38, 52, 70),
+                fog_start: 58.0,
+                fog_end: 225.0,
+                ..base
+            },
+            Weather::Snow => Self {
+                ambient: 0.58,
+                diffuse: 0.50,
+                fog_color: Color::rgb(66, 74, 88),
+                fog_start: 45.0,
+                fog_end: 200.0,
+                ..base
+            },
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Determinismo
 // ---------------------------------------------------------------------------
