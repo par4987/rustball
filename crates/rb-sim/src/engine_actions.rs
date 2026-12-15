@@ -365,6 +365,7 @@ impl MatchEngine {
             None => (box_center, None),
         };
         let distance = pos.distance(target);
+        self.start_cross_flight(team, owner.player, target);
         self.kick_ball(
             owner,
             target,
@@ -375,6 +376,7 @@ impl MatchEngine {
         );
         self.ball.spin = if pos.y < target.y { 2.0 } else { -2.0 };
         self.stats.low_crosses[team] += 1;
+        self.stats.crosses[team] += 1;
     }
 
     /// Centro anticipado: se juega antes de la línea de fondo, al espacio que
@@ -418,9 +420,11 @@ impl MatchEngine {
         };
         let distance = pos.distance(target);
         let apex = (2.8 + distance * 0.07).clamp(3.2, 5.6);
+        self.start_cross_flight(team, owner.player, target);
         self.arc_kick(owner, target, apex, true, receiver);
         self.ball.spin = if pos.y < target.y { 4.5 } else { -4.5 };
         self.stats.early_crosses[team] += 1;
+        self.stats.crosses[team] += 1;
     }
 
     // -----------------------------------------------------------------
@@ -1100,7 +1104,7 @@ impl MatchEngine {
         let in_middle = (pos.x - geometry::CENTER.x) * dir > -10.0;
 
         // Pared: presionado y con un compañero adelantado.
-        if pressure < 5.0 && self.rng.chance(0.35 * dt) && self.one_two_pass(owner, Vec2::ZERO) {
+        if pressure < 5.0 && self.rng.chance(0.55 * dt) && self.one_two_pass(owner, Vec2::ZERO) {
             return true;
         }
         // Centro anticipado desde la banda, antes de la línea de fondo.

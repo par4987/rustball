@@ -25,13 +25,13 @@ pub const LEG_LENGTH: f32 = 0.93;
 /// es angosta y los hombros anchos: la silueta en V se apoya en estos valores
 /// además de en la malla.
 const HIP_HALF_WIDTH: f32 = 0.098;
-const SHOULDER_HALF_WIDTH: f32 = 0.22;
+const SHOULDER_HALF_WIDTH: f32 = 0.19;
 /// Altura del centro del pecho sobre la cadera.
 const TORSO_HEIGHT: f32 = 0.33;
 /// Elevación de los hombros sobre el centro del pecho.
 const SHOULDER_RISE: f32 = 0.15;
 /// Altura del centro de la cabeza sobre el pecho.
-const HEAD_HEIGHT: f32 = 0.33;
+const HEAD_HEIGHT: f32 = 0.345;
 
 const SPEED_RATE: f32 = 12.0;
 const ACCEL_RATE: f32 = 9.0;
@@ -329,7 +329,9 @@ fn leg_chain(hip: Vec3, foot: Vec3) -> Vec3 {
     let delta = foot - hip;
     let distance = delta.length().min(LEG_LENGTH * 0.999);
     let half = LEG_LENGTH * 0.5;
-    let bend = (half * half - (distance * 0.5) * (distance * 0.5)).max(0.0).sqrt();
+    let bend = (half * half - (distance * 0.5) * (distance * 0.5))
+        .max(0.0)
+        .sqrt();
     let axis = Vec3::new(delta.x, 0.0, delta.z).normalized_or(Vec3::new(0.0, 0.0, -1.0));
     // Perpendicular en el plano x-z, elegida hacia adelante (+x): la rodilla
     // siempre se dobla para adelante, nunca para atrás.
@@ -405,11 +407,15 @@ pub fn leg_targets(gait: &GaitInput) -> [LegTarget; 2] {
         leg.stride = (along / (excursion * 0.5).max(0.05)).clamp(-1.0, 1.0);
         // A velocidad casi nula los pies vuelven al apoyo neutro en vez de
         // quedar congelados a mitad de zancada.
-        leg.foot = mix3(
-            Vec3::new(0.0, side * HIP_HALF_WIDTH, 0.0),
-            leg.foot,
-            weight,
-        );
+        leg.foot = mix3(Vec3::new(0.0, side * HIP_HALF_WIDTH, 0.0), leg.foot, weight);
+        // Postura de espera: la base no es perfectamente simétrica. Un pie
+        // queda algo adelantado y la base un poco más abierta que la cadera,
+        // como un jugador esperando el balón, no un maniquí.
+        let rest = 1.0 - weight;
+        if rest > 0.0 {
+            leg.foot.x += (if index == 0 { -0.006 } else { 0.014 }) * rest;
+            leg.foot.y += side * 0.022 * rest;
+        }
         leg.contact = lerp(1.0, leg.contact, weight);
     }
     out
@@ -456,7 +462,7 @@ fn locomotion_rig(pose: SimPose, gait: &GaitInput) -> PlayerRig {
     let receive = (gait.close_control.clamp(0.0, 1.0)
         * (1.0 - smoothstep(3.0, 7.0, gait.speed))
         * (1.0 - smoothstep(1.2, 2.6, ball_distance)))
-        .clamp(0.0, 1.0);
+    .clamp(0.0, 1.0);
     if receive > 0.0 {
         let ball_ground = Vec3::new(gait.ball.x, gait.ball.y, 0.0);
         let nearest = if (feet[0] - ball_ground).length() <= (feet[1] - ball_ground).length() {
@@ -518,18 +524,11 @@ fn locomotion_rig(pose: SimPose, gait: &GaitInput) -> PlayerRig {
     let sway = (contact[1] - contact[0]) * 0.03 * weight + idle_shift;
     // Adelante al acelerar/correr, atrás al frenar: el centro de masa se corre
     // sobre el pie de apoyo y el cuerpo entero (no solo el pecho) acompaña.
-    let lean_forward = (0.025
-        + 0.130 * speed_fraction
-        + 0.014 * gait.accel
-        + 0.09 * start
+    let lean_forward = (0.025 + 0.130 * speed_fraction + 0.014 * gait.accel + 0.09 * start
         - 0.12 * stop
         - 0.03 * receive)
         .clamp(-0.18, 0.26);
-    let pelvis = Vec3::new(
-        lean_forward * 0.45 + 0.01,
-        sway,
-        hip_z,
-    );
+    let pelvis = Vec3::new(lean_forward * 0.45 + 0.01, sway, hip_z);
     let tilt = (-gait.lateral * (0.05 + 0.06 * speed_fraction) - turn * gait.lateral * 0.07
         + sway * 0.6)
         .clamp(-0.17, 0.17);
@@ -569,19 +568,29 @@ fn locomotion_rig(pose: SimPose, gait: &GaitInput) -> PlayerRig {
     };
 
     // Brazos en contrafase con la pierna del mismo lado: el codo se flexiona al
-    // correr y la mano va del pecho (brazo adelante) a detrás de la cadera.
+    // correr y la mano va del pecho (brazo adelante) a detrás de la cadera. En
+    // reposo el brazo cuelga con el codo apenas flexionado y la mano cerca del
+    // muslo, no como una vara rígida.
     for index in 0..2 {
         let side = side_sign(index);
         let stride = legs[index].stride * (0.30 + 0.70 * weight);
         let swing = (-stride).clamp(-1.2, 1.2);
         let run = speed_fraction;
+        let rest = 1.0 - weight;
         let elbow = rig.shoulders[index]
-            + Vec3::new(swing * 0.05 * run, side * 0.02, -0.29 + 0.02 * run);
+            + Vec3::new(
+                -0.012 + swing * 0.09 * run + side * 0.006 * rest,
+                side * 0.016,
+                -0.285 + 0.015 * run,
+            );
+        // La flexión del codo crece con la velocidad: quieto el antebrazo cae
+        // casi vertical; corriendo va de adelante (mano al pecho) a atrás.
+        let bend = 0.18 + 0.72 * run;
         let hand = elbow
             + Vec3::new(
-                0.03 + swing * (0.10 + 0.16 * run),
-                side * 0.012,
-                -0.08 + run * (0.20 + 0.12 * swing),
+                0.035 + bend * (0.10 + 0.10 * swing) + swing * 0.08 * run + side * 0.010 * rest,
+                side * 0.008,
+                -0.265 + bend * (0.13 + 0.06 * swing),
             );
         rig.hands[index] = hand;
         rig.elbows[index] = elbow;
@@ -647,8 +656,7 @@ fn action_rig(base: PlayerRig, pose: SimPose, gait: &GaitInput) -> PlayerRig {
             rig.head = rig.head + Vec3::new(-0.08 * extension + 0.03, 0.03 * extension, 0.0);
             // Brazos de equilibrio: el opuesto al remate va adelante y arriba y
             // el del remate abre atrás.
-            rig.hands[0] =
-                rig.chest + Vec3::new(0.20 * extension, -0.26, 0.02 + 0.10 * extension);
+            rig.hands[0] = rig.chest + Vec3::new(0.20 * extension, -0.26, 0.02 + 0.10 * extension);
             rig.hands[1] = rig.chest + Vec3::new(-0.22 * extension, 0.24, -0.08 * extension);
             for index in 0..2 {
                 rig.elbows[index] = rig.shoulders[index]
@@ -673,10 +681,10 @@ fn action_rig(base: PlayerRig, pose: SimPose, gait: &GaitInput) -> PlayerRig {
                     0.20 + 0.30 * intensity + 0.05 * side,
                 );
                 rig.contact[index] = 0.0;
-                rig.hands[index] = rig.shoulders[index]
-                    + Vec3::new(0.0, side * 0.12, 0.30 + 0.18 * intensity);
-                rig.elbows[index] = rig.shoulders[index]
-                    + Vec3::new(-0.03, side * 0.18, 0.12 + 0.10 * intensity);
+                rig.hands[index] =
+                    rig.shoulders[index] + Vec3::new(0.0, side * 0.12, 0.30 + 0.18 * intensity);
+                rig.elbows[index] =
+                    rig.shoulders[index] + Vec3::new(-0.03, side * 0.18, 0.12 + 0.10 * intensity);
             }
             rig.lift = jump;
         }
@@ -806,8 +814,7 @@ impl RigAnimator {
             let previous = state.speed;
             state.speed += (speed_target - state.speed) * smoothing(SPEED_RATE, dt);
             let raw_accel = (state.speed - previous) / dt;
-            state.accel +=
-                (raw_accel.clamp(-25.0, 25.0) - state.accel) * smoothing(ACCEL_RATE, dt);
+            state.accel += (raw_accel.clamp(-25.0, 25.0) - state.accel) * smoothing(ACCEL_RATE, dt);
             state.lateral +=
                 (context.lateral.clamp(-1.0, 1.0) - state.lateral) * smoothing(LATERAL_RATE, dt);
         } else if !state.initialized {
@@ -832,8 +839,7 @@ impl RigAnimator {
         } else {
             ACTION_RELEASE
         };
-        state.action_weight +=
-            (action_target - state.action_weight) * smoothing(rate, dt);
+        state.action_weight += (action_target - state.action_weight) * smoothing(rate, dt);
         // Al terminar la acción se sigue dibujando la última unos cuadros más.
         let rig_pose = if state.action_weight > 0.02 && !action_pose {
             state.last_action
@@ -1200,7 +1206,11 @@ mod tests {
         for _ in 0..40 {
             last = animator.sample(3, SimPose::Kick, kick, dt);
         }
-        assert!(last.feet[1].x > 0.5, "el remate no llegó: {}", last.feet[1].x);
+        assert!(
+            last.feet[1].x > 0.5,
+            "el remate no llegó: {}",
+            last.feet[1].x
+        );
         // Después de la acción vuelve a la marcha.
         let run = PoseContext {
             speed: 5.0,
@@ -1283,13 +1293,7 @@ mod tests {
             ..GaitInput::default()
         };
         let ball = rb_core::math::Vec2::new(0.35, 0.1);
-        let normal = rig_for(
-            SimPose::Run,
-            &GaitInput {
-                ball,
-                ..base
-            },
-        );
+        let normal = rig_for(SimPose::Run, &GaitInput { ball, ..base });
         let receiving = rig_for(
             SimPose::Run,
             &GaitInput {

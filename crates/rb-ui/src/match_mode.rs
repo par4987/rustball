@@ -9,6 +9,9 @@ use rb_comp::MatchResult;
 use rb_core::rng::Rng;
 use rb_data::{CompetitionRules, TeamId, World};
 
+use crate::gameplan::GamePlanBook;
+use crate::prematch::apply_match_plans;
+
 /// Resultado de un partido con metadatos para la UI.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MatchReport {
@@ -91,6 +94,38 @@ pub fn simulate_match(
     rules: &CompetitionRules,
     seed: u64,
 ) -> MatchReport {
+    let engine = match_engine(world, home, away, rules, seed);
+    report_from_engine(engine, world, home, away, seed)
+}
+
+/// Como [`simulate_match`], pero aplica antes los planes tácticos guardados:
+/// el plan del equipo humano y el plan generado para la IA rival (ver
+/// [`apply_match_plans`]). `human_teams` son los equipos que maneja el jugador.
+pub fn simulate_match_with_plans(
+    world: &World,
+    home: TeamId,
+    away: TeamId,
+    rules: &CompetitionRules,
+    seed: u64,
+    plans: &GamePlanBook,
+    human_teams: &[TeamId],
+) -> MatchReport {
+    let mut engine = match_engine(world, home, away, rules, seed);
+    // Simulación sin ventana: el reloj corre acelerado para que el motor
+    // termine el partido dentro del tope de pasos.
+    engine.set_time_scale(120.0);
+    apply_match_plans(&mut engine, world, plans, human_teams);
+    report_from_engine(engine, world, home, away, seed)
+}
+
+/// Motor listo para jugar un partido entre dos equipos del mundo.
+fn match_engine(
+    world: &World,
+    home: TeamId,
+    away: TeamId,
+    rules: &CompetitionRules,
+    seed: u64,
+) -> rb_sim::MatchEngine {
     let config = rb_sim::MatchConfig {
         home,
         away,
@@ -98,7 +133,17 @@ pub fn simulate_match(
         physics: world.physics,
         seed,
     };
-    let mut engine = rb_sim::MatchEngine::new(world, config);
+    rb_sim::MatchEngine::new(world, config)
+}
+
+/// Corre el motor hasta el final (o hasta el tope de pasos) y arma el reporte.
+fn report_from_engine(
+    mut engine: rb_sim::MatchEngine,
+    world: &World,
+    home: TeamId,
+    away: TeamId,
+    seed: u64,
+) -> MatchReport {
     let mut steps = 0;
     while !engine.finished() && steps < MAX_STEPS {
         engine.step(STEP_DT);
@@ -209,6 +254,39 @@ mod tests {
         assert_eq!(a, b);
         // Otro seed puede dar otro resultado, pero nunca panickea.
         let _ = simulate_match(&world, teams[0], teams[1], &rules, 43);
+    }
+
+    #[test]
+    fn simulation_with_saved_plans_is_deterministic() {
+        let world = World::sample();
+        let teams: Vec<TeamId> = world.teams.keys().take(2).copied().collect();
+        let rules = CompetitionRules::standard();
+        let mut book = GamePlanBook::new();
+        book.set_plan(
+            teams[0],
+            rb_sim::TacticalPreset::HighPress.instructions(),
+            rb_sim::TeamOrders::new(),
+        );
+        let a = simulate_match_with_plans(
+            &world,
+            teams[0],
+            teams[1],
+            &rules,
+            7,
+            &book,
+            &[teams[0]],
+        );
+        let b = simulate_match_with_plans(
+            &world,
+            teams[0],
+            teams[1],
+            &rules,
+            7,
+            &book,
+            &[teams[0]],
+        );
+        assert_eq!(a, b);
+        assert!(a.from_sim, "el motor detallado termina el partido");
     }
 
     #[test]

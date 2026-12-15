@@ -18,6 +18,7 @@ pub mod lineup;
 pub mod match_mode;
 pub mod multiplayer;
 pub mod picker;
+pub mod prematch;
 pub mod save;
 pub mod screen;
 pub mod setpiece;
@@ -78,6 +79,10 @@ pub use picker::{
 };
 pub use save::{
     delete_save, list_saves, load_world, save_world, saves_dir, SaveSlot, DEFAULT_SAVE_DIR,
+};
+pub use prematch::{
+    apply_match_plans, apply_plan, assign_rival_plan, estimate_pressure, plan_for,
+    pressure_label, preview_lines, rival_plan, PlanSource, TacticalBrief,
 };
 pub use screen::{
     Action, AppState, Command, MenuItem, Message, Mode, Outcome, PickTarget, Prompt, PromptTarget,

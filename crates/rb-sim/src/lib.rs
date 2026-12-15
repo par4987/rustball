@@ -7,6 +7,7 @@
 
 pub mod ai;
 pub mod ball;
+pub mod coach;
 pub mod engine;
 pub mod events;
 pub mod geometry;
@@ -18,6 +19,7 @@ pub mod tactics;
 pub mod training;
 
 pub use ball::*;
+pub use coach::*;
 pub use engine::*;
 pub use events::*;
 pub use input::*;

@@ -63,7 +63,8 @@ use crate::contracts::{
     availability_penalty, player_wage, renewal_wage, Contract, ContractBook, Injury, SquadStatus,
     CONTRACT_MAX_YEARS, DEFAULT_RED_SUSPENSION,
 };
-use crate::match_mode::shootout;
+use crate::gameplan::GamePlanBook;
+use crate::match_mode::{shootout, simulate_match_with_plans};
 use crate::save::sanitize_name;
 
 // ---------------------------------------------------------------------------
@@ -454,6 +455,22 @@ impl Career {
         self.pending_dates().into_iter().next()
     }
 
+    /// Próximo partido del equipo de la carrera, si queda alguno. Es la previa
+    /// que usan los menús para mostrar el rival antes de avanzar la jornada.
+    pub fn next_match(&self) -> Option<rb_comp::SeasonMatch> {
+        self.season_state.next_match(self.team).cloned()
+    }
+
+    /// Rival del próximo partido (el otro equipo del encuentro).
+    pub fn next_rival(&self) -> Option<TeamId> {
+        let next = self.next_match()?;
+        Some(if next.home == self.team {
+            next.away
+        } else {
+            next.home
+        })
+    }
+
     /// Jornadas totales estimadas: jugadas + fechas pendientes.
     pub fn total_rounds(&self) -> usize {
         self.round + self.pending_dates().len()
@@ -488,6 +505,28 @@ impl Career {
         world: &mut World,
         seed: u64,
     ) -> Result<Vec<CareerMatch>, String> {
+        self.play_next_round_inner(world, seed, None)
+    }
+
+    /// Como [`Career::play_next_round`], pero con los planes tácticos del
+    /// usuario: el partido del equipo de la carrera se juega con el motor
+    /// detallado para que las instrucciones y órdenes influyan; el resto de la
+    /// fecha sigue con la simulación rápida.
+    pub fn play_next_round_with_plans(
+        &mut self,
+        world: &mut World,
+        seed: u64,
+        plans: &GamePlanBook,
+    ) -> Result<Vec<CareerMatch>, String> {
+        self.play_next_round_inner(world, seed, Some(plans))
+    }
+
+    fn play_next_round_inner(
+        &mut self,
+        world: &mut World,
+        seed: u64,
+        plans: Option<&GamePlanBook>,
+    ) -> Result<Vec<CareerMatch>, String> {
         if self.finished {
             return Err("la temporada ya terminó".into());
         }
@@ -517,8 +556,21 @@ impl Career {
                 .map(|competition| competition.rules.clone())
                 .unwrap_or_default();
             let match_seed = match_seed(seed ^ self.seed, self.round, competition, index, ordinal);
-            let score = quick_simulate(world, scheduled.home, scheduled.away, &rules, match_seed);
-            let mut result = score.to_result();
+            let mut result = match plans {
+                // El partido propio usa el motor detallado con los planes.
+                Some(plans) if scheduled.involves(self.team) => simulate_match_with_plans(
+                    world,
+                    scheduled.home,
+                    scheduled.away,
+                    &rules,
+                    match_seed,
+                    plans,
+                    &[self.team],
+                )
+                .result(),
+                _ => quick_simulate(world, scheduled.home, scheduled.away, &rules, match_seed)
+                    .to_result(),
+            };
             // Lesiones y sanciones condicionan el marcador del equipo de la carrera.
             self.handicap_for_availability(
                 world,
@@ -2197,6 +2249,41 @@ mod tests {
         assert_eq!(career.round, 1);
         assert_eq!(career.results.len(), first.len());
         assert_eq!(career.season_state().played_count(), career.results.len());
+    }
+
+    #[test]
+    fn next_match_previews_the_career_fixture() {
+        let (_world, career) = career_for_sample();
+        let next = career.next_match().expect("hay próximo partido");
+        assert!(next.involves(career.team));
+        let rival = career.next_rival().expect("hay rival");
+        assert!(next.home == rival || next.away == rival);
+        assert_eq!(next.date, career.next_date().unwrap());
+    }
+
+    #[test]
+    fn planned_matchday_plays_with_plans_and_is_deterministic() {
+        let (mut world, mut career) = career_for_sample();
+        let mut twin_world = world.clone();
+        let mut twin = Career::new(&twin_world, career.team, 2017).unwrap();
+        let mut book = GamePlanBook::new();
+        book.set_plan(
+            career.team,
+            rb_sim::TacticalPreset::HighPress.instructions(),
+            rb_sim::TeamOrders::new(),
+        );
+
+        let a = career
+            .play_next_round_with_plans(&mut world, 9, &book)
+            .unwrap();
+        let b = twin
+            .play_next_round_with_plans(&mut twin_world, 9, &book)
+            .unwrap();
+        assert_eq!(a, b, "misma semilla y mismo plan => mismo marcador");
+        assert_eq!(career.round, 1);
+        // La fecha se registró completa, igual que con la simulación rápida.
+        assert_eq!(career.season_state().played_count(), career.results.len());
+        assert!(a.iter().any(|m| m.home == career.team || m.away == career.team));
     }
 
     #[test]

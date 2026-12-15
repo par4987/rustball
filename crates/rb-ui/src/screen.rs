@@ -18,6 +18,7 @@ use crate::edit_fields::{
 };
 use crate::editor::{AttributeKind, Editor, ATTRIBUTES};
 use crate::fields::ValueKind;
+use crate::gameplan::GamePlanBook;
 use crate::legend::{self, LegendCareer, LegendField, LegendSetup, LEGEND_FIELDS};
 use crate::lineup::{player_by_number, Lineup, LineupBook};
 use crate::match_mode::{simulate_match, MatchReport};
@@ -560,6 +561,10 @@ pub struct AppState {
     pub multiplayer: MultiplayerSetup,
     /// Alineaciones elegidas por el usuario (once, banco y capitán).
     pub lineups: LineupBook,
+    /// Estrategia guardada por equipo (instrucciones + órdenes individuales).
+    /// La carga el frontend desde `saves/gameplans.txt`; la carrera la usa al
+    /// jugar cada fecha.
+    pub gameplans: GamePlanBook,
     pub career_team: Option<TeamId>,
     pub last_match: Option<MatchReport>,
     pub last_competition: Option<CompetitionOutcome>,
@@ -595,6 +600,7 @@ impl AppState {
             friendly_away: None,
             multiplayer: MultiplayerSetup::default(),
             lineups: LineupBook::new(),
+            gameplans: GamePlanBook::new(),
             career_team: None,
             last_match: None,
             last_competition: None,
@@ -2530,7 +2536,11 @@ impl AppState {
                     return self.error("no hay carrera activa");
                 };
                 let seed = self.next_seed();
-                let message = match career.play_next_round(&mut self.world, seed) {
+                let message = match career.play_next_round_with_plans(
+                    &mut self.world,
+                    seed,
+                    &self.gameplans,
+                ) {
                     Ok(matches) => {
                         let summary = matches
                             .iter()

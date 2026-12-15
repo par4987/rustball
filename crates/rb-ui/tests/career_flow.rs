@@ -3,7 +3,7 @@
 //! Recorre el mismo camino que un frontend: menús, activación de ítems y
 //! comandos expuestos, sin tocar internos del crate.
 
-use rb_ui::{AppState, Screen};
+use rb_ui::{AppState, GamePlanBook, Screen};
 
 /// Activa el primer ítem del menú actual cuyo texto contiene `needle`.
 fn activate_label(state: &mut AppState, needle: &str) {
@@ -14,6 +14,33 @@ fn activate_label(state: &mut AppState, needle: &str) {
         .unwrap_or_else(|| panic!("no hay ítem de menú con '{needle}'"));
     state.set_cursor(index);
     state.activate();
+}
+
+#[test]
+fn career_round_uses_the_saved_gameplan() {
+    let mut state = AppState::sample();
+    state.navigate(Screen::CareerSetup);
+    activate_label(&mut state, "Iniciar carrera");
+    let team = state.career.as_ref().unwrap().team;
+    // La previa conoce el próximo rival antes de avanzar la fecha.
+    let next = state.career.as_ref().unwrap().next_match().expect("próximo partido");
+    let rival = state.career.as_ref().unwrap().next_rival().expect("rival");
+    assert!(next.involves(team));
+    assert!(next.involves(rival));
+
+    // El plan guardado del equipo se usa al jugar la fecha.
+    let mut book = GamePlanBook::new();
+    book.set_plan(
+        team,
+        rb_sim::TacticalPreset::HighPress.instructions(),
+        rb_sim::TeamOrders::new(),
+    );
+    state.gameplans = book;
+    activate_label(&mut state, "Jugar siguiente jornada");
+    assert_eq!(state.career.as_ref().unwrap().round, 1);
+    assert!(!state.career.as_ref().unwrap().results.is_empty());
+    // El rival tiene su propio plan táctico para la previa.
+    assert!(!rb_ui::rival_plan(&state.world, rival).orders.is_empty());
 }
 
 #[test]

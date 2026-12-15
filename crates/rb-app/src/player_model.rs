@@ -1,15 +1,21 @@
 //! Malla 3D del jugador armada desde el rig esquelético.
 //!
-//! El rig ([`crate::player_rig`]) decide dónde está cada articulación; acá solo
-//! se unen con primitivas low-poly: tubos cónicos orientados para los miembros
-//! (brazos, piernas, cuello), esferas achatadas para el torso y la cabeza y
-//! cajas finas para el número, la suela y la nariz. El modelo mira hacia `+x`,
-//! `y` es lateral y `z` arriba, con el origen entre los pies.
+//! El rig ([`crate::player_rig`]) decide dónde está cada articulación; acá se
+//! unen con *lofts*: anillos elípticos encadenados que comparten vértices. Un
+//! mismo loft hace de torso (cintura angosta, pecho ancho, hombros caídos),
+//! de pierna (muslo, rodilla, gemelo, tobillo) y de brazo (deltoides, bíceps,
+//! codo, antebrazo), con los radios variando anillo a anillo: la silueta sale
+//! muscular y continua en vez de una pila de bloques.
 //!
-//! La contextura ([`PlayerBuild`]) varía por jugador: altura, ancho de hombros,
-//! grosor de miembros, tamaño de cabeza, largo de manga y de media, color de
-//! pelo, guantes del arquero y botines. El detalle ([`PlayerDetail`]) recorta la
-//! malla para los jugadores lejanos del partido.
+//! La cabeza también es un loft de anillos horizontales (mentón, mandíbula,
+//! pómulos, frente) con la cara agregada encima: nariz en cuña, ojos, cejas,
+//! boca y orejas. El pelo y la barba se pintan por zona y por estilo.
+//!
+//! El modelo mira hacia `+x`, `y` es lateral y `z` arriba, con el origen entre
+//! los pies. La contextura ([`PlayerBuild`]) varía por jugador: altura, ancho de
+//! hombros, grosor de miembros, tamaño de cabeza, largo de manga y de media,
+//! color de pelo, peinado, barba, guantes del arquero y botines. El detalle
+//! ([`PlayerDetail`]) recorta la malla para los jugadores lejanos del partido.
 
 use rb_render::{Color, Mesh3, Vec3};
 
@@ -26,16 +32,23 @@ pub struct PlayerBuild {
     pub limbs: f32,
     /// Escala del tamaño de la cabeza.
     pub head: f32,
+    /// Forma de la cara 0..1: mandíbula ancha y nariz grande en un extremo,
+    /// cara fina en el otro.
+    pub face: f32,
     /// Es arquero: guantes y manga larga.
     pub keeper: bool,
     /// Largo de la manga 0..1 (0 = manga corta, 1 = manga larga).
     pub sleeve: f32,
-    /// Altura de la media como fracción de la canilla.
+    /// Cobertura de la media sobre la canilla (0.7..0.95): la media de fútbol
+    /// llega casi hasta la rodilla.
     pub socks: f32,
     /// Color del pelo.
     pub hair: Color,
-    /// Peinado: 0 corto, 1 alto, 2 rapado, 3 largo atrás.
+    /// Peinado: 0 corto, 1 alto, 2 rapado, 3 largo atrás, 4 raya al costado,
+    /// 5 afro, 6 pelado, 7 rodete.
     pub hair_style: u8,
+    /// Barba: 0 sin barba, 1 incipiente, 2 completa, 3 bigote y perilla.
+    pub beard: u8,
     /// Color de los guantes (arquero).
     pub glove: Color,
     /// Color de los botines.
@@ -56,11 +69,13 @@ impl PlayerBuild {
             width: 1.0,
             limbs: 1.0,
             head: 1.0,
+            face: 0.5,
             keeper: false,
             sleeve: 0.2,
-            socks: 0.45,
+            socks: 0.82,
             hair: Color::rgb(40, 28, 20),
             hair_style: 0,
+            beard: 0,
             glove: Color::rgb(232, 232, 238),
             boot: Color::rgb(24, 24, 28),
         }
@@ -81,18 +96,22 @@ impl PlayerBuild {
             Color::rgb(64, 44, 26),
             Color::rgb(120, 88, 48),
             Color::rgb(18, 16, 16),
+            Color::rgb(150, 108, 60),
+            Color::rgb(96, 88, 84),
         ];
         let boot_palette = [
             Color::rgb(24, 24, 28),
             Color::rgb(230, 230, 235),
             Color::rgb(220, 60, 48),
             Color::rgb(40, 70, 140),
+            Color::rgb(240, 190, 40),
         ];
         let glove_palette = [
             Color::rgb(240, 240, 80),
             Color::rgb(235, 235, 240),
             Color::rgb(60, 200, 220),
             Color::rgb(230, 90, 60),
+            Color::rgb(120, 220, 120),
         ];
         let mut build = Self {
             height: 0.95 + 0.06 * unit(0) + 0.05 * physical,
@@ -102,6 +121,7 @@ impl PlayerBuild {
             // velocista queda más fibroso.
             limbs: 0.88 + 0.14 * physical + 0.04 * (1.0 - pace),
             head: 0.93 + 0.09 * unit(4),
+            face: unit(3),
             keeper,
             sleeve: if keeper {
                 1.0
@@ -110,11 +130,12 @@ impl PlayerBuild {
             } else {
                 0.1
             },
-            socks: 0.38 + 0.16 * unit(7),
-            hair: hair_palette[((hash >> 12) & 3) as usize],
-            hair_style: ((hash >> 9) & 3) as u8,
-            glove: glove_palette[((hash >> 15) & 3) as usize],
-            boot: boot_palette[((hash >> 18) & 3) as usize],
+            socks: 0.72 + 0.20 * unit(7),
+            hair: hair_palette[((hash >> 12) % hair_palette.len() as u32) as usize],
+            hair_style: ((hash >> 9) & 7) as u8,
+            beard: ((hash >> 21) & 3) as u8,
+            glove: glove_palette[((hash >> 15) % glove_palette.len() as u32) as usize],
+            boot: boot_palette[((hash >> 18) % boot_palette.len() as u32) as usize],
         };
         if keeper {
             // Arqueros típicamente más altos y con guantes bien visibles.
@@ -129,14 +150,19 @@ impl PlayerBuild {
 /// biométricos. `index` distingue jugadores que comparten dorsal.
 pub fn skin_tone(number: u8, index: u32) -> Color {
     let palette = [
+        Color::rgb(244, 206, 178),
+        Color::rgb(228, 180, 144),
         Color::rgb(214, 164, 124),
-        Color::rgb(160, 110, 74),
-        Color::rgb(110, 72, 46),
-        Color::rgb(240, 200, 170),
-        Color::rgb(188, 136, 96),
-        Color::rgb(84, 54, 36),
+        Color::rgb(190, 138, 98),
+        Color::rgb(162, 112, 76),
+        Color::rgb(128, 86, 58),
+        Color::rgb(104, 66, 42),
+        Color::rgb(82, 52, 34),
     ];
-    palette[((number as u32).wrapping_mul(7).wrapping_add(index)) as usize % palette.len()]
+    palette[((number as u32)
+        .wrapping_mul(13)
+        .wrapping_add(index.wrapping_mul(7))) as usize
+        % palette.len()]
 }
 
 /// Nivel de detalle de la malla del jugador.
@@ -168,44 +194,200 @@ impl PlayerDetail {
         self == PlayerDetail::High
     }
 
-    /// Segmentos de un tubo según el nivel.
-    fn segments(self) -> usize {
+    /// Lados de los tubos de brazos y piernas.
+    fn limb_segments(self) -> usize {
         if self.is_high() {
             6
         } else {
             4
         }
     }
+
+    /// Lados del torso y de la pelvis.
+    fn torso_segments(self) -> usize {
+        if self.is_high() {
+            8
+        } else {
+            6
+        }
+    }
+
+    /// Lados de la cabeza y del pelo.
+    fn head_segments(self) -> usize {
+        if self.is_high() {
+            8
+        } else {
+            6
+        }
+    }
 }
 
-fn part(mesh: &mut Mesh3, size: Vec3, center: Vec3, color: Color) {
-    mesh.extend_translated(&Mesh3::cuboid(size, color), center);
-}
+// ---------------------------------------------------------------------------
+// Lofts: anillos encadenados con vértices compartidos
+// ---------------------------------------------------------------------------
 
-/// Elipsoide: esfera unitaria escalada por eje y trasladada.
-fn ellipsoid(
-    mesh: &mut Mesh3,
+/// Anillo de un loft: centro, ejes locales del plano y radios en cada eje.
+#[derive(Debug, Clone, Copy)]
+struct Ring {
     center: Vec3,
-    radii: Vec3,
-    rings: usize,
-    segments: usize,
-    color: Color,
-) {
-    mesh.extend_translated(&Mesh3::sphere(1.0, rings, segments, color).scaled(radii), center);
+    /// Eje del radio `ru` (adelante/atrás en el torso, frontal en los miembros).
+    u: Vec3,
+    /// Eje del radio `rv` (lateral en el torso, el otro lado del miembro).
+    v: Vec3,
+    ru: f32,
+    rv: f32,
 }
 
-/// Tramo de miembro: tubo cónico orientado de `from` a `to`.
-fn limb(
-    mesh: &mut Mesh3,
-    from: Vec3,
-    to: Vec3,
-    radius_from: f32,
-    radius_to: f32,
-    segments: usize,
-    color: Color,
-) {
-    mesh.extend(&Mesh3::tube(from, to, radius_from, radius_to, segments, color));
+impl Ring {
+    /// Anillo horizontal (torso, cadera, cabeza): profundidad en `x`, ancho en `y`.
+    fn vertical(center: Vec3, depth: f32, width: f32) -> Self {
+        Self {
+            center,
+            u: Vec3::new(1.0, 0.0, 0.0),
+            v: Vec3::new(0.0, 1.0, 0.0),
+            ru: depth,
+            rv: width,
+        }
+    }
+
+    fn point(&self, angle: f32) -> Vec3 {
+        self.center + self.u * (self.ru * angle.cos()) + self.v * (self.rv * angle.sin())
+    }
 }
+
+/// Anillos a lo largo de una polilínea de miembros: `(centro, radio u, radio v)`.
+///
+/// El marco de cada anillo se propaga desde el anterior (sin girar de golpe),
+/// así un brazo que se dobla no retuerce el tubo.
+fn path_rings(points: &[(Vec3, f32, f32)]) -> Vec<Ring> {
+    let mut rings = Vec::with_capacity(points.len());
+    let mut u = Vec3::new(1.0, 0.0, 0.0);
+    for (index, (center, ru, rv)) in points.iter().enumerate() {
+        let previous = if index == 0 {
+            *center
+        } else {
+            points[index - 1].0
+        };
+        let next = if index + 1 == points.len() {
+            *center
+        } else {
+            points[index + 1].0
+        };
+        let mut axis = next - previous;
+        if axis.length() < 1e-5 {
+            axis = if index > 0 {
+                *center - points[index - 1].0
+            } else {
+                Vec3::new(0.0, 0.0, -1.0)
+            };
+        }
+        let axis = axis.normalized_or(Vec3::new(0.0, 0.0, -1.0));
+        let projected = u - axis * u.dot(axis);
+        u = projected.normalized_or({
+            let helper = if axis.z.abs() < 0.9 {
+                Vec3::new(0.0, 0.0, 1.0)
+            } else {
+                Vec3::new(0.0, 1.0, 0.0)
+            };
+            axis.cross(helper).normalized_or(Vec3::new(1.0, 0.0, 0.0))
+        });
+        let v = axis.cross(u).normalized_or(Vec3::new(0.0, 1.0, 0.0));
+        rings.push(Ring {
+            center: *center,
+            u,
+            v,
+            ru: *ru,
+            rv: *rv,
+        });
+    }
+    rings
+}
+
+/// Malla de un loft cerrado: cada anillo comparte sus vértices con el vecino,
+/// así el sombreado suave del rasterizador redondea el miembro entero.
+///
+/// `color(lado, tramo)` decide el color de cada cara: el tramo es el intervalo
+/// entre dos anillos (sirve para pintar la media sobre la canilla o el bigote
+/// sobre la mandíbula). Las tapas son opcionales.
+fn loft(
+    rings: &[Ring],
+    segments: usize,
+    color: impl Fn(usize, usize) -> Color,
+    cap_start: Option<Color>,
+    cap_end: Option<Color>,
+) -> Mesh3 {
+    let segments = segments.max(3);
+    let mut mesh = Mesh3::default();
+    if rings.len() < 2 {
+        return mesh;
+    }
+    for ring in rings {
+        for segment in 0..segments {
+            let angle = std::f32::consts::TAU * segment as f32 / segments as f32;
+            mesh.vertices.push(ring.point(angle));
+        }
+    }
+    let row = segments as u32;
+    for band in 0..rings.len() as u32 - 1 {
+        for segment in 0..segments as u32 {
+            let next = (segment + 1) % row;
+            let a = band * row + segment;
+            let b = band * row + next;
+            let c = (band + 1) * row + segment;
+            let d = (band + 1) * row + next;
+            let face = color(segment as usize, band as usize);
+            // Winding (a, b, d) / (a, d, c): normal hacia afuera con los
+            // anillos ordenados de abajo hacia arriba.
+            mesh.triangles.push([a, b, d]);
+            mesh.colors.push(face);
+            mesh.triangles.push([a, d, c]);
+            mesh.colors.push(face);
+        }
+    }
+    if let Some(cap) = cap_start {
+        let center = mesh.vertices.len() as u32;
+        mesh.vertices.push(rings[0].center);
+        for segment in 0..segments as u32 {
+            let next = (segment + 1) % segments as u32;
+            mesh.triangles.push([center, next, segment]);
+            mesh.colors.push(cap);
+        }
+    }
+    if let Some(cap) = cap_end {
+        let last = rings.len() as u32 - 1;
+        let base = last * row;
+        let center = mesh.vertices.len() as u32;
+        mesh.vertices.push(rings[last as usize].center);
+        for segment in 0..segments as u32 {
+            let next = (segment + 1) % segments as u32;
+            mesh.triangles.push([center, base + segment, base + next]);
+            mesh.colors.push(cap);
+        }
+    }
+    mesh
+}
+
+/// Cuadrilátero de dos triángulos, en el orden dado.
+fn quad(mesh: &mut Mesh3, a: Vec3, b: Vec3, c: Vec3, d: Vec3, color: Color) {
+    let base = mesh.vertices.len() as u32;
+    mesh.vertices.extend([a, b, c, d]);
+    mesh.triangles.push([base, base + 1, base + 2]);
+    mesh.colors.push(color);
+    mesh.triangles.push([base, base + 2, base + 3]);
+    mesh.colors.push(color);
+}
+
+/// Triángulo suelto.
+fn triangle(mesh: &mut Mesh3, a: Vec3, b: Vec3, c: Vec3, color: Color) {
+    let base = mesh.vertices.len() as u32;
+    mesh.vertices.extend([a, b, c]);
+    mesh.triangles.push([base, base + 1, base + 2]);
+    mesh.colors.push(color);
+}
+
+// ---------------------------------------------------------------------------
+// Malla del jugador
+// ---------------------------------------------------------------------------
 
 /// Malla del jugador: kit, cabeza con pelo y cara, medias, botines y miembros
 /// articulados según el rig y la contextura.
@@ -219,407 +401,663 @@ pub fn player_mesh(
     let mut mesh = Mesh3::default();
     let b = *build;
     let high = detail.is_high();
-    let seg = detail.segments();
-    let skin_leg = skin.shade(0.97);
+    let limb_seg = detail.limb_segments();
+    let torso_seg = detail.torso_segments();
+    let head_seg = detail.head_segments();
+
+    let shorts = kit.shade(0.60);
     let sock = kit.shade(1.02);
+    let collar = kit.lerp(Color::WHITE, 0.72);
+    let skin_leg = skin.shade(0.97);
+    let hair = b.hair;
     let boot = b.boot;
     let sole = boot.shade(0.55);
-    let hair = b.hair;
-    let shorts = kit.shade(0.60);
-    let trim = kit.lerp(Color::WHITE, 0.55);
-    let collar = kit.lerp(Color::WHITE, 0.72);
+    let width = b.width;
+    let limbs = b.limbs;
+    let h = b.head;
 
-    // --- Cadera, cintura y pecho ---
-    // Cadera angosta y profunda: el futbolista tiene la pelvis más chica que
-    // el pecho. El short se abre por el muslo, no por la cadera.
-    ellipsoid(
-        &mut mesh,
-        rig.pelvis + Vec3::new(0.0, 0.0, -0.035),
-        Vec3::new(0.128, 0.118 * b.width, 0.100),
-        2,
-        8,
-        shorts,
+    // --- Torso: cintura angosta, pecho ancho, hombros caídos hacia el cuello ---
+    let spine = rig.chest - rig.pelvis;
+    let shoulder_mid = (rig.shoulders[0] + rig.shoulders[1]) * 0.5;
+    let upper = shoulder_mid - rig.chest;
+    let torso_profile = [
+        (rig.pelvis - Vec3::new(0.0, 0.0, 0.06), 0.100, 0.140),
+        (rig.pelvis + spine * 0.25, 0.092, 0.120),
+        (rig.pelvis + spine * 0.55, 0.102, 0.142),
+        (rig.chest, 0.112, 0.172),
+        (rig.chest + upper * 0.50, 0.112, 0.184),
+        (rig.chest + upper * 0.90, 0.098, 0.172),
+        (rig.chest + upper * 1.02, 0.070, 0.092),
+    ];
+    let torso_indices: &[usize] = if high {
+        &[0, 1, 2, 3, 4, 5, 6]
+    } else {
+        &[0, 2, 4, 5, 6]
+    };
+    let torso_rings: Vec<Ring> = torso_indices
+        .iter()
+        .map(|index| {
+            let (center, depth, torso_width) = torso_profile[*index];
+            Ring::vertical(center, depth, torso_width * width)
+        })
+        .collect();
+    mesh.extend(&loft(
+        &torso_rings,
+        torso_seg,
+        |_, band| {
+            if band == 0 {
+                kit.shade(0.92)
+            } else if band + 1 >= torso_rings.len() - 1 {
+                kit.shade(1.03)
+            } else {
+                kit
+            }
+        },
+        Some(kit.shade(0.80)),
+        Some(kit.shade(0.94)),
+    ));
+
+    // Número en la espalda: panel fino que sigue la superficie posterior.
+    mesh.extend_translated(
+        &Mesh3::cuboid(
+            Vec3::new(0.012, 0.070, 0.092),
+            rb_render::contrast_color(kit).shade(0.88),
+        ),
+        rig.chest + Vec3::new(-0.108, 0.0, 0.010),
     );
-    // Piernas del short: acompañan el muslo en cada paso.
+
+    // --- Shorts: pelvis y dos piernas de short que acompañan el muslo ---
+    let shorts_profile = [
+        (rig.pelvis + Vec3::new(0.0, 0.0, 0.07), 0.096, 0.126),
+        (rig.pelvis + Vec3::new(0.0, 0.0, 0.01), 0.106, 0.150),
+        (rig.pelvis - Vec3::new(0.0, 0.0, 0.03), 0.104, 0.148),
+    ];
+    let shorts_indices: &[usize] = &[0, 1, 2];
+    let shorts_rings: Vec<Ring> = shorts_indices
+        .iter()
+        .map(|index| {
+            let (center, depth, short_width) = shorts_profile[*index];
+            Ring::vertical(center, depth, short_width * width)
+        })
+        .collect();
+    mesh.extend(&loft(
+        &shorts_rings,
+        torso_seg,
+        |_, _| shorts,
+        None,
+        Some(shorts.shade(0.97)),
+    ));
     for index in 0..2 {
         let hip = rig.hips[index];
         let knee = rig.knees[index];
-        let thigh_mid = hip + (knee - hip) * 0.46;
-        limb(
-            &mut mesh,
-            hip,
-            thigh_mid,
-            0.098 * b.limbs,
-            0.086 * b.limbs,
-            seg,
-            shorts.shade(0.94),
-        );
-        if high {
-            // Dobladillo del short.
-            limb(
-                &mut mesh,
-                thigh_mid,
-                thigh_mid + (knee - hip).normalized_or(Vec3::new(0.0, 0.0, -1.0)) * 0.02,
-                0.098,
-                0.096,
-                seg,
-                trim,
-            );
-        }
-    }
-    // Torso en V: cintura angosta abajo que se abre hacia el pecho.
-    let hem_top = rig.pelvis + (rig.chest - rig.pelvis) * 0.78;
-    let hem_bottom = rig.pelvis + (rig.chest - rig.pelvis) * 0.05;
-    limb(
-        &mut mesh,
-        hem_bottom,
-        hem_top,
-        0.118 * b.width,
-        0.150 * b.width,
-        seg,
-        kit,
-    );
-    // Parrilla costal: ancha en `y`, plana en `x` (pecho de hombre, no
-    // redondeado) y alta, para que los hombros ganen peso.
-    ellipsoid(
-        &mut mesh,
-        rig.chest + Vec3::new(0.0, 0.0, 0.050),
-        Vec3::new(0.113, 0.205 * b.width, 0.145),
-        if high { 3 } else { 2 },
-        if high { 8 } else { 6 },
-        kit,
-    );
-    if high {
-        // Antepecho plano: dos placas pectorales apenas marcadas, sin forma
-        // redondeada.
-        for side in [-1.0f32, 1.0] {
-            ellipsoid(
-                &mut mesh,
-                rig.chest + Vec3::new(0.085, side * 0.083 * b.width, 0.070),
-                Vec3::new(0.038, 0.092 * b.width, 0.062),
-                1,
-                3,
-                kit.shade(1.05),
-            );
-        }
-    }
-    // Número en la espalda: panel fino de color contrastante.
-    part(
-        &mut mesh,
-        Vec3::new(0.012, 0.10, 0.12),
-        rig.chest + Vec3::new(-0.118, 0.0, 0.0),
-        rb_render::contrast_color(kit).shade(0.85),
-    );
-
-    // --- Cuello ---
-    // Cuello grueso y corto de futbolista.
-    let neck_top = rig.head + Vec3::new(-0.005, 0.0, -0.062 * b.head);
-    limb(
-        &mut mesh,
-        rig.neck,
-        neck_top,
-        0.061,
-        0.053,
-        seg,
-        skin.shade(0.94),
-    );
-    if high {
-        // Cuello de la camiseta.
-        limb(
-            &mut mesh,
-            rig.neck + Vec3::new(0.0, 0.0, -0.018),
-            rig.neck + Vec3::new(0.0, 0.0, 0.022),
-            0.070,
-            0.066,
-            seg,
-            collar,
-        );
+        let thigh = (knee - hip).normalized_or(Vec3::new(0.0, 0.0, -1.0));
+        let short_points = if high {
+            vec![
+                (hip + thigh * 0.01, 0.103 * limbs, 0.103 * limbs),
+                (hip + thigh * 0.14, 0.094 * limbs, 0.094 * limbs),
+                (hip + thigh * 0.24, 0.092 * limbs, 0.092 * limbs),
+                (hip + thigh * 0.26, 0.102 * limbs, 0.102 * limbs),
+            ]
+        } else {
+            vec![
+                (hip + thigh * 0.01, 0.103 * limbs, 0.103 * limbs),
+                (hip + thigh * 0.25, 0.100 * limbs, 0.100 * limbs),
+            ]
+        };
+        mesh.extend(&loft(
+            &path_rings(&short_points),
+            limb_seg,
+            |_, band| {
+                if band == if high { 2 } else { 0 } {
+                    shorts.shade(1.02)
+                } else {
+                    shorts
+                }
+            },
+            None,
+            Some(shorts.shade(0.94)),
+        ));
     }
 
-    // --- Cabeza, cara y pelo ---
-    let head = rig.head;
-    let head_r = 0.097 * b.head;
-    // Cráneo más profundo que ancho y algo alargado: cabeza de hombre.
-    ellipsoid(
-        &mut mesh,
-        head,
-        Vec3::new(head_r * 1.04, head_r * 0.86, head_r * 1.05),
-        if high { 3 } else { 2 },
-        if high { 8 } else { 6 },
-        skin,
-    );
-    if high {
-        // Mandíbula ancha y plana y mentón marcado: la cara baja no es una
-        // esfera, es un bloque.
-        ellipsoid(
-            &mut mesh,
-            head + Vec3::new(0.020, 0.0, -0.046),
-            Vec3::new(head_r * 0.86, head_r * 0.76, head_r * 0.42),
-            2,
-            6,
-            skin.shade(0.98),
-        );
-        ellipsoid(
-            &mut mesh,
-            head + Vec3::new(0.075, 0.0, -0.066),
-            Vec3::new(head_r * 0.34, head_r * 0.40, head_r * 0.28),
-            1,
-            4,
-            skin.shade(0.96),
-        );
-        // Nariz y arcos superciliares.
-        part(
-            &mut mesh,
-            Vec3::new(0.034, 0.026, 0.032),
-            head + Vec3::new(head_r * 0.98, 0.0, -0.010),
-            skin.shade(0.93),
-        );
-        part(
-            &mut mesh,
-            Vec3::new(0.028, 0.105, 0.014),
-            head + Vec3::new(head_r * 0.94, 0.0, head_r * 0.30),
-            skin.shade(0.88),
-        );
-        for side in [-1.0f32, 1.0] {
-            part(
-                &mut mesh,
-                Vec3::new(0.012, 0.019, 0.012),
-                head + Vec3::new(head_r * 0.99, side * head_r * 0.30, head_r * 0.12),
-                Color::rgb(28, 22, 20),
-            );
-            // Orejas pegadas al cráneo.
-            ellipsoid(
-                &mut mesh,
-                head + Vec3::new(-0.008, side * head_r * 0.86, -0.012),
-                Vec3::new(0.014, 0.010, 0.026),
-                1,
-                3,
-                skin.shade(0.95),
-            );
-        }
-    }
-    // Peinado corto de jugador: casco sobre nuca y coronilla, sin tapar la
-    // cara ni caer sobre los hombros.
-    let (cap_offset, cap_radii) = match b.hair_style {
-        1 => (
-            // Alto con volumen arriba.
-            Vec3::new(-0.012, 0.0, 0.068),
-            Vec3::new(head_r * 0.92, head_r * 0.86, head_r * 0.72),
-        ),
-        2 => (
-            // Rapado: casco fino y plano sobre la coronilla.
-            Vec3::new(-0.024, 0.0, 0.080),
-            Vec3::new(head_r * 0.92, head_r * 0.88, head_r * 0.30),
-        ),
-        3 => (
-            // Rayado al costado: casco corrido a un lado.
-            Vec3::new(-0.028, 0.012, 0.052),
-            Vec3::new(head_r * 0.97, head_r * 0.87, head_r * 0.58),
-        ),
-        _ => (
-            // Corto parejo.
-            Vec3::new(-0.022, 0.0, 0.050),
-            Vec3::new(head_r * 0.98, head_r * 0.89, head_r * 0.62),
-        ),
+    // --- Cuello y cuello de la camiseta ---
+    let neck_base = rig.chest + upper * 1.0;
+    let neck_points = if high {
+        vec![
+            (neck_base, 0.063, 0.060),
+            (neck_base + Vec3::new(0.0, 0.0, 0.06), 0.055, 0.052),
+            (rig.head + Vec3::new(0.0, 0.0, -0.085 * h), 0.050, 0.048),
+        ]
+    } else {
+        vec![
+            (neck_base, 0.063, 0.060),
+            (rig.head + Vec3::new(0.0, 0.0, -0.085 * h), 0.050, 0.048),
+        ]
     };
-    ellipsoid(&mut mesh, head + cap_offset, cap_radii, 1, 6, hair);
-
-    // Trapecios: unen el cuello con los hombros y cierran la línea del torso.
+    mesh.extend(&loft(
+        &path_rings(&neck_points),
+        limb_seg,
+        |_, _| skin.shade(0.94),
+        None,
+        None,
+    ));
     if high {
-        for index in 0..2 {
-            limb(
+        let collar_rings = [
+            Ring::vertical(neck_base - Vec3::new(0.0, 0.0, 0.014), 0.071, 0.068),
+            Ring::vertical(neck_base + Vec3::new(0.0, 0.0, 0.012), 0.067, 0.064),
+        ];
+        mesh.extend(&loft(&collar_rings, limb_seg, |_, _| collar, None, None));
+    }
+
+    // --- Cabeza: loft de cráneo con mandíbula, pómulos y frente ---
+    let head = rig.head;
+    let head_profile = [
+        (-0.105, 0.034, 0.038),
+        (-0.086, 0.058, 0.062),
+        (-0.062, 0.072, 0.073),
+        (-0.030, 0.084, 0.081),
+        (0.000, 0.089, 0.084),
+        (0.030, 0.088, 0.083),
+        (0.062, 0.080, 0.078),
+        (0.092, 0.052, 0.056),
+    ];
+    let head_indices: &[usize] = if high {
+        &[0, 1, 2, 3, 4, 5, 6, 7]
+    } else {
+        &[0, 2, 4, 6, 7]
+    };
+    // La mandíbula varía por jugador: cara ancha y cuadrada o fina y alargada.
+    let jaw = 0.94 + 0.12 * b.face;
+    let head_rings: Vec<Ring> = head_indices
+        .iter()
+        .map(|index| {
+            let (z, depth, head_width) = head_profile[*index];
+            let (depth, head_width) = if *index <= 2 {
+                (depth * jaw, head_width * jaw)
+            } else {
+                (depth, head_width)
+            };
+            Ring::vertical(head + Vec3::new(0.0, 0.0, z * h), depth * h, head_width * h)
+        })
+        .collect();
+    let beard = b.beard;
+    mesh.extend(&loft(
+        &head_rings,
+        head_seg,
+        |segment, band| {
+            let front = (std::f32::consts::TAU * segment as f32 / head_seg as f32).cos();
+            let facial_hair = match beard {
+                1 if band <= 2 && front > 0.2 => Some(skin.lerp(hair, 0.4)),
+                2 if band <= 2 && front > 0.0 => Some(hair.shade(0.92)),
+                3 if front > 0.2 && (band == 0 || band == 2) => Some(hair.shade(0.92)),
+                _ => None,
+            };
+            facial_hair.unwrap_or_else(|| {
+                skin.shade(if band <= 1 {
+                    0.97
+                } else if band >= 5 {
+                    1.02
+                } else {
+                    1.0
+                })
+            })
+        },
+        Some(skin.shade(0.92)),
+        Some(skin),
+    ));
+    if high {
+        // Pómulos: dos bultos apenas marcados sobre la cara media.
+        for side in [-1.0f32, 1.0] {
+            mesh.extend_translated(
+                &Mesh3::sphere(1.0, 1, 3, skin.shade(1.01)).scaled(Vec3::new(
+                    0.012 * h,
+                    0.020 * h,
+                    0.012 * h,
+                )),
+                head + Vec3::new(0.064 * h, side * 0.050 * h, -0.020 * h),
+            );
+        }
+        // Nariz: cuña de tres caras pegada a la cara.
+        let x0 = head.x + 0.088 * h;
+        let nose_half = (0.015 + 0.005 * b.face) * h;
+        let nose_len = (0.028 + 0.008 * b.face) * h;
+        let bridge = Vec3::new(x0, head.y, head.z + 0.020 * h);
+        let left = Vec3::new(x0 - 0.002 * h, head.y - nose_half, head.z - 0.028 * h);
+        let right = Vec3::new(x0 - 0.002 * h, head.y + nose_half, head.z - 0.028 * h);
+        let tip = Vec3::new(x0 + nose_len, head.y, head.z - 0.030 * h);
+        let nose = skin.shade(0.90);
+        triangle(&mut mesh, bridge, left, tip, nose);
+        triangle(&mut mesh, bridge, tip, right, nose);
+        triangle(&mut mesh, left, right, tip, nose.shade(0.9));
+        // Ojos: esclerótica clara y pupila oscura apenas adelantadas.
+        for side in [-1.0f32, 1.0] {
+            let y = side * 0.030 * h;
+            let x = head.x + 0.084 * h;
+            let z = head.z + 0.002 * h;
+            quad(
                 &mut mesh,
-                rig.neck + Vec3::new(-0.01, 0.0, -0.028),
-                rig.shoulders[index] + Vec3::new(-0.01, 0.0, 0.008),
-                0.052,
-                0.040,
-                3,
-                kit,
+                Vec3::new(x, head.y + y - 0.012 * h, z - 0.007 * h),
+                Vec3::new(x, head.y + y + 0.012 * h, z - 0.005 * h),
+                Vec3::new(x, head.y + y + 0.012 * h, z + 0.005 * h),
+                Vec3::new(x, head.y + y - 0.012 * h, z + 0.005 * h),
+                Color::rgb(238, 234, 226),
+            );
+            quad(
+                &mut mesh,
+                Vec3::new(x + 0.002 * h, head.y + y - 0.004 * h, z - 0.004 * h),
+                Vec3::new(x + 0.002 * h, head.y + y + 0.004 * h, z - 0.004 * h),
+                Vec3::new(x + 0.002 * h, head.y + y + 0.004 * h, z + 0.004 * h),
+                Vec3::new(x + 0.002 * h, head.y + y - 0.004 * h, z + 0.004 * h),
+                Color::rgb(30, 24, 22),
+            );
+            // Ceja.
+            quad(
+                &mut mesh,
+                Vec3::new(x + 0.001 * h, head.y + y - 0.014 * h, z + 0.013 * h),
+                Vec3::new(x + 0.001 * h, head.y + y + 0.014 * h, z + 0.013 * h),
+                Vec3::new(x + 0.001 * h, head.y + y + 0.014 * h, z + 0.019 * h),
+                Vec3::new(x + 0.001 * h, head.y + y - 0.014 * h, z + 0.019 * h),
+                hair.shade(0.85),
+            );
+        }
+        // Boca: línea oscura bajo la nariz.
+        let mouth_x = head.x + 0.0715 * h;
+        let mouth_half = (0.022 + 0.008 * b.face) * h;
+        quad(
+            &mut mesh,
+            Vec3::new(mouth_x, head.y - mouth_half, head.z - 0.064 * h),
+            Vec3::new(mouth_x, head.y + mouth_half, head.z - 0.064 * h),
+            Vec3::new(mouth_x, head.y + mouth_half, head.z - 0.055 * h),
+            Vec3::new(mouth_x, head.y - mouth_half, head.z - 0.055 * h),
+            skin.shade(0.55),
+        );
+        // Orejas.
+        for side in [-1.0f32, 1.0] {
+            mesh.extend_translated(
+                &Mesh3::sphere(1.0, 1, 3, skin.shade(0.95)).scaled(Vec3::new(
+                    0.010 * h,
+                    0.008 * h,
+                    0.022 * h,
+                )),
+                head + Vec3::new(-0.010 * h, side * 0.078 * h, -0.004 * h),
+            );
+        }
+    } else {
+        // A lo lejos alcanza con ojos oscuros y la boca.
+        for side in [-1.0f32, 1.0] {
+            let y = side * 0.030 * h;
+            let x = head.x + 0.085 * h;
+            let z = head.z + 0.002 * h;
+            quad(
+                &mut mesh,
+                Vec3::new(x, head.y + y - 0.012 * h, z - 0.006 * h),
+                Vec3::new(x, head.y + y + 0.012 * h, z - 0.006 * h),
+                Vec3::new(x, head.y + y + 0.012 * h, z + 0.006 * h),
+                Vec3::new(x, head.y + y - 0.012 * h, z + 0.006 * h),
+                Color::rgb(32, 26, 24),
             );
         }
     }
 
-    // --- Brazos: hombro, manga, bíceps, codo, antebrazo y mano/guante ---
+    // --- Pelo: casco sobre la coronilla según el peinado ---
+    let mut hair_rings: Vec<Ring> = Vec::new();
+    match b.hair_style {
+        6 => {} // pelado
+        2 => {
+            // Rapado: casco fino y pegado.
+            hair_rings.push(Ring::vertical(
+                head + Vec3::new(-0.004 * h, 0.0, 0.050 * h),
+                0.085 * h,
+                0.082 * h,
+            ));
+            hair_rings.push(Ring::vertical(
+                head + Vec3::new(-0.006 * h, 0.0, 0.086 * h),
+                0.058 * h,
+                0.061 * h,
+            ));
+        }
+        1 => {
+            // Alto con volumen.
+            hair_rings.push(Ring::vertical(
+                head + Vec3::new(-0.004 * h, 0.0, 0.052 * h),
+                0.088 * h,
+                0.085 * h,
+            ));
+            hair_rings.push(Ring::vertical(
+                head + Vec3::new(-0.008 * h, 0.0, 0.100 * h),
+                0.066 * h,
+                0.070 * h,
+            ));
+            hair_rings.push(Ring::vertical(
+                head + Vec3::new(-0.010 * h, 0.0, 0.124 * h),
+                0.030 * h,
+                0.034 * h,
+            ));
+        }
+        3 => {
+            // Largo atrás: el último anillo vive detrás del cráneo.
+            hair_rings.push(Ring::vertical(
+                head + Vec3::new(-0.006 * h, 0.0, 0.048 * h),
+                0.086 * h,
+                0.083 * h,
+            ));
+            hair_rings.push(Ring::vertical(
+                head + Vec3::new(-0.014 * h, 0.0, 0.086 * h),
+                0.070 * h,
+                0.072 * h,
+            ));
+            hair_rings.push(Ring::vertical(
+                head + Vec3::new(-0.030 * h, 0.0, 0.060 * h),
+                0.070 * h,
+                0.074 * h,
+            ));
+            hair_rings.push(Ring::vertical(
+                head + Vec3::new(-0.040 * h, 0.0, 0.010 * h),
+                0.055 * h,
+                0.070 * h,
+            ));
+        }
+        4 => {
+            // Raya al costado: casco corrido.
+            hair_rings.push(Ring::vertical(
+                head + Vec3::new(-0.004 * h, 0.006 * h, 0.050 * h),
+                0.086 * h,
+                0.083 * h,
+            ));
+            hair_rings.push(Ring::vertical(
+                head + Vec3::new(-0.006 * h, 0.010 * h, 0.094 * h),
+                0.062 * h,
+                0.066 * h,
+            ));
+            hair_rings.push(Ring::vertical(
+                head + Vec3::new(-0.008 * h, 0.014 * h, 0.110 * h),
+                0.028 * h,
+                0.032 * h,
+            ));
+        }
+        5 => {
+            // Afro: volumen parejo alrededor.
+            hair_rings.push(Ring::vertical(
+                head + Vec3::new(-0.006 * h, 0.0, 0.056 * h),
+                0.096 * h,
+                0.093 * h,
+            ));
+            hair_rings.push(Ring::vertical(
+                head + Vec3::new(-0.010 * h, 0.0, 0.104 * h),
+                0.080 * h,
+                0.084 * h,
+            ));
+            hair_rings.push(Ring::vertical(
+                head + Vec3::new(-0.012 * h, 0.0, 0.134 * h),
+                0.038 * h,
+                0.042 * h,
+            ));
+        }
+        7 => {
+            // Rodete: casco corto con un moño atrás.
+            hair_rings.push(Ring::vertical(
+                head + Vec3::new(-0.004 * h, 0.0, 0.050 * h),
+                0.085 * h,
+                0.082 * h,
+            ));
+            hair_rings.push(Ring::vertical(
+                head + Vec3::new(-0.006 * h, 0.0, 0.090 * h),
+                0.060 * h,
+                0.063 * h,
+            ));
+            hair_rings.push(Ring::vertical(
+                head + Vec3::new(-0.030 * h, 0.0, 0.096 * h),
+                0.020 * h,
+                0.018 * h,
+            ));
+        }
+        _ => {
+            // Corto parejo.
+            hair_rings.push(Ring::vertical(
+                head + Vec3::new(-0.004 * h, 0.0, 0.048 * h),
+                0.085 * h,
+                0.082 * h,
+            ));
+            hair_rings.push(Ring::vertical(
+                head + Vec3::new(-0.006 * h, 0.0, 0.088 * h),
+                0.060 * h,
+                0.063 * h,
+            ));
+            hair_rings.push(Ring::vertical(
+                head + Vec3::new(-0.008 * h, 0.0, 0.106 * h),
+                0.024 * h,
+                0.028 * h,
+            ));
+        }
+    }
+    if hair_rings.len() >= 2 {
+        let last = hair_rings.len() - 1;
+        mesh.extend(&loft(
+            &hair_rings,
+            head_seg,
+            |_, band| {
+                if band == last - 1 {
+                    hair.shade(0.92)
+                } else {
+                    hair
+                }
+            },
+            None,
+            Some(hair.shade(0.88)),
+        ));
+    }
+
+    // --- Brazos: deltoides, bíceps, codo, antebrazo y mano ---
     let long_sleeve = b.sleeve >= 0.9;
     for index in 0..2 {
         let shoulder = rig.shoulders[index];
         let elbow = rig.elbows[index];
         let hand = rig.hands[index];
-        let direction = (elbow - shoulder).normalized_or(Vec3::new(0.0, 0.0, -1.0));
-        let sleeve_end = shoulder + direction * (0.10 + 0.14 * b.sleeve);
-        // Deltoides: el hombro ancho nace acá.
-        ellipsoid(
-            &mut mesh,
-            shoulder + Vec3::new(0.0, 0.0, -0.015),
-            Vec3::new(0.068, 0.068 * b.width, 0.058),
-            if high { 2 } else { 1 },
-            6,
-            kit.shade(1.06),
-        );
-        limb(
-            &mut mesh,
-            shoulder,
-            sleeve_end,
-            0.075,
-            0.060,
-            seg,
-            kit.shade(1.03),
-        );
+        let arm_dir = (elbow - shoulder).normalized_or(Vec3::new(0.0, 0.0, -1.0));
+        let fore_dir = (hand - elbow).normalized_or(arm_dir);
+        let upper_len = (elbow - shoulder).length();
+        let fore_len = (hand - elbow).length();
+        let arm_len = (upper_len + fore_len).max(0.1);
+        let sleeve_len = (0.08 + 0.50 * b.sleeve).min(arm_len * 0.95);
+        let sleeve_fraction = sleeve_len / arm_len;
 
-        let arm_color = if long_sleeve { kit.shade(0.98) } else { skin };
-        limb(&mut mesh, sleeve_end, elbow, 0.064, 0.052, seg, arm_color);
-        if high {
-            // Bíceps.
-            ellipsoid(
-                &mut mesh,
-                sleeve_end + (elbow - sleeve_end) * 0.35,
-                Vec3::new(0.056, 0.052, 0.064),
-                1,
-                4,
-                arm_color.shade(1.03),
-            );
-            // Codo.
-            ellipsoid(
-                &mut mesh,
-                elbow,
-                Vec3::new(0.046, 0.046, 0.046),
-                1,
-                4,
-                skin.shade(0.97),
-            );
-        }
-        limb(
-            &mut mesh,
-            elbow,
-            hand,
-            0.056,
-            0.042,
-            seg,
-            if long_sleeve {
-                arm_color
-            } else {
-                skin.shade(0.99)
-            },
-        );
-        let (hand_radii, hand_color) = if b.keeper {
-            (Vec3::new(0.062, 0.050, 0.068), b.glove)
+        let arm_points: Vec<(Vec3, f32, f32)> = if high {
+            vec![
+                (shoulder + arm_dir * 0.010, 0.058, 0.056),
+                (shoulder + (elbow - shoulder) * 0.40, 0.053, 0.051),
+                (shoulder + (elbow - shoulder) * 0.80, 0.046, 0.044),
+                (elbow, 0.042, 0.041),
+                (elbow + (hand - elbow) * 0.55, 0.046, 0.043),
+                (hand - fore_dir * 0.030, 0.030, 0.028),
+            ]
         } else {
-            (Vec3::new(0.052, 0.034, 0.056), skin.shade(1.05))
+            vec![
+                (shoulder + arm_dir * 0.010, 0.058, 0.056),
+                (shoulder + (elbow - shoulder) * 0.70, 0.048, 0.046),
+                (elbow, 0.042, 0.041),
+                (hand - fore_dir * 0.030, 0.032, 0.030),
+            ]
         };
-        ellipsoid(
-            &mut mesh,
-            hand,
-            hand_radii,
-            if high { 2 } else { 1 },
-            if high { 6 } else { 4 },
-            hand_color,
+        let arm_rings = path_rings(
+            &arm_points
+                .iter()
+                .map(|(center, ru, rv)| (*center, ru * limbs, rv * limbs))
+                .collect::<Vec<_>>(),
         );
+        // Distancia acumulada de cada anillo para saber dónde termina la manga.
+        let mut distances = vec![0.0f32; arm_rings.len()];
+        for ring in 1..arm_rings.len() {
+            distances[ring] = distances[ring - 1]
+                + (arm_rings[ring].center - arm_rings[ring - 1].center).length();
+        }
+        let arm_color = |band: usize| -> Color {
+            let midpoint = (distances[band] + distances[band + 1]) * 0.5 / arm_len;
+            if midpoint < sleeve_fraction {
+                kit.shade(1.02)
+            } else if long_sleeve {
+                if midpoint < 0.92 {
+                    kit.shade(0.98)
+                } else {
+                    skin
+                }
+            } else {
+                skin
+            }
+        };
+        mesh.extend(&loft(
+            &arm_rings,
+            limb_seg,
+            |_, band| arm_color(band),
+            Some(kit.shade(1.05)),
+            Some(skin.shade(0.95)),
+        ));
+
+        // Mano: palma y dedos en un solo loft, con pulgar aparte.
+        let hand_points: Vec<(Vec3, f32, f32)> = if b.keeper {
+            vec![
+                (hand - fore_dir * 0.030, 0.034, 0.030),
+                (hand + fore_dir * 0.045, 0.050, 0.036),
+                (hand + fore_dir * 0.105, 0.042, 0.026),
+            ]
+        } else if high {
+            vec![
+                (hand - fore_dir * 0.030, 0.028, 0.024),
+                (hand + fore_dir * 0.045, 0.044, 0.028),
+                (hand + fore_dir * 0.105, 0.032, 0.018),
+            ]
+        } else {
+            vec![
+                (hand - fore_dir * 0.030, 0.030, 0.024),
+                (hand + fore_dir * 0.080, 0.038, 0.022),
+            ]
+        };
+        let (hand_color, cuff_color) = if b.keeper {
+            (b.glove, b.glove.shade(0.82))
+        } else {
+            (skin.shade(1.04), skin.shade(0.96))
+        };
+        let hand_rings = path_rings(&hand_points);
+        mesh.extend(&loft(
+            &hand_rings,
+            if high { 5 } else { 4 },
+            |_, band| {
+                if band == 0 {
+                    cuff_color
+                } else {
+                    hand_color
+                }
+            },
+            Some(cuff_color),
+            Some(hand_color.shade(0.94)),
+        ));
+        if high {
+            // Pulgar: corto y hacia adentro, del lado del cuerpo.
+            let thumb_from =
+                hand + fore_dir * 0.030 + Vec3::new(0.016, -side_of(index) * 0.020, 0.0);
+            let thumb_to = thumb_from + Vec3::new(0.028, -side_of(index) * 0.008, -0.042);
+            mesh.extend(&Mesh3::tube(
+                thumb_from,
+                thumb_to,
+                0.013,
+                0.008,
+                3,
+                hand_color.shade(0.98),
+            ));
+        }
     }
 
-    // --- Piernas: muslo, rodilla, canilla, media, botín ---
+    // --- Piernas: muslo, rodilla, gemelo, media y botín ---
     for index in 0..2 {
         let hip = rig.hips[index];
         let knee = rig.knees[index];
         let foot = rig.feet[index];
-        let thigh_mid = hip + (knee - hip) * 0.48;
         let shin = (foot - knee).normalized_or(Vec3::new(0.0, 0.0, -1.0));
-        // Muslo con masa: el cuádriceps es la parte más gruesa del cuerpo.
-        limb(
-            &mut mesh,
-            thigh_mid,
-            knee,
-            0.100 * b.limbs,
-            0.072 * b.limbs,
-            seg,
-            skin_leg,
-        );
-        if high {
-            ellipsoid(
-                &mut mesh,
-                knee,
-                Vec3::new(0.062, 0.058, 0.062),
-                1,
-                4,
-                skin_leg,
-            );
-        }
-        let sock_top = knee + (foot - knee) * b.socks;
-        limb(
-            &mut mesh,
-            knee,
-            sock_top,
-            0.072 * b.limbs,
-            0.058 * b.limbs,
-            seg,
-            skin_leg,
-        );
-        if high {
-            // Gemelo: bulto detrás de la canilla.
-            ellipsoid(
-                &mut mesh,
-                knee + (sock_top - knee) * 0.34 + Vec3::new(-0.018, 0.0, 0.0),
-                Vec3::new(0.052, 0.050, 0.070),
-                1,
-                4,
-                skin_leg.shade(1.02),
-            );
-        }
+        let shin_len = (foot - knee).length().max(0.1);
+        let sock_top = knee + shin * (shin_len * (1.0 - b.socks.clamp(0.6, 0.95)));
+        let sock_band = sock_top + shin * 0.020;
+        let calf = knee + shin * (shin_len * 0.52);
         let ankle = foot + Vec3::new(0.0, 0.0, 0.045);
-        limb(
-            &mut mesh,
-            sock_top,
-            ankle,
-            0.056 * b.limbs,
-            0.040 * b.limbs,
-            seg,
-            sock,
+        let leg_points: Vec<(Vec3, f32, f32)> = if high {
+            vec![
+                (hip, 0.090 * limbs, 0.088 * limbs),
+                (hip + (knee - hip) * 0.35, 0.098 * limbs, 0.094 * limbs),
+                (hip + (knee - hip) * 0.85, 0.076 * limbs, 0.074 * limbs),
+                (knee, 0.072 * limbs, 0.070 * limbs),
+                (sock_top, 0.070 * limbs, 0.068 * limbs),
+                (sock_band, 0.069 * limbs, 0.067 * limbs),
+                (
+                    calf + Vec3::new(-0.014, 0.0, 0.0),
+                    0.074 * limbs,
+                    0.067 * limbs,
+                ),
+                (
+                    knee + shin * (shin_len * 0.85),
+                    0.050 * limbs,
+                    0.048 * limbs,
+                ),
+                (ankle, 0.038 * limbs, 0.036 * limbs),
+            ]
+        } else {
+            vec![
+                (hip, 0.090 * limbs, 0.088 * limbs),
+                (hip + (knee - hip) * 0.55, 0.092 * limbs, 0.088 * limbs),
+                (knee, 0.072 * limbs, 0.070 * limbs),
+                (sock_top, 0.068 * limbs, 0.066 * limbs),
+                (ankle, 0.038 * limbs, 0.036 * limbs),
+            ]
+        };
+        let sock_band_start = if high { 4 } else { 3 };
+        mesh.extend(&loft(
+            &path_rings(&leg_points),
+            limb_seg,
+            |_, band| {
+                if band < sock_band_start {
+                    skin_leg
+                } else if high && band == sock_band_start {
+                    sock.shade(1.18)
+                } else {
+                    sock
+                }
+            },
+            Some(skin_leg),
+            Some(sock.shade(0.9)),
+        ));
+        // Botín: cuerpo alargado hacia la punta y suela plana.
+        let boot_points: Vec<(Vec3, f32, f32)> = if high {
+            vec![
+                (foot + Vec3::new(-0.035, 0.0, 0.048), 0.036, 0.040),
+                (foot + Vec3::new(0.025, 0.0, 0.045), 0.044, 0.048),
+                (foot + Vec3::new(0.105, 0.0, 0.032), 0.036, 0.034),
+            ]
+        } else {
+            vec![
+                (foot + Vec3::new(-0.030, 0.0, 0.048), 0.038, 0.042),
+                (foot + Vec3::new(0.100, 0.0, 0.034), 0.038, 0.036),
+            ]
+        };
+        mesh.extend(&loft(
+            &path_rings(&boot_points),
+            if high { 5 } else { 4 },
+            |_, band| {
+                if band == 0 {
+                    boot
+                } else {
+                    boot.shade(1.10)
+                }
+            },
+            Some(boot.shade(0.9)),
+            Some(boot.shade(0.95)),
+        ));
+        mesh.extend_translated(
+            &Mesh3::cuboid(Vec3::new(0.188, 0.074, 0.014), sole),
+            foot + Vec3::new(0.040, 0.0, 0.007),
         );
         if high {
-            // Banda de la media.
-            limb(
-                &mut mesh,
-                sock_top,
-                sock_top + shin * 0.024,
-                0.058,
-                0.056,
-                seg,
-                trim,
+            // Tacón: bloque más alto bajo el talón.
+            mesh.extend_translated(
+                &Mesh3::cuboid(Vec3::new(0.060, 0.072, 0.020), sole.shade(0.85)),
+                foot + Vec3::new(-0.018, 0.0, 0.010),
             );
         }
-        // Botín: cuerpo, puntera y suela.
-        ellipsoid(
-            &mut mesh,
-            foot + Vec3::new(0.05, 0.0, 0.052),
-            Vec3::new(0.105, 0.048, 0.050),
-            if high { 2 } else { 1 },
-            if high { 6 } else { 5 },
-            boot,
-        );
-        if high {
-            ellipsoid(
-                &mut mesh,
-                foot + Vec3::new(0.128, 0.0, 0.030),
-                Vec3::new(0.044, 0.038, 0.026),
-                2,
-                4,
-                boot.shade(1.12),
-            );
-            // Talón.
-            ellipsoid(
-                &mut mesh,
-                foot + Vec3::new(-0.022, 0.0, 0.036),
-                Vec3::new(0.032, 0.040, 0.032),
-                1,
-                5,
-                boot.shade(0.9),
-            );
-        }
-        part(
-            &mut mesh,
-            Vec3::new(0.210, 0.078, 0.014),
-            foot + Vec3::new(0.055, 0.0, 0.007),
-            sole,
-        );
     }
 
     // Altura: escala vertical alrededor de los pies (el origen está en el
@@ -628,6 +1066,15 @@ pub fn player_mesh(
         vertex.z *= b.height;
     }
     mesh
+}
+
+/// Signo lateral del miembro `index` (0 = un lado, 1 = el otro).
+fn side_of(index: usize) -> f32 {
+    if index == 0 {
+        -1.0
+    } else {
+        1.0
+    }
 }
 
 #[cfg(test)]
@@ -710,6 +1157,36 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    #[test]
+    fn loft_faces_outward() {
+        // Un loft vertical simple: cada triángulo debe mirar lejos del eje.
+        let rings = [
+            Ring::vertical(Vec3::new(0.0, 0.0, 0.0), 0.5, 1.0),
+            Ring::vertical(Vec3::new(0.0, 0.0, 1.0), 0.6, 1.2),
+        ];
+        let mesh = loft(
+            &rings,
+            8,
+            |_, _| Color::WHITE,
+            Some(Color::WHITE),
+            Some(Color::WHITE),
+        );
+        assert!(mesh.is_valid());
+        // Solo las caras laterales: las tapas miran a lo largo del eje.
+        for triangle in mesh.triangles.iter().take(8 * 2) {
+            let a = mesh.vertices[triangle[0] as usize];
+            let b = mesh.vertices[triangle[1] as usize];
+            let c = mesh.vertices[triangle[2] as usize];
+            let normal = (b - a).cross(c - a);
+            let centroid = (a + b + c) * (1.0 / 3.0);
+            let radial = Vec3::new(centroid.x, centroid.y, 0.0);
+            assert!(
+                normal.dot(radial) > 0.0,
+                "cara invertida: normal {normal:?} radial {radial:?}"
+            );
         }
     }
 
@@ -821,16 +1298,35 @@ mod tests {
         for build in [a, c, keeper] {
             assert!((0.9..=1.2).contains(&build.height), "alto {}", build.height);
             assert!((0.9..=1.1).contains(&build.width), "ancho {}", build.width);
-            assert!((0.85..=1.1).contains(&build.limbs), "miembros {}", build.limbs);
+            assert!(
+                (0.85..=1.1).contains(&build.limbs),
+                "miembros {}",
+                build.limbs
+            );
             assert!((0.9..=1.1).contains(&build.head), "cabeza {}", build.head);
-            assert!((0.0..=1.0).contains(&build.sleeve), "manga {}", build.sleeve);
-            assert!((0.3..=0.6).contains(&build.socks), "medias {}", build.socks);
+            assert!((0.0..=1.0).contains(&build.face), "cara {}", build.face);
+            assert!(
+                (0.0..=1.0).contains(&build.sleeve),
+                "manga {}",
+                build.sleeve
+            );
+            assert!(
+                (0.7..=0.95).contains(&build.socks),
+                "medias {}",
+                build.socks
+            );
+            assert!(build.hair_style < 8, "peinado {}", build.hair_style);
+            assert!(build.beard < 4, "barba {}", build.beard);
         }
         assert!(
             (keeper.sleeve - 1.0).abs() < 1e-6,
             "el arquero va de manga larga"
         );
-        assert!(keeper.height >= 1.02, "el arquero es alto: {}", keeper.height);
+        assert!(
+            keeper.height >= 1.02,
+            "el arquero es alto: {}",
+            keeper.height
+        );
     }
 
     #[test]
@@ -866,8 +1362,7 @@ mod tests {
             keeper_mesh.colors.contains(&keeper_build.glove),
             "el arquero debe verse con guantes"
         );
-        let field_mesh =
-            player_mesh(&field, Color::GREEN, SKIN, &field_build, PlayerDetail::High);
+        let field_mesh = player_mesh(&field, Color::GREEN, SKIN, &field_build, PlayerDetail::High);
         assert!(!field_mesh.colors.contains(&field_build.glove));
     }
 
@@ -912,6 +1407,42 @@ mod tests {
     }
 
     #[test]
+    fn every_style_fits_the_triangle_budget() {
+        // Peinados y barbas agregan anillos: ninguno puede romper el techo.
+        let rig = rig_for(
+            SimPose::Run,
+            &GaitInput {
+                speed: 6.0,
+                phase: 0.7,
+                ..GaitInput::default()
+            },
+        );
+        for hair_style in 0..8u8 {
+            for beard in 0..4u8 {
+                for detail in DETAILS {
+                    let build = PlayerBuild {
+                        hair_style,
+                        beard,
+                        ..PlayerBuild::neutral()
+                    };
+                    let mesh = player_mesh(&rig, Color::RED, SKIN, &build, detail);
+                    assert!(mesh.is_valid(), "estilo {hair_style} barba {beard}");
+                    let limit = if detail == PlayerDetail::High {
+                        1200
+                    } else {
+                        520
+                    };
+                    assert!(
+                        mesh.triangle_count() <= limit,
+                        "{detail:?} peinado {hair_style} barba {beard}: {} triángulos",
+                        mesh.triangle_count()
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
     fn detail_level_follows_screen_size() {
         assert_eq!(PlayerDetail::for_screen_height(12.0), PlayerDetail::Low);
         assert_eq!(PlayerDetail::for_screen_height(59.0), PlayerDetail::Low);
@@ -950,5 +1481,100 @@ mod tests {
         .1
         .z;
         assert!(tall_max > short_max + 0.15, "{tall_max} vs {short_max}");
+    }
+
+    #[test]
+    fn skin_tones_are_varied_and_deterministic() {
+        let mut tones = Vec::new();
+        for number in 0..12u8 {
+            let tone = skin_tone(number, 1);
+            assert_eq!(tone, skin_tone(number, 1));
+            if !tones.contains(&tone) {
+                tones.push(tone);
+            }
+        }
+        assert!(tones.len() >= 6, "pocos tonos de piel: {}", tones.len());
+    }
+
+    #[test]
+    fn head_hands_and_feet_are_in_human_proportion() {
+        // Un jugador parado mide ~1.8 m con la cabeza ~1/8 de su altura, y las
+        // manos quedan a la altura de la cadera, no colgando hasta la rodilla.
+        let rig = rig_for(
+            SimPose::Idle,
+            &GaitInput {
+                speed: 0.2,
+                ..GaitInput::default()
+            },
+        );
+        let mesh = player_mesh(
+            &rig,
+            Color::RED,
+            SKIN,
+            &PlayerBuild::neutral(),
+            PlayerDetail::High,
+        );
+        let (min, max) = bounds(&mesh);
+        let height = max.z - min.z;
+        assert!((1.6..=1.9).contains(&height), "alto total {height}");
+        // La cabeza (lo más alto) sobresale por encima del pecho.
+        assert!(
+            max.z > rig.chest.z + 0.3,
+            "sin cabeza: {} {}",
+            max.z,
+            rig.chest.z
+        );
+        // Las manos cuelgan cerca de la cadera.
+        for hand in rig.hands {
+            assert!(
+                (hand.z - rig.pelvis.z).abs() < 0.25,
+                "mano {hand:?} lejos de la cadera {:?}",
+                rig.pelvis
+            );
+        }
+    }
+
+    /// Test de costo, a demanda: `cargo test -p rb-app --offline mesh_cost_report
+    /// -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn mesh_cost_report() {
+        let rig = rig_for(
+            SimPose::Run,
+            &GaitInput {
+                speed: 6.0,
+                phase: 1.1,
+                ..GaitInput::default()
+            },
+        );
+        for detail in DETAILS {
+            let mesh = player_mesh(&rig, Color::RED, SKIN, &PlayerBuild::neutral(), detail);
+            println!(
+                "{detail:?}: {} triángulos, {} vértices",
+                mesh.triangle_count(),
+                mesh.vertices.len()
+            );
+        }
+        let start = std::time::Instant::now();
+        let frames = 300;
+        for frame in 0..frames {
+            let gait = GaitInput {
+                speed: 6.0,
+                phase: frame as f32 * 0.1,
+                ..GaitInput::default()
+            };
+            let rig = rig_for(SimPose::Run, &gait);
+            for _ in 0..22 {
+                let _ = player_mesh(
+                    &rig,
+                    Color::RED,
+                    SKIN,
+                    &PlayerBuild::neutral(),
+                    PlayerDetail::High,
+                );
+            }
+        }
+        let per_frame = start.elapsed().as_secs_f64() * 1000.0 / frames as f64;
+        println!("22 jugadores High: {per_frame:.2} ms/cuadro");
     }
 }
