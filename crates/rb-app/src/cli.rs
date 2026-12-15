@@ -244,6 +244,16 @@ fn watch(
         .and_then(|s| s.parse().ok())
         .unwrap_or(rb_sim::DEFAULT_TIME_SCALE);
     engine.set_time_scale(time_scale);
+    // Partido IA vs IA sin equipo humano: el entrenador dinámico maneja a los
+    // dos equipos y reajusta el plan según el marcador.
+    rb_ui::attach_coach_to_opponents(&mut engine, &world, &[]);
+    let mut coach_watchers: Vec<(usize, rb_ui::CoachWatcher)> = (0..2)
+        .filter_map(|slot| {
+            let coach = engine.ai_coach(slot)?;
+            Some((slot, rb_ui::CoachWatcher::tracking(coach)))
+        })
+        .collect();
+    let mut coach_notice: Option<(String, f32)> = None;
 
     let home_name = world.team(home).map(|t| t.name.clone()).unwrap_or_default();
     let away_name = world.team(away).map(|t| t.name.clone()).unwrap_or_default();
@@ -296,6 +306,14 @@ fn watch(
         let dt = (now - last).as_secs_f32().min(0.1);
         last = now;
         engine.step(dt);
+        for (slot, watcher) in coach_watchers.iter_mut() {
+            let Some(coach) = engine.ai_coach(*slot) else {
+                continue;
+            };
+            if let Some(change) = watcher.poll(coach) {
+                coach_notice = Some((change.text, 3.0));
+            }
+        }
 
         // El framebuffer mantiene su tamaño lógico: la ventana lo escala.
         fb.clear(Color::rgb(18, 70, 34));
@@ -335,6 +353,20 @@ fn watch(
         hud.half = engine.clock.half;
         hud.stoppage_seconds = super::hud_rules::clock_added_time(&engine);
         draw_hud(&mut fb, &hud, &sprites, Some(engine.ball.pos));
+        if let Some((notice, life)) = &mut coach_notice {
+            rb_render::text::draw_text(
+                &mut fb,
+                16,
+                48,
+                notice,
+                rb_render::Color::rgb(255, 220, 60),
+                1,
+            );
+            *life -= dt;
+            if *life <= 0.0 {
+                coach_notice = None;
+            }
+        }
 
         window.present(&fb);
         std::thread::sleep(std::time::Duration::from_millis(16));

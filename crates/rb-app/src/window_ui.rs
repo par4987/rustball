@@ -28,9 +28,9 @@ use rb_sim::{
     RestartKind,
 };
 use rb_ui::{
-    Action, AppState, Command, GamePlanBook, GamePlanLayout, GamePlanState, MatchReport, MenuItem,
-    Message, PlanField, PlanHit, PlanInput, PlanMenu, PlanOutcome, PlanRow, PlanSource,
-    PromptTarget, RoleField, Screen, TeamField,
+    Action, AppState, CoachMode, CoachWatcher, Command, GamePlanBook,
+    GamePlanLayout, GamePlanState, MatchReport, MenuItem, Message, PlanField, PlanHit, PlanInput,
+    PlanMenu, PlanOutcome, PlanRow, PlanSource, PromptTarget, RoleField, Screen, TeamField,
 };
 
 use crate::controls::{
@@ -63,6 +63,9 @@ pub fn run(world: World, max_frames: Option<u32>) -> io::Result<()> {
     // arranca a pantalla completa en 720p (el juego está pensado para jugarse
     // así; F11 lo devuelve a ventana).
     let mut display = DisplayConfig::load(&state.save_dir).unwrap_or_default();
+    // El entrenador dinámico del rival se configura en Ajustes y se persiste
+    // con la configuración de la app.
+    state.coach = display.coach;
     let mut window = Window::open(display.width, display.height, "Rustball · Modo offline")?;
     // RUSTBALL_NO_GPU=1 fuerza el camino por software (para comparar rendimiento).
     if std::env::var("RUSTBALL_NO_GPU").ok().as_deref() != Some("1") {
@@ -113,6 +116,7 @@ pub fn run(world: World, max_frames: Option<u32>) -> io::Result<()> {
                 setup.seats(),
                 &setup,
                 false,
+                state.coach.enabled(CoachMode::Friendly),
                 &mut audio,
             );
             return Ok(());
@@ -329,11 +333,19 @@ pub fn run(world: World, max_frames: Option<u32>) -> io::Result<()> {
             display.fullscreen = window.is_fullscreen();
             let _ = display.save(&state.save_dir);
         }
+        // Cambiar el entrenador rival desde Ajustes se guarda al instante.
+        if state.coach != display.coach {
+            display.coach = state.coach;
+            let _ = display.save(&state.save_dir);
+        }
         // Editar pantalla desde los Ajustes del juego se aplica en vivo.
         let settings_display = settings_display_key(&state.world.settings);
         if settings_display != last_settings_display {
             last_settings_display = settings_display;
-            let next = DisplayConfig::from_settings(&state.world.settings);
+            let next = DisplayConfig {
+                coach: display.coach,
+                ..DisplayConfig::from_settings(&state.world.settings)
+            };
             if next != display {
                 display = next;
                 fb.resize(display.width as usize, display.height as usize);
@@ -538,6 +550,7 @@ fn activate_current(
                     &state.world,
                     &state.lineups,
                     &info,
+                    state.coach.enabled(CoachMode::Career),
                     theme,
                     audio,
                 )? {
@@ -600,6 +613,7 @@ fn play_legend_round(
         &[rb_ui::Seat::new(0, human_side)],
         &rb_ui::MultiplayerSetup::default(),
         false,
+        state.coach.enabled(CoachMode::Career),
         audio,
     )?;
     let _ = state.advance_legend_round_with(Some(score.to_result()));
@@ -641,6 +655,7 @@ fn launch_friendly(
         setup.seats(),
         &setup,
         launch.player_lock,
+        state.coach.enabled(CoachMode::Friendly),
         audio,
     )?;
     state.last_match = Some(MatchReport {
@@ -676,6 +691,7 @@ pub fn snapshot(world: World, dir: &str) -> io::Result<()> {
         fullscreen: true,
         width: 1280,
         height: 720,
+        ..DisplayConfig::default()
     };
     let native = (1920, 1080);
     let display_menu = DisplayMenu::new(
@@ -772,6 +788,12 @@ pub fn snapshot(world: World, dir: &str) -> io::Result<()> {
     state.navigate(Screen::CustomCompetitionEditor);
     let _ = render_screen(&mut fb, &state, &theme, "", LaunchOptions::default());
     write_bmp(&fb, &format!("{dir}/custom.bmp"))?;
+
+    // Ajustes: campos del mundo + entrenador dinámico del rival por modo.
+    state.navigate(Screen::Settings);
+    state.coach.toggle(rb_ui::CoachMode::Friendly);
+    let _ = render_screen(&mut fb, &state, &theme, "", LaunchOptions::default());
+    write_bmp(&fb, &format!("{dir}/settings_coach.bmp"))?;
 
     // Editor visual de formación.
     if let Some(team) = world.teams.values().next() {
@@ -1012,6 +1034,71 @@ pub fn snapshot(world: World, dir: &str) -> io::Result<()> {
             &pre_match_rows(false),
         );
         write_bmp(&tactics_fb, &format!("{dir}/prematch_career.bmp"))?;
+
+        // Entrenador dinámico: la previa con el DT del rival enganchado sobre el
+        // plan que ya jugaba el equipo.
+        let coach_sources = rb_ui::apply_match_plans(
+            &mut preview_engine,
+            &world,
+            &preview_menu.plan_book,
+            &[ids[0]],
+        );
+        rb_ui::attach_coach_to_opponents(&mut preview_engine, &world, &[ids[0]]);
+        preview_info.title = "Previa del partido".into();
+        preview_info.breadcrumb = format!("Competición · vs {}", preview_engine.teams[1].name);
+        preview_info.context = "LOCAL".into();
+        let _ = draw_pre_match(
+            &mut tactics_fb,
+            &world,
+            &preview_engine,
+            &theme,
+            &preview_info,
+            2,
+            coach_sources,
+            &pre_match_rows(true),
+        );
+        write_bmp(&tactics_fb, &format!("{dir}/prematch_coach.bmp"))?;
+
+        // Cartel de un ajuste: el rival va perdiendo al 81' y el DT manda todo
+        // al ataque. Se dibuja sobre un cuadro real del partido.
+        let mut coach_animator = PoseAnimator::new();
+        warm_up_animator(&mut coach_animator, &preview_engine, 45);
+        preview_engine.teams[1].score = 0;
+        preview_engine.teams[0].score = 1;
+        preview_engine.clock.elapsed = 81.0 * 60.0;
+        if let Some(decision) = preview_engine.force_coach_update(1) {
+            let notice = rb_ui::coach_change_text(&decision);
+            render_match(
+                &mut match_fb,
+                &preview_engine,
+                &preview_engine.teams[0].name,
+                &preview_engine.teams[1].name,
+                Color::rgb(200, 48, 48),
+                Color::rgb(48, 96, 200),
+                Color::rgb(0, 170, 0),
+                Color::rgb(255, 136, 0),
+                CameraMode::Broadcast,
+                world.settings.camera_height,
+                preview_engine.ball.pos,
+                ControlProfile::default(),
+                &rb_ui::MultiplayerSetup::default(),
+                3.0,
+                &[],
+                &mut coach_animator,
+                1.0 / 60.0,
+                0.0,
+                None,
+            );
+            draw_event_banner(&mut match_fb, &notice);
+            draw_event_feed(
+                &mut match_fb,
+                &[
+                    (notice.clone(), 0.4),
+                    ("Amarilla: J. Pérez".to_string(), 2.0),
+                ],
+            );
+            write_bmp(&match_fb, &format!("{dir}/coach_banner.bmp"))?;
+        }
 
         // Multijugador local: 2v2 con cuatro ranuras humanas y su HUD.
         let mut multi_engine = MatchEngine::new(
@@ -4447,6 +4534,7 @@ fn pre_match_screen(
     world: &World,
     lineups: &rb_ui::LineupBook,
     info: &PreMatchInfo,
+    coach: bool,
     theme: &Theme,
     audio: &mut AudioEngine,
 ) -> io::Result<PreMatchChoice> {
@@ -4455,6 +4543,11 @@ fn pre_match_screen(
     let mut menu = PauseMenu::in_match();
     let mut sources =
         rb_ui::apply_match_plans(&mut engine, world, &menu.plan_book, &[info.human_team()]);
+    // Entrenador dinámico del rival: se engancha sobre el plan ya aplicado,
+    // así la previa muestra el plan que va a jugar y el "simular" lo respeta.
+    if coach {
+        rb_ui::attach_coach_to_opponents(&mut engine, world, &[info.human_team()]);
+    }
     let rows = pre_match_rows(info.allow_simulate);
     let mut cursor = 0usize;
     let mut profile = ControlProfile::default();
@@ -4715,6 +4808,7 @@ fn draw_pre_match(
             if side == 0 { "LOCAL" } else { "VISITANTE" },
             side == info.human_side(),
             sources[side],
+            engine.has_ai_coach(side),
         );
     }
 
@@ -4733,6 +4827,7 @@ fn draw_pre_match(
     );
     let rival_side = info.rival_side();
     let brief = rb_ui::TacticalBrief::from_engine(engine, rival_side, sources[rival_side]);
+    let coach_line = rb_ui::coach_status_line(engine, rival_side);
     let mut y = brief_y + 42;
     text::draw_text(
         fb,
@@ -4743,6 +4838,17 @@ fn draw_pre_match(
         2,
     );
     y += 30;
+    if let Some(line) = &coach_line {
+        text::draw_text(
+            fb,
+            60,
+            y,
+            &text::truncate(line, brief_w - 40, 1),
+            theme.accent,
+            1,
+        );
+        y += 18;
+    }
     for line in brief.lines() {
         if y + 16 > brief_y + brief_h - 8 {
             break;
@@ -4834,6 +4940,7 @@ fn draw_pre_match_team_card(
     side: &str,
     selected: bool,
     source: PlanSource,
+    coach: bool,
 ) {
     let Some(club) = world.team(team) else {
         return;
@@ -4880,7 +4987,12 @@ fn draw_pre_match_team_card(
         PlanSource::Generated => ("PLAN IA", theme.accent),
         PlanSource::Base => ("TÁCTICAS BASE", theme.dim),
     };
-    text::draw_text(fb, x + 16, y + h - 20, plan_label, plan_color, 1);
+    let plan_label = if coach {
+        format!("{plan_label} + DT")
+    } else {
+        plan_label.to_string()
+    };
+    text::draw_text(fb, x + 16, y + h - 20, &plan_label, plan_color, 1);
 }
 
 /// Mini cancha vertical con la formación, para el panel del rival.
@@ -5422,6 +5534,26 @@ fn handle_set_piece_inputs(
     }
 }
 
+/// Engancha el entrenador dinámico a los equipos de la IA y devuelve un
+/// observador de sus decisiones por ranura. Deshabilitado no toca el motor.
+fn attach_match_coaches(
+    engine: &mut MatchEngine,
+    world: &World,
+    human_teams: &[TeamId],
+    enabled: bool,
+) -> Vec<(usize, CoachWatcher)> {
+    if !enabled {
+        return Vec::new();
+    }
+    rb_ui::attach_coach_to_opponents(engine, world, human_teams)
+        .into_iter()
+        .filter_map(|setup| {
+            let watcher = engine.ai_coach(setup.slot).map(CoachWatcher::tracking)?;
+            Some((setup.slot, watcher))
+        })
+        .collect()
+}
+
 fn play_match(
     window: &mut Window,
     fb: &mut Framebuffer,
@@ -5434,6 +5566,7 @@ fn play_match(
     seats: &[rb_ui::Seat],
     controls: &rb_ui::MultiplayerSetup,
     player_lock: bool,
+    coach: bool,
     audio: &mut AudioEngine,
 ) -> io::Result<MatchScore> {
     let config = MatchConfig {
@@ -5471,6 +5604,9 @@ fn play_match(
         .map(|slot| engine.teams[slot.team].team_id)
         .collect();
     let _ = rb_ui::apply_match_plans(&mut engine, world, &plan_book, &human_teams);
+    // Entrenador dinámico del rival: parte del plan recién aplicado y lo
+    // reajusta durante el partido. Sus decisiones se avisan en el HUD.
+    let mut coach_watchers = attach_match_coaches(&mut engine, world, &human_teams, coach);
     // El reloj comprimido del partido usa el valor por defecto del motor (los
     // segundos reales de las pelotas paradas no lo consumen).
     engine.set_time_scale(rb_sim::DEFAULT_TIME_SCALE);
@@ -6201,6 +6337,16 @@ fn play_match(
                 }
             }
             engine.step(dt);
+            // Ajustes tácticos del rival: cartel breve y línea en el feed.
+            for (slot, watcher) in coach_watchers.iter_mut() {
+                let Some(coach) = engine.ai_coach(*slot) else {
+                    continue;
+                };
+                if let Some(change) = watcher.poll(coach) {
+                    banner = Some(Banner::new(change.text.clone(), 2.6));
+                    feed.push((change.text, 0.0));
+                }
+            }
             // Polvo de las barridas en curso.
             for team in engine.teams.iter() {
                 for player in team.players.iter() {
@@ -10196,6 +10342,7 @@ fn play_competition_mode(
                         &state.world,
                         &state.lineups,
                         &info,
+                        state.coach.enabled(CoachMode::Competition),
                         theme,
                         audio,
                     )? {
@@ -10211,6 +10358,7 @@ fn play_competition_mode(
                             &[rb_ui::Seat::new(0, human_side)],
                             &rb_ui::MultiplayerSetup::default(),
                             false,
+                            state.coach.enabled(CoachMode::Competition),
                             audio,
                         )?,
                         PreMatchChoice::Simulate(score) => score,
@@ -12437,6 +12585,121 @@ mod tests {
         assert_eq!(source, PlanSource::Generated);
     }
 
+    fn engine_pair(world: &World) -> MatchEngine {
+        let ids: Vec<TeamId> = world.teams.keys().copied().collect();
+        MatchEngine::new(
+            world,
+            MatchConfig {
+                home: ids[0],
+                away: ids[1],
+                rules: CompetitionRules::standard(),
+                physics: world.physics,
+                seed: 3,
+            },
+        )
+    }
+
+    #[test]
+    fn coach_attaches_only_to_ai_teams_and_respects_the_toggle() {
+        let world = World::sample();
+        let ids: Vec<TeamId> = world.teams.keys().copied().collect();
+        let mut engine = engine_pair(&world);
+        engine.set_human_slot(0, 0, None);
+        let human = vec![ids[0]];
+
+        // Desactivado no toca el motor.
+        let off = rb_ui::CoachSettings::default();
+        assert!(!off.enabled(CoachMode::Friendly));
+        assert!(attach_match_coaches(
+            &mut engine,
+            &world,
+            &human,
+            off.enabled(CoachMode::Friendly)
+        )
+        .is_empty());
+        assert!(!engine.has_ai_coach(0) && !engine.has_ai_coach(1));
+
+        // Activado se engancha sólo al equipo de la IA.
+        let on = rb_ui::CoachSettings::default();
+        assert!(on.enabled(CoachMode::Competition));
+        let watchers =
+            attach_match_coaches(&mut engine, &world, &human, on.enabled(CoachMode::Competition));
+        assert_eq!(watchers.len(), 1);
+        assert_eq!(watchers[0].0, 1);
+        assert!(engine.has_ai_coach(1));
+        assert!(!engine.has_ai_coach(0));
+    }
+
+    #[test]
+    fn coach_watcher_announces_late_changes_once() {
+        let world = World::sample();
+        let mut engine = engine_pair(&world);
+        let mut watchers = attach_match_coaches(&mut engine, &world, &[], true);
+        assert_eq!(watchers.len(), 2, "sin humano maneja a los dos");
+
+        // La decisión del enganche ya está aplicada: no se anuncia.
+        let (slot, watcher) = &mut watchers[1];
+        assert_eq!(watcher.poll(engine.ai_coach(*slot).unwrap()), None);
+
+        // Perdiendo al 81' el entrenador manda todo al ataque.
+        engine.teams[1].score = 0;
+        engine.teams[0].score = 1;
+        engine.clock.elapsed = 81.0 * 60.0;
+        let decision = engine
+            .force_coach_update(1)
+            .expect("cambia de actitud al ir perdiendo");
+        let change = watcher
+            .poll(engine.ai_coach(1).unwrap())
+            .expect("el cambio se anuncia");
+        assert!(change.text.starts_with("RIVAL:"));
+        assert!(change.text.contains(decision.reason.label()));
+        assert_eq!(change.attitude, decision.attitude);
+        assert_eq!(watcher.poll(engine.ai_coach(1).unwrap()), None);
+    }
+
+    #[test]
+    fn pre_match_with_coach_draws_the_status() {
+        let world = World::sample();
+        let ids: Vec<TeamId> = world.teams.keys().copied().collect();
+        let info = PreMatchInfo {
+            title: "Previa del partido".into(),
+            breadcrumb: "Competición · fecha 1".into(),
+            context: "LOCAL".into(),
+            home: ids[0],
+            away: ids[1],
+            human_side: 0,
+            rules: CompetitionRules::standard(),
+            seed: 5,
+            allow_simulate: true,
+        };
+        let mut engine = pre_match_engine(&world, &rb_ui::LineupBook::new(), &info);
+        let sources = rb_ui::apply_match_plans(
+            &mut engine,
+            &world,
+            &GamePlanBook::new(),
+            &[info.human_team()],
+        );
+        rb_ui::attach_coach_to_opponents(&mut engine, &world, &[info.human_team()]);
+        assert!(engine.has_ai_coach(info.rival_side()));
+        assert!(rb_ui::coach_status_line(&engine, info.rival_side()).is_some());
+
+        let theme = menu_theme();
+        let mut fb = Framebuffer::new(1280, 720);
+        let hits = draw_pre_match(
+            &mut fb,
+            &world,
+            &engine,
+            &theme,
+            &info,
+            0,
+            sources,
+            &pre_match_rows(true),
+        );
+        assert_eq!(hits.len(), 4);
+        let first = fb.pixels()[0];
+        assert!(fb.pixels().iter().any(|pixel| *pixel != first), "dibuja algo");
+    }
+
     #[test]
     fn pre_match_draws_without_a_window() {
         let world = World::sample();
@@ -12773,6 +13036,7 @@ mod tests {
             fullscreen: true,
             width: 1280,
             height: 720,
+            ..DisplayConfig::default()
         };
         let menu = DisplayMenu::new(
             &display,

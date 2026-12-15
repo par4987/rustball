@@ -59,6 +59,7 @@ use rb_data::{CompetitionKind, CompetitionRules, Player, PlayerId, TeamId, World
 use rb_sim::quick_simulate;
 
 use crate::awards::{league_awards, SeasonAwards};
+use crate::coach::{CoachMode, CoachSettings};
 use crate::contracts::{
     availability_penalty, player_wage, renewal_wage, Contract, ContractBook, Injury, SquadStatus,
     CONTRACT_MAX_YEARS, DEFAULT_RED_SUSPENSION,
@@ -505,20 +506,22 @@ impl Career {
         world: &mut World,
         seed: u64,
     ) -> Result<Vec<CareerMatch>, String> {
-        self.play_next_round_inner(world, seed, None)
+        self.play_next_round_inner(world, seed, None, CoachSettings::default())
     }
 
     /// Como [`Career::play_next_round`], pero con los planes tácticos del
     /// usuario: el partido del equipo de la carrera se juega con el motor
     /// detallado para que las instrucciones y órdenes influyan; el resto de la
-    /// fecha sigue con la simulación rápida.
+    /// fecha sigue con la simulación rápida. `coach` decide si el rival usa el
+    /// entrenador dinámico (activado por defecto en carrera).
     pub fn play_next_round_with_plans(
         &mut self,
         world: &mut World,
         seed: u64,
         plans: &GamePlanBook,
+        coach: CoachSettings,
     ) -> Result<Vec<CareerMatch>, String> {
-        self.play_next_round_inner(world, seed, Some(plans))
+        self.play_next_round_inner(world, seed, Some(plans), coach)
     }
 
     fn play_next_round_inner(
@@ -526,6 +529,7 @@ impl Career {
         world: &mut World,
         seed: u64,
         plans: Option<&GamePlanBook>,
+        coach: CoachSettings,
     ) -> Result<Vec<CareerMatch>, String> {
         if self.finished {
             return Err("la temporada ya terminó".into());
@@ -566,6 +570,7 @@ impl Career {
                     match_seed,
                     plans,
                     &[self.team],
+                    coach.enabled(CoachMode::Career),
                 )
                 .result(),
                 _ => quick_simulate(world, scheduled.home, scheduled.away, &rules, match_seed)
@@ -2274,10 +2279,10 @@ mod tests {
         );
 
         let a = career
-            .play_next_round_with_plans(&mut world, 9, &book)
+            .play_next_round_with_plans(&mut world, 9, &book, CoachSettings::default())
             .unwrap();
         let b = twin
-            .play_next_round_with_plans(&mut twin_world, 9, &book)
+            .play_next_round_with_plans(&mut twin_world, 9, &book, CoachSettings::default())
             .unwrap();
         assert_eq!(a, b, "misma semilla y mismo plan => mismo marcador");
         assert_eq!(career.round, 1);

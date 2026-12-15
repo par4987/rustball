@@ -6,6 +6,7 @@
 
 pub mod awards;
 pub mod career;
+pub mod coach;
 pub mod competition_editor;
 pub mod competition_mode;
 pub mod contracts;
@@ -36,6 +37,10 @@ pub use career::{
     initial_contracts, player_value, signing_cost, BoardAward, BoardObjective, BoardReview, Career,
     CareerMatch, CareerRecords, CareerSave, CareerSeasonSummary, CareerTrophy, JobOffer,
     MarketEntry, CAREER_MARKET_LIMIT, CAREER_MIN_SQUAD, CAREER_SAVE_SUBDIR,
+};
+pub use coach::{
+    attach_coach, attach_coach_to_opponents, closest_preset, coach_change_text,
+    coach_status_line, CoachChange, CoachMode, CoachSettings, CoachSetup, CoachWatcher,
 };
 pub use competition_editor::{team_options, CustomCompetitionDraft, CustomField, CUSTOM_FIELDS};
 pub use competition_mode::{play_competition, snake_groups, CompetitionOutcome};

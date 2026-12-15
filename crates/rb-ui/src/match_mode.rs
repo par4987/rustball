@@ -9,6 +9,7 @@ use rb_comp::MatchResult;
 use rb_core::rng::Rng;
 use rb_data::{CompetitionRules, TeamId, World};
 
+use crate::coach::attach_coach_to_opponents;
 use crate::gameplan::GamePlanBook;
 use crate::prematch::apply_match_plans;
 
@@ -101,6 +102,10 @@ pub fn simulate_match(
 /// Como [`simulate_match`], pero aplica antes los planes tácticos guardados:
 /// el plan del equipo humano y el plan generado para la IA rival (ver
 /// [`apply_match_plans`]). `human_teams` son los equipos que maneja el jugador.
+///
+/// Con `coach` activo, el rival recibe además el entrenador dinámico de
+/// `rb-sim`: ajusta el plan durante el partido según el marcador y el minuto.
+#[allow(clippy::too_many_arguments)]
 pub fn simulate_match_with_plans(
     world: &World,
     home: TeamId,
@@ -109,12 +114,16 @@ pub fn simulate_match_with_plans(
     seed: u64,
     plans: &GamePlanBook,
     human_teams: &[TeamId],
+    coach: bool,
 ) -> MatchReport {
     let mut engine = match_engine(world, home, away, rules, seed);
     // Simulación sin ventana: el reloj corre acelerado para que el motor
     // termine el partido dentro del tope de pasos.
     engine.set_time_scale(120.0);
     apply_match_plans(&mut engine, world, plans, human_teams);
+    if coach {
+        attach_coach_to_opponents(&mut engine, world, human_teams);
+    }
     report_from_engine(engine, world, home, away, seed)
 }
 
@@ -275,6 +284,7 @@ mod tests {
             7,
             &book,
             &[teams[0]],
+            false,
         );
         let b = simulate_match_with_plans(
             &world,
@@ -284,9 +294,40 @@ mod tests {
             7,
             &book,
             &[teams[0]],
+            false,
         );
         assert_eq!(a, b);
         assert!(a.from_sim, "el motor detallado termina el partido");
+    }
+
+    #[test]
+    fn simulation_with_coach_is_deterministic_and_finishes() {
+        let world = World::sample();
+        let teams: Vec<TeamId> = world.teams.keys().take(2).copied().collect();
+        let rules = CompetitionRules::standard();
+        let book = GamePlanBook::new();
+        let a = simulate_match_with_plans(
+            &world,
+            teams[0],
+            teams[1],
+            &rules,
+            9,
+            &book,
+            &[teams[0]],
+            true,
+        );
+        let b = simulate_match_with_plans(
+            &world,
+            teams[0],
+            teams[1],
+            &rules,
+            9,
+            &book,
+            &[teams[0]],
+            true,
+        );
+        assert_eq!(a, b, "el entrenador también es determinista");
+        assert!(a.from_sim, "el motor detallado termina el partido con coach");
     }
 
     #[test]

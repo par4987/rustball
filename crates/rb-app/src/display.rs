@@ -20,16 +20,23 @@ use rb_data::GameSettings;
 use rb_render::{
     is_valid_resolution, resolution_label, resolution_options, Window,
 };
+use rb_ui::CoachSettings;
 
 /// Nombre del archivo de configuración de pantalla dentro de `saves/`.
 pub const DISPLAY_FILE: &str = "display.json";
 
-/// Modo y resolución elegidos para la ventana.
+/// Modo, resolución y preferencias de la app que no viven en el mundo.
+///
+/// El modelo del juego (`rb_data::GameSettings`) guarda lo que afecta a la
+/// partida; las preferencias de la aplicación (pantalla y entrenador dinámico
+/// del rival) se persisten acá, en `saves/display.json`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DisplayConfig {
     pub fullscreen: bool,
     pub width: u32,
     pub height: u32,
+    /// Entrenador dinámico del rival por modo de juego.
+    pub coach: CoachSettings,
 }
 
 impl Default for DisplayConfig {
@@ -41,6 +48,7 @@ impl Default for DisplayConfig {
             fullscreen: true,
             width: 1280,
             height: 720,
+            coach: CoachSettings::default(),
         }
     }
 }
@@ -69,6 +77,7 @@ impl DisplayConfig {
             ("fullscreen".into(), Json::Bool(self.fullscreen)),
             ("width".into(), Json::Num(self.width as f64)),
             ("height".into(), Json::Num(self.height as f64)),
+            ("coach".into(), self.coach.to_json()),
         ])
     }
 
@@ -76,6 +85,10 @@ impl DisplayConfig {
         let fullscreen = json.get("fullscreen")?.as_bool()?;
         let width = json.get("width")?.as_f64()? as u32;
         let height = json.get("height")?.as_f64()? as u32;
+        let coach = json
+            .get("coach")
+            .map(CoachSettings::from_json)
+            .unwrap_or_default();
         if !is_valid_resolution(width, height) {
             return None;
         }
@@ -83,6 +96,7 @@ impl DisplayConfig {
             fullscreen,
             width,
             height,
+            coach,
         })
     }
 
@@ -93,6 +107,7 @@ impl DisplayConfig {
             fullscreen: settings.fullscreen,
             width: settings.resolution_width.clamp(640, 3840),
             height: settings.resolution_height.clamp(360, 2160),
+            coach: CoachSettings::default(),
         }
     }
 
@@ -234,6 +249,11 @@ mod tests {
             fullscreen: false,
             width: 1920,
             height: 1080,
+            coach: CoachSettings {
+                friendly: true,
+                competition: false,
+                career: true,
+            },
         };
         assert_eq!(DisplayConfig::from_json(&config.to_json()), Some(config));
 
@@ -242,6 +262,30 @@ mod tests {
         config.save(&dir).unwrap();
         assert_eq!(DisplayConfig::load(&dir), Some(config));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn coach_settings_persist_with_the_app_config() {
+        let dir = temp_dir("coach");
+        let mut config = DisplayConfig::default();
+        assert!(!config.coach.friendly, "el amistoso arranca opcional");
+        assert!(config.coach.competition && config.coach.career);
+        config.coach.toggle(rb_ui::CoachMode::Friendly);
+        config.save(&dir).unwrap();
+        let loaded = DisplayConfig::load(&dir).unwrap();
+        assert_eq!(loaded.coach, config.coach);
+        assert!(loaded.coach.friendly);
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // Una config vieja sin la sección del entrenador usa los valores por
+        // defecto en vez de descartarse.
+        let legacy = Json::Obj(vec![
+            ("fullscreen".into(), Json::Bool(false)),
+            ("width".into(), Json::Num(1280.0)),
+            ("height".into(), Json::Num(720.0)),
+        ]);
+        let parsed = DisplayConfig::from_json(&legacy).unwrap();
+        assert_eq!(parsed.coach, CoachSettings::default());
     }
 
     #[test]
@@ -268,7 +312,8 @@ mod tests {
             DisplayConfig {
                 fullscreen: true,
                 width: 1600,
-                height: 900
+                height: 900,
+                coach: CoachSettings::default()
             }
         );
     }
@@ -279,6 +324,7 @@ mod tests {
             fullscreen: true,
             width: 1280,
             height: 720,
+            ..DisplayConfig::default()
         };
         let menu = DisplayMenu::new(&config, &[(1920, 1080), (1280, 720)], (1920, 1080));
         assert_eq!(menu.options[0], DisplayOption::Fullscreen);
@@ -304,6 +350,7 @@ mod tests {
             fullscreen: true,
             width: 1280,
             height: 720,
+            ..DisplayConfig::default()
         };
         let mut menu = DisplayMenu::new(&config, &[(1920, 1080)], (1920, 1080));
         menu.cursor = 0;

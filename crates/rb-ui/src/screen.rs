@@ -10,6 +10,7 @@ use std::path::PathBuf;
 use rb_data::{CompetitionId, CompetitionKind, CompetitionRules, PlayerId, TeamId, World};
 
 use crate::career::{Career, CareerSave};
+use crate::coach::{CoachMode, CoachSettings};
 use crate::competition_editor::{CustomCompetitionDraft, CustomField, CUSTOM_FIELDS};
 use crate::competition_mode::{play_competition, CompetitionOutcome};
 use crate::edit_fields::{
@@ -481,6 +482,8 @@ pub enum Command {
     CyclePickerSort,
     /// Borra el filtro de texto del selector.
     ClearPickerFilter,
+    /// Activa/desactiva el entrenador dinámico del rival en un modo.
+    ToggleCoach(CoachMode),
 }
 
 /// Ítem de menú ya resuelto para la pantalla actual.
@@ -565,6 +568,9 @@ pub struct AppState {
     /// La carga el frontend desde `saves/gameplans.txt`; la carrera la usa al
     /// jugar cada fecha.
     pub gameplans: GamePlanBook,
+    /// Preferencias del entrenador dinámico del rival por modo de juego. El
+    /// frontend las persiste con su configuración.
+    pub coach: CoachSettings,
     pub career_team: Option<TeamId>,
     pub last_match: Option<MatchReport>,
     pub last_competition: Option<CompetitionOutcome>,
@@ -601,6 +607,7 @@ impl AppState {
             multiplayer: MultiplayerSetup::default(),
             lineups: LineupBook::new(),
             gameplans: GamePlanBook::new(),
+            coach: CoachSettings::default(),
             career_team: None,
             last_match: None,
             last_competition: None,
@@ -1506,6 +1513,18 @@ impl AppState {
                         )
                     })
                     .collect();
+                // Entrenador dinámico del rival: el amistoso es opcional y la
+                // competición/carrera vienen activados.
+                for mode in CoachMode::ALL {
+                    items.push(item(
+                        format!(
+                            "Entrenador rival ({}): {}",
+                            mode.label(),
+                            if self.coach.enabled(mode) { "sí" } else { "no" }
+                        ),
+                        Action::Run(Command::ToggleCoach(mode)),
+                    ));
+                }
                 items.push(item("Volver", Action::Back));
                 items
             }
@@ -2540,6 +2559,7 @@ impl AppState {
                     &mut self.world,
                     seed,
                     &self.gameplans,
+                    self.coach,
                 ) {
                     Ok(matches) => {
                         let summary = matches
@@ -2820,6 +2840,14 @@ impl AppState {
                 } else {
                     self.info("no hay filtro activo")
                 }
+            }
+            Command::ToggleCoach(mode) => {
+                let enabled = self.coach.toggle(mode);
+                self.info(format!(
+                    "entrenador rival en {}: {}",
+                    mode.label(),
+                    if enabled { "activado" } else { "desactivado" }
+                ))
             }
         }
     }
@@ -3890,5 +3918,34 @@ mod tests {
             view.footer,
             "escribí el texto y enter · vacío = limpiar filtro"
         );
+    }
+
+    #[test]
+    fn settings_toggle_the_dynamic_coach_per_mode() {
+        let mut state = AppState::sample();
+        state.navigate(Screen::Settings);
+        let labels: Vec<String> = state
+            .menu_items()
+            .into_iter()
+            .map(|item| item.label)
+            .collect();
+        assert!(
+            labels.iter().any(|label| label.contains("Entrenador rival (amistoso)")),
+            "{labels:?}"
+        );
+        let before = state.coach;
+        state.run_command(Command::ToggleCoach(CoachMode::Friendly));
+        assert_eq!(state.coach.friendly, !before.friendly);
+        assert_eq!(state.coach.competition, before.competition);
+        // El ítem del menú refleja el valor nuevo.
+        let labels: Vec<String> = state
+            .menu_items()
+            .into_iter()
+            .map(|item| item.label)
+            .collect();
+        let expected = if state.coach.friendly { "sí" } else { "no" };
+        assert!(labels
+            .iter()
+            .any(|label| label == &format!("Entrenador rival (amistoso): {expected}")));
     }
 }
