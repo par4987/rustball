@@ -11,8 +11,8 @@ use std::thread::sleep;
 use std::time::Duration;
 
 use rb_audio::{
-    AmbienceKind, AudioEngine, Chant, CrowdMood, CrowdReaction, Scoreline, Sound, StadiumEvent,
-    StandVoice,
+    AmbienceKind, AudioBus, AudioEngine, Chant, CrowdMood, CrowdReaction, MenuTrack, Scoreline,
+    Sound, StadiumEvent, StandVoice,
 };
 
 fn main() {
@@ -51,8 +51,11 @@ fn main() {
     }
 
     // Eventos del partido: la tribuna reacciona a cada jugada. El marcador
-    // tensiona la mezcla (local perdiendo).
+    // tensiona la mezcla (local perdiendo) y cada evento deja su línea de
+    // relato en la cola.
     engine.set_scoreline(Scoreline::new(0, 1));
+    engine.set_commentary_teams("Río Plate", "Boca del Sur");
+    let mut clock = 12.0f32;
     for event in [
         StadiumEvent::Shot { on_target: true },
         StadiumEvent::Save,
@@ -63,11 +66,17 @@ fn main() {
         StadiumEvent::AddedTime,
         StadiumEvent::FullTime,
     ] {
-        engine.play_event(event);
+        if let Some(line) = engine.call_event(event, clock) {
+            println!("relato agendado [{}]: {}", line.clock_label(), line.text);
+        }
         for _ in 0..12 {
             engine.update();
             sleep(Duration::from_millis(20));
         }
+        while let Some(line) = engine.next_commentary(clock + 1.0) {
+            println!("relato [{}]: {}", line.clock_label(), line.text);
+        }
+        clock += 4.0;
     }
     engine.set_scoreline(Scoreline::new(2, 1));
 
@@ -82,6 +91,15 @@ fn main() {
             sleep(Duration::from_millis(20));
         }
     }
+    engine.set_stand_chant(None);
+
+    // Rotación automática de cantos: el fondo de tribuna cambia solo.
+    engine.set_auto_chant(true);
+    for _ in 0..20 {
+        engine.update();
+        sleep(Duration::from_millis(20));
+    }
+    engine.set_auto_chant(false);
     engine.set_stand_chant(None);
 
     // Ambiente climático: lluvia, tormenta con truenos, cambio a viento y
@@ -103,8 +121,14 @@ fn main() {
     }
     engine.set_weather_ambience(None);
 
-    // Música de menú en loop, con fundido de entrada y salida.
-    engine.start_menu_music();
+    // Música de menú en loop, con pistas y volumen por bus.
+    engine.set_bus_volume(AudioBus::Music, 0.6);
+    engine.start_menu_music_track(MenuTrack::Calm);
+    for _ in 0..10 {
+        engine.update();
+        sleep(Duration::from_millis(20));
+    }
+    engine.set_menu_music_track(MenuTrack::Tension);
     for _ in 0..10 {
         engine.update();
         sleep(Duration::from_millis(20));

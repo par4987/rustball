@@ -244,17 +244,20 @@ pub fn draw_card(
     }
     let cx = p.x.round() as i32;
     let cy = p.y.round() as i32;
-    let radius = (0.68 * p.scale).clamp(3.0, 22.0) as i32;
+    // Mismo radio que la figura del árbitro: el brazo y la tarjeta quedan
+    // pegados a su cuerpo en cualquier plano.
+    let radius = crate::sprite::sprite_radius(p.scale, 0.72, 3.0, 96.0);
 
     // El árbitro de base (camiseta oscura con vivos amarillos), mirando a cámara.
     pitch::draw_referee(fb, camera, position, Vec2::new(0.0, -1.0));
 
     let reach = radius as f32;
-    // Brazo: del hombro a la mano; la mano sube del bolsillo a lo alto.
-    let shoulder = (cx + radius / 3, cy - radius / 2);
+    // Brazo: del hombro de la figura a la mano; la mano sube del bolsillo a lo
+    // alto. El hombro queda a la altura del torso del árbitro dibujado.
+    let shoulder = (cx + radius / 4, cy - radius);
     let hand = (
-        cx + (reach * (0.55 + 0.30 * progress)).round() as i32,
-        cy + (reach * (0.35 - 1.80 * progress)).round() as i32,
+        cx + (reach * (0.45 + 0.35 * progress)).round() as i32,
+        cy - (reach * (0.85 + 1.05 * progress)).round() as i32,
     );
     let arm_color = pitch::DEFAULT_SKIN_TONE;
     fb.draw_line_thick(
@@ -267,13 +270,64 @@ pub fn draw_card(
     );
     let hand_radius = (radius / 5).max(1);
     fb.fill_circle(hand.0, hand.1, hand_radius, arm_color);
+    let card_w = ((reach * (0.30 + 0.28 * progress)).round() as i32).max(2);
+    let card_h = ((card_w as f32 * 1.45).round() as i32).max(3);
+    draw_card_shape(fb, hand, hand_radius, card_w, card_h, color, progress);
+}
 
+/// Dibuja solo el gesto de la tarjeta (brazo y tarjeta) desde un hombro ya
+/// proyectado en pantalla.
+///
+/// Sirve para superponerlo a un árbitro que dibuja el llamador, por ejemplo su
+/// malla 3D en el partido. `scale` es la escala proyectada de la cámara
+/// (píxeles por metro): el brazo y la tarjeta mantienen proporción humana.
+pub fn draw_card_gesture(
+    fb: &mut Framebuffer,
+    shoulder: (i32, i32),
+    scale: f32,
+    color: Color,
+    progress: f32,
+) {
+    let progress = card_progress(progress);
+    let scale = if scale.is_finite() {
+        scale.clamp(1.0, 400.0)
+    } else {
+        8.0
+    };
+    let hand = (
+        shoulder.0 + (scale * (0.16 + 0.16 * progress)).round() as i32,
+        shoulder.1 - (scale * (0.05 + 0.55 * progress)).round() as i32,
+    );
+    let arm_color = pitch::DEFAULT_SKIN_TONE;
+    fb.draw_line_thick(
+        shoulder.0,
+        shoulder.1,
+        hand.0,
+        hand.1,
+        ((scale * 0.05).round() as i32).max(1),
+        arm_color.shade(0.95),
+    );
+    let hand_radius = ((scale * 0.04).round() as i32).max(1);
+    fb.fill_circle(hand.0, hand.1, hand_radius, arm_color);
+    let card_w = ((scale * (0.16 + 0.08 * progress)).round() as i32).max(2);
+    let card_h = ((card_w as f32 * 1.45).round() as i32).max(3);
+    draw_card_shape(fb, hand, hand_radius, card_w, card_h, color, progress);
+}
+
+/// Tarjeta en la mano ya resuelta: halo, rectángulo inclinado, borde y brillo.
+fn draw_card_shape(
+    fb: &mut Framebuffer,
+    hand: (i32, i32),
+    hand_radius: i32,
+    card_w: i32,
+    card_h: i32,
+    color: Color,
+    progress: f32,
+) {
     // La tarjeta aparece al despegarse del bolsillo; crece y se endereza.
     if progress <= 0.02 {
         return;
     }
-    let card_w = ((reach * (0.30 + 0.28 * progress)).round() as i32).max(2);
-    let card_h = ((card_w as f32 * 1.45).round() as i32).max(3);
     let center = (hand.0, hand.1 - card_h / 2 - hand_radius);
     // Halo tenue detrás: refuerza el momento de la amonestación.
     fb.blend_ellipse(
@@ -563,6 +617,13 @@ pub fn draw_transition_veil(fb: &mut Framebuffer, elapsed: f32, duration: f32, c
 // Transición entre escenas
 // ---------------------------------------------------------------------------
 
+/// Pico de opacidad del velo en una transición suave.
+///
+/// Volver al juego desde un festejo, una repetición o la presentación no debe
+/// tapar la escena con negro pleno: alcanza con un velo parcial para que el
+/// corte de cámara no salte.
+pub const SOFT_TRANSITION_PEAK: f32 = 0.45;
+
 /// Fundido de transición entre juego, festejo y repetición.
 ///
 /// Guarda el tiempo transcurrido y la duración; el velo se calcula con
@@ -571,6 +632,8 @@ pub fn draw_transition_veil(fb: &mut Framebuffer, elapsed: f32, duration: f32, c
 pub struct SceneTransition {
     elapsed: f32,
     duration: f32,
+    /// Opacidad máxima del velo (1 = negro pleno).
+    peak: f32,
 }
 
 impl SceneTransition {
@@ -579,11 +642,28 @@ impl SceneTransition {
         Self::default()
     }
 
-    /// Arranca una transición de `duration` segundos.
+    /// Arranca una transición de `duration` segundos que llega a negro pleno.
     pub fn trigger(&mut self, duration: f32) {
+        self.start(duration, 1.0);
+    }
+
+    /// Arranca una transición suave: el velo nunca llega a negro pleno.
+    ///
+    /// Se usa al volver al juego (reinicio desde el círculo central, fin de una
+    /// repetición): un instante de pantalla negra no aporta nada.
+    pub fn trigger_soft(&mut self, duration: f32) {
+        self.start(duration, SOFT_TRANSITION_PEAK);
+    }
+
+    fn start(&mut self, duration: f32, peak: f32) {
         self.elapsed = 0.0;
         self.duration = if duration.is_finite() {
             duration.max(0.0)
+        } else {
+            0.0
+        };
+        self.peak = if peak.is_finite() {
+            peak.clamp(0.0, 1.0)
         } else {
             0.0
         };
@@ -604,12 +684,22 @@ impl SceneTransition {
 
     /// Intensidad del velo 0..1.
     pub fn factor(&self) -> f32 {
-        transition_gate(self.elapsed, self.duration)
+        (transition_gate(self.elapsed, self.duration) * self.peak).clamp(0.0, 1.0)
+    }
+
+    /// Pico de opacidad configurado para esta transición.
+    pub fn peak(&self) -> f32 {
+        self.peak
     }
 
     /// Dibuja el velo sobre toda la pantalla.
     pub fn draw(&self, fb: &mut Framebuffer, color: Color) {
-        draw_transition_veil(fb, self.elapsed, self.duration, color);
+        let factor = self.factor();
+        if factor <= 0.001 {
+            return;
+        }
+        let (w, h) = (fb.width() as i32, fb.height() as i32);
+        fb.blend_rect(0, 0, w, h, color, factor);
     }
 
     /// Tiempo transcurrido (segundos).
@@ -1807,12 +1897,14 @@ mod tests {
         assert!(!transition.is_active());
         assert_eq!(transition.factor(), 0.0);
         transition.trigger(1.0);
+        assert_eq!(transition.peak(), 1.0);
         assert!(transition.is_active());
         transition.update(0.25);
         let early = transition.factor();
         transition.update(0.25);
         let middle = transition.factor();
         assert!(middle > early, "el velo se cierra: {middle} vs {early}");
+        assert!((middle - 1.0).abs() < 1e-6, "negro pleno en el medio: {middle}");
         transition.update(0.3);
         assert!(transition.factor() < middle, "y se vuelve a abrir");
         transition.update(1.0);
@@ -1827,6 +1919,32 @@ mod tests {
         assert!(transition.factor().is_finite());
         let mut fb = Framebuffer::new(4, 4);
         transition.draw(&mut fb, Color::BLACK);
+    }
+
+    #[test]
+    fn soft_transition_never_goes_fully_black() {
+        // La vuelta al juego (kickoff desde el círculo central) usa un velo
+        // parcial: nunca tapa la escena con negro pleno.
+        let mut transition = SceneTransition::new();
+        transition.trigger_soft(0.45);
+        assert_eq!(transition.peak(), SOFT_TRANSITION_PEAK);
+        let mut peak = 0.0f32;
+        for _ in 0..=90 {
+            transition.update(0.005);
+            peak = peak.max(transition.factor());
+        }
+        assert!(
+            peak <= SOFT_TRANSITION_PEAK + 1e-6,
+            "el velo suave llegó a {peak}"
+        );
+        assert!(peak > 0.2, "el velo suave no se vio: {peak}");
+        assert!(!transition.is_active());
+        // Un pico inválido no deja un velo eterno ni fuera de rango.
+        transition.trigger_soft(f32::NAN);
+        assert!(!transition.is_active());
+        transition.trigger_soft(0.5);
+        transition.update(f32::INFINITY);
+        assert!(transition.factor().is_finite());
     }
 
     // -- Intro -------------------------------------------------------------

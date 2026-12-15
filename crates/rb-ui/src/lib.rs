@@ -15,6 +15,7 @@ pub mod editor;
 pub mod fields;
 pub mod gameplan;
 pub mod hub;
+pub mod kits;
 pub mod legend;
 pub mod lineup;
 pub mod match_mode;
@@ -66,6 +67,11 @@ pub use hub::{
     cards_from_menu, hint_for_action, hint_for_command, hint_for_screen, kind_for_action,
     kind_for_command, kind_for_screen, CardGrid, CardKind, FocusTrail, MenuCard, MenuTransition,
     Rect,
+};
+pub use kits::{
+    alternate_color, color_distance, colors_clash, delta_e2000, delta_e76, select_match_kits,
+    select_match_kits_with, KitChoice, KitPriority, KitSource, Lab, MatchKits, Rgb, TeamKit,
+    TeamSide, ALTERNATE_COUNT, CLASH_THRESHOLD, DEFAULT_KIT_PRIORITY, SAFETY_COLORS,
 };
 pub use legend::{
     legends_dir, LegendCareer, LegendField, LegendMatch, LegendPlayer, LegendSeasonRecord,

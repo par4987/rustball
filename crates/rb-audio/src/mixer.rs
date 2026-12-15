@@ -6,9 +6,10 @@
 
 use crate::stadium::{Chant, Scoreline, StandVoice};
 use crate::synth::{
-    render_ambience_loop, render_chant_loop, render_crowd_loop_for, render_menu_music, render_sound,
+    render_ambience_loop, render_chant_loop, render_crowd_loop_for, render_menu_music_track,
+    render_sound,
 };
-use crate::{AmbienceKind, CrowdMood, Sound};
+use crate::{AmbienceKind, AudioBus, CrowdMood, MenuTrack, Sound};
 
 /// Máximo de one-shots que pueden sonar a la vez.
 pub const MAX_VOICES: usize = 16;
@@ -60,6 +61,9 @@ struct Crowd {
 
 /// Música de menú en loop con su rampa de entrada/salida.
 struct Music {
+    track: MenuTrack,
+    /// Pista pedida que entra recién en la costura del loop.
+    pending_track: Option<MenuTrack>,
     samples: Vec<f32>,
     position: usize,
     gain: f32,
@@ -193,8 +197,16 @@ pub struct Mixer {
     chant: Option<ChantLayer>,
     /// Canto pedido aunque todavía no esté sonando.
     requested_chant: Option<Chant>,
+    /// Rotación automática de cantos (evita el bucle monótono).
+    auto_chant: bool,
     /// Voz de tribuna (equipo) que tiñe los cantos.
     stand_voice: StandVoice,
+    /// Pista de música de menú pedida.
+    menu_track: MenuTrack,
+    /// Volumen por bus (el maestro vive en `volume`).
+    bus_volumes: [f32; AudioBus::COUNT],
+    /// Mute por bus (el maestro vive en `muted`).
+    bus_muted: [bool; AudioBus::COUNT],
     /// Marcador que tensiona la mezcla.
     scoreline: Scoreline,
     /// Tensión actual (rampa hacia la del marcador).
@@ -219,7 +231,11 @@ impl Mixer {
             ambience: None,
             chant: None,
             requested_chant: None,
+            auto_chant: false,
             stand_voice: StandVoice::Home,
+            menu_track: MenuTrack::Main,
+            bus_volumes: [1.0; AudioBus::COUNT],
+            bus_muted: [false; AudioBus::COUNT],
             scoreline: Scoreline::DRAW,
             tension: Scoreline::DRAW.tension(),
             duck: 0.0,
@@ -242,6 +258,51 @@ impl Mixer {
 
     pub fn is_muted(&self) -> bool {
         self.muted
+    }
+
+    /// Volumen de un bus en [0, 1].
+    ///
+    /// [`AudioBus::Master`] es el mismo volumen maestro de
+    /// [`Mixer::set_volume`]; el resto son buses independientes que arrancan al
+    /// máximo para no cambiar la mezcla por defecto.
+    pub fn set_bus_volume(&mut self, bus: AudioBus, volume: f32) {
+        match bus {
+            AudioBus::Master => self.set_volume(volume),
+            _ => self.bus_volumes[bus.index()] = volume.clamp(0.0, 1.0),
+        }
+    }
+
+    /// Volumen actual de un bus.
+    pub fn bus_volume(&self, bus: AudioBus) -> f32 {
+        match bus {
+            AudioBus::Master => self.volume,
+            _ => self.bus_volumes[bus.index()],
+        }
+    }
+
+    /// Mute de un bus.
+    pub fn set_bus_muted(&mut self, bus: AudioBus, muted: bool) {
+        match bus {
+            AudioBus::Master => self.set_muted(muted),
+            _ => self.bus_muted[bus.index()] = muted,
+        }
+    }
+
+    /// ¿El bus está muteado?
+    pub fn bus_muted(&self, bus: AudioBus) -> bool {
+        match bus {
+            AudioBus::Master => self.muted,
+            _ => self.bus_muted[bus.index()],
+        }
+    }
+
+    /// Ganancia efectiva de un bus no maestro (0 si está muteado).
+    fn bus_gain(&self, bus: AudioBus) -> f32 {
+        if self.bus_muted[bus.index()] {
+            0.0
+        } else {
+            self.bus_volumes[bus.index()]
+        }
     }
 
     /// Encola un efecto. Si ya hay demasiados, descarta el más viejo.
@@ -331,6 +392,10 @@ impl Mixer {
 
     /// Prende o apaga el canto de tribuna en loop.
     pub fn set_stand_chant(&mut self, chant: Option<Chant>) {
+        // Pedir explícitamente "sin canto" apaga también la rotación automática.
+        if chant.is_none() {
+            self.auto_chant = false;
+        }
         self.requested_chant = chant;
         let target = if chant.is_some() { 1.0 } else { 0.0 };
         if let Some(layer) = self.chant.as_mut() {
@@ -339,8 +404,12 @@ impl Mixer {
         if self.chant.is_none() {
             if let Some(chant) = chant {
                 let mood = self.chant_mood();
-                self.chant =
-                    Some(ChantLayer::new(chant, self.stand_voice, mood, self.sample_rate));
+                self.chant = Some(ChantLayer::new(
+                    chant,
+                    self.stand_voice,
+                    mood,
+                    self.sample_rate,
+                ));
             }
         }
     }
@@ -360,16 +429,72 @@ impl Mixer {
         self.stand_voice
     }
 
+    /// Prende o apaga la rotación automática de cantos.
+    ///
+    /// Al prenderla sin canto pedido arranca con el patrón que corresponde al
+    /// momento (tranquilo: canto; ataque: aplausos; gol: silbidos) y al
+    /// terminar cada vuelta pasa al siguiente. Así el fondo de tribuna varía
+    /// solo, sin que la app tenga que manejar el repertorio.
+    pub fn set_auto_chant(&mut self, auto: bool) {
+        self.auto_chant = auto;
+        if auto && self.requested_chant.is_none() {
+            let mood = self.chant_mood();
+            let chant = match mood {
+                CrowdMood::Calm => Chant::Song,
+                CrowdMood::Attack => Chant::Clap,
+                CrowdMood::Goal => Chant::Whistle,
+            };
+            self.set_stand_chant(Some(chant));
+        }
+    }
+
+    /// ¿La rotación automática de cantos está prendida?
+    pub fn is_auto_chant(&self) -> bool {
+        self.auto_chant
+    }
+
     /// Arranca la música de menú en loop.
     pub fn start_menu_music(&mut self) {
+        self.start_menu_music_track(self.menu_track);
+    }
+
+    /// Arranca la música de menú en loop con una pista.
+    pub fn start_menu_music_track(&mut self, track: MenuTrack) {
+        self.menu_track = track;
         let sample_rate = self.sample_rate;
-        let music = self.music.get_or_insert_with(|| Music {
-            samples: render_menu_music(sample_rate),
-            position: 0,
-            gain: 0.0,
-            target: 0.0,
-        });
-        music.target = 1.0;
+        match self.music.as_mut() {
+            Some(music) => {
+                if music.track != track {
+                    music.pending_track = Some(track);
+                }
+                music.target = 1.0;
+            }
+            None => {
+                self.music = Some(Music {
+                    track,
+                    pending_track: None,
+                    samples: render_menu_music_track(track, sample_rate),
+                    position: 0,
+                    gain: 0.0,
+                    target: 1.0,
+                });
+            }
+        }
+    }
+
+    /// Pide otra pista de menú: entra en la costura del loop, sin cortar.
+    pub fn set_menu_music_track(&mut self, track: MenuTrack) {
+        self.menu_track = track;
+        if let Some(music) = &mut self.music {
+            if music.track != track {
+                music.pending_track = Some(track);
+            }
+        }
+    }
+
+    /// Pista de menú pedida.
+    pub fn menu_music_track(&self) -> MenuTrack {
+        self.menu_track
     }
 
     /// Detiene la música de menú con un fundido corto.
@@ -476,7 +601,16 @@ impl Mixer {
         let chant_mood = CrowdMood::from_intensity(effective_intensity);
         let requested_chant = self.requested_chant;
         let stand_voice = self.stand_voice;
+        let auto_chant = self.auto_chant;
         let sample_rate = self.sample_rate;
+        // Ganancia de cada bus, resuelta una vez por bloque.
+        let fx_gain = self.bus_gain(AudioBus::Effects);
+        let crowd_gain = self.bus_gain(AudioBus::Crowd);
+        let chant_gain = self.bus_gain(AudioBus::Chant);
+        let music_gain = self.bus_gain(AudioBus::Music);
+        let ambience_gain = self.bus_gain(AudioBus::Ambience);
+        // Si la rotación automática cambia el canto, se refleja al terminar.
+        let mut rotated_chant = None;
 
         for slot in out.iter_mut() {
             let mut acc = 0.0f32;
@@ -500,7 +634,7 @@ impl Mixer {
             while i < self.voices.len() {
                 let voice = &mut self.voices[i];
                 if voice.position < voice.samples.len() {
-                    acc += voice.samples[voice.position];
+                    acc += voice.samples[voice.position] * fx_gain;
                     voice.position += 1;
                     i += 1;
                 } else {
@@ -519,7 +653,7 @@ impl Mixer {
                     for (samples, level) in crowd.loops.iter().zip(crowd.levels.iter()) {
                         layer += samples[crowd.position] * level;
                     }
-                    acc += layer * crowd.gain * duck_crowd;
+                    acc += layer * crowd.gain * duck_crowd * crowd_gain;
                 }
                 crowd.position = (crowd.position + 1) % crowd.loops[0].len();
             }
@@ -529,14 +663,28 @@ impl Mixer {
             if let Some(chant) = &mut self.chant {
                 ramp_toward(&mut chant.gain, chant.target_gain, chant_ramp);
                 if chant.gain > 0.0 {
-                    acc += chant.samples[chant.position] * chant.gain * tension_gain * duck_crowd;
+                    acc += chant.samples[chant.position]
+                        * chant.gain
+                        * tension_gain
+                        * duck_crowd
+                        * chant_gain;
                 }
                 chant.position += 1;
                 if chant.position >= chant.samples.len() {
                     // Vuelta nueva: cambia la frase y se adapta al momento.
                     chant.position = 0;
-                    if let Some(requested) = requested_chant {
+                    // Con rotación automática pasa al patrón siguiente; si no,
+                    // manda el canto pedido por la app.
+                    let next = if auto_chant {
+                        Some(requested_chant.unwrap_or(chant.chant).next())
+                    } else {
+                        requested_chant
+                    };
+                    if let Some(requested) = next {
                         chant.chant = requested;
+                    }
+                    if auto_chant {
+                        rotated_chant = Some(chant.chant);
                     }
                     chant.voice = stand_voice;
                     chant.advance_round(chant_mood, sample_rate);
@@ -547,16 +695,27 @@ impl Mixer {
             if let Some(music) = &mut self.music {
                 ramp_toward(&mut music.gain, music.target, music_ramp);
                 if music.gain > 0.0 {
-                    acc += music.samples[music.position] * music.gain * duck_crowd;
+                    acc += music.samples[music.position] * music.gain * duck_crowd * music_gain;
                 }
-                music.position = (music.position + 1) % music.samples.len();
+                music.position += 1;
+                if music.position >= music.samples.len() {
+                    music.position = 0;
+                    // La pista pedida entra en la costura: sin corte audible.
+                    if let Some(track) = music.pending_track.take() {
+                        music.track = track;
+                        music.samples = render_menu_music_track(track, sample_rate);
+                    }
+                }
             }
 
             // Ambiente climático: loop con su propia rampa de entrada/salida.
             if let Some(ambience) = &mut self.ambience {
                 ramp_toward(&mut ambience.gain, ambience.target_gain, ambience_ramp);
                 if ambience.gain > 0.0 {
-                    acc += ambience.samples[ambience.position] * ambience.gain * duck_ambience;
+                    acc += ambience.samples[ambience.position]
+                        * ambience.gain
+                        * duck_ambience
+                        * ambience_gain;
                 }
                 ambience.position = (ambience.position + 1) % ambience.samples.len();
             }
@@ -567,6 +726,10 @@ impl Mixer {
                 soft_limit(acc * self.volume)
             };
             *slot = (sample * i16::MAX as f32).round() as i16;
+        }
+
+        if let Some(chant) = rotated_chant {
+            self.requested_chant = Some(chant);
         }
 
         // Cambio de clima pendiente: recién cuando el anterior llegó a cero.
@@ -647,6 +810,12 @@ impl Mixer {
     #[cfg(test)]
     fn crowd_targets(&self) -> Option<[f32; CrowdMood::COUNT]> {
         self.crowd.as_ref().map(|crowd| crowd.targets)
+    }
+
+    /// Pista de música que suena ahora (para tests de cambio de pista).
+    #[cfg(test)]
+    fn playing_menu_track(&self) -> Option<MenuTrack> {
+        self.music.as_ref().map(|music| music.track)
     }
 }
 
@@ -931,7 +1100,9 @@ mod tests {
             mixer.set_crowd_intensity(0.3);
             mixer.set_scoreline(scoreline);
             let _ = mix(&mut mixer, 8_000);
-            mixer.crowd_targets().expect("la tribuna debería estar activa")
+            mixer
+                .crowd_targets()
+                .expect("la tribuna debería estar activa")
         };
         let losing = targets(Scoreline::new(0, 2));
         let draw = targets(Scoreline::DRAW);
@@ -1022,5 +1193,136 @@ mod tests {
             peak > 20_000,
             "la mezcla densa no llegó a saturar el limitador: {peak}"
         );
+    }
+
+    #[test]
+    fn bus_volumes_and_mutes_are_independent() {
+        let mut mixer = Mixer::new(8_000);
+        assert_eq!(mixer.bus_volume(AudioBus::Master), mixer.volume());
+        for bus in AudioBus::ALL {
+            assert!(!mixer.bus_muted(bus), "{bus:?} arrancó muteado");
+        }
+        mixer.set_bus_volume(AudioBus::Music, 2.0);
+        assert_eq!(mixer.bus_volume(AudioBus::Music), 1.0);
+        mixer.set_bus_volume(AudioBus::Music, -1.0);
+        assert_eq!(mixer.bus_volume(AudioBus::Music), 0.0);
+        mixer.set_bus_volume(AudioBus::Music, 0.4);
+        assert_eq!(mixer.bus_volume(AudioBus::Music), 0.4);
+        // Los buses no se pisan entre sí.
+        assert_eq!(mixer.bus_volume(AudioBus::Crowd), 1.0);
+        // El bus maestro es el volumen/mute de siempre.
+        mixer.set_bus_volume(AudioBus::Master, 0.5);
+        assert_eq!(mixer.volume(), 0.5);
+        mixer.set_bus_muted(AudioBus::Master, true);
+        assert!(mixer.is_muted());
+    }
+
+    #[test]
+    fn music_bus_can_be_muted_and_scaled() {
+        let mut mixer = Mixer::new(8_000);
+        mixer.start_menu_music();
+        let _ = mix(&mut mixer, 4_000); // rampa de entrada
+        mixer.set_bus_muted(AudioBus::Music, true);
+        assert!(mix(&mut mixer, 4_000).iter().all(|s| *s == 0));
+        mixer.set_bus_muted(AudioBus::Music, false);
+        assert!(mix(&mut mixer, 4_000).iter().any(|s| *s != 0));
+
+        let energy = |volume: f32| {
+            let mut mixer = Mixer::new(8_000);
+            mixer.start_menu_music();
+            mixer.set_bus_volume(AudioBus::Music, volume);
+            let _ = mix(&mut mixer, 4_000);
+            rms(&mix(&mut mixer, 8_000))
+        };
+        let full = energy(1.0);
+        let half = energy(0.5);
+        assert!(full > 0.0, "la música quedó muda al máximo");
+        assert!(half < full, "bajar el bus no bajó la energía");
+        assert!(half > 0.0, "el bus a mitad quedó mudo");
+    }
+
+    #[test]
+    fn effects_bus_mute_silences_one_shots() {
+        let mut mixer = Mixer::new(8_000);
+        mixer.set_bus_muted(AudioBus::Effects, true);
+        mixer.play(Sound::Whistle);
+        assert!(mix(&mut mixer, 4_096).iter().all(|s| *s == 0));
+    }
+
+    #[test]
+    fn crowd_bus_volume_scales_the_ambience() {
+        let energy = |volume: f32| {
+            let mut mixer = Mixer::new(8_000);
+            mixer.start_crowd();
+            mixer.set_bus_volume(AudioBus::Crowd, volume);
+            let _ = mix(&mut mixer, 8_000); // rampa de entrada
+            rms(&mix(&mut mixer, 8_000))
+        };
+        let full = energy(1.0);
+        let half = energy(0.5);
+        assert!(full > 0.0, "la tribuna quedó muda al máximo");
+        assert!(half < full, "bajar el bus no bajó la energía");
+        assert!(half > 0.0, "el bus a mitad quedó mudo");
+    }
+
+    #[test]
+    fn auto_chant_rotates_the_repertoire() {
+        let sr = 8_000;
+        let mut mixer = Mixer::new(sr);
+        mixer.start_crowd();
+        assert!(!mixer.is_auto_chant());
+        mixer.set_auto_chant(true);
+        assert!(mixer.is_auto_chant());
+        // Tribuna tranquila: arranca con el canto.
+        assert_eq!(mixer.stand_chant(), Some(Chant::Song));
+        let loop_len = (crate::CHANT_LOOP_SECONDS * sr as f32) as usize;
+        let _ = mix(&mut mixer, loop_len);
+        assert_eq!(mixer.stand_chant(), Some(Chant::Clap));
+        assert_eq!(mixer.chant_round(), Some(1));
+        let _ = mix(&mut mixer, loop_len);
+        assert_eq!(mixer.stand_chant(), Some(Chant::Whistle));
+        // El repertorio da la vuelta: no se agota.
+        let _ = mix(&mut mixer, loop_len);
+        assert_eq!(mixer.stand_chant(), Some(Chant::Song));
+        // Pedir "sin canto" apaga la rotación automática.
+        mixer.set_stand_chant(None);
+        assert!(!mixer.is_auto_chant());
+        let _ = mix(&mut mixer, sr as usize);
+        mixer.stop_crowd();
+        let _ = mix(&mut mixer, sr as usize);
+    }
+
+    #[test]
+    fn menu_music_track_switches_at_loop_seam() {
+        let sr = 8_000;
+        let mut mixer = Mixer::new(sr);
+        mixer.start_menu_music();
+        assert_eq!(mixer.menu_music_track(), MenuTrack::Main);
+        assert_eq!(mixer.playing_menu_track(), Some(MenuTrack::Main));
+        mixer.set_menu_music_track(MenuTrack::Tension);
+        assert_eq!(mixer.menu_music_track(), MenuTrack::Tension);
+        // Todavía suena la anterior: el cambio entra en la costura.
+        let _ = mix(&mut mixer, 1_000);
+        assert_eq!(mixer.playing_menu_track(), Some(MenuTrack::Main));
+        let loop_len = (crate::MENU_MUSIC_LOOP_SECONDS * sr as f32) as usize;
+        let _ = mix(&mut mixer, loop_len);
+        assert_eq!(mixer.playing_menu_track(), Some(MenuTrack::Tension));
+    }
+
+    #[test]
+    fn mixing_with_buses_and_auto_chant_is_deterministic() {
+        let setup = |mixer: &mut Mixer| {
+            mixer.start_crowd();
+            mixer.set_auto_chant(true);
+            mixer.start_menu_music_track(MenuTrack::Calm);
+            mixer.set_bus_volume(AudioBus::Crowd, 0.6);
+            mixer.set_bus_volume(AudioBus::Music, 0.4);
+            mixer.play(Sound::Goal);
+        };
+        let mut a = Mixer::new(22_050);
+        let mut b = Mixer::new(22_050);
+        setup(&mut a);
+        setup(&mut b);
+        assert_eq!(mix(&mut a, 4_096), mix(&mut b, 4_096));
     }
 }

@@ -711,7 +711,7 @@ impl MatchEngine {
         let hands_allowed = geometry::in_penalty_area(
             self.teams[team].players[index].pos,
             self.defending_goal_side(team),
-        );
+        ) && self.keeper_hands_allowed(team);
         match action {
             KeeperAction::Punt => {
                 if has_ball {
@@ -971,6 +971,7 @@ impl MatchEngine {
         p.kick_timer = 0.3;
         p.action_cooldown = 0.4;
         self.keeper_release[team] = 1.0;
+        self.keeper_holding_hands[team] = false;
         self.stats.keeper_hand_distributions[team] += 1;
     }
 
@@ -1001,6 +1002,7 @@ impl MatchEngine {
         p.kick_timer = p.kick_timer.max(0.3);
         p.action_cooldown = 0.6;
         self.keeper_release[team] = 0.8;
+        self.keeper_holding_hands[team] = false;
     }
 
     /// Variedad de saques con la mano de la IA: corto si hay opción, al hueco si

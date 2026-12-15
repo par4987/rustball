@@ -69,6 +69,10 @@ fn a_full_match_receives_passes_keeping_the_play_alive() {
     let mut dives = 0u32;
     let mut keeper_actions = 0u32;
     let mut goals = 0u32;
+    let mut throw_ins = 0u32;
+    let mut backpass_feet = 0u32;
+    let mut offsides = 0u32;
+    let mut dead_ball = 0f32;
     let mut depth_total = 0f32;
     for seed in 0..4u64 {
         let (engine, depth) = play(&world, &ids, seed);
@@ -81,6 +85,10 @@ fn a_full_match_receives_passes_keeping_the_play_alive() {
             + stats.keeper_parries[0]
             + stats.keeper_parries[1];
         goals += stats.shots[0] + stats.shots[1];
+        throw_ins += stats.throw_ins[0] + stats.throw_ins[1];
+        backpass_feet += stats.keeper_backpass_feet[0] + stats.keeper_backpass_feet[1];
+        offsides += stats.offsides[0] + stats.offsides[1];
+        dead_ball += stats.dead_ball_time;
         depth_total += depth;
     }
     assert!(receptions > 0, "debe haber recepciones");
@@ -92,6 +100,13 @@ fn a_full_match_receives_passes_keeping_the_play_alive() {
     assert!(dives > 0, "el arquero debe tirarse al menos una vez");
     assert!(keeper_actions > 0, "el arquero debe jugar con las manos");
     assert!(goals > 0);
+    assert!(throw_ins > 0, "los laterales se ejecutan con las manos");
+    assert!(
+        backpass_feet > 0,
+        "el arquero juega con los pies alguna cesión de un compañero"
+    );
+    assert!(offsides > 0, "el offside se cobra en partido");
+    assert!(dead_ball > 0.0, "las escenas de reglamento detienen el juego");
     let depth = depth_total / 4.0;
     assert!(depth < 12.0, "el arquero se mantiene cerca del arco: {depth}");
 }

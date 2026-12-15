@@ -146,6 +146,76 @@ pub(crate) fn draw_player(
     radius: i32,
     player: &PlayerSprite,
 ) {
+    draw_figure(fb, cx, cy, radius, player, FigureKit::player(player.kit));
+}
+
+/// Dibuja un árbitro con la misma figura humanoide que un jugador, pero con
+/// indumentaria propia: camiseta contrastante, short y medias negros y sin
+/// dorsal. La orientación y la zancada salen del [`PlayerSprite`] recibido.
+pub(crate) fn draw_referee(
+    fb: &mut Framebuffer,
+    cx: i32,
+    cy: i32,
+    radius: i32,
+    referee: &PlayerSprite,
+) {
+    draw_figure(
+        fb,
+        cx,
+        cy,
+        radius,
+        referee,
+        FigureKit::referee(referee.kit),
+    );
+}
+
+/// Prendas de la figura: cada una con su color y si lleva dorsal.
+#[derive(Debug, Clone, Copy)]
+struct FigureKit {
+    shirt: Color,
+    shorts: Color,
+    socks: Color,
+    collar: Color,
+    boot: Color,
+    number: bool,
+}
+
+impl FigureKit {
+    /// Kit de jugador: short, medias y cuello derivan del color de camiseta.
+    fn player(kit: Color) -> Self {
+        Self {
+            shirt: kit,
+            shorts: kit.shade(0.58),
+            socks: kit.shade(1.05),
+            collar: kit.shade(1.28),
+            boot: BOOT,
+            number: true,
+        }
+    }
+
+    /// Kit de árbitro: camiseta a elección, resto negro reglamentario.
+    fn referee(shirt: Color) -> Self {
+        Self {
+            shirt,
+            shorts: Color::rgb(24, 24, 28),
+            socks: Color::rgb(26, 26, 30),
+            collar: Color::rgb(16, 16, 18),
+            boot: BOOT,
+            number: false,
+        }
+    }
+}
+
+/// Cuerpo común de la figura: las proporciones salen del radio y la paleta de
+/// prendas decide los colores (jugador o árbitro).
+fn draw_figure(
+    fb: &mut Framebuffer,
+    cx: i32,
+    cy: i32,
+    radius: i32,
+    player: &PlayerSprite,
+    kit: FigureKit,
+) {
     let radius = radius.max(1);
     let r = radius as f32;
     // Ejes de pantalla: `up` siempre mira arriba (el cuerpo es vertical aunque
@@ -199,14 +269,14 @@ pub(crate) fn draw_player(
         let (kx, ky) = px(knee);
         // Muslo: short encima, piel debajo.
         fb.draw_line_thick(hx, hy, kx, ky, limb_thickness, player.skin.shade(0.88));
-        fb.draw_line_thick(hx, hy, (hx + kx) / 2, (hy + ky) / 2, limb_thickness, player.kit.shade(0.62));
+        fb.draw_line_thick(hx, hy, (hx + kx) / 2, (hy + ky) / 2, limb_thickness, kit.shorts);
         // Canilla, media del kit con banda clara y botín.
         let sock_top = knee + (foot - knee) * 0.35;
         let (sx, sy) = px(sock_top);
         fb.draw_line_thick(kx, ky, sx, sy, limb_thickness, player.skin.shade(0.95));
-        fb.draw_line_thick(sx, sy, fx, fy, limb_thickness, player.kit.shade(1.05));
-        fb.fill_circle(fx, fy, boot_radius, BOOT);
-        fb.fill_circle(fx, fy, (boot_radius / 2).max(1), BOOT.shade(1.6));
+        fb.draw_line_thick(sx, sy, fx, fy, limb_thickness, kit.socks);
+        fb.fill_circle(fx, fy, boot_radius, kit.boot);
+        fb.fill_circle(fx, fy, (boot_radius / 2).max(1), kit.boot.shade(1.6));
     }
 
     // Torso: camiseta trapezoidal, hombros arriba y cadera abajo.
@@ -218,7 +288,7 @@ pub(crate) fn draw_player(
         px(bottom - side * (shoulders * 0.55)),
         px(bottom + side * (shoulders * 0.55)),
     ];
-    fb.fill_polygon(&torso, player.kit);
+    fb.fill_polygon(&torso, kit.shirt);
     for i in 0..torso.len() {
         let a = torso[i];
         let b = torso[(i + 1) % torso.len()];
@@ -231,11 +301,11 @@ pub(crate) fn draw_player(
         hip_x,
         hip_y,
         ((r * 0.36).round() as i32).max(1),
-        player.kit.shade(0.58),
+        kit.shorts,
     );
     for sign in [-1.0f32, 1.0] {
         let (sx, sy) = px(top + side * (shoulders * 0.78 * sign));
-        fb.fill_circle(sx, sy, ((r * 0.18).round() as i32).max(1), player.kit.shade(1.12));
+        fb.fill_circle(sx, sy, ((r * 0.18).round() as i32).max(1), kit.shirt.shade(1.12));
     }
     let collar = px(top);
     fb.draw_line(
@@ -243,7 +313,7 @@ pub(crate) fn draw_player(
         collar.1,
         px(torso_center).0,
         px(torso_center).1,
-        player.kit.shade(1.28),
+        kit.collar,
     );
     let (stripe_a, stripe_b) = (
         px(top + side * (shoulders * 0.45)),
@@ -254,7 +324,7 @@ pub(crate) fn draw_player(
         stripe_a.1,
         stripe_b.0,
         stripe_b.1,
-        player.kit.shade(1.35),
+        kit.shirt.shade(1.35),
         0.55,
     );
 
@@ -276,7 +346,7 @@ pub(crate) fn draw_player(
         let (ex, ey) = px(elbow);
         let (hx, hy) = px(hand);
         // Manga corta sobre el hombro.
-        fb.draw_line_thick(sx, sy, ex, ey, limb_thickness, player.kit.shade(1.06));
+        fb.draw_line_thick(sx, sy, ex, ey, limb_thickness, kit.shirt.shade(1.06));
         fb.draw_line_thick(ex, ey, hx, hy, limb_thickness, player.skin.shade(0.98));
         fb.fill_circle(hx, hy, hand_radius, player.skin);
     }
@@ -310,20 +380,22 @@ pub(crate) fn draw_player(
     // Dorsal sobre el torso, con el color que contrasta con el kit. Sólo se
     // dibuja si entra en el ancho de los hombros: en sprites chicos el número
     // taparía toda la camiseta (y se saldría de la figura).
-    let label = player.number.to_string();
-    let scale = ((r / 9.0).round() as i32).clamp(1, 2);
-    let text_w = text::text_width(&label, scale);
-    let text_h = text::text_height(scale);
-    if (text_w as f32) <= shoulders * 1.5 && radius >= 4 {
-        let (tx, ty) = px(torso_center + up * (r * 0.05));
-        text::draw_text(
-            fb,
-            tx - text_w / 2,
-            ty - text_h / 2,
-            &label,
-            contrast_color(player.kit),
-            scale,
-        );
+    if kit.number {
+        let label = player.number.to_string();
+        let scale = ((r / 9.0).round() as i32).clamp(1, 2);
+        let text_w = text::text_width(&label, scale);
+        let text_h = text::text_height(scale);
+        if (text_w as f32) <= shoulders * 1.5 && radius >= 4 {
+            let (tx, ty) = px(torso_center + up * (r * 0.05));
+            text::draw_text(
+                fb,
+                tx - text_w / 2,
+                ty - text_h / 2,
+                &label,
+                contrast_color(kit.shirt),
+                scale,
+            );
+        }
     }
 }
 

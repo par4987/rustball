@@ -22,6 +22,44 @@ pub const CHANT_LOOP_SECONDS: f32 = 8.0;
 /// Duración del loop de música de menú, en segundos (4 compases a 120 BPM).
 pub const MENU_MUSIC_LOOP_SECONDS: f32 = 8.0;
 
+/// Pista de música de menú.
+///
+/// Todas las pistas comparten el mismo largo de loop, así el mezclador puede
+/// cambiar de una a otra en la costura sin cortar el sonido.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub enum MenuTrack {
+    /// Tema principal: pad, bajo y arpegio animado.
+    #[default]
+    Main,
+    /// Versión tranquila: acordes largos y melodía dispersa, sin percusión.
+    Calm,
+    /// Versión tensa: menor, pulso grave y arpegio staccato.
+    Tension,
+}
+
+impl MenuTrack {
+    /// Cantidad de pistas.
+    pub const COUNT: usize = 3;
+
+    /// Todas las pistas.
+    pub const ALL: [MenuTrack; MenuTrack::COUNT] =
+        [MenuTrack::Main, MenuTrack::Calm, MenuTrack::Tension];
+
+    /// Texto para UI y logs.
+    pub fn label(self) -> &'static str {
+        match self {
+            MenuTrack::Main => "Tema principal",
+            MenuTrack::Calm => "Tranquila",
+            MenuTrack::Tension => "Tensa",
+        }
+    }
+
+    /// Pista siguiente (rota el repertorio).
+    pub fn next(self) -> MenuTrack {
+        MenuTrack::ALL[(self as usize + 1) % MenuTrack::COUNT]
+    }
+}
+
 /// Pico al que se normaliza cada efecto: deja margen para mezclar varios.
 const SOUND_PEAK: f32 = 0.85;
 /// Pico del loop de tribuna (el ambiente va por debajo de los efectos).
@@ -922,8 +960,7 @@ fn modulate_storm(samples: &mut [f32]) {
     let len = samples.len().max(1) as f32;
     for (i, sample) in samples.iter_mut().enumerate() {
         let phase = i as f32 / len;
-        let gust =
-            0.78 + 0.14 * (TAU * 2.0 * phase).sin() + 0.08 * (TAU * 5.0 * phase + 0.4).sin();
+        let gust = 0.78 + 0.14 * (TAU * 2.0 * phase).sin() + 0.08 * (TAU * 5.0 * phase + 0.4).sin();
         *sample *= gust;
     }
 }
@@ -1129,16 +1166,35 @@ fn add_shaker(out: &mut [f32], sample_rate: u32, start: f32, noise: &mut Noise, 
     }
 }
 
-/// Música de menú procedural en loop: pad de acordes, bajo, arpegio y shaker.
+/// Música de menú procedural en loop, en la pista principal.
 ///
 /// Es un loop de 8 s (4 compases a 120 BPM sobre Am–F–C–G). Todas las notas
 /// terminan dentro de su compás, así que la costura del loop queda en silencio
 /// y no hace click al repetir.
 pub fn render_menu_music(sample_rate: u32) -> Vec<f32> {
+    render_menu_music_track(MenuTrack::Main, sample_rate)
+}
+
+/// Música de menú para una pista, en loop y de forma determinista.
+///
+/// Todas las pistas miden lo mismo ([`MENU_MUSIC_LOOP_SECONDS`]) y dejan la
+/// costura en silencio, así que el mezclador puede cambiarlas al repetir sin
+/// que se escuche un corte.
+pub fn render_menu_music_track(track: MenuTrack, sample_rate: u32) -> Vec<f32> {
     let sample_rate = sample_rate.max(1);
-    let sr = sample_rate as f32;
-    let frames = (MENU_MUSIC_LOOP_SECONDS * sr) as usize;
+    let frames = (MENU_MUSIC_LOOP_SECONDS * sample_rate as f32) as usize;
     let mut out = vec![0.0f32; frames];
+    match track {
+        MenuTrack::Main => menu_music_main(&mut out, sample_rate),
+        MenuTrack::Calm => menu_music_calm(&mut out, sample_rate),
+        MenuTrack::Tension => menu_music_tension(&mut out, sample_rate),
+    }
+    normalize(&mut out, MUSIC_PEAK);
+    out
+}
+
+/// Tema principal: pad de acordes, bajo, arpegio y shaker.
+fn menu_music_main(out: &mut [f32], sample_rate: u32) {
     let bar = MENU_MUSIC_LOOP_SECONDS / 4.0; // 2 s por compás
     let beat = bar / 4.0; // 0,5 s
     let chords = [
@@ -1152,12 +1208,12 @@ pub fn render_menu_music(sample_rate: u32) -> Vec<f32> {
     for (bar_index, chord) in chords.iter().enumerate() {
         let start = bar_index as f32 * bar;
         // Pad sostenido del acorde.
-        add_pad(&mut out, sample_rate, start, bar, *chord, 0.30);
+        add_pad(out, sample_rate, start, bar, *chord, 0.30);
         for beat_index in 0..4 {
             let at = start + beat_index as f32 * beat;
             // Bajo en cada tiempo.
             add_note(
-                &mut out,
+                out,
                 sample_rate,
                 at,
                 beat * 0.9,
@@ -1166,13 +1222,13 @@ pub fn render_menu_music(sample_rate: u32) -> Vec<f32> {
                 3.0,
             );
             // Shaker en los contratiempos.
-            add_shaker(&mut out, sample_rate, at + beat * 0.5, &mut noise, 0.05);
+            add_shaker(out, sample_rate, at + beat * 0.5, &mut noise, 0.05);
         }
         // Arpegio de corcheas, una octava arriba del acorde.
         for step in 0..8 {
             let note = chord[[0usize, 1, 2, 1][step % 4]] * 2.0;
             add_note(
-                &mut out,
+                out,
                 sample_rate,
                 start + step as f32 * (beat / 2.0),
                 beat * 0.42,
@@ -1182,8 +1238,81 @@ pub fn render_menu_music(sample_rate: u32) -> Vec<f32> {
             );
         }
     }
-    normalize(&mut out, MUSIC_PEAK);
-    out
+}
+
+/// Versión tranquila: acordes largos, bajo sostenido y melodía dispersa.
+fn menu_music_calm(out: &mut [f32], sample_rate: u32) {
+    let bar = MENU_MUSIC_LOOP_SECONDS / 4.0;
+    let chords = [
+        [261.63f32, 329.63, 392.0], // C
+        [220.0, 261.63, 329.63],    // Am7
+        [174.61, 220.0, 261.63],    // Fmaj7
+        [196.0, 246.94, 293.66],    // G
+    ];
+    let roots = [130.81f32, 110.0, 87.31, 98.0];
+    for (bar_index, chord) in chords.iter().enumerate() {
+        let start = bar_index as f32 * bar;
+        add_pad(out, sample_rate, start, bar, *chord, 0.34);
+        // Bajo largo: una nota por compás.
+        add_note(
+            out,
+            sample_rate,
+            start,
+            bar * 0.9,
+            roots[bar_index],
+            0.20,
+            1.6,
+        );
+        // Melodía dispersa: dos notas suaves por compás, una octava arriba.
+        for (k, degree) in [1usize, 2].iter().enumerate() {
+            let at = start + 0.4 + k as f32 * 0.8;
+            add_note(out, sample_rate, at, 0.7, chord[*degree] * 2.0, 0.10, 2.4);
+        }
+    }
+}
+
+/// Versión tensa: menor, pulso grave obstinado y arpegio staccato.
+fn menu_music_tension(out: &mut [f32], sample_rate: u32) {
+    let bar = MENU_MUSIC_LOOP_SECONDS / 4.0;
+    let beat = bar / 4.0;
+    let chords = [
+        [146.83f32, 174.61, 220.0], // Dm
+        [116.54, 146.83, 174.61],   // Bb
+        [98.0, 116.54, 146.83],     // Gm
+        [110.0, 138.59, 164.81],    // A
+    ];
+    let roots = [73.42f32, 58.27, 49.0, 55.0];
+    let mut noise = Noise::new(0x7E45_0001);
+    for (bar_index, chord) in chords.iter().enumerate() {
+        let start = bar_index as f32 * bar;
+        add_pad(out, sample_rate, start, bar, *chord, 0.24);
+        for step in 0..8 {
+            let at = start + step as f32 * (beat / 2.0);
+            // Pulso grave obstinado.
+            add_note(
+                out,
+                sample_rate,
+                at,
+                beat * 0.35,
+                roots[bar_index],
+                0.16,
+                7.0,
+            );
+            // Arpegio staccato una octava arriba.
+            add_note(
+                out,
+                sample_rate,
+                at + beat * 0.25,
+                beat * 0.18,
+                chord[step % 3] * 2.0,
+                0.07,
+                14.0,
+            );
+            if step % 2 == 0 {
+                add_shaker(out, sample_rate, at, &mut noise, 0.035);
+            }
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1301,13 +1430,7 @@ fn add_chant_whistle(
 }
 
 /// Canto de cancha: frases de "olé" que rotan con la ronda y el momento.
-fn chant_song(
-    out: &mut [f32],
-    voice: StandVoice,
-    mood: CrowdMood,
-    round: u32,
-    sample_rate: u32,
-) {
+fn chant_song(out: &mut [f32], voice: StandVoice, mood: CrowdMood, round: u32, sample_rate: u32) {
     let root = match voice {
         StandVoice::Home => 196.0,
         StandVoice::Away => 174.61,
@@ -1327,7 +1450,14 @@ fn chant_song(
         };
         for &(offset, duration, degree) in syllables {
             let freq = root * scale[degree % scale.len()] * (1.0 + 0.01 * phrase as f32);
-            add_chant_note(out, sample_rate, start + offset, duration, freq, 0.5 * energy);
+            add_chant_note(
+                out,
+                sample_rate,
+                start + offset,
+                duration,
+                freq,
+                0.5 * energy,
+            );
         }
         // Palmas en los contratiempos, con más ganas cuanto más intenso.
         for (k, at) in [0.25f32, 1.0, 1.5].iter().enumerate() {
@@ -1338,13 +1468,7 @@ fn chant_song(
 }
 
 /// Aplausos rítmicos: patrón de palmas y pisotones que rota con la ronda.
-fn chant_claps(
-    out: &mut [f32],
-    voice: StandVoice,
-    mood: CrowdMood,
-    round: u32,
-    sample_rate: u32,
-) {
+fn chant_claps(out: &mut [f32], voice: StandVoice, mood: CrowdMood, round: u32, sample_rate: u32) {
     let energy = 0.5 + 0.5 * mood.intensity();
     let beat = 0.5f32;
     let offset = voice.beat_offset();
@@ -1384,7 +1508,14 @@ fn chant_whistles(
         StandVoice::Away => 2350.0,
     };
     let mood_shift = (mood.intensity() * 2.0).round() as usize;
-    let calls = [(0.2f32, 0.5f32), (1.2, 0.4), (2.6, 0.6), (4.0, 0.5), (5.2, 0.4), (6.4, 0.7)];
+    let calls = [
+        (0.2f32, 0.5f32),
+        (1.2, 0.4),
+        (2.6, 0.6),
+        (4.0, 0.5),
+        (5.2, 0.4),
+        (6.4, 0.7),
+    ];
     for (k, &(start, duration)) in calls.iter().enumerate() {
         // Dos grupos alternados: la ronda intercambia quién llama.
         let group = (k + round as usize + mood_shift) % 2;
@@ -1555,6 +1686,53 @@ mod tests {
                 "{chant:?}: el momento no varía el patrón"
             );
         }
+    }
+
+    #[test]
+    fn menu_tracks_are_distinct_seamless_and_deterministic() {
+        let sr = 8_000;
+        let expected = (MENU_MUSIC_LOOP_SECONDS * sr as f32) as usize;
+        let mut tracks = Vec::new();
+        for track in MenuTrack::ALL {
+            let samples = render_menu_music_track(track, sr);
+            assert_eq!(samples.len(), expected, "{track:?}: largo inesperado");
+            assert!(
+                samples.iter().all(|s| s.abs() <= 1.0),
+                "{track:?} fuera de rango"
+            );
+            // La costura empalma: el final del loop continúa en el comienzo.
+            let seam = (samples[0] - samples[samples.len() - 1]).abs();
+            assert!(seam < 0.05, "{track:?}: costura {seam}");
+            let peak = samples.iter().fold(0.0f32, |m, s| m.max(s.abs()));
+            assert!(peak > 0.2, "{track:?}: casi muda (pico {peak})");
+            assert_eq!(
+                samples,
+                render_menu_music_track(track, sr),
+                "{track:?} no es determinista"
+            );
+            tracks.push(samples);
+        }
+        for i in 0..tracks.len() {
+            for j in (i + 1)..tracks.len() {
+                assert_ne!(tracks[i], tracks[j], "dos pistas de menú suenan igual");
+            }
+        }
+        // El tema principal es el que expone la API histórica.
+        assert_eq!(render_menu_music(sr), tracks[0]);
+    }
+
+    #[test]
+    fn menu_track_catalog_rotates() {
+        assert_eq!(MenuTrack::ALL.len(), MenuTrack::COUNT);
+        let mut track = MenuTrack::Main;
+        for _ in 0..MenuTrack::COUNT {
+            track = track.next();
+        }
+        assert_eq!(track, MenuTrack::Main, "la rotación de pistas no cierra");
+        let mut labels: Vec<&str> = MenuTrack::ALL.iter().map(|t| t.label()).collect();
+        labels.sort_unstable();
+        labels.dedup();
+        assert_eq!(labels.len(), MenuTrack::COUNT);
     }
 
     #[test]

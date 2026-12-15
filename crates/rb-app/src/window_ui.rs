@@ -16,11 +16,11 @@ use rb_data::{CompetitionId, CompetitionKind, CompetitionRules, PlayerId, TeamId
 use rb_render::model3d::{corner_flag_mesh, goal_frame_mesh, goal_net_mesh, PLAYER_HEIGHT};
 use rb_render::{
     apply_post, draw_background, draw_ball, draw_ball_trail, draw_footer, draw_header, draw_hud,
-    draw_lines, draw_match_view, draw_match_view_at, draw_match_view_full, draw_menu, draw_message,
-    draw_overlay, draw_panel, draw_players, draw_prompt, draw_weather, text, BallSprite,
-    BallTrailStyle, Camera, CelebrationStyle, Color, Framebuffer, GamepadButtons, HudState,
-    InputEvent, Key, MouseButton, PlayerSprite, PostStyle, StadiumStyle, Theme, WeatherStyle,
-    Window,
+    draw_lines, draw_match_view, draw_match_view_at, draw_match_view_full_without_referee,
+    draw_menu, draw_message, draw_overlay, draw_panel,
+    draw_players, draw_prompt, draw_weather, text, BallSprite, BallTrailStyle, Camera,
+    CelebrationStyle, Color, Framebuffer, GamepadButtons, HudState, InputEvent, Key, MouseButton,
+    PlayerSprite, PostStyle, StadiumStyle, Theme, WeatherStyle, Window,
 };
 use rb_render::menu as vmenu;
 use rb_sim::geometry::{PITCH_LENGTH, PITCH_WIDTH};
@@ -1032,6 +1032,66 @@ pub fn snapshot(world: World, dir: &str) -> io::Result<()> {
             write_bmp(&match_fb, &format!("{dir}/camera_{}.bmp", mode.slug()))?;
         }
 
+        // Primer plano del árbitro: mismo cuadro del partido con la cámara
+        // centrada en él, para revisar de cerca la figura, el kit y la postura.
+        let mut referee_animator = PoseAnimator::new();
+        warm_up_animator(&mut referee_animator, &engine, 45);
+        render_match(
+            &mut match_fb,
+            &engine,
+            &engine.teams[0].name,
+            &engine.teams[1].name,
+            Color::rgb(200, 48, 48),
+            Color::rgb(48, 96, 200),
+            Color::rgb(0, 170, 0),
+            Color::rgb(255, 136, 0),
+            CameraMode::Close,
+            world.settings.camera_height,
+            engine.referee_position().0,
+            ControlProfile::default(),
+            &rb_ui::MultiplayerSetup::default(),
+            elapsed as f32 * 0.6,
+            &[],
+            &mut referee_animator,
+            1.0 / 60.0,
+            0.0,
+            None,
+        );
+        write_bmp(&match_fb, &format!("{dir}/referee.bmp"))?;
+
+        // Árbitro mostrando una tarjeta sobre el mismo cuadro: la figura
+        // humana sigue leyéndose como árbitro cuando levanta la amarilla.
+        draw_referee_card(
+            &mut match_fb,
+            &match_camera(
+                CameraMode::Close,
+                engine.referee_position().0,
+                world.settings.camera_height,
+            ),
+            &engine,
+            rb_render::CardKind::Yellow.color(),
+            0.85,
+        );
+        write_bmp(&match_fb, &format!("{dir}/referee_card.bmp"))?;
+
+        // Primer plano del árbitro: indumentaria y postura de cerca.
+        let mut closeup_animator = PoseAnimator::new();
+        warm_up_referee(&mut closeup_animator, &engine, 45);
+        let referee_shirt = crate::player_model::referee_shirt_color(&[
+            Color::rgb(200, 48, 48),
+            Color::rgb(48, 96, 200),
+            Color::rgb(0, 170, 0),
+            Color::rgb(255, 136, 0),
+        ]);
+        render_referee_closeup(
+            &mut match_fb,
+            &engine,
+            referee_shirt,
+            &mut closeup_animator,
+            1.0 / 60.0,
+        );
+        write_bmp(&match_fb, &format!("{dir}/referee_closeup.bmp"))?;
+
         // Pantalla de estrategia: panel rápido de pausa y Game Plan completo
         // (con y sin el menú de roles de balón parado abierto).
         let mut tactics_fb = Framebuffer::new(1280, 720);
@@ -1485,6 +1545,7 @@ pub fn snapshot(world: World, dir: &str) -> io::Result<()> {
                 Vec2::new(0.0, 0.35),
                 Vec2::ZERO,
                 Some(0),
+                ControlProfile::default(),
                 &mut shootout_animator,
                 0.0,
                 None,
@@ -1595,7 +1656,8 @@ pub fn snapshot(world: World, dir: &str) -> io::Result<()> {
                     max_speed: 8.0,
                     lateral: 0.7,
                     dive_side: 0.9,
-                    action: 0.85,
+                    // Fase media del gesto: cada acción se ve desplegada.
+                    action: 0.60,
                     action_weight: 1.0,
                     keeper: sim_pose == rb_sim::PlayerPose::Dive,
                     // Fase distinta por pose para ver el ciclo de zancada de cada una.
@@ -1950,7 +2012,8 @@ pub fn snapshot(world: World, dir: &str) -> io::Result<()> {
                         max_speed: 8.0,
                         accel,
                         keeper,
-                        action: 0.9,
+                        // Fase media de la estirada para la tira del arquero.
+                        action: 0.55,
                         action_weight: 1.0,
                         dive_side: 0.85,
                         phase: column as f32 / 6.0 * std::f32::consts::TAU,
@@ -2048,7 +2111,9 @@ pub fn snapshot(world: World, dir: &str) -> io::Result<()> {
                 crate::player_model::PlayerBuild,
             )> = (0..5)
                 .map(|column| {
-                    let intensity = (column as f32 + 1.0) / 5.0;
+                    // Columnas de anticipación a recuperación del gesto
+                    // (`action` es el tiempo restante: 1 al empezar, 0 al final).
+                    let intensity = 1.0 - (column as f32 + 0.5) / 5.0;
                     let gait = crate::player_rig::GaitInput {
                         speed: 4.0,
                         max_speed: 8.0,
@@ -6448,7 +6513,8 @@ fn play_match(
                         match key {
                             Key::Enter | Key::Space | Key::Escape => {
                                 intro_active = false;
-                                transition.trigger(0.5);
+                                // Vuelta al juego: velo parcial, sin pantalla negra.
+                                transition.trigger_soft(0.45);
                             }
                             Key::Q => break 'match_loop engine.result().unwrap_or_default(),
                             _ => {}
@@ -6458,7 +6524,7 @@ fn play_match(
                     if replay.is_some() {
                         if key == Key::Enter || key == Key::Escape {
                             replay = None;
-                            transition.trigger(0.4);
+                            transition.trigger_soft(0.4);
                         }
                         continue;
                     }
@@ -6783,7 +6849,8 @@ fn play_match(
             intro_timer -= 0.016;
             if intro_timer <= 0.0 {
                 intro_active = false;
-                transition.trigger(0.5);
+                // Vuelta al juego desde la presentación: velo parcial.
+                transition.trigger_soft(0.45);
             }
             continue;
         }
@@ -6829,7 +6896,9 @@ fn play_match(
             if state.index < state.frames.len() {
                 replay = Some(state);
             } else {
-                transition.trigger(0.6);
+                // Fin de la repetición: se vuelve al juego en el círculo
+                // central. Un velo suave alcanza; el negro pleno no aporta.
+                transition.trigger_soft(0.5);
             }
         } else if pause.is_none() && !engine.finished() {
             let now = Instant::now();
@@ -7320,6 +7389,7 @@ fn play_match(
                 shootout_aim,
                 shootout_dive,
                 engine.human_team(),
+                profile,
                 &mut pose_animator,
                 frame_dt,
                 if collect_gpu {
@@ -7405,7 +7475,7 @@ fn play_match(
             } else {
                 Color::rgb(230, 60, 50)
             };
-            rb_render::draw_card(fb, &camera, engine.referee_position().0, color, progress);
+            draw_referee_card(fb, &camera, &engine, color, progress);
         }
 
         // Cartel de gol/tarjeta, feed y barra de momentos.
@@ -8048,6 +8118,7 @@ fn render_shootout(
     aim: Vec2,
     dive: Vec2,
     human_team: Option<usize>,
+    profile: ControlProfile,
     animator: &mut PoseAnimator,
     dt: f32,
     mut gpu_meshes: Option<&mut Vec<rb_render::gpu::GpuVertex>>,
@@ -8077,7 +8148,14 @@ fn render_shootout(
     let shooter_context = PoseContext {
         speed: info.power * 4.0,
         max_speed: 8.0,
-        action: info.power.clamp(0.0, 1.0),
+        // Fase del remate: cargando la pierna va atrás; resuelto el penal,
+        // sigue el follow-through. `action` es el tiempo restante (1 = inicio).
+        action: 1.0
+            - if info.result.is_some() {
+                0.55
+            } else {
+                0.10 * info.power.clamp(0.0, 1.0)
+            },
         ..PoseContext::default()
     };
     let shooter_pose = animator.sample(0xFFFF_0001, shooter_sim_pose, shooter_context, dt);
@@ -8092,7 +8170,8 @@ fn render_shootout(
         speed: dive_amount * 6.0,
         max_speed: 8.0,
         dive_side: dive.y.clamp(-1.0, 1.0),
-        action: dive_amount,
+        // La estirada llega a su máxima apertura con la fase media.
+        action: 1.0 - 0.4 * dive_amount,
         keeper: true,
         ..PoseContext::default()
     };
@@ -8192,15 +8271,23 @@ fn render_shootout(
     let human_defending = human_team
         .map(|team| team != info.team_turn)
         .unwrap_or(false);
-    let instruction = match info.result {
-        Some(rb_sim::ShootoutResult::Goal) => "¡GOL!",
-        Some(rb_sim::ShootoutResult::Saved) => "¡Atajada!",
-        Some(rb_sim::ShootoutResult::Missed) => "Afuera.",
-        None if info.waiting_human => "WASD apuntar · J cargar y soltar para patear",
-        None if human_defending => "Arquero: A/D elegir palo · W centrar · J volar",
-        None => "Penal del rival...",
+    let instruction: String = match info.result {
+        Some(rb_sim::ShootoutResult::Goal) => "¡GOL!".into(),
+        Some(rb_sim::ShootoutResult::Saved) => "¡Atajada!".into(),
+        Some(rb_sim::ShootoutResult::Missed) => "Afuera.".into(),
+        // Las flechas apuntan en ambos perfiles; el remate usa la tecla del
+        // perfil activo (PES por defecto).
+        None if info.waiting_human => format!(
+            "flechas apuntar · {} cargar y soltar para patear",
+            profile.key_shoot_label()
+        ),
+        None if human_defending => format!(
+            "Arquero: A/D elegir palo · W centrar · {} volar",
+            profile.key_shoot_label()
+        ),
+        None => "Penal del rival...".into(),
     };
-    text::draw_text(fb, 20, 72, instruction, Color::rgb(255, 230, 60), 2);
+    text::draw_text(fb, 20, 72, &instruction, Color::rgb(255, 230, 60), 2);
 }
 
 /// Cámara de las tiras de QA: vista lateral cercana de una fila de jugadores.
@@ -8275,6 +8362,102 @@ fn warm_up_animator(animator: &mut PoseAnimator, engine: &MatchEngine, frames: u
             }
         }
     }
+    warm_up_referee(animator, engine, frames);
+}
+
+/// Historial de trote sintético del árbitro para las capturas: alimenta el
+/// animador con cuadros previos que llegan a su posición actual, así la pose
+/// sale asentada. En el juego la velocidad sale del desplazamiento real de la
+/// simulación, no de este historial.
+fn warm_up_referee(animator: &mut PoseAnimator, engine: &MatchEngine, frames: u32) {
+    let dt = 1.0 / 60.0;
+    let (position, facing) = engine.referee_position();
+    let facing = facing.normalized_or(Vec2::X);
+    let speed = 3.2;
+    for step in (0..frames).rev() {
+        let behind = position - facing * (speed * dt * (step as f32 + 1.0));
+        animator.sample_referee(behind, facing, engine.ball.pos, dt, 1.0);
+    }
+    animator.sample_referee(position, facing, engine.ball.pos, dt, 1.0);
+}
+
+/// Cámara del primer plano del árbitro: baja, de frente a su orientación y un
+/// poco al costado, como una toma de cerca de la indumentaria.
+fn referee_closeup_camera(engine: &MatchEngine) -> Camera {
+    let (position, facing) = engine.referee_position();
+    let facing = facing.normalized_or(Vec2::X);
+    let side = facing.perp();
+    Camera::new(
+        rb_render::Vec3::new(
+            position.x + facing.x * 3.8 + side.x * 1.4,
+            position.y + facing.y * 3.8 + side.y * 1.4,
+            1.9,
+        ),
+        rb_render::Vec3::new(position.x, position.y, 0.95),
+        36f32.to_radians(),
+    )
+}
+
+/// Primer plano del árbitro para QA visual: cancha de fondo y malla completa
+/// del mismo rig que usan los jugadores. Devuelve la cámara usada.
+fn render_referee_closeup(
+    fb: &mut Framebuffer,
+    engine: &MatchEngine,
+    shirt: Color,
+    animator: &mut PoseAnimator,
+    dt: f32,
+) -> Camera {
+    let camera = referee_closeup_camera(engine);
+    rb_render::draw_pitch(fb, &camera);
+    let (position, facing) = engine.referee_position();
+    let facing = facing.normalized_or(Vec2::X);
+    let rig = animator.sample_referee(position, facing, engine.ball.pos, dt, 1.0);
+    let mesh = crate::player_model::referee_mesh(&rig, shirt, crate::player_model::PlayerDetail::High);
+    let mut depth = rb_render::DepthBuffer::new(fb.width(), fb.height());
+    let lighting = rb_render::Lighting::default();
+    rb_render::draw_projected_shadow(
+        fb,
+        &camera,
+        position,
+        PLAYER_HEIGHT * 0.9,
+        0.40,
+        &lighting,
+    );
+    let yaw = facing.y.atan2(facing.x);
+    let transform =
+        rb_render::Transform3::new(rb_render::Vec3::new(position.x, position.y, 0.0), yaw, 1.0);
+    rb_render::draw_mesh(fb, &mut depth, &camera, &mesh, &transform, &lighting);
+    camera
+}
+
+/// Gesto de la tarjeta sobre el árbitro 3D: el cuerpo ya está en la escena, así
+/// que solo se dibuja el brazo y la tarjeta, anclados al hombro proyectado del
+/// árbitro real.
+fn draw_referee_card(
+    fb: &mut Framebuffer,
+    camera: &Camera,
+    engine: &MatchEngine,
+    color: Color,
+    progress: f32,
+) {
+    let (position, _) = engine.referee_position();
+    let viewport = (fb.width() as u32, fb.height() as u32);
+    let Some(shoulder) = camera.project_point(
+        rb_render::Vec3::new(position.x, position.y, 1.45),
+        viewport,
+    ) else {
+        return;
+    };
+    if !shoulder.x.is_finite() || !shoulder.y.is_finite() {
+        return;
+    }
+    rb_render::draw_card_gesture(
+        fb,
+        (shoulder.x.round() as i32, shoulder.y.round() as i32),
+        shoulder.scale,
+        color,
+        progress,
+    );
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -8318,7 +8501,8 @@ fn render_match(
         None => match_camera(camera_mode, view_focus, camera_height),
     };
     let weather = engine.weather();
-    draw_match_view_full(
+    // El árbitro 2D queda afuera: se dibuja en 3D con la malla del jugador.
+    draw_match_view_full_without_referee(
         fb,
         &camera,
         &StadiumStyle::default(),
@@ -8326,7 +8510,6 @@ fn render_match(
         weather,
         &WeatherStyle::default(),
         time,
-        Some(engine.referee_position()),
     );
 
     let mut sprites = Vec::with_capacity(22);
@@ -8415,6 +8598,44 @@ fn render_match(
         );
         emit_mesh!(&mesh, &transform);
     }
+    // Árbitro: la misma malla y el mismo rig que un jugador, con camiseta
+    // contrastante, short y medias negros. Su posición y orientación son las de
+    // la simulación; la marcha sale del desplazamiento real entre cuadros.
+    let (referee_pos, referee_facing) = engine.referee_position();
+    let referee_facing = referee_facing.normalized_or(Vec2::X);
+    let referee_rig = animator.sample_referee(
+        referee_pos,
+        referee_facing,
+        engine.ball.pos,
+        dt,
+        engine.time_scale,
+    );
+    let referee_shirt = crate::player_model::referee_shirt_color(&[
+        home_color, away_color, home_gk, away_gk,
+    ]);
+    let referee_screen_height = camera
+        .project(referee_pos, viewport3d)
+        .map(|projected| PLAYER_HEIGHT * projected.scale)
+        .unwrap_or(0.0);
+    let referee_detail =
+        crate::player_model::PlayerDetail::for_screen_height(referee_screen_height);
+    let referee_mesh =
+        crate::player_model::referee_mesh(&referee_rig, referee_shirt, referee_detail);
+    let referee_yaw = referee_facing.y.atan2(referee_facing.x);
+    let referee_transform = rb_render::Transform3::new(
+        rb_render::Vec3::new(referee_pos.x, referee_pos.y, 0.0),
+        referee_yaw,
+        1.0,
+    );
+    rb_render::draw_projected_shadow(
+        fb,
+        &camera,
+        referee_pos,
+        PLAYER_HEIGHT * 0.9,
+        0.40,
+        &lighting3d,
+    );
+    emit_mesh!(&referee_mesh, &referee_transform);
     // Arcos y banderines en 3D sobre las líneas de fondo y esquinas.
     let goal_frame = goal_frame_mesh();
     let goal_y = PITCH_WIDTH / 2.0;
@@ -8609,11 +8830,23 @@ fn render_match(
         slot_y += 13;
     }
 
-    // Ayuda del HUD: mapeo del perfil activo (se rota con P) en varias líneas.
-    let p1_move = match profile {
-        ControlProfile::Classic => "WASD",
-        ControlProfile::Pes => "flechas",
-    };
+    // Ayuda del HUD: una sola línea corta con lo esencial. La lista larga de
+    // controles vive en la pausa (Controles), no en el partido.
+    let hint = match_hud_hint(engine, profile, controls);
+    let bottom = fb.height() as i32 - 19;
+    text::draw_text(fb, 16, bottom, &hint, Color::rgb(230, 240, 235), 1);
+}
+
+/// Línea corta de ayuda del HUD del partido.
+///
+/// Resume el dispositivo y las teclas globales (mover, cámara, perfil, pausa);
+/// la explicación completa de controles queda en el menú de pausa.
+fn match_hud_hint(
+    engine: &MatchEngine,
+    profile: ControlProfile,
+    controls: &rb_ui::MultiplayerSetup,
+) -> String {
+    let p1_move = profile.move_label();
     let hint = if engine.set_piece_state().is_some() {
         set_piece_hint(engine, profile).unwrap_or_default()
     } else if engine.human_count() > 1 {
@@ -8631,15 +8864,7 @@ fn render_match(
     } else {
         format!("{p1_move} mover · C cámara · P perfil · Esc pausa")
     };
-    let hint = format!("[Perfil {}] {hint}", profile.label());
-    let bottom = fb.height() as i32 - 19;
-    text::draw_text(fb, 16, bottom, &hint, Color::rgb(230, 240, 235), 1);
-    // Líneas de acciones del perfil, de abajo hacia arriba.
-    let mut y = bottom;
-    for line in profile.help_lines().iter().rev() {
-        y -= 13;
-        text::draw_text(fb, 16, y, line, Color::rgb(170, 190, 180), 1);
-    }
+    format!("[Perfil {}] {hint}", profile.label())
 }
 
 /// Texto para el feed del partido y si merece un cartel grande.
@@ -13323,6 +13548,239 @@ mod tests {
                 seed: 3,
             },
         )
+    }
+
+    /// Luminancia media de un cuadro (0..255) sobre los canales RGB.
+    fn mean_luma(fb: &Framebuffer) -> f32 {
+        let total: u64 = fb
+            .pixels()
+            .iter()
+            .map(|p| ((p & 0xFF) + ((p >> 8) & 0xFF) + ((p >> 16) & 0xFF)) as u64)
+            .sum();
+        total as f32 / (fb.pixels().len() as f32 * 3.0)
+    }
+
+    #[test]
+    fn kickoff_frame_is_drawn_and_the_return_transition_is_soft() {
+        // El reinicio desde el círculo central no debe quedar en negro: el
+        // cuadro de kickoff dibuja cancha, jugadores y HUD.
+        let world = World::sample();
+        let mut engine = engine_pair(&world);
+        engine.set_human_team(Some(0));
+        place_kickoff_kicker(&mut engine, 0);
+        let mut fb = Framebuffer::new(640, 360);
+        let mut animator = PoseAnimator::new();
+        warm_up_animator(&mut animator, &engine, 45);
+        render_match(
+            &mut fb,
+            &engine,
+            &engine.teams[0].name,
+            &engine.teams[1].name,
+            Color::rgb(200, 48, 48),
+            Color::rgb(48, 96, 200),
+            Color::rgb(0, 170, 0),
+            Color::rgb(255, 136, 0),
+            CameraMode::Broadcast,
+            world.settings.camera_height,
+            engine.ball.pos,
+            ControlProfile::default(),
+            &rb_ui::MultiplayerSetup::default(),
+            1.0,
+            &[],
+            &mut animator,
+            1.0 / 60.0,
+            0.0,
+            None,
+        );
+        let luma = mean_luma(&fb);
+        assert!(luma > 25.0, "cuadro de kickoff casi negro: luma {luma}");
+        let black = fb
+            .pixels()
+            .iter()
+            .filter(|p| ((**p & 0xFF) + ((**p >> 8) & 0xFF) + ((**p >> 16) & 0xFF)) < 24)
+            .count();
+        assert!(
+            black * 20 < fb.pixels().len(),
+            "demasiado negro en el kickoff: {black} de {}",
+            fb.pixels().len()
+        );
+
+        // La transición de vuelta al juego es parcial: nunca tapa el cuadro.
+        let mut transition = rb_render::SceneTransition::new();
+        transition.trigger_soft(0.5);
+        assert_eq!(transition.peak(), rb_render::SOFT_TRANSITION_PEAK);
+        let mut peak = 0.0f32;
+        for _ in 0..40 {
+            transition.update(0.016);
+            peak = peak.max(transition.factor());
+        }
+        assert!(
+            peak <= rb_render::SOFT_TRANSITION_PEAK + 1e-6,
+            "la vuelta al juego llegó a negro {peak}"
+        );
+    }
+
+    #[test]
+    fn match_hud_hint_is_one_short_line_without_the_full_controls_list() {
+        let world = World::sample();
+        let mut engine = engine_pair(&world);
+        engine.set_human_team(Some(0));
+        let controls = rb_ui::MultiplayerSetup::default();
+        let hint = match_hud_hint(&engine, ControlProfile::default(), &controls);
+        assert!(!hint.contains('\n'), "el HUD del partido no es multilínea: {hint}");
+        assert!(hint.len() <= 120, "ayuda del HUD demasiado larga: {hint}");
+        // La lista larga de combinaciones ya no se dibuja en el partido.
+        for family in [
+            "pared",
+            "bombeado",
+            "amague",
+            "supercancel",
+            "segundo jugador",
+            "apuntado manual",
+        ] {
+            assert!(!hint.contains(family), "{family:?} sigue en el HUD: {hint}");
+        }
+        // El perfil activo va en la línea, y por defecto es PES.
+        assert!(hint.starts_with("[Perfil PES]"), "{hint}");
+        // La explicación completa sigue disponible en la pausa.
+        assert!(ControlProfile::default()
+            .help_lines()
+            .iter()
+            .any(|line| line.contains("pared")));
+    }
+
+    #[test]
+    fn referee_closeup_is_deterministic_and_wears_a_referee_kit() {
+        let world = World::sample();
+        let mut engine = engine_pair(&world);
+        for _ in 0..120 {
+            engine.step(1.0 / 60.0);
+        }
+        let shirt = crate::player_model::referee_shirt_color(&[
+            Color::rgb(200, 48, 48),
+            Color::rgb(48, 96, 200),
+            Color::rgb(0, 170, 0),
+            Color::rgb(255, 136, 0),
+        ]);
+        let render = || {
+            let mut fb = Framebuffer::new(480, 270);
+            let mut animator = PoseAnimator::new();
+            warm_up_referee(&mut animator, &engine, 45);
+            let camera = render_referee_closeup(&mut fb, &engine, shirt, &mut animator, 1.0 / 60.0);
+            (fb.pixels().to_vec(), camera)
+        };
+        let (first, camera) = render();
+        let (second, _) = render();
+        assert_eq!(
+            first, second,
+            "el primer plano del árbitro debe ser determinista"
+        );
+        let mut bare = Framebuffer::new(480, 270);
+        rb_render::draw_pitch(&mut bare, &camera);
+        assert_ne!(
+            first,
+            bare.pixels(),
+            "el árbitro debe dibujarse sobre la cancha"
+        );
+        let count = |predicate: &dyn Fn(Color) -> bool| {
+            first.iter().filter(|p| predicate(Color(**p))).count()
+        };
+        // Camiseta amarilla y prendas negras: la figura está vestida de árbitro.
+        let shirt_pixels = count(&|c| c.r() > 140 && c.g() > 110 && c.b() < 110);
+        assert!(
+            shirt_pixels > 20,
+            "pocos píxeles de camiseta de árbitro: {shirt_pixels}"
+        );
+        let dark_pixels = count(&|c| c.r() < 45 && c.g() < 45 && c.b() < 45);
+        assert!(
+            dark_pixels > 20,
+            "pocos píxeles de short/medias negros: {dark_pixels}"
+        );
+    }
+
+    #[test]
+    fn referee_appears_at_his_projected_position() {
+        let world = World::sample();
+        let mut engine = engine_pair(&world);
+        for _ in 0..150 {
+            engine.step(1.0 / 60.0);
+        }
+        // La camiseta elegida para estos cuatro kits es la magenta: un color
+        // que no usa ningún equipo ni el césped, así se puede rastrear.
+        let referee_kits = [
+            Color::rgb(200, 48, 48),
+            Color::rgb(48, 96, 200),
+            Color::rgb(0, 170, 0),
+            Color::rgb(255, 136, 0),
+        ];
+        let shirt = crate::player_model::referee_shirt_color(&referee_kits);
+        let (position, _) = engine.referee_position();
+        let viewport = (1280u32, 720u32);
+        let mut fb = Framebuffer::new(1280, 720);
+        let mut animator = PoseAnimator::new();
+        warm_up_animator(&mut animator, &engine, 45);
+        render_match(
+            &mut fb,
+            &engine,
+            &engine.teams[0].name,
+            &engine.teams[1].name,
+            referee_kits[0],
+            referee_kits[1],
+            referee_kits[2],
+            referee_kits[3],
+            CameraMode::Close,
+            world.settings.camera_height,
+            position,
+            ControlProfile::default(),
+            &rb_ui::MultiplayerSetup::default(),
+            1.0,
+            &[],
+            &mut animator,
+            1.0 / 60.0,
+            0.0,
+            None,
+        );
+        let camera = match_camera(CameraMode::Close, position, world.settings.camera_height);
+        let projected = camera
+            .project(position, viewport)
+            .expect("el árbitro debe caer dentro del cuadro");
+        // La camiseta se busca en una ventana alrededor de la proyección de los
+        // pies: por encima de ellos y sin contaminar con tribuna ni HUD.
+        let mut sum = (0i64, 0i64);
+        let mut count = 0i64;
+        for y in 0..fb.height() {
+            for x in 0..fb.width() {
+                let dx = x as f32 - projected.x;
+                let dy = y as f32 - projected.y;
+                if dx.abs() > 120.0 || !(-140.0..=30.0).contains(&dy) {
+                    continue;
+                }
+                let color = fb.get_pixel(x as i32, y as i32).unwrap();
+                let (r, g, b) = (color.r() as i32, color.g() as i32, color.b() as i32);
+                // Magenta bajo cualquier sombreado: rojo y azul dominan al verde.
+                if r > g + 35 && b > g + 35 {
+                    sum.0 += x as i64;
+                    sum.1 += y as i64;
+                    count += 1;
+                }
+            }
+        }
+        assert!(
+            count > 40,
+            "no se encontró la camiseta del árbitro ({shirt:?}): {count} píxeles"
+        );
+        let cx = sum.0 as f32 / count as f32;
+        let cy = sum.1 as f32 / count as f32;
+        assert!(
+            (cx - projected.x).abs() < 40.0,
+            "el árbitro se dibuja en x={cx}, su posición proyectada es {}",
+            projected.x
+        );
+        assert!(
+            cy < projected.y && projected.y - cy < 140.0,
+            "el árbitro se dibuja en y={cy}, sus pies están en {}",
+            projected.y
+        );
     }
 
     #[test]

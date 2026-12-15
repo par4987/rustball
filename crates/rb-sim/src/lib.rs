@@ -8,6 +8,7 @@
 pub mod ai;
 pub mod ball;
 pub mod coach;
+pub mod decisions;
 pub mod engine;
 pub mod events;
 pub mod geometry;

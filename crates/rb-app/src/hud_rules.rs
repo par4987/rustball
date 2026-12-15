@@ -353,10 +353,7 @@ fn draw_set_piece_button(fb: &mut Framebuffer, rect: Rect, label: &str, tint: Co
 /// Ayuda de pie del HUD durante una pelota parada (reemplaza la genérica).
 pub fn set_piece_hint(engine: &MatchEngine, profile: ControlProfile) -> Option<String> {
     let hud = rb_ui::SetPieceHud::from_engine(engine, engine.human_team())?;
-    let move_label = match profile {
-        ControlProfile::Classic => "WASD",
-        ControlProfile::Pes => "flechas",
-    };
+    let move_label = profile.move_label();
     Some(if hud.human_is_keeper {
         format!(
             "Penal (arquero): {move_label} o stick elegir palo · mouse: click en el arco · {} · Esc pausa",

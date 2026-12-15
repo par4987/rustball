@@ -24,6 +24,12 @@ const POSE_SMOOTHING: f32 = 16.0;
 const SPEED_SMOOTHING: f32 = 7.0;
 /// Paso máximo aceptado como `dt`: una pausa larga no debe dar un salto.
 const MAX_DT: f32 = 0.05;
+/// Clave del árbitro en los animadores: no colisiona con ningún id de jugador.
+const REFEREE_KEY: u32 = u32::MAX;
+/// Velocidad máxima del árbitro (m/s): corre menos que un jugador de campo.
+const REFEREE_MAX_SPEED: f32 = 7.2;
+/// Suavizado de la velocidad medida del árbitro (1/s).
+const REFEREE_SPEED_SMOOTHING: f32 = 9.0;
 
 /// Estado continuo del jugador que modula la pose: velocidad, inercia lateral,
 /// lado de la estirada y progreso de la acción en curso.
@@ -229,6 +235,16 @@ struct PoseState {
 pub struct PoseAnimator {
     states: HashMap<u32, PoseState>,
     rigs: RigAnimator,
+    /// Último movimiento conocido del árbitro: la velocidad sale del
+    /// desplazamiento real que manda la simulación.
+    referee: Option<RefereeMotion>,
+}
+
+/// Posición y velocidad suavizada del árbitro entre cuadros.
+#[derive(Debug, Clone, Copy)]
+struct RefereeMotion {
+    position: Vec2,
+    speed: f32,
 }
 
 impl PoseAnimator {
@@ -236,6 +252,7 @@ impl PoseAnimator {
         Self {
             states: HashMap::new(),
             rigs: RigAnimator::new(),
+            referee: None,
         }
     }
 
@@ -297,6 +314,88 @@ impl PoseAnimator {
         dt: f32,
     ) -> PlayerRig {
         self.rigs.sample(key, pose, context, dt)
+    }
+
+    /// Avanza `dt` segundos la animación del árbitro y devuelve su rig.
+    ///
+    /// La posición y la orientación las manda la simulación; la velocidad se
+    /// mide con el desplazamiento real entre llamadas y se lleva a tiempo de
+    /// juego con `time_scale` (el motor simula más rápido que tiempo real), así
+    /// el trote, el freno y el giro acompañan la jugada sin inventar
+    /// movimiento. `ball` solo decide hacia dónde busca la cabeza.
+    pub fn sample_referee(
+        &mut self,
+        position: Vec2,
+        facing: Vec2,
+        ball: Vec2,
+        dt: f32,
+        time_scale: f32,
+    ) -> PlayerRig {
+        let dt = if dt.is_finite() {
+            dt.clamp(0.0, MAX_DT)
+        } else {
+            0.0
+        };
+        let time_scale = if time_scale.is_finite() {
+            time_scale.clamp(1.0, 500.0)
+        } else {
+            1.0
+        };
+        let facing = facing.normalized_or(Vec2::X);
+        let previous = self.referee;
+        let delta = previous
+            .map(|motion| position - motion.position)
+            .unwrap_or(Vec2::ZERO);
+        let measured = if dt > 1e-4 {
+            delta.length() / (dt * time_scale)
+        } else {
+            previous.map(|motion| motion.speed).unwrap_or(0.0)
+        };
+        let measured = if measured.is_finite() {
+            measured.clamp(0.0, REFEREE_MAX_SPEED + 2.0)
+        } else {
+            0.0
+        };
+        let speed = match previous {
+            Some(motion) => {
+                motion.speed + (measured - motion.speed) * smoothing(REFEREE_SPEED_SMOOTHING, dt)
+            }
+            None => measured,
+        };
+        self.referee = Some(RefereeMotion { position, speed });
+
+        // Dirección real de avance vista desde el árbitro: si retrocede para no
+        // perder la jugada, los pasos van hacia atrás aunque mire al frente.
+        let move_world = delta.normalized_or(facing);
+        let move_dir = Vec2::new(facing.dot(move_world), facing.perp().dot(move_world));
+        let lateral = facing.cross(move_world).clamp(-1.0, 1.0);
+        let to_ball = ball - position;
+        let ball_local = Vec2::new(facing.dot(to_ball), facing.perp().dot(to_ball));
+        let pose = if speed < 0.6 {
+            SimPose::Idle
+        } else if facing.dot(move_world) < 0.45 {
+            // Corre de espaldas o de costado: gira sin dejar de mirar la jugada.
+            SimPose::Turn
+        } else if speed < 3.2 {
+            SimPose::Jog
+        } else if speed < 6.2 {
+            SimPose::Run
+        } else {
+            SimPose::Sprint
+        };
+        let context = PoseContext {
+            speed,
+            max_speed: REFEREE_MAX_SPEED,
+            lateral,
+            move_dir,
+            dive_side: 0.0,
+            action: 0.0,
+            keeper: false,
+            ball: ball_local,
+            close_control: 0.0,
+            dribble_phase: 0.0,
+        };
+        self.rigs.sample(REFEREE_KEY, pose, context, dt)
     }
 }
 
@@ -570,5 +669,88 @@ mod tests {
         assert_eq!(sprite.dive, pose.dive);
         assert_eq!(sprite.lean, pose.lean);
         assert_eq!(sprite.arm_raise, pose.arm_raise);
+    }
+
+    #[test]
+    fn referee_speed_comes_from_real_displacement() {
+        // Parado: el rig queda en la pose neutra y estable.
+        let mut still = PoseAnimator::new();
+        let position = Vec2::new(40.0, 20.0);
+        for _ in 0..30 {
+            still.sample_referee(position, Vec2::X, position, 1.0 / 60.0, 1.0);
+        }
+        let idle = still.sample_referee(position, Vec2::X, position, 1.0 / 60.0, 1.0);
+
+        // Trotando 4 m/s: la zancada tiene que abrirse respecto del parado.
+        let mut running = PoseAnimator::new();
+        let mut current = position;
+        for _ in 0..30 {
+            current += Vec2::X * (4.0 / 60.0);
+            running.sample_referee(current, Vec2::X, current, 1.0 / 60.0, 1.0);
+        }
+        current += Vec2::X * (4.0 / 60.0);
+        let jog = running.sample_referee(current, Vec2::X, current, 1.0 / 60.0, 1.0);
+        assert_ne!(idle.feet, jog.feet, "el árbitro parado y trotando son iguales");
+
+        // Determinista: mismos cuadros => mismo rig.
+        let mut again = PoseAnimator::new();
+        let mut current = position;
+        for _ in 0..30 {
+            current += Vec2::X * (4.0 / 60.0);
+            again.sample_referee(current, Vec2::X, current, 1.0 / 60.0, 1.0);
+        }
+        current += Vec2::X * (4.0 / 60.0);
+        assert_eq!(jog, again.sample_referee(current, Vec2::X, current, 1.0 / 60.0, 1.0));
+    }
+
+    #[test]
+    fn referee_running_backwards_steps_backwards() {
+        // Mirando a +x pero retrocediendo: la dirección de paso es opuesta a la
+        // mirada, así que el rig debe ser distinto al de avanzar.
+        let advance = |direction: f32| {
+            let mut animator = PoseAnimator::new();
+            let mut current = Vec2::new(40.0, 20.0);
+            for _ in 0..30 {
+                current += Vec2::new(direction, 0.0) * (3.5 / 60.0);
+                animator.sample_referee(current, Vec2::X, current, 1.0 / 60.0, 1.0);
+            }
+            current += Vec2::new(direction, 0.0) * (3.5 / 60.0);
+            animator.sample_referee(current, Vec2::X, current, 1.0 / 60.0, 1.0)
+        };
+        assert_ne!(
+            advance(1.0).knees,
+            advance(-1.0).knees,
+            "avanzar y retroceder deben dar pasos distintos"
+        );
+    }
+
+    #[test]
+    fn referee_speed_is_normalized_to_game_time() {
+        // El motor simula `time_scale` veces más rápido que tiempo real: el
+        // mismo avance de juego debe dar la misma zancada en ambos casos.
+        let sample = |step: f32, time_scale: f32| {
+            let mut animator = PoseAnimator::new();
+            let mut current = Vec2::new(40.0, 20.0);
+            for _ in 0..30 {
+                current += Vec2::X * step;
+                animator.sample_referee(current, Vec2::X, current, 1.0 / 60.0, time_scale);
+            }
+            current += Vec2::X * step;
+            animator.sample_referee(current, Vec2::X, current, 1.0 / 60.0, time_scale)
+        };
+        let real_time = sample(4.0 / 60.0, 1.0);
+        let fast_forward = sample(4.0 * 12.0 / 60.0, 12.0);
+        assert!(
+            (real_time.pelvis.z - fast_forward.pelvis.z).abs() < 1e-3,
+            "altura de cadera distinta: {} vs {}",
+            real_time.pelvis.z,
+            fast_forward.pelvis.z
+        );
+        assert!(
+            (real_time.feet[0] - fast_forward.feet[0]).length() < 1e-3,
+            "paso distinto: {:?} vs {:?}",
+            real_time.feet[0],
+            fast_forward.feet[0]
+        );
     }
 }

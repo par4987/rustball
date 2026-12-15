@@ -1377,45 +1377,49 @@ pub fn draw_technical_area(fb: &mut Framebuffer, camera: &Camera) {
     draw_dugout(fb, camera, 61.0, 70.0, y_front, y_back);
 }
 
-const REFEREE_KIT: Color = Color::rgb(28, 28, 32);
+/// Camiseta del árbitro: amarillo intenso, bien visible sobre el césped y
+/// distinto de cualquier kit de equipo habitual.
 const REFEREE_TRIM: Color = Color::rgb(242, 210, 52);
 
-/// Dibuja al árbitro como figura diferenciada: camiseta oscura con vivos
-/// amarillos y sin dorsal.
+/// Dibuja al árbitro como una persona más de la cancha: misma figura humanoide
+/// que los jugadores, con camiseta amarilla contrastante, short y medias negros
+/// y sin dorsal. Se ubica en su posición real y mira hacia la jugada.
 pub fn draw_referee(fb: &mut Framebuffer, camera: &Camera, position: Vec2, facing: Vec2) {
     let vp = viewport(fb);
     let Some(p) = camera.project(position, vp) else {
         return;
     };
+    if !p.x.is_finite() || !p.y.is_finite() {
+        return;
+    }
     let cx = p.x.round() as i32;
     let cy = p.y.round() as i32;
-    let radius = (0.68 * p.scale).clamp(3.0, 22.0) as i32;
-
-    fb.fill_ellipse(
-        cx + radius / 2,
-        cy + radius / 2,
-        radius,
-        (radius / 2).max(1),
-        SHADOW,
-    );
-    fb.fill_circle(cx, cy, radius, REFEREE_KIT);
-    fb.draw_circle(cx, cy, radius, REFEREE_TRIM);
-    // Brazalete amarillo: lo distingue de un jugador a simple vista.
+    let radius = sprite::sprite_radius(p.scale, 0.72, 3.0, 96.0);
+    let referee = PlayerSprite::new(position, 0, REFEREE_TRIM)
+        .with_facing(facing.normalized_or(Vec2::new(0.0, 1.0)))
+        .with_skin(DEFAULT_SKIN_TONE);
+    sprite::draw_referee(fb, cx, cy, radius, &referee);
+    // Brazalete amarillo en el brazo: refuerza la lectura de árbitro a lo
+    // lejos, cuando la figura mide pocos píxeles.
     fb.fill_circle(
         cx + radius / 2,
-        cy - radius / 3,
-        (radius / 3).max(1),
+        cy - radius / 2,
+        (radius / 4).max(1),
         REFEREE_TRIM,
     );
-    let forward = facing.normalized_or(Vec2::new(0.0, 1.0));
-    let tip = Vec2::new(cx as f32, cy as f32) + forward * (radius as f32 * 1.3);
-    fb.draw_line(cx, cy, tip.x as i32, tip.y as i32, REFEREE_TRIM);
 }
 
 /// Detalles de presentación que se dibujan sobre la cancha: área técnica,
 /// banderines de córner y árbitro.
 pub fn draw_pitch_details(fb: &mut Framebuffer, camera: &Camera) {
     draw_pitch_details_with(fb, camera, None);
+}
+
+/// Detalles de presentación sin árbitro: el llamador lo dibuja por su cuenta
+/// (por ejemplo el partido, que lo pone en 3D con la malla del jugador).
+pub fn draw_pitch_details_without_referee(fb: &mut Framebuffer, camera: &Camera) {
+    draw_technical_area(fb, camera);
+    draw_corner_flags(fb, camera);
 }
 
 /// Igual que [`draw_pitch_details`], pero permite ubicar al árbitro según el
@@ -1426,8 +1430,7 @@ pub fn draw_pitch_details_with(
     camera: &Camera,
     referee: Option<(Vec2, Vec2)>,
 ) {
-    draw_technical_area(fb, camera);
-    draw_corner_flags(fb, camera);
+    draw_pitch_details_without_referee(fb, camera);
     let (position, facing) = referee.unwrap_or((
         Vec2::new(PITCH_LENGTH * 0.5 - 5.0, PITCH_WIDTH * 0.5 + 6.0),
         Vec2::new(1.0, 0.0),
@@ -2563,6 +2566,50 @@ mod tests {
         assert!(fb.pixels().contains(&CORNER_FLAG_POLE_COLOR.0));
         assert!(fb.pixels().contains(&DUGOUT_BENCH.0));
         assert!(fb.pixels().contains(&REFEREE_TRIM.0));
+    }
+
+    #[test]
+    fn referee_is_a_dressed_humanoid_figure() {
+        let camera = Camera::broadcast(Vec2::new(PITCH_LENGTH * 0.5, PITCH_WIDTH * 0.5));
+        let position = Vec2::new(PITCH_LENGTH * 0.5, PITCH_WIDTH * 0.5 - 5.0);
+        let render = |facing: Vec2| {
+            let mut fb = Framebuffer::new(640, 360);
+            draw_referee(&mut fb, &camera, position, facing);
+            fb.pixels().to_vec()
+        };
+        let forward = render(Vec2::new(1.0, 0.0));
+        // Determinista: mismo cuadro, mismos píxeles.
+        assert_eq!(forward, render(Vec2::new(1.0, 0.0)));
+        // La orientación cambia el dibujo (no es un disco simétrico).
+        assert_ne!(forward, render(Vec2::new(0.0, 1.0)));
+        // Camiseta de árbitro y prendas oscuras: una figura vestida, no un
+        // círculo negro.
+        assert!(forward.contains(&REFEREE_TRIM.0), "falta la camiseta");
+        let dark = forward
+            .iter()
+            .filter(|pixel| {
+                let color = Color(**pixel);
+                color.r() < 60 && color.g() < 60 && color.b() < 60
+            })
+            .count();
+        assert!(dark > 0, "faltan short, medias y botines");
+    }
+
+    #[test]
+    fn details_without_referee_keep_the_rest_of_the_presentation() {
+        let camera = Camera::broadcast(Vec2::new(PITCH_LENGTH * 0.5, PITCH_WIDTH * 0.5));
+        let mut full = Framebuffer::new(640, 360);
+        draw_pitch_details(&mut full, &camera);
+        let mut without = Framebuffer::new(640, 360);
+        draw_pitch_details_without_referee(&mut without, &camera);
+        assert!(full.pixels().contains(&REFEREE_TRIM.0));
+        assert!(
+            !without.pixels().contains(&REFEREE_TRIM.0),
+            "el árbitro 2D debe quedar fuera cuando lo dibuja el partido en 3D"
+        );
+        // Banderines y banco siguen presentes.
+        assert!(without.pixels().contains(&CORNER_FLAG_POLE_COLOR.0));
+        assert!(without.pixels().contains(&DUGOUT_BENCH.0));
     }
 
     #[test]

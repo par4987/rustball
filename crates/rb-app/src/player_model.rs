@@ -21,6 +21,50 @@ use rb_render::{Color, Mesh3, Vec3};
 
 use crate::player_rig::PlayerRig;
 
+/// Colores de la indumentaria de una figura: camiseta, short, medias, cuello,
+/// banda de la media y si lleva dorsal en la espalda.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PlayerKit {
+    pub shirt: Color,
+    pub shorts: Color,
+    pub socks: Color,
+    pub collar: Color,
+    /// Banda clara en el borde superior de la media.
+    pub sock_band: Color,
+    /// Dibuja el panel del dorsal en la espalda (los árbitros no lo llevan).
+    pub number: bool,
+}
+
+impl PlayerKit {
+    /// Kit de un equipo: short, medias y cuello derivan de la camiseta.
+    pub fn for_team(shirt: Color) -> Self {
+        Self {
+            shirt,
+            shorts: shirt.shade(0.60),
+            socks: shirt.shade(1.02),
+            collar: shirt.lerp(Color::WHITE, 0.72),
+            sock_band: shirt.shade(1.18),
+            number: true,
+        }
+    }
+
+    /// Kit de árbitro: camiseta contrastante, short y medias negros, cuello
+    /// oscuro y sin dorsal.
+    pub fn referee(shirt: Color) -> Self {
+        Self {
+            shirt,
+            shorts: REFEREE_SHORTS,
+            socks: REFEREE_SHORTS,
+            collar: Color::rgb(20, 20, 24),
+            sock_band: shirt,
+            number: false,
+        }
+    }
+}
+
+/// Short, medias y cuello del árbitro: negro reglamentario.
+pub const REFEREE_SHORTS: Color = Color::rgb(22, 22, 26);
+
 /// Contextura y kit de un jugador, derivados de sus datos.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct PlayerBuild {
@@ -398,6 +442,18 @@ pub fn player_mesh(
     build: &PlayerBuild,
     detail: PlayerDetail,
 ) -> Mesh3 {
+    player_mesh_with_kit(rig, &PlayerKit::for_team(kit), skin, build, detail)
+}
+
+/// Igual que [`player_mesh`], pero con la indumentaria completa (camiseta,
+/// short, medias y cuello por separado): la usan los equipos y el árbitro.
+pub fn player_mesh_with_kit(
+    rig: &PlayerRig,
+    kit: &PlayerKit,
+    skin: Color,
+    build: &PlayerBuild,
+    detail: PlayerDetail,
+) -> Mesh3 {
     let mut mesh = Mesh3::default();
     let b = *build;
     let high = detail.is_high();
@@ -405,9 +461,9 @@ pub fn player_mesh(
     let torso_seg = detail.torso_segments();
     let head_seg = detail.head_segments();
 
-    let shorts = kit.shade(0.60);
-    let sock = kit.shade(1.02);
-    let collar = kit.lerp(Color::WHITE, 0.72);
+    let shorts = kit.shorts;
+    let sock = kit.socks;
+    let collar = kit.collar;
     let skin_leg = skin.shade(0.97);
     let hair = b.hair;
     let boot = b.boot;
@@ -415,6 +471,7 @@ pub fn player_mesh(
     let width = b.width;
     let limbs = b.limbs;
     let h = b.head;
+    let shirt = kit.shirt;
 
     // --- Torso: cintura angosta, pecho ancho, hombros caídos hacia el cuello ---
     let spine = rig.chest - rig.pelvis;
@@ -446,25 +503,27 @@ pub fn player_mesh(
         torso_seg,
         |_, band| {
             if band == 0 {
-                kit.shade(0.92)
+                shirt.shade(0.92)
             } else if band + 1 >= torso_rings.len() - 1 {
-                kit.shade(1.03)
+                shirt.shade(1.03)
             } else {
-                kit
+                shirt
             }
         },
-        Some(kit.shade(0.80)),
-        Some(kit.shade(0.94)),
+        Some(shirt.shade(0.80)),
+        Some(shirt.shade(0.94)),
     ));
 
     // Número en la espalda: panel fino que sigue la superficie posterior.
-    mesh.extend_translated(
-        &Mesh3::cuboid(
-            Vec3::new(0.012, 0.070, 0.092),
-            rb_render::contrast_color(kit).shade(0.88),
-        ),
-        rig.chest + Vec3::new(-0.108, 0.0, 0.010),
-    );
+    if kit.number {
+        mesh.extend_translated(
+            &Mesh3::cuboid(
+                Vec3::new(0.012, 0.070, 0.092),
+                rb_render::contrast_color(shirt).shade(0.88),
+            ),
+            rig.chest + Vec3::new(-0.108, 0.0, 0.010),
+        );
+    }
 
     // --- Shorts: pelvis y dos piernas de short que acompañan el muslo ---
     let shorts_profile = [
@@ -892,10 +951,10 @@ pub fn player_mesh(
         let arm_color = |band: usize| -> Color {
             let midpoint = (distances[band] + distances[band + 1]) * 0.5 / arm_len;
             if midpoint < sleeve_fraction {
-                kit.shade(1.02)
+                shirt.shade(1.02)
             } else if long_sleeve {
                 if midpoint < 0.92 {
-                    kit.shade(0.98)
+                    shirt.shade(0.98)
                 } else {
                     skin
                 }
@@ -907,7 +966,7 @@ pub fn player_mesh(
             &arm_rings,
             limb_seg,
             |_, band| arm_color(band),
-            Some(kit.shade(1.05)),
+            Some(shirt.shade(1.05)),
             Some(skin.shade(0.95)),
         ));
 
@@ -1013,7 +1072,7 @@ pub fn player_mesh(
                 if band < sock_band_start {
                     skin_leg
                 } else if high && band == sock_band_start {
-                    sock.shade(1.18)
+                    kit.sock_band
                 } else {
                     sock
                 }
@@ -1066,6 +1125,82 @@ pub fn player_mesh(
         vertex.z *= b.height;
     }
     mesh
+}
+
+// ---------------------------------------------------------------------------
+// Árbitro: mismo cuerpo de jugador con indumentaria de árbitro
+// ---------------------------------------------------------------------------
+
+/// Paleta de camisetas de árbitro, en orden de preferencia (el amarillo
+/// clásico primero). Se elige la que más contrasta con los kits en cancha.
+/// No hay verde: el árbitro se perdería contra el césped.
+pub const REFEREE_SHIRTS: [Color; 4] = [
+    Color::rgb(242, 208, 48),
+    Color::rgb(40, 208, 220),
+    Color::rgb(232, 64, 160),
+    Color::rgb(250, 130, 40),
+];
+
+/// Tono de piel del árbitro (fijo: es el mismo en cada partido y captura).
+pub const REFEREE_SKIN: Color = Color::rgb(206, 154, 114);
+
+/// Distancia entre dos colores en RGB: alcanza para elegir el kit de árbitro
+/// que no se confunde con el de ningún equipo.
+fn color_distance(a: Color, b: Color) -> f32 {
+    let dr = a.r() as f32 - b.r() as f32;
+    let dg = a.g() as f32 - b.g() as f32;
+    let db = a.b() as f32 - b.b() as f32;
+    (dr * dr + dg * dg + db * db).sqrt()
+}
+
+/// Camiseta de árbitro que más se diferencia de todos los kits en cancha
+/// (local, visitante y arqueros). Determinista: ante un empate gana la primera
+/// de [`REFEREE_SHIRTS`].
+pub fn referee_shirt_color(kits: &[Color]) -> Color {
+    let mut best = REFEREE_SHIRTS[0];
+    let mut best_distance = f32::NEG_INFINITY;
+    for shirt in REFEREE_SHIRTS {
+        let mut distance = f32::INFINITY;
+        for kit in kits {
+            distance = distance.min(color_distance(shirt, *kit));
+        }
+        if distance > best_distance {
+            best = shirt;
+            best_distance = distance;
+        }
+    }
+    best
+}
+
+/// Contextura del árbitro: promedio, manga corta y botín negro.
+pub fn referee_build() -> PlayerBuild {
+    PlayerBuild {
+        height: 1.0,
+        width: 0.98,
+        limbs: 0.94,
+        head: 1.0,
+        face: 0.55,
+        keeper: false,
+        sleeve: 0.2,
+        socks: 0.86,
+        hair: Color::rgb(38, 26, 18),
+        hair_style: 0,
+        beard: 0,
+        glove: Color::rgb(232, 232, 238),
+        boot: Color::rgb(18, 18, 22),
+    }
+}
+
+/// Malla del árbitro: el mismo cuerpo low-poly de los jugadores con camiseta
+/// contrastante, short y medias negros, y sin dorsal.
+pub fn referee_mesh(rig: &PlayerRig, shirt: Color, detail: PlayerDetail) -> Mesh3 {
+    player_mesh_with_kit(
+        rig,
+        &PlayerKit::referee(shirt),
+        REFEREE_SKIN,
+        &referee_build(),
+        detail,
+    )
 }
 
 /// Signo lateral del miembro `index` (0 = un lado, 1 = el otro).
@@ -1241,7 +1376,9 @@ mod tests {
             SimPose::Kick,
             &GaitInput {
                 speed: 0.2,
-                action: 1.0,
+                // Fase de golpe del remate (action es el tiempo restante: 1 al
+                // empezar, 0 al terminar), no la anticipación.
+                action: 0.75,
                 action_weight: 1.0,
                 ..GaitInput::default()
             },
@@ -1532,6 +1669,92 @@ mod tests {
                 rig.pelvis
             );
         }
+    }
+
+    #[test]
+    fn referee_mesh_is_a_valid_figure_with_black_shorts() {
+        let rig = rig_for(
+            SimPose::Jog,
+            &GaitInput {
+                speed: 4.0,
+                phase: 1.1,
+                ..GaitInput::default()
+            },
+        );
+        for detail in DETAILS {
+            let shirt = REFEREE_SHIRTS[0];
+            let mesh = referee_mesh(&rig, shirt, detail);
+            assert!(!mesh.is_empty(), "{detail:?} sin malla de árbitro");
+            assert!(mesh.is_valid(), "{detail:?} malla de árbitro inválida");
+            let (min, max) = bounds(&mesh);
+            let height = max.z - min.z;
+            assert!(
+                (1.3..2.4).contains(&height),
+                "{detail:?} alto del árbitro {height}"
+            );
+            assert!(min.z > -0.05, "el árbitro se hunde: {}", min.z);
+            // Camiseta contrastante y short/medias negros bien presentes.
+            assert!(mesh.colors.contains(&shirt), "falta la camiseta");
+            assert!(
+                mesh.colors.contains(&REFEREE_SHORTS),
+                "faltan short y medias negros"
+            );
+            assert!(
+                mesh.colors.contains(&REFEREE_SKIN),
+                "la cabeza del árbitro no tiene tono de piel"
+            );
+        }
+    }
+
+    #[test]
+    fn referee_mesh_has_no_number_panel() {
+        let rig = rig_for(
+            SimPose::Idle,
+            &GaitInput {
+                speed: 0.4,
+                ..GaitInput::default()
+            },
+        );
+        let shirt = REFEREE_SHIRTS[0];
+        let referee = referee_mesh(&rig, shirt, PlayerDetail::High);
+        let numbered = player_mesh_with_kit(
+            &rig,
+            &PlayerKit::for_team(shirt),
+            REFEREE_SKIN,
+            &referee_build(),
+            PlayerDetail::High,
+        );
+        assert!(
+            numbered.triangle_count() > referee.triangle_count(),
+            "el jugador con dorsal debe sumar geometría: {} vs {}",
+            numbered.triangle_count(),
+            referee.triangle_count()
+        );
+    }
+
+    #[test]
+    fn referee_shirt_avoids_every_team_kit() {
+        let kits = [
+            Color::rgb(200, 48, 48),
+            Color::rgb(48, 96, 200),
+            Color::rgb(0, 170, 0),
+            Color::rgb(255, 136, 0),
+        ];
+        let shirt = referee_shirt_color(&kits);
+        for kit in kits {
+            assert!(
+                color_distance(shirt, kit) > 80.0,
+                "el árbitro se confunde con el kit {kit:?}: {shirt:?}"
+            );
+        }
+        // Determinista y sin kits en cancha cae al amarillo clásico.
+        assert_eq!(shirt, referee_shirt_color(&kits));
+        assert_eq!(referee_shirt_color(&[]), REFEREE_SHIRTS[0]);
+        // Un equipo con el amarillo clásico empuja al árbitro a otro color.
+        assert_ne!(
+            referee_shirt_color(&[REFEREE_SHIRTS[0], REFEREE_SHIRTS[0]]),
+            REFEREE_SHIRTS[0]
+        );
     }
 
     /// Test de costo, a demanda: `cargo test -p rb-app --offline mesh_cost_report

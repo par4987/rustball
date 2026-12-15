@@ -290,6 +290,20 @@ impl Chant {
     /// Todos los patrones de canto.
     pub const ALL: [Chant; Chant::COUNT] = [Chant::Song, Chant::Clap, Chant::Whistle];
 
+    /// Índice estable del patrón (para rotar el repertorio).
+    pub fn index(self) -> usize {
+        match self {
+            Chant::Song => 0,
+            Chant::Clap => 1,
+            Chant::Whistle => 2,
+        }
+    }
+
+    /// Patrón siguiente: la rotación que evita el bucle monótono.
+    pub fn next(self) -> Chant {
+        Chant::ALL[(self.index() + 1) % Chant::COUNT]
+    }
+
     /// Texto para UI y logs.
     pub fn label(self) -> &'static str {
         match self {
@@ -441,7 +455,19 @@ mod tests {
         assert_eq!(StandVoice::ALL.len(), StandVoice::COUNT);
         for chant in Chant::ALL {
             assert!(!chant.label().is_empty());
+            assert_eq!(Chant::ALL[chant.index()], chant);
         }
+        // La rotación de cantos recorre el catálogo y vuelve al principio.
+        let mut chant = Chant::Song;
+        let mut seen = Vec::new();
+        for _ in 0..Chant::COUNT {
+            seen.push(chant);
+            chant = chant.next();
+        }
+        assert_eq!(chant, Chant::Song);
+        seen.sort_by_key(|c| c.index());
+        seen.dedup();
+        assert_eq!(seen.len(), Chant::COUNT);
         assert_ne!(
             StandVoice::Home.beat_offset(),
             StandVoice::Away.beat_offset(),

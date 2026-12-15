@@ -145,7 +145,17 @@ impl MatchEngine {
             0.0,
         ));
         let away = (pos - rival).normalized_or(toward_goal);
-        let oriented = (toward_goal * 0.7 + away * 0.5).normalized_or(toward_goal);
+        // Árbol de recepción: proteger si el rival está encima, atacar si hay
+        // calle al arco, abrir al costado si no.
+        let space_ahead = self.nearest_opponent_distance(team, pos + toward_goal * 6.0);
+        let choice =
+            crate::decisions::reception_choice(pos.distance(rival), space_ahead, true);
+        let oriented = crate::decisions::reception_direction(
+            choice,
+            toward_goal,
+            away,
+            pos.y - rival.y,
+        );
         let p = &mut self.teams[team].players[index];
         p.facing = oriented;
         // Ventana de control cerrado: el próximo toque se amortigua.
@@ -305,7 +315,9 @@ impl MatchEngine {
             let Some(gk) = self.teams[t].goalkeeper_index() else {
                 continue;
             };
-            if !self.keeper_can_claim(t) {
+            // Con una cesión de un compañero no puede tomar el balón con las
+            // manos: la juega con los pies (Ley 12).
+            if !self.keeper_hands_allowed(t) {
                 continue;
             }
             // El arquero no "ataja" su propio saque.
@@ -334,12 +346,26 @@ impl MatchEngine {
             if rival < distance - 0.1 {
                 continue;
             }
+            // Árbol del arquero: salir, despejar de puños o quedarse.
+            let choice = crate::decisions::keeper_choice(
+                self.ball.height,
+                distance,
+                rival,
+                self.keeper_backpass[t],
+            );
+            if choice == crate::decisions::KeeperChoice::Stay {
+                continue;
+            }
             let reflexes = self.teams[t].players[gk].attributes.gk_reflexes as f32;
             let skill = self.difficulty_params(t).keeper;
-            let catch_p = ((0.35 + reflexes / 220.0) * skill
+            let mut catch_p = ((0.35 + reflexes / 220.0) * skill
                 + (1.0 - self.ball.speed() / 40.0).clamp(-0.2, 0.5)
                 - (distance / reach.max(0.1)) * 0.2)
                 .clamp(0.15, 0.92);
+            // Un balón alto y lejos del cuerpo se despeja de puños más veces.
+            if choice == crate::decisions::KeeperChoice::Punch {
+                catch_p *= 0.45;
+            }
             let dive = (ball - gk_pos).normalized_or(Vec2::new(0.0, 1.0));
             if self.rng.chance(catch_p) {
                 let goal = geometry::goal_center(side);

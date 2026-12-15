@@ -12,8 +12,8 @@ use std::path::{Path, PathBuf};
 
 use rb_audio::{
     encode_wav, render_ambience_loop, render_chant_loop, render_crowd_loop, render_crowd_loop_for,
-    render_menu_music, render_sound, AmbienceKind, Chant, CrowdMood, Sound, StandVoice,
-    SAMPLE_RATE,
+    render_menu_music, render_menu_music_track, render_sound, AmbienceKind, Chant, CrowdMood,
+    MenuTrack, Sound, StandVoice, SAMPLE_RATE,
 };
 
 fn write_wav(base: &Path, name: &str, samples: &[f32]) {
@@ -68,4 +68,11 @@ fn main() {
         );
     }
     write_wav(&base, "MenuMusic", &render_menu_music(SAMPLE_RATE));
+    for track in MenuTrack::ALL {
+        write_wav(
+            &base,
+            &format!("MenuMusic-{track:?}"),
+            &render_menu_music_track(track, SAMPLE_RATE),
+        );
+    }
 }

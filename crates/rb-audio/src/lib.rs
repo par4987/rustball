@@ -10,12 +10,21 @@
 //! - [`StadiumEvent`]: capa semántica de eventos del partido (gol, remate,
 //!   atajada, falta, córner, penal, tarjeta, añadido, final) que dispara los
 //!   sonidos y la reacción correctos.
+//! - [`Commentary`] y [`CommentaryLine`]: relato del partido como cola de
+//!   líneas de texto con timestamp (la app las muestra en el HUD).
+//! - [`NarrativeContext`] y [`NarrativeEngine`]: relato inteligente que comenta
+//!   el contexto del partido (posesión, pases, dureza, ritmo, momentum, torneo)
+//!   además de los hechos puntuales.
 //! - [`Scoreline`]: marcador; tensiona la mezcla cuando el local va perdiendo.
 //! - [`Chant`] y [`StandVoice`]: cantos de tribuna con variación por equipo y
 //!   momento.
+//! - [`AudioBus`]: volumen y mute independientes por bus (efectos, tribuna,
+//!   canto, clima, música).
+//! - [`MenuTrack`]: pistas de música de menú que rotan sin cortar el loop.
 //! - [`render_sound`], [`render_crowd_loop_for`], [`render_ambience_loop`],
-//!   [`render_chant_loop`] y [`render_menu_music`]: síntesis pura y
-//!   determinista, testeable sin dispositivo.
+//!   [`render_chant_loop`], [`render_menu_music`] y
+//!   [`render_menu_music_track`]: síntesis pura y determinista, testeable sin
+//!   dispositivo.
 //!
 //! La mezcla es dinámica: el ambiente se agacha (ducking) mientras suenan los
 //! efectos de juego y reacciona al marcador, así nunca tapa lo importante.
@@ -24,16 +33,26 @@
 //! buffering; en otras plataformas el motor sigue funcionando pero sin salida.
 
 mod backend;
+mod commentary;
 mod mixer;
+mod narrative;
 mod stadium;
 mod synth;
 mod wav;
 
+pub use commentary::{Commentary, CommentaryLine, COMMENTARY_QUEUE_CAPACITY, COMMENTARY_VARIANTS};
+pub use narrative::{
+    MatchOutcome, NarrativeCategory, NarrativeContext, NarrativeEngine, TeamNarrative, TeamStyle,
+    TournamentNarrative, BOREDOM_MAX_SHOTS, BOREDOM_MIN_MINUTE, LOW_TEMPO, NARRATIVE_HISTORY,
+    NARRATIVE_MAX_LINES, NARRATIVE_SEED, PASS_ACCURACY_HIGH, PASS_ACCURACY_LOW, PASS_MIN_ATTEMPTS,
+    POSSESSION_DOMINANCE, POSSESSION_MIN_MINUTE, POSSESSION_SWING, ROUGH_CARDS, ROUGH_FOULS,
+    ROUGH_FOULS_PER_MINUTE, STYLE_MIN_MINUTE,
+};
 pub use stadium::{Chant, Scoreline, Side, StadiumEvent, StandVoice};
 pub use synth::{
     render_ambience_loop, render_chant_loop, render_crowd_loop, render_crowd_loop_for,
-    render_menu_music, AMBIENCE_LOOP_SECONDS, CHANT_LOOP_SECONDS, CROWD_LOOP_SECONDS,
-    MENU_MUSIC_LOOP_SECONDS,
+    render_menu_music, render_menu_music_track, MenuTrack, AMBIENCE_LOOP_SECONDS,
+    CHANT_LOOP_SECONDS, CROWD_LOOP_SECONDS, MENU_MUSIC_LOOP_SECONDS,
 };
 pub use wav::encode_wav;
 
@@ -131,6 +150,67 @@ impl AmbienceKind {
             AmbienceKind::Rain => "Lluvia",
             AmbienceKind::Wind => "Viento",
             AmbienceKind::Storm => "Tormenta",
+        }
+    }
+}
+
+/// Bus de mezcla con volumen y mute independientes.
+///
+/// El bus maestro es equivalente a [`AudioEngine::set_volume`] /
+/// [`AudioEngine::set_muted`]; el resto permite bajar o silenciar una capa
+/// (música, tribuna, canto, clima o efectos) sin tocar las demás. Sirve para
+/// opciones de sonido del menú y para pruebas de mezcla.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum AudioBus {
+    /// Volumen maestro de la mezcla.
+    Master,
+    /// Efectos de juego y de UI (one-shots).
+    Effects,
+    /// Ambiente de tribuna.
+    Crowd,
+    /// Cantos de tribuna.
+    Chant,
+    /// Ambiente climático.
+    Ambience,
+    /// Música de menú.
+    Music,
+}
+
+impl AudioBus {
+    /// Cantidad de buses.
+    pub const COUNT: usize = 6;
+
+    /// Todos los buses.
+    pub const ALL: [AudioBus; AudioBus::COUNT] = [
+        AudioBus::Master,
+        AudioBus::Effects,
+        AudioBus::Crowd,
+        AudioBus::Chant,
+        AudioBus::Ambience,
+        AudioBus::Music,
+    ];
+
+    /// Índice estable del bus.
+    pub fn index(self) -> usize {
+        match self {
+            AudioBus::Master => 0,
+            AudioBus::Effects => 1,
+            AudioBus::Crowd => 2,
+            AudioBus::Chant => 3,
+            AudioBus::Ambience => 4,
+            AudioBus::Music => 5,
+        }
+    }
+
+    /// Texto para UI y logs.
+    pub fn label(self) -> &'static str {
+        match self {
+            AudioBus::Master => "Maestro",
+            AudioBus::Effects => "Efectos",
+            AudioBus::Crowd => "Tribuna",
+            AudioBus::Chant => "Cantos",
+            AudioBus::Ambience => "Clima",
+            AudioBus::Music => "Música",
         }
     }
 }
@@ -307,6 +387,8 @@ impl CrowdReaction {
 pub struct AudioEngine {
     mixer: Mixer,
     backend: Option<Backend>,
+    commentary: Commentary,
+    narrative: NarrativeEngine,
 }
 
 impl AudioEngine {
@@ -317,6 +399,8 @@ impl AudioEngine {
         Ok(Self {
             mixer: Mixer::new(SAMPLE_RATE),
             backend: Some(backend),
+            commentary: Commentary::new(),
+            narrative: NarrativeEngine::new(),
         })
     }
 
@@ -327,6 +411,8 @@ impl AudioEngine {
         Self {
             mixer: Mixer::new(SAMPLE_RATE),
             backend: None,
+            commentary: Commentary::new(),
+            narrative: NarrativeEngine::new(),
         }
     }
 
@@ -349,6 +435,29 @@ impl AudioEngine {
 
     pub fn is_muted(&self) -> bool {
         self.mixer.is_muted()
+    }
+
+    /// Ajusta el volumen de un bus en [0, 1].
+    ///
+    /// [`AudioBus::Master`] es el volumen maestro; los demás buses arrancan al
+    /// máximo y se pueden bajar o mutear por separado.
+    pub fn set_bus_volume(&mut self, bus: AudioBus, volume: f32) {
+        self.mixer.set_bus_volume(bus, volume);
+    }
+
+    /// Volumen actual de un bus.
+    pub fn bus_volume(&self, bus: AudioBus) -> f32 {
+        self.mixer.bus_volume(bus)
+    }
+
+    /// Mutea o desmutea un bus.
+    pub fn set_bus_muted(&mut self, bus: AudioBus, muted: bool) {
+        self.mixer.set_bus_muted(bus, muted);
+    }
+
+    /// ¿El bus está muteado?
+    pub fn bus_muted(&self, bus: AudioBus) -> bool {
+        self.mixer.bus_muted(bus)
     }
 
     /// Dispara un efecto (no bloqueante).
@@ -407,6 +516,86 @@ impl AudioEngine {
         self.mixer.set_crowd_intensity(event.intensity());
     }
 
+    /// Dispara un evento del partido y encola su relato.
+    ///
+    /// Es [`AudioEngine::play_event`] más una línea de [`Commentary`]: suena la
+    /// jugada y el texto queda agendado para que la app lo muestre cuando
+    /// [`AudioEngine::next_commentary`] lo entregue. `clock_seconds` es el reloj
+    /// del partido; el marcador que aparece en la frase es el actual
+    /// ([`AudioEngine::set_scoreline`]).
+    pub fn call_event(
+        &mut self,
+        event: StadiumEvent,
+        clock_seconds: f32,
+    ) -> Option<CommentaryLine> {
+        self.play_event(event);
+        self.commentary
+            .on_event(event, clock_seconds, self.mixer.scoreline())
+    }
+
+    /// Cambia los nombres de los equipos que usa el relato.
+    pub fn set_commentary_teams(&mut self, home: impl Into<String>, away: impl Into<String>) {
+        self.commentary.set_teams(home, away);
+    }
+
+    /// Prende o apaga el relato.
+    pub fn set_commentary_enabled(&mut self, enabled: bool) {
+        self.commentary.set_enabled(enabled);
+    }
+
+    /// ¿El relato está prendido?
+    pub fn is_commentary_enabled(&self) -> bool {
+        self.commentary.is_enabled()
+    }
+
+    /// Próxima línea de relato cuyo timestamp ya pasó, si hay alguna.
+    pub fn next_commentary(&mut self, now: f32) -> Option<CommentaryLine> {
+        self.commentary.next_due(now)
+    }
+
+    /// Relato (cola de líneas con timestamp).
+    pub fn commentary(&self) -> &Commentary {
+        &self.commentary
+    }
+
+    /// Relato mutable, para drenar varias líneas o encolar eventos a mano.
+    pub fn commentary_mut(&mut self) -> &mut Commentary {
+        &mut self.commentary
+    }
+
+    /// Observa el contexto del partido y encola el relato generado.
+    ///
+    /// Es el punto de entrada del motor de relato con contexto:
+    /// [`NarrativeEngine::observe`] decide qué contar (posesión, estilo, pases,
+    /// dureza, aburrimiento, momentum, torneo...) además de los eventos del
+    /// contexto, y las líneas quedan en la cola de [`Commentary`] para que la
+    /// app las muestre con [`AudioEngine::next_commentary`]. También actualiza
+    /// los nombres de los equipos del relato con los del contexto.
+    ///
+    /// No dispara sonidos: la app decide si además llama a
+    /// [`AudioEngine::call_event`] con los eventos del partido.
+    pub fn observe_narrative(&mut self, context: &NarrativeContext) -> Vec<CommentaryLine> {
+        if !context.home.name.is_empty() && !context.away.name.is_empty() {
+            self.commentary
+                .set_teams(context.home.name.clone(), context.away.name.clone());
+        }
+        let lines = self.narrative.observe(context);
+        for line in &lines {
+            self.commentary.push_line(line.clone());
+        }
+        lines
+    }
+
+    /// Motor de relato con contexto.
+    pub fn narrative(&self) -> &NarrativeEngine {
+        &self.narrative
+    }
+
+    /// Motor de relato con contexto, mutable (para configurarlo).
+    pub fn narrative_mut(&mut self) -> &mut NarrativeEngine {
+        &mut self.narrative
+    }
+
     /// Actualiza el marcador: la mezcla reacciona con más tensión cuanto más
     /// va perdiendo el local (ver [`Scoreline::tension`]).
     pub fn set_scoreline(&mut self, scoreline: Scoreline) {
@@ -451,6 +640,21 @@ impl AudioEngine {
         self.mixer.stand_voice()
     }
 
+    /// Prende o apaga la rotación automática de cantos.
+    ///
+    /// Con la rotación prendida el canto de fondo cambia de patrón en cada
+    /// vuelta del loop (y arranca con el que corresponde al momento), así que
+    /// la tribuna no se vuelve monótona. Pedir
+    /// [`AudioEngine::set_stand_chant`] con `None` la apaga.
+    pub fn set_auto_chant(&mut self, auto: bool) {
+        self.mixer.set_auto_chant(auto);
+    }
+
+    /// ¿La rotación automática de cantos está prendida?
+    pub fn is_auto_chant(&self) -> bool {
+        self.mixer.is_auto_chant()
+    }
+
     /// Ajusta el ambiente climático con fundidos suaves.
     ///
     /// - `None`: apaga el ambiente.
@@ -483,6 +687,21 @@ impl AudioEngine {
     /// ¿La música de menú está pedida (aunque esté terminando el fundido)?
     pub fn is_menu_music_playing(&self) -> bool {
         self.mixer.is_menu_music_playing()
+    }
+
+    /// Arranca la música de menú con una pista.
+    pub fn start_menu_music_track(&mut self, track: MenuTrack) {
+        self.mixer.start_menu_music_track(track);
+    }
+
+    /// Pide otra pista de menú: entra en la costura del loop, sin cortar.
+    pub fn set_menu_music_track(&mut self, track: MenuTrack) {
+        self.mixer.set_menu_music_track(track);
+    }
+
+    /// Pista de menú pedida.
+    pub fn menu_music_track(&self) -> MenuTrack {
+        self.mixer.menu_music_track()
     }
 
     /// ¿Queda algo sonando o por sonar?
@@ -910,5 +1129,148 @@ mod tests {
             render_ambience_loop(AmbienceKind::Storm, SAMPLE_RATE),
             render_ambience_loop(AmbienceKind::Rain, SAMPLE_RATE)
         );
+    }
+
+    #[test]
+    fn audio_bus_catalog_is_complete() {
+        assert_eq!(AudioBus::ALL.len(), AudioBus::COUNT);
+        let mut indices: Vec<usize> = AudioBus::ALL.iter().map(|bus| bus.index()).collect();
+        indices.sort_unstable();
+        indices.dedup();
+        assert_eq!(indices.len(), AudioBus::COUNT);
+        let mut labels: Vec<&str> = AudioBus::ALL.iter().map(|bus| bus.label()).collect();
+        labels.sort_unstable();
+        labels.dedup();
+        assert_eq!(labels.len(), AudioBus::COUNT);
+    }
+
+    #[test]
+    fn engine_delivers_commentary_cues() {
+        let mut engine = AudioEngine::silent();
+        engine.set_commentary_teams("Río Plate", "Boca del Sur");
+        engine.set_scoreline(Scoreline::new(1, 0));
+        assert!(engine.is_commentary_enabled());
+        let line = engine
+            .call_event(StadiumEvent::Goal { home: true }, 600.0)
+            .expect("el relato está prendido");
+        assert!(line.text.contains("Río Plate"), "{}", line.text);
+        assert_eq!(line.scoreline, Scoreline::new(1, 0));
+        assert!(engine.next_commentary(line.at - 0.01).is_none());
+        assert_eq!(engine.next_commentary(line.at), Some(line));
+        // El evento también disparó sus efectos.
+        assert!(engine.is_active());
+        for _ in 0..256 {
+            engine.update();
+        }
+        assert!(!engine.is_active());
+    }
+
+    #[test]
+    fn engine_commentary_can_be_disabled_and_drained() {
+        let mut engine = AudioEngine::silent();
+        engine.set_commentary_enabled(false);
+        assert!(engine.call_event(StadiumEvent::Corner, 10.0).is_none());
+        assert!(engine.commentary().is_empty());
+        engine.set_commentary_enabled(true);
+        engine
+            .call_event(StadiumEvent::Foul, 12.0)
+            .expect("el relato está prendido");
+        engine
+            .call_event(StadiumEvent::FullTime, 90.0)
+            .expect("el relato está prendido");
+        let mut lines = Vec::new();
+        assert_eq!(engine.commentary_mut().drain_due(13.0, &mut lines), 1);
+        assert_eq!(lines.len(), 1);
+        assert_eq!(engine.commentary().len(), 1);
+    }
+
+    #[test]
+    fn engine_observes_narrative_context() {
+        let mut engine = AudioEngine::silent();
+        let context = NarrativeContext::new("Río Plate", "Boca del Sur")
+            .with_clock(1500.0)
+            .with_fouls(8, 8)
+            .with_shots(5, 5);
+        let lines = engine.observe_narrative(&context);
+        assert!(!lines.is_empty());
+        assert!(lines
+            .iter()
+            .any(|line| line.category == NarrativeCategory::Roughness));
+        // Las líneas quedan encoladas para el HUD, en orden.
+        let mut due = Vec::new();
+        engine.commentary_mut().drain_due(f32::MAX, &mut due);
+        assert_eq!(due, lines);
+        // El relato toma los nombres del contexto.
+        assert_eq!(engine.commentary().home(), "Río Plate");
+        assert_eq!(engine.commentary().away(), "Boca del Sur");
+        assert_eq!(engine.narrative().observations(), 1);
+    }
+
+    #[test]
+    fn narrative_queue_stays_bounded() {
+        let mut engine = AudioEngine::silent();
+        for i in 0..(COMMENTARY_QUEUE_CAPACITY as u32 + 8) {
+            let context = NarrativeContext::new("Río Plate", "Boca del Sur")
+                .with_clock(600.0 + i as f32 * 10.0)
+                .with_shots(5, 5)
+                .with_events([StadiumEvent::Corner, StadiumEvent::Foul]);
+            engine.observe_narrative(&context);
+        }
+        assert_eq!(engine.commentary().len(), COMMENTARY_QUEUE_CAPACITY);
+    }
+
+    #[test]
+    fn engine_exposes_bus_controls() {
+        let mut engine = AudioEngine::silent();
+        assert_eq!(engine.bus_volume(AudioBus::Music), 1.0);
+        engine.set_bus_volume(AudioBus::Music, 0.25);
+        assert_eq!(engine.bus_volume(AudioBus::Music), 0.25);
+        assert!(!engine.bus_muted(AudioBus::Music));
+        engine.set_bus_muted(AudioBus::Music, true);
+        assert!(engine.bus_muted(AudioBus::Music));
+        engine.set_bus_volume(AudioBus::Master, 0.3);
+        assert_eq!(engine.volume(), 0.3);
+        engine.set_bus_muted(AudioBus::Master, true);
+        assert!(engine.is_muted());
+    }
+
+    #[test]
+    fn engine_auto_chant_rotates_and_stops() {
+        let mut engine = AudioEngine::silent();
+        engine.start_crowd();
+        engine.set_auto_chant(true);
+        assert!(engine.is_auto_chant());
+        assert_eq!(engine.stand_chant(), Some(Chant::Song));
+        let loop_len = (CHANT_LOOP_SECONDS * SAMPLE_RATE as f32) as usize;
+        let mut mixed = 0;
+        while mixed < loop_len {
+            engine.update();
+            mixed += crate::backend::BLOCK_FRAMES;
+        }
+        assert_eq!(engine.stand_chant(), Some(Chant::Clap));
+        engine.set_stand_chant(None);
+        assert!(!engine.is_auto_chant());
+        engine.stop_crowd();
+        for _ in 0..512 {
+            engine.update();
+        }
+        assert!(!engine.is_active());
+    }
+
+    #[test]
+    fn engine_menu_music_tracks() {
+        let mut engine = AudioEngine::silent();
+        assert_eq!(engine.menu_music_track(), MenuTrack::Main);
+        engine.start_menu_music_track(MenuTrack::Tension);
+        assert_eq!(engine.menu_music_track(), MenuTrack::Tension);
+        assert!(engine.is_menu_music_playing());
+        engine.set_menu_music_track(MenuTrack::Calm);
+        assert_eq!(engine.menu_music_track(), MenuTrack::Calm);
+        engine.stop_menu_music();
+        assert!(!engine.is_menu_music_playing());
+        for _ in 0..256 {
+            engine.update();
+        }
+        assert!(!engine.is_active());
     }
 }

@@ -22,35 +22,10 @@
 //!    dirigido).
 //! 4. [`TapTracker`]: doble toque (centro raso).
 //!
-//! # Perfil `Clásico` (el mapeo histórico)
+//! El perfil **PES** es el activo por defecto; `Clásico` quedó como esquema
+//! secundario (se elige rotando con `P` / `Back`) y se conserva por completo.
 //!
-//! Teclado:
-//! - WASD mover, `Shift` sprint, `Espacio` pase raso, `L` pase filtrado.
-//! - `J` remate (mantener para cargar); `Shift+J` tiro raso, `Ctrl+J` tiro
-//!   bombeado.
-//! - `I` gambeta, `K` quitar, `Tab` cambiar de jugador.
-//! - `Q` modificador de pase: `Q+Espacio` pared, `Q+L` pase bombeado,
-//!   `Q+K` segundo jugador.
-//! - `Shift+Espacio` pase conducido, `Ctrl+Espacio` pase raso, doble `Espacio`
-//!   centro raso, `Ctrl+L` centro anticipado.
-//! - `Ctrl` apuntado manual con pase/tiro; `Ctrl+flechas` control cerrado;
-//!   `Ctrl` solo freno en seco; `E+Shift` supercancelación.
-//! - `T/F/G/H` stick derecho: filigrana (ataque) o cambio dirigido (defensa).
-//! - Arquero con balón: `Espacio` mano, `L` al hueco, `J` volea, `Shift` suelta;
-//!   sin balón `L` sale a cortar.
-//!
-//! Gamepad (XInput):
-//! - Stick izquierdo mover, `RT` sprint.
-//! - `A` pase, `B` remate (mantener), `X` quitar, `Y` filtrado, `LB` cambiar.
-//! - Combinaciones: `LB+A` pared, `LB+Y` bombeado, `LB+B` centro anticipado,
-//!   `RT+A` conducido, `LT+A` raso (y apuntado manual), `LT+B` amague,
-//!   `LT+X` segundo jugador, `RB+RT` supercancelación, `LT` freno o control
-//!   cerrado según el stick, doble `A` centro raso, stick derecho filigrana o
-//!   cambio dirigido.
-//! - Arquero con balón: `A` mano, `Y` al hueco, `B` volea, `RB` suelta; sin
-//!   balón `Y` sale a cortar.
-//!
-//! # Perfil `PES` (esquema Tipo 1 de PES 2018 en PC)
+//! # Perfil `PES` (esquema Tipo 1 de PES 2018 en PC) · por defecto
 //!
 //! Teclado fiel al esquema **Tipo 1** por defecto de PES 2018 en PC:
 //!
@@ -83,6 +58,34 @@
 //! Gamepad: mismo esquema (A pase, B centro, X remate, Y hueco, `LB`
 //! modificador, `RB` sprint, `LT` apuntado manual, `RT` tiro/freno/control
 //! cerrado, stick derecho filigrana o cambio dirigido).
+//!
+//! # Perfil `Clásico` (el mapeo histórico, opcional)
+//!
+//! Teclado:
+//! - WASD mover, `Shift` sprint, `Espacio` pase raso, `L` pase filtrado.
+//! - `J` remate (mantener para cargar); `Shift+J` tiro raso, `Ctrl+J` tiro
+//!   bombeado.
+//! - `I` gambeta, `K` quitar, `Tab` cambiar de jugador.
+//! - `Q` modificador de pase: `Q+Espacio` pared, `Q+L` pase bombeado,
+//!   `Q+K` segundo jugador.
+//! - `Shift+Espacio` pase conducido, `Ctrl+Espacio` pase raso, doble `Espacio`
+//!   centro raso, `Ctrl+L` centro anticipado.
+//! - `Ctrl` apuntado manual con pase/tiro; `Ctrl+flechas` control cerrado;
+//!   `Ctrl` solo freno en seco; `E+Shift` supercancelación.
+//! - `T/F/G/H` stick derecho: filigrana (ataque) o cambio dirigido (defensa).
+//! - Arquero con balón: `Espacio` mano, `L` al hueco, `J` volea, `Shift` suelta;
+//!   sin balón `L` sale a cortar.
+//!
+//! Gamepad (XInput):
+//! - Stick izquierdo mover, `RT` sprint.
+//! - `A` pase, `B` remate (mantener), `X` quitar, `Y` filtrado, `LB` cambiar.
+//! - Combinaciones: `LB+A` pared, `LB+Y` bombeado, `LB+B` centro anticipado,
+//!   `RT+A` conducido, `LT+A` raso (y apuntado manual), `LT+B` amague,
+//!   `LT+X` segundo jugador, `RB+RT` supercancelación, `LT` freno o control
+//!   cerrado según el stick, doble `A` centro raso, stick derecho filigrana o
+//!   cambio dirigido.
+//! - Arquero con balón: `A` mano, `Y` al hueco, `B` volea, `RB` suelta; sin
+//!   balón `Y` sale a cortar.
 
 use std::collections::HashSet;
 
@@ -558,13 +561,17 @@ impl PadState {
 }
 
 /// Perfil de control activo del partido.
+///
+/// El perfil por defecto es el esquema PES (el estándar del género y el que
+/// espera un jugador nuevo); el mapeo histórico de Rustball queda como opción
+/// secundaria rotando con `P` / `Back`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ControlProfile {
-    /// Mapeo histórico de Rustball.
-    #[default]
-    Classic,
     /// Esquema Tipo 1 de PES 2018 en PC.
+    #[default]
     Pes,
+    /// Mapeo histórico de Rustball.
+    Classic,
 }
 
 /// Ayuda del HUD por perfil: resumen de acciones de ataque, defensa y arquero.
@@ -592,11 +599,11 @@ impl ControlProfile {
         }
     }
 
-    /// Perfil siguiente en la rotación (Clásico → PES → Clásico).
+    /// Perfil siguiente en la rotación (PES → Clásico → PES).
     pub fn next(self) -> ControlProfile {
         match self {
-            ControlProfile::Classic => ControlProfile::Pes,
             ControlProfile::Pes => ControlProfile::Classic,
+            ControlProfile::Classic => ControlProfile::Pes,
         }
     }
 
@@ -605,6 +612,14 @@ impl ControlProfile {
         match self {
             ControlProfile::Classic => CLASSIC_HELP,
             ControlProfile::Pes => PES_HELP,
+        }
+    }
+
+    /// Teclas de movimiento del perfil, para las ayudas en pantalla.
+    pub fn move_label(self) -> &'static str {
+        match self {
+            ControlProfile::Classic => "WASD",
+            ControlProfile::Pes => "flechas",
         }
     }
 
@@ -2282,9 +2297,11 @@ mod tests {
 
     #[test]
     fn profile_cycles_and_has_distinct_labels() {
-        assert_eq!(ControlProfile::default(), ControlProfile::Classic);
-        assert_eq!(ControlProfile::Classic.next(), ControlProfile::Pes);
+        // El perfil por defecto es el esquema PES; el Clásico sigue disponible
+        // como opción secundaria de la rotación.
+        assert_eq!(ControlProfile::default(), ControlProfile::Pes);
         assert_eq!(ControlProfile::Pes.next(), ControlProfile::Classic);
+        assert_eq!(ControlProfile::Classic.next(), ControlProfile::Pes);
         assert_ne!(ControlProfile::Classic.label(), ControlProfile::Pes.label());
     }
 

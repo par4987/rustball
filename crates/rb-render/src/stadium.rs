@@ -1219,10 +1219,63 @@ pub fn draw_match_view_full(
     time_seconds: f32,
     referee: Option<(Vec2, Vec2)>,
 ) {
+    draw_match_view_layers(
+        fb,
+        camera,
+        style,
+        surface,
+        weather,
+        weather_style,
+        time_seconds,
+        Some(referee),
+    );
+}
+
+/// Igual que [`draw_match_view_full`] pero sin árbitro 2D: el llamador lo
+/// dibuja por su cuenta sobre la cancha (el partido lo hace en 3D con la malla
+/// del jugador y kit de árbitro).
+#[allow(clippy::too_many_arguments)]
+pub fn draw_match_view_full_without_referee(
+    fb: &mut Framebuffer,
+    camera: &Camera,
+    style: &StadiumStyle,
+    surface: &SurfaceStyle,
+    weather: Weather,
+    weather_style: &WeatherStyle,
+    time_seconds: f32,
+) {
+    draw_match_view_layers(
+        fb,
+        camera,
+        style,
+        surface,
+        weather,
+        weather_style,
+        time_seconds,
+        None,
+    );
+}
+
+/// Capas comunes de la vista de partido; `referee` en `None` deja al árbitro
+/// fuera para que lo dibuje el llamador.
+#[allow(clippy::too_many_arguments)]
+fn draw_match_view_layers(
+    fb: &mut Framebuffer,
+    camera: &Camera,
+    style: &StadiumStyle,
+    surface: &SurfaceStyle,
+    weather: Weather,
+    weather_style: &WeatherStyle,
+    time_seconds: f32,
+    referee: Option<Option<(Vec2, Vec2)>>,
+) {
     draw_stadium_at(fb, camera, style, time_seconds);
     draw_ground(fb, camera, style);
     crate::pitch::draw_pitch_field_styled(fb, camera, surface);
-    crate::pitch::draw_pitch_details_with(fb, camera, referee);
+    match referee {
+        Some(referee) => crate::pitch::draw_pitch_details_with(fb, camera, referee),
+        None => crate::pitch::draw_pitch_details_without_referee(fb, camera),
+    }
     draw_weather(fb, weather, weather_style, time_seconds);
 }
 
@@ -1485,5 +1538,51 @@ mod tests {
                 None,
             );
         }
+    }
+
+    #[test]
+    fn match_view_can_leave_the_referee_to_the_caller() {
+        // El partido dibuja al árbitro en 3D después: la vista 2D no debe
+        // pintarlo dos veces.
+        let camera = test_camera();
+        let style = StadiumStyle::default();
+        let mut full = Framebuffer::new(480, 270);
+        draw_match_view_full(
+            &mut full,
+            &camera,
+            &style,
+            &SurfaceStyle::default(),
+            Weather::Clear,
+            &WeatherStyle::default(),
+            0.0,
+            None,
+        );
+        let mut without = Framebuffer::new(480, 270);
+        draw_match_view_full_without_referee(
+            &mut without,
+            &camera,
+            &style,
+            &SurfaceStyle::default(),
+            Weather::Clear,
+            &WeatherStyle::default(),
+            0.0,
+        );
+        assert_ne!(
+            full.pixels(),
+            without.pixels(),
+            "quitar el árbitro 2D debe cambiar el cuadro"
+        );
+        // El resto de la escena (estadio, césped, clima) es idéntico fuera de
+        // la zona del árbitro.
+        let different = full
+            .pixels()
+            .iter()
+            .zip(without.pixels())
+            .filter(|(a, b)| a != b)
+            .count();
+        assert!(
+            different > 0 && different < full.pixels().len() / 4,
+            "demasiado cambió al quitar al árbitro: {different}"
+        );
     }
 }
