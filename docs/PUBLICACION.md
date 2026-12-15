@@ -1,7 +1,7 @@
 # Publicación de Rustball en la Contextmaxxing Competition
 
-Fecha límite: **martes 15 de diciembre de 2026, 23:59 PT**.
-En hora de Argentina (UTC-3) eso es **miércoles 16 de diciembre, 04:59**.
+Fecha límite: **viernes 18 de diciembre de 2026, 23:59 PT** (extendida).
+En hora de Argentina (UTC-3) eso es **sábado 19 de diciembre, 04:59**.
 
 ## Checklist
 
@@ -11,7 +11,7 @@ En hora de Argentina (UTC-3) eso es **miércoles 16 de diciembre, 04:59**.
 - [x] Demo y capturas en `docs/media/`.
 - [x] Sin material propietario en el repo (ver `docs/DATOS_REALES.md`).
 - [x] Post en X: https://x.com/pired314/status/2132921557769208013
-- [ ] Formulario de entrada.
+- [x] Formulario de entrada (la captura del sitio muestra "Entry received").
 
 ## Post listo para pegar (inglés, corto)
 
