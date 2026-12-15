@@ -16,7 +16,8 @@ use crate::events::{GoalDisallowedReason, MatchEvent, MatchEventKind};
 use crate::geometry::{self, GoalSide};
 use crate::input::{PlayerInput, ShotKind};
 use crate::player::{
-    build_match_team, MatchPlayer, MatchTeam, BURST_SPEED_FACTOR, SPRINT_SPEED_FACTOR,
+    build_match_team, MatchPlayer, MatchTeam, BURST_SPEED_FACTOR, DIVE_SPEED_FACTOR,
+    SPRINT_SPEED_FACTOR,
 };
 use crate::tactics::{
     corner_box_runners, support_joiners, MarkingScheme, MatchPlan, PlayerDuty, PlayingStyle,
@@ -27,6 +28,10 @@ use crate::tactics::{
 // un submódulo para que el motor pueda seguir usando sus campos privados.
 #[path = "engine_actions.rs"]
 mod actions;
+// Realismo del motor (recepción de pases, arqueros, apoyo y presión). También
+// en un submódulo para compartir los campos privados del motor.
+#[path = "engine_realism.rs"]
+mod realism;
 
 pub const FIXED_DT: f32 = 1.0 / 60.0;
 /// Velocidad por defecto del reloj de juego: un partido de 90' se juega en
@@ -292,6 +297,14 @@ pub struct MatchStats {
     pub keeper_holds: [u32; 2],
     /// Atajadas con las manos que terminaron en despeje (no retenidas).
     pub keeper_parries: [u32; 2],
+    /// Estiradas del arquero (intentos de atajada, salga o no el balón).
+    pub keeper_dives: [u32; 2],
+    /// Salidas del arquero a cortar un centro con las manos.
+    pub keeper_claims: [u32; 2],
+    /// Recepciones de balón (primer toque de un jugador).
+    pub receptions: [u32; 2],
+    /// Recepciones yendo al encuentro del balón (el receptor se movió a él).
+    pub receptions_meeting: [u32; 2],
     /// Toques en los que algún compañero estaba en posición adelantada.
     pub offside_positions_at_kick: [u32; 2],
     /// Pases dirigidos a un compañero que estaba adelantado al toque.
@@ -660,6 +673,8 @@ pub struct MatchEngine {
     offside_pending: Option<OffsidePending>,
     /// Centro en vuelo (ver [`CrossFlight`]).
     cross_flight: Option<CrossFlight>,
+    /// Pase en vuelo hacia un receptor: lo sigue hasta controlarlo.
+    pass_flight: Option<realism::PassFlight>,
     /// El próximo toque es un reinicio exento de offside (saque de arco,
     /// lateral o córner). Se consume en [`MatchEngine::kick_ball`].
     offside_exempt_kick: bool,
@@ -712,6 +727,9 @@ pub struct MatchEngine {
     last_owner_team: Option<usize>,
     /// Ventana de contragolpe tras recuperar (segundos reales).
     counter_timer: [f32; 2],
+    /// Ventana de transición tras un cambio de posesión (segundos reales):
+    /// contragolpe para el que ganó el balón, contra-presión para el que lo perdió.
+    transition: [f32; 2],
     /// La trampa de offside acaba de fallar (segundos reales): la línea no
     /// vuelve a subir hasta que se reacomode.
     trap_broken: [f32; 2],
@@ -764,6 +782,7 @@ impl MatchEngine {
             sub_check_timer: 20.0,
             offside_pending: None,
             cross_flight: None,
+            pass_flight: None,
             offside_exempt_kick: false,
             advantage: None,
             shootout: None,
@@ -793,6 +812,7 @@ impl MatchEngine {
             keeper_save_cooldown: [0.0; 2],
             last_owner_team: None,
             counter_timer: [0.0; 2],
+            transition: [0.0; 2],
             trap_broken: [0.0; 2],
             real_time: 0.0,
         };
@@ -2067,6 +2087,7 @@ impl MatchEngine {
         self.ball.vertical_velocity = 0.0;
         self.ball.owner = None;
         self.offside_pending = None;
+        self.pass_flight = None;
         // El árbitro se corre del punto de reanudación: no debe quedar encima
         // del ejecutor ni del área de saque.
         if self.referee.distance(self.ball.pos) < 4.0 {
@@ -3333,6 +3354,12 @@ impl MatchEngine {
         // Estado de las acciones que duran varios pasos (pared, segundo
         // jugador, liberación del arquero).
         self.tick_action_state(dt);
+        // El pase en vuelo se sigue hasta que alguien lo controla.
+        self.tick_pass_flight(dt);
+        // Ventana de transición: se enfría con el reloj real.
+        for value in self.transition.iter_mut() {
+            *value = (*value - dt).max(0.0);
+        }
 
         // Un centro en vuelo caduca si nadie lo juega o si el balón ya tiene
         // dueño: la jugada terminó.
@@ -3410,6 +3437,7 @@ impl MatchEngine {
         }
 
         let owner_ref = self.ball.owner;
+        let pass_flight = self.pass_flight;
         let reactions = [
             self.difficulty_params(0).reaction,
             self.difficulty_params(1).reaction,
@@ -3453,7 +3481,14 @@ impl MatchEngine {
                 // El que presiona va a fondo, no trota detrás del rival.
                 player.sprint = player.pos.distance(target) > 6.0
                     || (pressing && Some(i) == chaser[t])
-                    || (pressing && player.pos.distance(ball_pos) < 12.0 * press_factor);
+                    || (pressing && player.pos.distance(ball_pos) < 12.0 * press_factor)
+                    // El receptor del pase y el arquero que sale o se tira
+                    // también van a fondo.
+                    || pass_flight
+                        .map(|pass| pass.team == t && pass.player == i)
+                        .unwrap_or(false)
+                    || (player.is_goalkeeper()
+                        && (player.dive_timer > 0.0 || player.pos.distance(target) > 1.5));
             }
         }
 
@@ -3578,6 +3613,10 @@ impl MatchEngine {
             // El saque inicial no es una recuperación.
             return;
         }
+        // Transición: el que ganó el balón lanza el contragolpe y el que lo
+        // perdió contra-presiona unos segundos (en vez de volver trotando).
+        self.transition[team] = 2.5;
+        self.transition[1 - team] = 2.5;
         self.stats.recoveries[team] += 1;
         let dir = self.teams[team].attacking_dir;
         if (self.ball.pos.x - geometry::CENTER.x) * dir > 0.0 {
@@ -3653,7 +3692,10 @@ impl MatchEngine {
             PlayingStyle::Balanced => 1.0,
         };
         // Probabilidad por segundo, escalada por el intervalo de decisión.
-        let risk = (0.35 + params.off_ball * 0.45) * style;
+        // La transición (recién recuperado el balón) anima a romper la línea,
+        // pero con mesura: arrancar de más regala offsides.
+        let transition = if self.transition[team] > 0.0 { 1.15 } else { 1.0 };
+        let risk = (0.35 + params.off_ball * 0.45) * style * transition;
         if !self.rng.chance((risk * interval).clamp(0.0, 0.5)) {
             return;
         }
@@ -3679,42 +3721,15 @@ impl MatchEngine {
         let ball = self.ball.pos;
 
         if p.is_goalkeeper() {
-            let side = self.defending_goal_side(team);
-            let goal = geometry::goal_center(side);
-            let in_box = geometry::in_penalty_area(ball, side);
-            // Sale a cortar el balón suelto si llega antes que el rival.
-            let rival_distance = self.nearest_opponent_distance(team, ball);
-            let loose = self.ball.owner.is_none();
-            let rival_owns = self
-                .ball
-                .owner
-                .map(|owner| owner.team != team)
-                .unwrap_or(false);
-            let can_reach = p.pos.distance(ball) <= rival_distance + 2.0;
-            if in_box && loose && can_reach && p.pos.distance(ball) < 14.0 {
-                return geometry::clamp_to_pitch(ball);
-            }
-            // Con la pelota dominada por un rival cerca del arco, se queda sobre
-            // la línea balón-arco para tapar el ángulo: si sale de más lo
-            // gambetean y queda el arco vacío.
-            let distance = ball.distance(goal);
-            if in_box && rival_owns && distance < 16.0 {
-                let depth = (0.6 + distance * 0.12).clamp(0.5, 2.4);
-                let t = (depth / distance.max(1.0)).clamp(0.02, 0.5);
-                let mut pos = goal.lerp(ball, t);
-                pos.y = pos.y.clamp(goal.y - 4.0, goal.y + 4.0);
-                return geometry::clamp_to_pitch(pos);
-            }
-            // Se para sobre la línea pelota-arco. Cuanto más lejos está el
-            // balón, más se adelanta para barrer el área.
-            let depth = (1.2 + distance * 0.05).clamp(0.8, 4.8);
-            let t = (depth / distance.max(1.0)).clamp(0.02, 0.35);
-            let mut pos = goal.lerp(ball, t);
-            pos.y = pos.y.clamp(goal.y - 5.0, goal.y + 5.0);
-            return geometry::clamp_to_pitch(pos);
+            return self.keeper_target(team, index);
         }
 
         let has_possession = possession == Some(team);
+        // Pase en vuelo hacia este jugador: va al encuentro del balón en vez
+        // de seguir su corrida y desentenderse de la jugada.
+        if let Some(target) = self.receiver_target(team, index) {
+            return target;
+        }
         // Un delantero que arrancó va a buscar el balón filtrado, aunque no sea
         // el más cercano: la corrida es suya.
         if p.break_timer > 0.0 && self.ball.owner.is_none() {
@@ -3756,17 +3771,24 @@ impl MatchEngine {
             return geometry::clamp_to_pitch(target);
         }
 
-        // Presión alta: el segundo más cercano también salta al portador
-        // (doble marca) en vez de quedar cubriendo a distancia. Con presión
-        // media o baja sólo lo presiona el primero.
-        if !has_possession
-            && possession.is_some()
-            && self.instructions(team).pressing == PressingLevel::High
-        {
+        // Presión coordinada: con presión alta el segundo más cercano ya no
+        // dobla a lo bruto sobre el portador: corta su mejor opción de pase.
+        if !has_possession && possession.is_some() {
             if let Some(owner) = self.ball.owner {
                 let carrier = self.teams[owner.team].players[owner.player].pos;
                 let second = self.closest_players(team, carrier, 2);
-                if second.get(1).map(|(i, _)| *i == index).unwrap_or(false) {
+                let is_second = second.get(1).map(|(i, _)| *i == index).unwrap_or(false);
+                let high = self.instructions(team).pressing == PressingLevel::High;
+                if is_second && high {
+                    // Se para en la línea portador-receptor, más cerca del
+                    // portador: corta el pase sin abandonar la cobertura.
+                    if let Some(option) = self.best_pass_option(owner.team, owner.player, true) {
+                        let option_pos = self.teams[owner.team].players[option].pos;
+                        // No más de 3 m del portador: sigue siendo presión.
+                        let cut = carrier
+                            + (option_pos - carrier).normalized_or(-Vec2::new(dir, 0.0)) * 3.0;
+                        return geometry::clamp_to_pitch(cut);
+                    }
                     let side = if p.pos.y >= carrier.y { 1.0 } else { -1.0 };
                     let spot = carrier + Vec2::new(-dir * 1.0, side * 1.2);
                     return geometry::clamp_to_pitch(spot);
@@ -3838,7 +3860,7 @@ impl MatchEngine {
                 (ball.x - geometry::CENTER.x) * 0.30,
                 (ball.y - geometry::CENTER.y) * 0.25,
             );
-            let mut target = base + ball_shift + Vec2::new(dir * 6.0, 0.0);
+            let mut target = base + ball_shift;
             // Estilo: la posesión juega más junto al portador; el contragolpe
             // estira el equipo para atacar el espacio.
             let plan = self.instructions(team);
@@ -3854,6 +3876,28 @@ impl MatchEngine {
             let off_ball = self.difficulty_params(team).off_ball.max(0.2);
             let to_carrier = carrier - p.pos;
             let dist_to_carrier = to_carrier.length();
+            // Apoyo estructurado: los dos compañeros más cercanos ofrecen
+            // opciones reales (en línea de pase limpia) en vez de correr todos
+            // hacia adelante. El primero juega de salida segura; el segundo,
+            // de progresión.
+            let mut support_added = false;
+            if let Some(rank) = self.support_rank(team, index, carrier) {
+                if rank < 2 && dist_to_carrier < 32.0 {
+                    if let Some(spot) = self.support_spot(team, index, carrier, rank) {
+                        // El primer apoyo se compromete más: es la salida.
+                        let weight = if rank == 0 {
+                            (0.45 + off_ball * 0.35).clamp(0.45, 0.80)
+                        } else {
+                            (0.30 + off_ball * 0.30).clamp(0.30, 0.60)
+                        };
+                        target = target.lerp(spot, weight);
+                        support_added = true;
+                    }
+                }
+            }
+            if !support_added {
+                target += Vec2::new(dir * 6.0, 0.0);
+            }
             if dist_to_carrier < 8.0 {
                 target += (p.pos - carrier).normalized_or(Vec2::Y)
                     * (8.0 - dist_to_carrier)
@@ -3873,6 +3917,10 @@ impl MatchEngine {
                 let short = carrier - Vec2::new(dir * 3.0, 0.0);
                 target = target.lerp(short, 0.45);
             }
+            // Balón en zona de centro (banda del tercio ofensivo): la jugada se
+            // prepara metiendo gente al área.
+            let crossing_zone = (ball.y - geometry::CENTER.y).abs() > 16.0
+                && (ball.x - geometry::CENTER.x) * dir > 20.0;
             if p.role == crate::ai::AiRole::Attacker {
                 // Con el balón en el último tercio el delantero acompaña
                 // hasta el área; lejos de ahí se mantiene cerca de su puesto.
@@ -3929,8 +3977,6 @@ impl MatchEngine {
                 // y segundo palo) en vez de quedarse esperando en la línea.
                 // Respeta la línea de offside para no quedar adelantado antes
                 // del centro.
-                let crossing_zone = (ball.y - geometry::CENTER.y).abs() > 16.0
-                    && (ball.x - geometry::CENTER.x) * dir > 20.0;
                 if crossing_zone {
                     let goal = self.attacking_goal(team);
                     let near_sign = if ball.y >= goal.y { 1.0 } else { -1.0 };
@@ -3980,6 +4026,23 @@ impl MatchEngine {
                     target += Vec2::new(dir * 5.0, 0.0);
                 }
             }
+            // Centro en preparación: la segunda línea pisa el área (primer y
+            // segundo palo) para que el centro tenga destinatario, en vez de
+            // quedarse toda la jugada en la frontal.
+            if crossing_zone && p.role == crate::ai::AiRole::Midfielder && joiner {
+                let goal = self.attacking_goal(team);
+                let spot = Vec2::new(
+                    goal.x - dir * 11.0,
+                    goal.y + if index % 2 == 0 { 4.5 } else { -4.5 },
+                );
+                let line = self.offside_line(team);
+                let onside_x = if dir > 0.0 {
+                    spot.x.min(line - 0.5)
+                } else {
+                    spot.x.max(line + 0.5)
+                };
+                target = target.lerp(Vec2::new(onside_x, spot.y), 0.55);
+            }
             // El delantero ya tiene su lógica de línea de offside: no se lo
             // empuja desde acá o quedaría adelantado.
             if p.role != crate::ai::AiRole::Attacker {
@@ -3989,6 +4052,25 @@ impl MatchEngine {
                 } else if advanced && !legacy {
                     // El que no se suma no se queda colgado arriba.
                     target -= Vec2::new(dir * 2.0, 0.0);
+                }
+            }
+            // Disciplina de línea: el que quedó adelantado sin ser el portador
+            // ni el destinatario de un pase vuelve a habilitarse en vez de
+            // esperar un pase que nunca llega (y regalar un offside).
+            let is_carrier = self
+                .ball
+                .owner
+                .map(|owner| owner.team == team && owner.player == index)
+                .unwrap_or(false);
+            let is_receiver = self
+                .pass_flight
+                .map(|pass| pass.team == team && pass.player == index)
+                .unwrap_or(false);
+            if !is_carrier && !is_receiver {
+                let line = self.offside_line(team);
+                let relative = (p.pos.x - line) * dir;
+                if relative > 0.0 {
+                    target.x -= dir * (relative + 1.0).min(8.0);
                 }
             }
             return geometry::clamp_to_pitch(target);
@@ -4017,7 +4099,7 @@ impl MatchEngine {
                 return geometry::clamp_to_pitch(cover);
             }
             // Defender: según el esquema de marcaje.
-            if let Some(mark) = self.marking_target(team, base) {
+            if let Some(mark) = self.marking_target(team, index, base) {
                 let plan = self.instructions(team);
                 let own_goal = geometry::goal_center(self.defending_goal_side(team));
                 let goal_side =
@@ -4114,21 +4196,49 @@ impl MatchEngine {
         });
     }
 
-    /// Objetivo de marcación: prioriza rivales que se están desmarcando.
-    fn marking_target(&self, team: usize, point: Vec2) -> Option<&MatchPlayer> {
+    /// Objetivo de marcación: prioriza rivales peligrosos (cerca del arco y
+    /// del balón, desmarcándose) y evita que dos defensores marquen al mismo
+    /// hombre: si un compañero está claramente más cerca de ese rival, se
+    /// elige la siguiente amenaza.
+    fn marking_target(&self, team: usize, index: usize, point: Vec2) -> Option<&MatchPlayer> {
         let other = 1 - team;
-        self.teams[other]
+        let own_goal = geometry::goal_center(self.defending_goal_side(team));
+        let ball = self.ball.pos;
+        let marker_pos = self.teams[team].players[index].pos;
+        let redundant = |opponent: &MatchPlayer| {
+            self.teams[team].players.iter().enumerate().any(|(i, q)| {
+                i != index
+                    && q.on_pitch
+                    && !q.sent_off
+                    && !q.is_goalkeeper()
+                    && q.pos.distance(opponent.pos) + 1.5 < marker_pos.distance(opponent.pos)
+            })
+        };
+        let score = |p: &MatchPlayer| {
+            p.pos.distance(point) - p.run_timer.min(1.0) * 4.0
+                // Peligro: el que está cerca del arco y del balón pesa más.
+                + p.pos.distance(own_goal) * 0.10
+                + p.pos.distance(ball) * 0.06
+        };
+        let mut best: Option<(&MatchPlayer, f32)> = None;
+        let mut fallback: Option<(&MatchPlayer, f32)> = None;
+        for opponent in self.teams[other]
             .players
             .iter()
             .filter(|p| p.on_pitch && !p.sent_off)
-            .min_by(|a, b| {
-                let score = |p: &MatchPlayer| {
-                    p.pos.distance(point) - p.run_timer.min(1.0) * 4.0
-                };
-                score(a)
-                    .partial_cmp(&score(b))
-                    .unwrap_or(std::cmp::Ordering::Equal)
-            })
+        {
+            let value = score(opponent);
+            if fallback.map(|(_, s)| value < s).unwrap_or(true) {
+                fallback = Some((opponent, value));
+            }
+            if redundant(opponent) {
+                continue;
+            }
+            if best.map(|(_, s)| value < s).unwrap_or(true) {
+                best = Some((opponent, value));
+            }
+        }
+        best.or(fallback).map(|(p, _)| p)
     }
 
     fn nearest_opponent(&self, team: usize, point: Vec2) -> Option<&MatchPlayer> {
@@ -4784,11 +4894,13 @@ impl MatchEngine {
             let offside = self.offside_margin(team, i);
             if offside > 0.0 {
                 // Jugar a un adelantado regala un offside: el castigo crece con
-                // los metros. Una corrida en marcha merece algo de confianza.
+                // los metros. Una corrida en marcha merece algo de confianza,
+                // pero el receptor que ahora persigue el balón no debe
+                // condenarse a un offside seguro.
                 score -= if mate.break_timer > 0.0 {
-                    4.0 + offside * 2.0
+                    9.0 + offside * 3.0
                 } else {
-                    12.0 + offside * 3.0
+                    18.0 + offside * 4.0
                 };
             }
             if mate.break_timer > 0.0 {
@@ -4971,6 +5083,11 @@ impl MatchEngine {
             self.teams[owner.team].players[owner.player].passes += 1;
             self.teams[owner.team].players[owner.player].run_timer = 1.2;
             self.last_passer = Some((owner, self.clock.elapsed));
+            // El receptor elegido sigue el balón: queda registrado para que
+            // ajuste su trayectoria al encuentro (no se desentiende).
+            if let Some(receiver) = receiver {
+                self.track_pass_flight(owner.team, receiver, target);
+            }
         } else {
             self.last_passer = None;
         }
@@ -6241,6 +6358,20 @@ impl MatchEngine {
                     p.stamina = (p.stamina - 0.0005 * game_dt).clamp(0.0, 1.0);
                     continue;
                 }
+                // Estirada del arquero: impulso corto y fuerte hacia el balón,
+                // más rápido que correr (es un salto, no una carrera).
+                if p.dive_timer > 0.0 && p.is_goalkeeper() {
+                    let progress = (p.dive_timer / 0.45).clamp(0.0, 1.0);
+                    let speed = p.effective_speed()
+                        * DIVE_SPEED_FACTOR
+                        * (0.45 + 0.35 * progress)
+                        * weather_speed;
+                    p.vel = p.dive_dir.normalized_or(p.facing) * speed;
+                    p.pos = geometry::clamp_to_pitch(p.pos + p.vel * dt);
+                    p.facing = p.vel.normalized_or(p.facing);
+                    p.stamina = (p.stamina - 0.0002 * game_dt).clamp(0.0, 1.0);
+                    continue;
+                }
                 let delta = p.target - p.pos;
                 let dist = delta.length();
                 let speed_cap = p.effective_speed()
@@ -6390,6 +6521,8 @@ impl MatchEngine {
                 0.0
             };
             self.ball.vertical_velocity = 0.0;
+            // La posesión termina el vuelo del pase.
+            self.pass_flight = None;
             return;
         }
         let height = self.ball.height;
@@ -6495,11 +6628,21 @@ impl MatchEngine {
             // Primer toque: una pelota rápida puede rebotar.
             let speed = self.ball.speed();
             let control = self.teams[t].players[i].attributes.ball_control as f32;
+            // Ir al encuentro del balón mejora el primer toque: se recibe de
+            // frente y con el cuerpo en la jugada, no de espaldas.
+            let meeting = self.teams[t].players[i]
+                .vel
+                .dot(
+                    (self.ball.pos - self.teams[t].players[i].pos)
+                        .normalized_or(self.teams[t].players[i].facing),
+                )
+                > 0.0;
             // Control cerrado: se recibe amortiguando y sin rebote.
             let close_control = self.close_control_receiving(t, i);
             let keep = (0.35 + control / 160.0).clamp(0.3, 0.9)
                 * if airborne { 0.75 } else { 1.0 }
-                * if close_control { 1.5 } else { 1.0 };
+                * if close_control { 1.5 } else { 1.0 }
+                * if meeting { 1.15 } else { 1.0 };
             if speed > 17.0 || airborne {
                 if !self.rng.chance(keep) {
                     let away = self.ball.velocity.normalized_or(Vec2::X);
@@ -6522,6 +6665,14 @@ impl MatchEngine {
             if self.resolve_offside_touch(PlayerRef { team: t, player: i }) {
                 return;
             }
+            // ¿Este control cierra el pase que venía en vuelo hacia él?
+            let from_pass = self
+                .pass_flight
+                .map(|pass| pass.team == t && pass.player == i)
+                .unwrap_or(false);
+            self.pass_flight = None;
+            // Primer toque orientado y métrica de recepción.
+            self.on_ball_received(t, i, from_pass);
         }
     }
 
@@ -6813,6 +6964,12 @@ impl MatchEngine {
         }
 
         // -- Balón suelto: atajada con las manos -------------------------
+        // Primero la salida a cortar un centro o un balón aéreo: si el arquero
+        // llegó al punto de caída, lo toma con las manos (o lo despeja de
+        // puños) en vez de esperar que le caiga en la línea.
+        if self.keeper_claim_cross() {
+            return;
+        }
         // Las manos llegan hasta la cruz del arco; por arriba pasa el balón.
         if self.ball.height > KEEPER_HANDS_HEIGHT {
             return;
@@ -6848,11 +7005,10 @@ impl MatchEngine {
             let reflexes = self.teams[t].players[gk].attributes.gk_reflexes as f32;
             // Alcance con las manos: parado cubre buena parte del arco chico;
             // estirándose suma medio cuerpo hacia el palo. El rango de estirada
-            // depende de los reflejos y de si ya venía en la estirada.
+            // depende de los reflejos: la reacción siempre es una estirada.
             let base_reach = 1.7 + reflexes / 99.0 * 0.5;
-            let diving = self.teams[t].players[gk].dive_timer > 0.0;
             let dive_reach = (reflexes / 99.0).clamp(0.35, 1.0) * 1.15;
-            let reach = base_reach + if diving { dive_reach } else { dive_reach * 0.65 };
+            let reach = base_reach + dive_reach;
             // Distancia mínima a la que el balón va a pasar del arquero en su
             // trayectoria actual: no se estira por una pelota que se va lejos.
             let relative = self.ball.pos - gk_pos;
@@ -6873,6 +7029,11 @@ impl MatchEngine {
                 continue;
             }
             self.keeper_save_cooldown[t] = 0.7;
+            // El arquero se compromete: estirada hacia el punto de la
+            // trayectoria más cercano (se ve en la pose y en el desplazamiento),
+            // llegue o no a atajar.
+            let closest_point = self.ball.pos + self.ball.velocity * closest_t;
+            self.commit_keeper_dive(t, gk, closest_point);
             // Timing: un balón muy rápido llega antes de que reaccione.
             let keeper = self.difficulty_params(t).keeper;
             let time_factor = (1.0 - speed / 90.0).clamp(0.35, 1.0);
@@ -6889,7 +7050,6 @@ impl MatchEngine {
             }
             self.stats.saves[t] += 1;
             self.teams[t].players[gk].saves += 1;
-            self.teams[t].players[gk].dive_timer = 0.4;
             let gk_id = self.player_id(t, gk);
             self.event(MatchEventKind::Save {
                 team: self.team_id(t),
@@ -6933,10 +7093,12 @@ impl MatchEngine {
                 self.begin_restart(RestartKind::Corner, corner_team, corner);
                 return;
             }
-            // Desviar el balón lejos del arco.
+            // Desviar el balón lejos del arco y hacia la banda: un despeje al
+            // centro del área le deja el rebote al rival.
             let away = (self.ball.pos - goal).normalized_or(Vec2::X);
-            self.ball.velocity =
-                away * speed * 0.45 + Vec2::new(0.0, self.rng.range_f32(-6.0, 6.0));
+            let lateral = if self.ball.pos.y < goal.y { -1.0 } else { 1.0 };
+            let parry = (away * 0.75 + Vec2::new(0.0, lateral * 0.5)).normalized_or(away);
+            self.ball.velocity = parry * speed * 0.5;
             self.ball.vertical_velocity = 3.0;
             self.ball.height = 0.4;
             self.ball.last_touch = Some(PlayerRef { team: t, player: gk });
@@ -10715,7 +10877,8 @@ mod tests {
         e.teams[1].players[1].pos = Vec2::new(54.0, 34.0);
         e.teams[1].players[1].run_timer = 1.0;
         let runner_id = e.teams[1].players[1].player_id;
-        let target = e.marking_target(0, base).expect("hay objetivo");
+        let marker = e.teams[0].on_pitch_indices()[0];
+        let target = e.marking_target(0, marker, base).expect("hay objetivo");
         assert_eq!(target.player_id, runner_id, "debe marcar al que se desmarca");
     }
 

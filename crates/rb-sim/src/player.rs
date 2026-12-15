@@ -13,6 +13,9 @@ use crate::tactics::header_rating;
 pub const SPRINT_SPEED_FACTOR: f32 = 1.16;
 /// Multiplicador extra durante el impulso de gambeta.
 pub const BURST_SPEED_FACTOR: f32 = 1.30;
+/// Multiplicador de velocidad durante la estirada del arquero: una estirada
+/// cubre más terreno que correr en el mismo tiempo.
+pub const DIVE_SPEED_FACTOR: f32 = 1.9;
 
 /// Pose coherente del jugador en un instante, derivada de su movimiento y de
 /// las animaciones en curso. La usa el render para elegir el sprite o el clip.
@@ -75,6 +78,8 @@ pub struct MatchPlayer {
     pub jump_timer: f32,
     /// Animación de estirada del arquero (0..0.4 s).
     pub dive_timer: f32,
+    /// Dirección de la estirada en curso: el arquero se lanza hacia el balón.
+    pub dive_dir: Vec2,
     /// Lesión: 0 = sano, 1 = leve (juega mermado), 2 = grave (debe salir).
     pub injury: u8,
     /// Barrida en curso (0..0.6 s): no se puede cambiar de dirección.
@@ -130,6 +135,7 @@ impl MatchPlayer {
             burst_timer: 0.0,
             jump_timer: 0.0,
             dive_timer: 0.0,
+            dive_dir: Vec2::ZERO,
             injury: 0,
             slide_timer: 0.0,
             slide_dir: Vec2::ZERO,

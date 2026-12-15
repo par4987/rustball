@@ -62,9 +62,14 @@ impl MatchReport {
     }
 }
 
-/// Cantidad máxima de pasos que se le pide al motor antes de caer al modelo
-/// rápido: 180 minutos a 60 Hz (cubre alargue y descuento con margen).
+/// Tope corto del camino barato: si el motor no termina en estos pasos se usa
+/// el modelo rápido de respaldo (la simulación de una competición entera no
+/// puede pagar un partido completo por encuentro).
 const MAX_STEPS: u32 = 60 * 180;
+/// Tope de pasos de una simulación detallada sin ventana. Al reloj por defecto
+/// del motor (12×) un partido de 90 minutos consume ~27.400 pasos; el margen
+/// cubre alargue, descuento y tanda de penales.
+const MAX_DETAILED_STEPS: u32 = 60_000;
 const STEP_DT: f32 = 1.0 / 60.0;
 
 /// Fuerza de un equipo: promedio de los 11 mejores del plantel.
@@ -96,7 +101,7 @@ pub fn simulate_match(
     seed: u64,
 ) -> MatchReport {
     let engine = match_engine(world, home, away, rules, seed);
-    report_from_engine(engine, world, home, away, seed)
+    report_from_engine(engine, world, home, away, seed, MAX_STEPS)
 }
 
 /// Como [`simulate_match`], pero aplica antes los planes tácticos guardados:
@@ -117,14 +122,15 @@ pub fn simulate_match_with_plans(
     coach: bool,
 ) -> MatchReport {
     let mut engine = match_engine(world, home, away, rules, seed);
-    // Simulación sin ventana: el reloj corre acelerado para que el motor
-    // termine el partido dentro del tope de pasos.
-    engine.set_time_scale(120.0);
+    // Simulación sin ventana al reloj normal del motor: con el reloj acelerado
+    // el partido termina antes pero la IA y los jugadores casi no tienen pasos
+    // para armar jugadas, y los marcadores salen 0-0.
+    engine.set_time_scale(rb_sim::DEFAULT_TIME_SCALE);
     apply_match_plans(&mut engine, world, plans, human_teams);
     if coach {
         attach_coach_to_opponents(&mut engine, world, human_teams);
     }
-    report_from_engine(engine, world, home, away, seed)
+    report_from_engine(engine, world, home, away, seed, MAX_DETAILED_STEPS)
 }
 
 /// Motor listo para jugar un partido entre dos equipos del mundo.
@@ -152,9 +158,10 @@ fn report_from_engine(
     home: TeamId,
     away: TeamId,
     seed: u64,
+    max_steps: u32,
 ) -> MatchReport {
     let mut steps = 0;
-    while !engine.finished() && steps < MAX_STEPS {
+    while !engine.finished() && steps < max_steps {
         engine.step(STEP_DT);
         steps += 1;
     }
@@ -328,6 +335,39 @@ mod tests {
         );
         assert_eq!(a, b, "el entrenador también es determinista");
         assert!(a.from_sim, "el motor detallado termina el partido con coach");
+    }
+
+    #[test]
+    fn off_window_simulation_scores_goals() {
+        let world = World::sample();
+        let mut teams: Vec<TeamId> = world.teams.keys().copied().collect();
+        teams.sort();
+        let rules = CompetitionRules::standard();
+        let book = GamePlanBook::new();
+        let reports: Vec<MatchReport> = (1..=3)
+            .map(|seed| {
+                simulate_match_with_plans(
+                    &world,
+                    teams[0],
+                    teams[1],
+                    &rules,
+                    seed,
+                    &book,
+                    &[teams[0]],
+                    false,
+                )
+            })
+            .collect();
+        // El motor termina el partido en todos los casos (no cae al respaldo).
+        assert!(reports.iter().all(|report| report.from_sim));
+        let goals: u32 = reports
+            .iter()
+            .map(|report| report.home_goals as u32 + report.away_goals as u32)
+            .sum();
+        assert!(
+            goals > 0,
+            "una simulación completa no puede terminar toda 0-0: {reports:?}"
+        );
     }
 
     #[test]

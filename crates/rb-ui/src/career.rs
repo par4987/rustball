@@ -11,9 +11,13 @@
 //! - Una jornada es una fecha del calendario: se juegan todos los partidos
 //!   programados ese día en todas las competiciones de la temporada, igual que
 //!   en un fin de semana real.
-//! - Los partidos se simulan con [`rb_sim::quick_simulate`] (marcador rápido y
-//!   determinista). Si una serie eliminatoria queda empatada se reintenta con
-//!   una tanda de penales determinista, porque `Season` exige un ganador.
+//! - Los partidos de la fecha se simulan con [`rb_sim::quick_simulate`]
+//!   (marcador rápido y determinista), salvo el del equipo propio cuando la
+//!   carrera se juega con planes tácticos: ese usa el motor detallado de
+//!   `rb-sim`. Si el jugador disputa su partido en la ventana, el marcador
+//!   jugado se inyecta y no se vuelve a simular. Si una serie eliminatoria
+//!   queda empatada se reintenta con una tanda de penales determinista, porque
+//!   `Season` exige un ganador.
 //! - El mercado usa el presupuesto del club (`Team::budget`): comprar cuesta el
 //!   [`player_value`] del jugador (un agente libre paga solo una prima del 25%)
 //!   y vender acredita el 90% del valor (el resto queda para el representante).
@@ -462,6 +466,28 @@ impl Career {
         self.season_state.next_match(self.team).cloned()
     }
 
+    /// Próximo partido del equipo con la competición y el índice que ocupa en
+    /// la temporada compartida. Permite inyectar el resultado jugado en la
+    /// ventana (ver [`Career::play_next_round_with_plans_and_result`]).
+    pub fn next_match_fixture(&self) -> Option<(CompetitionId, usize, rb_comp::SeasonMatch)> {
+        let mut best: Option<(CompetitionId, usize, rb_comp::SeasonMatch)> = None;
+        for competition in &self.season_state.competitions {
+            for (index, scheduled) in competition.matches.iter().enumerate() {
+                if scheduled.result.is_some() || !scheduled.involves(self.team) {
+                    continue;
+                }
+                let better = match &best {
+                    Some((_, _, current)) => scheduled.date < current.date,
+                    None => true,
+                };
+                if better {
+                    best = Some((competition.id, index, scheduled.clone()));
+                }
+            }
+        }
+        best
+    }
+
     /// Rival del próximo partido (el otro equipo del encuentro).
     pub fn next_rival(&self) -> Option<TeamId> {
         let next = self.next_match()?;
@@ -506,7 +532,7 @@ impl Career {
         world: &mut World,
         seed: u64,
     ) -> Result<Vec<CareerMatch>, String> {
-        self.play_next_round_inner(world, seed, None, CoachSettings::default())
+        self.play_next_round_inner(world, seed, None, CoachSettings::default(), None)
     }
 
     /// Como [`Career::play_next_round`], pero con los planes tácticos del
@@ -521,7 +547,24 @@ impl Career {
         plans: &GamePlanBook,
         coach: CoachSettings,
     ) -> Result<Vec<CareerMatch>, String> {
-        self.play_next_round_inner(world, seed, Some(plans), coach)
+        self.play_next_round_inner(world, seed, Some(plans), coach, None)
+    }
+
+    /// Como [`Career::play_next_round_with_plans`], pero inyecta el resultado
+    /// del partido del equipo propio jugado fuera de la carrera (la ventana):
+    /// ese marcador se registra tal cual y el resto de la fecha se simula.
+    /// `injected` identifica el partido con la competición e índice de
+    /// [`Career::next_match_fixture`]; si no coincide con la fecha en curso se
+    /// ignora.
+    pub fn play_next_round_with_plans_and_result(
+        &mut self,
+        world: &mut World,
+        seed: u64,
+        plans: &GamePlanBook,
+        coach: CoachSettings,
+        injected: Option<(CompetitionId, usize, MatchResult)>,
+    ) -> Result<Vec<CareerMatch>, String> {
+        self.play_next_round_inner(world, seed, Some(plans), coach, injected)
     }
 
     fn play_next_round_inner(
@@ -530,6 +573,7 @@ impl Career {
         seed: u64,
         plans: Option<&GamePlanBook>,
         coach: CoachSettings,
+        injected: Option<(CompetitionId, usize, MatchResult)>,
     ) -> Result<Vec<CareerMatch>, String> {
         if self.finished {
             return Err("la temporada ya terminó".into());
@@ -560,30 +604,46 @@ impl Career {
                 .map(|competition| competition.rules.clone())
                 .unwrap_or_default();
             let match_seed = match_seed(seed ^ self.seed, self.round, competition, index, ordinal);
-            let mut result = match plans {
-                // El partido propio usa el motor detallado con los planes.
-                Some(plans) if scheduled.involves(self.team) => simulate_match_with_plans(
+            // El partido propio ya se jugó fuera (ventana): se usa tal cual.
+            let from_window = matches!(
+                injected,
+                Some((played_competition, played_index, _))
+                    if played_competition == competition && played_index == index
+            );
+            let mut result = match injected {
+                Some((played_competition, played_index, result))
+                    if played_competition == competition && played_index == index =>
+                {
+                    result
+                }
+                _ => match plans {
+                    // El partido propio usa el motor detallado con los planes.
+                    Some(plans) if scheduled.involves(self.team) => simulate_match_with_plans(
+                        world,
+                        scheduled.home,
+                        scheduled.away,
+                        &rules,
+                        match_seed,
+                        plans,
+                        &[self.team],
+                        coach.enabled(CoachMode::Career),
+                    )
+                    .result(),
+                    _ => quick_simulate(world, scheduled.home, scheduled.away, &rules, match_seed)
+                        .to_result(),
+                },
+            };
+            // Lesiones y sanciones condicionan el marcador simulado del equipo
+            // de la carrera; un partido jugado en la ventana se registra tal cual.
+            if !from_window {
+                self.handicap_for_availability(
                     world,
                     scheduled.home,
                     scheduled.away,
-                    &rules,
-                    match_seed,
-                    plans,
-                    &[self.team],
-                    coach.enabled(CoachMode::Career),
-                )
-                .result(),
-                _ => quick_simulate(world, scheduled.home, scheduled.away, &rules, match_seed)
-                    .to_result(),
-            };
-            // Lesiones y sanciones condicionan el marcador del equipo de la carrera.
-            self.handicap_for_availability(
-                world,
-                scheduled.home,
-                scheduled.away,
-                &mut result,
-                &mut availability_news,
-            );
+                    &mut result,
+                    &mut availability_news,
+                );
+            }
             if self
                 .season_state
                 .record_result(competition, index, result)
@@ -2289,6 +2349,77 @@ mod tests {
         // La fecha se registró completa, igual que con la simulación rápida.
         assert_eq!(career.season_state().played_count(), career.results.len());
         assert!(a.iter().any(|m| m.home == career.team || m.away == career.team));
+    }
+
+    #[test]
+    fn window_result_is_injected_into_the_round_and_the_table() {
+        let (mut world, mut career) = career_for_sample();
+        let (competition, index, scheduled) =
+            career.next_match_fixture().expect("hay próximo partido");
+        // El partido de la ventana pertenece a la fecha en curso.
+        assert_eq!(Some(scheduled.date), career.next_date());
+        let team_home = scheduled.home == career.team;
+        let injected =
+            MatchResult::new(if team_home { 3 } else { 1 }, if team_home { 1 } else { 3 });
+
+        let played = career
+            .play_next_round_with_plans_and_result(
+                &mut world,
+                21,
+                &GamePlanBook::new(),
+                CoachSettings::default(),
+                Some((competition, index, injected)),
+            )
+            .unwrap();
+
+        // El marcador jugado se registra tal cual (sin volver a simularlo).
+        let own = played
+            .iter()
+            .find(|m| m.home == career.team || m.away == career.team)
+            .expect("el equipo jugó la fecha");
+        assert_eq!((own.home, own.away), (scheduled.home, scheduled.away));
+        assert_eq!(
+            (own.home_goals, own.away_goals),
+            (injected.home_goals, injected.away_goals)
+        );
+
+        // La tabla de rb-comp refleja el resultado y el resto de la fecha jugó.
+        let entry = career
+            .table(&world)
+            .entries()
+            .iter()
+            .find(|entry| entry.team == career.team)
+            .cloned()
+            .expect("el equipo está en la tabla");
+        assert_eq!(entry.played, 1);
+        assert_eq!((entry.goals_for, entry.goals_against), (3, 1));
+        assert_eq!(entry.points, 3);
+        assert_eq!(career.round, 1);
+        assert_eq!(career.season_state().played_count(), played.len());
+        assert!(played.iter().all(|m| m.round == 0));
+    }
+
+    #[test]
+    fn simulated_round_scores_goals_and_saves_progress() {
+        let (mut world, mut career) = career_for_sample();
+        let played = career.play_next_round(&mut world, 5).unwrap();
+        // La simulación rápida de la fecha no devuelve todos 0-0.
+        assert!(
+            played.iter().any(|m| m.home_goals + m.away_goals > 0),
+            "fecha sin goles: {played:?}"
+        );
+        assert_eq!(career.round, 1);
+        let pack = CareerSave {
+            world: world.clone(),
+            career: career.clone(),
+        };
+        let loaded = CareerSave::from_json(&pack.to_json()).unwrap();
+        assert_eq!(loaded.career.round, career.round);
+        assert_eq!(loaded.career.results, career.results);
+        assert_eq!(
+            loaded.career.table(&loaded.world).sorted()[0].points,
+            career.table(&world).sorted()[0].points
+        );
     }
 
     #[test]

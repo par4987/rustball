@@ -89,3 +89,40 @@ fn career_season_market_and_rollover_through_public_api() {
     activate_label(&mut state, "Vender");
     assert!(state.world.validate().is_empty());
 }
+
+#[test]
+fn career_round_played_in_the_window_records_the_score() {
+    let mut state = AppState::sample();
+    state.navigate(Screen::CareerSetup);
+    activate_label(&mut state, "Iniciar carrera");
+    let team = state.career.as_ref().unwrap().team;
+    let next = state
+        .career
+        .as_ref()
+        .unwrap()
+        .next_match()
+        .expect("próximo partido");
+
+    // La ventana juega el partido y devuelve el marcador a la carrera.
+    state.advance_career_round_with(Some(rb_comp::MatchResult::new(2, 0)));
+
+    let career = state.career.as_ref().expect("carrera activa");
+    assert_eq!(career.round, 1);
+    let own = career
+        .results
+        .iter()
+        .find(|m| m.home == team || m.away == team)
+        .expect("el equipo jugó la fecha");
+    assert_eq!((own.home, own.away), (next.home, next.away));
+    assert_eq!((own.home_goals, own.away_goals), (2, 0));
+    let entry = career
+        .table(&state.world)
+        .entries()
+        .iter()
+        .find(|entry| entry.team == team)
+        .cloned()
+        .expect("el equipo está en la tabla");
+    assert_eq!(entry.played, 1);
+    assert_eq!(entry.points, if next.home == team { 3 } else { 0 });
+    assert!(!state.message.as_ref().map(|m| m.error).unwrap_or(true));
+}

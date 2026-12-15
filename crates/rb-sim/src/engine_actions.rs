@@ -1112,8 +1112,14 @@ impl MatchEngine {
             self.cross_early(owner);
             return true;
         }
-        // Centro raso cerca de la línea.
-        if wide && in_final_third && distance < 24.0 && self.rng.chance(0.7 * dt) {
+        // Centro raso cerca de la línea: sólo si hay destinatario en el área,
+        // si no es un pelotazo a la nada.
+        if wide
+            && in_final_third
+            && distance < 24.0
+            && self.box_attackers(team) > 0
+            && self.rng.chance(0.7 * dt)
+        {
             self.cross_low(owner);
             return true;
         }

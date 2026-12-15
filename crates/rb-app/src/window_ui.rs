@@ -22,6 +22,7 @@ use rb_render::{
     InputEvent, Key, MouseButton, PlayerSprite, PostStyle, StadiumStyle, Theme, WeatherStyle,
     Window,
 };
+use rb_render::menu as vmenu;
 use rb_sim::geometry::{PITCH_LENGTH, PITCH_WIDTH};
 use rb_sim::{
     KeeperAction, MatchConfig, MatchEngine, MatchEventKind, MatchPlayer, MatchScore, PlayerInput,
@@ -32,6 +33,7 @@ use rb_ui::{
     GamePlanLayout, GamePlanState, MatchReport, MenuItem, Message, PlanField, PlanHit, PlanInput,
     PlanMenu, PlanOutcome, PlanRow, PlanSource, PromptTarget, RoleField, Screen, TeamField,
 };
+use rb_ui::hub::{CardKind, MenuCard};
 
 use crate::controls::{
     action_key_block, numpad_actions, ActionSet, ControlAction, ControlProfile, KeyContext,
@@ -144,6 +146,8 @@ pub fn run(world: World, max_frames: Option<u32>) -> io::Result<()> {
         }
     }
 
+    let started = Instant::now();
+    let mut transition = rb_ui::MenuTransition::new(state.screen, 0.0);
     loop {
         frames += 1;
         if max_frames.map(|max| frames > max).unwrap_or(false) {
@@ -354,7 +358,12 @@ pub fn run(world: World, max_frames: Option<u32>) -> io::Result<()> {
             }
         }
         audio.update();
-        menu_hits = render_screen(&mut fb, &state, &theme, &prompt_buffer, launch);
+        // Reloj de animación y transición entre pantallas: la entrada se
+        // reinicia cada vez que cambia la pantalla.
+        let now = started.elapsed().as_secs_f32();
+        let _ = transition.update(state.screen, now);
+        let motion = rb_render::Motion::entering(now, transition.progress(now, 0.28));
+        menu_hits = render_screen(&mut fb, &state, &theme, &prompt_buffer, launch, motion);
         if let Some(overlay) = &mut display_overlay {
             let hits = draw_display_overlay(&mut fb, &theme, &overlay.menu, &display);
             overlay.hits = hits;
@@ -514,55 +523,8 @@ fn activate_current(
         }
     }
     if let Some(Action::Run(Command::AdvanceCareerRound)) = &action {
-        if let Some(career) = &state.career {
-            if let Some(scheduled) = career.next_match() {
-                let human_side = if scheduled.home == career.team { 0 } else { 1 };
-                let rules = career_match_rules(&state.world, career, &scheduled);
-                let seed = SystemTime::now()
-                    .duration_since(UNIX_EPOCH)
-                    .unwrap_or_default()
-                    .as_nanos() as u64;
-                let mut info = PreMatchInfo {
-                    title: "Previa de la jornada".into(),
-                    breadcrumb: String::new(),
-                    context: String::new(),
-                    home: scheduled.home,
-                    away: scheduled.away,
-                    human_side,
-                    rules,
-                    seed,
-                    allow_simulate: false,
-                };
-                info.breadcrumb = format!(
-                    "Carrera · temporada {} · fecha {} · vs {}",
-                    career.season,
-                    career.round + 1,
-                    team_name(&state.world, info.rival_team())
-                );
-                info.context = if info.human_side() == 0 {
-                    "LOCAL".into()
-                } else {
-                    "VISITANTE".into()
-                };
-                match pre_match_screen(
-                    window,
-                    fb,
-                    &state.world,
-                    &state.lineups,
-                    &info,
-                    state.coach.enabled(CoachMode::Career),
-                    theme,
-                    audio,
-                )? {
-                    PreMatchChoice::Back => return Ok(()),
-                    PreMatchChoice::Play | PreMatchChoice::Simulate(_) => {
-                        // La carrera lee el libro de planes al jugar la fecha.
-                        state.gameplans = GamePlanBook::load(&state.save_dir);
-                        state.activate();
-                        return Ok(());
-                    }
-                }
-            }
+        if play_career_round(state, window, fb, theme, audio)? {
+            return Ok(());
         }
     }
     if let Some(Action::Run(Command::PlayCompetition(competition))) = action {
@@ -617,6 +579,89 @@ fn play_legend_round(
         audio,
     )?;
     let _ = state.advance_legend_round_with(Some(score.to_result()));
+    Ok(true)
+}
+
+/// Juega en la ventana el próximo partido del club de la carrera y aplica el
+/// resultado a la fecha. Devuelve false si no hay partido que jugar en la
+/// fecha en curso (entonces el comando avanza la jornada simulando).
+fn play_career_round(
+    state: &mut AppState,
+    window: &mut Window,
+    fb: &mut Framebuffer,
+    theme: &Theme,
+    audio: &mut AudioEngine,
+) -> io::Result<bool> {
+    let fixture = state.career.as_ref().and_then(|career| {
+        career
+            .next_match()
+            .filter(|scheduled| Some(scheduled.date) == career.next_date())
+    });
+    let Some(scheduled) = fixture else {
+        return Ok(false);
+    };
+    let career = state.career.as_ref().expect("carrera activa");
+    let human_side = if scheduled.home == career.team { 0 } else { 1 };
+    let rules = career_match_rules(&state.world, career, &scheduled);
+    let seed = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos() as u64;
+    let mut info = PreMatchInfo {
+        title: "Previa de la jornada".into(),
+        breadcrumb: String::new(),
+        context: String::new(),
+        home: scheduled.home,
+        away: scheduled.away,
+        human_side,
+        rules,
+        seed,
+        // Igual que en competición: se puede jugar el partido o simularlo.
+        allow_simulate: true,
+    };
+    info.breadcrumb = format!(
+        "Carrera · temporada {} · fecha {} · vs {}",
+        career.season,
+        career.round + 1,
+        team_name(&state.world, info.rival_team())
+    );
+    info.context = if info.human_side() == 0 {
+        "LOCAL".into()
+    } else {
+        "VISITANTE".into()
+    };
+    let choice = pre_match_screen(
+        window,
+        fb,
+        &state.world,
+        &state.lineups,
+        &info,
+        state.coach.enabled(CoachMode::Career),
+        theme,
+        audio,
+    )?;
+    let score = match choice {
+        PreMatchChoice::Back => return Ok(true),
+        PreMatchChoice::Play => play_match(
+            window,
+            fb,
+            &state.world,
+            &state.lineups,
+            scheduled.home,
+            scheduled.away,
+            &info.rules,
+            seed,
+            &[rb_ui::Seat::new(0, human_side)],
+            &rb_ui::MultiplayerSetup::default(),
+            false,
+            state.coach.enabled(CoachMode::Career),
+            audio,
+        )?,
+        PreMatchChoice::Simulate(score) => score,
+    };
+    // La carrera lee el libro de planes al jugar la fecha.
+    state.gameplans = GamePlanBook::load(&state.save_dir);
+    let _ = state.advance_career_round_with(Some(score.to_result()));
     Ok(true)
 }
 
@@ -683,8 +728,27 @@ pub fn snapshot(world: World, dir: &str) -> io::Result<()> {
     let theme = menu_theme();
     let mut state = AppState::new(world.clone());
     let mut fb = Framebuffer::new(1280, 720);
-    let _ = render_screen(&mut fb, &state, &theme, "", LaunchOptions::default());
+    let _ = render_screen(
+        &mut fb,
+        &state,
+        &theme,
+        "",
+        LaunchOptions::default(),
+        rb_render::Motion::settled(),
+    );
     write_bmp(&fb, &format!("{dir}/menu.bmp"))?;
+    // Cuadro a mitad de la transición de entrada: evidencia de la animación
+    // de aparición (las capturas normales usan el estado ya asentado).
+    let mut transition_fb = Framebuffer::new(1280, 720);
+    let _ = render_screen(
+        &mut transition_fb,
+        &state,
+        &theme,
+        "",
+        LaunchOptions::default(),
+        rb_render::Motion::entering(0.9, 0.55),
+    );
+    write_bmp(&transition_fb, &format!("{dir}/menu_transition.bmp"))?;
 
     // Menú de pantalla (F10): modo y resoluciones típicas del monitor.
     let display = DisplayConfig {
@@ -712,20 +776,41 @@ pub fn snapshot(world: World, dir: &str) -> io::Result<()> {
 
     // Pantalla de amistoso (pre-partido estilo PES).
     state.navigate(Screen::FriendlySetup);
-    let _ = render_screen(&mut fb, &state, &theme, "", LaunchOptions::default());
+    let _ = render_screen(
+        &mut fb,
+        &state,
+        &theme,
+        "",
+        LaunchOptions::default(),
+        rb_render::Motion::settled(),
+    );
     write_bmp(&fb, &format!("{dir}/friendly.bmp"))?;
 
     // Controles multijugador: 2v2 con dos teclados y dos gamepads.
     state.navigate(Screen::ControlsSetup);
     state.multiplayer.set_mode(rb_ui::MatchMode::TwoVsTwo);
-    let _ = render_screen(&mut fb, &state, &theme, "", LaunchOptions::default());
+    let _ = render_screen(
+        &mut fb,
+        &state,
+        &theme,
+        "",
+        LaunchOptions::default(),
+        rb_render::Motion::settled(),
+    );
     write_bmp(&fb, &format!("{dir}/controls_multiplayer.bmp"))?;
     state.back();
 
     // Selector de equipos dentro del flujo del juego.
     state.set_cursor(0);
     state.activate();
-    let _ = render_screen(&mut fb, &state, &theme, "", LaunchOptions::default());
+    let _ = render_screen(
+        &mut fb,
+        &state,
+        &theme,
+        "",
+        LaunchOptions::default(),
+        rb_render::Motion::settled(),
+    );
     write_bmp(&fb, &format!("{dir}/team_select.bmp"))?;
     state.back();
 
@@ -776,23 +861,51 @@ pub fn snapshot(world: World, dir: &str) -> io::Result<()> {
     if let Some(team) = world.teams.keys().next().copied() {
         state.selected_team = Some(team);
         state.navigate(Screen::TeamEditor);
-        let _ = render_screen(&mut fb, &state, &theme, "", LaunchOptions::default());
+        let _ = render_screen(
+        &mut fb,
+        &state,
+        &theme,
+        "",
+        LaunchOptions::default(),
+        rb_render::Motion::settled(),
+    );
         write_bmp(&fb, &format!("{dir}/editor.bmp"))?;
     }
     if let Some(competition) = world.competitions.keys().next().copied() {
         state.selected_competition = Some(competition);
         state.navigate(Screen::CompetitionRules);
-        let _ = render_screen(&mut fb, &state, &theme, "", LaunchOptions::default());
+        let _ = render_screen(
+        &mut fb,
+        &state,
+        &theme,
+        "",
+        LaunchOptions::default(),
+        rb_render::Motion::settled(),
+    );
         write_bmp(&fb, &format!("{dir}/competition.bmp"))?;
     }
     state.navigate(Screen::CustomCompetitionEditor);
-    let _ = render_screen(&mut fb, &state, &theme, "", LaunchOptions::default());
+    let _ = render_screen(
+        &mut fb,
+        &state,
+        &theme,
+        "",
+        LaunchOptions::default(),
+        rb_render::Motion::settled(),
+    );
     write_bmp(&fb, &format!("{dir}/custom.bmp"))?;
 
     // Ajustes: campos del mundo + entrenador dinámico del rival por modo.
     state.navigate(Screen::Settings);
     state.coach.toggle(rb_ui::CoachMode::Friendly);
-    let _ = render_screen(&mut fb, &state, &theme, "", LaunchOptions::default());
+    let _ = render_screen(
+        &mut fb,
+        &state,
+        &theme,
+        "",
+        LaunchOptions::default(),
+        rb_render::Motion::settled(),
+    );
     write_bmp(&fb, &format!("{dir}/settings_coach.bmp"))?;
 
     // Editor visual de formación.
@@ -2012,18 +2125,18 @@ fn write_bmp(fb: &Framebuffer, path: &str) -> io::Result<()> {
 
 /// Dorado de selección, como el resaltado de las listas de PES.
 const GOLD: Color = Color::rgb(255, 205, 72);
-/// Azul casi negro del fondo.
-const DEEP: Color = Color::rgb(5, 9, 17);
+/// Verde de acento para acciones positivas.
+const MINT: Color = Color::rgb(78, 232, 164);
 
 /// Paleta de menús: azul profundo, cian de acento y dorado para lo elegido.
 fn menu_theme() -> Theme {
     Theme {
-        background: Color::rgb(8, 14, 26),
-        panel: Color::rgb(14, 24, 42),
-        panel_border: Color::rgb(34, 58, 96),
+        background: Color::rgb(7, 12, 24),
+        panel: Color::rgb(13, 23, 41),
+        panel_border: Color::rgb(36, 62, 102),
         accent: Color::rgb(0, 208, 255),
-        text: Color::rgb(236, 244, 252),
-        dim: Color::rgb(132, 152, 178),
+        text: Color::rgb(238, 245, 253),
+        dim: Color::rgb(134, 156, 184),
         error: Color::rgb(255, 96, 96),
         success: Color::rgb(76, 222, 152),
     }
@@ -2042,20 +2155,12 @@ fn gradient_rect(fb: &mut Framebuffer, x: i32, y: i32, w: i32, h: i32, top: Colo
 
 /// Fondo de menú: degradado, halo de acento y una cancha tenue de marca.
 fn draw_menu_background(fb: &mut Framebuffer, theme: &Theme) {
-    let width = fb.width() as i32;
-    let height = fb.height() as i32;
-    gradient_rect(fb, 0, 0, width, height, Color::rgb(12, 22, 40), DEEP);
-    // Halo diagonal detrás del encabezado.
-    for i in 0..10 {
-        let alpha = 0.030 - i as f32 * 0.0025;
-        fb.blend_rect(0, 0, width, 190 + i * 20, theme.accent, alpha.max(0.004));
-    }
-    // Líneas de cancha muy tenues (todo dibujado por el proyecto).
-    let line = theme.panel_border;
-    fb.blend_line(width / 2, 110, width / 2, height - 20, line, 0.16);
-    fb.blend_ellipse(width / 2, height / 2 + 40, 110, 110, line, 0.12);
-    fb.blend_rect(0, height - 6, width, 6, theme.accent, 0.22);
-    fb.fill_rect(0, 0, width, 3, theme.accent);
+    draw_menu_background_motion(fb, theme, rb_render::Motion::settled());
+}
+
+/// Igual que [`draw_menu_background`] con animación explícita.
+fn draw_menu_background_motion(fb: &mut Framebuffer, theme: &Theme, motion: rb_render::Motion) {
+    vmenu::draw_stadium_backdrop(fb, theme, motion);
 }
 
 /// Encabezado del menú: barra de acento, título grande y chip de contexto.
@@ -2066,35 +2171,93 @@ fn draw_pes_header(
     breadcrumb: &str,
     context: &str,
 ) -> i32 {
+    draw_pes_header_motion(
+        fb,
+        theme,
+        title,
+        breadcrumb,
+        context,
+        rb_render::Motion::settled(),
+    )
+}
+
+/// Encabezado animado: marca, título, migas como chips y contexto a la derecha.
+fn draw_pes_header_motion(
+    fb: &mut Framebuffer,
+    theme: &Theme,
+    title: &str,
+    breadcrumb: &str,
+    context: &str,
+    motion: rb_render::Motion,
+) -> i32 {
     let width = fb.width() as i32;
-    let height = 92;
-    gradient_rect(
+    let height = 96;
+    vmenu::draw_vertical_gradient(
         fb,
         0,
         0,
         width,
         height,
-        Color::rgb(16, 28, 48),
-        Color::rgb(8, 14, 26),
+        Color::rgb(14, 26, 48),
+        Color::rgb(6, 11, 22),
     );
+    fb.fill_rect(0, 0, width, 2, theme.accent);
     fb.fill_rect(0, height - 2, width, 2, theme.panel_border);
-    fb.fill_rect(40, 22, 6, 44, theme.accent);
-    fb.fill_rect(46, 22, 2, 44, GOLD);
+    vmenu::draw_brand(fb, theme, 36, 20);
+    fb.fill_rect(232, 22, 1, 52, theme.panel_border);
 
-    text::draw_text(fb, 60, 20, &title.to_uppercase(), theme.text, 3);
-    if !breadcrumb.is_empty() {
-        text::draw_text(fb, 60, 52, &breadcrumb.to_uppercase(), theme.dim, 1);
-    }
+    // Chip de contexto (modo) arriba a la derecha.
+    let mut title_right = width - 40;
     if !context.is_empty() {
         let label = context.to_uppercase();
-        let label_w = text::text_width(&label, 1);
-        let chip_w = label_w + 28;
-        let chip_x = width - chip_w - 40;
-        fb.fill_rounded_rect(chip_x, 28, chip_w, 24, 6, theme.accent.shade(0.30));
-        fb.draw_rect(chip_x, 28, chip_w, 24, theme.accent.shade(0.7));
-        text::draw_text(fb, chip_x + 14, 36, &label, theme.text, 1);
+        let chip_w = text::text_width(&label, 1) + 22;
+        let chip_x = width - 40 - chip_w;
+        vmenu::draw_chip(fb, chip_x, 24, &label, theme.text, theme.accent.shade(0.30));
+        title_right = chip_x - 24;
     }
-    height + 14
+
+    // La marca ya muestra "Rustball": no se repite en el título.
+    let title = match title.split_once(" · ") {
+        Some((first, rest)) if first.eq_ignore_ascii_case("rustball") => rest,
+        _ => title,
+    };
+    let title = title.to_uppercase();
+    let title = text::truncate(&title, title_right - 252, 2);
+    text::draw_text(fb, 252, 20, &title, theme.text, 2);
+
+    // Migas de pan como chips.
+    if !breadcrumb.is_empty() {
+        let mut cx = 252;
+        let max_x = width - 40;
+        for (index, part) in breadcrumb.split(" › ").take(4).enumerate() {
+            if cx > max_x - 40 {
+                break;
+            }
+            let label = text::truncate(&part.to_uppercase(), max_x - cx - 8, 1);
+            let background = theme.panel.lerp(theme.panel_border, 0.45);
+            let used = vmenu::draw_chip(
+                fb,
+                cx,
+                50,
+                &label,
+                if index == 0 { theme.text } else { theme.dim },
+                background,
+            );
+            cx += used + 6;
+        }
+    }
+
+    // Barra de acento que respira bajo el encabezado.
+    let glow = 0.35 + 0.65 * motion.pulse(1.4);
+    fb.blend_rect(
+        0,
+        height - 3,
+        ((width as f32) * glow) as i32,
+        1,
+        theme.accent,
+        0.55,
+    );
+    height + 12
 }
 
 /// Panel con borde y franja superior opcional.
@@ -2107,12 +2270,11 @@ fn draw_pes_panel(
     h: i32,
     title: Option<&str>,
 ) {
-    fb.fill_rounded_rect(x, y, w, h, 10, theme.panel);
-    fb.draw_rect(x, y, w, h, theme.panel_border);
-    fb.fill_rect(x + 1, y + 1, w - 2, 1, theme.panel_border);
+    vmenu::draw_glass_panel(fb, x, y, w, h, 12, theme.panel, theme.panel_border, 0.35);
     if let Some(title) = title {
-        fb.fill_rect(x + 1, y + 1, w - 2, 28, theme.accent.shade(0.22));
-        text::draw_text(fb, x + 14, y + 9, &title.to_uppercase(), theme.text, 1);
+        fb.blend_rect(x + 1, y + 1, w - 2, 32, theme.accent, 0.12);
+        vmenu::draw_section_title(fb, theme, x + 14, y + 12, title, theme.accent);
+        fb.fill_rect(x + 1, y + 33, w - 2, 1, theme.panel_border);
     }
 }
 
@@ -2120,22 +2282,20 @@ fn draw_pes_panel(
 fn draw_hint_bar(fb: &mut Framebuffer, theme: &Theme, hints: &[(&str, &str)]) {
     let width = fb.width() as i32;
     let height = fb.height() as i32;
-    let y = height - 38;
-    fb.fill_rect(0, y, width, 38, Color::rgb(7, 12, 22));
+    let y = height - 40;
+    vmenu::draw_vertical_gradient(
+        fb,
+        0,
+        y,
+        width,
+        40,
+        Color::rgb(8, 15, 28),
+        Color::rgb(3, 6, 12),
+    );
     fb.fill_rect(0, y, width, 1, theme.panel_border);
-    let mut x = 40;
-    for (key, label) in hints {
-        let key_w = text::text_width(key, 1) + 14;
-        fb.fill_rounded_rect(x, y + 10, key_w, 18, 5, theme.accent.shade(0.32));
-        fb.draw_rect(x, y + 10, key_w, 18, theme.accent.shade(0.65));
-        text::draw_text(fb, x + 7, y + 16, key, theme.text, 1);
-        x += key_w + 8;
-        text::draw_text(fb, x, y + 16, label, theme.dim, 1);
-        x += text::text_width(label, 1) + 24;
-        if x > width - 120 {
-            break;
-        }
-    }
+    vmenu::draw_hints(fb, theme, 40, y + 11, hints);
+    vmenu::draw_icon(fb, width - 96, y + 11, 18, vmenu::Icon::Controls, theme.dim);
+    text::draw_text(fb, width - 72, y + 17, "PAD", theme.dim, 1);
 }
 
 /// Menú vertical estilo PES con barra de selección y numeración.
@@ -2152,95 +2312,259 @@ fn draw_pes_menu(
     max_visible: usize,
     scale: i32,
 ) -> rb_render::MenuLayout {
-    if items.is_empty() {
+    let cards: Vec<MenuCard> = items
+        .iter()
+        .enumerate()
+        .map(|(index, label)| {
+            let label = label
+                .trim_start()
+                .trim_start_matches('>')
+                .trim_start()
+                .to_string();
+            MenuCard {
+                index,
+                kind: card_kind_for_label(&label),
+                hint: String::new(),
+                label,
+            }
+        })
+        .collect();
+    let _ = scale;
+    draw_nav_cards(
+        fb,
+        theme,
+        x,
+        y,
+        width,
+        line_height,
+        &cards,
+        cursor,
+        max_visible,
+        rb_render::Motion::settled(),
+    )
+}
+
+/// Tipo visual aproximado a partir del texto de un ítem.
+fn card_kind_for_label(label: &str) -> CardKind {
+    let lower = label.to_lowercase();
+    if lower.contains("volver") || lower.contains("atrás") || lower.contains("atras") {
+        CardKind::Back
+    } else if lower.contains("jugar") || lower.contains("modo") || lower.contains("partido") {
+        CardKind::Play
+    } else if lower.contains("formación")
+        || lower.contains("formacion")
+        || lower.contains("alineación")
+        || lower.contains("alineacion")
+    {
+        CardKind::Editor
+    } else if lower.contains("control")
+        || lower.contains("dispositivo")
+        || lower.contains("teclado")
+        || lower.contains("gamepad")
+    {
+        CardKind::Controls
+    } else if lower.contains("equipo") {
+        CardKind::Team
+    } else if lower.contains("jugador") {
+        CardKind::Player
+    } else if lower.contains("guardar") || lower.contains("cargar") {
+        CardKind::Save
+    } else if lower.contains("salir") {
+        CardKind::Exit
+    } else if lower.contains("ajuste")
+        || lower.contains("sonido")
+        || lower.contains("música")
+        || lower.contains("musica")
+        || lower.contains("pantalla")
+    {
+        CardKind::Settings
+    } else {
+        CardKind::Generic
+    }
+}
+
+/// Lista de navegación como tarjetas con ícono, foco animado y entrada
+/// escalonada. Devuelve las zonas clickeables de las filas visibles.
+#[allow(clippy::too_many_arguments)]
+fn draw_nav_cards(
+    fb: &mut Framebuffer,
+    theme: &Theme,
+    x: i32,
+    y: i32,
+    width: i32,
+    line_height: i32,
+    cards: &[MenuCard],
+    cursor: usize,
+    max_visible: usize,
+    motion: rb_render::Motion,
+) -> rb_render::MenuLayout {
+    if cards.is_empty() {
         return rb_render::MenuLayout {
             next_y: y,
             hits: Vec::new(),
         };
     }
-    let visible = max_visible.clamp(1, items.len());
-    let start = menu_window_start(items.len(), cursor, visible);
+    let visible = max_visible.clamp(1, cards.len());
+    let start = menu_window_start(cards.len(), cursor, visible);
     let mut cursor_y = y;
     let mut hits = Vec::with_capacity(visible);
     for row in 0..visible {
         let index = start + row;
-        let selected = index == cursor;
-        let row_h = line_height - 4;
-        let rect = (x, cursor_y, width, row_h);
-        hits.push(rect);
-        if selected {
-            gradient_rect(
-                fb,
-                x,
-                cursor_y,
-                width,
-                row_h,
-                theme.accent.shade(0.42),
-                theme.accent.shade(0.14),
+        let card = &cards[index];
+        let row_h = (line_height - 6).max(12);
+        let entry = motion.entry_at(row, 0.045);
+        let slide = ((1.0 - entry) * 28.0) as i32;
+        let rect_y = cursor_y + slide;
+        let focused = index == cursor;
+        if card.is_heading() {
+            let label = card.label.to_uppercase();
+            text::draw_text(fb, x + 6, rect_y + row_h / 2 - 4, &label, theme.dim, 1);
+            let line_x = x + 6 + text::text_width(&label, 1) + 10;
+            fb.fill_rect(
+                line_x,
+                rect_y + row_h / 2,
+                (width - (line_x - x) - 6).max(1),
+                1,
+                theme.panel_border,
             );
-            fb.fill_rounded_rect(x, cursor_y, width, row_h, 6, theme.accent.shade(0.10));
-            fb.fill_rect(x, cursor_y, 5, row_h, GOLD);
-            text::draw_text(
+            hits.push((x, rect_y, width, row_h));
+            cursor_y += line_height;
+            continue;
+        }
+        let accent = accent_for_card(card.kind, theme);
+        let focus = if focused {
+            0.72 + 0.28 * motion.pulse(2.0)
+        } else {
+            0.0
+        };
+        vmenu::draw_menu_card(
+            fb,
+            theme,
+            x,
+            rect_y,
+            width,
+            row_h,
+            vmenu::CardStyle::new(accent).focused(focus),
+        );
+        // Placa del ícono.
+        let icon_size = (row_h - 14).clamp(12, 26);
+        let plaque = icon_size + 10;
+        let plaque_y = rect_y + (row_h - plaque) / 2;
+        vmenu::blend_rounded_rect(
+            fb,
+            x + 14,
+            plaque_y,
+            plaque,
+            plaque,
+            6,
+            accent,
+            if focused { 0.30 } else { 0.14 },
+        );
+        vmenu::draw_icon(
+            fb,
+            x + 14 + (plaque - icon_size) / 2,
+            plaque_y + (plaque - icon_size) / 2,
+            icon_size,
+            icon_for_card(card.kind),
+            if focused { Color::WHITE } else { accent },
+        );
+        let text_x = x + 14 + plaque + 12;
+        let label = text::truncate(&card.label, width - (text_x - x) - 40, 2);
+        text::draw_text(
+            fb,
+            text_x,
+            rect_y + 7,
+            &label,
+            if focused {
+                theme.text
+            } else {
+                theme.text.lerp(theme.dim, 0.30)
+            },
+            2,
+        );
+        if row_h >= 38 && !card.hint.is_empty() {
+            let hint = text::truncate(&card.hint, width - (text_x - x) - 36, 1);
+            text::draw_text(fb, text_x, rect_y + 25, &hint, theme.dim, 1);
+        }
+        if focused {
+            vmenu::draw_arrow(
                 fb,
-                x + width - 18,
-                cursor_y + (row_h - text::text_height(scale)) / 2,
-                ">",
+                x + width - 24,
+                rect_y + row_h / 2 - 5,
+                10,
+                vmenu::Arrow::Right,
                 GOLD,
-                scale,
-            );
-        } else if row % 2 == 0 {
-            fb.fill_rounded_rect(
-                x,
-                cursor_y,
-                width,
-                row_h,
-                6,
-                theme.panel.lerp(theme.background, 0.35),
             );
         }
-        // Insignia con el número de atajo.
-        let badge = format!("{}", index + 1);
-        let badge_w = 24.max(text::text_width(&badge, 1) + 10);
-        fb.fill_rounded_rect(
-            x + 12,
-            cursor_y + (row_h - 16) / 2,
-            badge_w,
-            16,
-            4,
-            if selected { GOLD } else { theme.panel_border },
-        );
-        text::draw_text(
-            fb,
-            x + 12 + (badge_w - text::text_width(&badge, 1)) / 2,
-            cursor_y + (row_h - 7) / 2,
-            &badge,
-            if selected { Color::BLACK } else { theme.dim },
-            1,
-        );
-        let label = items[index]
-            .trim_start()
-            .trim_start_matches('>')
-            .trim_start();
-        let label = text::truncate(label, width - 70, scale);
-        text::draw_text(
-            fb,
-            x + 48,
-            cursor_y + (row_h - text::text_height(scale)) / 2,
-            &label,
-            if selected { theme.text } else { theme.dim },
-            scale,
-        );
+        hits.push((x, rect_y, width, row_h));
         cursor_y += line_height;
     }
     if start > 0 {
-        text::draw_text(fb, x + width - 16, y - 12, "^", theme.dim, 1);
+        vmenu::draw_scroll_markers(fb, x + width - 12, y - 11, true, false, theme.dim);
     }
-    if start + visible < items.len() {
-        text::draw_text(fb, x + width - 16, cursor_y + 2, "v", theme.dim, 1);
+    if start + visible < cards.len() {
+        vmenu::draw_scroll_markers(fb, x + width - 12, cursor_y + 2, false, true, theme.dim);
     }
     rb_render::MenuLayout {
         next_y: cursor_y,
         hits,
+    }
+}
+
+/// Ícono del lenguaje visual para cada tipo de tarjeta.
+fn icon_for_card(kind: CardKind) -> vmenu::Icon {
+    use vmenu::Icon;
+    match kind {
+        CardKind::Play => Icon::Play,
+        CardKind::Team => Icon::Team,
+        CardKind::Player => Icon::Player,
+        CardKind::Competition => Icon::Competition,
+        CardKind::Career => Icon::Career,
+        CardKind::Legend => Icon::Legend,
+        CardKind::Training => Icon::Training,
+        CardKind::Editor => Icon::Editor,
+        CardKind::Settings => Icon::Settings,
+        CardKind::Save => Icon::Save,
+        CardKind::Exit => Icon::Exit,
+        CardKind::Back => Icon::Back,
+        CardKind::Home => Icon::Home,
+        CardKind::Market => Icon::Market,
+        CardKind::Contract => Icon::Contract,
+        CardKind::Stats => Icon::Stats,
+        CardKind::Calendar => Icon::Calendar,
+        CardKind::Controls => Icon::Controls,
+        CardKind::Display => Icon::Display,
+        CardKind::Audio => Icon::Audio,
+        CardKind::Search => Icon::Search,
+        CardKind::Sort => Icon::Sort,
+        CardKind::Edit => Icon::Editor,
+        CardKind::Confirm => Icon::Confirm,
+        CardKind::Generic => Icon::Generic,
+        CardKind::Heading => Icon::Heading,
+    }
+}
+
+/// Color de acento por tipo de tarjeta.
+fn accent_for_card(kind: CardKind, theme: &Theme) -> Color {
+    match kind {
+        CardKind::Play => MINT,
+        CardKind::Competition => GOLD,
+        CardKind::Career => theme.accent,
+        CardKind::Legend => Color::rgb(186, 140, 255),
+        CardKind::Training => Color::rgb(255, 150, 80),
+        CardKind::Editor => Color::rgb(110, 170, 255),
+        CardKind::Settings | CardKind::Display | CardKind::Audio => Color::rgb(150, 170, 200),
+        CardKind::Save => Color::rgb(90, 220, 210),
+        CardKind::Exit => Color::rgb(255, 110, 110),
+        CardKind::Team | CardKind::Player => Color::rgb(120, 220, 255),
+        CardKind::Market | CardKind::Contract => Color::rgb(255, 190, 120),
+        CardKind::Stats => Color::rgb(120, 230, 170),
+        CardKind::Calendar => Color::rgb(170, 200, 255),
+        CardKind::Controls => Color::rgb(200, 160, 255),
+        CardKind::Search | CardKind::Sort => theme.dim,
+        CardKind::Back | CardKind::Home => theme.dim,
+        CardKind::Edit | CardKind::Confirm => GOLD,
+        CardKind::Generic | CardKind::Heading => theme.accent,
     }
 }
 
@@ -2256,22 +2580,19 @@ fn draw_button(
     selected: bool,
     primary: bool,
 ) {
-    let base = if primary {
-        theme.accent
-    } else {
-        theme.panel_border
-    };
-    let fill = if selected {
-        GOLD
-    } else if primary {
-        base.shade(0.55)
-    } else {
-        theme.panel.lerp(base, 0.35)
-    };
-    fb.fill_rounded_rect(x, y, w, h, 7, fill);
-    fb.draw_rect(x, y, w, h, if selected { GOLD.shade(1.2) } else { base });
+    let accent = if primary { GOLD } else { theme.accent };
+    let focus = if selected { 1.0 } else { 0.0 };
+    vmenu::draw_menu_card(
+        fb,
+        theme,
+        x,
+        y,
+        w,
+        h,
+        vmenu::CardStyle::new(accent).focused(focus),
+    );
     if selected {
-        fb.fill_rect(x, y, 4, h, Color::WHITE);
+        vmenu::blend_rounded_rect(fb, x + 1, y + 1, w - 2, h - 2, 7, accent, 0.18);
     }
     let scale = if h >= 28 { 2 } else { 1 };
     let label = text::truncate(label, w - 16, scale);
@@ -2280,7 +2601,13 @@ fn draw_button(
         x + (w - text::text_width(&label, scale)) / 2,
         y + (h - text::text_height(scale)) / 2,
         &label,
-        if selected { Color::BLACK } else { theme.text },
+        if selected {
+            Color::WHITE
+        } else if primary {
+            GOLD
+        } else {
+            theme.text
+        },
         scale,
     );
 }
@@ -2291,18 +2618,19 @@ fn render_screen(
     theme: &Theme,
     prompt_buffer: &str,
     launch: LaunchOptions,
+    motion: rb_render::Motion,
 ) -> Vec<MenuHit> {
     let view = state.view();
     if state.screen == Screen::FriendlySetup {
-        return render_friendly_setup(fb, state, &view, theme, prompt_buffer, launch);
+        return render_friendly_setup(fb, state, &view, theme, prompt_buffer, launch, motion);
     }
     if state.screen == Screen::ControlsSetup {
-        return render_controls_setup(fb, state, &view, theme);
+        return render_controls_setup(fb, state, &view, theme, motion);
     }
     if state.screen == Screen::TeamPicker {
-        return render_team_picker_screen(fb, state, &view, theme);
+        return render_team_picker_screen(fb, state, &view, theme, motion);
     }
-    render_generic_screen(fb, state, &view, theme, prompt_buffer, launch)
+    render_generic_screen(fb, state, &view, theme, prompt_buffer, launch, motion)
 }
 
 fn render_generic_screen(
@@ -2312,59 +2640,56 @@ fn render_generic_screen(
     theme: &Theme,
     prompt_buffer: &str,
     launch: LaunchOptions,
+    motion: rb_render::Motion,
 ) -> Vec<MenuHit> {
     let mut menu_hits: Vec<MenuHit> = Vec::new();
-    draw_menu_background(fb, theme);
+    draw_menu_background_motion(fb, theme, motion);
     let width = fb.width() as i32;
     let height = fb.height() as i32;
-    let body_scale = 2;
-    let context = format!("{:?}", view.mode).to_uppercase();
-    let header_y = draw_pes_header(fb, theme, &view.title, &view.breadcrumb, &context);
+    let context = view.mode.label().to_uppercase();
+    let header_y = draw_pes_header_motion(fb, theme, &view.title, &view.breadcrumb, &context, motion);
     let panel_x = 40;
     let panel_y = header_y;
-    let panel_w = width - 80;
-    let panel_h = height - panel_y - 52;
-    draw_pes_panel(fb, theme, panel_x, panel_y, panel_w, panel_h, None);
+    let panel_w = (width - 80).max(160);
+    let panel_h = (height - panel_y - 52).max(80);
+    let menu_w = ((panel_w * 46) / 100).clamp(320, 620).min(panel_w - 160);
+    let hero_x = panel_x + menu_w + 16;
+    let hero_w = (panel_x + panel_w - hero_x).max(120);
 
-    let content_x = panel_x + 24;
-    let content_w = panel_w - 48;
-    let mut y = panel_y + 18;
-    y = draw_lines(fb, theme, content_x, y, content_w, &view.lines, body_scale);
-    y += 10;
-
-    let line_height = text::text_height(body_scale) + 12;
+    // Columna izquierda: menú visual de tarjetas.
+    draw_pes_panel(fb, theme, panel_x, panel_y, menu_w, panel_h, Some("MENÚ"));
+    let content_x = panel_x + 16;
+    let content_w = menu_w - 32;
+    let y = panel_y + 44;
     let prompt_height = if view.prompt.is_some() {
-        text::text_height(body_scale) * 3 + 26
+        text::text_height(2) * 3 + 26
     } else {
         0
     };
-    let message_height = if view.message.is_some() { 60 } else { 0 };
-    let reserved = prompt_height + message_height + 20;
-    let bottom = panel_y + panel_h - 16;
-    let max_visible = ((bottom - reserved - y) / line_height).clamp(1, 14) as usize;
-    let start = menu_window_start(view.menu.len(), state.cursor, max_visible);
-    let layout = draw_pes_menu(
+    let message_height = if view.message.is_some() { 52 } else { 0 };
+    let bottom = panel_y + panel_h - 14;
+    let list_bottom = bottom - prompt_height - message_height - 8;
+    let line_height = 48;
+    let max_visible = (((list_bottom - y) / line_height).max(1) as usize).min(12);
+    let cards = rb_ui::cards_from_menu(&state.menu_items());
+    let layout = draw_nav_cards(
         fb,
         theme,
         content_x,
         y,
         content_w,
         line_height,
-        &view.menu,
+        &cards,
         state.cursor,
         max_visible,
-        body_scale,
+        motion,
     );
     // Las zonas clickeables se indexan por ítem absoluto del menú y no incluyen
     // encabezados: clickear un encabezado no elige el equipo que sigue.
-    let actions: Vec<Action> = state
-        .menu_items()
-        .into_iter()
-        .map(|item| item.action)
-        .collect();
+    let start = menu_window_start(cards.len(), state.cursor, max_visible);
     for (row, rect) in layout.hits.into_iter().enumerate() {
         let index = start + row;
-        if matches!(actions.get(index), Some(Action::Heading)) {
+        if cards.get(index).map(|card| card.is_heading()).unwrap_or(true) {
             continue;
         }
         menu_hits.push(MenuHit { index, rect });
@@ -2376,7 +2701,7 @@ fn render_generic_screen(
             fb,
             theme,
             content_x,
-            cursor_bottom - message_height + 6,
+            cursor_bottom - message_height + 8,
             content_w,
             Some((&message.text, message.error)),
             1,
@@ -2394,61 +2719,466 @@ fn render_generic_screen(
             &prompt.label,
             prompt_buffer,
             &hint,
-            body_scale,
+            2,
         );
     }
 
-    if view.prompt.is_some() {
-        draw_hint_bar(
-            fb,
-            theme,
-            &[
-                ("ENTER", "CONFIRMAR"),
-                ("ESC", "CANCELAR"),
-                ("BACKSPACE", "BORRAR"),
-            ],
-        );
-    } else if matches!(state.screen, Screen::TeamPicker | Screen::PlayerPicker) {
-        draw_hint_bar(
-            fb,
-            theme,
-            &[
-                ("W/S", "NAVEGAR"),
-                ("ENTER", "ELEGIR"),
-                ("B", "VOLVER"),
-                ("MOUSE", "CLIC"),
-            ],
-        );
+    // Columna derecha: héroe contextual (equipo, modo, competencia).
+    draw_hero_panel(
+        fb, theme, hero_x, panel_y, hero_w, panel_h, state, view, &cards, motion,
+    );
+
+    let mut hints: Vec<(&str, &str)> = if view.prompt.is_some() {
+        vec![
+            ("ENTER", "CONFIRMAR"),
+            ("ESC", "CANCELAR"),
+            ("BACKSPACE", "BORRAR"),
+        ]
     } else {
-        draw_hint_bar(
-            fb,
-            theme,
-            &[
-                ("W/S", "MOVER"),
-                ("ENTER", "ELEGIR"),
-                ("1-9", "ATAJO"),
-                ("B", "VOLVER"),
-                ("MOUSE", "CLIC"),
-            ],
-        );
-    }
-
-    let mut labels: Vec<String> = Vec::new();
+        vec![
+            ("W/S", "MOVER"),
+            ("ENTER", "ELEGIR"),
+            ("1-9", "ATAJO"),
+            ("B", "VOLVER"),
+            ("MOUSE", "CLIC"),
+        ]
+    };
     if state.multiplayer.human_count() > 1 {
-        labels.push(format!(
-            "{} · F2",
-            state.multiplayer.mode().label().to_uppercase()
-        ));
+        hints.push(("F2", "MODO"));
     }
     if launch.player_lock {
-        labels.push("MODO JUGADOR · F3".into());
+        hints.push(("F3", "JUGADOR"));
     }
-    if !labels.is_empty() {
-        let label = labels.join("   ");
-        let label_w = text::text_width(&label, 1);
-        text::draw_text(fb, fb.width() as i32 - label_w - 44, 70, &label, GOLD, 1);
-    }
+    draw_hint_bar(fb, theme, &hints);
     menu_hits
+}
+
+/// Equipo que conviene mostrar en el héroe según la pantalla actual.
+fn hero_team(state: &AppState) -> Option<TeamId> {
+    let candidate = match state.screen {
+        Screen::FriendlySetup | Screen::ControlsSetup => state.friendly_home.or(state.friendly_away),
+        Screen::CareerHub
+        | Screen::CareerTable
+        | Screen::CareerMarket
+        | Screen::CareerSquad
+        | Screen::CareerContracts
+        | Screen::CareerHistory
+        | Screen::CareerJobs => state.career_team.or(state.selected_team),
+        Screen::TeamEditor
+        | Screen::TeamSquad
+        | Screen::TeamList
+        | Screen::PlayerList
+        | Screen::PlayerEditor
+        | Screen::PlayerAttributes
+        | Screen::TeamPicker
+        | Screen::PlayerPicker => state.selected_team,
+        _ => None,
+    };
+    candidate.filter(|team| state.world.team(*team).is_some())
+}
+
+/// Panel derecho del menú genérico: arte contextual y datos reales.
+#[allow(clippy::too_many_arguments)]
+fn draw_hero_panel(
+    fb: &mut Framebuffer,
+    theme: &Theme,
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    state: &AppState,
+    view: &rb_ui::ScreenView,
+    cards: &[MenuCard],
+    motion: rb_render::Motion,
+) {
+    if w < 120 || h < 100 {
+        return;
+    }
+    let entry = motion.entry();
+    let x = x + ((1.0 - entry) * 36.0) as i32;
+    vmenu::draw_glass_panel(
+        fb,
+        x,
+        y,
+        w,
+        h,
+        12,
+        theme.panel,
+        theme.panel_border,
+        0.45 + 0.25 * motion.pulse(1.6),
+    );
+    let focused = cards
+        .get(state.cursor)
+        .filter(|card| !card.is_heading())
+        .or_else(|| cards.iter().find(|card| !card.is_heading()));
+    let kind = focused.map(|card| card.kind).unwrap_or(CardKind::Generic);
+    let accent = accent_for_card(kind, theme);
+    // Marca de agua enorme del ícono del foco.
+    let watermark = (w.min(h) / 4).clamp(48, 120);
+    vmenu::draw_icon(
+        fb,
+        x + w - watermark - 24,
+        y + h - watermark - 46,
+        watermark,
+        icon_for_card(kind),
+        theme.panel.lerp(theme.panel_border, 0.35),
+    );
+    let team = hero_team(state);
+    if let Some(team) = team {
+        draw_team_hero(fb, theme, x, y, w, h, state, team, accent, motion);
+    } else {
+        draw_mode_hero(fb, theme, x, y, w, h, state, view, focused, kind, accent, motion);
+        draw_menu_dock(
+            fb,
+            theme,
+            x + 24,
+            y + h - 84,
+            w - 48,
+            cards,
+            state.cursor,
+            accent,
+        );
+    }
+    // Medidor de posición dentro del menú.
+    if cards.len() > 1 && team.is_none() {
+        let value = (state.cursor as f32 + 1.0) / cards.len() as f32;
+        text::draw_text(
+            fb,
+            x + 24,
+            y + h - 42,
+            &format!("{:02} / {:02}", state.cursor + 1, cards.len()),
+            theme.dim,
+            1,
+        );
+        vmenu::draw_meter(fb, x + 24, y + h - 28, w - 48, 5, value, GOLD, theme.panel_border);
+    }
+}
+
+/// Héroe de un equipo: escudo, nivel, medidores por línea y mini cancha.
+#[allow(clippy::too_many_arguments)]
+fn draw_team_hero(
+    fb: &mut Framebuffer,
+    theme: &Theme,
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    state: &AppState,
+    team_id: TeamId,
+    accent: Color,
+    motion: rb_render::Motion,
+) {
+    let Some(team) = state.world.team(team_id) else {
+        return;
+    };
+    let primary = Color::from_hex(&team.colors.primary).unwrap_or(accent);
+    let secondary = Color::from_hex(&team.colors.secondary).unwrap_or(Color::WHITE);
+    let overall = rb_ui::team_strength(&state.world, team_id);
+    let crest = (h / 6).clamp(64, 96);
+    vmenu::draw_team_badge(
+        fb,
+        x + 26,
+        y + 24,
+        crest,
+        &team.name,
+        primary,
+        secondary,
+        Some((overall / 10).clamp(1, 9)),
+    );
+    let info_x = x + 26 + crest + 16;
+    let info_w = (w - (info_x - x) - 110).max(60);
+    text::draw_text(
+        fb,
+        info_x,
+        y + 28,
+        &text::truncate(&team.name, info_w, 2),
+        theme.text,
+        2,
+    );
+    let sub = if team.country.is_empty() {
+        team.code.clone()
+    } else {
+        format!("{} · {}", team.code, team.country)
+    };
+    text::draw_text(
+        fb,
+        info_x,
+        y + 50,
+        &text::truncate(&sub, info_w, 1),
+        theme.dim,
+        1,
+    );
+    let league = rb_ui::picker::team_league(&state.world, team_id);
+    if !league.is_empty() {
+        text::draw_text(
+            fb,
+            info_x,
+            y + 64,
+            &text::truncate(&league, info_w, 1),
+            accent,
+            1,
+        );
+    }
+    let stars = ((overall.max(40) - 40) / 12).min(5) as usize;
+    vmenu::draw_stars(fb, info_x, y + 80, 10, 5, stars, GOLD, theme.panel_border);
+    text::draw_text(fb, x + w - 92, y + 24, &overall.to_string(), GOLD, 4);
+    text::draw_text(fb, x + w - 66, y + 58, "OVR", theme.dim, 1);
+
+    // Línea de acento que respira bajo el encabezado.
+    let glow = 0.35 + 0.65 * motion.pulse(1.8);
+    fb.blend_rect(
+        x + 26,
+        y + crest + 36,
+        ((w - 52) as f32 * glow) as i32,
+        1,
+        accent,
+        0.45,
+    );
+
+    // Medidores por línea.
+    let averages = team_line_averages(&state.world, team_id);
+    let gauge_w = (w * 52 / 100).max(150);
+    let mut gauge_y = y + crest + 48;
+    for (label, value) in averages {
+        vmenu::draw_stat_row(
+            fb,
+            theme,
+            x + 26,
+            gauge_y,
+            gauge_w,
+            label,
+            value,
+            primary.lerp(accent, 0.45),
+        );
+        gauge_y += 30;
+    }
+
+    // Mini cancha vertical con la formación.
+    let pitch_w = (w * 30 / 100).clamp(110, 190);
+    let pitch_h = (h - crest - 210).clamp(110, 300);
+    let pitch_x = x + w - pitch_w - 26;
+    let pitch_y = y + crest + 48;
+    if pitch_h > 100 && pitch_x > x + gauge_w + 40 {
+        vmenu::draw_mini_pitch_vertical(
+            fb,
+            pitch_x,
+            pitch_y,
+            pitch_w,
+            pitch_h,
+            theme.panel_border.lerp(Color::WHITE, 0.35),
+            Color::rgb(22, 76, 40),
+            Color::rgb(12, 46, 24),
+        );
+        let formation = rb_ui::formation_of(&state.world, team_id);
+        let dots: Vec<(f32, f32)> = formation
+            .slots
+            .iter()
+            .take(11)
+            .map(|slot| (slot.y, slot.x))
+            .collect();
+        vmenu::draw_formation_vertical(
+            fb,
+            pitch_x,
+            pitch_y,
+            pitch_w,
+            pitch_h,
+            &dots,
+            primary,
+            GOLD,
+        );
+        text::draw_text(
+            fb,
+            pitch_x,
+            pitch_y + pitch_h + 8,
+            &formation.name,
+            theme.dim,
+            1,
+        );
+    }
+
+    // Pie: XI, capitán y colores del club.
+    let lineup = state.lineup(team_id);
+    let xi = lineup.overall(&state.world);
+    let captain = lineup
+        .captain
+        .and_then(|id| state.world.player(id))
+        .map(|player| format!("{} {}", player.number, player.shirt_name))
+        .unwrap_or_else(|| "-".into());
+    text::draw_text(
+        fb,
+        x + 26,
+        y + h - 54,
+        &format!("XI {xi} · CAP {captain}"),
+        theme.text,
+        1,
+    );
+    let mut swatch = x + 26;
+    for color in [primary, secondary, kit_color(&state.world, team_id, true)] {
+        fb.fill_rounded_rect(swatch, y + h - 36, 22, 14, 3, color);
+        fb.draw_rect(swatch, y + h - 36, 22, 14, theme.panel_border);
+        swatch += 28;
+    }
+}
+
+/// Héroe de modo: emblema grande, título del foco, chips de datos y detalle
+/// compacto. Menos texto que la lista plana anterior.
+#[allow(clippy::too_many_arguments)]
+fn draw_mode_hero(
+    fb: &mut Framebuffer,
+    theme: &Theme,
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    state: &AppState,
+    view: &rb_ui::ScreenView,
+    focused: Option<&MenuCard>,
+    kind: CardKind,
+    accent: Color,
+    motion: rb_render::Motion,
+) {
+    let cx = x + w / 2;
+    let emblem_r = (w.min(h) / 6).clamp(38, 76);
+    let cy = y + (h / 2 - 130).max(24 + emblem_r);
+    let icon = focused
+        .map(|card| icon_for_card(card.kind))
+        .unwrap_or_else(|| icon_for_card(kind));
+    vmenu::draw_mode_emblem(fb, cx, cy, emblem_r, icon, accent, motion);
+    // Clubes de muestra orbitando el emblema en el menú principal.
+    if state.screen == Screen::MainMenu {
+        let orbit = (emblem_r as f32 * 1.55) as i32;
+        for (i, team) in state.world.teams.values().take(3).enumerate() {
+            let angle = motion.time * 0.25 + i as f32 * 2.1;
+            let ox = cx + (angle.cos() * orbit as f32) as i32;
+            let oy = cy + (angle.sin() * orbit as f32 * 0.55) as i32;
+            let primary = Color::from_hex(&team.colors.primary).unwrap_or(accent);
+            let secondary = Color::from_hex(&team.colors.secondary).unwrap_or(Color::WHITE);
+            rb_render::draw_team_crest(fb, ox - 14, oy - 14, 28, &team.name, primary, secondary);
+        }
+    }
+    let title = focused
+        .map(|card| card.label.clone())
+        .unwrap_or_else(|| view.title.clone());
+    let title = text::truncate(&title.to_uppercase(), w - 48, 3);
+    text::draw_text_centered(fb, cx, cy + emblem_r + 20, &title, theme.text, 3);
+    let hint = focused.map(|card| card.hint.as_str()).unwrap_or("");
+    if !hint.is_empty() {
+        text::draw_text_centered(
+            fb,
+            cx,
+            cy + emblem_r + 48,
+            &text::truncate(hint, w - 48, 1),
+            theme.dim,
+            1,
+        );
+    }
+
+    // Chips con datos reales del mundo.
+    let world = &state.world;
+    let chips = [
+        format!("{} EQUIPOS", world.teams.len()),
+        format!(
+            "{} TORNEO{}",
+            world.competitions.len(),
+            if world.competitions.len() == 1 { "" } else { "S" }
+        ),
+        format!("TEMP {}", world.meta.season),
+    ];
+    let chips_y = cy + emblem_r + 66;
+    let total: i32 = chips
+        .iter()
+        .map(|chip| text::text_width(chip, 1) + 16)
+        .sum::<i32>()
+        + (chips.len() as i32 - 1) * 8;
+    let mut chip_x = cx - total / 2;
+    for chip in &chips {
+        chip_x +=
+            vmenu::draw_chip(fb, chip_x, chips_y, chip, theme.text, theme.panel.lerp(accent, 0.20))
+                + 8;
+    }
+
+    // Detalle textual compacto: solo unas líneas, en un panel tenue.
+    if state.screen != Screen::MainMenu && !view.lines.is_empty() {
+        let detail_y = chips_y + 30;
+        let detail_h = (y + h - 104 - detail_y).max(0);
+        if detail_h > 60 {
+            vmenu::draw_glass_panel(
+                fb,
+                x + 20,
+                detail_y,
+                w - 40,
+                detail_h,
+                8,
+                theme.panel.lerp(theme.background, 0.35),
+                theme.panel_border,
+                0.0,
+            );
+            let lines: Vec<String> = view.lines.iter().take(5).cloned().collect();
+            draw_lines(fb, theme, x + 34, detail_y + 12, w - 68, &lines, 1);
+        }
+    }
+}
+
+/// Muelle inferior con un mosaico de íconos del menú: mapa visual del hub.
+fn draw_menu_dock(
+    fb: &mut Framebuffer,
+    theme: &Theme,
+    x: i32,
+    y: i32,
+    w: i32,
+    cards: &[MenuCard],
+    cursor: usize,
+    accent: Color,
+) {
+    let navigable: Vec<&MenuCard> = cards.iter().filter(|card| !card.is_heading()).collect();
+    if navigable.is_empty() || w < 80 {
+        return;
+    }
+    let max_tiles = 12usize;
+    let count = navigable.len().min(max_tiles);
+    let cursor_pos = navigable
+        .iter()
+        .position(|card| card.index == cursor)
+        .unwrap_or(0);
+    let start = if navigable.len() <= max_tiles {
+        0
+    } else {
+        cursor_pos
+            .saturating_sub(max_tiles / 2)
+            .min(navigable.len() - max_tiles)
+    };
+    let gap = 6;
+    let tile = ((w - gap * (count as i32 - 1)) / count as i32).clamp(16, 44);
+    let total = tile * count as i32 + gap * (count as i32 - 1);
+    let mut tx = x + (w - total) / 2;
+    for (offset, card) in navigable.iter().skip(start).take(count).enumerate() {
+        let focused = start + offset == cursor_pos;
+        let color = accent_for_card(card.kind, theme);
+        vmenu::blend_rounded_rect(
+            fb,
+            tx,
+            y,
+            tile,
+            tile,
+            6,
+            color,
+            if focused { 0.50 } else { 0.12 },
+        );
+        if focused {
+            fb.draw_rect(tx, y, tile, tile, GOLD);
+        }
+        let icon = (tile - 12).max(10);
+        vmenu::draw_icon(
+            fb,
+            tx + (tile - icon) / 2,
+            y + (tile - icon) / 2,
+            icon,
+            icon_for_card(card.kind),
+            if focused { Color::WHITE } else { color },
+        );
+        tx += tile + gap;
+    }
+    let _ = accent;
 }
 
 /// Índice del ítem del menú cuyo texto empieza con `prefix`.
@@ -2500,7 +3230,16 @@ fn draw_team_card(
     );
     text::draw_text(fb, x + w - 46, y + 46, "OVR", theme.dim, 1);
 
-    rb_render::draw_team_crest(fb, x + 18, y + 34, 72, &team.name, primary, secondary);
+    vmenu::draw_team_badge(
+        fb,
+        x + 18,
+        y + 34,
+        72,
+        &team.name,
+        primary,
+        secondary,
+        Some((overall / 10).clamp(1, 9)),
+    );
     let name = text::truncate(&team.name, w - 150, 2);
     text::draw_text(fb, x + 104, y + 34, &name, theme.text, 2);
     let sub = if team.country.is_empty() {
@@ -2517,16 +3256,16 @@ fn draw_team_card(
 
     // Estrellas de nivel (1..5) a partir del overall.
     let stars = ((overall.max(40) - 40) / 12).min(5) as usize;
-    for star in 0..5 {
-        let cx = x + 22 + star as i32 * 18;
-        let cy = y + 124;
-        let color = if star < stars {
-            GOLD
-        } else {
-            theme.panel_border
-        };
-        fb.fill_circle(cx, cy, 6, color);
-    }
+    vmenu::draw_stars(
+        fb,
+        x + 18,
+        y + 116,
+        12,
+        5,
+        stars,
+        GOLD,
+        theme.panel_border,
+    );
     text::draw_text(fb, x + 116, y + 118, "NIVEL", theme.dim, 1);
 
     // Mini cancha con la formación.
@@ -2606,9 +3345,10 @@ fn render_controls_setup(
     state: &AppState,
     view: &rb_ui::ScreenView,
     theme: &Theme,
+    motion: rb_render::Motion,
 ) -> Vec<MenuHit> {
     let mut hits: Vec<MenuHit> = Vec::new();
-    draw_menu_background(fb, theme);
+    draw_menu_background_motion(fb, theme, motion);
     let width = fb.width() as i32;
     let height = fb.height() as i32;
     let header_y = draw_pes_header(
@@ -2629,9 +3369,15 @@ fn render_controls_setup(
     for (seat, device) in state.multiplayer.active_slots() {
         let (r, g, b) = rb_ui::slot_color(seat.slot);
         let color = Color::rgb(r, g, b);
-        fb.fill_rect(64, y, cards_w - 48, 54, theme.panel);
-        fb.fill_rect(64, y, 6, 54, color);
-        fb.draw_rect(64, y, cards_w - 48, 54, color.shade(0.4));
+        vmenu::draw_menu_card(
+            fb,
+            theme,
+            64,
+            y,
+            cards_w - 48,
+            54,
+            vmenu::CardStyle::new(color).focused(0.30),
+        );
         text::draw_text(
             fb,
             80,
@@ -2664,7 +3410,7 @@ fn render_controls_setup(
     let menu_x = 40 + cards_w + 24;
     let menu_w = width - menu_x - 40;
     draw_pes_panel(fb, theme, menu_x, panel_y, menu_w, panel_h, None);
-    let line_height = text::text_height(2) + 12;
+    let line_height = 42;
     let max_visible = ((panel_h - 60) / line_height).clamp(1, 12) as usize;
     let start = menu_window_start(view.menu.len(), state.cursor, max_visible);
     let layout = draw_pes_menu(
@@ -2705,9 +3451,10 @@ fn render_friendly_setup(
     theme: &Theme,
     prompt_buffer: &str,
     launch: LaunchOptions,
+    motion: rb_render::Motion,
 ) -> Vec<MenuHit> {
     let mut hits: Vec<MenuHit> = Vec::new();
-    draw_menu_background(fb, theme);
+    draw_menu_background_motion(fb, theme, motion);
     let width = fb.width() as i32;
     let height = fb.height() as i32;
     let header_y = draw_pes_header(fb, theme, "Amistoso", &view.breadcrumb, "PRE-PARTIDO");
@@ -2760,13 +3507,8 @@ fn render_friendly_setup(
         }
     }
 
-    // Círculo VS central.
-    let vs_x = width / 2;
-    let vs_y = card_y + 92;
-    fb.fill_circle(vs_x, vs_y, 34, Color::rgb(10, 18, 32));
-    fb.draw_circle(vs_x, vs_y, 34, theme.accent);
-    fb.draw_circle(vs_x, vs_y, 30, GOLD);
-    text::draw_text(fb, vs_x - 14, vs_y - 10, "VS", GOLD, 3);
+    // Medallón VS central.
+    vmenu::draw_versus(fb, width / 2, card_y + 92, 34, GOLD);
 
     // Botones de formación/alineación debajo de las tarjetas.
     let button_y = card_y + card_h + 16;
@@ -4671,11 +5413,10 @@ fn activate_pre_match_row(
         }
         PreMatchRow::Simulate => {
             save_plan_book(menu);
-            let mut steps = 0u32;
-            while !engine.finished() && steps < 60 * 180 {
-                engine.step(1.0 / 60.0);
-                steps += 1;
-            }
+            // El reloj del motor corre comprimido: se simula hasta el final en
+            // vez de cortar por cantidad de pasos (cortaba a los 36 minutos de
+            // juego y devolvía un 0-0 por defecto).
+            engine.simulate_to_end();
             Ok(Some(PreMatchChoice::Simulate(
                 engine.result().unwrap_or_default(),
             )))
@@ -10849,7 +11590,7 @@ fn render_team_picker(
         Some(&format!("EQUIPOS · {team_count}")),
     );
 
-    let row_h = 34;
+    let row_h = 42;
     let list_top = list_y + 38;
     let list_h = panel_h - 54;
     let visible = (list_h / row_h).max(1) as usize;
@@ -10865,122 +11606,103 @@ fn render_team_picker(
         match entry {
             TeamPickRow::Country { .. } | TeamPickRow::Division { .. } => {
                 let selected = index == cursor;
-                if selected {
-                    gradient_rect(
-                        fb,
-                        row_x,
-                        row_y,
-                        row_w,
-                        row_h - 4,
-                        GOLD.shade(0.55),
-                        theme.panel,
-                    );
-                    fb.fill_rect(row_x, row_y, 5, row_h - 4, GOLD);
-                } else if row % 2 == 0 {
-                    fb.fill_rounded_rect(
-                        row_x,
-                        row_y,
-                        row_w,
-                        row_h - 4,
-                        4,
-                        theme.panel.lerp(theme.background, 0.3),
-                    );
-                }
-                let label = text::truncate(&entry.label(world), row_w - 44, 1);
-                text::draw_text(
+                let is_country = matches!(entry, TeamPickRow::Country { .. });
+                let accent = if is_country { theme.accent } else { GOLD };
+                vmenu::draw_menu_card(
+                    fb,
+                    theme,
+                    row_x,
+                    row_y,
+                    row_w,
+                    row_h - 6,
+                    vmenu::CardStyle::new(accent).focused(if selected { 1.0 } else { 0.0 }),
+                );
+                // Insignia redonda con ícono de país o división.
+                fb.fill_circle(row_x + 22, row_y + (row_h - 6) / 2, 12, accent.shade(0.22));
+                vmenu::draw_icon(
                     fb,
                     row_x + 14,
-                    row_y + 11,
-                    &label,
-                    if selected { Color::BLACK } else { theme.text },
+                    row_y + (row_h - 6) / 2 - 8,
+                    16,
+                    if is_country {
+                        vmenu::Icon::Flag
+                    } else {
+                        vmenu::Icon::Competition
+                    },
+                    accent,
+                );
+                let label = text::truncate(&entry.label(world), row_w - 80, 2);
+                text::draw_text(fb, row_x + 44, row_y + 4, &label, theme.text, 2);
+                text::draw_text(
+                    fb,
+                    row_x + 44,
+                    row_y + 22,
+                    if is_country { "PAÍS" } else { "DIVISIÓN" },
+                    theme.dim,
                     1,
                 );
                 // Flecha: esta fila entra a otro nivel, no elige.
-                text::draw_text(
+                vmenu::draw_arrow(
                     fb,
-                    row_x + row_w - 18,
-                    row_y + 11,
-                    ">",
-                    if selected { Color::BLACK } else { theme.accent },
-                    1,
+                    row_x + row_w - 22,
+                    row_y + (row_h - 6) / 2 - 5,
+                    10,
+                    vmenu::Arrow::Right,
+                    if selected { GOLD } else { theme.dim },
                 );
                 hits.push(PickerHit {
                     target: PickerTarget::Row(index),
-                    rect: (row_x, row_y, row_w, row_h - 4),
+                    rect: (row_x, row_y, row_w, row_h - 6),
                 });
             }
             TeamPickRow::Team(team_id) => {
                 let selected = index == cursor;
-                if selected {
-                    gradient_rect(
-                        fb,
-                        row_x,
-                        row_y,
-                        row_w,
-                        row_h - 4,
-                        GOLD.shade(0.55),
-                        theme.panel,
-                    );
-                    fb.fill_rect(row_x, row_y, 5, row_h - 4, GOLD);
-                } else if row % 2 == 0 {
-                    fb.fill_rounded_rect(
-                        row_x,
-                        row_y,
-                        row_w,
-                        row_h - 4,
-                        4,
-                        theme.panel.lerp(theme.background, 0.3),
-                    );
-                }
                 let Some(team) = world.team(*team_id) else {
                     continue;
                 };
                 let primary = Color::from_hex(&team.colors.primary).unwrap_or(theme.accent);
                 let secondary = Color::from_hex(&team.colors.secondary).unwrap_or(Color::WHITE);
+                vmenu::draw_menu_card(
+                    fb,
+                    theme,
+                    row_x,
+                    row_y,
+                    row_w,
+                    row_h - 6,
+                    vmenu::CardStyle::new(primary).focused(if selected { 1.0 } else { 0.0 }),
+                );
+                fb.fill_circle(row_x + 22, row_y + (row_h - 6) / 2, 13, primary.shade(0.25));
                 rb_render::draw_team_crest(
                     fb,
-                    row_x + 8,
-                    row_y + 5,
-                    22,
+                    row_x + 9,
+                    row_y + (row_h - 6) / 2 - 13,
+                    26,
                     &team.name,
                     primary,
                     secondary,
                 );
-                let name = text::truncate(&team.name, row_w - 130, 1);
-                text::draw_text(
-                    fb,
-                    row_x + 38,
-                    row_y + 5,
-                    &name,
-                    if selected { Color::BLACK } else { theme.text },
-                    1,
-                );
+                let name = text::truncate(&team.name, row_w - 110, 2);
+                text::draw_text(fb, row_x + 44, row_y + 4, &name, theme.text, 2);
                 let sub = if team.country.is_empty() {
                     team.short_name.clone()
                 } else {
                     format!("{} · {}", team.short_name, team.country)
                 };
-                let sub = text::truncate(&sub, row_w - 130, 1);
-                text::draw_text(
-                    fb,
-                    row_x + 38,
-                    row_y + 17,
-                    &sub,
-                    if selected { theme.panel } else { theme.dim },
-                    1,
-                );
+                let sub = text::truncate(&sub, row_w - 110, 1);
+                text::draw_text(fb, row_x + 44, row_y + 22, &sub, theme.dim, 1);
                 let overall = format!("{}", rb_ui::team_strength(world, *team_id));
+                fb.fill_rounded_rect(row_x + row_w - 40, row_y + 10, 28, 20, 4, GOLD.shade(0.75));
                 text::draw_text(
                     fb,
-                    row_x + row_w - 26,
-                    row_y + 9,
+                    row_x + row_w - 40 + (28 - text::text_width(&overall, 1)) / 2,
+                    row_y + 17,
                     &overall,
-                    if selected { Color::BLACK } else { GOLD },
+                    Color::BLACK,
                     1,
                 );
                 hits.push(PickerHit {
                     target: PickerTarget::Team(*team_id),
-                    rect: (row_x, row_y, row_w, row_h - 4),
+                    rect: (row_x, row_y, row_w, row_h - 6),
                 });
             }
         }
@@ -11045,10 +11767,11 @@ fn render_team_picker_screen(
     state: &AppState,
     view: &rb_ui::ScreenView,
     theme: &Theme,
+    motion: rb_render::Motion,
 ) -> Vec<MenuHit> {
     let mut hits: Vec<MenuHit> = Vec::new();
     let items = state.menu_items();
-    draw_menu_background(fb, theme);
+    draw_menu_background_motion(fb, theme, motion);
     let width = fb.width() as i32;
     let height = fb.height() as i32;
     let header_y = draw_pes_header(
@@ -11077,7 +11800,7 @@ fn render_team_picker_screen(
         Some(&format!("EQUIPOS · {team_count}")),
     );
 
-    let row_h = 30;
+    let row_h = 42;
     let list_top = list_y + 38;
     let list_h = panel_h - 56;
     let visible = (list_h / row_h).max(1) as usize;
@@ -11093,76 +11816,56 @@ fn render_team_picker_screen(
         let row_w = list_w - 34;
         match &item.action {
             Action::Heading => {
-                fb.fill_rect(row_x, row_y + 7, row_w, 16, theme.accent.shade(0.16));
-                fb.fill_rect(row_x, row_y + 7, 4, 16, theme.accent);
-                let title = text::truncate(&item.label, row_w - 16, 1);
-                text::draw_text(fb, row_x + 10, row_y + 12, &title, theme.accent, 1);
+                vmenu::draw_section_title(fb, theme, row_x + 4, row_y + 14, &item.label, theme.accent);
             }
             Action::PickTeam(team_id) => {
                 let selected = index == state.cursor;
-                if selected {
-                    gradient_rect(
-                        fb,
-                        row_x,
-                        row_y,
-                        row_w,
-                        row_h - 3,
-                        GOLD.shade(0.55),
-                        theme.panel,
-                    );
-                    fb.fill_rect(row_x, row_y, 5, row_h - 3, GOLD);
-                } else if row % 2 == 0 {
-                    fb.fill_rounded_rect(
-                        row_x,
-                        row_y,
-                        row_w,
-                        row_h - 3,
-                        4,
-                        theme.panel.lerp(theme.background, 0.3),
-                    );
-                }
                 if let Some(team) = state.world.team(*team_id) {
                     let primary = Color::from_hex(&team.colors.primary).unwrap_or(theme.accent);
                     let secondary = Color::from_hex(&team.colors.secondary).unwrap_or(Color::WHITE);
+                    vmenu::draw_menu_card(
+                        fb,
+                        theme,
+                        row_x,
+                        row_y,
+                        row_w,
+                        row_h - 6,
+                        vmenu::CardStyle::new(primary).focused(if selected { 1.0 } else { 0.0 }),
+                    );
+                    fb.fill_circle(row_x + 22, row_y + (row_h - 6) / 2, 13, primary.shade(0.25));
                     rb_render::draw_team_crest(
                         fb,
-                        row_x + 8,
-                        row_y + 4,
-                        20,
+                        row_x + 9,
+                        row_y + (row_h - 6) / 2 - 13,
+                        26,
                         &team.name,
                         primary,
                         secondary,
                     );
-                    let name = text::truncate(&team.name, row_w - 130, 1);
-                    text::draw_text(
-                        fb,
-                        row_x + 36,
-                        row_y + 6,
-                        &name,
-                        if selected { Color::BLACK } else { theme.text },
-                        1,
-                    );
+                    let name = text::truncate(&team.name, row_w - 110, 2);
+                    text::draw_text(fb, row_x + 44, row_y + 4, &name, theme.text, 2);
                     let sub = if team.country.is_empty() {
                         team.short_name.clone()
                     } else {
                         format!("{} · {}", team.short_name, team.country)
                     };
-                    let sub = text::truncate(&sub, row_w - 130, 1);
-                    text::draw_text(
-                        fb,
-                        row_x + 36,
-                        row_y + 18,
-                        &sub,
-                        if selected { theme.panel } else { theme.dim },
-                        1,
-                    );
+                    let sub = text::truncate(&sub, row_w - 110, 1);
+                    text::draw_text(fb, row_x + 44, row_y + 22, &sub, theme.dim, 1);
                     let overall = format!("{}", rb_ui::team_strength(&state.world, *team_id));
+                    fb.fill_rounded_rect(
+                        row_x + row_w - 40,
+                        row_y + 10,
+                        28,
+                        20,
+                        4,
+                        GOLD.shade(0.75),
+                    );
                     text::draw_text(
                         fb,
-                        row_x + row_w - 26,
-                        row_y + 9,
+                        row_x + row_w - 40 + (28 - text::text_width(&overall, 1)) / 2,
+                        row_y + 17,
                         &overall,
-                        if selected { Color::BLACK } else { GOLD },
+                        Color::BLACK,
                         1,
                     );
                 }
@@ -11171,73 +11874,96 @@ fn render_team_picker_screen(
                 // Entrada de la jerarquía: se destaca y muestra una flecha de
                 // «entrar» para distinguirla de un equipo elegible.
                 let selected = index == state.cursor;
-                if selected {
-                    gradient_rect(
-                        fb,
-                        row_x,
-                        row_y,
-                        row_w,
-                        row_h - 3,
-                        GOLD.shade(0.55),
-                        theme.panel,
-                    );
-                    fb.fill_rect(row_x, row_y, 5, row_h - 3, GOLD);
-                } else if row % 2 == 0 {
-                    fb.fill_rounded_rect(
-                        row_x,
-                        row_y,
-                        row_w,
-                        row_h - 3,
-                        4,
-                        theme.panel.lerp(theme.background, 0.3),
-                    );
-                }
-                let label = text::truncate(&item.label, row_w - 40, 1);
-                text::draw_text(
+                let is_country = matches!(&item.action, Action::PickerCountry(_));
+                let accent = if is_country { theme.accent } else { GOLD };
+                vmenu::draw_menu_card(
+                    fb,
+                    theme,
+                    row_x,
+                    row_y,
+                    row_w,
+                    row_h - 6,
+                    vmenu::CardStyle::new(accent).focused(if selected { 1.0 } else { 0.0 }),
+                );
+                fb.fill_circle(row_x + 22, row_y + (row_h - 6) / 2, 12, accent.shade(0.22));
+                vmenu::draw_icon(
                     fb,
                     row_x + 14,
-                    row_y + 8,
-                    &label,
-                    if selected { Color::BLACK } else { theme.text },
-                    1,
+                    row_y + (row_h - 6) / 2 - 8,
+                    16,
+                    if is_country {
+                        vmenu::Icon::Flag
+                    } else {
+                        vmenu::Icon::Competition
+                    },
+                    accent,
                 );
+                let label = text::truncate(&item.label, row_w - 80, 2);
+                text::draw_text(fb, row_x + 44, row_y + 4, &label, theme.text, 2);
                 text::draw_text(
                     fb,
-                    row_x + row_w - 18,
-                    row_y + 8,
-                    ">",
-                    if selected { Color::BLACK } else { theme.accent },
+                    row_x + 44,
+                    row_y + 22,
+                    if is_country { "PAÍS" } else { "DIVISIÓN" },
+                    theme.dim,
                     1,
+                );
+                vmenu::draw_arrow(
+                    fb,
+                    row_x + row_w - 22,
+                    row_y + (row_h - 6) / 2 - 5,
+                    10,
+                    vmenu::Arrow::Right,
+                    theme.dim,
                 );
             }
             _ => {
                 // Controles (buscar, orden, limpiar) y volver.
                 let selected = index == state.cursor;
-                if selected {
-                    fb.fill_rounded_rect(
-                        row_x,
-                        row_y,
-                        row_w,
-                        row_h - 3,
-                        4,
-                        theme.accent.shade(0.30),
-                    );
-                    fb.fill_rect(row_x, row_y, 4, row_h - 3, GOLD);
-                }
-                let label = text::truncate(&item.label, row_w - 20, 1);
+                let accent = match &item.action {
+                    Action::Back => theme.dim,
+                    _ => theme.accent,
+                };
+                let lower = item.label.to_lowercase();
+                let icon = match &item.action {
+                    Action::Back => vmenu::Icon::Back,
+                    _ if lower.contains("buscar") => vmenu::Icon::Search,
+                    _ if lower.contains("orden") => vmenu::Icon::Sort,
+                    _ if lower.contains("limpiar") => vmenu::Icon::Editor,
+                    _ => vmenu::Icon::Generic,
+                };
+                vmenu::draw_menu_card(
+                    fb,
+                    theme,
+                    row_x,
+                    row_y,
+                    row_w,
+                    row_h - 6,
+                    vmenu::CardStyle::new(accent).focused(if selected { 1.0 } else { 0.0 }),
+                );
+                fb.fill_circle(row_x + 22, row_y + (row_h - 6) / 2, 12, accent.shade(0.18));
+                vmenu::draw_icon(
+                    fb,
+                    row_x + 14,
+                    row_y + (row_h - 6) / 2 - 8,
+                    16,
+                    icon,
+                    accent,
+                );
+                let label = text::truncate(&item.label, row_w - 70, 2);
                 text::draw_text(
                     fb,
-                    row_x + 12,
-                    row_y + 8,
+                    row_x + 44,
+                    row_y + (row_h - 6) / 2 - 7,
                     &label,
-                    if selected { theme.text } else { theme.dim },
-                    1,
+                    theme.text,
+                    2,
                 );
             }
         }
         hits.push(MenuHit {
             index,
-            rect: (row_x, row_y, row_w, row_h - 3),
+            rect: (row_x, row_y, row_w, row_h - 6),
         });
     }
 
@@ -13398,13 +14124,13 @@ mod tests {
 
         // Primer nivel: filas de país/selecciones clickeables.
         let view = state.view();
-        let hits = render_team_picker_screen(&mut fb, &state, &view, &theme);
+        let hits = render_team_picker_screen(&mut fb, &state, &view, &theme, rb_render::Motion::settled());
         assert!(hits.iter().any(|hit| hit.index < state.menu_items().len()));
 
         // Con búsqueda la lista es larga: aparecen las flechas de scroll.
         state.picker_set_query("a");
         let view = state.view();
-        let hits = render_team_picker_screen(&mut fb, &state, &view, &theme);
+        let hits = render_team_picker_screen(&mut fb, &state, &view, &theme, rb_render::Motion::settled());
         let item_count = state.menu_items().len();
         assert!(hits
             .iter()
@@ -13809,5 +14535,47 @@ mod tests {
         // Co-op: dos ranuras comparten equipo y cada una lleva un jugador.
         let coop = MultiplayerSetup::new(MatchMode::Coop);
         assert_eq!(coop.seats().iter().filter(|seat| seat.team == 0).count(), 2);
+    }
+
+    #[test]
+    fn generic_menu_renders_every_screen_with_clickable_cards() {
+        let mut state = AppState::sample();
+        let theme = menu_theme();
+        let ids: Vec<TeamId> = state.world.teams.keys().copied().collect();
+        for screen in rb_ui::ALL_SCREENS {
+            state.screen = screen;
+            state.cursor = 0;
+            state.friendly_home = ids.first().copied();
+            state.friendly_away = ids.get(1).copied();
+            state.selected_team = ids.first().copied();
+            state.career_team = ids.first().copied();
+            let view = state.view();
+            let mut fb = Framebuffer::new(1280, 720);
+            let hits = render_generic_screen(
+                &mut fb,
+                &state,
+                &view,
+                &theme,
+                "",
+                LaunchOptions::default(),
+                rb_render::Motion::settled(),
+            );
+            let first = fb.pixels()[0];
+            assert!(
+                fb.pixels().iter().any(|pixel| *pixel != first),
+                "{screen:?} no dibuja nada"
+            );
+            assert!(!hits.is_empty(), "{screen:?} sin zonas clickeables");
+            for hit in &hits {
+                let (x, y, w, h) = hit.rect;
+                assert!(w > 0 && h > 0, "{screen:?} hit vacío");
+                assert_eq!(
+                    menu_hit_test(&hits, x + w / 2, y + h / 2),
+                    Some(hit.index),
+                    "{screen:?}: el hit {index} no responde al clic",
+                    index = hit.index
+                );
+            }
+        }
     }
 }

@@ -2551,43 +2551,7 @@ impl AppState {
                 }
             }
             Command::AdvanceCareerRound => {
-                let Some(mut career) = self.career.take() else {
-                    return self.error("no hay carrera activa");
-                };
-                let seed = self.next_seed();
-                let message = match career.play_next_round_with_plans(
-                    &mut self.world,
-                    seed,
-                    &self.gameplans,
-                    self.coach,
-                ) {
-                    Ok(matches) => {
-                        let summary = matches
-                            .iter()
-                            .find(|m| m.home == career.team || m.away == career.team)
-                            .map(|m| {
-                                format!(
-                                    "{} {} {}",
-                                    text_name(&self.world, m.home),
-                                    m.scoreline(),
-                                    text_name(&self.world, m.away)
-                                )
-                            })
-                            .unwrap_or_else(|| format!("{} partidos jugados", matches.len()));
-                        let position = career.position(&self.world);
-                        if career.finished {
-                            format!("{summary} · temporada terminada · puesto {position}")
-                        } else {
-                            format!("{summary} · puesto {position}")
-                        }
-                    }
-                    Err(error) => {
-                        self.career = Some(career);
-                        return self.error(error);
-                    }
-                };
-                self.career = Some(career);
-                self.info(message)
+                self.advance_career_round_with(None)
             }
             Command::SimulateCareerSeason => {
                 let Some(mut career) = self.career.take() else {
@@ -2850,6 +2814,55 @@ impl AppState {
                 ))
             }
         }
+    }
+
+    /// Avanza una fecha de la carrera. Si `played` trae el resultado del
+    /// partido del equipo propio jugado en la ventana, se registra tal cual;
+    /// el resto de la fecha se simula igual.
+    pub fn advance_career_round_with(&mut self, played: Option<rb_comp::MatchResult>) -> Outcome {
+        let Some(mut career) = self.career.take() else {
+            return self.error("no hay carrera activa");
+        };
+        let seed = self.next_seed();
+        let injected = played.and_then(|result| {
+            career
+                .next_match_fixture()
+                .map(|(competition, index, _)| (competition, index, result))
+        });
+        let message = match career.play_next_round_with_plans_and_result(
+            &mut self.world,
+            seed,
+            &self.gameplans,
+            self.coach,
+            injected,
+        ) {
+            Ok(matches) => {
+                let summary = matches
+                    .iter()
+                    .find(|m| m.home == career.team || m.away == career.team)
+                    .map(|m| {
+                        format!(
+                            "{} {} {}",
+                            text_name(&self.world, m.home),
+                            m.scoreline(),
+                            text_name(&self.world, m.away)
+                        )
+                    })
+                    .unwrap_or_else(|| format!("{} partidos jugados", matches.len()));
+                let position = career.position(&self.world);
+                if career.finished {
+                    format!("{summary} · temporada terminada · puesto {position}")
+                } else {
+                    format!("{summary} · puesto {position}")
+                }
+            }
+            Err(error) => {
+                self.career = Some(career);
+                return self.error(error);
+            }
+        };
+        self.career = Some(career);
+        self.info(message)
     }
 
     /// Avanza la leyenda una fecha o el resto de la temporada, y la cierra si
