@@ -14,6 +14,7 @@ pub mod events;
 pub mod geometry;
 pub mod input;
 pub mod player;
+pub mod positioning;
 pub mod quick;
 pub mod rules;
 pub mod tactics;

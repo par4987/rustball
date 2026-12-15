@@ -7,7 +7,7 @@
 use rb_core::math::{FixedStep, Vec2};
 use rb_core::rng::Rng;
 use rb_core::weather::Weather;
-use rb_data::{CompetitionRules, Difficulty, PhysicsSettings, PlayerId, TeamId, World};
+use rb_data::{CompetitionRules, Difficulty, PhysicsSettings, PlayerId, PositionLine, TeamId, World};
 
 use crate::ai::DifficultyParams;
 use crate::ball::{MatchBall, PlayerRef};
@@ -19,6 +19,7 @@ use crate::player::{
     build_match_team, MatchPlayer, MatchTeam, BURST_SPEED_FACTOR, DIVE_SPEED_FACTOR,
     SPRINT_SPEED_FACTOR,
 };
+use crate::positioning::{self, Situation, SituationInput};
 use crate::tactics::{
     corner_box_runners, support_joiners, MarkingScheme, MatchPlan, PlayerDuty, PlayingStyle,
     PressingLevel, SetPieceRole, TacticalPreset, TeamInstructions, TeamOrders,
@@ -2216,6 +2217,13 @@ impl MatchEngine {
             self.setup_penalty(team);
         }
         self.enforce_restart_distance(kind, team);
+        // El saque de arco tiene su propia formación de salida y de presión.
+        // Como el córner, el acomodo se arma en partidos jugables: en una
+        // simulación IA vs IA las métricas agregadas no deben correrse.
+        let playable = self.human_count() > 0;
+        if playable && kind == RestartKind::GoalKick {
+            self.setup_goal_kick(team);
+        }
         // El córner se juega con el área poblada: se acomodan los dos equipos.
         if kind == RestartKind::Corner {
             self.setup_corner(team);
@@ -2225,6 +2233,9 @@ impl MatchEngine {
         if kind == RestartKind::FreeKick {
             self.setup_wall(team);
             self.setup_free_kick_attack(team);
+            if playable {
+                self.setup_free_kick_defence(team);
+            }
         }
     }
 
@@ -2315,6 +2326,103 @@ impl MatchEngine {
                 }
                 p.pos = geometry::clamp_to_pitch(p.pos);
                 p.target = p.pos;
+            }
+        }
+    }
+
+    /// Coloca a un jugador en un punto de reanudación. Con `snap` se teletransporta
+    /// (partido jugable, la jugada se arma de una); sin `snap` sólo se fija el
+    /// objetivo y el jugador llega caminando, para no distorsionar las métricas
+    /// agregadas de una simulación IA vs IA.
+    fn place_at_restart(&mut self, team: usize, index: usize, spot: Vec2, snap: bool) {
+        let spot = geometry::clamp_to_pitch(spot);
+        let p = &mut self.teams[team.min(1)].players[index];
+        if snap {
+            p.pos = spot;
+            p.vel = Vec2::ZERO;
+        }
+        p.target = spot;
+    }
+
+    /// Saque de arco: el arquero saca y los dos equipos se acomodan. El que
+    /// saca se abre para la salida (defensores a los costados del área, medios
+    /// escalonados, delanteros altos); el rival presiona afuera del área con la
+    /// línea de medios detrás y la defensa cerca del medio campo. Inspirado en
+    /// `setplayGuideGoalKick.o` de PES (ver docs/PES_POSICIONAMIENTO.md).
+    fn setup_goal_kick(&mut self, team: usize) {
+        let team = team.min(1);
+        let playable = self.human_count() > 0;
+        let dir = self.teams[team].attacking_dir;
+        let own_goal = geometry::goal_center(self.defending_goal_side(team));
+        let line_x = own_goal.x;
+        let center_y = geometry::CENTER.y;
+        // El arquero ejecutor se para junto al balón.
+        if let Some(gk) = self.teams[team].goalkeeper_index() {
+            let spot = Vec2::new(self.ball.pos.x - dir * 0.8, self.ball.pos.y);
+            self.place_at_restart(team, gk, spot, true);
+        }
+        for t in 0..2 {
+            let taking = t == team;
+            for i in 0..self.teams[t].players.len() {
+                let p = &self.teams[t].players[i];
+                if !p.on_pitch || p.sent_off || p.is_goalkeeper() {
+                    continue;
+                }
+                let line = p.position.line();
+                // Sólo se acomodan las líneas que participan de la jugada: la
+                // salida del que saca y la presión del rival. El resto mantiene
+                // su puesto de formación para no romper el partido.
+                let affected = if taking {
+                    matches!(line, PositionLine::Defense | PositionLine::Midfield)
+                } else {
+                    true
+                };
+                if !affected {
+                    continue;
+                }
+                // Desplazamiento lateral real de su puesto en la formación.
+                let slot_y = self.teams[t]
+                    .formation
+                    .slots
+                    .get(p.formation_slot)
+                    .map(|slot| slot.y)
+                    .unwrap_or(0.5);
+                let offset = (slot_y - 0.5) * geometry::PITCH_WIDTH;
+                // Avance desde el arco que se saca, en metros.
+                let advance = if taking {
+                    match line {
+                        PositionLine::Defense => 16.0 + 6.0 * (offset.abs() / 34.0),
+                        PositionLine::Midfield => 34.0,
+                        PositionLine::Attack => 48.0,
+                        PositionLine::Goalkeeper => 8.0,
+                    }
+                } else {
+                    match line {
+                        PositionLine::Defense => 46.0,
+                        PositionLine::Midfield => 30.0,
+                        // Afuera del área grande: presión sobre la salida.
+                        PositionLine::Attack => geometry::PENALTY_AREA_DEPTH + 2.2,
+                        PositionLine::Goalkeeper => 8.0,
+                    }
+                };
+                let lateral = if taking {
+                    match line {
+                        PositionLine::Defense => offset * 1.15,
+                        PositionLine::Midfield => offset * 1.05,
+                        PositionLine::Attack => offset * 0.9,
+                        PositionLine::Goalkeeper => offset,
+                    }
+                } else {
+                    match line {
+                        PositionLine::Defense => offset * 0.9,
+                        PositionLine::Midfield => offset * 0.75,
+                        // Los que presionan se cierran al centro del arco.
+                        PositionLine::Attack => offset * 0.35,
+                        PositionLine::Goalkeeper => offset,
+                    }
+                };
+                let spot = Vec2::new(line_x + dir * advance, center_y + lateral);
+                self.place_at_restart(t, i, spot, playable);
             }
         }
     }
@@ -3218,6 +3326,89 @@ impl MatchEngine {
             }
             p.target = spot;
             p.sprint = true;
+        }
+    }
+
+    /// Coberturas del tiro libre rival: además de la barrera, los defensores
+    /// que sobran marcan a los atacantes que pueblan el área, uno cubre el
+    /// palo lejano y otro el borde del área para el rebote. Inspirado en
+    /// `setplayGuideFreeKick*.o` y `defenceMark.o` de PES.
+    fn setup_free_kick_defence(&mut self, attacking: usize) {
+        let attacking = attacking.min(1);
+        let defending = 1 - attacking;
+        let playable = self.human_count() > 0;
+        let ball = self.ball.pos;
+        let goal = geometry::goal_center(self.defending_goal_side(defending));
+        if ball.distance(goal) > 40.0 {
+            return;
+        }
+        let to_goal = (goal - ball).normalized_or(Vec2::new(-1.0, 0.0));
+        let wall_center = ball + to_goal * 9.15;
+        // Los de la barrera no se tocan: los ubicó `setup_wall`.
+        let mut defenders: Vec<usize> = self.teams[defending]
+            .players
+            .iter()
+            .enumerate()
+            .filter(|(_, p)| {
+                p.on_pitch
+                    && !p.sent_off
+                    && !p.is_goalkeeper()
+                    && p.pos.distance(wall_center) >= 3.0
+            })
+            .map(|(i, _)| i)
+            .collect();
+        defenders.sort_by(|a, b| {
+            self.teams[defending].players[*a]
+                .formation_slot
+                .cmp(&self.teams[defending].players[*b].formation_slot)
+                .then(a.cmp(b))
+        });
+        if defenders.is_empty() {
+            return;
+        }
+        let side = geometry::attacking_goal(self.teams[attacking].attacking_dir);
+        // Atacantes que pueblan el área, del más cercano al arco al más lejano.
+        let mut attackers: Vec<(usize, Vec2)> = self.teams[attacking]
+            .players
+            .iter()
+            .enumerate()
+            .filter(|(_, p)| p.on_pitch && !p.sent_off && !p.is_goalkeeper())
+            .filter(|(_, p)| geometry::in_penalty_area(p.target, side))
+            .map(|(i, p)| (i, p.target))
+            .collect();
+        attackers.sort_by(|a, b| {
+            a.1.distance(goal)
+                .partial_cmp(&b.1.distance(goal))
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then(a.0.cmp(&b.0))
+        });
+        // Se reservan los dos últimos para palo lejano y rebote.
+        let spare = defenders.len().saturating_sub(attackers.len()).min(2);
+        let markers = defenders.len() - spare;
+        for ((_, target), marker) in attackers.iter().take(markers).zip(defenders.iter()) {
+            // Del lado del arco, un paso y medio por delante del atacante.
+            let to_own_goal = (goal - *target).normalized_or(to_goal);
+            let spot = *target + to_own_goal * 1.5;
+            self.place_at_restart(defending, *marker, spot, playable);
+        }
+        let mut spare_iter = defenders.iter().skip(markers);
+        let far_post = Vec2::new(
+            goal.x - to_goal.x * 0.8,
+            goal.y + if ball.y < goal.y { 3.2 } else { -3.2 },
+        );
+        if spare > 0 {
+            if let Some(index) = spare_iter.next() {
+                self.place_at_restart(defending, *index, far_post, playable);
+            }
+        }
+        if spare > 1 {
+            if let Some(index) = spare_iter.next() {
+                let rebound = Vec2::new(
+                    goal.x - to_goal.x * 9.0,
+                    geometry::CENTER.y + if ball.y < geometry::CENTER.y { 4.0 } else { -4.0 },
+                );
+                self.place_at_restart(defending, *index, rebound, playable);
+            }
         }
     }
 
@@ -4538,6 +4729,53 @@ impl MatchEngine {
             PlayerDuty::AlwaysAttack => base.x += dir * 6.0,
             _ => {}
         }
+        // Forma por situación: el bloque se abre, se junta o se corre según la
+        // jugada (ataque organizado, contra, saque de arco, balón parado,
+        // defensa replegada, banda). En situaciones neutras no cambia nada.
+        let situation = self.situation_for(team, has_possession);
+        let shape = positioning::shape_for(situation, &plan);
+        // La jugada sólo tiene contexto propio lejos del centro: en el círculo
+        // central los dos equipos mantienen su formación (los selectores de
+        // PES también deciden por zona, con `CheckInRect`).
+        // En una simulación IA vs IA el partido completo se usa para métricas
+        // agregadas: igual que el acomodo del córner, la forma contextual se
+        // aplica en partidos jugables y en las reanudaciones, no en el ida y
+        // vuelta abierto de una simulación automática.
+        let playable = self.human_count() > 0;
+        let zone = if !playable {
+            0.0
+        } else if situation.is_restart() {
+            1.0
+        } else {
+            ((self.ball.pos.distance(geometry::CENTER) - 8.0) / 12.0).clamp(0.0, 1.0)
+        };
+        if zone > 0.0 && !shape.is_neutral() {
+            base.x += dir * shape.depth * zone;
+            let center_y = geometry::PITCH_WIDTH / 2.0;
+            base.y = center_y + (base.y - center_y) * (1.0 + (shape.width - 1.0) * zone);
+            if (shape.line_stretch - 1.0).abs() > f32::EPSILON {
+                // Estirar o juntar las líneas alrededor del centro del bloque.
+                let mut sum = 0.0;
+                let mut count = 0u32;
+                for mate in self.teams[team]
+                    .players
+                    .iter()
+                    .filter(|q| q.on_pitch && !q.sent_off && !q.is_goalkeeper())
+                {
+                    sum += self.teams[team].formation_base(mate).x;
+                    count += 1;
+                }
+                if count > 0 {
+                    let block_x = sum / count as f32;
+                    base.x = block_x
+                        + (base.x - block_x) * (1.0 + (shape.line_stretch - 1.0) * zone);
+                }
+            }
+            base.y += (self.ball.pos.y - base.y) * shape.lateral_pull * zone;
+            if shape.compact > 0.0 {
+                base.x += (self.ball.pos.x - base.x) * shape.compact * zone;
+            }
+        }
         // Fluidez: con una formación fluida el equipo se corre a la zona del
         // balón y cada jugador cubre el hueco que deja el que se fue, en vez de
         // quedarse clavado en su puesto.
@@ -4561,6 +4799,31 @@ impl MatchEngine {
             }
         }
         geometry::clamp_to_pitch(base)
+    }
+
+    /// Situación de juego del equipo en este instante: reanudación en curso o,
+    /// en juego abierto, ataque/contra/defensa según posesión, transición y
+    /// zona del balón. Es la entrada del modelo de posicionamiento.
+    pub fn situation_for(&self, team: usize, has_possession: bool) -> Situation {
+        let team = team.min(1);
+        let restart = match self.phase {
+            MatchPhase::Kickoff { team } => Some((RestartKind::Kickoff, team)),
+            MatchPhase::Restart { kind, team } => Some((kind, team)),
+            MatchPhase::SetPiece { team, kind } => Some((kind, team)),
+            MatchPhase::Penalty { team } => Some((RestartKind::Penalty, team)),
+            _ => None,
+        };
+        let dir = self.teams[team].attacking_dir;
+        positioning::classify(&SituationInput {
+            restart,
+            team,
+            has_possession,
+            counter_active: self.transition[team] > 0.0 || self.counter_timer[team] > 0.0,
+            ball_advance: (self.ball.pos.x - geometry::CENTER.x) * dir,
+            ball_side: ((self.ball.pos.y - geometry::CENTER.y)
+                / (geometry::PITCH_WIDTH / 2.0))
+                .clamp(-1.0, 1.0),
+        })
     }
 
     /// ¿Este jugador acompaña el ataque? Lo deciden el nivel de apoyo del
@@ -13973,5 +14236,201 @@ mod tests {
             .events()
             .iter()
             .any(|ev| matches!(ev.kind, MatchEventKind::Handball { .. })));
+    }
+
+    // ------------------------------------------------------------------
+    // Posicionamiento por situación (ver docs/PES_POSICIONAMIENTO.md)
+    // ------------------------------------------------------------------
+
+    #[test]
+    fn situations_are_named_from_the_match_state() {
+        let mut e = engine(CompetitionRules::standard(), 1300);
+        assert_eq!(e.situation_for(0, false), Situation::Kickoff);
+        e.phase = MatchPhase::Playing;
+        assert_eq!(e.situation_for(0, true), Situation::OrganisedAttack);
+        assert_eq!(e.situation_for(0, false), Situation::OrganisedDefence);
+        e.transition[0] = 2.0;
+        assert_eq!(e.situation_for(0, true), Situation::CounterAttack);
+        e.transition[0] = 0.0;
+        e.ball.pos = Vec2::new(8.0, 34.0);
+        assert_eq!(e.situation_for(0, false), Situation::DeepDefence);
+        e.begin_restart(RestartKind::GoalKick, 1, Vec2::new(99.5, 34.0));
+        assert_eq!(e.situation_for(0, false), Situation::RivalGoalKick);
+        assert_eq!(e.situation_for(1, false), Situation::OwnGoalKick);
+    }
+
+    #[test]
+    fn own_goal_kick_opens_the_build_out() {
+        let mut e = engine(CompetitionRules::standard(), 1301);
+        e.set_human_team(Some(0));
+        e.begin_restart(RestartKind::GoalKick, 0, Vec2::new(5.5, 34.0));
+        let metrics = positioning::team_line_metrics(&e.teams[0]);
+        assert!(
+            metrics.defensive_line < metrics.midfield_line,
+            "la defensa sale detrás de los medios: {metrics:?}"
+        );
+        assert!(
+            metrics.midfield_line < metrics.attacking_line,
+            "los delanteros esperan más adelante: {metrics:?}"
+        );
+        assert!(
+            metrics.team_width > 30.0,
+            "la salida se abre a lo ancho: {metrics:?}"
+        );
+        let gk = e.teams[0].goalkeeper_index().expect("hay arquero");
+        let options = positioning::pass_options(&e.teams[0], &e.teams[1], gk, 45.0);
+        assert!(
+            options >= 4,
+            "el arquero debe tener opciones de pase claras, tiene {options}"
+        );
+    }
+
+    #[test]
+    fn rival_goal_kick_presses_high_and_stays_out_of_the_box() {
+        let mut e = engine(CompetitionRules::standard(), 1302);
+        e.set_human_team(Some(1));
+        e.begin_restart(RestartKind::GoalKick, 1, Vec2::new(99.5, 34.0));
+        let side = geometry::defending_goal(e.teams[1].attacking_dir);
+        for p in e.teams[0]
+            .players
+            .iter()
+            .filter(|p| p.on_pitch && !p.sent_off)
+        {
+            assert!(
+                !geometry::in_penalty_area(p.pos, side),
+                "Ley 16: el rival espera afuera del área ({:?})",
+                p.pos
+            );
+        }
+        let metrics = positioning::team_line_metrics(&e.teams[0]);
+        assert!(
+            metrics.attacking_line > 25.0,
+            "la presión sube sobre la salida: {metrics:?}"
+        );
+        assert!(
+            metrics.defence_to_midfield < 20.0 && metrics.midfield_to_attack < 20.0,
+            "el bloque que presiona queda junto: {metrics:?}"
+        );
+    }
+
+    #[test]
+    fn free_kick_defence_covers_the_box_attackers() {
+        let mut e = engine(CompetitionRules::standard(), 1303);
+        e.set_human_team(Some(0));
+        e.begin_restart(RestartKind::FreeKick, 0, Vec2::new(80.0, 34.0));
+        let side = geometry::attacking_goal(e.teams[0].attacking_dir);
+        let targets: Vec<Vec2> = e.teams[0]
+            .players
+            .iter()
+            .filter(|p| p.on_pitch && !p.sent_off && !p.is_goalkeeper())
+            .filter(|p| geometry::in_penalty_area(p.target, side))
+            .map(|p| p.target)
+            .collect();
+        assert!(!targets.is_empty(), "el tiro libre puebla el área");
+        for target in targets {
+            let nearest = e.teams[1]
+                .players
+                .iter()
+                .filter(|p| p.on_pitch && !p.sent_off)
+                .map(|p| p.pos.distance(target))
+                .fold(f32::MAX, f32::min);
+            assert!(
+                nearest < 4.0,
+                "el atacante en {target:?} queda marcado a {nearest} m"
+            );
+        }
+    }
+
+    #[test]
+    fn counter_attack_stretches_the_block_forward() {
+        let mut e = engine(CompetitionRules::standard(), 1304);
+        e.set_human_team(Some(0));
+        e.phase = MatchPhase::Playing;
+        // La contra se juega lejos del círculo central, donde el contexto pesa.
+        e.ball.pos = Vec2::new(75.0, 34.0);
+        let attacker = e.teams[0]
+            .on_pitch_indices()
+            .into_iter()
+            .find(|i| e.teams[0].players[*i].position.line() == PositionLine::Attack)
+            .expect("hay delantero");
+        let defender = e.teams[0]
+            .on_pitch_indices()
+            .into_iter()
+            .find(|i| e.teams[0].players[*i].position.is_defender())
+            .expect("hay defensor");
+        let organised = {
+            let p = &e.teams[0].players[attacker];
+            e.tactical_base(0, p, true)
+        };
+        let organised_defender = {
+            let p = &e.teams[0].players[defender];
+            e.tactical_base(0, p, true)
+        };
+        e.transition[0] = 2.0;
+        let counter = {
+            let p = &e.teams[0].players[attacker];
+            e.tactical_base(0, p, true)
+        };
+        let counter_defender = {
+            let p = &e.teams[0].players[defender];
+            e.tactical_base(0, p, true)
+        };
+        assert!(
+            counter.x > organised.x + 2.0,
+            "la contra lanza al delantero: {counter:?} vs {organised:?}"
+        );
+        assert!(
+            counter_defender.x < organised_defender.x,
+            "la defensa no sube en la contra: {counter_defender:?} vs {organised_defender:?}"
+        );
+    }
+
+    #[test]
+    fn deep_defence_drops_and_compacts_the_block() {
+        let mut e = engine(CompetitionRules::standard(), 1305);
+        e.set_human_team(Some(0));
+        e.phase = MatchPhase::Playing;
+        let player = e.teams[0].on_pitch_indices()[1];
+        e.ball.pos = geometry::CENTER;
+        let normal = {
+            let p = &e.teams[0].players[player];
+            e.tactical_base(0, p, false)
+        };
+        e.ball.pos = Vec2::new(10.0, 34.0);
+        let deep = {
+            let p = &e.teams[0].players[player];
+            e.tactical_base(0, p, false)
+        };
+        assert!(
+            deep.x < normal.x - 1.0,
+            "con el balón cerca del arco propio el bloque se repliega: {deep:?} vs {normal:?}"
+        );
+        assert!(
+            (deep.y - e.ball.pos.y).abs() <= (normal.y - e.ball.pos.y).abs() + 1.0,
+            "y se cierra hacia el balón: {deep:?} vs {normal:?}"
+        );
+    }
+
+    #[test]
+    fn wide_ball_pulls_the_block_to_that_side() {
+        let mut e = engine(CompetitionRules::standard(), 1306);
+        e.set_human_team(Some(0));
+        e.phase = MatchPhase::Playing;
+        let player = e.teams[0].on_pitch_indices()[1];
+        e.ball.pos = geometry::CENTER;
+        let centered = {
+            let p = &e.teams[0].players[player];
+            e.tactical_base(0, p, false)
+        };
+        let wide_ball = Vec2::new(geometry::CENTER.x, 6.0);
+        e.ball.pos = wide_ball;
+        let pulled = {
+            let p = &e.teams[0].players[player];
+            e.tactical_base(0, p, false)
+        };
+        assert!(
+            pulled.distance(wide_ball) < centered.distance(wide_ball),
+            "el bloque se corre al lado del balón: {pulled:?} vs {centered:?}"
+        );
     }
 }
