@@ -10,7 +10,7 @@ En hora de Argentina (UTC-3) eso es **miércoles 16 de diciembre, 04:59**.
 - [x] README con la sección "Cómo se construyó" (uso de Savant).
 - [x] Demo y capturas en `docs/media/`.
 - [x] Sin material propietario en el repo (ver `docs/DATOS_REALES.md`).
-- [ ] Post en X.
+- [x] Post en X: https://x.com/pired314/status/2132921557769208013
 - [ ] Formulario de entrada.
 
 ## Post listo para pegar (inglés, corto)
@@ -61,7 +61,7 @@ Rustball is a complete offline football game written in Rust: own match engine (
 - Nombre del proyecto: `Rustball`.
 - Descripción corta (la de arriba).
 - Link del repo público: `https://github.com/par4987/rustball`
-- Link del post de X: (se completa después de publicarlo)
+- Link del post de X: https://x.com/pired314/status/2132921557769208013
 - Confirmar 18+ y aceptar las Official Rules.
 
 ## Antes de publicar
