@@ -64,6 +64,58 @@ Rustball is a complete offline football game written in Rust: own match engine (
 - Link del post de X: https://x.com/pired314/status/2132921557769208013
 - Confirmar 18+ y aceptar las Official Rules.
 
+## Hilo de evolución en X (respuestas al post inicial)
+
+Los clips van en `docs/media/social/` (GIF generados con Pillow desde las capturas del juego).
+
+### 1. Apertura del hilo
+
+```
+Since the launch post we kept shipping. A thread of what changed in Rustball 🧵
+
+#BuiltWithSavant #contest
+```
+
+### 2. Reglas
+
+```
+The rulebook is now real: offside, handball, back-pass to the keeper, throw-ins with the hands, cards that stop the play, penalty retakes under Law 14.
+
+Repo: github.com/par4987/rustball
+```
+
+Adjuntar `evolution_1.gif` (partido) o la captura `restart_offside.png`.
+
+### 3. Estrategia
+
+```
+Tactics: 3 formation contexts (kickoff / with the ball / without it), per-player duties, set-piece roles, and a rival AI coach that reacts to the score.
+
+#BuiltWithSavant
+```
+
+Adjuntar `tactics_plan.png` o `tactics_plan_roles.png`.
+
+### 4. Balón y arqueros
+
+```
+The ball really flies now: chips over the keeper, crosses, headers, gravity and spin. Keepers dive, claim crosses and release the ball quickly.
+
+#BuiltWithSavant
+```
+
+Adjuntar un GIF de tanda/atajadas (`docs/media/social/`).
+
+### 5. Presentación y audio
+
+```
+Every mode now uses the same 3D players: faces, hair, hands, kit patterns, 13 camera modes, HUD widgets ... and Argentine Spanish TTS commentary with crowd chants.
+
+Repo: github.com/par4987/rustball
+```
+
+Adjuntar `menu_main.png` o `intro.png`.
+
 ## Antes de publicar
 
 1. Confirmar que el árbol de trabajo quedó commiteado y pusheado.
