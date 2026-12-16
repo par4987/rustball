@@ -60,10 +60,6 @@ const GOAL_FRAME_RADIUS: f32 = 0.06;
 /// Altura a la que el arquero lleva la pelota cuando la tiene en las manos:
 /// delante del pecho, a la altura de los guantes (no arrastrada con los pies).
 const KEEPER_HOLD_HEIGHT: f32 = 1.05;
-/// Segundos que el arquero IA puede retener la pelota antes de sacar: una
-/// atajada se ve como atajada (balón en las manos un instante) y no como un
-/// rebote inmediato.
-const KEEPER_HOLD_AI_SECONDS: f32 = 1.4;
 /// Retención máxima del arquero con las manos (Ley 12.2, desde 2025): si
 /// supera los 8 s, el rival saca de esquina. Es un límite, no una obligación
 /// de sacar rápido: el humano puede demorar hasta ahí y la IA juega antes.
@@ -581,6 +577,10 @@ struct FoulContext {
     in_box: bool,
     /// Negó una ocasión manifiesta de gol (DOGSO).
     dogso: bool,
+    /// Detuvo un ataque prometedor (SPA, Ley 12.3).
+    spa: bool,
+    /// Entrada con fuerza excesiva: juego brusco grave (Ley 12.3).
+    excessive_force: bool,
     /// Protestó la decisión (disidencia).
     dissent: bool,
 }
@@ -694,6 +694,17 @@ struct OffsidePending {
     at: f32,
     /// Jugadores de ese equipo en posición adelantada en ese instante.
     players: Vec<usize>,
+}
+
+/// Clasificación del último toque en una jugada de offside (Ley 11).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OffsideTouchKind {
+    /// Juego deliberado del rival (control, quite limpio): habilita al atacante.
+    DeliberatePlay,
+    /// Atajada deliberada del arquero: no habilita.
+    DeliberateSave,
+    /// Rebote o desvío sin control: no habilita.
+    Rebound,
 }
 
 /// Centro en vuelo: mientras el balón va al área, los atacantes atacan el
@@ -842,6 +853,9 @@ pub struct MatchEngine {
     /// propia directo (Leyes 8 y 13-17). Se limpia cuando otro jugador toca el
     /// balón.
     restart_origin: Option<(RestartKind, PlayerRef)>,
+    /// Veces que el reinicio en curso se repitió por invasión o mala ejecución
+    /// (Leyes 13-17). Evita un bucle infinito de retomas.
+    restart_retakes: u8,
 }
 
 impl MatchEngine {
@@ -944,6 +958,7 @@ impl MatchEngine {
             keeper_holding_hands: [false; 2],
             hand_touch: None,
             restart_origin: None,
+            restart_retakes: 0,
         };
         engine.rng = Rng::new(engine.config.seed);
         engine.begin_restart(RestartKind::Kickoff, 0, geometry::CENTER);
@@ -1079,6 +1094,17 @@ impl MatchEngine {
         instructions.width = tactics.width;
         instructions.tempo = tactics.tempo;
         instructions.offside_trap = tactics.offside_trap;
+        // Ventaja en curso: el equipo agredido sigue la jugada con más gente
+        // en vez de replegarse (Ley 5: la ventaja se concede para que el
+        // agredido ataque, no para que frene).
+        if self
+            .advantage
+            .as_ref()
+            .map(|advantage| advantage.team == team)
+            .unwrap_or(false)
+        {
+            instructions.attack_support = (instructions.attack_support + 1).min(3);
+        }
         instructions
     }
 
@@ -2267,6 +2293,7 @@ impl MatchEngine {
         self.indirect_untouched = false;
         self.restart_taker = None;
         self.restart_origin = None;
+        self.restart_retakes = 0;
         self.restart_kind = kind;
         self.restart_team = team.min(1);
         self.restart_spot = spot;
@@ -3016,6 +3043,12 @@ impl MatchEngine {
             }
             RestartKind::Kickoff => {
                 let team = self.restart_team;
+                // Ley 8: el rival debe estar fuera del círculo central. Si
+                // invade, el saque se repite.
+                if self.restart_retakes < 2 && self.kickoff_invaded(team) {
+                    self.retake_restart(RestartKind::Kickoff, team, false);
+                    return;
+                }
                 if let Some(i) = self.pick_player(team, |p| !p.is_goalkeeper()) {
                     self.give_ball_to(team, i);
                     // El que saca es el ejecutor del reinicio: su gol en propia
@@ -3063,7 +3096,7 @@ impl MatchEngine {
                         aim = (mate - spot).normalized_or(aim);
                     }
                 }
-                self.take_set_piece(
+                let taken = self.take_set_piece(
                     kind,
                     team,
                     i,
@@ -3071,7 +3104,9 @@ impl MatchEngine {
                     0.6,
                     kind == RestartKind::GoalKick || kind == RestartKind::ThrowIn,
                 );
-                self.phase = MatchPhase::Playing;
+                if taken {
+                    self.phase = MatchPhase::Playing;
+                }
             }
         }
     }
@@ -3254,9 +3289,11 @@ impl MatchEngine {
                 piece.power = power;
             }
             if input.shoot || input.pass {
-                self.take_set_piece(kind, team, taker, aim, power, input.pass);
+                let taken = self.take_set_piece(kind, team, taker, aim, power, input.pass);
                 self.set_piece = None;
-                self.phase = MatchPhase::Playing;
+                if taken {
+                    self.phase = MatchPhase::Playing;
+                }
             }
         } else if kind == RestartKind::Penalty {
             // El humano defiende el penal: elige el palo de la estirada.
@@ -3428,6 +3465,43 @@ impl MatchEngine {
             p.target = spot;
             p.sprint = true;
         }
+        // Ley 13: el atacante deja al menos 1 m desde la barrera.
+        self.keep_attackers_off_wall(attacking, 1.0);
+    }
+
+    /// Corre a los atacantes que quedaron a menos de `min` metros de un defensor
+    /// de la barrera (Ley 13): el que se pega a la barrera estorba el saque y
+    /// comete infracción.
+    fn keep_attackers_off_wall(&mut self, attacking: usize, min: f32) {
+        let ball = self.ball.pos;
+        let wall: Vec<Vec2> = self.teams[1 - attacking]
+            .players
+            .iter()
+            .filter(|p| {
+                p.on_pitch
+                    && !p.sent_off
+                    && p.pos.distance(ball) < geometry::CENTER_CIRCLE_RADIUS + 1.5
+            })
+            .map(|p| p.pos)
+            .collect();
+        if wall.is_empty() {
+            return;
+        }
+        for p in self.teams[attacking].players.iter_mut() {
+            if !p.on_pitch || p.sent_off {
+                continue;
+            }
+            for w in &wall {
+                let delta = p.pos - *w;
+                if delta.length() < min {
+                    let away = delta
+                        .normalized_or((geometry::CENTER - *w).normalized_or(Vec2::X));
+                    p.pos = geometry::clamp_to_pitch(*w + away * (min + 0.15));
+                    p.target = p.pos;
+                    p.vel = Vec2::ZERO;
+                }
+            }
+        }
     }
 
     /// Coberturas del tiro libre rival: además de la barrera, los defensores
@@ -3537,6 +3611,115 @@ impl MatchEngine {
             .map(|(index, _)| index)
     }
 
+    /// Rival más cercano al balón dentro de `limit`, salvo el arquero parado en
+    /// su propia línea de gol entre los postes (la Ley se lo permite).
+    fn encroaching_rival(&self, team: usize, limit: f32) -> Option<usize> {
+        let spot = self.ball.pos;
+        let defending = 1 - team;
+        let (mouth_min, mouth_max) = geometry::goal_mouth_y();
+        let own_goal = geometry::goal_center(self.defending_goal_side(defending));
+        let mut best: Option<(usize, f32)> = None;
+        for (i, p) in self.teams[defending].players.iter().enumerate() {
+            if !p.on_pitch || p.sent_off {
+                continue;
+            }
+            // El arquero sobre su línea, entre los postes, no invade.
+            let on_line = (p.pos.x - own_goal.x).abs() < 0.4
+                && p.pos.y > mouth_min - 0.5
+                && p.pos.y < mouth_max + 0.5;
+            if on_line {
+                continue;
+            }
+            let distance = p.pos.distance(spot);
+            if distance < limit && best.map(|(_, d)| distance < d).unwrap_or(true) {
+                best = Some((i, distance));
+            }
+        }
+        best.map(|(i, _)| i)
+    }
+
+    /// Rearma el reinicio conservando la cuenta de retomas (para no colgar el
+    /// partido si nadie respeta la distancia).
+    fn retake_restart(&mut self, kind: RestartKind, team: usize, indirect: bool) {
+        let retakes = self.restart_retakes + 1;
+        let spot = self.ball.pos;
+        if kind == RestartKind::FreeKick {
+            self.begin_free_kick(team, spot, indirect);
+        } else {
+            self.begin_restart(kind, team, spot);
+        }
+        self.restart_retakes = retakes;
+    }
+
+    /// Procedimiento previo a un saque (Leyes 13-17): invasión del rival,
+    /// foul throw o demora. Devuelve true si el saque no debe ejecutarse porque
+    /// la jugada se rearmó o se sancionó.
+    ///
+    /// En el tiro libre se puede jugar rápido aunque el rival no se repliegue
+    /// (Ley 13): ahí sólo se amonesta si está encima del balón. En córner y
+    /// saque de arco la invasión se retoma.
+    fn restart_procedure(&mut self, kind: RestartKind, team: usize, taker: usize) -> bool {
+        if self.restart_retakes >= 2 {
+            return false;
+        }
+        match kind {
+            RestartKind::ThrowIn => {
+                // Foul throw: los pies del ejecutor van en la línea o afuera
+                // del campo (Ley 15). Si están adentro, lateral para el rival.
+                let taker_pos = self.teams[team].players[taker].pos;
+                if taker_pos.y > 0.25 && taker_pos.y < geometry::PITCH_WIDTH - 0.25 {
+                    self.retake_restart(RestartKind::ThrowIn, 1 - team, false);
+                    return true;
+                }
+                // Rival a menos de 2 m: demora el reinicio (amarilla, Ley 12).
+                if let Some(rival) = self.encroaching_rival(team, 2.0) {
+                    self.show_card(1 - team, rival, CardDecision::Yellow, CardReason::Foul);
+                    self.retake_restart(RestartKind::ThrowIn, team, false);
+                    return true;
+                }
+            }
+            RestartKind::Corner => {
+                // Ley 17: si el rival invade los 9.15 m, el córner se repite.
+                if self
+                    .encroaching_rival(team, geometry::CENTER_CIRCLE_RADIUS - 0.2)
+                    .is_some()
+                {
+                    self.retake_restart(RestartKind::Corner, team, false);
+                    return true;
+                }
+            }
+            RestartKind::GoalKick => {
+                // Ley 16: el rival debe estar fuera del área hasta el saque.
+                let side = self.defending_goal_side(team);
+                let invaded = self.teams[1 - team].players.iter().any(|p| {
+                    p.on_pitch && !p.sent_off && geometry::in_penalty_area(p.pos, side)
+                });
+                if invaded {
+                    self.retake_restart(RestartKind::GoalKick, team, false);
+                    return true;
+                }
+            }
+            RestartKind::FreeKick => {
+                // Tiro libre rápido: se deja jugar, pero el rival que se para
+                // encima del balón demora el reinicio (amarilla, Ley 12).
+                if let Some(rival) = self.encroaching_rival(team, 2.0) {
+                    self.show_card(1 - team, rival, CardDecision::Yellow, CardReason::Foul);
+                }
+            }
+            _ => {}
+        }
+        false
+    }
+
+    /// ¿Un rival está dentro del círculo central en el saque inicial? (Ley 8)
+    fn kickoff_invaded(&self, team: usize) -> bool {
+        self.teams[1 - team].players.iter().any(|p| {
+            p.on_pitch
+                && !p.sent_off
+                && p.pos.distance(geometry::CENTER) < geometry::CENTER_CIRCLE_RADIUS - 0.3
+        })
+    }
+
     fn take_set_piece(
         &mut self,
         kind: RestartKind,
@@ -3545,7 +3728,13 @@ impl MatchEngine {
         aim: Vec2,
         power: f32,
         is_pass: bool,
-    ) {
+    ) -> bool {
+        // Reglas de procedimiento del saque: si se rearma, no se ejecuta.
+        if !matches!(kind, RestartKind::Penalty | RestartKind::Kickoff)
+            && self.restart_procedure(kind, team, taker)
+        {
+            return false;
+        }
         // Saque de arco, lateral y córner: no hay offside directo del reinicio.
         self.offside_exempt_kick = matches!(
             kind,
@@ -3714,6 +3903,7 @@ impl MatchEngine {
         self.restart_origin = Some((kind, owner));
         // La exención vale sólo para el toque del reinicio.
         self.offside_exempt_kick = false;
+        true
     }
 
     fn auto_take_set_piece(&mut self) {
@@ -3746,9 +3936,11 @@ impl MatchEngine {
                 0.6,
             )
         };
-        self.take_set_piece(kind, team, taker, aim, power, false);
+        let taken = self.take_set_piece(kind, team, taker, aim, power, false);
         self.set_piece = None;
-        self.phase = MatchPhase::Playing;
+        if taken {
+            self.phase = MatchPhase::Playing;
+        }
     }
 
     fn give_ball_to(&mut self, team: usize, player: usize) {
@@ -5113,6 +5305,7 @@ impl MatchEngine {
         // balón" que el humano también tiene). Salir con la pelota en la mano
         // sería mano; el humano conserva la decisión, la IA no comete la falta.
         if !human_controlled && self.keeper_should_release(owner.team, owner.player) {
+            self.add_stoppage(self.keeper_hold[owner.team].min(KEEPER_HOLD_LIMIT_SECONDS));
             self.keeper_roll(owner.team, owner.player, Vec2::ZERO, 0.5);
             return;
         }
@@ -5128,15 +5321,23 @@ impl MatchEngine {
         // revisa antes del saque de la IA: el límite legal manda.
         if self.keeper_hold[owner.team] > KEEPER_HOLD_LIMIT_SECONDS {
             self.keeper_excess_hold(owner.team);
-        } else if !human_controlled && self.keeper_hold[owner.team] >= KEEPER_HOLD_AI_SECONDS {
-            // La IA no espera al límite: juega rápido (el límite es un tope).
-            self.keeper_distribute(owner.team, owner.player);
+        } else if !human_controlled {
+            // La IA decide cuánto esperar según la presión rival: sin nadie
+            // encima conserva la pelota; con presión alta la saca ya. El
+            // límite de 8 s sigue siendo el tope legal (Ley 12.2).
+            let nearest = self.nearest_opponent_distance(owner.team, keeper_pos);
+            if self.keeper_hold[owner.team] >= crate::rules::keeper_hold_target(nearest) {
+                // La pelota en las manos también es tiempo perdido (Ley 7).
+                self.add_stoppage(self.keeper_hold[owner.team].min(KEEPER_HOLD_LIMIT_SECONDS));
+                self.keeper_distribute(owner.team, owner.player);
+            }
         }
     }
 
     /// Retención excesiva del arquero: el rival saca de esquina (Ley 12.2,
     /// texto aprobado por la IFAB en 2025).
     fn keeper_excess_hold(&mut self, team: usize) {
+        self.add_stoppage(KEEPER_HOLD_LIMIT_SECONDS);
         self.keeper_hold[team] = 0.0;
         self.keeper_holding_hands[team] = false;
         self.event(MatchEventKind::Corner {
@@ -6572,12 +6773,24 @@ impl MatchEngine {
                 (tackler_pos - vp).dot((goal - vp).normalized_or(Vec2::X)) < -0.2
             })
             .unwrap_or(false);
+        let sliding = self.teams[team].players[player].slide_timer > 0.0;
+        let tackler_speed = self.teams[team].players[player].vel.length();
+        // Ataque prometedor (SPA): la falta corta una jugada con espacio hacia
+        // el arco, sin llegar a ser una ocasión manifiesta de gol (DOGSO).
+        let promising = self.promising_attack_context(team);
         let context = FoulContext {
-            sliding: self.teams[team].players[player].slide_timer > 0.0,
+            sliding,
             from_behind,
             committed: true,
             in_box,
-            dogso: self.dogso_victim(team),
+            dogso: promising.dogso,
+            spa: promising.is_spa(),
+            excessive_force: crate::rules::tackle_is_excessive_force(
+                sliding,
+                from_behind,
+                true,
+                tackler_speed,
+            ),
             dissent: false,
         };
         let roll = self.rng.next_f32();
@@ -6648,6 +6861,11 @@ impl MatchEngine {
 
     /// Decide la tarjeta de una falta según la Ley 12.
     fn card_for(ctx: FoulContext, roll: f32) -> CardDecision {
+        if ctx.excessive_force {
+            // Juego brusco grave: fuerza excesiva, roja directa también en el
+            // área (el intento genuino de jugar el balón no exime).
+            return CardDecision::Red;
+        }
         if ctx.dogso {
             // Ocasión manifiesta de gol: roja; dentro del área y con intento
             // genuino de jugar el balón, amarilla. Una toma, empujón o entrada
@@ -6660,6 +6878,10 @@ impl MatchEngine {
             };
         }
         if ctx.dissent {
+            return CardDecision::Yellow;
+        }
+        if ctx.spa {
+            // Cortar un ataque prometedor con falta: amarilla (Ley 12.3).
             return CardDecision::Yellow;
         }
         if ctx.sliding && ctx.from_behind {
@@ -6689,10 +6911,14 @@ impl MatchEngine {
         decision: CardDecision,
         dissent: bool,
     ) -> CardReason {
-        if ctx.dogso {
+        if ctx.excessive_force {
+            CardReason::SeriousFoulPlay
+        } else if ctx.dogso {
             CardReason::Dogso
         } else if decision == CardDecision::Red {
             CardReason::SeriousFoulPlay
+        } else if decision == CardDecision::Yellow && ctx.spa {
+            CardReason::Spa
         } else if decision == CardDecision::Yellow {
             CardReason::Foul
         } else if dissent {
@@ -6700,6 +6926,52 @@ impl MatchEngine {
             CardReason::Dissent
         } else {
             CardReason::Foul
+        }
+    }
+
+    /// Ataque prometedor en el instante de la falta (SPA, Ley 12.3).
+    ///
+    /// Mira al agredido: llevaba el balón, encara el arco rival, cuánto espacio
+    /// tiene por delante y cuántos defensores le quedan entre él y el arco.
+    fn promising_attack_context(&self, fouling_team: usize) -> crate::rules::PromisingAttack {
+        let Some(victim) = self.ball.owner.filter(|o| o.team != fouling_team) else {
+            return crate::rules::PromisingAttack::default();
+        };
+        let p = &self.teams[victim.team].players[victim.player];
+        if !p.on_pitch || p.sent_off {
+            return crate::rules::PromisingAttack::default();
+        }
+        let goal = geometry::goal_center(self.defending_goal_side(fouling_team));
+        let aim = (goal - p.pos).normalized_or(Vec2::X);
+        let heading = if p.vel.length() > 0.3 { p.vel } else { p.facing };
+        let toward_goal = heading.normalized_or(aim).dot(aim) > 0.20;
+        let mut defenders_ahead = 0usize;
+        let mut space_ahead = f32::MAX;
+        for rival in self.teams[fouling_team].players.iter() {
+            if !rival.on_pitch || rival.sent_off || rival.is_goalkeeper() {
+                continue;
+            }
+            let rel = rival.pos - p.pos;
+            let ahead = rel.dot(aim);
+            let lateral = (rel - aim * ahead).length();
+            if ahead > 0.0 && lateral < 15.0 {
+                defenders_ahead += 1;
+                space_ahead = space_ahead.min(rel.length());
+            }
+        }
+        if !space_ahead.is_finite() {
+            space_ahead = 40.0;
+        }
+        crate::rules::PromisingAttack {
+            has_control: true,
+            toward_goal,
+            in_attacking_half: (p.pos.x - geometry::CENTER.x)
+                * self.teams[victim.team].attacking_dir
+                > 0.0,
+            space_ahead,
+            defenders_ahead,
+            carrier_speed: p.vel.length(),
+            dogso: self.dogso_victim(fouling_team),
         }
     }
 
@@ -6867,6 +7139,34 @@ impl MatchEngine {
         // La expulsión puede dejar dos arqueros (si el arco ya estaba cubierto)
         // o ninguno: se normaliza a exactamente uno.
         self.teams[team].normalize_goalkeepers();
+        // Ley 3: con menos de 7 jugadores en cancha no se puede seguir.
+        if self.should_abandon_match() {
+            self.abandon_match();
+        }
+    }
+
+    /// Jugadores en cancha (ni expulsados ni fuera) de un equipo.
+    pub fn active_players(&self, team: usize) -> usize {
+        self.teams[team.min(1)]
+            .players
+            .iter()
+            .filter(|p| p.on_pitch && !p.sent_off)
+            .count()
+    }
+
+    /// Ley 3: un equipo con menos de 7 jugadores obliga a abandonar el partido.
+    /// La tanda de penales no se abandona por cantidad (Ley 10).
+    fn should_abandon_match(&self) -> bool {
+        if self.finished || matches!(self.phase, MatchPhase::Shootout) {
+            return false;
+        }
+        (0..2).any(|t| self.active_players(t) < 7)
+    }
+
+    /// Cierra el partido por abandono: queda el marcador que había.
+    fn abandon_match(&mut self) {
+        self.add_stoppage(30.0);
+        self.finish_match();
     }
 
     // ---------------------------------------------------------------------
@@ -7571,10 +7871,13 @@ impl MatchEngine {
                             self.rng.range_f32(-4.0, 4.0),
                         );
                     self.ball.last_touch = Some(PlayerRef { team: t, player: i });
-                    // Un toque (aunque sea defectuoso) resuelve la jugada de
-                    // offside: el rival habilita con su error, el adelantado se
-                    // cobra si tocó el balón.
-                    self.resolve_offside_touch(PlayerRef { team: t, player: i });
+                    // Un toque defectuoso es un rebote, no un juego deliberado:
+                    // no habilita al adelantado (Ley 11). El adelantado sí se
+                    // cobra si él mismo tocó el balón.
+                    self.resolve_offside_touch_kind(
+                        PlayerRef { team: t, player: i },
+                        OffsideTouchKind::Rebound,
+                    );
                     return;
                 }
             }
@@ -7634,10 +7937,12 @@ impl MatchEngine {
             return false;
         }
         let line = self.offside_line(team);
+        // Se compara la parte corporal más adelantada que cuenta (sin brazos).
+        let front = p.pos.x + dir * p.body_front();
         if dir > 0.0 {
-            p.pos.x > line + 0.2
+            front > line + 0.2
         } else {
-            p.pos.x < line - 0.2
+            front < line - 0.2
         }
     }
 
@@ -7649,7 +7954,8 @@ impl MatchEngine {
         if (p.pos.x - geometry::CENTER.x) * dir <= 0.0 {
             return 0.0;
         }
-        ((p.pos.x - self.offside_line(team)) * dir).max(0.0)
+        let front = p.pos.x + dir * p.body_front();
+        ((front - self.offside_line(team)) * dir).max(0.0)
     }
 
     /// Línea de offside (x) para el equipo que ataca en `dir`: la que marca el
@@ -7708,6 +8014,17 @@ impl MatchEngine {
     /// Un jugador controla el balón: cobra el offside si venía adelantado en la
     /// jugada. Devuelve true si se cobró (el juego ya se reinició).
     fn resolve_offside_touch(&mut self, toucher: PlayerRef) -> bool {
+        self.resolve_offside_touch_kind(toucher, OffsideTouchKind::DeliberatePlay)
+    }
+
+    /// Un toque del balón en una jugada de offside, con su clasificación
+    /// (Ley 11): el juego deliberado del rival habilita al atacante; la atajada
+    /// deliberada y el rebote o desvío sin control no.
+    fn resolve_offside_touch_kind(
+        &mut self,
+        toucher: PlayerRef,
+        kind: OffsideTouchKind,
+    ) -> bool {
         let Some(pending) = self.offside_pending.take() else {
             return false;
         };
@@ -7716,7 +8033,13 @@ impl MatchEngine {
             return false;
         }
         if toucher.team != pending.team {
-            // Un rival controló el balón: la jugada terminó.
+            if kind == OffsideTouchKind::DeliberatePlay {
+                // Un rival jugó el balón con control: la jugada terminó.
+                return false;
+            }
+            // Atajada o rebote: el balón sigue vivo y la posición adelantada
+            // se cobra si el atacante saca ventaja (Ley 11).
+            self.offside_pending = Some(pending);
             return false;
         }
         if pending.players.contains(&toucher.player) {
@@ -7847,7 +8170,9 @@ impl MatchEngine {
             .players
             .iter()
             .filter(|p| p.on_pitch && !p.sent_off)
-            .map(|p| p.pos.x)
+            // La línea la marca la parte corporal más adelantada que cuenta:
+            // cabeza, torso y piernas. Manos y brazos no habilitan (Ley 11).
+            .map(|p| p.pos.x + dir * p.body_front())
             .collect();
         if xs.is_empty() {
             return geometry::CENTER.x;
@@ -8085,6 +8410,17 @@ impl MatchEngine {
             self.teams[t].players[gk].facing = facing;
             // Atajada deliberada: NO habilita al atacante adelantado. Si el
             // rebote le queda al que estaba en offside, se cobra offside.
+            if self
+                .offside_pending
+                .as_ref()
+                .map(|pending| pending.team != t)
+                .unwrap_or(false)
+            {
+                self.resolve_offside_touch_kind(
+                    PlayerRef { team: t, player: gk },
+                    OffsideTouchKind::DeliberateSave,
+                );
+            }
             return;
         }
     }
@@ -9525,6 +9861,39 @@ mod tests {
         e.offside_deliberate_play();
         assert!(!e.resolve_offside_touch(PlayerRef { team: 0, player: 1 }));
         assert_eq!(e.stats.offsides[0], 0);
+    }
+
+    #[test]
+    fn a_rebound_or_a_save_does_not_enable_the_offside_attacker() {
+        // Ley 11: sólo el juego deliberado del rival habilita. Un desvío sin
+        // control (rebote) o una atajada deliberada mantienen viva la jugada.
+        let mut e = offside_scene(94);
+        e.teams[0].players[1].pos = Vec2::new(85.0, 34.0);
+        e.record_offside_snapshot(PlayerRef { team: 0, player: 0 });
+        assert!(e.offside_pending.is_some());
+        let defender = PlayerRef { team: 1, player: 1 };
+        assert!(!e.resolve_offside_touch_kind(defender, OffsideTouchKind::Rebound));
+        assert!(e.offside_pending.is_some(), "el rebote no habilita");
+        let keeper = PlayerRef { team: 1, player: 0 };
+        assert!(!e.resolve_offside_touch_kind(keeper, OffsideTouchKind::DeliberateSave));
+        assert!(e.offside_pending.is_some(), "la atajada no habilita");
+        // Control deliberado del defensor: sí habilita y termina la jugada.
+        assert!(!e.resolve_offside_touch_kind(defender, OffsideTouchKind::DeliberatePlay));
+        assert!(e.offside_pending.is_none());
+    }
+
+    #[test]
+    fn a_sliding_defender_extends_the_offside_line_with_his_body() {
+        // La línea se mide con la parte corporal que cuenta, no con el punto
+        // central: una barrida adelanta el cuerpo (sin brazos, Ley 11).
+        let mut e = offside_scene(95);
+        e.teams[0].players[1].pos = Vec2::new(80.4, 34.0);
+        assert!(e.is_offside_position(0, 1), "parado: el cuerpo está pasado");
+        e.teams[1].players[1].slide_timer = 0.4;
+        assert!(
+            !e.is_offside_position(0, 1),
+            "en barrida el defensor llega más adelante y habilita"
+        );
     }
 
     #[test]
@@ -12649,17 +13018,18 @@ mod tests {
         let keeper = PlayerRef { team: 0, player: gk };
         e.give_ball_to(0, gk);
         let mut held = 0;
-        for step in 0..180 {
+        for step in 0..600 {
             e.step(1.0 / 60.0);
             if e.ball.owner != Some(keeper) {
                 held = step;
                 break;
             }
         }
-        // Retiene la pelota un instante (no la suelta al instante) pero la
-        // saca antes de que el partido se estanque.
+        // Retiene la pelota un instante (no la suelta al toque) pero la saca
+        // antes del tope legal de 8 s (Ley 12.2): sin presión puede
+        // conservarla más que antes.
         assert!(held >= 60, "el arquero debía retener: soltó a los {held} pasos");
-        assert!(held < 120, "el arquero debía sacar: soltó a los {held} pasos");
+        assert!(held < 480, "el arquero debía sacar: soltó a los {held} pasos");
         assert!(
             e.stats.keeper_hold_time[0] > 0.8,
             "la métrica de retención lo registra: {}",
@@ -13685,6 +14055,31 @@ mod tests {
             ),
             CardDecision::Yellow
         );
+        // Fuerza excesiva: roja directa aunque sea dentro del área.
+        assert_eq!(
+            MatchEngine::card_for(
+                FoulContext {
+                    excessive_force: true,
+                    in_box: true,
+                    committed: true,
+                    ..base
+                },
+                0.9
+            ),
+            CardDecision::Red
+        );
+        // SPA: amarilla aunque la tirada de dados sea alta.
+        assert_eq!(
+            MatchEngine::card_for(
+                FoulContext {
+                    spa: true,
+                    committed: true,
+                    ..base
+                },
+                0.9
+            ),
+            CardDecision::Yellow
+        );
         // Entrada normal: mayoría sin tarjeta.
         assert_eq!(
             MatchEngine::card_for(
@@ -13696,6 +14091,62 @@ mod tests {
             ),
             CardDecision::None
         );
+    }
+
+    /// Escena de contraataque: el equipo 1 lleva el balón hacia el arco del 0,
+    /// con el equipo 0 reducido al que falta y al arquero.
+    fn counter_scene(seed: u64) -> MatchEngine {
+        let mut e = engine(CompetitionRules::standard(), seed);
+        e.phase = MatchPhase::Playing;
+        let dir = e.teams[1].attacking_dir;
+        let carrier = 0;
+        let fouler = 0;
+        for p in e.teams[0].players.iter_mut() {
+            p.on_pitch = false;
+        }
+        for p in e.teams[1].players.iter_mut() {
+            p.on_pitch = false;
+        }
+        e.teams[0].players[fouler].on_pitch = true;
+        e.teams[0].players[fouler].pos = geometry::CENTER + Vec2::new(-dir * 2.0, 0.0);
+        e.teams[0].players[fouler].vel = Vec2::new(dir * 4.0, 0.0);
+        e.teams[1].players[carrier].on_pitch = true;
+        e.teams[1].players[carrier].pos = geometry::CENTER + Vec2::new(dir * 12.0, 0.0);
+        e.teams[1].players[carrier].vel = Vec2::new(dir * 6.0, 0.0);
+        e.teams[1].players[carrier].facing = Vec2::new(dir, 0.0);
+        e.ball.pos = e.teams[1].players[carrier].pos;
+        e.ball.owner = Some(PlayerRef {
+            team: 1,
+            player: carrier,
+        });
+        e
+    }
+
+    #[test]
+    fn a_foul_on_a_counterattack_is_a_yellow_for_spa() {
+        let mut e = counter_scene(311);
+        let context = e.promising_attack_context(0);
+        assert!(context.is_spa(), "contra con espacio: {}", context.score());
+        e.commit_foul(0, 0);
+        let card = e.card_log.last().expect("debía haber tarjeta");
+        assert_eq!(card.card, CardKind::Yellow);
+        assert_eq!(card.reason, CardReason::Spa);
+    }
+
+    #[test]
+    fn a_rash_sliding_tackle_from_behind_is_a_red_card() {
+        let mut e = counter_scene(312);
+        let dir = e.teams[1].attacking_dir;
+        // El que barre llega desde atrás, a toda velocidad.
+        e.teams[0].players[0].pos = geometry::CENTER + Vec2::new(-dir * 1.0, 0.0);
+        e.teams[0].players[0].vel = Vec2::new(dir * 9.0, 0.0);
+        e.teams[0].players[0].slide_timer = 0.4;
+        e.teams[0].players[0].slide_dir = Vec2::new(dir, 0.0);
+        e.commit_foul(0, 0);
+        let card = e.card_log.last().expect("debía haber tarjeta");
+        assert_eq!(card.card, CardKind::Red);
+        assert_eq!(card.reason, CardReason::SeriousFoulPlay);
+        assert!(e.teams[0].players[0].sent_off);
     }
 
     #[test]
@@ -15788,5 +16239,288 @@ mod tests {
             pulled.distance(wide_ball) < centered.distance(wide_ball),
             "el bloque se corre al lado del balón: {pulled:?} vs {centered:?}"
         );
+    }
+
+    // -- Procedimiento de reinicios (Leyes 13-17) ---------------------------
+
+    #[test]
+    fn a_rival_invading_the_corner_retakes_it() {
+        let mut e = engine(CompetitionRules::standard(), 401);
+        e.phase = MatchPhase::Playing;
+        let corner = Vec2::new(geometry::PITCH_LENGTH, 0.0);
+        e.begin_restart(RestartKind::Corner, 0, corner);
+        assert!(
+            e.encroaching_rival(0, geometry::CENTER_CIRCLE_RADIUS - 0.2)
+                .is_none(),
+            "el acomodo normal del córner respeta los 9.15 m"
+        );
+        e.teams[1].players[0].pos = corner + Vec2::new(-5.0, 5.0);
+        let taken = e.take_set_piece(
+            RestartKind::Corner,
+            0,
+            0,
+            Vec2::new(-1.0, 0.5),
+            0.6,
+            false,
+        );
+        assert!(!taken, "con invasión no se ejecuta el córner");
+        assert_eq!(e.restart_kind, RestartKind::Corner);
+        assert_eq!(e.restart_team, 0);
+        assert_eq!(e.restart_retakes, 1);
+    }
+
+    #[test]
+    fn a_rival_inside_the_box_retakes_the_goal_kick() {
+        let mut e = engine(CompetitionRules::standard(), 402);
+        e.phase = MatchPhase::Playing;
+        e.begin_restart(RestartKind::GoalKick, 0, Vec2::new(5.5, 34.0));
+        assert!(
+            !geometry::in_penalty_area(
+                e.teams[1].players[5].pos,
+                e.defending_goal_side(0)
+            ),
+            "el rival espera afuera del área"
+        );
+        e.teams[1].players[5].pos = Vec2::new(12.0, 34.0);
+        let keeper = e.teams[0].goalkeeper_index().unwrap();
+        let taken = e.take_set_piece(
+            RestartKind::GoalKick,
+            0,
+            keeper,
+            Vec2::new(1.0, 0.0),
+            0.6,
+            true,
+        );
+        assert!(!taken);
+        assert_eq!(e.restart_kind, RestartKind::GoalKick);
+        assert_eq!(e.restart_retakes, 1);
+    }
+
+    #[test]
+    fn a_foul_throw_gives_the_throw_in_to_the_rival() {
+        let mut e = engine(CompetitionRules::standard(), 403);
+        e.phase = MatchPhase::Playing;
+        e.begin_restart(RestartKind::ThrowIn, 0, Vec2::new(52.0, 0.0));
+        // El ejecutor mete los pies en el campo: foul throw (Ley 15).
+        e.teams[0].players[0].pos = Vec2::new(52.0, 1.0);
+        let taken =
+            e.take_set_piece(RestartKind::ThrowIn, 0, 0, Vec2::new(0.0, 1.0), 0.6, false);
+        assert!(!taken);
+        assert_eq!(e.restart_kind, RestartKind::ThrowIn);
+        assert_eq!(e.restart_team, 1, "el lateral pasa al rival");
+    }
+
+    #[test]
+    fn a_rival_too_close_to_a_throw_in_is_cautioned_and_the_throw_repeats() {
+        let mut e = engine(CompetitionRules::standard(), 404);
+        e.phase = MatchPhase::Playing;
+        e.begin_restart(RestartKind::ThrowIn, 0, Vec2::new(52.0, 0.0));
+        e.teams[0].players[0].pos = Vec2::new(52.0, 0.0);
+        e.teams[1].players[3].pos = Vec2::new(52.0, 1.0);
+        let cards = e.card_log.len();
+        let taken =
+            e.take_set_piece(RestartKind::ThrowIn, 0, 0, Vec2::new(0.0, 1.0), 0.6, false);
+        assert!(!taken);
+        assert_eq!(e.restart_kind, RestartKind::ThrowIn);
+        assert_eq!(e.restart_team, 0);
+        assert_eq!(e.card_log.len(), cards + 1);
+        assert_eq!(e.card_log.last().unwrap().card, CardKind::Yellow);
+    }
+
+    #[test]
+    fn a_quick_free_kick_is_allowed_when_a_rival_is_close() {
+        let mut e = engine(CompetitionRules::standard(), 405);
+        e.phase = MatchPhase::Playing;
+        e.begin_restart(RestartKind::FreeKick, 0, Vec2::new(60.0, 34.0));
+        e.teams[1].players[2].pos = Vec2::new(61.5, 34.0);
+        let taken = e.take_set_piece(
+            RestartKind::FreeKick,
+            0,
+            0,
+            Vec2::new(1.0, 0.0),
+            0.6,
+            false,
+        );
+        assert!(taken, "el tiro libre se puede jugar rápido (Ley 13)");
+        assert!(e.ball.velocity.length() > 0.0, "el balón se puso en juego");
+        // El rival que se paró encima del balón demora el reinicio: amarilla.
+        assert_eq!(e.card_log.last().unwrap().card, CardKind::Yellow);
+    }
+
+    #[test]
+    fn attackers_stay_a_metre_away_from_the_wall() {
+        let mut e = engine(CompetitionRules::standard(), 406);
+        e.phase = MatchPhase::Playing;
+        e.begin_restart(RestartKind::FreeKick, 0, Vec2::new(70.0, 34.0));
+        let wall_def = e.teams[1]
+            .players
+            .iter()
+            .position(|p| p.on_pitch && p.pos.distance(e.ball.pos) < 10.5)
+            .expect("debía formarse barrera");
+        let attacker = e.teams[0]
+            .players
+            .iter()
+            .position(|p| p.on_pitch && !p.is_goalkeeper())
+            .unwrap();
+        e.teams[0].players[attacker].pos =
+            e.teams[1].players[wall_def].pos + Vec2::new(0.2, 0.0);
+        e.keep_attackers_off_wall(0, 1.0);
+        assert!(
+            e.teams[0].players[attacker].pos.distance(e.teams[1].players[wall_def].pos) >= 1.0,
+            "el atacante no puede pegarse a la barrera"
+        );
+    }
+
+    // -- Retención del arquero IA (Ley 12.2) --------------------------------
+
+    /// Deja al arquero del equipo 0 con el balón en las manos y a un rival a
+    /// `nearest` metros. Devuelve cuánto retuvo antes de sacar.
+    fn keeper_hold_seconds_with_rival_at(nearest: f32) -> f32 {
+        let mut e = engine(CompetitionRules::standard(), 407);
+        e.phase = MatchPhase::Playing;
+        let gk = e.teams[0].goalkeeper_index().unwrap();
+        e.teams[0].players[gk].pos = Vec2::new(10.0, 34.0);
+        e.ball.pos = e.teams[0].players[gk].pos;
+        e.ball.owner = Some(PlayerRef {
+            team: 0,
+            player: gk,
+        });
+        e.keeper_holding_hands[0] = true;
+        for (i, p) in e.teams[1].players.iter_mut().enumerate() {
+            p.pos = Vec2::new(60.0 + i as f32, 60.0);
+        }
+        e.teams[1].players[1].pos = Vec2::new(10.0 + nearest, 34.0);
+        let mut held = 0.0;
+        for _ in 0..120 {
+            e.update_keeper_hold(0.1);
+            if e.ball.owner.map(|o| o.player) != Some(gk) {
+                break;
+            }
+            held += 0.1;
+        }
+        held
+    }
+
+    #[test]
+    fn an_unpressured_ai_keeper_holds_longer_than_a_pressed_one() {
+        let alone = keeper_hold_seconds_with_rival_at(30.0);
+        let pressed = keeper_hold_seconds_with_rival_at(1.0);
+        assert!(
+            alone > pressed + 1.0,
+            "sin presión retiene más: {alone} vs {pressed}"
+        );
+        assert!(alone < 8.0, "nunca supera el límite legal: {alone}");
+    }
+
+    #[test]
+    fn keeper_hold_time_is_added_to_stoppage_time() {
+        let mut e = engine(CompetitionRules::standard(), 408);
+        e.phase = MatchPhase::Playing;
+        let gk = e.teams[0].goalkeeper_index().unwrap();
+        e.teams[0].players[gk].pos = Vec2::new(10.0, 34.0);
+        e.ball.pos = e.teams[0].players[gk].pos;
+        e.ball.owner = Some(PlayerRef {
+            team: 0,
+            player: gk,
+        });
+        e.keeper_holding_hands[0] = true;
+        e.keeper_hold[0] = 3.0;
+        e.teams[1].players[1].pos = Vec2::new(11.0, 34.0);
+        let index = (e.clock.half.max(1) - 1) as usize;
+        let before = e.stoppage[index];
+        e.update_keeper_hold(0.1);
+        assert!(
+            e.stoppage[index] >= before + 3.0,
+            "la retención suma descuento (Ley 7)"
+        );
+    }
+
+    // -- Abandono por cantidad de jugadores (Ley 3) -------------------------
+
+    #[test]
+    fn a_fifth_red_card_abandons_the_match() {
+        let mut e = engine(CompetitionRules::standard(), 409);
+        e.phase = MatchPhase::Playing;
+        for _ in 0..4 {
+            let i = e.teams[0]
+                .players
+                .iter()
+                .position(|p| p.on_pitch && !p.sent_off && !p.is_goalkeeper())
+                .unwrap();
+            e.send_off(0, i, CardReason::SeriousFoulPlay, true);
+        }
+        assert!(!e.finished(), "con 7 en cancha se sigue jugando");
+        assert_eq!(e.active_players(0), 7);
+        let i = e.teams[0]
+            .players
+            .iter()
+            .position(|p| p.on_pitch && !p.sent_off)
+            .unwrap();
+        e.send_off(0, i, CardReason::SeriousFoulPlay, true);
+        assert!(e.finished(), "con 6 en cancha se abandona");
+    }
+
+    #[test]
+    fn a_shootout_is_not_abandoned_for_being_short() {
+        let mut e = engine(CompetitionRules::cup(), 410);
+        e.start_shootout();
+        for _ in 0..5 {
+            let i = e.teams[0]
+                .players
+                .iter()
+                .position(|p| p.on_pitch && !p.sent_off)
+                .unwrap();
+            e.send_off(0, i, CardReason::SeriousFoulPlay, true);
+        }
+        assert!(!e.finished(), "la tanda no se abandona (Ley 10)");
+    }
+
+    #[test]
+    fn a_rival_inside_the_centre_circle_retakes_the_kickoff() {
+        let mut e = engine(CompetitionRules::standard(), 411);
+        e.begin_restart(RestartKind::Kickoff, 0, geometry::CENTER);
+        e.teams[1].players[4].pos = geometry::CENTER + Vec2::new(3.0, 0.0);
+        e.execute_restart();
+        assert_eq!(e.restart_kind, RestartKind::Kickoff);
+        assert_eq!(e.restart_retakes, 1, "el saque inicial se repite (Ley 8)");
+    }
+
+    #[test]
+    fn the_fouled_team_keeps_attacking_during_the_advantage() {
+        let mut e = engine(CompetitionRules::standard(), 412);
+        e.phase = MatchPhase::Playing;
+        let mut plan = e.base_instructions(0);
+        plan.attack_support = 1;
+        e.instructions[0] = plan;
+        assert_eq!(e.instructions(0).attack_support, 1);
+        e.advantage = Some(Advantage {
+            team: 0,
+            spot: geometry::CENTER,
+            timer: 2.0,
+        });
+        assert_eq!(
+            e.instructions(0).attack_support,
+            2,
+            "con ventaja el agredido acompaña el ataque"
+        );
+        assert_eq!(
+            e.instructions(1).attack_support,
+            e.base_instructions(1).attack_support,
+            "el otro equipo no cambia"
+        );
+        // Si la ventaja no se concreta, vuelve el plan normal.
+        e.ball.owner = Some(PlayerRef { team: 1, player: 0 });
+        e.update_advantage(3.0);
+        assert!(e.advantage.is_none());
+        assert_eq!(e.instructions(0).attack_support, 1);
+    }
+
+    #[test]
+    fn a_pending_penalty_is_completed_before_the_half_ends() {
+        let mut e = engine(CompetitionRules::standard(), 413);
+        e.clock.elapsed = e.half_end(1) + e.added_time() + 1.0;
+        e.phase = MatchPhase::Penalty { team: 0 };
+        e.check_clock();
+        assert_eq!(e.clock.half, 1, "la mitad espera a que se ejecute el penal");
     }
 }

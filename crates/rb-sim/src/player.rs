@@ -155,6 +155,23 @@ impl MatchPlayer {
         self.position.is_goalkeeper()
     }
 
+    /// Extensión del cuerpo (sin brazos) hacia adelante, en metros.
+    ///
+    /// Es lo que cuenta para el offside (Ley 11): cabeza, torso y piernas sí;
+    /// manos y brazos no. La pose agranda la huella legal: una barrida o una
+    /// estirada adelantan pies y cuerpo mucho más que el punto central. El
+    /// modelo no tiene brazos, así que un brazo extendido nunca agranda esta
+    /// huella.
+    pub fn body_front(&self) -> f32 {
+        if self.slide_timer > 0.0 {
+            0.9
+        } else if self.dive_timer > 0.0 {
+            0.8
+        } else {
+            0.0
+        }
+    }
+
     /// Pose actual: primero las acciones en curso (barrida, estirada, salto,
     /// remate) y después el estado del movimiento.
     pub fn pose(&self) -> PlayerPose {

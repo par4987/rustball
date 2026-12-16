@@ -407,6 +407,111 @@ pub fn high_foot_dangerous(ball_height: f32, opponent_distance: f32, roll: f32) 
     roll < risk
 }
 
+// ---------------------------------------------------------------------------
+// Ataque prometedor detenido (SPA, Ley 12.3)
+// ---------------------------------------------------------------------------
+
+/// Score mínimo de ataque prometedor para la amarilla por SPA. Es más bajo
+/// que el de ocasión manifiesta de gol: no hace falta un mano a mano, alcanza
+/// con un ataque en marcha con espacio y pocos defensores por delante.
+pub const SPA_THRESHOLD: f32 = 0.18;
+
+/// Observaciones del ataque en el instante de la falta: es lo que distingue
+/// una falta táctica que corta un ataque prometedor (amarilla, Ley 12.3) de
+/// una falta intrascendente.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PromisingAttack {
+    /// El agredido llevaba el balón controlado.
+    pub has_control: bool,
+    /// Encara hacia el arco rival (no juega de espaldas ni al costado).
+    pub toward_goal: bool,
+    /// Está en campo rival.
+    pub in_attacking_half: bool,
+    /// Espacio libre por delante hasta el defensor más cercano (m).
+    pub space_ahead: f32,
+    /// Defensores rivales entre el balón y el arco.
+    pub defenders_ahead: usize,
+    /// Velocidad del portador (m/s): un ataque en marcha vale más que uno parado.
+    pub carrier_speed: f32,
+    /// Ocasión manifiesta de gol: se sanciona con roja, no con amarilla.
+    pub dogso: bool,
+}
+
+impl Default for PromisingAttack {
+    fn default() -> Self {
+        Self {
+            has_control: false,
+            toward_goal: false,
+            in_attacking_half: false,
+            space_ahead: 0.0,
+            defenders_ahead: 0,
+            carrier_speed: 0.0,
+            dogso: false,
+        }
+    }
+}
+
+impl PromisingAttack {
+    /// Score 0..1 de ataque prometedor.
+    pub fn score(&self) -> f32 {
+        if !self.has_control || !self.toward_goal {
+            return 0.0;
+        }
+        let mut score = 0.25;
+        if self.in_attacking_half {
+            score += 0.20;
+        }
+        score += (self.space_ahead / 25.0).clamp(0.0, 1.0) * 0.25;
+        score += (self.carrier_speed / 8.0).clamp(0.0, 1.0) * 0.15;
+        score /= 1.0 + 0.30 * self.defenders_ahead as f32;
+        score.clamp(0.0, 1.0)
+    }
+
+    /// ¿La falta detuvo un ataque prometedor? (SPA: amarilla, salvo DOGSO).
+    pub fn is_spa(&self) -> bool {
+        !self.dogso && self.score() >= SPA_THRESHOLD
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Fuerza excesiva (Ley 12.3)
+// ---------------------------------------------------------------------------
+
+/// Entrada con fuerza excesiva: juego brusco grave, roja directa.
+///
+/// Es la diferencia entre una entrada temeraria (amarilla) y una que pone en
+/// riesgo la integridad del rival: barrida lanzada por detrás sin ninguna
+/// posibilidad de jugar el balón, o plancha a toda velocidad.
+pub fn tackle_is_excessive_force(
+    sliding: bool,
+    from_behind: bool,
+    committed: bool,
+    tackler_speed: f32,
+) -> bool {
+    if !committed {
+        return false;
+    }
+    if sliding && from_behind && tackler_speed > 6.0 {
+        return true;
+    }
+    sliding && tackler_speed > 7.5
+}
+
+// ---------------------------------------------------------------------------
+// Retención del arquero (Ley 12.2)
+// ---------------------------------------------------------------------------
+
+/// Segundos que el arquero IA quiere retener el balón según la presión rival.
+///
+/// El límite de 8 s es un tope legal, no una obligación de sacar rápido: sin
+/// rival cerca puede conservar la pelota; con presión alta debe sacarla ya.
+pub fn keeper_hold_target(nearest_rival: f32) -> f32 {
+    let pressure = (1.0 - nearest_rival / 25.0).clamp(0.0, 1.0);
+    // Sin nadie encima espera hasta 4 s (no más: el partido tiene que seguir);
+    // con el rival encima saca en poco más de un segundo.
+    (1.2 + (1.0 - pressure) * 2.8).clamp(1.2, 4.0)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -669,6 +774,96 @@ mod tests {
         assert!(!high_foot_dangerous(0.4, 0.6, 0.2), "balón a ras del piso");
         assert!(!high_foot_dangerous(1.8, 3.0, 0.2), "sin rival cerca");
         assert!(!high_foot_dangerous(1.8, 0.6, 0.9), "tirada alta");
+    }
+
+    // -- Ataque prometedor (SPA) ---------------------------------------------
+
+    #[test]
+    fn a_counterattack_with_space_is_a_promising_attack() {
+        let counter = PromisingAttack {
+            has_control: true,
+            toward_goal: true,
+            in_attacking_half: false,
+            space_ahead: 12.0,
+            defenders_ahead: 3,
+            carrier_speed: 7.0,
+            dogso: false,
+        };
+        assert!(counter.is_spa(), "contra con espacio: {}", counter.score());
+        // La misma falta en un balón sin dirección de ataque no es SPA.
+        let harmless = PromisingAttack {
+            toward_goal: false,
+            ..counter
+        };
+        assert!(!harmless.is_spa());
+        // Sin control del balón tampoco.
+        let loose = PromisingAttack {
+            has_control: false,
+            ..counter
+        };
+        assert!(!loose.is_spa());
+    }
+
+    #[test]
+    fn more_defenders_ahead_lower_the_promising_attack_score() {
+        let base = PromisingAttack {
+            has_control: true,
+            toward_goal: true,
+            in_attacking_half: true,
+            space_ahead: 20.0,
+            defenders_ahead: 0,
+            carrier_speed: 6.0,
+            dogso: false,
+        };
+        let crowded = PromisingAttack {
+            defenders_ahead: 6,
+            space_ahead: 2.0,
+            ..base
+        };
+        assert!(base.score() > crowded.score());
+    }
+
+    #[test]
+    fn a_dogso_is_not_judged_as_spa() {
+        let clear = PromisingAttack {
+            has_control: true,
+            toward_goal: true,
+            in_attacking_half: true,
+            space_ahead: 30.0,
+            defenders_ahead: 0,
+            carrier_speed: 8.0,
+            dogso: true,
+        };
+        assert!(!clear.is_spa(), "un DOGSO es roja, no amarilla por SPA");
+    }
+
+    // -- Fuerza excesiva -----------------------------------------------------
+
+    #[test]
+    fn a_sliding_tackle_from_behind_is_excessive_force() {
+        // Barrida lanzada por detrás: roja.
+        assert!(tackle_is_excessive_force(true, true, true, 7.0));
+        // Plancha a toda velocidad, aunque venga de costado.
+        assert!(tackle_is_excessive_force(true, false, true, 9.0));
+        // Barrida lenta desde atrás o de costado: temeraria como mucho.
+        assert!(!tackle_is_excessive_force(true, true, true, 4.0));
+        assert!(!tackle_is_excessive_force(true, false, true, 4.0));
+        // Entrada de pie: no es fuerza excesiva por sí sola.
+        assert!(!tackle_is_excessive_force(false, true, true, 9.0));
+        // Un roce sin intención nunca es roja.
+        assert!(!tackle_is_excessive_force(true, true, false, 9.0));
+    }
+
+    // -- Retención del arquero ----------------------------------------------
+
+    #[test]
+    fn an_unpressured_keeper_may_hold_longer() {
+        let alone = keeper_hold_target(40.0);
+        let pressed = keeper_hold_target(2.0);
+        assert!(alone > pressed, "sin presión retiene más: {alone} vs {pressed}");
+        assert!(pressed >= 1.2 && alone <= 4.0);
+        // Con el rival encima saca casi de inmediato.
+        assert!(keeper_hold_target(0.0) <= 1.3);
     }
 
     // -- Mano que niega un gol ------------------------------------------------

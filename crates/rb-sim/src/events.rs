@@ -101,6 +101,8 @@ pub enum CardReason {
     Dissent,
     /// Mano deliberada.
     Handball,
+    /// Detener un ataque prometedor con falta (SPA).
+    Spa,
     /// Falta común (amarilla táctica o por reiteración).
     Foul,
 }
@@ -114,6 +116,7 @@ impl CardReason {
             CardReason::SecondYellow => "doble amarilla",
             CardReason::Dissent => "disidencia",
             CardReason::Handball => "mano",
+            CardReason::Spa => "ataque prometedor",
             CardReason::Foul => "falta",
         }
     }
