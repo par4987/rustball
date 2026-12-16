@@ -30,6 +30,11 @@ fn main() {
     let mut penalty_goals = 0u32;
     let mut own_goals = 0u32;
     let mut goal_events = 0u32;
+    let mut duels = 0u32;
+    let mut duels_won = 0u32;
+    let mut duels_lost = 0u32;
+    let mut keeper_challenges = 0u32;
+    let mut central_advance = [0f32; 2];
 
     for seed in 0..n {
         let home = ids[(seed as usize) % ids.len()];
@@ -62,6 +67,12 @@ fn main() {
         }
         penalties += s.penalties_awarded[0] + s.penalties_awarded[1];
         own_goals += s.own_goals[0] + s.own_goals[1];
+        duels += s.duels[0] + s.duels[1];
+        duels_won += s.duels_won[0] + s.duels_won[1];
+        duels_lost += s.duels_lost[0] + s.duels_lost[1];
+        keeper_challenges += s.keeper_challenges[0] + s.keeper_challenges[1];
+        central_advance[0] += s.central_advance[0];
+        central_advance[1] += s.central_advance[1];
         for ev in engine.events() {
             match &ev.kind {
                 rb_sim::MatchEventKind::Goal { .. } => goal_events += 1,
@@ -81,6 +92,23 @@ fn main() {
     println!("Cambios/partido: {:.2}", subs as f32 / n);
     println!("Posesión: {:.1}% / {:.1}%", possession[0] / n, possession[1] / n);
     println!("Definiciones por penales: {}", penalties);
+    println!(
+        "Duelos 1v1/partido: {:.1} (ganados {:.1}, perdidos {:.1}, {:.0}% ganados) · cargas al arquero: {:.1}",
+        duels as f32 / n,
+        duels_won as f32 / n,
+        duels_lost as f32 / n,
+        if duels == 0 {
+            0.0
+        } else {
+            duels_won as f32 / duels as f32 * 100.0
+        },
+        keeper_challenges as f32 / n
+    );
+    println!(
+        "Avance por el centro/partido: {:.1} m + {:.1} m",
+        central_advance[0] / n,
+        central_advance[1] / n
+    );
     println!(
         "Penales en juego: {:.2}/partido · goles de penal: {:.2} · goles en juego: {:.2} · en propia puerta: {:.2}",
         penalties as f32 / n,

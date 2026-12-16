@@ -306,7 +306,9 @@ impl PlayerRig {
     }
 }
 
-fn lerp_rig(from: PlayerRig, to: PlayerRig, t: f32) -> PlayerRig {
+/// Mezcla dos rigs: `t = 0` deja `from`, `t = 1` deja `to`. Se usa para fundir
+/// poses entre cuadros (repeticiones) y en las transiciones de las capas.
+pub fn lerp_rig(from: PlayerRig, to: PlayerRig, t: f32) -> PlayerRig {
     let t = clamp01(t);
     let pair = |a: [Vec3; 2], b: [Vec3; 2]| [mix3(a[0], b[0], t), mix3(a[1], b[1], t)];
     PlayerRig {
@@ -659,11 +661,20 @@ fn locomotion_rig(pose: SimPose, gait: &GaitInput) -> PlayerRig {
         let rest = 1.0 - weight;
         // Quieto el brazo no es una vara: cuelga y se hamaca con el peso.
         let idle = rest * (gait.time * 1.1 + index as f32 * 2.1).sin();
+        // Al girar o frenar los brazos se abren para equilibrar; el lado hacia
+        // el que va el cuerpo abre un poco más.
+        let balance = gait.lateral.abs().min(1.0) * (0.35 + 0.65 * weight);
+        let turn_side = if gait.lateral.is_finite() {
+            gait.lateral.signum()
+        } else {
+            0.0
+        };
+        let open = balance * (0.55 + 0.45 * side * turn_side);
         let elbow = rig.shoulders[index]
             + Vec3::new(
                 -0.012 + swing * 0.09 * run + side * 0.006 * rest + 0.004 * idle,
-                side * 0.016,
-                -0.285 + 0.015 * run + 0.004 * idle,
+                side * (0.016 + 0.020 * open),
+                -0.285 + 0.015 * run + 0.004 * idle + 0.020 * open,
             );
         // La flexión del codo crece con la velocidad: quieto el antebrazo cae
         // casi vertical; corriendo va de adelante (mano al pecho) a atrás.
@@ -671,8 +682,8 @@ fn locomotion_rig(pose: SimPose, gait: &GaitInput) -> PlayerRig {
         let hand = elbow
             + Vec3::new(
                 0.035 + bend * (0.10 + 0.10 * swing) + swing * 0.08 * run + side * 0.010 * rest,
-                side * 0.008,
-                -0.265 + bend * (0.13 + 0.06 * swing),
+                side * (0.008 + 0.050 * open),
+                -0.265 + bend * (0.13 + 0.06 * swing) + 0.040 * open,
             )
             + Vec3::new(0.002 * idle, 0.0, 0.006 * idle);
         rig.hands[index] = hand;
@@ -1514,6 +1525,44 @@ mod tests {
             hand_span(&keeper),
             hand_span(&field)
         );
+    }
+
+    #[test]
+    fn arms_open_with_lateral_inertia() {
+        let gait = |lateral: f32| GaitInput {
+            speed: 6.0,
+            max_speed: 8.0,
+            phase: 1.1,
+            lateral,
+            ..GaitInput::default()
+        };
+        let spread = |lateral: f32| {
+            let rig = rig_for(SimPose::Turn, &gait(lateral));
+            (rig.hands[1].y - rig.hands[0].y).abs()
+        };
+        // Girando (para cualquier lado) los brazos se abren más que en recta.
+        assert!(spread(0.9) > spread(0.0));
+        assert!(spread(-0.9) > spread(0.0));
+        // El brazo del lado hacia el que va el cuerpo sube más que el otro.
+        let hand_z = |lateral: f32, index: usize| rig_for(SimPose::Turn, &gait(lateral)).hands[index].z;
+        assert!(hand_z(0.9, 1) > hand_z(0.0, 1));
+        assert!(hand_z(-0.9, 0) > hand_z(0.0, 0));
+    }
+
+    #[test]
+    fn rig_blend_hits_both_ends_and_the_middle() {
+        let running = rig_for(SimPose::Run, &walking(5.0));
+        let kicking = action(SimPose::Kick, 1.0);
+        assert_eq!(lerp_rig(running, kicking, 0.0), running);
+        let end = lerp_rig(running, kicking, 1.0);
+        assert!((end.chest - kicking.chest).length() < 1e-5);
+        assert!((end.feet[1] - kicking.feet[1]).length() < 1e-5);
+        let half = lerp_rig(running, kicking, 0.5);
+        assert!((half.chest - (running.chest + kicking.chest) * 0.5).length() < 1e-5);
+        assert!((half.feet[1] - (running.feet[1] + kicking.feet[1]) * 0.5).length() < 1e-5);
+        // Fuera de rango se acota a los extremos.
+        assert_eq!(lerp_rig(running, kicking, -2.0), running);
+        assert!((lerp_rig(running, kicking, 3.0).chest - kicking.chest).length() < 1e-5);
     }
 
     #[test]

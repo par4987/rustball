@@ -53,6 +53,14 @@ const TACKLE_REACH: f32 = 1.9;
 const SLIDE_REACH: f32 = 2.6;
 /// Distancia a la que un quite exitoso se queda con la pelota (si no, pica).
 const CLEAN_TACKLE_DISTANCE: f32 = 1.25;
+/// Distancia al portador rival dentro de la cual un defensor lo encara en 1v1
+/// (más lejos no se abandona la marca ni la línea).
+const ENGAGE_RADIUS: f32 = 6.0;
+/// Distancia máxima a la que un defensor se corre para bloquear un carril de
+/// pase: cortar una línea que está al otro lado de la cancha no es defender.
+const LANE_BLOCK_RADIUS: f32 = 18.0;
+/// Semiancho del corredor central para la métrica de avance por el centro (m).
+const CENTRAL_LANE_HALF_WIDTH: f32 = 12.0;
 /// Altura máxima a la que el arquero llega con las manos (m): la cruz del arco.
 const KEEPER_HANDS_HEIGHT: f32 = 2.6;
 /// Radio del tubo de los postes y del travesaño (m): el reglamento admite
@@ -252,6 +260,12 @@ pub struct MatchStats {
     pub tackles: [u32; 2],
     /// Intentos de quite (ganados o no): mide cuánto se disputa.
     pub tackle_attempts: [u32; 2],
+    /// Duelos 1v1: un defensor encaró al portador a distancia de quite.
+    pub duels: [u32; 2],
+    /// Duelos 1v1 ganados por el defensor (recuperó o despejó el balón).
+    pub duels_won: [u32; 2],
+    /// Duelos 1v1 perdidos: el portador conservó el balón (o se cobró falta).
+    pub duels_lost: [u32; 2],
     pub fouls: [u32; 2],
     pub corners: [u32; 2],
     pub offsides: [u32; 2],
@@ -277,6 +291,9 @@ pub struct MatchStats {
     pub injuries: [u32; 2],
     /// Tiempo de posesión por tercio: [equipo][propio, medio, rival].
     pub third_time: [[f32; 3]; 2],
+    /// Metros netos ganados hacia el arco rival llevando el balón por el
+    /// corredor central: mide el avance por el centro.
+    pub central_advance: [f32; 2],
     // -- métricas de acciones avanzadas (PES) --
     /// Paredes (uno-dos) iniciadas.
     pub one_twos: [u32; 2],
@@ -346,6 +363,8 @@ pub struct MatchStats {
     pub keeper_backpass_feet: [u32; 2],
     /// Cesiones tomadas con la mano: tiro libre indirecto contra el arquero.
     pub keeper_backpass_offences: [u32; 2],
+    /// Cargas ilegales contra el arquero que tenía el balón en las manos.
+    pub keeper_challenges: [u32; 2],
     /// Tarjetas que detuvieron el juego (cartel + pausa antes de reanudar).
     pub card_stoppages: [u32; 2],
     /// Segundos reales de juego detenido por escenas de reglamento.
@@ -489,6 +508,10 @@ struct HumanControl {
     controlled: Option<usize>,
     /// Si está fijo, el control no cambia de jugador (modo "Ser leyenda").
     fixed: Option<PlayerId>,
+    /// Segundos que quedan de seguimiento automático del pase: durante ese
+    /// rato el control acompaña al destinatario (o al más cercano al balón) en
+    /// vez de quedarse en el que la pasó.
+    auto_chase: f32,
 }
 
 /// Estado público de una ranura de jugador humano, tal como lo ve la app.
@@ -536,6 +559,10 @@ const ADVANTAGE_SECONDS: f32 = 3.0;
 /// Ventana (segundos de juego) en la que una infracción previa del mismo
 /// equipo anula un gol: mano o falta antes de convertir.
 const GOAL_CANCEL_SECONDS: f32 = 10.0;
+
+/// Segundos que el control humano acompaña un pase propio: alcanza el vuelo
+/// más largo jugable y deja de mandar apenas el balón se juega de nuevo.
+const AUTO_CHASE_SECONDS: f32 = 2.5;
 
 /// Distancia mínima de los rivales en un balón a tierra.
 const DROPPED_BALL_DISTANCE: f32 = 4.0;
@@ -821,6 +848,9 @@ pub struct MatchEngine {
     keeper_save_cooldown: [f32; 2],
     /// Último equipo con control del balón: base para contar recuperaciones.
     last_owner_team: Option<usize>,
+    /// Última posición (equipo, x del balón) dentro del corredor central:
+    /// referencia para medir el avance por el centro.
+    central_last: Option<(usize, f32)>,
     /// Ventana de contragolpe tras recuperar (segundos reales).
     counter_timer: [f32; 2],
     /// Ventana de transición tras un cambio de posesión (segundos reales):
@@ -957,6 +987,7 @@ impl MatchEngine {
             keeper_release: [0.0; 2],
             keeper_save_cooldown: [0.0; 2],
             last_owner_team: None,
+            central_last: None,
             counter_timer: [0.0; 2],
             transition: [0.0; 2],
             trap_broken: [0.0; 2],
@@ -1517,6 +1548,7 @@ impl MatchEngine {
             team,
             controlled: None,
             fixed: None,
+            auto_chase: 0.0,
         });
         self.pending_inputs[slot] = PlayerInput::default();
         self.last_possession_teams[slot] = None;
@@ -1805,6 +1837,46 @@ impl MatchEngine {
                 return;
             }
         }
+        // Tras un pase propio, el control acompaña al destinatario (o al más
+        // cercano al balón) para que lo busque, en vez de quedarse en el que
+        // la pasó. La ventana dura poco: apenas el balón tiene dueño se
+        // cancela y un cambio manual manda sobre ella.
+        let chasing = self.ball.owner.is_none()
+            && self.humans[slot]
+                .as_ref()
+                .map(|human| human.auto_chase > 0.0)
+                .unwrap_or(false);
+        if chasing {
+            let receiver = self
+                .pass_flight
+                .filter(|pass| pass.team == team)
+                .map(|pass| pass.player);
+            let candidate = receiver
+                .filter(|index| self.can_auto_chase(slot, team, *index))
+                .or_else(|| {
+                    self.teams[team]
+                        .players
+                        .iter()
+                        .enumerate()
+                        .filter(|(i, p)| {
+                            p.on_pitch
+                                && !p.sent_off
+                                && !p.is_goalkeeper()
+                                && !self.controlled_by_other(slot, team, *i)
+                        })
+                        .min_by(|(_, a), (_, b)| {
+                            a.pos
+                                .distance_sq(self.ball.pos)
+                                .partial_cmp(&b.pos.distance_sq(self.ball.pos))
+                                .unwrap_or(std::cmp::Ordering::Equal)
+                        })
+                        .map(|(i, _)| i)
+                });
+            if let Some(candidate) = candidate {
+                self.claim_controlled(slot, candidate);
+                return;
+            }
+        }
         let current_valid = self
             .controlled_index_slot(slot)
             .map(|index| {
@@ -1838,6 +1910,25 @@ impl MatchEngine {
             .map(|(i, _)| i);
         if let Some(human) = self.humans[slot].as_mut() {
             human.controlled = best;
+        }
+    }
+
+    /// ¿Puede la ranura tomar a este jugador durante el seguimiento del pase?
+    /// Sólo jugadores de campo en cancha y libres para esa ranura.
+    fn can_auto_chase(&self, slot: usize, team: usize, index: usize) -> bool {
+        let Some(player) = self.teams[team].players.get(index) else {
+            return false;
+        };
+        player.on_pitch
+            && !player.sent_off
+            && !player.is_goalkeeper()
+            && !self.controlled_by_other(slot, team, index)
+    }
+
+    /// Arranca (o renueva) la ventana de seguimiento del pase para una ranura.
+    fn start_auto_chase(&mut self, slot: usize) {
+        if let Some(human) = self.humans[slot].as_mut() {
+            human.auto_chase = AUTO_CHASE_SECONDS;
         }
     }
 
@@ -1880,11 +1971,14 @@ impl MatchEngine {
         }
     }
 
-    fn apply_human_slot(&mut self, slot: usize, _dt: f32) {
+    fn apply_human_slot(&mut self, slot: usize, dt: f32) {
         let Some(team) = self.human_team_slot(slot) else {
             self.pending_inputs[slot].clear_actions();
             return;
         };
+        if let Some(human) = self.humans[slot].as_mut() {
+            human.auto_chase = (human.auto_chase - dt).max(0.0);
+        }
         // Al cambiar la posesión, se re-selecciona el jugador más útil.
         let current_possession = self.ball.owner.map(|o| o.team);
         if self.last_possession_teams[slot] != current_possession {
@@ -1892,6 +1986,12 @@ impl MatchEngine {
             if current_possession != Some(team) {
                 if let Some(human) = self.humans[slot].as_mut() {
                     human.controlled = None;
+                }
+            }
+            // El balón volvió a tener dueño: el seguimiento del pase terminó.
+            if current_possession.is_some() {
+                if let Some(human) = self.humans[slot].as_mut() {
+                    human.auto_chase = 0.0;
                 }
             }
         }
@@ -1925,6 +2025,10 @@ impl MatchEngine {
                 }
             } else {
                 self.switch_controlled(slot);
+            }
+            // El cambio manual manda sobre el seguimiento automático del pase.
+            if let Some(human) = self.humans[slot].as_mut() {
+                human.auto_chase = 0.0;
             }
         }
         let Some(controlled) = self.controlled_index_slot(slot) else {
@@ -2014,8 +2118,14 @@ impl MatchEngine {
                     None
                 };
                 self.through_pass_aimed(owner, aim);
+                if self.ball.owner != Some(owner) {
+                    self.start_auto_chase(slot);
+                }
             } else if input.pass {
                 self.human_pass(owner, input.move_dir, input.pass_kind, input.manual_aim);
+                if self.ball.owner != Some(owner) {
+                    self.start_auto_chase(slot);
+                }
             }
         } else if input.tackle {
             let direction = if input.move_dir.length_sq() > 0.01 {
@@ -2258,6 +2368,10 @@ impl MatchEngine {
             return;
         }
         self.update_possession();
+        // La jugada puede habérsele venido encima al árbitro (balón rápido o
+        // portador que lo encara): se corre antes de la próxima decisión.
+        self.keep_referee_clear();
+        self.track_central_advance();
         self.track_tactical_events(dt);
         // Ley 14: en cuanto alguien controla la pelota, el penal en curso
         // terminó sin gol (un rebote ya no se resuelve como penal).
@@ -4226,9 +4340,18 @@ impl MatchEngine {
                 let params = self.difficulty_params(t);
                 let in_box =
                     geometry::in_penalty_area(rival_pos, self.defending_goal_side(t));
+                // Al arquero que tiene el balón en las manos no se le intenta
+                // quitar: la IA no comete esa falta (el humano sí puede, y la
+                // paga con tarjeta en `keeper_challenge_foul`).
+                let keeper_holding = self.teams[owner.team].players[owner.player]
+                    .is_goalkeeper()
+                    && self.keeper_holding_hands[owner.team];
                 for (rank, (index, distance)) in pressers.into_iter().enumerate() {
                     let is_keeper = self.teams[t].players[index].is_goalkeeper();
                     if is_keeper && !in_box {
+                        continue;
+                    }
+                    if keeper_holding {
                         continue;
                     }
                     let can_tackle = rank == 0 || (rank == 1 && double_press);
@@ -4321,6 +4444,51 @@ impl MatchEngine {
                 self.stats.trap_breaks[rival] += 1;
                 self.trap_broken[rival] = 1.0;
             }
+        }
+    }
+
+    /// Métrica de avance por el centro: por cada paso con el balón dominado
+    /// dentro del corredor central, suma los metros netos ganados hacia el arco
+    /// rival. Cambiar de dueño (o salir del corredor) reinicia la referencia,
+    /// así no se mezclan jugadas distintas.
+    fn track_central_advance(&mut self) {
+        let Some(owner) = self.ball.owner else {
+            self.central_last = None;
+            return;
+        };
+        if (self.ball.pos.y - geometry::CENTER.y).abs() > CENTRAL_LANE_HALF_WIDTH {
+            self.central_last = None;
+            return;
+        }
+        let dir = self.teams[owner.team].attacking_dir;
+        if let Some((team, last_x)) = self.central_last {
+            if team == owner.team {
+                let forward = (self.ball.pos.x - last_x) * dir;
+                if forward > 0.0 {
+                    self.stats.central_advance[owner.team] += forward;
+                }
+            }
+        }
+        self.central_last = Some((owner.team, self.ball.pos.x));
+    }
+
+    /// Mantiene al árbitro a distancia reglamentaria del balón aunque la
+    /// jugada se le venga encima entre dos actualizaciones de su movimiento.
+    fn keep_referee_clear(&mut self) {
+        let ball = self.ball.pos;
+        if self.referee.distance(ball) >= 2.4 {
+            return;
+        }
+        let away = (self.referee - ball).normalized_or(Vec2::Y);
+        let mut spot = geometry::clamp_to_pitch(ball + away * 2.6);
+        if spot.distance(ball) < 2.4 {
+            // Pegado a la banda: se corre hacia adentro de la cancha.
+            let inward = (geometry::CENTER - ball).normalized_or(Vec2::X);
+            spot = geometry::clamp_to_pitch(ball + inward * 2.6);
+        }
+        if spot.distance(ball) >= 2.4 {
+            self.referee = spot;
+            self.referee_facing = (ball - spot).normalized_or(self.referee_facing);
         }
     }
 
@@ -5100,6 +5268,13 @@ impl MatchEngine {
                     return geometry::clamp_to_pitch(target);
                 }
             }
+            // 1v1: si el portador rival está a distancia de jugada, el defensor
+            // más cercano (y el segundo) lo encaran en vez de mirar la jugada
+            // de lejos. Antes sólo lo hacía el único perseguidor, por eso los
+            // rivales "sólo miraban correr" cuando el balón estaba dominado.
+            if let Some(engage) = self.engage_target(team, index) {
+                return geometry::clamp_to_pitch(engage);
+            }
             // Cobertura: el segundo defensor más cercano se ubica entre la
             // pelota y el arco propio, con profundidad según su lectura del
             // espacio (PES: `coverDist` 5,5 m y ajustes por conciencia).
@@ -5127,9 +5302,19 @@ impl MatchEngine {
                 );
                 let goal_side =
                     mark.pos + (own_goal - mark.pos).normalized_or(Vec2::new(-dir, 0.0)) * gap;
-                let target = match plan.marking {
-                    // Al hombre: se pega al rival, siempre del lado del arco.
-                    MarkingScheme::Man => goal_side,
+                let mut target = match plan.marking {
+                    // Al hombre: se pega al rival, siempre del lado del arco,
+                    // pero con correa: seguir a un rival que se va del puesto
+                    // no puede romper el bloque (era la causa de que la línea
+                    // quedara atravesada). La correa crece con la reacción.
+                    MarkingScheme::Man => {
+                        let leash = 14.0 + effects.mark_reaction * 8.0;
+                        if goal_side.distance(base) > leash {
+                            base + (goal_side - base).normalized_or(Vec2::X) * leash
+                        } else {
+                            goal_side
+                        }
+                    }
                     // Zonal: se cuida la zona entre la formación y el marcado;
                     // la presión y la reacción al desmarque deciden cuánto se
                     // abandona la zona.
@@ -5138,9 +5323,22 @@ impl MatchEngine {
                             + plan.pressing.factor() * 0.18
                             + (effects.mark_reaction - 0.5) * 0.12)
                             .clamp(0.15, 0.62);
-                        base.lerp(goal_side, weight)
+                        // La zona también tiene correa: el zonal se corre al
+                        // rival, pero no cruza la cancha detrás de él.
+                        let blended = base.lerp(goal_side, weight);
+                        let leash = 9.0 + effects.mark_reaction * 6.0;
+                        if blended.distance(base) > leash {
+                            base + (blended - base).normalized_or(Vec2::X) * leash
+                        } else {
+                            blended
+                        }
                     }
                 };
+                // Bloqueo de líneas: los que no están en el duelo se paran en
+                // el carril del mejor receptor rival, sin soltar su marca.
+                if let Some((lane, weight)) = self.block_lane_target(team, index, base) {
+                    target = target.lerp(lane, weight);
+                }
                 return geometry::clamp_to_pitch(target);
             }
         }
@@ -5271,6 +5469,76 @@ impl MatchEngine {
             }
         }
         best.or(fallback).map(|(p, _)| p)
+    }
+
+    /// Punto de cierre 1v1 contra el portador rival.
+    ///
+    /// Sólo se devuelve para los dos jugadores de campo más cercanos al
+    /// portador y si ya están a distancia de jugada: el primero ataca el
+    /// balón del lado del arco y el segundo cierra en cobertura corta. Así el
+    /// duelo no depende de que el balón esté suelto: con el rival dominando
+    /// también se lo encara.
+    fn engage_target(&self, team: usize, index: usize) -> Option<Vec2> {
+        let owner = self.ball.owner?;
+        if owner.team == team {
+            return None;
+        }
+        let carrier = self.teams[owner.team].players[owner.player].pos;
+        let distance = self.teams[team].players[index].pos.distance(carrier);
+        if distance > ENGAGE_RADIUS {
+            return None;
+        }
+        let rank = self
+            .closest_players(team, carrier, 3)
+            .iter()
+            .position(|(i, _)| *i == index)?;
+        if rank > 1 {
+            return None;
+        }
+        let effects = self.off_ball_effects(team, index);
+        let own_goal = geometry::goal_center(self.defending_goal_side(team));
+        let to_goal = (own_goal - carrier)
+            .normalized_or(-Vec2::new(self.teams[team].attacking_dir, 0.0));
+        // El primero va al balón; el segundo cierra a distancia de quite sin
+        // regalar el mano a mano.
+        let depth = if rank == 0 {
+            0.75
+        } else {
+            (1.9 - effects.cover_quality * 0.5).max(1.2)
+        };
+        Some(carrier + to_goal * depth)
+    }
+
+    /// Punto del carril de pase más peligroso del rival, cercano a la base del
+    /// defensor, con el peso con que debe mezclarse sobre su marca.
+    ///
+    /// Es la parte de "bloquear líneas" de la defensa: sin soltar al hombre,
+    /// el defensor se corre para cortar la mejor opción de pase del portador.
+    fn block_lane_target(&self, team: usize, index: usize, base: Vec2) -> Option<(Vec2, f32)> {
+        let owner = self.ball.owner?;
+        if owner.team == team {
+            return None;
+        }
+        let option = self.best_pass_option(owner.team, owner.player, true)?;
+        let from = self.teams[owner.team].players[owner.player].pos;
+        let to = self.teams[owner.team].players[option].pos;
+        let segment = to - from;
+        let length_sq = segment.length_sq();
+        if length_sq < 4.0 {
+            return None;
+        }
+        // Proyección de la base sobre el carril, dentro del tramo útil.
+        let t = ((base - from).dot(segment) / length_sq).clamp(0.2, 0.75);
+        let spot = from + segment * t;
+        if spot.distance(base) > LANE_BLOCK_RADIUS {
+            return None;
+        }
+        // Ligeramente del lado del arco propio: cortar por delante, no por detrás.
+        let own_goal = geometry::goal_center(self.defending_goal_side(team));
+        let goal_side = (own_goal - spot).normalized_or(Vec2::X) * 0.8;
+        let effects = self.off_ball_effects(team, index);
+        let weight = (0.12 + effects.mark_reaction * 0.22).clamp(0.12, 0.34);
+        Some((geometry::clamp_to_pitch(spot + goal_side), weight))
     }
 
     fn nearest_opponent(&self, team: usize, point: Vec2) -> Option<&MatchPlayer> {
@@ -6930,6 +7198,25 @@ impl MatchEngine {
             self.teams[team].players[tackler].tackle_cooldown = 0.35;
             return;
         }
+        // Cargar contra el arquero que tiene el balón en las manos no es un
+        // quite: es falta del rival (Ley 12). Se cobra falta, tarjeta según
+        // gravedad y el arquero conserva la pelota; un gol posterior del
+        // infractor queda anulado por la infracción registrada.
+        let keeper_in_box = geometry::in_penalty_area(
+            self.teams[owner.team].players[owner.player].pos,
+            self.defending_goal_side(owner.team),
+        );
+        if self.teams[owner.team].players[owner.player].is_goalkeeper()
+            && self.keeper_holding_hands[owner.team]
+            && keeper_in_box
+        {
+            self.teams[team].players[tackler].tackle_cooldown = 0.8;
+            self.keeper_challenge_foul(team, tackler, owner.team, owner.player, sliding);
+            return;
+        }
+        // Métrica de 1v1: cada intento de quite es un duelo; el ganado se
+        // cuenta aparte cuando la entrada prospera.
+        self.stats.duels[team] += 1;
         self.teams[team].players[tackler].tackle_cooldown = if committed { 1.1 } else { 1.5 };
         self.stats.tackle_attempts[team] += 1;
 
@@ -6937,6 +7224,8 @@ impl MatchEngine {
         let owner_in_box =
             geometry::in_penalty_area(owner_pos, self.defending_goal_side(team));
         if owner_in_box && !self.rng.chance(if committed { 0.5 } else { 0.06 }) {
+            // Se jockeyeó: el duelo se pierde (el portador conserva el balón).
+            self.stats.duels_lost[team] += 1;
             return;
         }
 
@@ -6977,6 +7266,7 @@ impl MatchEngine {
 
         if self.rng.chance(success_p) {
             self.stats.tackles[team] += 1;
+            self.stats.duels_won[team] += 1;
             self.teams[team].players[tackler].tackles += 1;
             let clean = distance <= CLEAN_TACKLE_DISTANCE
                 && self.ball.height < 0.9
@@ -7011,6 +7301,7 @@ impl MatchEngine {
                 self.offside_deliberate_play();
             }
         } else {
+            self.stats.duels_lost[team] += 1;
             // Sólo hay falta si el intento fue malo y hubo contacto real.
             let mut foul_p = 0.08;
             if !well_timed {
@@ -7221,6 +7512,59 @@ impl MatchEngine {
             // La falta es tiro libre directo (Ley 13).
             self.begin_free_kick(1 - team, self.ball.pos, false);
         }
+    }
+
+    /// Carga ilegal contra el arquero que tiene el balón en las manos (Ley 12).
+    ///
+    /// No es un quite: el arquero conserva la pelota, el rival recibe tarjeta
+    /// según la gravedad (amarilla mínimo; roja si la entrada es juego brusco
+    /// grave) y el equipo agredido reanuda con tiro libre. La infracción queda
+    /// registrada para anular un gol inmediato del mismo equipo.
+    fn keeper_challenge_foul(
+        &mut self,
+        team: usize,
+        challenger: usize,
+        keeper_team: usize,
+        keeper: usize,
+        sliding: bool,
+    ) {
+        self.stats.fouls[team] += 1;
+        self.stats.keeper_challenges[team] += 1;
+        let challenger_id = self.player_id(team, challenger);
+        self.event(MatchEventKind::Foul {
+            team: self.team_id(team),
+            player: challenger_id,
+        });
+        let keeper_pos = self.teams[keeper_team].players[keeper].pos;
+        let challenger_pos = self.teams[team].players[challenger].pos;
+        let own_goal = geometry::goal_center(self.defending_goal_side(keeper_team));
+        let from_behind = (challenger_pos - keeper_pos)
+            .dot((own_goal - keeper_pos).normalized_or(Vec2::X))
+            < -0.2;
+        let speed = self.teams[team].players[challenger].vel.length();
+        let red = crate::rules::keeper_challenge_red(sliding, from_behind, speed);
+        let decision = if red {
+            CardDecision::Red
+        } else {
+            CardDecision::Yellow
+        };
+        let reason = if red {
+            CardReason::SeriousFoulPlay
+        } else {
+            CardReason::Foul
+        };
+        self.show_card(team, challenger, decision, reason);
+        // Igual que una falta con ventaja: si el infractor convierte enseguida,
+        // el gol no vale (Leyes 10 y 12).
+        self.last_infraction = Some(Infraction {
+            team,
+            kind: InfractionKind::Foul,
+            spot: keeper_pos,
+            at: self.clock.elapsed,
+        });
+        // El arquero no pierde la pelota: la repone su equipo.
+        self.teams[keeper_team].players[keeper].action_cooldown = 0.4;
+        self.begin_free_kick(keeper_team, keeper_pos, false);
     }
 
     /// Decide la tarjeta de una falta según la Ley 12.
@@ -10518,6 +10862,114 @@ mod tests {
         assert_ne!(e.controlled_index(), first);
     }
 
+    /// Deja una escena de pase limpia: el portador en el medio, un receptor
+    /// libre adelante, el resto de los compañeros atrás y los rivales lejos.
+    fn pass_scene(seed: u64) -> (MatchEngine, usize, usize) {
+        let mut e = engine(CompetitionRules::standard(), seed);
+        assert!(e.set_human_team(Some(0)));
+        e.phase = MatchPhase::Playing;
+        let passer = e.controlled_index().expect("hay controlado");
+        let receiver = e.teams[0]
+            .on_pitch_indices()
+            .into_iter()
+            .find(|i| *i != passer && !e.teams[0].players[*i].is_goalkeeper())
+            .expect("hay compañero de campo");
+        let keeper = e.teams[0].goalkeeper_index().expect("hay arquero");
+        e.teams[0].players[passer].pos = Vec2::new(40.0, 34.0);
+        e.teams[0].players[passer].target = Vec2::new(40.0, 34.0);
+        e.teams[0].players[receiver].pos = Vec2::new(50.0, 34.0);
+        e.teams[0].players[receiver].target = Vec2::new(50.0, 34.0);
+        e.teams[0].players[keeper].pos = Vec2::new(2.0, 34.0);
+        let mut lateral = 20.0;
+        for index in e.teams[0].on_pitch_indices() {
+            if index == passer || index == receiver || index == keeper {
+                continue;
+            }
+            e.teams[0].players[index].pos = Vec2::new(32.0, lateral);
+            e.teams[0].players[index].target = Vec2::new(32.0, lateral);
+            lateral += 3.0;
+        }
+        for index in e.teams[1].on_pitch_indices() {
+            e.teams[1].players[index].pos = Vec2::new(100.0, 5.0);
+            e.teams[1].players[index].target = Vec2::new(100.0, 5.0);
+        }
+        e.ball.pos = e.teams[0].players[passer].pos;
+        e.ball.owner = Some(PlayerRef {
+            team: 0,
+            player: passer,
+        });
+        (e, passer, receiver)
+    }
+
+    #[test]
+    fn a_pass_switches_control_to_the_receiver() {
+        use crate::input::PlayerInput;
+        let (mut e, passer, receiver) = pass_scene(220);
+        e.apply_input(PlayerInput {
+            pass: true,
+            ..Default::default()
+        });
+        e.apply_human(1.0 / 60.0);
+        // El cambio se resuelve en la evaluación siguiente, ya con el pase en
+        // vuelo registrado.
+        e.apply_human(1.0 / 60.0);
+        assert_eq!(
+            e.pass_flight.map(|pass| pass.player),
+            Some(receiver),
+            "el pase va al receptor libre"
+        );
+        assert_eq!(
+            e.controlled_index(),
+            Some(receiver),
+            "el control acompaña al receptor, no se queda en el pasador {passer}"
+        );
+    }
+
+    #[test]
+    fn without_a_receiver_control_chases_the_nearest_teammate() {
+        let (mut e, passer, receiver) = pass_scene(221);
+        // El pase ya salió pero sin destinatario registrado (pase apuntado a
+        // mano sin compañero alineado): la ventana de seguimiento sigue viva.
+        e.pass_flight = None;
+        e.ball.owner = None;
+        e.ball.pos = e.teams[0].players[receiver].pos;
+        if let Some(human) = e.humans[0].as_mut() {
+            human.auto_chase = AUTO_CHASE_SECONDS;
+        }
+        e.apply_human(0.0);
+        assert_eq!(
+            e.controlled_index(),
+            Some(receiver),
+            "con el balón suelto va al más cercano (no al pasador {passer})"
+        );
+    }
+
+    #[test]
+    fn a_manual_switch_cancels_the_automatic_pass_chase() {
+        use crate::input::PlayerInput;
+        let (mut e, _, receiver) = pass_scene(222);
+        e.apply_input(PlayerInput {
+            pass: true,
+            ..Default::default()
+        });
+        e.apply_human(1.0 / 60.0);
+        e.apply_human(1.0 / 60.0);
+        assert_eq!(e.controlled_index(), Some(receiver));
+        e.apply_input(PlayerInput {
+            switch: true,
+            ..Default::default()
+        });
+        e.apply_human(1.0 / 60.0);
+        let switched = e.controlled_index();
+        assert_ne!(switched, Some(receiver), "el cambio manual manda");
+        e.apply_human(1.0 / 60.0);
+        assert_eq!(
+            e.controlled_index(),
+            switched,
+            "no vuelve al receptor: la ventana automática se canceló"
+        );
+    }
+
     #[test]
     fn human_shoot_registers_shot() {
         use crate::input::PlayerInput;
@@ -13311,7 +13763,10 @@ mod tests {
     #[test]
     fn difficulty_scales_defensive_pressure() {
         let average = |difficulty: Difficulty| {
-            let seeds = 12;
+            // La métrica es ruidosa (una posesión puede durar hasta el tope de
+            // 900 pasos): con pocas semillas la media de Beginner y Regular se
+            // cruza por azar. Cien semillas estabilizan la tendencia.
+            let seeds = 100;
             let total: u32 = (0..seeds).map(|s| dispossession_steps(difficulty, s)).sum();
             total / seeds as u32
         };
@@ -13426,6 +13881,93 @@ mod tests {
             e.stats.keeper_hold_time[0] > 0.8,
             "la métrica de retención lo registra: {}",
             e.stats.keeper_hold_time[0]
+        );
+    }
+
+    /// Escena de carga contra el arquero que tiene el balón en las manos.
+    fn keeper_challenge_scene(seed: u64) -> (MatchEngine, usize, usize) {
+        let mut e = engine(CompetitionRules::standard(), seed);
+        e.phase = MatchPhase::Playing;
+        let keeper_team = 0;
+        let rival_team = 1;
+        let keeper = e.teams[keeper_team].goalkeeper_index().expect("arquero");
+        let challenger = outfield_index(&e, rival_team);
+        e.teams[keeper_team].players[keeper].pos = Vec2::new(5.5, 34.0);
+        e.teams[rival_team].players[challenger].pos = Vec2::new(6.4, 34.0);
+        e.teams[rival_team].players[challenger].vel = Vec2::new(-4.0, 0.0);
+        e.teams[rival_team].players[challenger].tackle_cooldown = 0.0;
+        e.ball.owner = Some(PlayerRef {
+            team: keeper_team,
+            player: keeper,
+        });
+        e.ball.pos = e.teams[keeper_team].players[keeper].pos;
+        e.keeper_holding_hands[keeper_team] = true;
+        (e, keeper_team, challenger)
+    }
+
+    #[test]
+    fn challenging_the_keeper_holding_the_ball_is_a_foul_and_a_yellow() {
+        let (mut e, keeper_team, challenger) = keeper_challenge_scene(1300);
+        let rival_team = 1 - keeper_team;
+        let owner = e.ball.owner.expect("el arquero tiene el balón");
+        e.try_tackle_committed(rival_team, challenger, owner, true);
+
+        assert_eq!(e.stats.keeper_challenges[rival_team], 1);
+        assert_eq!(e.stats.fouls[rival_team], 1);
+        assert_eq!(e.teams[rival_team].players[challenger].yellow_cards, 1);
+        assert!(!e.teams[rival_team].players[challenger].sent_off);
+        // El arquero no perdió la pelota: reanuda su equipo.
+        assert!(
+            matches!(
+                e.phase,
+                MatchPhase::Restart {
+                    kind: RestartKind::FreeKick,
+                    team,
+                } if team == keeper_team
+            ),
+            "debía quedar tiro libre para el equipo del arquero: {:?}",
+            e.phase
+        );
+        // Y la infracción queda registrada para anular un gol inmediato.
+        assert!(e.last_infraction.is_some());
+    }
+
+    #[test]
+    fn a_violent_slide_on_the_keeper_is_a_red_card() {
+        let (mut e, keeper_team, challenger) = keeper_challenge_scene(1301);
+        let rival_team = 1 - keeper_team;
+        e.teams[rival_team].players[challenger].slide_timer = 0.5;
+        e.teams[rival_team].players[challenger].vel = Vec2::new(-9.0, 0.0);
+        let owner = e.ball.owner.expect("el arquero tiene el balón");
+        e.try_tackle_committed(rival_team, challenger, owner, true);
+
+        assert!(e.teams[rival_team].players[challenger].sent_off, "roja directa");
+        assert_eq!(e.stats.red_cards[rival_team], 1);
+        assert_eq!(e.stats.keeper_challenges[rival_team], 1);
+    }
+
+    #[test]
+    fn a_goal_right_after_challenging_the_keeper_is_disallowed() {
+        let (mut e, keeper_team, challenger) = keeper_challenge_scene(1302);
+        let rival_team = 1 - keeper_team;
+        let owner = e.ball.owner.expect("el arquero tiene el balón");
+        e.try_tackle_committed(rival_team, challenger, owner, true);
+        // Aun si el balón entrara en el arco rival tras la carga, el gol del
+        // infractor no vale: la infracción previa lo anula (Leyes 10 y 12).
+        e.ball.owner = Some(PlayerRef {
+            team: rival_team,
+            player: challenger,
+        });
+        e.ball.last_touch = Some(PlayerRef {
+            team: rival_team,
+            player: challenger,
+        });
+        let side = e.defending_goal_side(keeper_team);
+        let before = e.teams[rival_team].score;
+        e.score_goal(side);
+        assert_eq!(
+            e.teams[rival_team].score, before,
+            "el gol tras la carga debe anularse"
         );
     }
 
@@ -16940,7 +17482,9 @@ mod tests {
         let defender = 1;
         let rival = 1;
         e.teams[0].players[defender].on_pitch = true;
-        e.teams[0].players[defender].pos = Vec2::new(55.0, 34.0);
+        // A más de [`ENGAGE_RADIUS`] del portador: la escena mide marcaje, no
+        // el cierre 1v1 (que tiene sus propias pruebas).
+        e.teams[0].players[defender].pos = Vec2::new(45.0, 34.0);
         e.teams[1].players[0].on_pitch = true;
         e.teams[1].players[0].position = rb_data::Position::Gk;
         e.teams[1].players[0].pos = Vec2::new(100.0, 34.0);
@@ -17197,4 +17741,138 @@ mod tests {
         let presser = e.defence_off_ball_input(0, 2, base, chaser);
         assert_eq!(presser.cover_rank, None);
     }
+
+    // -----------------------------------------------------------------
+    // Ola 4: IA defensiva que se involucra
+    // -----------------------------------------------------------------
+
+    #[test]
+    fn a_close_defender_engages_the_carrier_one_vs_one() {
+        let (mut e, _, _) = marking_scene(1400);
+        // A menos de ENGAGE_RADIUS el defensor encara al portador.
+        e.teams[0].players[1].pos = Vec2::new(55.0, 34.0);
+        let carrier = e.teams[1].players[1].pos;
+        let engage = e.engage_target(0, 1).expect("debía encarar al portador");
+        assert!(
+            engage.distance(carrier) <= 2.0,
+            "cierra al portador: {engage:?} vs {carrier:?}"
+        );
+        // Del lado del arco propio: entre el portador y su arco.
+        let own_goal = geometry::goal_center(e.defending_goal_side(0));
+        assert!((engage - own_goal).length() < (carrier - own_goal).length());
+        // Lejos, no se abandona la marca ni la línea.
+        e.teams[1].players[1].pos = Vec2::new(100.0, 34.0);
+        e.ball.pos = e.teams[1].players[1].pos;
+        assert!(e.engage_target(0, 1).is_none());
+    }
+
+    #[test]
+    fn rival_defenders_step_to_the_carrier_when_attacking() {
+        let (mut e, _, _) = marking_scene(1401);
+        // Dos defensores del equipo 0 a distancia de jugada del portador.
+        e.teams[0].players[2].on_pitch = true;
+        e.teams[0].players[2].pos = Vec2::new(52.0, 36.0);
+        e.teams[0].players[3].on_pitch = true;
+        e.teams[0].players[3].pos = Vec2::new(55.0, 33.0);
+        let carrier = e.teams[1].players[1].pos;
+        let target = e.compute_target(0, 3, None, Some(1));
+        assert!(
+            target.distance(carrier) < 3.0,
+            "el más cercano cierra al portador: {target:?} vs {carrier:?}"
+        );
+    }
+
+    #[test]
+    fn off_ball_defenders_block_the_best_pass_lane() {
+        let (mut e, _, _) = marking_scene(1402);
+        e.teams[1].players[2].on_pitch = true;
+        e.teams[1].players[2].pos = Vec2::new(70.0, 20.0);
+        let base = Vec2::new(45.0, 34.0);
+        let (lane, weight) = e
+            .block_lane_target(0, 1, base)
+            .expect("hay un carril que bloquear");
+        assert!(weight > 0.0 && weight < 0.5, "peso moderado: {weight}");
+        let carrier = e.teams[1].players[1].pos;
+        let receiver = e
+            .best_pass_option(1, 1, true)
+            .map(|i| e.teams[1].players[i].pos)
+            .expect("el rival tiene una opción de pase");
+        let off = geometry::point_segment_distance(lane, carrier, receiver);
+        assert!(off < 1.0, "el bloqueo cae sobre el carril: {off}");
+    }
+
+    #[test]
+    fn a_marking_defender_does_not_abandon_his_zone() {
+        let (mut e, _, _) = marking_scene(1403);
+        e.teams[0].players[1].position = rb_data::Position::Cb;
+        // El rival se va lejos del puesto: el defensor lo sigue, pero el bloque
+        // no se rompe (sin la disciplina de posición el objetivo sería ~70 m).
+        e.teams[1].players[1].pos = Vec2::new(95.0, 36.0);
+        e.ball.pos = e.teams[1].players[1].pos;
+        let base = {
+            let p = &e.teams[0].players[1];
+            e.tactical_base(0, p, false)
+        };
+        let target = e.compute_target(0, 1, None, Some(1));
+        assert!(
+            target.distance(base) <= 23.0,
+            "vuelve al bloque: {target:?} vs base {base:?}"
+        );
+    }
+
+    #[test]
+    fn central_advance_counts_forward_metres_in_the_middle_only() {
+        let mut e = engine(CompetitionRules::standard(), 1404);
+        e.phase = MatchPhase::Playing;
+        let dir = e.teams[0].attacking_dir;
+        e.ball.owner = Some(PlayerRef { team: 0, player: 0 });
+        e.ball.pos = Vec2::new(geometry::CENTER.x, geometry::CENTER.y);
+        e.track_central_advance();
+        e.ball.pos = Vec2::new(geometry::CENTER.x + dir * 5.0, geometry::CENTER.y);
+        e.track_central_advance();
+        assert!((e.stats.central_advance[0] - 5.0).abs() < 0.01);
+        // Salir del corredor corta la medición.
+        e.ball.pos = Vec2::new(geometry::CENTER.x + dir * 10.0, 5.0);
+        e.track_central_advance();
+        e.ball.pos = Vec2::new(geometry::CENTER.x + dir * 15.0, geometry::CENTER.y);
+        e.track_central_advance();
+        assert!(
+            (e.stats.central_advance[0] - 5.0).abs() < 0.01,
+            "no suma el tramo fuera del corredor"
+        );
+        // Pasar para atrás no suma avance.
+        e.ball.pos = Vec2::new(geometry::CENTER.x + dir * 12.0, geometry::CENTER.y);
+        e.track_central_advance();
+        assert!((e.stats.central_advance[0] - 5.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn a_full_match_records_one_v_one_and_central_advance_metrics() {
+        let mut e = engine(CompetitionRules::standard(), 4243);
+        // Ritmo realista: con el reloj muy acelerado apenas hay contacto.
+        e.set_time_scale(12.0);
+        e.simulate_to_end();
+        assert!(
+            e.stats.duels.iter().sum::<u32>() > 0,
+            "hubo duelos 1v1: {:?}",
+            e.stats.duels
+        );
+        assert!(
+            e.stats.duels_won.iter().sum::<u32>() > 0,
+            "alguno se ganó: {:?} de {:?} (quites {:?})",
+            e.stats.duels_won,
+            e.stats.duels,
+            e.stats.tackles
+        );
+        for t in 0..2 {
+            assert!(e.stats.duels_won[t] <= e.stats.duels[t]);
+            assert_eq!(e.stats.duels_won[t] + e.stats.duels_lost[t], e.stats.duels[t]);
+        }
+        assert!(
+            e.stats.central_advance.iter().sum::<f32>() > 0.0,
+            "hubo avance por el centro: {:?}",
+            e.stats.central_advance
+        );
+    }
+
 }

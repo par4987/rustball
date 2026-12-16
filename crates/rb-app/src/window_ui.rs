@@ -31,6 +31,8 @@ use rb_sim::{
     KeeperAction, MatchConfig, MatchEngine, MatchEvent, MatchEventKind, MatchPlayer, MatchScore,
     PlayerInput, RestartKind,
 };
+// La tarjeta del partido no es la tarjeta de los menús (`rb_ui::hub::CardKind`).
+use rb_sim::{CardKind as MatchCardKind, CardReason};
 use rb_ui::{
     Action, AppState, CoachMode, CoachWatcher, Command, FormationHit, FormationInput,
     FormationOutcome, GamePlanBook,
@@ -1665,6 +1667,9 @@ pub fn snapshot(world: World, dir: &str) -> io::Result<()> {
             minute: replay_engine.clock.elapsed / 60.0,
             scorer_team: 0,
             scorer_number: replay_scorer.map(|(_, number)| number),
+            kind: ReplayKind::Goal,
+            note: String::new(),
+            note_color: Color::rgb(255, 210, 60),
         };
         render_replay(
             &mut match_fb,
@@ -1680,6 +1685,59 @@ pub fn snapshot(world: World, dir: &str) -> io::Result<()> {
             None,
         );
         write_bmp(&match_fb, &format!("{dir}/replay.bmp"))?;
+        // Repetición de tarjetas: el mismo sistema con el motivo y el jugador
+        // sancionado en el cartel (amarilla y roja).
+        let carded = replay_engine.teams[1]
+            .players
+            .iter()
+            .find(|player| player.on_pitch && !player.sent_off && !player.is_goalkeeper());
+        let carded_name = carded
+            .map(|player| format!("Nº {} {}", player.number, player.name))
+            .unwrap_or_default();
+        let carded_number = carded.map(|player| player.number);
+        for (card, reason, slug) in [
+            (MatchCardKind::Yellow, CardReason::Foul, "yellow"),
+            (
+                MatchCardKind::Red,
+                CardReason::SeriousFoulPlay,
+                "red",
+            ),
+        ] {
+            let mut card_replay = replay.clone();
+            card_replay.kind = ReplayKind::Card {
+                card,
+                second_yellow: false,
+            };
+            card_replay.note = format!(
+                "{} · {}",
+                match card {
+                    MatchCardKind::Yellow => "AMARILLA",
+                    MatchCardKind::Red => "ROJA",
+                },
+                reason.label()
+            );
+            card_replay.note_color = card_replay_color(card);
+            card_replay.scorer = carded_name.clone();
+            card_replay.team_name = replay_engine.teams[1].name.clone();
+            card_replay.team_color = away_color;
+            card_replay.minute = 41.0;
+            card_replay.scorer_team = 1;
+            card_replay.scorer_number = carded_number;
+            render_replay(
+                &mut match_fb,
+                &card_replay,
+                &replay_engine.teams[0].name,
+                &replay_engine.teams[1].name,
+                home_color,
+                away_color,
+                home_gk,
+                away_gk,
+                &replay_engine,
+                8.0,
+                None,
+            );
+            write_bmp(&match_fb, &format!("{dir}/replay_card_{slug}.bmp"))?;
+        }
 
         // Captura de la tanda de penales interactiva.
         let mut shootout_engine = MatchEngine::new(
@@ -2107,6 +2165,103 @@ pub fn snapshot(world: World, dir: &str) -> io::Result<()> {
                 }
             }
             write_bmp(&faces_fb, &format!("{dir}/faces3d.bmp"))?;
+
+            // Primer plano de manos: la mano colgada (relajada), corriendo,
+            // rematando, con los brazos arriba (cabezazo), en guante de arquero
+            // y en un giro. Se comparan entre sí para leer la apertura y el
+            // recogimiento de los dedos.
+            let mut hands_fb = Framebuffer::new(1280, 720);
+            let mut hands_depth = rb_render::DepthBuffer::new(1280, 720);
+            let hands_center_x = PITCH_LENGTH * 0.5;
+            let hands_camera = Camera::new(
+                rb_render::Vec3::new(hands_center_x, 30.0, 1.35),
+                rb_render::Vec3::new(hands_center_x, 34.0, 1.15),
+                34f32.to_radians(),
+            );
+            rb_render::draw_match_view_at(
+                &mut hands_fb,
+                &hands_camera,
+                &StadiumStyle::default(),
+                0.0,
+            );
+            // (pose, acción, arquero, lateral, etiqueta)
+            let hands: [(rb_sim::PlayerPose, f32, bool, f32, &str); 6] = [
+                (rb_sim::PlayerPose::Idle, 0.0, false, 0.0, "Relajada"),
+                (rb_sim::PlayerPose::Sprint, 0.0, false, 0.0, "Carrera"),
+                (rb_sim::PlayerPose::Kick, 1.0, false, 0.0, "Remate"),
+                (rb_sim::PlayerPose::Header, 1.0, false, 0.0, "Cabezazo"),
+                (rb_sim::PlayerPose::Turn, 0.0, false, 0.9, "Giro"),
+                (rb_sim::PlayerPose::Dive, 0.5, true, 0.8, "Guante"),
+            ];
+            let hands_viewport = (hands_fb.width() as u32, hands_fb.height() as u32);
+            let mut hands_labels = Vec::new();
+            for (index, (pose, action, keeper, lateral, label)) in hands.into_iter().enumerate() {
+                let px = hands_center_x - 1.375 + index as f32 * 0.55;
+                let py = 34.0;
+                let build =
+                    crate::player_model::PlayerBuild::for_player(index as u8 + 1, 60, 60, keeper);
+                let rig = crate::player_rig::rig_for(
+                    pose,
+                    &crate::player_rig::GaitInput {
+                        speed: if pose == rb_sim::PlayerPose::Idle {
+                            0.2
+                        } else {
+                            6.0
+                        },
+                        max_speed: 8.0,
+                        lateral,
+                        dive_side: lateral,
+                        action,
+                        action_weight: if action > 0.0 { 1.0 } else { 0.0 },
+                        keeper,
+                        phase: index as f32 * 1.3,
+                        time: index as f32 * 0.4,
+                        ..crate::player_rig::GaitInput::default()
+                    },
+                );
+                let kit = if keeper {
+                    home_gk
+                } else if index % 2 == 0 {
+                    home_color
+                } else {
+                    away_color
+                };
+                let mesh = crate::player_model::player_mesh(
+                    &rig,
+                    kit,
+                    crate::player_model::skin_tone(index as u8 + 1, index as u32),
+                    &build,
+                    crate::player_model::PlayerDetail::High,
+                );
+                let transform =
+                    rb_render::Transform3::new(rb_render::Vec3::new(px, py, 0.0), -std::f32::consts::FRAC_PI_2, 1.0);
+                rb_render::draw_mesh(
+                    &mut hands_fb,
+                    &mut hands_depth,
+                    &hands_camera,
+                    &mesh,
+                    &transform,
+                    &rb_render::Lighting::default(),
+                );
+                hands_labels.push((label, px, py));
+            }
+            // AA sobre las figuras y después los rótulos, que quedan nítidos.
+            apply_edge_aa(&mut hands_fb, EDGE_AA);
+            for (label, px, py) in hands_labels {
+                if let Some(projected) =
+                    hands_camera.project(Vec2::new(px, py - 1.6), hands_viewport)
+                {
+                    text::draw_text(
+                        &mut hands_fb,
+                        projected.x as i32 - text::text_width(label, 1) / 2,
+                        projected.y as i32,
+                        label,
+                        Color::rgb(240, 240, 220),
+                        1,
+                    );
+                }
+            }
+            write_bmp(&hands_fb, &format!("{dir}/hands3d.bmp"))?;
         }
 
         // Penal jugable: escenas del pateador y del arquero humanos, el remate
@@ -7505,6 +7660,8 @@ fn play_match(
     let mut replay: Option<ReplayState> = None;
     let mut celebration: Option<Celebration> = None;
     let mut pending_replay: Option<Vec<ReplayFrame>> = None;
+    // Tarjeta que espera su repetición: se arranca al terminar el lote de eventos.
+    let mut pending_card_replay: Option<CardReplayPlan> = None;
     // Momentos destacados recientes (gol, atajada, falta...) para la barra HUD.
     let mut moments: Vec<rb_render::Moment> = Vec::new();
     // Fundido entre juego, festejo y repetición.
@@ -7992,6 +8149,9 @@ fn play_match(
                             minute: current.minute,
                             scorer_team: current.team_index,
                             scorer_number: current.scorer_number,
+                            kind: ReplayKind::Goal,
+                            note: String::new(),
+                            note_color: Color::rgb(255, 210, 60),
                         });
                     }
                     transition.trigger(0.6);
@@ -8427,8 +8587,26 @@ fn play_match(
                 }
                 // El relato con contexto recibe los hechos que tienen voz propia.
                 narrative_session.push_event(&engine, &event.kind);
+                // Tarjetas: se acumula el plan y la repetición arranca al
+                // cerrar el lote (una doble amarilla emite amarilla y roja).
+                if let Some(plan) = card_replay_plan(event) {
+                    merge_card_replay_plan(&mut pending_card_replay, plan);
+                }
             }
             event_index = engine.events().len();
+            if let Some(state) = take_card_replay(
+                &mut pending_card_replay,
+                &engine,
+                &history,
+                home_color,
+                away_color,
+                celebration.is_some() || replay.is_some(),
+            ) {
+                replay = Some(state);
+                // El cartel del árbitro ya está en el cartel de la repetición.
+                card_overlay = None;
+                transition.trigger(0.45);
+            }
             mood_timer = (mood_timer - dt).max(0.0);
             if mood_timer <= 0.0 {
                 let attacking = engine.ball.pos.x < 35.0 || engine.ball.pos.x > 70.0;
@@ -8756,6 +8934,18 @@ struct ReplayPlayer {
     build: crate::player_model::PlayerBuild,
 }
 
+/// Qué jugada repite el clip: un gol o una tarjeta mostrada por el árbitro.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ReplayKind {
+    Goal,
+    /// Tarjeta (amarilla o roja) con su motivo.
+    Card {
+        card: MatchCardKind,
+        // Se conserva para el cartel de la doble amarilla.
+        second_yellow: bool,
+    },
+}
+
 #[derive(Debug, Clone)]
 struct ReplayState {
     frames: Vec<ReplayFrame>,
@@ -8767,6 +8957,12 @@ struct ReplayState {
     minute: f32,
     scorer_team: usize,
     scorer_number: Option<u8>,
+    /// Jugada que se repite (gol o tarjeta).
+    kind: ReplayKind,
+    /// Motivo que muestra el cartel (vacío en un gol).
+    note: String,
+    /// Color del motivo: el de la tarjeta, dorado en un gol.
+    note_color: Color,
 }
 
 impl ReplayState {
@@ -8902,6 +9098,156 @@ fn start_celebration(
         scorer_number,
         style,
     });
+}
+
+/// Cuadros que se repiten en un clip de tarjeta: más corto que el de un gol
+/// (la falta se entiende en un par de segundos y no conviene cortar el juego).
+const CARD_REPLAY_FRAMES: usize = 110;
+
+/// Plan de repetición de una tarjeta, armado desde el evento del motor.
+#[derive(Debug, Clone, PartialEq)]
+struct CardReplayPlan {
+    card: MatchCardKind,
+    reason: CardReason,
+    second_yellow: bool,
+    team: TeamId,
+    player: PlayerId,
+    minute: f32,
+}
+
+/// Plan de repetición para un evento: sólo las tarjetas. El detalle
+/// (`CardDetail`) llega junto al cartel clásico y trae motivo y jugador, así que
+/// la repetición explica la sanción sin cruzar el log de tarjetas.
+fn card_replay_plan(event: &MatchEvent) -> Option<CardReplayPlan> {
+    let MatchEventKind::CardDetail {
+        team,
+        player,
+        card,
+        reason,
+        second_yellow,
+    } = &event.kind
+    else {
+        return None;
+    };
+    Some(CardReplayPlan {
+        card: *card,
+        reason: *reason,
+        second_yellow: *second_yellow,
+        team: *team,
+        player: *player,
+        minute: event.minute,
+    })
+}
+
+/// Peso de una tarjeta para decidir cuál se repite si llegan dos juntas: la
+/// roja manda sobre la amarilla y la roja directa sobre la doble amarilla.
+fn card_replay_rank(card: MatchCardKind, second_yellow: bool) -> u8 {
+    match (card, second_yellow) {
+        (MatchCardKind::Yellow, _) => 1,
+        (MatchCardKind::Red, true) => 2,
+        (MatchCardKind::Red, false) => 3,
+    }
+}
+
+/// Acumula el plan de la tarjeta más grave del lote de eventos: una doble
+/// amarilla emite amarilla y roja en el mismo cuadro y se repite una sola vez.
+fn merge_card_replay_plan(slot: &mut Option<CardReplayPlan>, plan: CardReplayPlan) {
+    let replace = slot
+        .as_ref()
+        .map(|previous| {
+            card_replay_rank(plan.card, plan.second_yellow)
+                > card_replay_rank(previous.card, previous.second_yellow)
+        })
+        .unwrap_or(true);
+    if replace {
+        *slot = Some(plan);
+    }
+}
+
+/// Texto del motivo para el cartel de la repetición.
+fn card_replay_note(plan: &CardReplayPlan) -> String {
+    let card = match (plan.card, plan.second_yellow) {
+        (MatchCardKind::Red, true) => "ROJA · DOBLE AMARILLA",
+        (MatchCardKind::Red, false) => "ROJA",
+        (MatchCardKind::Yellow, _) => "AMARILLA",
+    };
+    format!("{card} · {}", plan.reason.label())
+}
+
+/// Color del cartel del motivo: el amarillo o el rojo de la tarjeta.
+fn card_replay_color(card: MatchCardKind) -> Color {
+    match card {
+        MatchCardKind::Yellow => Color::rgb(250, 210, 40),
+        MatchCardKind::Red => Color::rgb(230, 60, 50),
+    }
+}
+
+/// Arma la repetición de una tarjeta desde los cuadros ya capturados.
+fn card_replay_state(
+    engine: &MatchEngine,
+    plan: &CardReplayPlan,
+    history: &VecDeque<ReplayFrame>,
+    home_color: Color,
+    away_color: Color,
+) -> Option<ReplayState> {
+    if history.is_empty() {
+        return None;
+    }
+    let frames: Vec<ReplayFrame> = history
+        .iter()
+        .rev()
+        .take(CARD_REPLAY_FRAMES)
+        .rev()
+        .cloned()
+        .collect();
+    let team_index = engine.team_index(plan.team)?;
+    let team_name = engine.teams[team_index].name.clone();
+    let team_color = if team_index == 0 {
+        home_color
+    } else {
+        away_color
+    };
+    let sanctioned = engine
+        .teams
+        .iter()
+        .flat_map(|team| team.players.iter())
+        .find(|player| player.player_id == plan.player);
+    Some(ReplayState {
+        frames,
+        index: 0,
+        timer: 0.0,
+        scorer: sanctioned
+            .map(|player| format!("Nº {} {}", player.number, player.name))
+            .unwrap_or_default(),
+        team_name,
+        team_color,
+        minute: plan.minute,
+        scorer_team: team_index,
+        scorer_number: sanctioned.map(|player| player.number),
+        kind: ReplayKind::Card {
+            card: plan.card,
+            second_yellow: plan.second_yellow,
+        },
+        note: card_replay_note(plan),
+        note_color: card_replay_color(plan.card),
+    })
+}
+
+/// Consume el plan acumulado y arranca la repetición si no hay otra escena en
+/// curso (un gol manda: su festejo y su repetición no se pisan).
+fn take_card_replay(
+    pending: &mut Option<CardReplayPlan>,
+    engine: &MatchEngine,
+    history: &VecDeque<ReplayFrame>,
+    home_color: Color,
+    away_color: Color,
+    busy: bool,
+) -> Option<ReplayState> {
+    let plan = pending.take()?;
+    if busy {
+        return None;
+    }
+    card_replay_state(engine, &plan, history, home_color, away_color)
 }
 
 fn capture_frame(engine: &MatchEngine) -> ReplayFrame {
@@ -9098,7 +9444,26 @@ fn render_replay(
                 0.0
             };
             let phase = state.index as f32 * 0.26 + player.number as f32 * 0.7;
-            let rig = rig_from_context(player.pose, &context, phase, action_weight);
+            let mut rig = rig_from_context(player.pose, &context, phase, action_weight);
+            // Transición entre cuadros: la pose del cuadro siguiente pesa como
+            // la interpolación de posiciones, así un cambio de pose
+            // (correr → remate) se funde en vez de cortar a 30 cuadros por
+            // segundo. Es sólo matemática de rigs: no agrega mallas.
+            if let Some(other) = following {
+                let other_weight = if matches!(
+                    other.pose,
+                    rb_sim::PlayerPose::Kick
+                        | rb_sim::PlayerPose::Header
+                        | rb_sim::PlayerPose::Slide
+                        | rb_sim::PlayerPose::Dive
+                ) {
+                    1.0
+                } else {
+                    0.0
+                };
+                let other_rig = rig_from_context(other.pose, &context, phase + 0.26, other_weight);
+                rig = crate::player_rig::lerp_rig(rig, other_rig, mix * 0.65);
+            }
             figures.push(Figure3D::new(
                 position,
                 facing,
@@ -9147,6 +9512,8 @@ fn render_replay(
             minute: state.minute,
             angle: rb_render::replay_angle_index(progress),
             speed: rb_render::replay_speed(progress),
+            note: &state.note,
+            note_color: state.note_color,
         },
         time,
     );
@@ -14686,6 +15053,9 @@ mod tests {
             minute: 12.0,
             scorer_team: 0,
             scorer_number: None,
+            kind: ReplayKind::Goal,
+            note: String::new(),
+            note_color: Color::rgb(255, 210, 60),
         };
         let render = |home: Color, away: Color| {
             let mut fb = Framebuffer::new(640, 360);
@@ -14719,6 +15089,220 @@ mod tests {
             changed > 400,
             "la repetición no dibuja figuras 3D: {changed} píxeles cambiaron"
         );
+    }
+
+    #[test]
+    fn card_events_plan_a_single_replay_with_reason() {
+        let engine = engine_for_pause();
+        let team = engine.teams[0].team_id;
+        let player = engine.teams[0].players[0].player_id;
+        let yellow = MatchEvent {
+            minute: 23.5,
+            kind: MatchEventKind::CardDetail {
+                team,
+                player,
+                card: MatchCardKind::Yellow,
+                reason: CardReason::Foul,
+                second_yellow: false,
+            },
+        };
+        let plan = card_replay_plan(&yellow).expect("la amarilla se repite");
+        assert_eq!(plan.card, MatchCardKind::Yellow);
+        assert_eq!(plan.reason, CardReason::Foul);
+        assert_eq!(plan.team, team);
+        assert_eq!(plan.player, player);
+        assert_eq!(plan.minute, 23.5);
+        let note = card_replay_note(&plan);
+        assert!(note.contains("AMARILLA"), "{note}");
+        assert!(note.contains("falta"), "{note}");
+
+        // Otros eventos del partido no disparan una repetición.
+        for kind in [
+            MatchEventKind::Foul { team, player },
+            MatchEventKind::Kickoff { team },
+            MatchEventKind::YellowCard { team, player },
+            MatchEventKind::Goal {
+                team,
+                scorer: Some(player),
+                own_goal: false,
+            },
+        ] {
+            assert!(
+                card_replay_plan(&MatchEvent { minute: 1.0, kind }).is_none(),
+                "sólo las tarjetas se repiten"
+            );
+        }
+
+        // Doble amarilla: el lote trae amarilla y roja; queda una sola, la roja.
+        let mut pending = None;
+        merge_card_replay_plan(&mut pending, plan.clone());
+        let red = CardReplayPlan {
+            card: MatchCardKind::Red,
+            reason: CardReason::SecondYellow,
+            second_yellow: true,
+            ..plan.clone()
+        };
+        merge_card_replay_plan(&mut pending, red);
+        let chosen = pending.expect("hay plan");
+        assert_eq!(chosen.card, MatchCardKind::Red);
+        assert!(card_replay_note(&chosen).contains("DOBLE AMARILLA"));
+        // Y al revés (roja primero) la amarilla posterior no la pisa.
+        let mut pending = None;
+        merge_card_replay_plan(&mut pending, chosen.clone());
+        merge_card_replay_plan(&mut pending, plan);
+        assert_eq!(pending.unwrap().card, MatchCardKind::Red);
+        // Una roja directa pesa más que una doble amarilla.
+        assert!(
+            card_replay_rank(MatchCardKind::Red, false)
+                > card_replay_rank(MatchCardKind::Red, true)
+        );
+        assert!(
+            card_replay_rank(MatchCardKind::Red, true)
+                > card_replay_rank(MatchCardKind::Yellow, false)
+        );
+    }
+
+    #[test]
+    fn card_replay_uses_history_and_consumes_its_plan_once() {
+        let mut engine = engine_for_pause();
+        for _ in 0..30 {
+            engine.step(1.0 / 60.0);
+        }
+        let mut history = VecDeque::new();
+        for _ in 0..CARD_REPLAY_FRAMES + 20 {
+            history.push_back(capture_frame(&engine));
+        }
+        let team = engine.teams[0].team_id;
+        let sanctioned = engine.teams[0].players[0].player_id;
+        let plan = CardReplayPlan {
+            card: MatchCardKind::Yellow,
+            reason: CardReason::Spa,
+            second_yellow: false,
+            team,
+            player: sanctioned,
+            minute: 31.0,
+        };
+        let state = card_replay_state(&engine, &plan, &history, Color::RED, Color::BLUE)
+            .expect("hay repetición");
+        // Se repite sólo la ventana corta del clip, no toda la historia.
+        assert_eq!(state.frames.len(), CARD_REPLAY_FRAMES);
+        assert_eq!(state.index, 0);
+        assert_eq!(state.minute, 31.0);
+        assert_eq!(state.team_name, engine.teams[0].name);
+        assert_eq!(state.team_color, Color::RED);
+        assert_eq!(state.scorer_team, 0);
+        assert_eq!(state.scorer_number, Some(engine.teams[0].players[0].number));
+        assert!(
+            state.scorer.contains(&engine.teams[0].players[0].name),
+            "{}",
+            state.scorer
+        );
+        assert!(state.note.starts_with("AMARILLA"), "{}", state.note);
+        assert_eq!(state.note_color, card_replay_color(MatchCardKind::Yellow));
+        assert!(matches!(
+            state.kind,
+            ReplayKind::Card {
+                card: MatchCardKind::Yellow,
+                second_yellow: false
+            }
+        ));
+
+        // Sin cuadros guardados no hay repetición.
+        assert!(
+            card_replay_state(&engine, &plan, &VecDeque::new(), Color::RED, Color::BLUE).is_none()
+        );
+        // Con otra escena en curso el plan se descarta (el gol manda).
+        let mut pending = Some(plan.clone());
+        assert!(
+            take_card_replay(
+                &mut pending,
+                &engine,
+                &history,
+                Color::RED,
+                Color::BLUE,
+                true
+            )
+            .is_none()
+        );
+        assert!(pending.is_none(), "el plan se consume una sola vez");
+        // Sin otra escena arranca la repetición.
+        let mut pending = Some(plan);
+        assert!(
+            take_card_replay(
+                &mut pending,
+                &engine,
+                &history,
+                Color::RED,
+                Color::BLUE,
+                false
+            )
+            .is_some()
+        );
+        assert!(pending.is_none());
+    }
+
+    #[test]
+    fn replay_card_badge_draws_the_reason_over_the_pitch() {
+        // Mismo cuadro con y sin motivo: cambia la franja del cartel (arriba a
+        // la izquierda), no la cancha ni el HUD.
+        let mut engine = engine_for_pause();
+        for _ in 0..20 {
+            engine.step(1.0 / 60.0);
+        }
+        let frame = capture_frame(&engine);
+        let base = ReplayState {
+            frames: vec![frame.clone(), frame],
+            index: 1,
+            timer: 0.0,
+            scorer: "Nº 7 J. Pérez".to_string(),
+            team_name: engine.teams[0].name.clone(),
+            team_color: Color::RED,
+            minute: 22.0,
+            scorer_team: 0,
+            scorer_number: Some(7),
+            kind: ReplayKind::Goal,
+            note: String::new(),
+            note_color: Color::rgb(255, 210, 60),
+        };
+        let card = ReplayState {
+            kind: ReplayKind::Card {
+                card: MatchCardKind::Red,
+                second_yellow: false,
+            },
+            note: "ROJA · juego brusco grave".to_string(),
+            note_color: card_replay_color(MatchCardKind::Red),
+            ..base.clone()
+        };
+        let render = |state: &ReplayState| {
+            let mut fb = Framebuffer::new(640, 360);
+            render_replay(
+                &mut fb,
+                state,
+                "LOCAL",
+                "VISITANTE",
+                Color::RED,
+                Color::BLUE,
+                Color::GREEN,
+                Color::rgb(255, 136, 0),
+                &engine,
+                2.0,
+                None,
+            );
+            fb.pixels().to_vec()
+        };
+        let plain = render(&base);
+        let with_note = render(&card);
+        let mut changed = 0usize;
+        for y in 90..160 {
+            for x in 0..300 {
+                if plain[y * 640 + x] != with_note[y * 640 + x] {
+                    changed += 1;
+                }
+            }
+        }
+        assert!(changed > 150, "el motivo no se dibuja: {changed} píxeles");
+        // Determinista: el mismo estado dibuja lo mismo.
+        assert_eq!(render(&card), with_note);
     }
 
     #[test]

@@ -40,7 +40,13 @@ const AMBIENCE_DUCK_DEPTH: f32 = 0.30;
 /// Cuánto baja el canto con la tensión máxima: la tribuna tensa canta menos.
 const CHANT_TENSION_DEPTH: f32 = 0.35;
 /// Cuánto agacha el ambiente (tribuna, canto, música, clima) mientras habla la voz.
-const VOICE_AMBIENCE_DUCK_DEPTH: f32 = 0.55;
+const VOICE_AMBIENCE_DUCK_DEPTH: f32 = 0.72;
+/// Ganancia de compensación de la voz del relato.
+///
+/// Los clips de TTS (Piper/SAPI) suelen venir con picos bajos: este empuje fijo
+/// pone el relato por encima de la tribuna sin depender del motor de voz ni del
+/// volumen que elija la app (que sigue mandando por el bus de voz).
+const COMMENTARY_GAIN: f32 = 1.8;
 /// Cuánto se agacha la voz bajo los efectos de juego para no taparlos.
 const VOICE_FX_DUCK_DEPTH: f32 = 0.35;
 /// Segundos que tarda la voz en entrar o salir (evita clicks).
@@ -813,7 +819,8 @@ impl Mixer {
                 acc += self.speech.samples[self.speech.position]
                     * self.speech.gain
                     * voice_gain
-                    * voice_fx_duck;
+                    * voice_fx_duck
+                    * COMMENTARY_GAIN;
                 self.speech.position += 1;
             }
 
@@ -1771,5 +1778,149 @@ mod tests {
             mixer.stand_chant().is_some(),
             "la tribuna se quedó sin canto"
         );
+    }
+
+    /// Señal de prueba con forma de clip de voz: seno con envolvente suave.
+    fn voice_clip(sample_rate: u32, seconds: f32, amp: f32) -> Vec<f32> {
+        let sr = sample_rate as f32;
+        let len = (sr * seconds) as usize;
+        (0..len)
+            .map(|i| {
+                let t = i as f32 / sr;
+                let envelope = (t / 0.02).min(1.0) * ((seconds - t) / 0.05).clamp(0.0, 1.0);
+                (std::f32::consts::TAU * 220.0 * t).sin() * amp * envelope
+            })
+            .collect()
+    }
+
+    /// RMS de un bloque con un setup dado, después de asentar las rampas.
+    fn settled_rms(setup: &dyn Fn(&mut Mixer), seconds: f32) -> f64 {
+        let sr = 44_100u32;
+        let mut mixer = Mixer::new(sr);
+        mixer.set_volume(1.0);
+        setup(&mut mixer);
+        let _ = mix(&mut mixer, sr as usize);
+        rms(&mix(&mut mixer, (sr as f32 * seconds) as usize))
+    }
+
+    #[test]
+    fn commentary_sits_above_the_crowd() {
+        let crowd = settled_rms(
+            &|mixer| {
+                mixer.start_crowd();
+                mixer.set_crowd_intensity(0.5);
+            },
+            0.5,
+        );
+        // Clip típico de TTS: pico bajo (0,25) y el volumen por defecto del
+        // relato en la app (70 %).
+        let speech = settled_rms(
+            &|mixer| {
+                mixer.set_bus_volume(AudioBus::Voice, 0.7);
+                mixer.play_speech(voice_clip(44_100, 3.0, 0.25));
+            },
+            0.5,
+        );
+        assert!(crowd > 0.0, "la tribuna quedó muda");
+        assert!(
+            speech > crowd * 1.2,
+            "el relato no se destaca sobre la tribuna: {speech} vs {crowd}"
+        );
+    }
+
+    #[test]
+    fn commentary_volume_is_configurable() {
+        let energy = |volume: f32| {
+            settled_rms(
+                &move |mixer| {
+                    mixer.set_bus_volume(AudioBus::Voice, volume);
+                    mixer.play_speech(voice_clip(44_100, 3.0, 0.5));
+                },
+                0.5,
+            )
+        };
+        let full = energy(1.0);
+        let half = energy(0.5);
+        let muted = energy(0.0);
+        assert!(full > 0.0, "la voz quedó muda al máximo");
+        assert!(half > 0.0 && half < full, "bajar el volumen no bajó la voz");
+        assert_eq!(muted, 0.0, "el volumen en cero no silenció el relato");
+    }
+
+    #[test]
+    fn commentary_ducks_the_crowd() {
+        // La voz se mutea: se mide sólo el ducking que hace sobre la tribuna.
+        let level = |with_speech: bool| {
+            let sr = 8_000u32;
+            let mut mixer = Mixer::new(sr);
+            mixer.start_crowd();
+            mixer.set_crowd_intensity(0.5);
+            let _ = mix(&mut mixer, sr as usize);
+            if with_speech {
+                mixer.set_bus_muted(AudioBus::Voice, true);
+                mixer.play_speech(voice_clip(sr, 4.0, 0.5));
+            }
+            let samples = mix(&mut mixer, sr as usize / 2);
+            (rms(&samples), mixer.speech_duck())
+        };
+        let (without, duck_without) = level(false);
+        let (with, duck_with) = level(true);
+        assert!(without > 0.0, "la tribuna quedó muda");
+        assert_eq!(duck_without, 0.0);
+        assert!(duck_with > 0.9, "el ducking no llegó a su objetivo");
+        assert!(
+            with < without * 0.5,
+            "hablar no bajó la tribuna lo suficiente: {with} vs {without}"
+        );
+    }
+
+    #[test]
+    fn scoreline_tension_turns_the_chant_down() {
+        // Perdiendo, la tribuna está más tensa y canta menos; el marcador
+        // modula la mezcla además de la intensidad del ambiente.
+        let level = |scoreline: Scoreline| {
+            let sr = 8_000u32;
+            let mut mixer = Mixer::new(sr);
+            mixer.set_stand_chant(Some(Chant::Song));
+            mixer.set_scoreline(scoreline);
+            // Tres segundos: la tensión ya terminó su rampa lenta.
+            let _ = mix(&mut mixer, sr as usize * 3);
+            rms(&mix(&mut mixer, sr as usize))
+        };
+        let draw = level(Scoreline::DRAW);
+        let losing = level(Scoreline::new(0, 2));
+        let winning = level(Scoreline::new(2, 0));
+        assert!(draw > 0.0, "el canto quedó mudo");
+        assert!(
+            losing < draw * 0.95,
+            "perdiendo no bajó el canto: {losing} vs {draw}"
+        );
+        assert!(
+            winning > losing,
+            "ganando debería cantar más que perdiendo: {winning} vs {losing}"
+        );
+    }
+
+    #[test]
+    fn dense_mix_with_commentary_never_clips() {
+        let mut mixer = Mixer::new(44_100);
+        mixer.set_volume(1.0);
+        mixer.start_crowd();
+        mixer.set_crowd_mood(CrowdMood::Goal);
+        mixer.set_stand_chant(Some(Chant::Song));
+        mixer.start_menu_music();
+        mixer.set_weather_ambience(Some(AmbienceKind::Storm));
+        mixer.play_speech(voice_clip(44_100, 3.0, 0.9));
+        for _ in 0..MAX_VOICES {
+            mixer.play(Sound::Goal);
+        }
+        for _ in 0..40 {
+            for sample in mix(&mut mixer, 4096) {
+                assert!(
+                    sample.unsigned_abs() < i16::MAX as u16,
+                    "clipping con relato: {sample}"
+                );
+            }
+        }
     }
 }

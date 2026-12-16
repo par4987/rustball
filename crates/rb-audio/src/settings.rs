@@ -39,6 +39,12 @@ pub struct AudioConfig {
 }
 
 impl AudioConfig {
+    /// Bus que maneja el volumen del relato.
+    ///
+    /// El relato suena por el bus de voz, así que su volumen se configura como
+    /// el de cualquier otro bus (y se guarda en el mismo archivo).
+    pub const COMMENTARY_BUS: AudioBus = AudioBus::Voice;
+
     /// Configuración por defecto: maestro a [`DEFAULT_MASTER_VOLUME`], el resto
     /// de los buses al máximo y nada muteado.
     pub fn new() -> Self {
@@ -58,6 +64,16 @@ impl AudioConfig {
     /// ¿El bus está muteado?
     pub fn muted(&self, bus: AudioBus) -> bool {
         self.mutes[bus.index()]
+    }
+
+    /// Volumen del relato en [0, 1].
+    pub fn commentary_volume(&self) -> f32 {
+        self.volume(Self::COMMENTARY_BUS)
+    }
+
+    /// Ajusta el volumen del relato (se recorta a [0, 1]).
+    pub fn set_commentary_volume(&mut self, volume: f32) {
+        self.set_volume(Self::COMMENTARY_BUS, volume);
     }
 
     /// Ajusta el volumen de un bus (se recorta a [0, 1]).
@@ -227,6 +243,21 @@ mod tests {
         config.reset_bus(AudioBus::Music);
         assert_eq!(config.volume(AudioBus::Music), 1.0);
         assert!(!config.muted(AudioBus::Music));
+    }
+
+    #[test]
+    fn commentary_volume_is_the_voice_bus() {
+        let mut config = AudioConfig::new();
+        assert_eq!(AudioConfig::COMMENTARY_BUS, AudioBus::Voice);
+        assert_eq!(config.commentary_volume(), 1.0);
+        config.set_commentary_volume(0.4);
+        assert_eq!(config.volume(AudioBus::Voice), 0.4);
+        assert_eq!(config.commentary_volume(), 0.4);
+        // Se recorta como cualquier volumen.
+        config.set_commentary_volume(2.0);
+        assert_eq!(config.commentary_volume(), 1.0);
+        config.set_commentary_volume(-1.0);
+        assert_eq!(config.commentary_volume(), 0.0);
     }
 
     #[test]

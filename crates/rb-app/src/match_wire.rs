@@ -1534,6 +1534,17 @@ mod tests {
         // El local conserva su camiseta titular por defecto.
         let kits = match_kits(&world, ids[0], ids[1]);
         assert_eq!(kits.home.outfield.source, rb_ui::KitSource::Primary);
+        // Los accesores por lado devuelven el color que corresponde: campo y
+        // arquero de cada equipo salen de la misma resolución de kits.
+        assert_eq!(colors.outfield(TeamSide::Home), colors.home);
+        assert_eq!(colors.outfield(TeamSide::Away), colors.away);
+        assert_eq!(colors.goalkeeper(TeamSide::Home), colors.home_goalkeeper);
+        assert_eq!(colors.goalkeeper(TeamSide::Away), colors.away_goalkeeper);
+        assert_ne!(
+            colors.outfield(TeamSide::Home),
+            colors.goalkeeper(TeamSide::Home),
+            "el arquero no puede vestir igual que su equipo de campo"
+        );
     }
 
     #[test]
@@ -1680,14 +1691,21 @@ mod tests {
     fn restart_cards_track_progress_and_clear() {
         let engine = sample_engine(7);
         let mut cards = RestartCards::default();
+        assert!(cards.current().is_none(), "sin pausa no hay cartel");
         let first = cards.update(&engine).expect("cartel inicial").clone();
         assert_eq!(first.duration, first.remaining);
+        assert_eq!(cards.current(), Some(&first));
         let second = cards.update(&engine).expect("sigue la pausa").clone();
         assert!(second.duration >= second.remaining);
+        assert_eq!(
+            cards.current().map(|notice| notice.remaining),
+            Some(second.remaining)
+        );
         // Jugado el saque inicial, la pausa termina y el cartel se limpia.
         let mut played = sample_engine(7);
         play(&mut played, 3.0);
         assert!(cards.update(&played).is_none());
+        assert!(cards.current().is_none());
     }
 
     #[test]
@@ -1728,15 +1746,19 @@ mod tests {
     fn narrative_context_carries_tournament_and_form() {
         let mut engine = sample_engine(3);
         play(&mut engine, 2.0);
+        let home_form = TeamForm::from_played(
+            Some(3),
+            Some(14),
+            [MatchOutcome::Win, MatchOutcome::Win, MatchOutcome::Loss],
+        );
+        let away_form = TeamForm::from_played(Some(8), Some(9), [MatchOutcome::Draw]);
+        // La forma se puede cargar a mano en modos sin temporada.
+        assert!(!MatchNarrative::friendly().has_data());
         let narrative = MatchNarrative {
             tournament: Some(TournamentNarrative::new("Fecha 7").with_name("Liga de Prueba")),
-            home_form: TeamForm::from_played(
-                Some(3),
-                Some(14),
-                [MatchOutcome::Win, MatchOutcome::Win, MatchOutcome::Loss],
-            ),
-            away_form: TeamForm::from_played(Some(8), Some(9), [MatchOutcome::Draw]),
+            ..MatchNarrative::friendly().with_forms(home_form, away_form)
         };
+        assert!(narrative.has_data());
         let context = narrative_context(&engine, &narrative, Vec::new());
         let tournament = context.tournament.as_ref().unwrap();
         assert_eq!(tournament.round, "Fecha 7");
@@ -1923,6 +1945,11 @@ mod tests {
         );
         assert_eq!(settings.max_lines(), 3, "0.7 entra en la franja alta");
         assert_eq!(settings.volume_percent(), 70);
+        // El resumen corto que ven los menús dice el estado completo.
+        let summary = settings.summary();
+        for expected in ["Relato sí", "voz sí", "subtítulos sí", "volumen 70%"] {
+            assert!(summary.contains(expected), "{summary}");
+        }
         // Ducking: con subtítulo activo la tribuna baja más cuanto más volumen.
         assert_eq!(settings.crowd_duck_gain(false), 1.0);
         assert!(settings.crowd_duck_gain(true) < 1.0);

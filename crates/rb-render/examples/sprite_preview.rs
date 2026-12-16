@@ -11,7 +11,7 @@
 use rb_core::math::Vec2;
 use rb_render::color::Color;
 use rb_render::framebuffer::Framebuffer;
-use rb_render::pitch::{self, BallSprite, Camera, PlayerSprite, PITCH_LENGTH, PITCH_WIDTH};
+use rb_render::pitch::{self, BallSprite, Camera, PlayerSprite, PITCH_LENGTH};
 
 fn main() -> std::io::Result<()> {
     let output = std::env::args()

@@ -98,11 +98,14 @@ impl KitPattern {
         let hash = (shirt.r() as u32).wrapping_mul(73_856_093)
             ^ (shirt.g() as u32).wrapping_mul(19_349_663)
             ^ (shirt.b() as u32).wrapping_mul(83_492_791);
-        match (hash >> 4) % 5 {
+        // Se recorren los seis patrones: la banda diagonal también tiene que
+        // poder salir, si no queda un diseño escrito que nunca se ve.
+        match (hash >> 4) % 6 {
             0 => Self::Plain,
             1 => Self::Stripes,
             2 => Self::Hoops,
-            3 => Self::Halves,
+            3 => Self::Sash,
+            4 => Self::Halves,
             _ => Self::Shoulders,
         }
     }
@@ -643,6 +646,48 @@ fn draw_dorsal_digit(
 // Malla del jugador
 // ---------------------------------------------------------------------------
 
+/// Apertura de la mano 0..1 a partir de la altura de la mano respecto del codo:
+/// colgando va relajada (dedos recogidos) y levantada se abre (festejo, atajada).
+fn hand_openness(hand: Vec3, elbow: Vec3) -> f32 {
+    let raw = ((hand.z - elbow.z) / 0.30) + 0.55;
+    if raw.is_finite() {
+        raw.clamp(0.0, 1.0)
+    } else {
+        0.0
+    }
+}
+
+/// Punta de un dedo de la mano.
+///
+/// Con la mano abierta el dedo se estira en la dirección del antebrazo; con la
+/// mano relajada se recoge hacia la palma y se junta con sus vecinos. El dedo
+/// relajado queda más corto (medido desde la base) que el extendido, como una
+/// mano que descansa.
+fn finger_tip(
+    base: Vec3,
+    forward: Vec3,
+    lateral: Vec3,
+    palm_normal: Vec3,
+    offset: f32,
+    length: f32,
+    openness: f32,
+    curl: f32,
+) -> Vec3 {
+    let openness = if openness.is_finite() {
+        openness.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let curl = if curl.is_finite() {
+        curl.clamp(0.0, 1.0)
+    } else {
+        1.0
+    };
+    base + forward * (length * (0.72 + 0.28 * openness))
+        + lateral * (offset * 0.18 * (0.5 + openness))
+        - palm_normal * (0.004 + 0.011 * curl)
+}
+
 /// Malla del jugador: kit, cabeza con pelo y cara, medias, botines y miembros
 /// articulados según el rig y la contextura.
 pub fn player_mesh(
@@ -1154,6 +1199,10 @@ pub fn player_mesh_with_kit(
                 Some(cuff_color),
                 Some(hand_color.shade(0.94)),
             ));
+            // La mano no es la misma colgando que levantada: relajada los dedos
+            // se recogen hacia la palma y levantada se abren (festejo, atajada).
+            let openness = hand_openness(hand, elbow);
+            let curl = 1.0 - openness;
             // Cuatro dedos: tubos cortos con largo y apertura distintos, del
             // índice al meñique.
             let finger_offsets = [-0.0150f32, -0.0050, 0.0050, 0.0150];
@@ -1163,19 +1212,26 @@ pub fn player_mesh_with_kit(
                 let spread = 1.0 + 0.08 * (finger as f32 - 1.5).abs();
                 let length = 0.030 - 0.003 * finger as f32 + 0.004 * (1.0 - b.face);
                 let base = hand + forward * 0.052 + lateral * *offset;
-                let tip = base
-                    + forward * (length * spread)
-                    + lateral * (*offset * 0.18)
-                    - palm_normal * 0.004;
+                let tip = finger_tip(
+                    base,
+                    forward,
+                    lateral,
+                    palm_normal,
+                    *offset,
+                    length * spread,
+                    openness,
+                    curl,
+                );
                 mesh.extend(&Mesh3::tube(base, tip, 0.0082, 0.0058, 3, hand_color));
             }
-            // Pulgar: nace al costado interno de la palma y apunta adelante.
+            // Pulgar: nace al costado interno de la palma, se opone a los dedos
+            // (cruza hacia el centro) y se recoge con la mano relajada.
             let thumb_base =
-                hand + forward * 0.008 + lateral * (-side * 0.026) + palm_normal * 0.004;
+                hand + forward * 0.010 + lateral * (-side * 0.026) + palm_normal * 0.002;
             let thumb_tip = thumb_base
-                + forward * 0.026
-                + lateral * (-side * 0.010)
-                + palm_normal * 0.008;
+                + forward * (0.024 + 0.004 * openness)
+                + lateral * (side * 0.012 - side * 0.006 * curl)
+                - palm_normal * (0.003 + 0.009 * curl);
             mesh.extend(&Mesh3::tube(
                 thumb_base,
                 thumb_tip,
@@ -1494,6 +1550,9 @@ struct FaceParams {
     /// Curva de la boca: positivo sonrisa, negativo seriedad.
     mouth_curve: f32,
     ear_size: f32,
+    /// Asimetría natural de la cara -1..1: ningún rostro humano es simétrico,
+    /// un ojo va algo más abierto y una ceja algo más alta que la otra.
+    asymmetry: f32,
     /// Color del iris.
     iris: Color,
 }
@@ -1525,6 +1584,7 @@ impl FaceParams {
             // ponen serias: no todos los jugadores tienen la misma expresión.
             mouth_curve: (unit(10) - 0.45) * 1.4,
             ear_size: (0.9 + 0.3 * unit(12)) * build.head,
+            asymmetry: unit(14) * 2.0 - 1.0,
             iris: iris_palette[(hash >> 3) as usize % iris_palette.len()],
         }
     }
@@ -1633,7 +1693,9 @@ fn face_features(
     for side in [-1.0f32, 1.0] {
         let y = side * p.eye_spacing;
         let w = p.eye_width;
-        let ht = p.eye_height;
+        // La asimetría abre un ojo un poco más que el otro, siempre la misma
+        // en cada jugador.
+        let ht = p.eye_height * (1.0 + side * 0.08 * p.asymmetry);
         // Cuenca: mancha más oscura que hunde el ojo.
         patch(
             mesh,
@@ -1703,6 +1765,16 @@ fn face_features(
             0.0014,
             lid,
         );
+        // Pliegue del párpado: la línea suave de la cuenca arriba del ojo.
+        patch(
+            mesh,
+            y - w * 0.9,
+            y + w * 0.9,
+            eye_z + ht * 1.55,
+            eye_z + ht * 1.85,
+            0.0010,
+            skin.shade(0.87),
+        );
         patch(
             mesh,
             y - w * 0.9,
@@ -1714,7 +1786,7 @@ fn face_features(
         );
         // Ceja inclinada: arranca cerca del entrecejo y sube hacia la sien.
         let brow_z = eye_z + ht * 2.5;
-        let tilt = p.brow_tilt * h * 0.003;
+        let tilt = (p.brow_tilt + side * 0.25 * p.asymmetry) * h * 0.003;
         let inner_y = y - side * w * 0.5;
         let outer_y = y + side * w * 1.3;
         let (y0, y1, t0, t1) = if inner_y <= outer_y {
@@ -2470,6 +2542,37 @@ mod tests {
     }
 
     #[test]
+    fn hands_open_when_raised_and_relax_when_they_hang() {
+        // Colgando (mano debajo del codo) la mano va cerrada; levantada se abre.
+        let hanging = hand_openness(Vec3::new(0.0, 0.0, 0.70), Vec3::new(0.0, 0.0, 0.95));
+        let raised = hand_openness(Vec3::new(0.0, 0.0, 1.85), Vec3::new(0.0, 0.0, 1.55));
+        assert_eq!(hanging, 0.0);
+        assert!(raised > 0.8, "{raised}");
+        // Un valor no finito no rompe la apertura: cae a mano relajada.
+        assert_eq!(
+            hand_openness(Vec3::new(0.0, 0.0, f32::NAN), Vec3::new(0.0, 0.0, 0.0)),
+            0.0
+        );
+
+        let forward = Vec3::new(0.0, 0.0, -1.0);
+        let lateral = Vec3::new(0.0, 1.0, 0.0);
+        let palm = forward.cross(lateral);
+        let base = Vec3::new(0.0, 0.0, 0.0);
+        let open = finger_tip(base, forward, lateral, palm, 0.01, 0.03, 1.0, 0.0);
+        let curled = finger_tip(base, forward, lateral, palm, 0.01, 0.03, 0.0, 1.0);
+        // El dedo relajado se recoge: queda más corto y más cerca de la palma.
+        assert!((curled - base).length() < (open - base).length());
+        assert!(
+            curled.dot(palm) < open.dot(palm),
+            "no se recoge hacia la palma"
+        );
+        // Los dedos relajados quedan más juntos entre sí que los abiertos.
+        let neighbor_open = finger_tip(base, forward, lateral, palm, 0.015, 0.03, 1.0, 0.0);
+        let neighbor_curled = finger_tip(base, forward, lateral, palm, 0.015, 0.03, 0.0, 1.0);
+        assert!((open - neighbor_open).length() > (curled - neighbor_curled).length());
+    }
+
+    #[test]
     fn mesh_stays_low_poly_for_the_match_render() {
         // Presupuesto de triángulos por jugador: el partido dibuja 22 mallas
         // por cuadro y el render por software tiene que seguir siendo rápido.
@@ -2604,6 +2707,25 @@ mod tests {
             }
         }
         assert!(tones.len() >= 6, "pocos tonos de piel: {}", tones.len());
+    }
+
+    #[test]
+    fn faces_are_asymmetric_within_a_human_range() {
+        for face in [0.0f32, 0.25, 0.5, 0.75, 1.0] {
+            let build = PlayerBuild {
+                face,
+                ..PlayerBuild::neutral()
+            };
+            let params = FaceParams::from_build(&build);
+            assert!(
+                (-1.0..=1.0).contains(&params.asymmetry),
+                "asimetría {}",
+                params.asymmetry
+            );
+            // Determinista: la misma contextura da siempre la misma cara.
+            assert_eq!(params.asymmetry, FaceParams::from_build(&build).asymmetry);
+            assert!(params.eye_height > 0.0 && params.brow_thickness > 0.0);
+        }
     }
 
     #[test]

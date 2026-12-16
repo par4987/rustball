@@ -569,26 +569,6 @@ impl MatchEngine {
             .count()
     }
 
-    /// Compañeros que atacan el área: dentro de ella, en camino o en su
-    /// alrededor inmediato. Es la condición que habilita un centro sin
-    /// convertirlo en un pelotazo a la nada.
-    pub(super) fn arriving_attackers(&self, team: usize) -> usize {
-        let side = geometry::attacking_goal(self.teams[team].attacking_dir);
-        let goal = geometry::goal_center(side);
-        self.teams[team]
-            .players
-            .iter()
-            .filter(|p| {
-                p.on_pitch
-                    && !p.sent_off
-                    && !p.is_goalkeeper()
-                    && (geometry::in_penalty_area(p.pos, side)
-                        || p.pos.distance(goal) < 22.0
-                        || geometry::in_penalty_area(p.target, side)
-                        || p.target.distance(goal) < 22.0)
-            })
-            .count()
-    }
 }
 
 #[cfg(test)]

@@ -72,7 +72,7 @@ impl MenuTrack {
 /// Pico al que se normaliza cada efecto: deja margen para mezclar varios.
 const SOUND_PEAK: f32 = 0.85;
 /// Pico del loop de tribuna (el ambiente va por debajo de los efectos).
-const CROWD_PEAK: f32 = 0.55;
+const CROWD_PEAK: f32 = 0.5;
 /// Pico del loop de ambiente climático (aún más bajo que la tribuna).
 const AMBIENCE_PEAK: f32 = 0.45;
 /// Pico del loop de canto de tribuna.
@@ -836,6 +836,14 @@ struct CrowdTexture {
     /// Ciclos enteros de la modulación lenta (no rompen la periodicidad).
     cycles: [f32; 2],
     depths: [f32; 2],
+    /// Acorde que canta la tribuna: fundamental, tercera, quinta y octava.
+    chord: [f32; 4],
+    /// Nivel del coro armónico respecto del murmullo.
+    choir_gain: f32,
+    /// Ciclos enteros del vaivén del coro sobre el loop.
+    swell_cycles: [f32; 2],
+    /// Profundidad del vaivén del coro (respiración de la hinchada).
+    swell_depth: f32,
 }
 
 fn crowd_texture(mood: CrowdMood) -> CrowdTexture {
@@ -845,9 +853,14 @@ fn crowd_texture(mood: CrowdMood) -> CrowdTexture {
             low_pass_hz: 700.0,
             rumble_hz: 120.0,
             low_gain: 0.7,
-            high_gain: 0.9,
+            high_gain: 0.8,
             cycles: [1.0, 3.0],
             depths: [0.12, 0.10],
+            // Menor, grave y suave: la tribuna murmura más de lo que canta.
+            chord: [130.81, 155.56, 196.00, 261.63],
+            choir_gain: 0.42,
+            swell_cycles: [1.0, 2.0],
+            swell_depth: 0.30,
         },
         CrowdMood::Attack => CrowdTexture {
             seed: 0xA77A_0001,
@@ -857,6 +870,11 @@ fn crowd_texture(mood: CrowdMood) -> CrowdTexture {
             high_gain: 1.1,
             cycles: [4.0, 9.0],
             depths: [0.15, 0.12],
+            // Mayor abierta: la hinchada empuja el canto.
+            chord: [146.83, 185.00, 220.00, 293.66],
+            choir_gain: 0.72,
+            swell_cycles: [2.0, 3.0],
+            swell_depth: 0.48,
         },
         CrowdMood::Goal => CrowdTexture {
             seed: 0x60A1_0001,
@@ -866,6 +884,11 @@ fn crowd_texture(mood: CrowdMood) -> CrowdTexture {
             high_gain: 1.3,
             cycles: [7.0, 17.0],
             depths: [0.20, 0.15],
+            // Mayor brillante con octava: el pico del festejo.
+            chord: [174.61, 220.00, 261.63, 349.23],
+            choir_gain: 0.9,
+            swell_cycles: [4.0, 7.0],
+            swell_depth: 0.6,
         },
     }
 }
@@ -874,8 +897,8 @@ fn crowd_texture(mood: CrowdMood) -> CrowdTexture {
 fn crowd_peak(mood: CrowdMood) -> f32 {
     let factor = match mood {
         CrowdMood::Calm => 1.0,
-        CrowdMood::Attack => 1.1,
-        CrowdMood::Goal => 1.3,
+        CrowdMood::Attack => 1.3,
+        CrowdMood::Goal => 1.45,
     };
     CROWD_PEAK * factor
 }
@@ -907,6 +930,48 @@ pub fn render_crowd_loop_for(mood: CrowdMood, sample_rate: u32) -> Vec<f32> {
         raw[i] = raw[i] * w + raw[loop_len + i] * (1.0 - w);
     }
     raw.truncate(loop_len);
+
+    // Coro armónico: la hinchada canta un acorde sostenido, con voces
+    // desafinadas (batido lento) y un vaivén que respira con el momento. Todas
+    // las frecuencias se cuantizan a la grilla del loop (1/duration) para que
+    // el patrón sea exactamente periódico y la costura siga siendo perfecta.
+    let loop_seconds = loop_len as f32 / sr;
+    let grid = 1.0 / loop_seconds;
+    let chord: Vec<f32> = texture
+        .chord
+        .iter()
+        .map(|freq| (freq * loop_seconds).round() / loop_seconds)
+        .collect();
+    for (i, sample) in raw.iter_mut().enumerate() {
+        let t = i as f32 / sr;
+        let phase = i as f32 / loop_len as f32;
+        let swell = 0.55
+            + texture.swell_depth * (0.5 + 0.5 * (TAU * texture.swell_cycles[0] * phase).sin())
+            + texture.swell_depth
+                * 0.5
+                * (0.5 + 0.5 * (TAU * texture.swell_cycles[1] * phase + 1.7).sin());
+        let mut choir = 0.0f32;
+        for (k, freq) in chord.iter().enumerate() {
+            let offset = k as f32 * 0.9;
+            // Cada nota respira a su propio ritmo (ciclos enteros): la hinchada
+            // no canta un acorde estático, se mueve como una ola.
+            let note_swell = 0.6
+                + 0.4
+                    * (0.5
+                        + 0.5
+                            * (TAU * (texture.swell_cycles[0] + k as f32) * phase
+                                + k as f32 * 1.7)
+                                .sin());
+            // Dos voces por nota separadas una celda de la grilla: batido lento
+            // y periódico, como una tribuna que no canta perfectamente al unísono.
+            choir += note_swell * (TAU * *freq * t + offset).sin();
+            choir += note_swell * 0.65 * (TAU * (*freq + grid) * t + offset * 1.3).sin();
+            // Octava suave para el brillo del canto.
+            choir += note_swell * 0.2 * (TAU * (*freq * 2.0) * t + offset * 0.7).sin();
+        }
+        *sample += choir * texture.choir_gain * swell * 0.25;
+    }
+
     // Modulación lenta con ciclos enteros: no rompe la periodicidad.
     for (i, sample) in raw.iter_mut().enumerate() {
         let phase = i as f32 / loop_len as f32;
@@ -1372,6 +1437,9 @@ fn add_chant_note(
         return;
     }
     let mut phases = [0.0f32; 3];
+    // Segunda voz levemente desafinada: engorda el coro (no suena a sintetizador
+    // solista). La diferencia de fase es de pocos cents, así que no desafina.
+    let mut chorus_phase = 0.0f32;
     for k in 0..count {
         let idx = first + k;
         if idx >= out.len() {
@@ -1387,7 +1455,54 @@ fn add_chant_note(
             *phase += TAU * freq * vibrato * (harmonic + 1) as f32 / sr;
             value += phase.sin() / ((harmonic + 1) as f32 * 1.2);
         }
+        chorus_phase += TAU * freq * 1.0025 * vibrato / sr;
+        value += 0.45 * chorus_phase.sin();
         out[idx] += value * env * amp;
+    }
+}
+
+/// Agrega un acorde cantado: la nota base y sus intervalos (ratios de frecuencia).
+///
+/// Es la armonía de la tribuna: la melodía nunca va sola, la acompaña el acorde
+/// de la hinchada. Los intervalos más agudos suenan más bajos, como un coro.
+fn add_chant_harmony(
+    out: &mut [f32],
+    sample_rate: u32,
+    start: f32,
+    duration: f32,
+    freq: f32,
+    amp: f32,
+    intervals: &[f32],
+) {
+    for (k, interval) in intervals.iter().enumerate() {
+        add_chant_note(
+            out,
+            sample_rate,
+            start + 0.008 * k as f32,
+            duration,
+            freq * interval,
+            amp / (1.0 + k as f32 * 0.7),
+        );
+    }
+}
+
+/// Agrega un drone sostenido de tribuna (tónica o quinta) con entrada y salida
+/// suaves, vibrato lento y sin cortes: mantiene la tonalidad de toda la vuelta.
+fn add_chant_drone(out: &mut [f32], sample_rate: u32, freq: f32, amp: f32) {
+    let sr = sample_rate.max(1) as f32;
+    let count = out.len();
+    if count == 0 {
+        return;
+    }
+    let seconds = count as f32 / sr;
+    let mut phase = 0.0f32;
+    for (k, sample) in out.iter_mut().enumerate() {
+        let t = k as f32 / sr;
+        let attack = (t / 0.8).min(1.0);
+        let release = ((seconds - t) / 1.0).clamp(0.0, 1.0);
+        let vibrato = 1.0 + 0.006 * (TAU * 4.0 * t).sin();
+        phase += TAU * freq * vibrato / sr;
+        *sample += phase.sin() * attack * release * amp;
     }
 }
 
@@ -1473,11 +1588,37 @@ fn chant_song(out: &mut [f32], voice: StandVoice, mood: CrowdMood, round: u32, s
     };
     let energy = 0.55 + 0.45 * mood.intensity();
     let mood_shift = (mood.intensity() * 2.0).round() as usize;
-    let scale = [1.0f32, 1.125, 1.25, 1.5, 1.6875];
+    let scale = [1.0f32, 1.125, 1.25, 1.5, 1.6875, 2.0];
+    // Progresión sobre la escala: tónica, dominante, mediante y supertónica.
+    // Da movimiento armónico sin perder la tonalidad.
+    let progression = [0usize, 3, 2, 1];
+    // La tercera define el color: menor en calma, mayor cuando hay empuje.
+    let third = match mood {
+        CrowdMood::Calm => 1.2,
+        _ => 1.25,
+    };
+    // Drone de tónica: la tonalidad se mantiene toda la vuelta (estable) aunque
+    // las frases cambien ronda a ronda.
+    add_chant_drone(out, sample_rate, root, 0.07 * energy);
+    add_chant_drone(out, sample_rate, root * 1.5, 0.035 * energy);
     let phrase_len = CHANT_LOOP_SECONDS / 4.0;
     for phrase in 0..4 {
         let start = phrase as f32 * phrase_len;
         let variant = (round as usize + phrase + mood_shift) % 3;
+        // Dinámica de la frase: crece hacia la mitad del loop y afloja al final.
+        let dynamics = 0.75 + 0.25 * (0.5 + 0.5 * (TAU * phrase as f32 / 4.0 - 1.2).sin());
+        let degree = progression[(phrase + round as usize) % progression.len()];
+        let base = root * scale[degree];
+        // Acorde sostenido debajo de la frase: la tribuna armoniza el canto.
+        add_chant_harmony(
+            out,
+            sample_rate,
+            start,
+            phrase_len * 0.9,
+            base,
+            0.15 * energy * dynamics,
+            &[1.0, third, 1.5],
+        );
         // Cada variante cambia las sílabas: el loop nunca se repite igual.
         let syllables: &[(f32, f32, usize)] = match variant {
             0 => &[(0.0, 0.55, 0), (0.75, 0.45, 2), (1.35, 0.5, 1)],
@@ -1485,20 +1626,29 @@ fn chant_song(out: &mut [f32], voice: StandVoice, mood: CrowdMood, round: u32, s
             _ => &[(0.0, 0.5, 2), (0.65, 0.4, 1), (1.2, 0.6, 4)],
         };
         for &(offset, duration, degree) in syllables {
-            let freq = root * scale[degree % scale.len()] * (1.0 + 0.01 * phrase as f32);
+            let freq = base * scale[degree % scale.len()] * (1.0 + 0.01 * phrase as f32);
             add_chant_note(
                 out,
                 sample_rate,
                 start + offset,
                 duration,
                 freq,
-                0.5 * energy,
+                0.42 * energy * dynamics,
+            );
+            // Quinta de la hinchada: armonía simple y "de cancha".
+            add_chant_note(
+                out,
+                sample_rate,
+                start + offset + 0.01,
+                duration,
+                freq * 1.5,
+                0.18 * energy * dynamics,
             );
         }
         // Palmas en los contratiempos, con más ganas cuanto más intenso.
         for (k, at) in [0.25f32, 1.0, 1.5].iter().enumerate() {
             let seed = 0x50A6_0001 + (phrase * 4 + k) as u32;
-            add_clap_at(out, sample_rate, start + at, 0.32 * energy, seed);
+            add_clap_at(out, sample_rate, start + at, 0.30 * energy * dynamics, seed);
         }
     }
 }
@@ -1508,6 +1658,10 @@ fn chant_claps(out: &mut [f32], voice: StandVoice, mood: CrowdMood, round: u32, 
     let energy = 0.5 + 0.5 * mood.intensity();
     let beat = 0.5f32;
     let offset = voice.beat_offset();
+    let root = match voice {
+        StandVoice::Home => 146.83,
+        StandVoice::Away => 130.81,
+    };
     let accents = [
         1.0f32, 0.5, 0.8, 0.5, 1.0, 0.5, 0.8, 0.5, 1.0, 0.5, 0.8, 0.5, 1.0, 0.9, 0.8, 0.9,
     ];
@@ -1517,6 +1671,18 @@ fn chant_claps(out: &mut [f32], voice: StandVoice, mood: CrowdMood, round: u32, 
         // El desplazamiento por equipo da la vuelta al loop sin perder eventos.
         let at = (step as f32 * beat + offset) % CHANT_LOOP_SECONDS;
         let accent = accents[(step + rotation + mood_shift) % accents.len()] * energy;
+        // Grito de tribuna sobre los golpes fuertes ("¡dale!"), en coro.
+        if step % 4 == 0 {
+            add_chant_harmony(
+                out,
+                sample_rate,
+                at,
+                0.24,
+                root * if step % 8 == 0 { 1.0 } else { 1.5 },
+                0.14 * accent,
+                &[1.0, 1.5],
+            );
+        }
         add_clap_at(
             out,
             sample_rate,
@@ -1559,6 +1725,15 @@ fn chant_whistles(
         let pitch = 1.0 + 0.04 * mood.intensity();
         let freq = root * pitch * if group == 0 { 1.0 } else { 0.88 };
         add_chant_whistle(out, sample_rate, start, duration, freq, 0.55 * energy);
+        // Respuesta armónica del otro grupo, una quinta arriba y más suave.
+        add_chant_whistle(
+            out,
+            sample_rate,
+            start + 0.03,
+            duration * 0.85,
+            freq * 1.5,
+            0.2 * energy,
+        );
     }
 }
 
@@ -1722,6 +1897,82 @@ mod tests {
                 "{chant:?}: el momento no varía el patrón"
             );
         }
+    }
+
+    /// Energía de una frecuencia en una señal (Goertzel con ventana de Hann).
+    ///
+    /// La ventana reduce la fuga entre armónicos vecinos, así que sirve para
+    /// comparar "hay un tono acá" contra "acá sólo hay ruido".
+    fn tone_energy(samples: &[f32], sample_rate: u32, freq: f32) -> f64 {
+        let n = samples.len().max(1);
+        let coeff = 2.0 * (TAU * freq / sample_rate as f32).cos() as f64;
+        let (mut s1, mut s2) = (0.0f64, 0.0f64);
+        for (i, sample) in samples.iter().enumerate() {
+            let window = 0.5 - 0.5 * (TAU * i as f32 / n as f32).cos();
+            let s0 = *sample as f64 * window as f64 + coeff * s1 - s2;
+            s2 = s1;
+            s1 = s0;
+        }
+        s1 * s1 + s2 * s2 - coeff * s1 * s2
+    }
+
+    #[test]
+    fn crowd_loops_sing_a_harmonic_chord() {
+        let sr = 8_000;
+        for mood in CrowdMood::ALL {
+            let samples = render_crowd_loop_for(mood, sr);
+            let texture = crowd_texture(mood);
+            let loop_seconds = samples.len() as f32 / sr as f32;
+            for freq in texture.chord {
+                // La frecuencia cae en la grilla del loop: es un tono exacto.
+                let tuned = (freq * loop_seconds).round() / loop_seconds;
+                let chord = tone_energy(&samples, sr, tuned);
+                // Dos hertz al lado ya no es parte del acorde: ahí sólo hay ruido.
+                let noise = tone_energy(&samples, sr, tuned + 2.0);
+                assert!(
+                    chord > noise * 2.0,
+                    "{mood:?}: {tuned} Hz no canta sobre el murmullo ({chord} vs {noise})"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn chant_song_keeps_the_tonic_across_rounds() {
+        let sr = 8_000;
+        let root = 196.0;
+        let mut tonic_energies = Vec::new();
+        let mut loops = Vec::new();
+        for round in 0..4 {
+            let samples =
+                render_chant_loop(Chant::Song, StandVoice::Home, CrowdMood::Calm, round, sr);
+            let tonic = tone_energy(&samples, sr, root);
+            let fifth = tone_energy(&samples, sr, root * 1.5);
+            // Un semitono arriba no pertenece a la escala del canto.
+            let off = tone_energy(&samples, sr, root * 1.06);
+            assert!(tonic > off * 3.0, "ronda {round}: la tónica no manda");
+            assert!(fifth > off, "ronda {round}: falta la quinta de la hinchada");
+            // Participación de la tónica en la energía total: comparable entre
+            // rondas aunque cada una se normalice con su propio pico.
+            let total: f64 = samples
+                .iter()
+                .map(|sample| (*sample as f64) * (*sample as f64))
+                .sum();
+            tonic_energies.push(tonic / total.max(1e-12));
+            loops.push(samples);
+        }
+        // La tonalidad se mantiene estable ronda a ronda...
+        let max = tonic_energies.iter().cloned().fold(0.0f64, f64::max);
+        let min = tonic_energies.iter().cloned().fold(f64::MAX, f64::min);
+        assert!(
+            min > max * 0.5,
+            "la tónica perdió peso entre rondas: {min} vs {max}"
+        );
+        // ...aunque el patrón cambia (no es un bucle idéntico).
+        assert!(
+            loops.windows(2).all(|pair| pair[0] != pair[1]),
+            "el canto no varía entre rondas"
+        );
     }
 
     #[test]

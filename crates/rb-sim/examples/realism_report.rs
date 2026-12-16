@@ -47,7 +47,6 @@ fn main() {
     let mut receiver_speed_sum = 0f64;
     let mut reception_distance_sum = 0f64;
 
-    let mut keeper_dives = 0u64;
     let mut keeper_out_steps = 0u64;
     let mut keeper_box_steps = 0u64;
     let mut keeper_steps = 0u64;

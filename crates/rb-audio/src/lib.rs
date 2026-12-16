@@ -513,6 +513,20 @@ impl AudioEngine {
         self.mixer.bus_muted(bus)
     }
 
+    /// Volumen del relato en [0, 1].
+    ///
+    /// Es un atajo al bus de voz ([`AudioBus::Voice`]) para que la app lo
+    /// exponga directo en las opciones de sonido: el relato sintetizado suena
+    /// por ese bus y su volumen se guarda con el resto de la configuración.
+    pub fn set_commentary_volume(&mut self, volume: f32) {
+        self.set_bus_volume(AudioBus::Voice, volume);
+    }
+
+    /// Volumen actual del relato en [0, 1].
+    pub fn commentary_volume(&self) -> f32 {
+        self.bus_volume(AudioBus::Voice)
+    }
+
     /// Configuración persistible de todos los buses (volumen y mute).
     ///
     /// Es el estado que conviene guardar en las opciones de sonido; ver
@@ -1619,6 +1633,20 @@ mod tests {
         assert_eq!(engine.bus_volume(AudioBus::Voice), 0.4);
         engine.set_bus_muted(AudioBus::Voice, true);
         assert!(engine.bus_muted(AudioBus::Voice));
+    }
+
+    #[test]
+    fn engine_exposes_the_commentary_volume() {
+        let mut engine = AudioEngine::silent();
+        assert_eq!(engine.commentary_volume(), 1.0);
+        engine.set_commentary_volume(0.35);
+        assert_eq!(engine.commentary_volume(), 0.35);
+        assert_eq!(engine.bus_volume(AudioBus::Voice), 0.35);
+        // Queda en la configuración que se guarda en disco.
+        assert_eq!(engine.config().commentary_volume(), 0.35);
+        // Se recorta fuera de rango.
+        engine.set_commentary_volume(3.0);
+        assert_eq!(engine.commentary_volume(), 1.0);
     }
 
     #[test]

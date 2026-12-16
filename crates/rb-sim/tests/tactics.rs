@@ -246,14 +246,14 @@ fn pressing_changes_pressure_tackles_and_recoveries() {
     };
     let mut low_sum = Summary::default();
     let mut high_sum = Summary::default();
-    // Más semillas que antes: las métricas de presión son estadísticas y el
-    // motor de partido cambió (arquero con manos, remates elevados, córner).
-    for seed in 0..20 {
+    // Sesenta semillas: las métricas de presión son estadísticas y con veinte
+    // la media se cruza por azar entre un nivel y otro.
+    for seed in 0..60 {
         play(&world, &ids, low, seed, &mut low_sum);
         play(&world, &ids, high, seed, &mut high_sum);
     }
-    low_sum.pressure_distance /= 20.0;
-    high_sum.pressure_distance /= 20.0;
+    low_sum.pressure_distance /= 60.0;
+    high_sum.pressure_distance /= 60.0;
     assert!(
         high_sum.pressure_players() > low_sum.pressure_players(),
         "la presión alta debe comprometer más defensores sobre el portador: {} vs {}",

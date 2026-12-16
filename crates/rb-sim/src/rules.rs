@@ -498,6 +498,24 @@ pub fn tackle_is_excessive_force(
 }
 
 // ---------------------------------------------------------------------------
+// Carga contra el arquero con el balón en las manos (Ley 12)
+// ---------------------------------------------------------------------------
+
+/// ¿La carga contra el arquero que tiene el balón en las manos merece roja?
+///
+/// El mínimo es siempre amarilla (quitarle la pelota al arquero es conducta
+/// antideportiva además de falta), y pasa a roja cuando la entrada es juego
+/// brusco grave: barrida por detrás a toda velocidad o plancha descontrolada
+/// (misma vara que una entrada de campo, [`tackle_is_excessive_force`]).
+pub fn keeper_challenge_red(
+    sliding: bool,
+    from_behind: bool,
+    tackler_speed: f32,
+) -> bool {
+    tackle_is_excessive_force(sliding, from_behind, true, tackler_speed)
+}
+
+// ---------------------------------------------------------------------------
 // Retención del arquero (Ley 12.2)
 // ---------------------------------------------------------------------------
 
@@ -852,6 +870,20 @@ mod tests {
         assert!(!tackle_is_excessive_force(false, true, true, 9.0));
         // Un roce sin intención nunca es roja.
         assert!(!tackle_is_excessive_force(true, true, false, 9.0));
+    }
+
+    // -- Carga contra el arquero con el balón en las manos --------------------
+
+    #[test]
+    fn a_charge_on_the_keeper_is_at_least_a_yellow() {
+        // Choque de pie: falta y amarilla.
+        assert!(!keeper_challenge_red(false, false, 2.0));
+        // Barrida lenta: sigue siendo amarilla.
+        assert!(!keeper_challenge_red(true, true, 4.0));
+        // Barrida por detrás a toda velocidad: roja.
+        assert!(keeper_challenge_red(true, true, 8.0));
+        // Plancha descontrolada de costado: roja.
+        assert!(keeper_challenge_red(true, false, 9.0));
     }
 
     // -- Retención del arquero ----------------------------------------------

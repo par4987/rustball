@@ -1158,9 +1158,15 @@ pub struct ReplayBadge<'a> {
     pub angle: usize,
     /// Velocidad de reproducción (ver [`replay_speed`]).
     pub speed: f32,
+    /// Motivo del clip ("AMARILLA · falta", "ROJA · doble amarilla"): vacío en
+    /// la repetición de un gol.
+    pub note: &'a str,
+    /// Color del motivo: el de la tarjeta (dorado en un gol).
+    pub note_color: Color,
 }
 
-/// Dibuja el cartel "REP" con goleador, minuto, ángulo y velocidad.
+/// Dibuja el cartel "REP" con goleador, minuto, ángulo y velocidad, y el motivo
+/// de la jugada cuando lo hay (tarjetas).
 pub fn draw_replay_badge(fb: &mut Framebuffer, badge: &ReplayBadge, time: f32) {
     let width = fb.width() as i32;
     let height = fb.height() as i32;
@@ -1184,17 +1190,26 @@ pub fn draw_replay_badge(fb: &mut Framebuffer, badge: &ReplayBadge, time: f32) {
     fb.fill_polygon(&[(44, top + 6), (52, top + 10), (44, top + 14)], rep_color);
     text::draw_text(fb, 58, top + 10, "REP", rep_color, 3);
 
-    // Franja del goleador debajo.
+    // Franja del goleador (o del jugador sancionado) debajo.
     if !badge.scorer.is_empty() || !badge.team.is_empty() {
         let strip_y = top + 48;
+        let has_note = !badge.note.is_empty();
+        let strip_h = if has_note { 48 } else { 34 };
         // Media pantalla a lo sumo: no tapa el marcador del HUD.
         let strip_w = (width / 3).max(120);
-        fb.blend_rect(14, strip_y, strip_w, 34, Color::rgb(6, 10, 14), 0.78);
-        fb.fill_rect(14, strip_y, 6, 34, badge.team_color);
+        fb.blend_rect(14, strip_y, strip_w, strip_h, Color::rgb(6, 10, 14), 0.78);
+        fb.fill_rect(14, strip_y, 6, strip_h, badge.team_color);
         let team = text::truncate(badge.team, strip_w - 24, 1);
         text::draw_text(fb, 28, strip_y + 5, &team, badge.team_color.shade(1.4), 1);
         let scorer = text::truncate(badge.scorer, strip_w - 24, 2);
         text::draw_text(fb, 28, strip_y + 16, &scorer, Color::rgb(240, 246, 250), 2);
+        if has_note {
+            // Motivo con la tarjeta dibujada al lado: se lee de un vistazo si
+            // fue amarilla o roja, y el texto dice por qué.
+            fb.fill_rounded_rect(28, strip_y + 34, 9, 12, 2, badge.note_color);
+            let note = text::truncate(badge.note, strip_w - 52, 1);
+            text::draw_text(fb, 43, strip_y + 36, &note, badge.note_color, 1);
+        }
         let minute = format!("{:.0}'", if badge.minute.is_finite() { badge.minute.max(0.0) } else { 0.0 });
         let minute_w = text::text_width(&minute, 2);
         fb.fill_rounded_rect(
@@ -2153,6 +2168,8 @@ mod tests {
             minute: 63.0,
             angle: 1,
             speed: 0.7,
+            note: "",
+            note_color: Color::rgb(255, 210, 60),
         };
         let render = |time: f32, angle: usize| {
             let mut fb = Framebuffer::new(640, 360);
@@ -2163,6 +2180,34 @@ mod tests {
         assert_ne!(render(0.0, 0), render(0.0, 1), "el ángulo cambia el cartel");
         // En 1.2 s el parpadeo del REP está apagado: cambia el dibujo.
         assert_ne!(render(0.0, 0), render(1.2, 0), "el REP parpadea");
+        // Un motivo (tarjeta) agranda la franja y cambia el dibujo.
+        let card_badge = ReplayBadge {
+            note: "AMARILLA · falta",
+            note_color: Color::rgb(250, 210, 40),
+            ..badge
+        };
+        let mut plain = Framebuffer::new(640, 360);
+        draw_replay_badge(&mut plain, &badge, 0.0);
+        let mut card = Framebuffer::new(640, 360);
+        draw_replay_badge(&mut card, &card_badge, 0.0);
+        let changed = plain
+            .pixels()
+            .iter()
+            .zip(card.pixels().iter())
+            .filter(|(a, b)| a != b)
+            .count();
+        assert!(changed > 200, "el motivo no se dibuja: {changed} píxeles");
+        // Un motivo vacío no dibuja la segunda línea de la franja.
+        let mut empty_note = Framebuffer::new(640, 360);
+        draw_replay_badge(
+            &mut empty_note,
+            &ReplayBadge {
+                note: "",
+                ..card_badge
+            },
+            0.0,
+        );
+        assert_eq!(empty_note.pixels(), plain.pixels());
         for (w, h) in [(1, 1), (8, 8), (33, 17)] {
             let mut fb = Framebuffer::new(w, h);
             draw_replay_badge(&mut fb, &badge, f32::NAN);
@@ -2171,6 +2216,7 @@ mod tests {
                 &ReplayBadge {
                     scorer: "",
                     team: "",
+                    note: "ROJA · juego brusco grave",
                     ..badge
                 },
                 1.0,

@@ -6,8 +6,12 @@
 //! eventos a llamadas de esta pantalla y dibuja lo que ella expone, así que toda
 //! la interacción se puede probar sin abrir una ventana.
 
+// `Vec2` y `Formation` sólo aparecen en los accesores que usan los tests.
+#[cfg(test)]
 use rb_core::math::Vec2;
-use rb_data::{Formation, FormationContext, TeamId, World};
+#[cfg(test)]
+use rb_data::Formation;
+use rb_data::{FormationContext, TeamId, World};
 use rb_ui::{
     FormationEditor, FormationEditorLayout, FormationHit, FormationInput, FormationOutcome,
 };
@@ -61,12 +65,14 @@ impl FormationScreen {
         self.hover
     }
 
-    /// Ancho lógico actual.
+    /// Ancho lógico actual (lo usan los tests del layout).
+    #[cfg(test)]
     pub fn width(&self) -> i32 {
         self.width
     }
 
-    /// Alto lógico actual.
+    /// Alto lógico actual (lo usan los tests del layout).
+    #[cfg(test)]
     pub fn height(&self) -> i32 {
         self.height
     }
@@ -83,7 +89,8 @@ impl FormationScreen {
         self.refresh();
     }
 
-    /// Actualiza el hover con la posición del mouse.
+    /// Actualiza el hover con la posición del mouse (lo usan los tests).
+    #[cfg(test)]
     pub fn hover_at(&mut self, x: i32, y: i32) -> Option<FormationHit> {
         self.hover = self.layout.hit(x, y);
         self.hover
@@ -133,7 +140,9 @@ impl FormationScreen {
         ended
     }
 
-    /// Coloca el puesto elegido en coordenadas normalizadas de la cancha.
+    /// Coloca el puesto elegido en coordenadas normalizadas de la cancha (lo
+    /// usan los tests; la ventana entra por [`FormationScreen::mouse_down`]).
+    #[cfg(test)]
     pub fn place_selected(&mut self, x: f32, y: f32) -> FormationOutcome {
         let outcome = self.editor.place_selected(x, y);
         self.refresh();
@@ -161,7 +170,8 @@ impl FormationScreen {
         saved
     }
 
-    /// Descarta el borrador y vuelve a la formación original.
+    /// Descarta el borrador y vuelve a la formación original (lo usan los tests).
+    #[cfg(test)]
     pub fn cancel(&mut self) -> Formation {
         let formation = self.editor.cancel();
         self.refresh();
@@ -179,6 +189,7 @@ impl FormationScreen {
     }
 
     /// Centro en pantalla del token de un puesto del contexto activo.
+    #[cfg(test)]
     pub fn token_center(&self, slot: usize) -> Option<Vec2> {
         self.layout.token(slot).map(|rect| rect.center())
     }
