@@ -459,15 +459,18 @@ pub fn draw_projected_shadow(
 
     let scale = ground.scale.max(0.5);
     let base_rx = (radius * scale).max(1.0);
-    let layers = 4;
+    // Un objeto alto proyecta una sombra más larga y más tenue: la penumbra
+    // gana ancho con la altura y el núcleo pierde fuerza.
+    let softness = (height / (height + 1.0)).clamp(0.0, 1.0);
+    let layers = 6;
     for layer in 0..layers {
         let t = layer as f32 / (layers - 1).max(1) as f32;
         let cx = ground.x + (tip_x - ground.x) * t * 0.9;
         let cy = ground.y + (tip_y - ground.y) * t * 0.9;
         // Se ensancha y se aclara a medida que se aleja de los pies.
-        let rx = (base_rx * (0.7 + 0.8 * t)).round() as i32;
+        let rx = (base_rx * (0.62 + 0.9 * t + 0.25 * softness * t)).round() as i32;
         let ry = ((rx as f32) * (0.34 + 0.12 * t)).round().max(1.0) as i32;
-        let alpha = 0.22 * (1.0 - t * 0.6);
+        let alpha = 0.20 * (1.0 - t * 0.55) * (1.0 - 0.35 * softness);
         fb.blend_ellipse(
             cx.round() as i32,
             cy.round() as i32,
@@ -477,7 +480,8 @@ pub fn draw_projected_shadow(
             alpha,
         );
     }
-    // Núcleo de contacto: pegado a los pies, más oscuro.
+    // Núcleo de contacto: pegado a los pies, más oscuro cuanto más apoyado
+    // está el objeto.
     let contact_rx = base_rx.round().max(1.0) as i32;
     let contact_ry = ((base_rx * 0.42).round() as i32).max(1);
     fb.blend_ellipse(
@@ -486,7 +490,7 @@ pub fn draw_projected_shadow(
         contact_rx,
         contact_ry,
         SHADOW_GROUND,
-        0.30,
+        0.30 * (1.0 - 0.45 * softness),
     );
 }
 
@@ -963,5 +967,79 @@ mod tests {
         draw_grass_dust(&mut a, &camera, origin, direction, 1.0, 0.1);
         draw_grass_dust(&mut b, &camera, origin, direction, 1.0, 0.35);
         assert_ne!(a.pixels(), b.pixels());
+    }
+
+    #[test]
+    fn projected_shadow_is_soft_and_fades_with_height() {
+        let camera = camera();
+        let lighting = Lighting::default();
+        let position = Vec2::new(52.5, 34.0);
+        let clean = grass_frame(640, 360);
+        let mut grounded = grass_frame(640, 360);
+        draw_projected_shadow(&mut grounded, &camera, position, 0.0, 0.35, &lighting);
+        let mut airborne = grass_frame(640, 360);
+        draw_projected_shadow(&mut airborne, &camera, position, 1.6, 0.35, &lighting);
+
+        assert!(diff_count(&clean, &grounded) > 0, "la sombra no pinta nada");
+        // Determinista: misma figura, misma sombra.
+        let mut again = grass_frame(640, 360);
+        draw_projected_shadow(&mut again, &camera, position, 0.0, 0.35, &lighting);
+        assert_eq!(grounded.pixels(), again.pixels());
+        // Un objeto alto proyecta una sombra más larga (más píxeles) pero más
+        // tenue: la penumbra gana ancho y pierde opacidad con la altura.
+        let painted = |fb: &Framebuffer| diff_count(&clean, fb);
+        assert!(
+            painted(&airborne) > painted(&grounded),
+            "la sombra alta no es más larga: {} vs {}",
+            painted(&airborne),
+            painted(&grounded)
+        );
+        let peak_darkness = |fb: &Framebuffer| -> i64 {
+            fb.pixels()
+                .iter()
+                .map(|pixel| (GRASS.r() as i64 - Color(*pixel).r() as i64).max(0))
+                .max()
+                .unwrap_or(0)
+        };
+        assert!(
+            peak_darkness(&grounded) > peak_darkness(&airborne),
+            "la sombra alta no es más tenue: apoyado {} vs alto {}",
+            peak_darkness(&grounded),
+            peak_darkness(&airborne)
+        );
+        // Valores raros: no entra en pánico ni ensucia.
+        let mut odd = grass_frame(64, 64);
+        draw_projected_shadow(
+            &mut odd,
+            &camera,
+            Vec2::new(f32::NAN, 0.0),
+            f32::NAN,
+            f32::NAN,
+            &lighting,
+        );
+    }
+
+    /// Test de costo, a demanda: `cargo test -p rb-render --offline
+    /// shadow_cost_report -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn shadow_cost_report() {
+        let camera = camera();
+        let lighting = Lighting::default();
+        let mut fb = grass_frame(1280, 720);
+        // 23 figuras por cuadro (22 jugadores + árbitro), como en el partido.
+        let positions: Vec<Vec2> = (0..23)
+            .map(|index| Vec2::new(20.0 + index as f32 * 2.3, 30.0 + (index % 7) as f32))
+            .collect();
+        let frames = 300;
+        let start = std::time::Instant::now();
+        for frame in 0..frames {
+            for position in &positions {
+                let height = 1.6 + 0.3 * (frame as f32 * 0.1).sin();
+                draw_projected_shadow(&mut fb, &camera, *position, height, 0.4, &lighting);
+            }
+        }
+        let per_frame = start.elapsed().as_secs_f64() * 1000.0 / frames as f64;
+        println!("23 sombras por cuadro (1280x720): {per_frame:.3} ms/cuadro");
     }
 }

@@ -2252,6 +2252,52 @@ pub fn snapshot(world: World, dir: &str) -> io::Result<()> {
             draw_rig_row(&mut row_fb, &rig_strip_camera(), &rigs, yaw);
             write_bmp(&row_fb, &format!("{dir}/action_{slug}.bmp"))?;
         }
+        // Barrida cuadro a cuadro: entrada (desplome), sostén en el piso y
+        // recuperación (levantarse), de perfil para leer la silueta del cuerpo.
+        // Es la tira que se compara antes/después al retocar la pose.
+        let mut slide_fb = rig_strip_background("Barrida · fases");
+        let slide_rigs: Vec<(
+            crate::player_rig::PlayerRig,
+            Color,
+            crate::player_model::PlayerBuild,
+        )> = (0..7)
+            .map(|column| {
+                let phase = column as f32 / 6.0;
+                let gait = crate::player_rig::GaitInput {
+                    speed: 6.0,
+                    max_speed: 8.0,
+                    // `action` es el tiempo restante: 1 al empezar, 0 al final.
+                    action: 1.0 - phase,
+                    action_weight: 1.0,
+                    dive_side: 0.85,
+                    phase: 0.7,
+                    ..crate::player_rig::GaitInput::default()
+                };
+                let color = if column % 2 == 0 {
+                    home_color
+                } else {
+                    away_color
+                };
+                let build = crate::player_model::PlayerBuild::for_player(
+                    column as u8 * 4 + 1,
+                    45 + column as u8 * 8,
+                    60 + column as u8 * 5,
+                    false,
+                );
+                (
+                    crate::player_rig::rig_for(rb_sim::PlayerPose::Slide, &gait),
+                    color,
+                    build,
+                )
+            })
+            .collect();
+        draw_rig_row(
+            &mut slide_fb,
+            &rig_strip_camera(),
+            &slide_rigs,
+            std::f32::consts::PI,
+        );
+        write_bmp(&mut slide_fb, &format!("{dir}/action_slide_phases.bmp"))?;
 
         // Relato en pantalla, carteles de reglamento y kits sin choque.
         snapshot_commentary(dir, &world, &engine, &mut match_fb)?;

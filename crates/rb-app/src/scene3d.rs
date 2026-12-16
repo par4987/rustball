@@ -73,6 +73,45 @@ impl Figure3D {
             .unwrap_or(0.0);
         PlayerDetail::for_screen_height(height)
     }
+
+    /// Altura y radio de la sombra que proyecta la figura en este cuadro.
+    ///
+    /// Sale del rig y no de una estatura fija: una barrida o una estirada
+    /// dejan una sombra corta y ancha, un cabezazo una larga y angosta, y un
+    /// jugador parado la de siempre.
+    pub fn shadow_extent(&self) -> (f32, f32) {
+        let rig = &self.rig;
+        let points = [
+            rig.pelvis,
+            rig.chest,
+            rig.neck,
+            rig.head,
+            rig.shoulders[0],
+            rig.shoulders[1],
+            rig.hands[0],
+            rig.hands[1],
+            rig.hips[0],
+            rig.hips[1],
+            rig.knees[0],
+            rig.knees[1],
+            rig.feet[0],
+            rig.feet[1],
+        ];
+        let mut top = 0.0f32;
+        let mut spread = 0.0f32;
+        for point in points {
+            if point.z.is_finite() {
+                top = top.max(point.z);
+            }
+            let reach = (point.x * point.x + point.y * point.y).sqrt();
+            if reach.is_finite() {
+                spread = spread.max(reach);
+            }
+        }
+        let height = (top + self.lift.max(0.0) * 0.4).clamp(0.15, PLAYER_HEIGHT * 1.6);
+        let radius = (0.26 + 0.35 * spread).clamp(0.26, 0.85);
+        (height, radius)
+    }
 }
 
 /// Escena 3D con z-buffer propio: acepta mallas sueltas y figuras de jugador y
@@ -162,11 +201,8 @@ impl<'a> Scene3D<'a> {
     pub fn figures(&mut self, figures: &[Figure3D]) {
         for figure in figures {
             if self.visible(figure.position) {
-                self.shadow(
-                    figure.position,
-                    PLAYER_HEIGHT * 0.9 * (1.0 + figure.lift.clamp(0.0, 1.0) * 0.8),
-                    0.42,
-                );
+                let (height, radius) = figure.shadow_extent();
+                self.shadow(figure.position, height, radius);
             }
         }
         for figure in figures {
@@ -234,5 +270,60 @@ impl<'a> Scene3D<'a> {
             &self.lighting,
         );
         self.mesh(&mesh, &transform);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::player_model::PlayerBuild;
+    use crate::player_rig::{rig_for, GaitInput};
+    use rb_sim::PlayerPose;
+
+    fn figure(pose: PlayerPose, action: f32) -> Figure3D {
+        let gait = GaitInput {
+            speed: 5.0,
+            action,
+            action_weight: 1.0,
+            dive_side: 0.8,
+            phase: 1.1,
+            ..GaitInput::default()
+        };
+        let rig = rig_for(pose, &gait);
+        Figure3D::new(
+            Vec2::new(0.0, 0.0),
+            Vec2::new(1.0, 0.0),
+            Color::RED,
+            Color::WHITE,
+            PlayerBuild::neutral(),
+            rig,
+        )
+    }
+
+    /// La sombra sale de la pose: un jugador parado proyecta la de siempre, una
+    /// barrida corta y ancha, y un cabezazo más larga por la altura del salto.
+    #[test]
+    fn shadow_extent_follows_the_pose() {
+        let standing = figure(PlayerPose::Idle, 0.0).shadow_extent();
+        let slide = figure(PlayerPose::Slide, 0.5).shadow_extent();
+        let header = figure(PlayerPose::Header, 0.5).shadow_extent();
+        assert!(standing.0 > 1.4, "parado demasiado bajo: {standing:?}");
+        assert!(
+            slide.0 < standing.0 * 0.6,
+            "la barrida deja una sombra alta: {slide:?} vs {standing:?}"
+        );
+        assert!(
+            slide.1 > standing.1,
+            "la barrida no ensancha la sombra: {slide:?} vs {standing:?}"
+        );
+        assert!(
+            header.0 > standing.0,
+            "el cabezazo no alarga la sombra: {header:?} vs {standing:?}"
+        );
+        // Dentro de lo que usa el dibujo de sombras.
+        for (height, radius) in [standing, slide, header] {
+            assert!((0.15..=PLAYER_HEIGHT * 1.6).contains(&height), "{height}");
+            assert!((0.26..=0.85).contains(&radius), "{radius}");
+        }
     }
 }

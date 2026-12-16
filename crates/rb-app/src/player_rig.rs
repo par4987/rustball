@@ -327,23 +327,41 @@ fn lerp_rig(from: PlayerRig, to: PlayerRig, t: f32) -> PlayerRig {
     }
 }
 
+/// Dirección preferida de flexión de la rodilla en la marcha: adelante y algo
+/// arriba, así la rodilla nunca se dobla para atrás.
+const DEFAULT_KNEE_BEND: Vec3 = Vec3::new(1.0, 0.0, 0.45);
+
 /// Rodilla de una pierna de dos tramos: se ubica en el punto medio del eje
-/// cadera-pie, corrida hacia adelante según cuánto se dobla la pierna.
+/// cadera-pie, corrida según cuánto se dobla la pierna.
 fn leg_chain(hip: Vec3, foot: Vec3) -> Vec3 {
+    leg_chain_pref(hip, foot, DEFAULT_KNEE_BEND)
+}
+
+/// Igual que [`leg_chain`] pero con una dirección preferida de flexión: una
+/// pierna recogida al costado (barrida, estirada) dobla la rodilla hacia
+/// afuera y arriba en vez de clavarla contra el piso.
+fn leg_chain_pref(hip: Vec3, foot: Vec3, prefer: Vec3) -> Vec3 {
     let delta = foot - hip;
     let distance = delta.length().min(LEG_LENGTH * 0.999);
     let half = LEG_LENGTH * 0.5;
     let bend = (half * half - (distance * 0.5) * (distance * 0.5))
         .max(0.0)
         .sqrt();
-    let axis = Vec3::new(delta.x, 0.0, delta.z).normalized_or(Vec3::new(0.0, 0.0, -1.0));
-    // Perpendicular en el plano x-z, elegida hacia adelante (+x): la rodilla
-    // siempre se dobla para adelante, nunca para atrás.
-    let mut forward = Vec3::new(axis.z, 0.0, -axis.x);
-    if forward.x < 0.0 {
-        forward = forward * -1.0;
+    let axis = delta.normalized_or(Vec3::new(0.0, 0.0, -1.0));
+    // La rodilla se corre en el plano perpendicular al eje cadera-pie, hacia
+    // la dirección preferida (proyectada): siempre hacia adelante, nunca para
+    // atrás, y hacia el costado cuando la pierna va recogida.
+    let prefer = if prefer.length() > 1e-5 {
+        prefer
+    } else {
+        DEFAULT_KNEE_BEND
+    };
+    let mut direction = prefer - axis * prefer.dot(axis);
+    if direction.length() < 1e-4 {
+        direction = Vec3::new(1.0, 0.0, 0.0) - axis * axis.x;
     }
-    hip + delta * 0.5 + forward * bend
+    let direction = direction.normalized_or(Vec3::new(1.0, 0.0, 0.0));
+    hip + delta * 0.5 + direction * bend
 }
 
 // ---------------------------------------------------------------------------
@@ -701,6 +719,9 @@ fn action_rig(base: PlayerRig, pose: SimPose, gait: &GaitInput) -> PlayerRig {
     let mut rig = base;
     let phase = action_phase(gait);
     let side = gait.dive_side.clamp(-1.0, 1.0);
+    // Dirección preferida de flexión de cada rodilla: el remate y la carrera
+    // doblan hacia adelante; una pierna recogida en el piso dobla hacia afuera.
+    let mut knee_bend = [DEFAULT_KNEE_BEND; 2];
     match pose {
         SimPose::Kick => {
             // Remate en tres tiempos: anticipación (la pierna va atrás y el
@@ -734,6 +755,12 @@ fn action_rig(base: PlayerRig, pose: SimPose, gait: &GaitInput) -> PlayerRig {
                 );
             rig.neck = rig.neck + Vec3::new(-0.05 * strike + 0.03 * follow, 0.04 * strike, 0.0);
             rig.head = rig.head + Vec3::new(-0.06 * strike + 0.03, 0.02 * strike, 0.0);
+            // Los hombros acompañan al pecho movido: si no, los brazos quedan
+            // anclados a la posición vieja y el torso se estira.
+            rig.shoulders = [
+                rig.chest + Vec3::new(0.0, -SHOULDER_HALF_WIDTH, SHOULDER_RISE),
+                rig.chest + Vec3::new(0.0, SHOULDER_HALF_WIDTH, SHOULDER_RISE),
+            ];
             // Brazos de equilibrio: el opuesto al remate va adelante y arriba y
             // el del remate abre atrás.
             rig.hands[0] =
@@ -748,7 +775,8 @@ fn action_rig(base: PlayerRig, pose: SimPose, gait: &GaitInput) -> PlayerRig {
         }
         SimPose::Header => {
             // Salto con arco: despega, llega al pico y cae. Las rodillas se
-            // recogen en el aire y los brazos acompañan el impulso.
+            // recogen en el aire (una más que la otra) y los brazos se abren
+            // para el impulso y el equilibrio.
             let hop = (PI * phase).sin();
             let tuck = smoothstep(0.05, 0.30, phase) * (1.0 - smoothstep(0.55, 0.95, phase));
             let jump = 0.34 * hop;
@@ -756,82 +784,180 @@ fn action_rig(base: PlayerRig, pose: SimPose, gait: &GaitInput) -> PlayerRig {
             rig.chest = rig.chest + Vec3::new(0.08 * tuck, 0.0, jump);
             rig.neck = rig.neck + Vec3::new(0.06 * tuck, 0.0, jump);
             rig.head = rig.head + Vec3::new(0.12 * tuck, 0.0, jump);
+            rig.shoulders = [
+                rig.chest + Vec3::new(0.0, -SHOULDER_HALF_WIDTH, SHOULDER_RISE),
+                rig.chest + Vec3::new(0.0, SHOULDER_HALF_WIDTH, SHOULDER_RISE),
+            ];
             for index in 0..2 {
                 let side = side_sign(index);
+                // Piernas asimétricas: la de impulso sube con la rodilla
+                // adelante y la otra queda atrás, más extendida.
+                let drive = if index == 0 { 1.0 } else { 0.55 };
                 rig.hips[index] = rig.hips[index] + Vec3::new(0.0, 0.0, jump);
                 rig.feet[index] = Vec3::new(
-                    0.10 + 0.12 * tuck + 0.05 * side,
-                    side * HIP_HALF_WIDTH,
-                    0.90 * jump + 0.18 * tuck,
+                    0.04 + 0.16 * tuck * drive + 0.05 * side,
+                    side * HIP_HALF_WIDTH * (1.0 - 0.25 * tuck),
+                    0.55 * jump + 0.38 * tuck * drive,
                 );
                 rig.contact[index] = if hop > 0.05 { 0.0 } else { base.contact[index] };
-                rig.hands[index] =
-                    rig.shoulders[index] + Vec3::new(0.0, side * 0.12, 0.30 + 0.18 * tuck);
-                rig.elbows[index] =
-                    rig.shoulders[index] + Vec3::new(-0.03, side * 0.18, 0.12 + 0.10 * tuck);
+                // Brazos abiertos al costado: el codo se flexiona al saltar.
+                rig.hands[index] = rig.shoulders[index]
+                    + Vec3::new(0.03 + 0.05 * tuck, side * (0.24 + 0.08 * tuck), 0.10 + 0.18 * tuck);
+                rig.elbows[index] = rig.shoulders[index]
+                    + Vec3::new(0.01, side * (0.16 + 0.06 * tuck), 0.0 + 0.08 * tuck);
             }
             rig.lift = jump;
         }
         SimPose::Slide => {
-            // Barrida: entra bajando, se sostiene extendida y se recupera.
+            // Barrida de fútbol en tres tiempos, con el cuerpo bajo y de
+            // costado:
+            //  - entrada: se desploma desde la carrera mientras la pierna de
+            //    barrida sale adelante;
+            //  - sostén: cadera en el césped, pierna extendida apoyada, la otra
+            //    recogida debajo, torso reclinado atrás y brazo amortiguando;
+            //  - recuperación: recoge la pierna, apoya el pie y se levanta.
             let drop = smoothstep(0.0, 0.22, phase);
-            let recover = smoothstep(0.65, 1.0, phase);
-            let extend = drop * (1.0 - 0.85 * recover);
+            let recover = smoothstep(0.58, 0.96, phase);
             let lateral = side;
-            rig.pelvis = Vec3::new(
-                -0.05 + 0.08 * recover,
-                lateral * 0.10 * drop,
-                lerp(HIP_HEIGHT, 0.40, drop) + 0.12 * recover,
-            );
-            rig.chest = rig.pelvis + Vec3::new(0.12, lateral * 0.14, 0.24);
-            rig.neck = rig.chest + Vec3::new(0.07, lateral * 0.10, 0.08);
-            rig.head = rig.chest + Vec3::new(0.10, lateral * 0.10, 0.17);
-            rig.hips = [
-                rig.pelvis + Vec3::new(0.0, -HIP_HALF_WIDTH, -0.02),
-                rig.pelvis + Vec3::new(0.0, HIP_HALF_WIDTH, -0.02),
+            // La pierna del lado de la barrida sale extendida; la otra queda
+            // recogida debajo y su brazo amortigua en el césped.
+            let lead = if lateral >= 0.0 { 0 } else { 1 };
+            let folded = 1 - lead;
+            let brace = folded;
+            let free = lead;
+            // Pose de sostén: cadera casi en el piso, torso reclinado atrás
+            // (~40° de la vertical) y cabeza levantada mirando la jugada.
+            let pelvis = Vec3::new(-0.04, lateral * 0.10, 0.21);
+            let chest = pelvis + Vec3::new(-0.26, lateral * 0.06, 0.16);
+            let shoulders = [
+                chest + Vec3::new(-0.08, -SHOULDER_HALF_WIDTH, 0.12),
+                chest + Vec3::new(-0.07, SHOULDER_HALF_WIDTH, 0.13),
             ];
-            rig.feet[0] = Vec3::new(0.50 + 0.25 * extend, lateral * 0.24 * extend, 0.02);
-            rig.feet[1] = Vec3::new(-0.06, lateral * 0.04 - 0.02, 0.06);
-            rig.hands[0] = rig.chest + Vec3::new(-0.10, lateral * 0.34 * extend, 0.06);
-            rig.hands[1] = rig.chest + Vec3::new(0.16, lateral * 0.28 * extend, 0.12);
-            rig.lift = 0.04 * extend;
-            rig.contact = [drop, 0.4 * drop];
+            let mut ground = PlayerRig {
+                pelvis,
+                chest,
+                neck: chest + Vec3::new(-0.02, lateral * 0.03, 0.10),
+                head: chest + Vec3::new(0.10, lateral * 0.03, 0.26),
+                shoulders,
+                elbows: [Vec3::new(0.0, 0.0, 0.0); 2],
+                hands: [Vec3::new(0.0, 0.0, 0.0); 2],
+                hips: [
+                    pelvis + Vec3::new(0.02, -HIP_HALF_WIDTH, -0.04),
+                    pelvis + Vec3::new(-0.02, HIP_HALF_WIDTH, -0.04),
+                ],
+                knees: [Vec3::new(0.0, 0.0, 0.0); 2],
+                feet: [Vec3::new(0.0, 0.0, 0.0); 2],
+                contact: [1.0, 1.0],
+                lift: 0.0,
+            };
+            // Pierna extendida: pie adelante, casi estirada y rozando el pasto.
+            ground.feet[lead] = Vec3::new(0.94, lateral * 0.10, 0.02);
+            // Pierna recogida: el pie queda detrás de la cadera y la rodilla se
+            // abre hacia afuera.
+            ground.feet[folded] =
+                Vec3::new(-0.34, side_sign(folded) * 0.11 + lateral * 0.02, 0.03);
+            // Brazo de apoyo: la mano va al césped detrás de la cadera; el otro
+            // brazo acompaña adelante para no cruzarse con la pierna extendida.
+            ground.hands[brace] =
+                Vec3::new(-0.48, side_sign(brace) * 0.27 + lateral * 0.04, 0.02);
+            ground.hands[free] =
+                Vec3::new(0.10, side_sign(free) * 0.28 + lateral * 0.06, 0.33);
+            for index in 0..2 {
+                let sign = side_sign(index);
+                let bend = if index == brace { 0.07 } else { -0.02 };
+                ground.elbows[index] = ground.shoulders[index]
+                    + (ground.hands[index] - ground.shoulders[index]) * 0.5
+                    + Vec3::new(0.05, sign * 0.06, bend);
+            }
+            // Entrada: de la carrera a la pose en el piso; recuperación: de
+            // vuelta a la carrera (se recoge la pierna y se apoya el pie).
+            rig = lerp_rig(base, ground, drop);
+            rig = lerp_rig(rig, base, recover);
+            // La rodilla de la pierna recogida se abre hacia afuera y arriba
+            // mientras dura la barrida, en vez de clavarse contra el piso.
+            let fold = drop * (1.0 - recover);
+            knee_bend[lead] = Vec3::new(1.0, lateral * 0.2, 0.35);
+            knee_bend[folded] = Vec3::new(1.0, 0.0, 0.45)
+                + Vec3::new(-0.4, side_sign(folded) * 0.85, 0.35) * fold;
         }
         SimPose::Dive => {
-            // Estirada del arquero: sale hacia el palo, se sostiene estirado y
-            // vuelve al recuperarse.
+            // Estirada del arquero en tres tiempos: empuje, vuelo extendido
+            // hacia el palo y caída. El cuerpo se acuesta de costado: la
+            // cabeza, el pecho y las manos van hacia el balón y las piernas
+            // quedan atrás.
+            let launch = smoothstep(0.0, 0.16, phase);
             let reach =
-                smoothstep(0.0, 0.25, phase) * (1.0 - 0.65 * smoothstep(0.65, 1.0, phase));
+                smoothstep(0.08, 0.32, phase) * (1.0 - 0.55 * smoothstep(0.72, 1.0, phase));
+            let land = smoothstep(0.72, 1.0, phase);
             let lateral = side;
-            rig.pelvis = Vec3::new(0.02, lateral * 0.30 * reach, 0.52 + 0.12 * reach);
-            rig.chest = rig.pelvis + Vec3::new(0.06, lateral * 0.18 * reach, 0.24);
-            rig.neck = rig.chest + Vec3::new(0.03, lateral * 0.06 * reach, 0.05);
-            rig.head = rig.chest + Vec3::new(0.08, lateral * 0.14 * reach, 0.17);
-            rig.hips = [
-                rig.pelvis + Vec3::new(0.0, -HIP_HALF_WIDTH, -0.02),
-                rig.pelvis + Vec3::new(0.0, HIP_HALF_WIDTH, -0.02),
+            // Cadera: sube al empujar, vuela estirada y baja al aterrizar.
+            let air = launch * 0.16 * (1.0 - 0.75 * land);
+            rig.pelvis = Vec3::new(-0.02, lateral * 0.20 * reach, 0.60 + air);
+            rig.chest = rig.pelvis
+                + Vec3::new(-0.05, lateral * 0.30 * reach, 0.15 + 0.06 * (1.0 - reach));
+            rig.neck = rig.chest + Vec3::new(-0.03, lateral * 0.13 * reach, 0.06);
+            rig.head = rig.chest + Vec3::new(-0.01, lateral * 0.26 * reach, 0.13);
+            rig.shoulders = [
+                rig.chest + Vec3::new(0.0, -SHOULDER_HALF_WIDTH, 0.13),
+                rig.chest + Vec3::new(0.0, SHOULDER_HALF_WIDTH, 0.13),
             ];
+            rig.hips = [
+                rig.pelvis + Vec3::new(0.0, -HIP_HALF_WIDTH, -0.03),
+                rig.pelvis + Vec3::new(0.0, HIP_HALF_WIDTH, -0.03),
+            ];
+            // Brazo del lado del palo: la mano de arriba busca el balón; la de
+            // abajo acompaña más corta y más baja.
+            let high = if lateral >= 0.0 { 1 } else { 0 };
             for index in 0..2 {
-                let side = side_sign(index);
+                let sign = side_sign(index);
+                // Piernas atrás y separadas: una se extiende y la otra se
+                // flexiona, como en una estirada real.
+                let bend = if index == high { 0.10 } else { 0.26 };
                 rig.feet[index] = Vec3::new(
-                    -0.18 - 0.10 * reach,
-                    lateral * 0.06 + side * 0.03,
-                    0.14 + 0.22 * reach,
+                    -0.08 + sign * 0.08,
+                    -lateral * (0.24 + bend * reach) + sign * 0.05,
+                    0.22 + (0.30 - bend) * reach + 0.10 * air,
                 );
                 rig.hands[index] = rig.chest
-                    + Vec3::new(0.22, lateral * (0.46 + 0.45 * reach), 0.10 + 0.16 * reach)
-                    + Vec3::new(0.0, side * 0.10, 0.0);
+                    + if index == high {
+                        Vec3::new(0.06, lateral * (0.34 + 0.26 * reach), 0.14 + 0.10 * reach)
+                    } else {
+                        Vec3::new(0.12, lateral * (0.20 + 0.18 * reach), -0.04 - 0.06 * reach)
+                    };
                 rig.elbows[index] = rig.shoulders[index]
                     + (rig.hands[index] - rig.shoulders[index]) * 0.5
-                    + Vec3::new(0.04, lateral * 0.04, 0.02);
+                    + Vec3::new(0.04, lateral * 0.03, 0.05);
             }
             rig.contact = [0.0, 0.0];
-            rig.lift = 0.30 * reach;
+            rig.lift = (0.30 * reach + air).max(0.0);
         }
         _ => {}
     }
+    // En las acciones los pies y las manos se ubican a mano: se acotan al
+    // alcance real de la pierna y del brazo para que ningún miembro se estire
+    // como goma (el muslo y la canilla conservan su largo).
+    if matches!(
+        pose,
+        SimPose::Kick | SimPose::Header | SimPose::Slide | SimPose::Dive
+    ) {
+        for index in 0..2 {
+            // Primero el piso: el pie nunca queda bajo el césped en las
+            // acciones (la estirada y la barrida lo rozan).
+            rig.feet[index].z = rig.feet[index].z.max(0.0);
+            let delta = rig.feet[index] - rig.hips[index];
+            let distance = delta.length();
+            if distance > LEG_LENGTH * 0.98 {
+                rig.feet[index] = rig.hips[index] + delta * (LEG_LENGTH * 0.98 / distance);
+            }
+            let delta = rig.hands[index] - rig.shoulders[index];
+            let distance = delta.length();
+            if distance > 0.55 {
+                rig.hands[index] = rig.shoulders[index] + delta * (0.55 / distance);
+            }
+        }
+    }
     for index in 0..2 {
-        rig.knees[index] = leg_chain(rig.hips[index], rig.feet[index]);
+        rig.knees[index] = leg_chain_pref(rig.hips[index], rig.feet[index], knee_bend[index]);
         rig.feet[index].z = rig.feet[index].z.max(0.0);
     }
     rig
@@ -1701,6 +1827,113 @@ mod tests {
         assert!(apex.lift > ground.lift + 0.2, "{} vs {}", apex.lift, ground.lift);
         assert!(apex.feet.iter().all(|foot| foot.z > 0.2));
         assert!(landing.lift < 0.05, "no aterrizó: {}", landing.lift);
+    }
+
+    /// La barrida se lee como una barrida de fútbol: pierna extendida al
+    /// frente, la otra recogida, torso reclinado atrás y mano amortiguando en
+    /// el césped, con entrada y recuperación hacia la marcha.
+    #[test]
+    fn slide_reads_as_a_real_slide() {
+        let hold = action_at(SimPose::Slide, 0.5);
+        assert!(hold.is_sane());
+        // Cadera en el césped y torso reclinado hacia atrás (el pecho queda
+        // detrás de la cadera) pero todavía levantado, no acostado del todo.
+        assert!(hold.pelvis.z < 0.3, "cadera alta: {}", hold.pelvis.z);
+        assert!(
+            hold.chest.x < hold.pelvis.x - 0.1,
+            "torso no reclinado: pecho {:?} cadera {:?}",
+            hold.chest,
+            hold.pelvis
+        );
+        assert!(hold.chest.z > hold.pelvis.z + 0.1);
+        // Pierna de barrida extendida al frente y rozando el pasto.
+        assert!(hold.feet[0].x > 0.6, "pierna corta: {:?}", hold.feet[0]);
+        assert!(hold.feet[0].z < 0.1);
+        // La otra pierna queda recogida detrás de la cadera, con la rodilla
+        // abierta hacia afuera y por encima del pie (no clavada contra el piso).
+        assert!(hold.feet[1].x < hold.pelvis.x, "{:?}", hold.feet[1]);
+        assert!(
+            hold.knees[1].y > hold.hips[1].y + 0.1,
+            "rodilla recogida sin apertura: {:?} cadera {:?}",
+            hold.knees[1],
+            hold.hips[1]
+        );
+        assert!(hold.knees[1].z > hold.feet[1].z + 0.05);
+        // Un brazo amortigua en el piso y el otro acompaña arriba.
+        assert!(hold.hands[1].z < 0.1, "mano de apoyo alta: {:?}", hold.hands[1]);
+        assert!(hold.hands[0].z > 0.2);
+        // Entrada: el cuerpo baja desde la carrera; recuperación: se levanta.
+        let entry = action_at(SimPose::Slide, 0.12);
+        let late = action_at(SimPose::Slide, 0.9);
+        assert!(entry.pelvis.z < action_at(SimPose::Slide, 0.0).pelvis.z - 0.05);
+        assert!(late.pelvis.z > hold.pelvis.z + 0.2);
+        // Los extremos vuelven a la marcha: la barrida no deja una pose rara.
+        let start = action_at(SimPose::Slide, 0.0);
+        let end = action_at(SimPose::Slide, 1.0);
+        assert!((start.pelvis - end.pelvis).length() < 0.02);
+        assert!((start.feet[0] - end.feet[0]).length() < 0.05);
+    }
+
+    /// En las acciones ningún miembro se estira como goma: muslo y canilla
+    /// conservan su largo y la mano no se separa más que el brazo entero.
+    #[test]
+    fn action_limbs_keep_their_length() {
+        for pose in [
+            SimPose::Kick,
+            SimPose::Header,
+            SimPose::Slide,
+            SimPose::Dive,
+        ] {
+            for step in 0..=20 {
+                let phase = step as f32 / 20.0;
+                let rig = action_at(pose, phase);
+                assert!(rig.is_sane(), "{pose:?} fase {phase}");
+                for index in 0..2 {
+                    let thigh = (rig.knees[index] - rig.hips[index]).length();
+                    let shin = (rig.feet[index] - rig.knees[index]).length();
+                    assert!(
+                        (thigh - shin).abs() < 1e-3,
+                        "{pose:?} lado {index}: muslo {thigh} canilla {shin}"
+                    );
+                    assert!(
+                        (thigh - LEG_LENGTH * 0.5).abs() < 0.02,
+                        "{pose:?} lado {index}: tramo estirado {thigh}"
+                    );
+                    let arm = (rig.hands[index] - rig.shoulders[index]).length();
+                    assert!(arm <= 0.551, "{pose:?} lado {index}: brazo {arm}");
+                }
+            }
+        }
+    }
+
+    /// La barrida no salta entre cuadros: entrada, sostén y recuperación son
+    /// una transición continua.
+    #[test]
+    fn slide_phases_are_continuous() {
+        // La acción dura 0.6 s en la simulación: 36 cuadros a 60 fps.
+        let mut previous: Option<PlayerRig> = None;
+        let mut worst = 0.0f32;
+        for step in 0..=36 {
+            let rig = action_at(SimPose::Slide, step as f32 / 36.0);
+            if let Some(previous) = previous {
+                for (a, b) in [
+                    (previous.pelvis, rig.pelvis),
+                    (previous.chest, rig.chest),
+                    (previous.head, rig.head),
+                    (previous.feet[0], rig.feet[0]),
+                    (previous.feet[1], rig.feet[1]),
+                    (previous.hands[0], rig.hands[0]),
+                    (previous.hands[1], rig.hands[1]),
+                ] {
+                    worst = worst.max((a - b).length());
+                }
+            }
+            previous = Some(rig);
+        }
+        // El desplome de entrada es rápido a propósito (la pierna sale de una
+        // vez), pero un cuadro nunca mueve una articulación más de un tercio
+        // del cuerpo: eso ya sería un teletransporte.
+        assert!(worst < 0.3, "salto de {worst} m entre cuadros de barrida");
     }
 
     #[test]

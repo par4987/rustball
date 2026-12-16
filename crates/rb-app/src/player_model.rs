@@ -514,13 +514,18 @@ pub fn player_mesh_with_kit(
     } else {
         &[0, 2, 4, 5, 7]
     };
-    let torso_rings: Vec<Ring> = torso_indices
-        .iter()
-        .map(|index| {
-            let (center, depth, torso_width) = torso_profile[*index];
-            Ring::vertical(center, depth, torso_width * width)
-        })
-        .collect();
+    // Los anillos del torso se orientan según la columna real: de pie quedan
+    // horizontales (igual que antes) y en poses reclinadas (barrida, estirada)
+    // el torso sigue siendo un tubo en vez de una pila de discos aplastados.
+    let torso_rings: Vec<Ring> = path_rings(
+        &torso_indices
+            .iter()
+            .map(|index| {
+                let (center, depth, torso_width) = torso_profile[*index];
+                (center, depth, torso_width * width)
+            })
+            .collect::<Vec<_>>(),
+    );
     mesh.extend(&loft(
         &torso_rings,
         torso_seg,
@@ -555,13 +560,15 @@ pub fn player_mesh_with_kit(
         (rig.pelvis - Vec3::new(0.0, 0.0, 0.03), 0.104, 0.148),
     ];
     let shorts_indices: &[usize] = &[0, 1, 2];
-    let shorts_rings: Vec<Ring> = shorts_indices
-        .iter()
-        .map(|index| {
-            let (center, depth, short_width) = shorts_profile[*index];
-            Ring::vertical(center, depth, short_width * width)
-        })
-        .collect();
+    let shorts_rings: Vec<Ring> = path_rings(
+        &shorts_indices
+            .iter()
+            .map(|index| {
+                let (center, depth, short_width) = shorts_profile[*index];
+                (center, depth, short_width * width)
+            })
+            .collect::<Vec<_>>(),
+    );
     mesh.extend(&loft(
         &shorts_rings,
         torso_seg,
@@ -1431,6 +1438,45 @@ mod tests {
             }
         }
         assert!(saw_planted && saw_swing);
+    }
+
+    /// Los anillos de un loft siguen la dirección del tramo: verticales de pie
+    /// (como antes) y perpendiculares al eje cuando el torso va reclinado.
+    #[test]
+    fn path_rings_follow_the_path_without_collapsing() {
+        // Columna vertical: anillos horizontales, igual que `Ring::vertical`.
+        let standing = path_rings(&[
+            (Vec3::new(0.0, 0.0, 1.0), 0.16, 0.20),
+            (Vec3::new(0.0, 0.0, 1.2), 0.17, 0.22),
+            (Vec3::new(0.0, 0.0, 1.4), 0.18, 0.24),
+        ]);
+        for ring in &standing {
+            assert!(ring.u.z.abs() < 1e-3, "u no horizontal: {:?}", ring.u);
+            assert!(ring.v.z.abs() < 1e-3, "v no horizontal: {:?}", ring.v);
+            assert!((ring.u - Vec3::new(1.0, 0.0, 0.0)).length() < 1e-3);
+            assert!((ring.v - Vec3::new(0.0, 1.0, 0.0)).length() < 1e-3);
+        }
+        // Torso reclinado (barrida, estirada): cada anillo queda perpendicular
+        // al tramo local en vez de apilar discos aplastados.
+        let points = [
+            (Vec3::new(0.0, 0.0, 0.5), 0.16, 0.20),
+            (Vec3::new(-0.25, 0.0, 0.6), 0.17, 0.22),
+            (Vec3::new(-0.5, 0.0, 0.8), 0.18, 0.24),
+        ];
+        let reclined = path_rings(&points);
+        for (index, ring) in reclined.iter().enumerate() {
+            let previous = points[index.saturating_sub(1)].0;
+            let next = points[(index + 1).min(points.len() - 1)].0;
+            let axis = (next - previous).normalized_or(Vec3::new(0.0, 0.0, -1.0));
+            assert!(ring.u.dot(axis).abs() < 1e-3, "anillo {index}: u fuera del plano");
+            assert!(ring.v.dot(axis).abs() < 1e-3, "anillo {index}: v fuera del plano");
+            assert!((ring.u.length() - 1.0).abs() < 1e-3);
+            assert!((ring.v.length() - 1.0).abs() < 1e-3);
+            assert!(ring.u.dot(ring.v).abs() < 1e-3, "anillo {index}: ejes no ortogonales");
+        }
+        // Los radios pedidos se conservan en ambos ejes.
+        assert!((reclined[1].ru - 0.17).abs() < 1e-6);
+        assert!((reclined[1].rv - 0.22).abs() < 1e-6);
     }
 
     #[test]
