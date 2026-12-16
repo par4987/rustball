@@ -5,7 +5,6 @@
 //! doble toque, mano) para que el partido y las capturas de QA usen el mismo
 //! camino y se pueda testear sin abrir ventana.
 
-use rb_core::math::Rect;
 use rb_render::{text, CardTally, Color, ControlledPlayer, Framebuffer, HudEvent, HudState};
 use rb_sim::{GoalDisallowedReason, MatchEngine, MatchEventKind};
 
@@ -308,10 +307,6 @@ pub fn draw_keeper_hold_card(fb: &mut Framebuffer, warning: &KeeperHoldWarning) 
     );
 }
 
-/// Fondo del panel de pelota parada.
-const SET_PIECE_BG: Color = Color::rgb(8, 14, 20);
-/// Borde del panel.
-const SET_PIECE_EDGE: Color = Color::rgb(78, 116, 136);
 /// Texto secundario del panel.
 const SET_PIECE_MUTED: Color = Color::rgb(176, 196, 206);
 /// Marca del apuntado / palo elegido.
@@ -329,223 +324,78 @@ pub fn timer_color(fraction: f32) -> Color {
     }
 }
 
-/// Dibuja el panel de decisión de una pelota parada humana: temporizador,
-/// arco con la zona elegida, potencia y teclas de confirmación.
+/// Dibuja el panel de decisión de una pelota parada humana.
+///
+/// El panel muestra la jugada, quién la ejecuta, la mira, la potencia, las
+/// opciones y las teclas de cada dispositivo. El dibujo y la lógica viven en
+/// [`crate::setpiece_ui`], compartidos con las capturas de QA.
 ///
 /// `charge` es la potencia que se está cargando en este instante (0 si no se
 /// mantiene el botón de remate): se muestra en lugar de la última confirmada.
+#[allow(dead_code)] // Atajo para tests y capturas: el partido pasa los dispositivos reales.
 pub fn draw_set_piece_hud(
     fb: &mut Framebuffer,
     engine: &MatchEngine,
     profile: ControlProfile,
     charge: f32,
 ) {
-    let Some(hud) = rb_ui::SetPieceHud::from_engine(engine, engine.human_team()) else {
+    draw_set_piece_hud_with_devices(
+        fb,
+        engine,
+        profile,
+        charge,
+        crate::setpiece_ui::SetPieceDevices::all(),
+    );
+}
+
+/// Igual que [`draw_set_piece_hud`] pero indicando qué dispositivos están
+/// conectados (teclado, mouse, gamepad) para mostrar sus teclas.
+pub fn draw_set_piece_hud_with_devices(
+    fb: &mut Framebuffer,
+    engine: &MatchEngine,
+    profile: ControlProfile,
+    charge: f32,
+    devices: crate::setpiece_ui::SetPieceDevices,
+) {
+    let Some(view) = crate::setpiece_ui::SetPieceView::from_engine(
+        engine,
+        engine.human_team(),
+        charge,
+        devices,
+    ) else {
         return;
     };
-    let layout = rb_ui::set_piece_layout(
+    let actions: Vec<crate::setpiece_ui::SetPieceAction> = view
+        .options
+        .iter()
+        .map(|option| option.action)
+        .collect();
+    let layout = crate::setpiece_ui::layout(
         fb.width() as i32,
         fb.height() as i32,
-        hud.human_is_keeper,
+        view.role == crate::setpiece_ui::SetPieceRoleView::Keeper,
+        &actions,
+        view.targets.len(),
+        view.devices.lines(profile, view.role).len(),
     );
-    draw_set_piece_panel(fb, &hud, &layout, profile, charge);
-}
-
-fn draw_set_piece_panel(
-    fb: &mut Framebuffer,
-    hud: &rb_ui::SetPieceHud,
-    layout: &rb_ui::SetPieceLayout,
-    profile: ControlProfile,
-    charge: f32,
-) {
-    let panel = layout.panel;
-    let (px, py) = (panel.min.x as i32, panel.min.y as i32);
-    let (pw, ph) = (panel.width() as i32, panel.height() as i32);
-    fb.fill_rounded_rect(px, py, pw, ph, 10, SET_PIECE_BG);
-    fb.draw_rect(px, py, pw, ph, SET_PIECE_EDGE);
-
-    // Título de la jugada y temporizador de la ventana de decisión.
-    text::draw_text(fb, px + 14, py + 9, &hud.title(), Color::WHITE, 2);
-    let timer = rb_ui::timer_label(hud.remaining);
-    let timer_color = timer_color(hud.timer_fraction());
-    text::draw_text(
-        fb,
-        px + pw - text::text_width(&timer, 2) - 14,
-        py + 9,
-        &timer,
-        timer_color,
-        2,
-    );
-    let bar_w = pw - 28;
-    fb.fill_rect(px + 14, py + 29, bar_w, 5, Color::rgb(24, 32, 40));
-    fb.fill_rect(
-        px + 14,
-        py + 29,
-        (bar_w as f32 * hud.timer_fraction()) as i32,
-        5,
-        timer_color,
-    );
-
-    draw_goal_zones(fb, hud, layout);
-    if hud.human_is_keeper {
-        draw_keeper_help(fb, hud, layout);
-    } else {
-        draw_shooter_controls(fb, hud, layout, profile, charge);
-    }
-}
-
-/// Arco con la red, las tres zonas y el marcador del rol (mira o arquero).
-fn draw_goal_zones(
-    fb: &mut Framebuffer,
-    hud: &rb_ui::SetPieceHud,
-    layout: &rb_ui::SetPieceLayout,
-) {
-    let goal = layout.goal;
-    let (gx, gy) = (goal.min.x as i32, goal.min.y as i32);
-    let (gw, gh) = (goal.width() as i32, goal.height() as i32);
-    fb.fill_rect(gx, gy, gw, gh, Color::rgb(14, 26, 34));
-
-    // Zona elegida: palo del arquero o lado del remate.
-    let zone = layout.zone(hud.zone());
-    let tint = if hud.human_is_keeper {
-        Color::rgb(36, 82, 108)
-    } else {
-        Color::rgb(74, 88, 28)
-    };
-    fb.fill_rect(
-        zone.min.x as i32,
-        zone.min.y as i32,
-        zone.width() as i32,
-        zone.height() as i32,
-        tint,
-    );
-
-    // Red del arco.
-    for x in (gx..gx + gw).step_by(10) {
-        fb.draw_line(x, gy, x, gy + gh, Color::rgb(30, 48, 58));
-    }
-    for y in (gy..gy + gh).step_by(10) {
-        fb.draw_line(gx, y, gx + gw, y, Color::rgb(30, 48, 58));
-    }
-    // Marco y separadores de zonas.
-    fb.draw_rect(gx, gy, gw, gh, Color::rgb(230, 240, 240));
-    for index in 1..3 {
-        let divider = layout.zone(index);
-        fb.draw_line(
-            divider.min.x as i32,
-            gy,
-            divider.min.x as i32,
-            gy + gh,
-            Color::rgb(60, 84, 96),
-        );
-    }
-
-    // Marcador del rol: guante del arquero o mira del pateador.
-    let center = zone.center();
-    let (cx, cy) = (center.x as i32, center.y as i32);
-    if hud.human_is_keeper {
-        fb.fill_circle(cx, cy, 7, Color::rgb(80, 190, 255));
-        fb.draw_line(cx, cy + 7, cx - 6, cy + 17, Color::rgb(80, 190, 255));
-        fb.draw_line(cx, cy + 7, cx + 6, cy + 17, Color::rgb(80, 190, 255));
-    } else {
-        fb.draw_circle(cx, cy, 8, SET_PIECE_AIM);
-        fb.draw_line(cx - 13, cy, cx + 13, cy, SET_PIECE_AIM);
-        fb.draw_line(cx, cy - 13, cx, cy + 13, SET_PIECE_AIM);
-    }
-}
-
-/// Potencia del remate y botones de confirmación del pateador.
-fn draw_shooter_controls(
-    fb: &mut Framebuffer,
-    hud: &rb_ui::SetPieceHud,
-    layout: &rb_ui::SetPieceLayout,
-    profile: ControlProfile,
-    charge: f32,
-) {
-    let power = if charge > 0.0 { charge } else { hud.power };
-    let bar = layout.power;
-    let (bx, by) = (bar.min.x as i32, bar.min.y as i32);
-    let (bw, bh) = (bar.width() as i32, bar.height() as i32);
-    text::draw_text(fb, bx, by - 12, &rb_ui::power_label(power), SET_PIECE_MUTED, 1);
-    fb.fill_rounded_rect(bx, by, bw, bh, 4, Color::rgb(20, 26, 32));
-    let fill = (bw as f32 * power.clamp(0.0, 1.0)) as i32;
-    let tint = Color::rgb(255, 150, 40).lerp(Color::rgb(255, 230, 90), power);
-    fb.fill_rect(bx + 2, by + 2, fill.max(0), bh - 4, tint);
-
-    draw_set_piece_button(
-        fb,
-        layout.shoot,
-        &format!("{} rematar", profile.key_shoot_label()),
-        Color::rgb(128, 36, 36),
-    );
-    draw_set_piece_button(
-        fb,
-        layout.pass,
-        &format!("{} pasar", profile.key_pass_label()),
-        Color::rgb(30, 70, 120),
-    );
-    text::draw_text(
-        fb,
-        bx,
-        layout.shoot.max.y as i32 + 8,
-        profile.pad_pass_shoot_label(),
-        SET_PIECE_MUTED,
-        1,
-    );
-}
-
-/// Palo elegido por el arquero humano y cómo cambiarlo.
-fn draw_keeper_help(
-    fb: &mut Framebuffer,
-    hud: &rb_ui::SetPieceHud,
-    layout: &rb_ui::SetPieceLayout,
-) {
-    let cx = layout.panel.center().x as i32;
-    let label = format!(
-        "Palo: {}",
-        rb_ui::dive_label(hud.keeper_dive.y, hud.attacking_dir)
-    );
-    text::draw_text_centered(fb, cx, layout.goal.max.y as i32 + 8, &label, SET_PIECE_AIM, 2);
-    text::draw_text_centered(
-        fb,
-        cx,
-        layout.goal.max.y as i32 + 26,
-        "A/D o stick: cambiar · mouse: click en el arco",
-        SET_PIECE_MUTED,
-        1,
-    );
-}
-
-fn draw_set_piece_button(fb: &mut Framebuffer, rect: Rect, label: &str, tint: Color) {
-    let (x, y) = (rect.min.x as i32, rect.min.y as i32);
-    let (w, h) = (rect.width() as i32, rect.height() as i32);
-    fb.fill_rounded_rect(x, y, w, h, 5, tint);
-    fb.draw_rect(x, y, w, h, tint.lerp(Color::WHITE, 0.45));
-    text::draw_text_centered(
-        fb,
-        rect.center().x as i32,
-        rect.center().y as i32 - text::text_height(1) / 2,
-        label,
-        Color::WHITE,
-        1,
-    );
+    crate::setpiece_ui::draw(fb, &view, &layout, profile);
 }
 
 /// Ayuda de pie del HUD durante una pelota parada (reemplaza la genérica).
 pub fn set_piece_hint(engine: &MatchEngine, profile: ControlProfile) -> Option<String> {
-    let hud = rb_ui::SetPieceHud::from_engine(engine, engine.human_team())?;
+    use crate::setpiece_ui::{SetPieceDevices, SetPieceRoleView, SetPieceView};
+    let view = SetPieceView::from_engine(engine, engine.human_team(), 0.0, SetPieceDevices::all())?;
     let move_label = profile.move_label();
-    Some(if hud.human_is_keeper {
-        format!(
-            "Penal (arquero): {move_label} o stick elegir palo · mouse: click en el arco · {} · Esc pausa",
-            rb_ui::dive_label(hud.keeper_dive.y, hud.attacking_dir)
-        )
-    } else {
-        format!(
-            "{move_label} apuntar · {} pasar · {} rematar (mantener) · mouse: arco/potencia · Esc pausa",
+    Some(match view.role {
+        SetPieceRoleView::Keeper => format!(
+            "Penal (arquero): {move_label} o stick elegir palo · mouse: click en el arco · Palo: {} · Esc pausa",
+            view.zone_label
+        ),
+        SetPieceRoleView::Shooter => format!(
+            "{move_label} apuntar · {} pasar · {} rematar (mantener) · Q/E destino · mouse: click · Esc pausa",
             profile.key_pass_label(),
             profile.key_shoot_label()
-        )
+        ),
     })
 }
 

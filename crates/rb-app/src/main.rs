@@ -13,6 +13,7 @@ mod player_layers;
 mod player_model;
 mod player_rig;
 mod scene3d;
+mod setpiece_ui;
 mod window_ui;
 
 fn main() {

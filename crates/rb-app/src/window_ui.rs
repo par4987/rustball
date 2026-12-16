@@ -50,8 +50,9 @@ use crate::controls::{
 use crate::display::{DisplayConfig, DisplayMenu, DisplayOption};
 use crate::hud_rules::{
     added_time_banner, clock_added_time, draw_event_banner, draw_event_feed,
-    draw_keeper_hold_warning, draw_penalty_execution, draw_penalty_result, draw_set_piece_hud,
-    goal_disallowed_reason_label, set_piece_hint, FEED_LIFETIME, FEED_LINES,
+    draw_keeper_hold_warning, draw_penalty_execution, draw_penalty_result,
+    draw_set_piece_hud_with_devices, goal_disallowed_reason_label, set_piece_hint, FEED_LIFETIME,
+    FEED_LINES,
 };
 use crate::match_wire::{
     apply_commentary_audio, classify_restart, draw_kit_swatches, draw_restart_card,
@@ -62,6 +63,9 @@ use crate::match_wire::{
 use crate::player_anim::{apply_pose, PoseAnimator, PoseContext};
 use crate::player_rig::{celebration_rig, rig_from_context, CelebrationGait};
 use crate::scene3d::{Figure3D, Scene3D};
+use crate::setpiece_ui::{
+    self, SetPieceAction, SetPieceDevices, SetPieceHit, SetPieceRoleView, SetPieceView,
+};
 
 /// Fuerza del anti-aliasing de borde que se aplica a las vistas 3D antes del HUD.
 ///
@@ -2621,6 +2625,8 @@ pub fn snapshot(world: World, dir: &str) -> io::Result<()> {
         // Relato en pantalla, carteles de reglamento y kits sin choque.
         snapshot_commentary(dir, &world, &engine, &mut match_fb)?;
     }
+    // Ola 5 UI: una captura por tipo de pelota parada con el panel nuevo.
+    snapshot_set_piece_ui(dir, &world, &ids)?;
     Ok(())
 }
 
@@ -3280,6 +3286,211 @@ fn snapshot_commentary(
         draw_restart_card(fb, &notice);
         write_bmp(fb, &format!("{dir}/restart_{slug}.bmp"))?;
     }
+    Ok(())
+}
+
+/// Nombre corto de cada reinicio para los archivos de captura.
+fn restart_slug(kind: RestartKind) -> &'static str {
+    match kind {
+        RestartKind::Kickoff => "kickoff",
+        RestartKind::ThrowIn => "throw_in",
+        RestartKind::GoalKick => "goal_kick",
+        RestartKind::Corner => "corner",
+        RestartKind::FreeKick => "free_kick",
+        RestartKind::Penalty => "penalty",
+    }
+}
+
+/// Capturas de QA de la UI de pelota parada (Ola 5): una por tipo de jugada,
+/// con mira, potencia, opciones, destinos, teclas y temporizador.
+///
+/// Las jugadas de campo (lateral, saque de arco, córner y tiro libre) se
+/// consiguen simulando partidos acelerados hasta que el equipo humano entra en
+/// la ventana de decisión; el penal se arma con la API pública del motor.
+fn snapshot_set_piece_ui(dir: &str, world: &World, ids: &[TeamId]) -> io::Result<()> {
+    let profile = ControlProfile::default();
+    let controls = rb_ui::MultiplayerSetup::default();
+    let kit = MatchKitColors::for_match(world, ids[0], ids[1]);
+    let mut animator = PoseAnimator::new();
+    let render = |engine: &MatchEngine,
+                  animator: &mut PoseAnimator,
+                  controls: &rb_ui::MultiplayerSetup,
+                  path: &str,
+                  charge: f32|
+     -> io::Result<()> {
+        let mut fb = Framebuffer::new(1280, 720);
+        render_match(
+            &mut fb,
+            engine,
+            &engine.teams[0].name,
+            &engine.teams[1].name,
+            kit.home,
+            kit.away,
+            kit.home_goalkeeper,
+            kit.away_goalkeeper,
+            CameraMode::Broadcast,
+            world.settings.camera_height,
+            engine.ball.pos,
+            profile,
+            controls,
+            0.0,
+            &[],
+            animator,
+            1.0 / 60.0,
+            charge,
+            None,
+        );
+        write_bmp(&fb, path)
+    };
+
+    // Cuatro jugadas de campo: se acumulan entre partidos hasta tenerlas todas.
+    let field_kinds = [
+        RestartKind::ThrowIn,
+        RestartKind::GoalKick,
+        RestartKind::Corner,
+        RestartKind::FreeKick,
+    ];
+    let mut captured: Vec<RestartKind> = Vec::new();
+    for seed in [11u64, 23, 37, 41, 53, 67, 79] {
+        if captured.len() == field_kinds.len() {
+            break;
+        }
+        let mut engine = MatchEngine::new(
+            world,
+            MatchConfig {
+                home: ids[0],
+                away: ids[1],
+                rules: CompetitionRules::standard(),
+                physics: world.physics,
+                seed,
+            },
+        );
+        engine.set_human_team(Some(0));
+        engine.set_time_scale(40.0);
+        for _ in 0..40_000 {
+            engine.step(1.0 / 60.0);
+            let Some(kind) = engine.set_piece_kind() else {
+                if engine.finished() {
+                    break;
+                }
+                continue;
+            };
+            if field_kinds.contains(&kind) && !captured.contains(&kind) {
+                // Mira y potencia "en uso" para que la captura muestre la UI
+                // viva (flecha girada, barra cargada, destino resaltado).
+                // Apuntado relativo al ataque y al centro: la captura muestra
+                // la mira hacia adelante sin importar el lado de la cancha.
+                let attack = engine.attacking_dir(0);
+                let to_center = if engine.ball.pos.y > PITCH_WIDTH / 2.0 {
+                    -1.0
+                } else {
+                    1.0
+                };
+                let aim = match kind {
+                    RestartKind::Corner => Vec2::new(attack * 0.25, to_center * 0.85),
+                    RestartKind::FreeKick => Vec2::new(attack * 0.75, to_center * 0.45),
+                    RestartKind::GoalKick => Vec2::new(attack * 0.85, to_center * 0.35),
+                    _ => Vec2::new(attack * 0.55, to_center * 0.8),
+                };
+                for _ in 0..12 {
+                    engine.apply_input(PlayerInput::move_towards(aim));
+                    engine.step(1.0 / 60.0);
+                }
+                engine.apply_input(PlayerInput {
+                    shot_power: 0.78,
+                    ..Default::default()
+                });
+                engine.step(1.0 / 60.0);
+                render(
+                    &engine,
+                    &mut animator,
+                    &controls,
+                    &format!("{dir}/setpiece_ui_{}.bmp", restart_slug(kind)),
+                    0.62,
+                )?;
+                captured.push(kind);
+            }
+            // Ejecutar para que el partido siga y aparezcan las otras jugadas.
+            engine.apply_input(PlayerInput {
+                shoot: true,
+                shot_power: 0.7,
+                ..Default::default()
+            });
+            engine.step(1.0 / 60.0);
+            if captured.len() == field_kinds.len() {
+                break;
+            }
+        }
+    }
+
+    // Penal: pateador y arquero humanos, cada uno con sus controles.
+    let penalty_engine = |human_team: usize, seed: u64| -> MatchEngine {
+        let mut engine = MatchEngine::new(
+            world,
+            MatchConfig {
+                home: ids[0],
+                away: ids[1],
+                rules: CompetitionRules::standard(),
+                physics: world.physics,
+                seed,
+            },
+        );
+        engine.set_human_team(Some(human_team));
+        engine.begin_penalty(0);
+        for _ in 0..600 {
+            engine.step(1.0 / 60.0);
+            if engine.set_piece_kind() == Some(RestartKind::Penalty) {
+                break;
+            }
+        }
+        engine
+    };
+    let mut shooter = penalty_engine(0, 21);
+    for _ in 0..24 {
+        shooter.apply_input(PlayerInput::move_towards(Vec2::new(1.0, 0.9)));
+        shooter.step(1.0 / 60.0);
+    }
+    shooter.apply_input(PlayerInput {
+        shot_power: 0.82,
+        ..Default::default()
+    });
+    shooter.step(1.0 / 60.0);
+    render(
+        &shooter,
+        &mut animator,
+        &controls,
+        &format!("{dir}/setpiece_ui_penalty_shooter.bmp"),
+        0.55,
+    )?;
+    // Variante con teclado y gamepad conectados: se ven las tres ayudas.
+    let mut both_devices = rb_ui::MultiplayerSetup::new(rb_ui::MatchMode::TwoPlayers);
+    both_devices.set_device(0, rb_ui::SlotDevice::Keyboard(rb_ui::KeyboardBlock::Main));
+    both_devices.set_device(1, rb_ui::SlotDevice::Gamepad(0));
+    render(
+        &shooter,
+        &mut animator,
+        &both_devices,
+        &format!("{dir}/setpiece_ui_devices.bmp"),
+        0.4,
+    )?;
+
+    let mut keeper = penalty_engine(1, 23);
+    for _ in 0..30 {
+        keeper.apply_input(PlayerInput::move_towards(Vec2::new(0.0, 1.0)));
+        keeper.step(1.0 / 60.0);
+    }
+    keeper.apply_input(PlayerInput {
+        shot_power: 0.5,
+        ..Default::default()
+    });
+    keeper.step(1.0 / 60.0);
+    render(
+        &keeper,
+        &mut animator,
+        &controls,
+        &format!("{dir}/setpiece_ui_penalty_keeper.bmp"),
+        0.0,
+    )?;
     Ok(())
 }
 
@@ -7301,6 +7512,10 @@ struct SetPieceControls {
     hold: [f32; 2],
     manual_power: [Option<f32>; 2],
     prev_pass: [bool; 2],
+    /// Destino elegido (compañero, zona del arco o palo del arquero).
+    target: [Option<usize>; 2],
+    /// Flanco anterior del ciclo de destinos (Q/E o D-pad).
+    prev_cycle: [(bool, bool); 2],
 }
 
 impl Default for SetPieceControls {
@@ -7313,6 +7528,8 @@ impl Default for SetPieceControls {
             hold: [0.0; 2],
             manual_power: [None; 2],
             prev_pass: [false; 2],
+            target: [None; 2],
+            prev_cycle: [(false, false); 2],
         }
     }
 }
@@ -7335,6 +7552,8 @@ impl SetPieceControls {
                 self.hold[slot] = 0.0;
                 self.manual_power[slot] = None;
                 self.prev_pass[slot] = false;
+                self.target[slot] = None;
+                self.prev_cycle[slot] = (false, false);
             }
         }
         if !active {
@@ -7342,6 +7561,8 @@ impl SetPieceControls {
                 self.hold[slot] = 0.0;
                 self.manual_power[slot] = None;
                 self.prev_pass[slot] = false;
+                self.target[slot] = None;
+                self.prev_cycle[slot] = (false, false);
             }
         }
         self.active = active;
@@ -7357,6 +7578,37 @@ impl SetPieceControls {
             return rb_ui::power_from_hold(self.hold[slot]);
         }
         0.0
+    }
+
+    /// Pasa al destino anterior/siguiente de la lista visible.
+    fn cycle_target(&mut self, slot: usize, delta: isize, count: usize) {
+        if count == 0 {
+            self.target[slot] = None;
+            return;
+        }
+        let current = self.target[slot].unwrap_or(0) as isize;
+        let next = (current + delta).rem_euclid(count as isize);
+        self.target[slot] = Some(next as usize);
+    }
+
+    /// Aplica el destino elegido al apuntado (o al palo, en el penal).
+    fn apply_target(&mut self, slot: usize, index: usize, view: &SetPieceView) {
+        let Some(target) = view.targets.get(index) else {
+            return;
+        };
+        if let Some(lateral) = target.lateral {
+            if view.role == SetPieceRoleView::Keeper {
+                self.dive[slot].y = lateral;
+            } else if view.kind == RestartKind::Penalty {
+                self.lateral[slot] = lateral;
+                self.aim[slot] = rb_ui::penalty_aim(view.attacking_dir, lateral);
+            } else {
+                self.aim[slot] = Vec2::new(view.attacking_dir, lateral)
+                    .normalized_or(Vec2::new(view.attacking_dir, 0.0));
+            }
+        } else {
+            self.aim[slot] = (target.world - view.ball).normalized_or(self.aim[slot]);
+        }
     }
 }
 
@@ -7406,7 +7658,23 @@ fn handle_set_piece_inputs(
             }
             continue;
         }
-        let layout = rb_ui::set_piece_layout(viewport.0, viewport.1, keeper_role);
+        let Some(view) = SetPieceView::from_engine(
+            engine,
+            Some(team),
+            controls.charge(slot),
+            SetPieceDevices::from_setup(controls_setup),
+        ) else {
+            continue;
+        };
+        let actions: Vec<SetPieceAction> = view.options.iter().map(|option| option.action).collect();
+        let layout = setpiece_ui::layout(
+            viewport.0,
+            viewport.1,
+            keeper_role,
+            &actions,
+            view.targets.len(),
+            view.devices.lines(profile, view.role).len(),
+        );
 
         // Ejes: teclado del bloque asignado + stick izquierdo del pad.
         let axes = match device.keyboard_block() {
@@ -7422,13 +7690,13 @@ fn handle_set_piece_inputs(
         // Mouse: sólo el panel dibujado (jugador 1) es clickeable.
         if slot == 0 {
             if mouse_held {
-                if let Some(rb_ui::SetPieceHit::Power(fraction)) = layout.hit(mouse.0, mouse.1) {
+                if let Some(SetPieceHit::Power(fraction)) = layout.hit(mouse.0, mouse.1) {
                     controls.manual_power[slot] = Some(fraction);
                 }
             }
             if mouse_click == Some(MouseButton::Left) {
                 match layout.hit(mouse.0, mouse.1) {
-                    Some(rb_ui::SetPieceHit::Zone(zone)) => {
+                    Some(SetPieceHit::Zone(zone)) => {
                         let screen = rb_ui::setpiece::lateral_for_zone(zone);
                         let world = rb_ui::setpiece::world_lateral(screen, attacking_dir);
                         if keeper_role {
@@ -7439,15 +7707,39 @@ fn handle_set_piece_inputs(
                             controls.aim[slot] = Vec2::new(attacking_dir, world)
                                 .normalized_or(Vec2::new(attacking_dir, 0.0));
                         }
+                        controls.target[slot] = None;
                     }
-                    Some(rb_ui::SetPieceHit::Power(fraction)) => {
+                    Some(SetPieceHit::Power(fraction)) => {
                         controls.manual_power[slot] = Some(fraction);
                     }
-                    Some(rb_ui::SetPieceHit::Shoot) => shoot_now = true,
-                    Some(rb_ui::SetPieceHit::Pass) => pass_now = true,
+                    Some(SetPieceHit::Action(SetPieceAction::Shoot)) => shoot_now = true,
+                    Some(SetPieceHit::Action(SetPieceAction::Pass)) => pass_now = true,
+                    Some(SetPieceHit::Target(index)) => controls.target[slot] = Some(index),
                     None => {}
                 }
             }
+        }
+
+        // Destinos: Q/E o D-pad ciclan; mover el stick vuelve al apuntado libre.
+        let (cycle_left_key, cycle_right_key) = match device.keyboard_block() {
+            // El segundo teclado usa su bloque numérico.
+            Some(rb_ui::KeyboardBlock::Numpad) => (Key::Num4, Key::Num6),
+            _ => (Key::Q, Key::E),
+        };
+        let cycle_left = pressed.contains(&cycle_left_key) || pad.buttons.dpad_left;
+        let cycle_right = pressed.contains(&cycle_right_key) || pad.buttons.dpad_right;
+        if cycle_left && !controls.prev_cycle[slot].0 {
+            controls.cycle_target(slot, -1, view.targets.len());
+        }
+        if cycle_right && !controls.prev_cycle[slot].1 {
+            controls.cycle_target(slot, 1, view.targets.len());
+        }
+        controls.prev_cycle[slot] = (cycle_left, cycle_right);
+        if direction.length_sq() > 0.01 {
+            controls.target[slot] = None;
+        }
+        if let Some(index) = controls.target[slot] {
+            controls.apply_target(slot, index, &view);
         }
 
         let mut input = PlayerInput::default();
@@ -10449,65 +10741,21 @@ fn render_match(
         }
     }
 
-    // En un penal el humano puede ser el pateador o el arquero rival.
-    let penalty_taking = engine.ball.owner.map(|owner| owner.team);
-    let human_keeper = engine.set_piece_kind() == Some(RestartKind::Penalty)
-        && engine
-            .human_team()
-            .map(|team| penalty_taking != Some(team))
-            .unwrap_or(false);
-
-    // Indicador del apuntado. En un penal va del punto del penal a la mira en
-    // el arco; en el resto de las jugadas es la flecha de dirección. Al arquero
-    // no se le muestra la dirección del pateador: sería regalar el remate.
-    if let Some((origin, aim, _timer)) = engine.set_piece_state() {
-        let viewport = (fb.width() as u32, fb.height() as u32);
-        let penalty = engine.set_piece_kind() == Some(RestartKind::Penalty);
-        let dir = penalty_taking
-            .map(|team| engine.attacking_dir(team))
-            .unwrap_or(1.0);
-        let goal_x = if dir > 0.0 { PITCH_LENGTH } else { 0.0 };
-        let goal_y = PITCH_WIDTH / 2.0;
-        if !human_keeper {
-            let target = if penalty {
-                Vec2::new(goal_x, goal_y + aim.y.clamp(-1.0, 1.0) * 3.2)
-            } else {
-                origin + aim.normalized_or(Vec2::X) * 18.0
-            };
-            if let (Some(from), Some(to)) = (
-                camera.project(origin, viewport),
-                camera.project(target, viewport),
-            ) {
-                let color = Color::rgb(255, 230, 60);
-                for offset in -1..=1 {
-                    fb.draw_line(
-                        from.x as i32 + offset,
-                        from.y as i32,
-                        to.x as i32 + offset,
-                        to.y as i32,
-                        color,
-                    );
-                }
-                fb.fill_circle(to.x as i32, to.y as i32, 7, color);
-                fb.draw_circle(to.x as i32, to.y as i32, 7, Color::rgb(24, 20, 10));
-            }
-        }
-        // Guante del palo elegido por el arquero humano.
-        if penalty && human_keeper {
-            if let Some(dive) = engine.set_piece_keeper_dive() {
-                let target = Vec2::new(
-                    goal_x,
-                    (goal_y + dive.y * 3.2).clamp(goal_y - 3.4, goal_y + 3.4),
-                );
-                if let Some(projected) = camera.project(target, viewport) {
-                    let (px, py) = (projected.x as i32, projected.y as i32);
-                    let color = Color::rgb(80, 190, 255);
-                    fb.fill_circle(px, py, 9, color);
-                    fb.draw_circle(px, py, 9, Color::rgb(10, 30, 45));
-                    fb.draw_line(px, py - 18, px, py - 9, color);
-                }
-            }
-        }
+    // Mira de la pelota parada sobre la cancha: flecha en la dirección actual,
+    // retícula en el objetivo y destinos numerados (al arquero humano no se le
+    // muestra la dirección del pateador: sería regalar el remate).
+    if let Some(view) = SetPieceView::from_engine(
+        engine,
+        engine.human_team(),
+        0.0,
+        SetPieceDevices::from_setup(controls),
+    ) {
+        setpiece_ui::draw_pitch_overlay(
+            fb,
+            &camera,
+            (fb.width() as u32, fb.height() as u32),
+            &view,
+        );
     }
 
     let mut hud = HudState::new(home_name.to_string(), away_name.to_string());
@@ -10528,7 +10776,13 @@ fn render_match(
     apply_post(fb, &PostStyle::default());
     draw_hud(fb, &hud, &sprites, Some(engine.ball.pos));
     // Panel de la pelota parada: temporizador, zona elegida, potencia y teclas.
-    draw_set_piece_hud(fb, engine, profile, set_piece_charge);
+    draw_set_piece_hud_with_devices(
+        fb,
+        engine,
+        profile,
+        set_piece_charge,
+        SetPieceDevices::from_setup(controls),
+    );
     // Aviso de los ocho segundos del arquero (Ley 12.2) mientras retiene el balón.
     draw_keeper_hold_warning(fb, engine);
 
@@ -17274,7 +17528,25 @@ mod tests {
         // Pateador: click en la zona derecha del arco.
         let mut engine = penalty_engine(0);
         let mut controls = SetPieceControls::default();
-        let layout = rb_ui::set_piece_layout(1280, 720, false);
+        let view = SetPieceView::from_engine(
+            &engine,
+            Some(0),
+            0.0,
+            SetPieceDevices::keyboard_and_mouse(),
+        )
+        .expect("penal");
+        let actions: Vec<SetPieceAction> =
+            view.options.iter().map(|option| option.action).collect();
+        let layout = setpiece_ui::layout(
+            1280,
+            720,
+            false,
+            &actions,
+            view.targets.len(),
+            view.devices
+                .lines(ControlProfile::Classic, view.role)
+                .len(),
+        );
         let right = layout.zone(2);
         run_set_piece_frame(
             &mut engine,
@@ -17301,7 +17573,12 @@ mod tests {
         );
         assert!(controls.manual_power[0].is_some());
         // Click en el botón de remate ejecuta.
-        let shoot = layout.shoot.center();
+        let shoot = layout
+            .options
+            .iter()
+            .find(|(action, _)| *action == SetPieceAction::Shoot)
+            .map(|(_, rect)| rect.center())
+            .expect("botón de remate");
         run_set_piece_frame(
             &mut engine,
             &mut controls,
@@ -17311,6 +17588,84 @@ mod tests {
             false,
         );
         assert!(engine.penalty_in_play(), "el click en rematar ejecuta");
+    }
+
+    #[test]
+    fn set_piece_target_cycle_selects_the_aimed_zone() {
+        let mut engine = penalty_engine(0);
+        let mut controls = SetPieceControls::default();
+        let mut pressed = HashSet::new();
+        pressed.insert(Key::E);
+        // Primer toque: zona centro (índice 1).
+        run_set_piece_frame(&mut engine, &mut controls, &pressed, (0, 0), None, false);
+        assert_eq!(controls.target[0], Some(1));
+        // Se suelta la tecla y se vuelve a tocar: zona derecha (índice 2).
+        pressed.clear();
+        run_set_piece_frame(&mut engine, &mut controls, &pressed, (0, 0), None, false);
+        pressed.insert(Key::E);
+        run_set_piece_frame(&mut engine, &mut controls, &pressed, (0, 0), None, false);
+        assert_eq!(controls.target[0], Some(2));
+        let (_, aim, _) = engine.set_piece_state().expect("sigue el penal");
+        assert!(
+            rb_ui::screen_lateral(aim.y, engine.attacking_dir(0)) > 0.4,
+            "apuntó a la zona elegida: {aim:?}"
+        );
+        // Mover el stick vuelve al apuntado libre (se suelta el destino).
+        pressed.clear();
+        pressed.insert(Key::Down);
+        run_set_piece_frame(&mut engine, &mut controls, &pressed, (0, 0), None, false);
+        assert_eq!(controls.target[0], None);
+    }
+
+    #[test]
+    fn set_piece_target_cycle_wraps_around() {
+        let mut controls = SetPieceControls::default();
+        controls.cycle_target(0, 1, 3);
+        assert_eq!(controls.target[0], Some(1));
+        controls.cycle_target(0, 1, 3);
+        assert_eq!(controls.target[0], Some(2));
+        controls.cycle_target(0, 1, 3);
+        assert_eq!(controls.target[0], Some(0));
+        controls.cycle_target(0, -1, 3);
+        assert_eq!(controls.target[0], Some(2));
+        // Sin destinos no queda nada elegido.
+        controls.cycle_target(0, 1, 0);
+        assert_eq!(controls.target[0], None);
+    }
+
+    #[test]
+    fn set_piece_mouse_click_on_target_chip_aims_there() {
+        let mut engine = penalty_engine(0);
+        let mut controls = SetPieceControls::default();
+        let view = SetPieceView::from_engine(
+            &engine,
+            Some(0),
+            0.0,
+            SetPieceDevices::keyboard_and_mouse(),
+        )
+        .expect("penal");
+        let actions: Vec<SetPieceAction> =
+            view.options.iter().map(|option| option.action).collect();
+        let layout = setpiece_ui::layout(
+            1280,
+            720,
+            false,
+            &actions,
+            view.targets.len(),
+            view.devices
+                .lines(ControlProfile::Classic, view.role)
+                .len(),
+        );
+        let chip = layout.targets[0].center();
+        run_set_piece_frame(
+            &mut engine,
+            &mut controls,
+            &HashSet::new(),
+            (chip.x as i32, chip.y as i32),
+            Some(MouseButton::Left),
+            false,
+        );
+        assert_eq!(controls.target[0], Some(0));
     }
 
     #[test]
