@@ -7,8 +7,10 @@ use rb_data::PhysicsSettings;
 const BOUNCE_RESTITUTION: f32 = 0.56;
 /// Velocidad vertical por debajo de la cual el balón deja de rebotar.
 const BOUNCE_CUTOFF: f32 = 0.5;
-/// Radio aproximado del balón en metros (para la rotación visual).
-const BALL_RADIUS: f32 = 0.11;
+/// Radio aproximado del balón en metros: se usa para la rotación visual y para
+/// las reglas de "todo el balón" (salida por la línea y gol, Leyes 9 y 10: se
+/// decide con el borde del balón, no con su centro).
+pub const BALL_RADIUS: f32 = 0.11;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PlayerRef {

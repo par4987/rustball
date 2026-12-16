@@ -13,7 +13,7 @@ use rb_data::{
 };
 
 use crate::ai::DifficultyParams;
-use crate::ball::{MatchBall, PlayerRef};
+use crate::ball::{MatchBall, PlayerRef, BALL_RADIUS};
 use crate::coach::{AiCoach, CoachContext, CoachDecision, CoachPlayer, CoachSnapshot};
 use crate::events::{
     CardKind, CardReason, GoalDisallowedReason, MatchEvent, MatchEventKind,
@@ -53,6 +53,10 @@ const SLIDE_REACH: f32 = 2.6;
 const CLEAN_TACKLE_DISTANCE: f32 = 1.25;
 /// Altura máxima a la que el arquero llega con las manos (m): la cruz del arco.
 const KEEPER_HANDS_HEIGHT: f32 = 2.6;
+/// Radio del tubo de los postes y del travesaño (m): el reglamento admite
+/// 12 cm de ancho como máximo. La colisión del balón se mide contra este caño,
+/// no contra una heurística de cercanía.
+const GOAL_FRAME_RADIUS: f32 = 0.06;
 /// Altura a la que el arquero lleva la pelota cuando la tiene en las manos:
 /// delante del pecho, a la altura de los guantes (no arrastrada con los pies).
 const KEEPER_HOLD_HEIGHT: f32 = 1.05;
@@ -60,9 +64,10 @@ const KEEPER_HOLD_HEIGHT: f32 = 1.05;
 /// atajada se ve como atajada (balón en las manos un instante) y no como un
 /// rebote inmediato.
 const KEEPER_HOLD_AI_SECONDS: f32 = 1.4;
-/// Ventana de decisión del humano que controla al arquero: tiene tiempo de
-/// elegir dirección y potencia antes de que el saque se ejecute solo.
-const KEEPER_HOLD_HUMAN_SECONDS: f32 = 6.0;
+/// Retención máxima del arquero con las manos (Ley 12.2, desde 2025): si
+/// supera los 8 s, el rival saca de esquina. Es un límite, no una obligación
+/// de sacar rápido: el humano puede demorar hasta ahí y la IA juega antes.
+const KEEPER_HOLD_LIMIT_SECONDS: f32 = 8.0;
 /// Metros que se miran por delante de la carrera del arquero para decidir si
 /// conviene soltar el balón al piso antes de cruzar la línea del área.
 const KEEPER_RELEASE_LOOKAHEAD: f32 = 1.5;
@@ -622,6 +627,15 @@ struct Infraction {
     at: f32,
 }
 
+/// Mano/brazo del equipo atacante en la jugada en curso (Ley 12): si el mismo
+/// equipo convierte después, el gol se anula sin depender de una ventana de
+/// tiempo, también cuando el toque fue accidental (Ley 10).
+#[derive(Debug, Clone, Copy)]
+struct HandTouch {
+    team: usize,
+    spot: Vec2,
+}
+
 /// Resultado de un penal ante invasión del área o adelantamiento del arquero
 /// (Ley 14).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -820,6 +834,14 @@ pub struct MatchEngine {
     /// El arquero de cada equipo tiene el balón en las manos (y no jugado con
     /// los pies, donde es un jugador más).
     keeper_holding_hands: [bool; 2],
+    /// Última mano/brazo del atacante en la jugada: un gol posterior del mismo
+    /// equipo se anula siempre, aunque el toque haya sido accidental
+    /// (Leyes 10 y 12). Se limpia cuando el rival toca el balón o hay reinicio.
+    hand_touch: Option<HandTouch>,
+    /// Reinicio que puso el balón en juego y su ejecutor: resuelve el gol en
+    /// propia directo (Leyes 8 y 13-17). Se limpia cuando otro jugador toca el
+    /// balón.
+    restart_origin: Option<(RestartKind, PlayerRef)>,
 }
 
 impl MatchEngine {
@@ -920,6 +942,8 @@ impl MatchEngine {
             throw_in_taker: None,
             keeper_backpass: [false; 2],
             keeper_holding_hands: [false; 2],
+            hand_touch: None,
+            restart_origin: None,
         };
         engine.rng = Rng::new(engine.config.seed);
         engine.begin_restart(RestartKind::Kickoff, 0, geometry::CENTER);
@@ -1021,6 +1045,13 @@ impl MatchEngine {
     /// Descuento anunciado de la mitad en curso, en segundos de juego.
     pub fn stoppage_seconds(&self) -> f32 {
         self.added_time()
+    }
+
+    /// Segundos que el arquero de `team` lleva reteniendo el balón con las
+    /// manos (0 si no lo tiene). La HUD puede mostrar la cuenta de los 8 s de
+    /// la Ley 12.2 antes del córner.
+    pub fn keeper_hold_seconds(&self, team: usize) -> f32 {
+        self.keeper_hold.get(team).copied().unwrap_or(0.0)
     }
 
     pub fn set_time_scale(&mut self, scale: f32) {
@@ -2171,6 +2202,12 @@ impl MatchEngine {
             self.check_clock();
             return;
         }
+        // Interferencia de un adelantado sin tocar el balón (Ley 11): tapar al
+        // arquero o ir al balón se cobra antes del toque.
+        if self.check_offside_interference() {
+            self.check_clock();
+            return;
+        }
         self.update_possession();
         self.track_tactical_events(dt);
         // Ley 14: en cuanto alguien controla la pelota, el penal en curso
@@ -2213,6 +2250,8 @@ impl MatchEngine {
         self.ball.owner = None;
         self.offside_pending = None;
         self.pass_flight = None;
+        // Un reinicio cierra la secuencia: la mano anterior ya no anula nada.
+        self.hand_touch = None;
         // El árbitro se corre del punto de reanudación: no debe quedar encima
         // del ejecutor ni del área de saque.
         if self.referee.distance(self.ball.pos) < 4.0 {
@@ -2227,6 +2266,7 @@ impl MatchEngine {
         self.free_kick_indirect = false;
         self.indirect_untouched = false;
         self.restart_taker = None;
+        self.restart_origin = None;
         self.restart_kind = kind;
         self.restart_team = team.min(1);
         self.restart_spot = spot;
@@ -2978,6 +3018,9 @@ impl MatchEngine {
                 let team = self.restart_team;
                 if let Some(i) = self.pick_player(team, |p| !p.is_goalkeeper()) {
                     self.give_ball_to(team, i);
+                    // El que saca es el ejecutor del reinicio: su gol en propia
+                    // directo da córner (Ley 8).
+                    self.restart_origin = Some((RestartKind::Kickoff, PlayerRef { team, player: i }));
                 }
                 self.phase = MatchPhase::Playing;
             }
@@ -3666,6 +3709,9 @@ impl MatchEngine {
         // valdría.
         self.restart_taker = Some(owner);
         self.indirect_untouched = self.free_kick_indirect;
+        // Origen del reinicio: si el ejecutor convierte en su propia puerta sin
+        // que otro toque el balón, la matriz de reinicios lo manda a córner.
+        self.restart_origin = Some((kind, owner));
         // La exención vale sólo para el toque del reinicio.
         self.offside_exempt_kick = false;
     }
@@ -5059,7 +5105,7 @@ impl MatchEngine {
             .any(|h| h.team == owner.team && h.controlled == Some(owner.player));
         // Fuera de su área el arquero no puede usar las manos: es mano.
         if !geometry::in_penalty_area(keeper_pos, self.defending_goal_side(owner.team)) {
-            self.commit_handball(owner.team, owner.player);
+            self.commit_handball(owner.team, owner.player, true);
             return;
         }
         // IA: si la carrera lo va a sacar del área con el balón en las manos,
@@ -5078,14 +5124,35 @@ impl MatchEngine {
         self.stats.keeper_hold_time[owner.team] += dt;
         self.stats.keeper_hold_max[owner.team] =
             self.stats.keeper_hold_max[owner.team].max(self.keeper_hold[owner.team]);
-        let limit = if human_controlled {
-            KEEPER_HOLD_HUMAN_SECONDS
-        } else {
-            KEEPER_HOLD_AI_SECONDS
-        };
-        if self.keeper_hold[owner.team] >= limit {
+        // Ley 12.2: más de 8 s con las manos y el rival saca de esquina. Se
+        // revisa antes del saque de la IA: el límite legal manda.
+        if self.keeper_hold[owner.team] > KEEPER_HOLD_LIMIT_SECONDS {
+            self.keeper_excess_hold(owner.team);
+        } else if !human_controlled && self.keeper_hold[owner.team] >= KEEPER_HOLD_AI_SECONDS {
+            // La IA no espera al límite: juega rápido (el límite es un tope).
             self.keeper_distribute(owner.team, owner.player);
         }
+    }
+
+    /// Retención excesiva del arquero: el rival saca de esquina (Ley 12.2,
+    /// texto aprobado por la IFAB en 2025).
+    fn keeper_excess_hold(&mut self, team: usize) {
+        self.keeper_hold[team] = 0.0;
+        self.keeper_holding_hands[team] = false;
+        self.event(MatchEventKind::Corner {
+            team: self.team_id(1 - team),
+        });
+        self.stats.corners[1 - team] += 1;
+        let side = self.defending_goal_side(team);
+        let corner = Vec2::new(
+            side.x(),
+            if self.ball.pos.y < geometry::PITCH_WIDTH / 2.0 {
+                0.0
+            } else {
+                geometry::PITCH_WIDTH
+            },
+        );
+        self.begin_restart(RestartKind::Corner, 1 - team, corner);
     }
 
     /// ¿El arquero de `team` puede jugar el balón con las manos ahora mismo?
@@ -6809,6 +6876,19 @@ impl MatchEngine {
     /// Registra un toque del balón. Devuelve true si es doble toque: el
     /// ejecutor de un reinicio volvió a tocar antes que cualquier otro.
     fn register_touch(&mut self, toucher: PlayerRef) -> bool {
+        // Si el rival toca el balón, la mano anterior del atacante deja de
+        // anular un gol futuro (Leyes 10 y 12).
+        if let Some(hand) = self.hand_touch {
+            if hand.team != toucher.team {
+                self.hand_touch = None;
+            }
+        }
+        // Un toque de otro jugador cierra el gol en propia directo del reinicio.
+        if let Some((_, taker)) = self.restart_origin {
+            if taker != toucher {
+                self.restart_origin = None;
+            }
+        }
         let Some(taker) = self.restart_taker else {
             return false;
         };
@@ -6854,23 +6934,43 @@ impl MatchEngine {
         }
         // Brazo que acompaña el movimiento hacia el balón.
         arm += (p.vel.dot(ball_dir) / 6.0).clamp(0.0, 0.35);
+        let arm = arm.clamp(0.0, 1.0);
+        let axilla = crate::rules::AXILLA_HEIGHT;
         crate::rules::HandballSituation {
             ball_height: self.ball.height,
             ball_distance: distance,
             ball_speed_towards: self.ball.velocity.dot(-ball_dir).max(0.0),
             player_speed_towards_ball: p.vel.dot(ball_dir).max(0.0),
-            arm_extension: arm.clamp(0.0, 1.0),
+            arm_extension: arm,
             approach_angle: facing.dot(ball_dir).clamp(-1.0, 1.0).acos(),
             jumping: p.jump_timer > 0.0,
             sliding: p.slide_timer > 0.0,
             diving: p.dive_timer > 0.0,
             shielding: p.shielding,
+            axilla_height: axilla,
+            // Para tocar un balón por encima de la axila con el brazo bien
+            // despegado, el brazo está levantado por encima del hombro.
+            arm_above_shoulder: arm > 0.6 && self.ball.height > axilla,
+            // El balón viene del propio cuerpo/pie del jugador: puede ser un
+            // desvío inevitable (Ley 12.1).
+            deflected_off_self: self.ball.last_touch == Some(PlayerRef { team, player }),
         }
     }
 
     /// Mano: del jugador de campo o del arquero fuera de su área. Si es dentro
-    /// del área propia, penal.
-    fn commit_handball(&mut self, team: usize, player: usize) {
+    /// del área propia, penal (salvo el arquero, que en su área comete un
+    /// indirecto). `deliberate` distingue la mano sancionable del roce
+    /// accidental, que no se cobra ni da tarjeta (Ley 12.1).
+    fn commit_handball(&mut self, team: usize, player: usize, deliberate: bool) {
+        // La secuencia queda marcada aunque el toque sea accidental: un gol
+        // posterior del mismo equipo se anula (Leyes 10 y 12).
+        self.hand_touch = Some(HandTouch {
+            team,
+            spot: self.ball.pos,
+        });
+        if !deliberate {
+            return;
+        }
         let spot = self.ball.pos;
         // El arquero que lleva el balón en las manos no "juega" un balón que
         // venía al arco: su infracción es sacarlo del área, no negar un gol.
@@ -6894,7 +6994,11 @@ impl MatchEngine {
                 gravity,
                 goal,
             );
-        if denies_goal {
+        let is_keeper = self.teams[team].players[player].is_goalkeeper();
+        let in_own_box = geometry::in_penalty_area(spot, self.defending_goal_side(team));
+        // DOGSO por mano: roja siempre, salvo el arquero dentro de su área
+        // (Ley 12: el arquero está exento de la roja por mano en su área).
+        if denies_goal && !(is_keeper && in_own_box) {
             self.show_card(team, player, CardDecision::Red, CardReason::Handball);
         } else {
             self.show_card(team, player, CardDecision::Yellow, CardReason::Handball);
@@ -6905,7 +7009,11 @@ impl MatchEngine {
             spot,
             at: self.clock.elapsed,
         });
-        if geometry::in_penalty_area(spot, self.defending_goal_side(team)) {
+        if is_keeper && in_own_box {
+            // El arquero no comete penal en su área: el uso ilegal de las
+            // manos (cesión, doble toque) se sanciona con tiro libre indirecto.
+            self.begin_free_kick(1 - team, spot, true);
+        } else if in_own_box {
             self.stats.penalties_awarded[1 - team] += 1;
             self.add_stoppage(20.0);
             self.event(MatchEventKind::PenaltyAwarded {
@@ -7392,7 +7500,7 @@ impl MatchEngine {
                     if geometry::in_penalty_area(self.teams[t].players[i].pos, side) {
                         self.commit_keeper_backpass(t, i);
                     } else {
-                        self.commit_handball(t, i);
+                        self.commit_handball(t, i, true);
                     }
                 }
                 return;
@@ -7408,12 +7516,21 @@ impl MatchEngine {
                 let intent_roll = self.rng.next_f32();
                 match crate::rules::handball_decision(&situation, contact_roll, intent_roll) {
                     crate::rules::HandballDecision::Deliberate => {
-                        self.commit_handball(t, i);
+                        self.commit_handball(t, i, true);
                         return;
                     }
                     crate::rules::HandballDecision::Incidental => {
                         // Roza el brazo sin infracción: el balón se desvía y
                         // queda vivo para cualquiera.
+                        // Si el contacto fue con el brazo (y no con el hombro),
+                        // queda registrado: un gol posterior del mismo equipo
+                        // se anula igual (Leyes 10 y 12).
+                        if !situation.is_shoulder_contact() {
+                            self.hand_touch = Some(HandTouch {
+                                team: t,
+                                spot: self.ball.pos,
+                            });
+                        }
                         let away = self
                             .ball
                             .velocity
@@ -7659,6 +7776,69 @@ impl MatchEngine {
         self.offside_pending = None;
     }
 
+    /// Interferencia de un jugador adelantado sin tocar el balón (Ley 11):
+    /// obstruir la línea de visión del arquero o ir al balón también es
+    /// intervenir en la jugada. Devuelve true si se cobró el offside.
+    ///
+    /// Es deliberadamente estricta: sólo la interferencia clara (el jugador
+    /// tapando al arquero de cerca o llegando al balón) se cobra. Un adelantado
+    /// lejos de la jugada no interfiere, aunque esté en la línea imaginaria
+    /// entre el balón y el arco.
+    fn check_offside_interference(&mut self) -> bool {
+        let Some(pending) = self.offside_pending.clone() else {
+            return false;
+        };
+        if self.real_time - pending.at > OFFSIDE_PHASE_SECONDS {
+            return false;
+        }
+        // Sólo una pelota en vuelo hacia el arco rival: un pase atrás o un
+        // despeje no generan interferencia ofensiva.
+        if self.ball.owner.is_some() || self.ball.speed() < 4.0 {
+            return false;
+        }
+        let goal = self.attacking_goal(pending.team);
+        if (goal - self.ball.pos).dot(self.ball.velocity) <= 0.0 {
+            return false;
+        }
+        // Arquero rival: referencia de la línea de visión que se puede tapar.
+        let keeper = self.teams[1 - pending.team]
+            .goalkeeper_index()
+            .map(|i| self.teams[1 - pending.team].players[i].pos);
+        for index in pending.players {
+            let p = &self.teams[pending.team].players[index];
+            if !p.on_pitch || p.sent_off {
+                continue;
+            }
+            // Va al balón: encima de la pelota y cerrándola (intenta jugarla).
+            let to_ball = self.ball.pos - p.pos;
+            let distance = to_ball.length();
+            let going = p.vel.dot(to_ball.normalized_or(Vec2::X)) > 1.0;
+            if distance < 2.0 && going {
+                self.call_offside(pending.team, index);
+                return true;
+            }
+            // Tapa la visión: está pegado al arquero, entre el balón y él.
+            if let Some(keeper) = keeper {
+                if p.pos.distance(keeper) > 4.0 {
+                    continue;
+                }
+                let segment = keeper - self.ball.pos;
+                let length_sq = segment.length_sq();
+                if length_sq > 0.25 {
+                    let t = (p.pos - self.ball.pos).dot(segment) / length_sq;
+                    if (0.1..0.9).contains(&t) {
+                        let closest = self.ball.pos + segment * t;
+                        if closest.distance(p.pos) < 1.5 {
+                            self.call_offside(pending.team, index);
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+        false
+    }
+
     /// Línea del segundo último defensor rival en la dirección de ataque.
     fn opponent_offside_line(&self, team: usize) -> f32 {
         let dir = self.teams[team].attacking_dir;
@@ -7734,9 +7914,12 @@ impl MatchEngine {
             self.check_penalty_save();
             return;
         }
-        // Si el balón ya cruzó la línea de fondo, la regla del gol manda: el
-        // arquero no puede "devolver" una pelota que entró.
-        if self.ball.pos.x < 0.0 || self.ball.pos.x > geometry::PITCH_LENGTH {
+        // Si todo el balón ya cruzó la línea de fondo, la regla del gol manda:
+        // el arquero no puede "devolver" una pelota que entró. Mientras una
+        // parte siga sobre la línea, sigue en juego (Leyes 9 y 10).
+        if self.ball.pos.x + BALL_RADIUS < 0.0
+            || self.ball.pos.x - BALL_RADIUS > geometry::PITCH_LENGTH
+        {
             return;
         }
         // El arquero puede embolsar si un rival entra al área con la pelota.
@@ -8014,14 +8197,24 @@ impl MatchEngine {
         self.resolve_penalty_kick(false);
     }
 
-    /// Devuelve true si hubo gol o salida (se reinició el juego).
+    /// Devuelve true si la jugada se resolvió en este paso: gol, salida o
+    /// rebote en el marco del arco.
     fn check_ball_rules(&mut self) -> bool {
+        // Primero el marco: un balón que toca palo o travesaño rebota y sigue
+        // en juego (puede entrar después de tocarlo, Ley 10).
+        if self.bounce_off_goal_frame() {
+            return true;
+        }
         let pos = self.ball.pos;
+        let radius = BALL_RADIUS;
 
-        // Gol o salida por la línea de fondo. Se exige cruce estricto: un balón
-        // exactamente sobre la línea (p. ej. en manos del arquero) sigue en juego.
-        if pos.x < 0.0 || pos.x > geometry::PITCH_LENGTH {
-            let side = if pos.x < 0.0 {
+        // Gol o salida por la línea de fondo. Todo el balón debe haber cruzado
+        // toda la línea (Leyes 9 y 10): un balón apoyado en la línea sigue en
+        // juego.
+        let past_left = pos.x + radius < 0.0;
+        let past_right = pos.x - radius > geometry::PITCH_LENGTH;
+        if past_left || past_right {
+            let side = if past_left {
                 GoalSide::Left
             } else {
                 GoalSide::Right
@@ -8031,31 +8224,13 @@ impl MatchEngine {
             // Cruzar la línea dentro del arco es gol, venga de un remate o de un
             // jugador que entra gambeteando. La atajada se evalúa antes de la
             // línea (check_goalkeeper_save): ya no hay atajada posible después.
-            let inside_goal =
-                geometry::in_goal_mouth(pos.y) && self.ball.height <= geometry::GOAL_HEIGHT;
+            // Para que valga, TODO el balón pasó entre los postes y por debajo
+            // del travesaño (Ley 10).
+            let (mouth_min, mouth_max) = geometry::goal_mouth_y();
+            let inside_goal = pos.y - radius > mouth_min
+                && pos.y + radius < mouth_max
+                && self.ball.height + radius <= geometry::GOAL_HEIGHT;
             if inside_goal {
-                // Palo o travesaño: rebote en vez de gol (solo balón suelto).
-                let (mouth_min, mouth_max) = geometry::goal_mouth_y();
-                let near_post =
-                    (pos.y - mouth_min).abs() < 0.25 || (pos.y - mouth_max).abs() < 0.25;
-                let near_bar = (self.ball.height - geometry::GOAL_HEIGHT).abs() < 0.25;
-                if self.ball.owner.is_none() && (near_post || near_bar) {
-                    if near_bar {
-                        self.ball.height = geometry::GOAL_HEIGHT - 0.15;
-                        self.ball.vertical_velocity = -self.ball.vertical_velocity.abs() * 0.4;
-                    }
-                    self.ball.pos.x = if pos.x < 0.0 {
-                        0.6
-                    } else {
-                        geometry::PITCH_LENGTH - 0.6
-                    };
-                    self.ball.velocity.x *= -0.55;
-                    self.ball.velocity.y += self.rng.range_f32(-3.0, 3.0);
-                    let team = self.ball.last_touch.map(|t| t.team).unwrap_or(0);
-                    let team_id = self.team_id(team);
-                    self.event(MatchEventKind::Woodwork { team: team_id });
-                    return true;
-                }
                 // Ley 14: un penal en curso no sigue el flujo normal del gol:
                 // puede repetirse por invasión del atacante o arquero adelantado.
                 let penalty_goal = self
@@ -8105,8 +8280,8 @@ impl MatchEngine {
             return true;
         }
 
-        // Salida por la banda.
-        if pos.y < 0.0 || pos.y > geometry::PITCH_WIDTH {
+        // Salida por la banda: también con todo el balón cruzando la línea.
+        if pos.y + radius < 0.0 || pos.y - radius > geometry::PITCH_WIDTH {
             // Un penal en curso que se va por la banda tampoco fue gol.
             if self.pending_penalty.is_some() {
                 self.resolve_penalty_kick(false);
@@ -8130,6 +8305,74 @@ impl MatchEngine {
         false
     }
 
+    /// Rebote real del balón contra postes y travesaño (Ley 10).
+    ///
+    /// El marco son caños: postes verticales en los bordes del arco y travesaño
+    /// horizontal a 2.44 m. Se mide con el radio del balón y el del caño, así un
+    /// remate al palo vuelve al campo y uno que entra rozándolo es gol.
+    fn bounce_off_goal_frame(&mut self) -> bool {
+        if self.ball.owner.is_some() {
+            return false;
+        }
+        let clearance = BALL_RADIUS + GOAL_FRAME_RADIUS;
+        let (mouth_min, mouth_max) = geometry::goal_mouth_y();
+        let team = self.ball.last_touch.map(|t| t.team).unwrap_or(0);
+        for side in [GoalSide::Left, GoalSide::Right] {
+            let line_x = side.x();
+            let outward = match side {
+                GoalSide::Left => 1.0,
+                GoalSide::Right => -1.0,
+            };
+            let dx = self.ball.pos.x - line_x;
+            if dx.abs() > clearance + 1.0 {
+                continue;
+            }
+            // Postes: caños verticales, del césped al travesaño.
+            if self.ball.height - BALL_RADIUS < geometry::GOAL_HEIGHT {
+                for post_y in [mouth_min - GOAL_FRAME_RADIUS, mouth_max + GOAL_FRAME_RADIUS] {
+                    let post = Vec2::new(line_x, post_y);
+                    let delta = self.ball.pos - post;
+                    if delta.length() >= clearance {
+                        continue;
+                    }
+                    // La normal del impacto apunta al campo (el poste es un
+                    // obstáculo): el desvío lateral lo da el punto de contacto.
+                    let normal = Vec2::new(outward, delta.y * 0.8)
+                        .normalized_or(Vec2::new(outward, 0.0));
+                    self.ball.pos = post + normal * clearance;
+                    let vn = self.ball.velocity.dot(normal);
+                    if vn < 0.0 {
+                        self.ball.velocity -= normal * (1.55 * vn);
+                    }
+                    self.ball.velocity = self.ball.velocity * 0.85;
+                    self.event(MatchEventKind::Woodwork {
+                        team: self.team_id(team),
+                    });
+                    return true;
+                }
+            }
+            // Travesaño: caño horizontal a la altura del arco, entre los postes.
+            if self.ball.pos.y > mouth_min - clearance
+                && self.ball.pos.y < mouth_max + clearance
+            {
+                let bar_height = geometry::GOAL_HEIGHT + GOAL_FRAME_RADIUS;
+                let dh = self.ball.height - bar_height;
+                if dh < 0.0 && (dx * dx + dh * dh).sqrt() < clearance {
+                    // Por debajo del travesaño: cae y vuelve al campo.
+                    self.ball.height = bar_height - clearance;
+                    self.ball.vertical_velocity =
+                        -self.ball.vertical_velocity.abs() * 0.45 - 1.0;
+                    self.ball.velocity.x = outward * self.ball.velocity.x.abs() * 0.4;
+                    self.event(MatchEventKind::Woodwork {
+                        team: self.team_id(team),
+                    });
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
     fn team_defending(&self, side: GoalSide) -> usize {
         // El equipo que ataca hacia el lado opuesto defiende este arco.
         if geometry::attacking_goal(self.teams[0].attacking_dir) == side {
@@ -8139,9 +8382,54 @@ impl MatchEngine {
         }
     }
 
+    /// ¿Un gol en propia directo desde `kind` se convierte en córner?
+    ///
+    /// Matriz uniforme de las Leyes 8 y 13-17: saque inicial, tiro libre
+    /// (directo o indirecto), lateral, saque de arco y córner dan córner al
+    /// rival cuando el balón entra en la puerta del que lo puso en juego. El
+    /// penal no entra: el ejecutor no puede jugar dos veces y sólo habría gol
+    /// propio por un rebote.
+    fn own_goal_from_restart(kind: RestartKind) -> bool {
+        match kind {
+            RestartKind::Kickoff
+            | RestartKind::FreeKick
+            | RestartKind::ThrowIn
+            | RestartKind::GoalKick
+            | RestartKind::Corner => true,
+            RestartKind::Penalty => false,
+        }
+    }
+
     fn score_goal(&mut self, side: GoalSide) {
         let defending = self.team_defending(side);
         let scoring = 1 - defending;
+        // El que lleva el balón es el último en tocarlo; si no hay dueño, vale
+        // el último toque registrado.
+        let scorer = self.ball.owner.or(self.ball.last_touch);
+        let own_goal = scorer.map(|t| t.team == defending).unwrap_or(false);
+        // Gol en propia desde un reinicio directo (Leyes 8 y 13-17): no vale
+        // como gol, es córner para el rival. La matriz es una sola función para
+        // todos los reinicios.
+        if own_goal {
+            if let Some((kind, taker)) = self.restart_origin {
+                if taker.team == defending && MatchEngine::own_goal_from_restart(kind) {
+                    self.stats.corners[scoring] += 1;
+                    self.event(MatchEventKind::Corner {
+                        team: self.team_id(scoring),
+                    });
+                    let corner = Vec2::new(
+                        side.x(),
+                        if self.ball.pos.y < geometry::PITCH_WIDTH / 2.0 {
+                            0.0
+                        } else {
+                            geometry::PITCH_WIDTH
+                        },
+                    );
+                    self.begin_restart(RestartKind::Corner, scoring, corner);
+                    return;
+                }
+            }
+        }
         // Un gol directo de lateral no vale (Ley 15): si el balón entró sin que
         // otro jugador lo tocara, se cobra saque de arco (arco rival) o córner
         // (arco propio).
@@ -8171,6 +8459,25 @@ impl MatchEngine {
                         },
                     );
                     self.begin_restart(RestartKind::Corner, 1 - defending, corner);
+                }
+                return;
+            }
+        }
+        // Gol con mano/brazo del atacante en la jugada: se anula siempre,
+        // aunque el toque haya sido accidental y sin ventana de tiempo
+        // (Leyes 10 y 12).
+        if let Some(hand) = self.hand_touch {
+            if hand.team == scoring {
+                self.hand_touch = None;
+                self.event(MatchEventKind::GoalDisallowed {
+                    team: self.team_id(scoring),
+                    reason: GoalDisallowedReason::Handball,
+                });
+                if geometry::in_penalty_area(hand.spot, self.defending_goal_side(hand.team)) {
+                    // Mano del que convirtió en su propia área: penal al rival.
+                    self.begin_restart(RestartKind::Penalty, 1 - hand.team, hand.spot);
+                } else {
+                    self.begin_free_kick(1 - hand.team, hand.spot, false);
                 }
                 return;
             }
@@ -8225,10 +8532,6 @@ impl MatchEngine {
                 return;
             }
         }
-        // El que lleva el balón es el último en tocarlo; si no hay dueño, vale
-        // el último toque registrado.
-        let scorer = self.ball.owner.or(self.ball.last_touch);
-        let own_goal = scorer.map(|t| t.team == defending).unwrap_or(false);
         self.teams[scoring].score += 1;
         self.bump_momentum(scoring, 0.35);
         if own_goal {
@@ -9235,6 +9538,39 @@ mod tests {
     }
 
     #[test]
+    fn an_offside_player_blocking_the_keeper_is_offside_without_touching_the_ball() {
+        let mut e = offside_scene(105);
+        // El 1 arranca adelantado cuando su compañero juega el balón, tapando
+        // al arquero (que está en x=100).
+        e.teams[0].players[1].pos = Vec2::new(97.0, 34.0);
+        e.record_offside_snapshot(PlayerRef { team: 0, player: 0 });
+        assert!(e.offside_pending.is_some());
+        // Balón en vuelo hacia el arco: el 1 se cruza entre el balón y el
+        // arquero, sin tocarlo.
+        e.ball.owner = None;
+        e.ball.pos = Vec2::new(80.0, 34.0);
+        e.ball.velocity = Vec2::new(15.0, 0.0);
+        e.ball.height = 0.2;
+        assert!(e.check_offside_interference());
+        assert_eq!(e.stats.offsides[0], 1);
+        assert!(e
+            .events()
+            .iter()
+            .any(|ev| matches!(ev.kind, MatchEventKind::Offside { .. })));
+        // El mismo jugador quieto y lejos de la jugada no interfiere.
+        let mut e = offside_scene(106);
+        e.teams[0].players[1].pos = Vec2::new(85.0, 60.0);
+        e.teams[0].players[1].vel = Vec2::ZERO;
+        e.record_offside_snapshot(PlayerRef { team: 0, player: 0 });
+        e.ball.owner = None;
+        e.ball.pos = Vec2::new(80.0, 34.0);
+        e.ball.velocity = Vec2::new(15.0, 0.0);
+        e.ball.height = 0.2;
+        assert!(!e.check_offside_interference());
+        assert_eq!(e.stats.offsides[0], 0);
+    }
+
+    #[test]
     fn offside_does_not_cancel_a_goal_by_another_player() {
         let mut e = offside_scene(100);
         // El 1 está adelantado al pase, pero el que juega el balón es el 2.
@@ -9726,6 +10062,114 @@ mod tests {
             .iter()
             .any(|ev| matches!(ev.kind, MatchEventKind::Woodwork { .. })));
         assert_eq!(e.teams[0].score + e.teams[1].score, 0);
+    }
+
+    #[test]
+    fn the_whole_ball_must_cross_the_line_to_go_out() {
+        // Línea de fondo izquierda: con el centro 0.05 m adentro, el balón
+        // todavía toca la línea y sigue en juego (Ley 9).
+        let mut e = engine(CompetitionRules::standard(), 52);
+        e.phase = MatchPhase::Playing;
+        e.ball.owner = None;
+        e.ball.pos = Vec2::new(BALL_RADIUS - 0.05, 34.0);
+        e.ball.height = 0.2;
+        assert!(
+            !e.check_ball_rules(),
+            "el centro a 0.05 dentro de la línea sigue en juego"
+        );
+        e.ball.pos = Vec2::new(-BALL_RADIUS - 0.01, 34.0);
+        assert!(e.check_ball_rules(), "con todo el balón pasado, sale");
+        // Línea de fondo derecha.
+        let mut e = engine(CompetitionRules::standard(), 53);
+        e.phase = MatchPhase::Playing;
+        e.ball.owner = None;
+        e.ball.pos = Vec2::new(geometry::PITCH_LENGTH - BALL_RADIUS + 0.05, 34.0);
+        e.ball.height = 0.2;
+        assert!(!e.check_ball_rules());
+        e.ball.pos = Vec2::new(geometry::PITCH_LENGTH + BALL_RADIUS + 0.01, 34.0);
+        assert!(e.check_ball_rules());
+        // Banda: la misma regla del balón entero.
+        let mut e = engine(CompetitionRules::standard(), 54);
+        e.phase = MatchPhase::Playing;
+        e.ball.owner = None;
+        e.ball.pos = Vec2::new(50.0, BALL_RADIUS - 0.05);
+        e.ball.height = 0.2;
+        assert!(!e.check_ball_rules());
+        e.ball.pos = Vec2::new(50.0, -BALL_RADIUS - 0.01);
+        assert!(e.check_ball_rules());
+        assert_eq!(e.restart_kind, RestartKind::ThrowIn);
+    }
+
+    #[test]
+    fn a_goal_needs_the_whole_ball_below_the_bar_and_between_the_posts() {
+        let line = geometry::PITCH_LENGTH + BALL_RADIUS + 0.2;
+        let shoot = |height: f32, y: f32| {
+            let mut e = engine(CompetitionRules::standard(), 55);
+            e.phase = MatchPhase::Playing;
+            e.ball.owner = None;
+            e.ball.pos = Vec2::new(line, y);
+            e.ball.height = height;
+            e.ball.last_touch = Some(PlayerRef { team: 0, player: 0 });
+            e.check_ball_rules();
+            e
+        };
+        // 2.40 m + radio 0.11 = 2.51 > 2.44: no pasó entero bajo el travesaño.
+        let high = shoot(2.40, 34.0);
+        assert_eq!(high.teams[0].score + high.teams[1].score, 0);
+        // 2.30 m + radio = 2.41 <= 2.44: sí es gol.
+        let good = shoot(2.30, 34.0);
+        assert_eq!(good.teams[0].score, 1);
+        // Centro sobre el poste: no pasó todo el balón entre los postes.
+        let (mouth_min, _) = geometry::goal_mouth_y();
+        let wide = shoot(0.5, mouth_min + 0.05);
+        assert_eq!(wide.teams[0].score + wide.teams[1].score, 0);
+    }
+
+    #[test]
+    fn a_ball_on_the_post_or_crossbar_bounces_back_into_play() {
+        // Palo: el balón vuelve al campo y no hay gol.
+        let mut e = engine(CompetitionRules::standard(), 56);
+        e.phase = MatchPhase::Playing;
+        let (mouth_min, _) = geometry::goal_mouth_y();
+        e.ball.owner = None;
+        e.ball.pos = Vec2::new(geometry::PITCH_LENGTH - 0.05, mouth_min - 0.03);
+        e.ball.velocity = Vec2::new(8.0, 0.0);
+        e.ball.height = 0.5;
+        e.ball.last_touch = Some(PlayerRef { team: 0, player: 0 });
+        assert!(e.check_ball_rules());
+        assert!(
+            e.ball.velocity.x < 0.0,
+            "rebota al campo: {:?}",
+            e.ball.velocity
+        );
+        assert_eq!(e.teams[0].score + e.teams[1].score, 0);
+        assert!(e
+            .events()
+            .iter()
+            .any(|ev| matches!(ev.kind, MatchEventKind::Woodwork { .. })));
+        // Travesaño: cae y vuelve al campo.
+        let mut e = engine(CompetitionRules::standard(), 57);
+        e.phase = MatchPhase::Playing;
+        e.ball.owner = None;
+        e.ball.pos = Vec2::new(geometry::PITCH_LENGTH - 0.05, 34.0);
+        e.ball.height = geometry::GOAL_HEIGHT;
+        e.ball.vertical_velocity = 2.0;
+        e.ball.velocity = Vec2::new(8.0, 0.0);
+        e.ball.last_touch = Some(PlayerRef { team: 0, player: 0 });
+        assert!(e.check_ball_rules());
+        assert!(e.ball.height < geometry::GOAL_HEIGHT);
+        assert!(e.ball.vertical_velocity < 0.0);
+        assert!(e.ball.velocity.x < 0.0, "vuelve al campo: {:?}", e.ball.velocity);
+        // Rozando el palo pero adentro: es gol.
+        let mut e = engine(CompetitionRules::standard(), 58);
+        e.phase = MatchPhase::Playing;
+        e.ball.owner = None;
+        e.ball.pos = Vec2::new(geometry::PITCH_LENGTH + 0.3, mouth_min + 0.2);
+        e.ball.height = 0.5;
+        e.ball.last_touch = Some(PlayerRef { team: 0, player: 0 });
+        assert!(e.check_ball_rules());
+        let scoring = 1 - e.team_defending(GoalSide::Right);
+        assert_eq!(e.teams[scoring].score, 1);
     }
 
     #[test]
@@ -11329,7 +11773,7 @@ mod tests {
         e.phase = MatchPhase::Playing;
         let side = GoalSide::Right;
         e.ball.owner = None;
-        e.ball.pos = Vec2::new(geometry::PITCH_LENGTH + 0.1, 34.0);
+        e.ball.pos = Vec2::new(geometry::PITCH_LENGTH + 0.2, 34.0);
         e.ball.height = 0.5;
         e.ball.velocity = Vec2::new(10.0, 0.0);
         e.check_ball_rules();
@@ -12224,7 +12668,7 @@ mod tests {
     }
 
     #[test]
-    fn human_goalkeeper_has_a_real_decision_window_before_releasing() {
+    fn human_goalkeeper_has_a_real_decision_window_before_the_corner() {
         let mut e = engine(CompetitionRules::standard(), 121);
         e.set_human_team(Some(0));
         e.phase = MatchPhase::Playing;
@@ -12234,7 +12678,7 @@ mod tests {
         }
         e.give_ball_to(0, gk);
         // La ventana humana no se ejecuta sola de inmediato: a los 2.5 s sigue
-        // en sus manos, a diferencia del saque automático de la IA (1 s).
+        // en sus manos, a diferencia del saque automático de la IA (1.4 s).
         for _ in 0..150 {
             e.step(1.0 / 60.0);
         }
@@ -12243,16 +12687,57 @@ mod tests {
             Some(PlayerRef { team: 0, player: gk }),
             "la ventana del arquero humano es más larga que la de la IA"
         );
-        // Pasada la ventana (6 s), la suelta solo para no colgar el partido.
-        let mut released = false;
-        for _ in 0..300 {
+        // A los 8 s sin soltarla, la Ley 12.2 da córner al rival.
+        for _ in 0..400 {
             e.step(1.0 / 60.0);
             if e.ball.owner != Some(PlayerRef { team: 0, player: gk }) {
-                released = true;
                 break;
             }
         }
-        assert!(released, "el arquero humano debe soltarla al vencer la ventana");
+        assert_eq!(e.restart_kind, RestartKind::Corner);
+        assert_eq!(e.restart_team, 1, "el córner es del rival del arquero");
+    }
+
+    #[test]
+    fn a_keeper_holding_the_ball_more_than_eight_seconds_gives_a_corner() {
+        let mut e = engine(CompetitionRules::standard(), 125);
+        e.set_human_team(Some(0));
+        e.phase = MatchPhase::Playing;
+        let gk = e.teams[0].goalkeeper_index().unwrap();
+        if let Some(human) = e.humans[0].as_mut() {
+            human.controlled = Some(gk);
+        }
+        e.teams[0].players[gk].pos = Vec2::new(5.0, 34.0);
+        e.give_ball_to(0, gk);
+        e.keeper_hold[0] = 7.9;
+        e.update_keeper_hold(0.05);
+        assert_eq!(
+            e.ball.owner,
+            Some(PlayerRef { team: 0, player: gk }),
+            "a los 7.95 s todavía puede retenerla"
+        );
+        e.update_keeper_hold(0.1);
+        assert_eq!(e.restart_kind, RestartKind::Corner);
+        assert_eq!(e.restart_team, 1);
+        assert_eq!(e.stats.corners[1], 1);
+        // Con los pies no hay límite de retención con las manos.
+        let mut e = engine(CompetitionRules::standard(), 126);
+        e.phase = MatchPhase::Playing;
+        let gk = e.teams[0].goalkeeper_index().unwrap();
+        e.give_ball_to(0, gk);
+        e.keeper_holding_hands[0] = false;
+        e.keeper_hold[0] = 7.9;
+        e.update_keeper_hold(0.2);
+        assert_eq!(e.keeper_hold[0], 0.0, "con los pies no cuenta");
+        // Si la suelta antes, no hay sanción.
+        let mut e = engine(CompetitionRules::standard(), 127);
+        e.phase = MatchPhase::Playing;
+        let gk = e.teams[0].goalkeeper_index().unwrap();
+        e.give_ball_to(0, gk);
+        e.keeper_hold[0] = 5.0;
+        e.ball.owner = None;
+        e.update_keeper_hold(0.2);
+        assert_eq!(e.keeper_hold[0], 0.0);
     }
 
     #[test]
@@ -13038,7 +13523,7 @@ mod tests {
         e.restart_taker = Some(PlayerRef { team: 0, player: 0 });
         e.ball.owner = None;
         e.ball.last_touch = Some(PlayerRef { team: 0, player: 0 });
-        e.ball.pos = Vec2::new(geometry::PITCH_LENGTH + 0.1, geometry::PITCH_WIDTH / 2.0);
+        e.ball.pos = Vec2::new(geometry::PITCH_LENGTH + 0.2, geometry::PITCH_WIDTH / 2.0);
         e.ball.height = 0.5;
         assert!(e.check_ball_rules());
         assert_eq!(e.teams[0].score, 0);
@@ -13444,7 +13929,7 @@ mod tests {
         e.ball.pos = Vec2::new(50.0, 34.0);
         e.ball.velocity = Vec2::new(12.0, 0.0);
         e.ball.height = 1.0;
-        e.commit_handball(0, 4);
+        e.commit_handball(0, 4, true);
         let log = e.card_log();
         assert_eq!(log.len(), 1, "{log:?}");
         assert_eq!(log[0].card, CardKind::Yellow);
@@ -13459,7 +13944,7 @@ mod tests {
         e.ball.pos = Vec2::new(8.0, 34.0);
         e.ball.velocity = Vec2::new(-20.0, 0.0);
         e.ball.height = 0.4;
-        e.commit_handball(0, 4);
+        e.commit_handball(0, 4, true);
         let log = e.card_log();
         assert_eq!(log.len(), 1, "{log:?}");
         assert_eq!(log[0].card, CardKind::Red);
@@ -13511,7 +13996,7 @@ mod tests {
         });
         e.ball.owner = None;
         e.ball.last_touch = Some(PlayerRef { team: 0, player: 0 });
-        e.ball.pos = Vec2::new(geometry::PITCH_LENGTH + 0.1, geometry::PITCH_WIDTH / 2.0);
+        e.ball.pos = Vec2::new(geometry::PITCH_LENGTH + 0.2, geometry::PITCH_WIDTH / 2.0);
         e.ball.height = 0.3;
         assert!(e.check_ball_rules());
         assert_eq!(e.teams[0].score, 0);
@@ -13538,7 +14023,7 @@ mod tests {
         });
         e.ball.owner = None;
         e.ball.last_touch = Some(PlayerRef { team: 0, player: 0 });
-        e.ball.pos = Vec2::new(geometry::PITCH_LENGTH + 0.1, geometry::PITCH_WIDTH / 2.0);
+        e.ball.pos = Vec2::new(geometry::PITCH_LENGTH + 0.2, geometry::PITCH_WIDTH / 2.0);
         e.ball.height = 0.3;
         assert!(e.check_ball_rules());
         assert_eq!(e.teams[0].score, 0);
@@ -13555,7 +14040,7 @@ mod tests {
     fn a_deliberate_handball_in_the_box_is_a_penalty() {
         let mut e = engine(CompetitionRules::standard(), 210);
         e.ball.pos = Vec2::new(10.0, 34.0); // área del arco que defiende el equipo 0
-        e.commit_handball(0, 4);
+        e.commit_handball(0, 4, true);
         assert!(e
             .events()
             .iter()
@@ -13568,7 +14053,7 @@ mod tests {
     fn a_handball_outside_the_box_is_a_direct_free_kick() {
         let mut e = engine(CompetitionRules::standard(), 211);
         e.ball.pos = Vec2::new(50.0, 34.0);
-        e.commit_handball(0, 4);
+        e.commit_handball(0, 4, true);
         assert_eq!(e.restart_kind, RestartKind::FreeKick);
         assert_eq!(e.restart_team, 1);
         assert!(!e.free_kick_is_indirect());
@@ -13579,11 +14064,115 @@ mod tests {
         let mut e = engine(CompetitionRules::standard(), 215);
         // El equipo 0 ataca +x: su mano en el área rival no puede ser penal.
         e.ball.pos = Vec2::new(geometry::PITCH_LENGTH - 10.0, 34.0);
-        e.commit_handball(0, 4);
+        e.commit_handball(0, 4, true);
         assert_eq!(e.restart_kind, RestartKind::FreeKick);
         assert_eq!(e.restart_team, 1);
         assert_eq!(e.stats.penalties_awarded[0], 0);
         assert_eq!(e.stats.penalties_awarded[1], 0);
+    }
+
+    #[test]
+    fn a_goal_after_an_accidental_handball_is_always_disallowed() {
+        let goal_line = geometry::PITCH_LENGTH + BALL_RADIUS + 0.2;
+        // Mano accidental del goleador: el gol no vale.
+        let mut e = engine(CompetitionRules::standard(), 350);
+        e.phase = MatchPhase::Playing;
+        e.hand_touch = Some(HandTouch {
+            team: 0,
+            spot: Vec2::new(95.0, 34.0),
+        });
+        e.ball.owner = None;
+        e.ball.last_touch = Some(PlayerRef { team: 0, player: 0 });
+        e.ball.pos = Vec2::new(goal_line, 34.0);
+        e.ball.height = 0.3;
+        assert!(e.check_ball_rules());
+        assert_eq!(e.teams[0].score + e.teams[1].score, 0);
+        assert!(e.events().iter().any(|ev| matches!(
+            ev.kind,
+            MatchEventKind::GoalDisallowed {
+                reason: GoalDisallowedReason::Handball,
+                ..
+            }
+        )));
+        assert_eq!(e.restart_kind, RestartKind::FreeKick);
+        assert_eq!(e.restart_team, 1);
+        // Mano de un compañero antes del gol: también se anula.
+        let mut e = engine(CompetitionRules::standard(), 351);
+        e.phase = MatchPhase::Playing;
+        e.hand_touch = Some(HandTouch {
+            team: 0,
+            spot: Vec2::new(90.0, 30.0),
+        });
+        e.ball.owner = None;
+        e.ball.last_touch = Some(PlayerRef { team: 0, player: 0 });
+        e.ball.pos = Vec2::new(goal_line, 34.0);
+        e.ball.height = 0.3;
+        assert!(e.check_ball_rules());
+        assert_eq!(e.teams[0].score + e.teams[1].score, 0);
+        // Mano del defensor antes del gol: el gol vale.
+        let mut e = engine(CompetitionRules::standard(), 352);
+        e.phase = MatchPhase::Playing;
+        e.hand_touch = Some(HandTouch {
+            team: 1,
+            spot: Vec2::new(95.0, 34.0),
+        });
+        e.ball.owner = None;
+        e.ball.last_touch = Some(PlayerRef { team: 0, player: 0 });
+        e.ball.pos = Vec2::new(goal_line, 34.0);
+        e.ball.height = 0.3;
+        assert!(e.check_ball_rules());
+        assert_eq!(e.teams[0].score, 1, "la mano del defensor no anula el gol");
+    }
+
+    #[test]
+    fn a_handball_on_the_goal_line_is_a_penalty_and_a_red() {
+        let mut e = engine(CompetitionRules::standard(), 353);
+        e.phase = MatchPhase::Playing;
+        let outfield = e.pick_player(0, |p| !p.is_goalkeeper()).unwrap();
+        e.teams[0].players[outfield].pos = Vec2::new(1.0, 34.0);
+        e.ball.pos = Vec2::new(1.0, 34.0);
+        e.ball.velocity = Vec2::new(-20.0, 0.0);
+        e.ball.height = 0.4;
+        e.commit_handball(0, outfield, true);
+        assert_eq!(e.restart_kind, RestartKind::Penalty);
+        assert_eq!(e.restart_team, 1);
+        assert!(
+            e.card_log()
+                .iter()
+                .any(|card| card.card == CardKind::Red && card.reason == CardReason::Handball),
+            "{:?}",
+            e.card_log()
+        );
+    }
+
+    #[test]
+    fn a_keeper_handling_in_his_area_gets_no_red_and_no_penalty() {
+        let mut e = engine(CompetitionRules::standard(), 354);
+        e.phase = MatchPhase::Playing;
+        let gk = e.teams[0].goalkeeper_index().unwrap();
+        e.teams[0].players[gk].pos = Vec2::new(5.0, 34.0);
+        e.ball.pos = Vec2::new(5.0, 34.0);
+        e.ball.velocity = Vec2::new(-20.0, 0.0);
+        e.ball.height = 0.4;
+        e.commit_handball(0, gk, true);
+        assert!(
+            e.card_log().iter().all(|card| card.card != CardKind::Red),
+            "{:?}",
+            e.card_log()
+        );
+        assert_eq!(e.stats.penalties_awarded[1], 0, "el arquero no da penal");
+        assert_eq!(e.restart_kind, RestartKind::FreeKick);
+        assert!(e.free_kick_is_indirect(), "en su área es indirecto");
+    }
+
+    #[test]
+    fn an_accidental_handball_does_not_give_a_card() {
+        let mut e = engine(CompetitionRules::standard(), 355);
+        e.phase = MatchPhase::Playing;
+        e.ball.pos = Vec2::new(50.0, 34.0);
+        e.commit_handball(0, 4, false);
+        assert!(e.card_log().is_empty(), "{:?}", e.card_log());
+        assert_eq!(e.phase, MatchPhase::Playing, "el roce no detiene el juego");
     }
 
     #[test]
@@ -13766,7 +14355,7 @@ mod tests {
         e.ball.vertical_velocity = 0.0;
         e.ball.height = 0.3;
         e.ball.pos = Vec2::new(
-            geometry::PITCH_LENGTH + 0.1,
+            geometry::PITCH_LENGTH + 0.2,
             geometry::PITCH_WIDTH / 2.0,
         );
         assert!(e.check_ball_rules());
@@ -13778,7 +14367,7 @@ mod tests {
         e.ball.velocity = Vec2::ZERO;
         e.ball.vertical_velocity = 0.0;
         e.ball.height = 0.3;
-        e.ball.pos = Vec2::new(geometry::PITCH_LENGTH + 0.1, 2.0);
+        e.ball.pos = Vec2::new(geometry::PITCH_LENGTH + 0.2, 2.0);
         assert!(e.check_ball_rules());
     }
 
@@ -14734,7 +15323,7 @@ mod tests {
         let mut e = engine(CompetitionRules::standard(), 303);
         e.phase = MatchPhase::Playing;
         e.ball.pos = Vec2::new(50.0, 34.0);
-        e.commit_handball(0, 4);
+        e.commit_handball(0, 4, true);
         assert!(matches!(
             e.phase,
             MatchPhase::Restart {
@@ -14931,6 +15520,41 @@ mod tests {
     }
 
     #[test]
+    fn an_own_goal_from_any_restart_is_a_corner() {
+        for (seed, kind) in [
+            RestartKind::Kickoff,
+            RestartKind::FreeKick,
+            RestartKind::ThrowIn,
+            RestartKind::GoalKick,
+            RestartKind::Corner,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            assert!(MatchEngine::own_goal_from_restart(kind), "{kind:?}");
+            let mut e = engine(CompetitionRules::standard(), 400 + seed as u64);
+            e.phase = MatchPhase::Playing;
+            // El equipo 0 saca el reinicio y la manda a su propio arco (el
+            // izquierdo): gol en propia.
+            let taker = PlayerRef { team: 0, player: 0 };
+            e.restart_origin = Some((kind, taker));
+            e.ball.owner = None;
+            e.ball.last_touch = Some(taker);
+            e.ball.pos = Vec2::new(-BALL_RADIUS - 0.2, 34.0);
+            e.ball.height = 0.3;
+            assert!(e.check_ball_rules(), "{kind:?}");
+            assert_eq!(
+                e.teams[0].score + e.teams[1].score,
+                0,
+                "{kind:?}: un gol en propia desde el reinicio no vale"
+            );
+            assert_eq!(e.restart_kind, RestartKind::Corner, "{kind:?}");
+            assert_eq!(e.restart_team, 1, "{kind:?}: córner para el rival");
+        }
+        assert!(!MatchEngine::own_goal_from_restart(RestartKind::Penalty));
+    }
+
+    #[test]
     fn a_direct_throw_in_goal_does_not_count() {
         let mut e = engine(CompetitionRules::standard(), 310);
         e.phase = MatchPhase::Playing;
@@ -14938,7 +15562,7 @@ mod tests {
         e.throw_in_taker = Some(taker);
         e.ball.owner = None;
         e.ball.last_touch = Some(taker);
-        e.ball.pos = Vec2::new(geometry::PITCH_LENGTH + 0.1, 34.0);
+        e.ball.pos = Vec2::new(geometry::PITCH_LENGTH + 0.2, 34.0);
         e.ball.height = 0.3;
         let before = e.score.home_goals;
         assert!(e.check_ball_rules());

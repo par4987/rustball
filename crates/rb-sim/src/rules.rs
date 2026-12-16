@@ -11,6 +11,10 @@ use rb_core::math::Vec2;
 // Mano (Ley 12)
 // ---------------------------------------------------------------------------
 
+/// Altura de la axila de un jugador adulto (m): es el límite que fija la Ley
+/// 12.1 entre el brazo (mano) y el hombro (contacto permitido).
+pub const AXILLA_HEIGHT: f32 = 1.4;
+
 /// Observaciones de un balón que llega a la altura del cuerpo de un jugador de
 /// campo. El modelo es una aproximación simple de brazo/cuerpo.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -36,6 +40,14 @@ pub struct HandballSituation {
     pub diving: bool,
     /// Cubre el balón con el cuerpo entre él y un rival.
     pub shielding: bool,
+    /// Altura de la axila del jugador (m): por encima, el contacto es hombro.
+    pub axilla_height: f32,
+    /// El brazo está por encima del hombro: el cuerpo queda antinaturalmente
+    /// más grande (Ley 12.1).
+    pub arm_above_shoulder: bool,
+    /// El balón llega desviado por el propio cuerpo del jugador (muslo, pecho,
+    /// cabeza o pie): si el brazo está pegado, el toque es inevitable.
+    pub deflected_off_self: bool,
 }
 
 impl Default for HandballSituation {
@@ -51,7 +63,18 @@ impl Default for HandballSituation {
             sliding: false,
             diving: false,
             shielding: false,
+            axilla_height: AXILLA_HEIGHT,
+            arm_above_shoulder: false,
+            deflected_off_self: false,
         }
+    }
+}
+
+impl HandballSituation {
+    /// El contacto es con el hombro, no con el brazo: por encima de la axila y
+    /// sin el brazo levantado por encima del hombro (Ley 12.1).
+    pub fn is_shoulder_contact(&self) -> bool {
+        self.ball_height > self.axilla_height.max(0.5) && !self.arm_above_shoulder
     }
 }
 
@@ -91,7 +114,7 @@ pub enum HandballDecision {
 
 /// Altura máxima a la que puede llegar la mano según el gesto.
 fn hand_top_reach(situation: &HandballSituation) -> f32 {
-    if situation.jumping {
+    let top: f32 = if situation.jumping {
         2.6
     } else if situation.sliding {
         1.15
@@ -99,6 +122,13 @@ fn hand_top_reach(situation: &HandballSituation) -> f32 {
         2.1
     } else {
         2.25
+    };
+    // Un brazo levantado por encima del hombro llega más alto (y es
+    // antinatural: el cuerpo queda más grande, Ley 12.1).
+    if situation.arm_above_shoulder {
+        top.max(2.75)
+    } else {
+        top
     }
 }
 
@@ -133,6 +163,11 @@ pub fn assess_handball(situation: &HandballSituation) -> HandballAssessment {
     if situation.ball_distance > arm_reach {
         return HandballAssessment::NONE;
     }
+    // Desvío del propio cuerpo sobre un brazo pegado: el contacto es
+    // inevitable y no es mano (Ley 12.1).
+    if situation.deflected_off_self && extension <= 0.3 && !situation.arm_above_shoulder {
+        return HandballAssessment::NONE;
+    }
     let proximity =
         1.0 - 0.55 * (situation.ball_distance / arm_reach).clamp(0.0, 1.0);
     let ball_towards = (situation.ball_speed_towards / 14.0).clamp(0.0, 1.0);
@@ -144,10 +179,19 @@ pub fn assess_handball(situation: &HandballSituation) -> HandballAssessment {
         * (0.85 + 0.3 * extension))
         .clamp(0.0, 0.9);
 
+    // La zona del hombro no es mano: el balón toca el cuerpo por encima de la
+    // axila mientras el brazo no esté levantado de más.
+    if situation.is_shoulder_contact() {
+        return HandballAssessment {
+            contact,
+            offense: 0.0,
+        };
+    }
+
     // Intención: brazo despegado, movimiento hacia el balón y gesto que abre
     // los brazos suben la probabilidad; cubrir el balón o un balón a quemarropa
     // la bajan.
-    let mut offense = 0.12;
+    let mut offense: f32 = 0.12;
     offense += extension * 0.48;
     offense += (situation.player_speed_towards_ball / 5.0).clamp(0.0, 1.0) * 0.28;
     if situation.jumping {
@@ -170,7 +214,20 @@ pub fn assess_handball(situation: &HandballSituation) -> HandballAssessment {
         // A quemarropa no hay tiempo de reacción: se presume involuntaria.
         offense -= 0.16;
     }
-    offense = offense.clamp(0.02, 0.95);
+    // Brazo por encima del hombro: el cuerpo agrandado de forma antinatural se
+    // cobra aunque el jugador no esté mirando el balón.
+    if situation.arm_above_shoulder {
+        offense = offense.max(0.92);
+    }
+    // Brazo bien abierto: el volumen del cuerpo crece y la mano se cobra.
+    if extension > 0.6 {
+        offense = offense.max(0.75);
+    }
+    offense = if offense <= 0.0 {
+        0.0
+    } else {
+        offense.clamp(0.02, 0.95)
+    };
 
     HandballAssessment { contact, offense }
 }
@@ -470,6 +527,78 @@ mod tests {
         };
         assert!(assess_handball(&standing).contact > 0.0);
         assert_eq!(assess_handball(&sliding), HandballAssessment::NONE);
+    }
+
+    #[test]
+    fn shoulder_contact_is_not_a_handball_but_a_raised_arm_is() {
+        // Balón a la altura del hombro con el brazo natural: toca, no se cobra.
+        let shoulder = HandballSituation {
+            ball_height: AXILLA_HEIGHT + 0.3,
+            arm_extension: 0.25,
+            ..Default::default()
+        };
+        assert!(shoulder.is_shoulder_contact());
+        assert!(assess_handball(&shoulder).contact > 0.0);
+        assert_eq!(
+            handball_decision(&shoulder, 0.0, 0.5),
+            HandballDecision::Incidental
+        );
+        // El mismo balón con el brazo por encima del hombro: antinatural.
+        let raised = HandballSituation {
+            arm_above_shoulder: true,
+            ..shoulder
+        };
+        assert!(!raised.is_shoulder_contact());
+        assert_eq!(
+            handball_decision(&raised, 0.0, 0.5),
+            HandballDecision::Deliberate
+        );
+        // Contacto en la axila: se evalúa como mano, no como hombro.
+        let axilla = HandballSituation {
+            ball_height: AXILLA_HEIGHT,
+            arm_extension: 0.25,
+            ..Default::default()
+        };
+        assert!(!axilla.is_shoulder_contact());
+        assert!(assess_handball(&axilla).offense > 0.0);
+    }
+
+    #[test]
+    fn a_self_deflection_on_a_glued_arm_is_not_a_handball() {
+        // El balón viene del propio muslo y toca un brazo pegado: no es mano.
+        let deflected = HandballSituation {
+            deflected_off_self: true,
+            arm_extension: 0.1,
+            ball_distance: 0.3,
+            ..Default::default()
+        };
+        assert_eq!(assess_handball(&deflected), HandballAssessment::NONE);
+        // Con el brazo abierto el cuerpo queda más grande: el desvío no exime.
+        let open = HandballSituation {
+            arm_extension: 0.9,
+            ..deflected
+        };
+        assert!(assess_handball(&open).offense > 0.7);
+        // Brazo abierto de espaldas al balón: igual se cobra por el volumen.
+        let turned = HandballSituation {
+            arm_extension: 0.9,
+            approach_angle: std::f32::consts::PI,
+            ..Default::default()
+        };
+        assert_eq!(
+            handball_decision(&turned, 0.0, 0.5),
+            HandballDecision::Deliberate
+        );
+        // Balón a quemarropa: incidental.
+        let point_blank = HandballSituation {
+            arm_extension: 0.5,
+            ball_speed_towards: 30.0,
+            ..Default::default()
+        };
+        assert_ne!(
+            handball_decision(&point_blank, 0.0, 0.5),
+            HandballDecision::Deliberate
+        );
     }
 
     // -- DOGSO --------------------------------------------------------------
