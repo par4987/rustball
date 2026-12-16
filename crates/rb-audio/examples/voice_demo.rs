@@ -12,6 +12,9 @@ fn main() {
     let mut voice = VoiceEngine::from_environment(SAMPLE_RATE);
     println!("motor de voz: {:?}", voice.backend());
     println!("disponible: {}", voice.is_available());
+    if let Some(notice) = voice.notice() {
+        println!("aviso: {notice}");
+    }
 
     let mut commentary = Commentary::with_teams("Río Plate", "Boca del Sur");
     let line = commentary
@@ -25,7 +28,8 @@ fn main() {
 
     voice.set_prefix("Relator");
     if voice.enqueue_line(&line) {
-        match voice.next_clip() {
+        // La síntesis corre en un worker: acá esperamos el clip (herramienta).
+        match voice.wait_for_clip(std::time::Duration::from_secs(10)) {
             Some(clip) => {
                 let path = std::env::temp_dir().join("rustball_voice_demo.wav");
                 match std::fs::write(&path, clip.to_wav(SAMPLE_RATE)) {

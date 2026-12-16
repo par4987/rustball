@@ -31,14 +31,18 @@
 //! 3. Dejarlos en alguna de estas ubicaciones convencionales:
 //!
 //!    ```text
+//!    tools\tts\piper\piper.exe            (layout del repo)
+//!    tools\tts\models\<voz>.onnx
 //!    %LOCALAPPDATA%\rustball\tts\piper.exe
 //!    %LOCALAPPDATA%\rustball\tts\models\<voz>.onnx
-//!    %LOCALAPPDATA%\rustball\tts\models\<voz>.onnx.json
 //!    ```
 //!
-//!    o en `assets\tts\models\` dentro del directorio del juego.
+//!    La búsqueda mira `tools\tts`, `assets\tts`, `tts` y `tools\piper`
+//!    relativos al ejecutable y al directorio actual, subiendo por sus
+//!    ancestros: un binario en `target\debug` o lanzado desde cualquier carpeta
+//!    del repo encuentra la instalación sin configurar nada.
 //! 4. Alternativa: apuntar las rutas a mano con las variables de entorno
-//!    `RUSTBALL_PIPER_BIN` y `RUSTBALL_PIPER_MODEL`.
+//!    `RUSTBALL_PIPER_BIN` y `RUSTBALL_PIPER_MODEL` (tienen prioridad).
 //!
 //! Si no hay binario o modelo, el relato sigue funcionando como texto (y con
 //! SAPI si hay una voz en español instalada): la app nunca se rompe por TTS.
@@ -62,16 +66,38 @@
 //! la frase: cambiar el prefijo no invalida la frase ya sintetizada, y al
 //! reproducir se concatenan prefijo + pausa breve + frase.
 //!
+//! # Síntesis asíncrona
+//!
+//! Sintetizar una frase nueva cuesta segundos (carga del modelo Piper
+//! incluida), así que el motor puede trabajar en un hilo aparte
+//! ([`VoiceEngine::start_async`]): el hilo del juego solo encola pedidos y
+//! recoge clips listos ([`VoiceEngine::poll`] / [`VoiceEngine::next_clip`]),
+//! mientras el worker sintetiza de a uno, respeta el orden de prioridad de la
+//! cola y reusa el mismo proveedor (modelo) durante toda su vida.
+//! [`VoiceEngine::cancel_pending`] descarta lo pendiente y lo que esté en vuelo
+//! (por ejemplo al cambiar de partido) y [`VoiceEngine::shutdown`] apaga el
+//! hilo de forma ordenada.
+//!
+//! Sin worker el motor sintetiza en el hilo que llama (modo sincrónico): es el
+//! que usan las herramientas simples y los tests de la lógica de cola/caché, y
+//! el fallback si no se puede crear el hilo.
+//!
 //! # Tests
 //!
 //! Toda la lógica (cola, caché, prioridad, fallback) se prueba con un
-//! proveedor falso y sin abrir dispositivo de audio. La detección del binario y
-//! del modelo no se testea contra la máquina: depende del entorno.
+//! proveedor falso y sin abrir dispositivo de audio. La detección de rutas se
+//! prueba con directorios temporales: prioridades y layouts sin depender de la
+//! máquina. La síntesis asíncrona se prueba con un proveedor falso que avisa
+//! cuándo entró a sintetizar y espera permiso: así se verifica que el hilo del
+//! juego no se bloquea, el orden de entrega, el descarte y el apagado.
 
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc;
 use std::sync::Arc;
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 
 use crate::commentary::CommentaryLine;
 use crate::stadium::StadiumEvent;
@@ -82,6 +108,15 @@ pub const VOICE_CACHE_CAPACITY: usize = 64;
 
 /// Pedidos de voz que pueden esperar turno a la vez.
 pub const VOICE_QUEUE_CAPACITY: usize = 8;
+
+/// Clips sintetizados que pueden esperar al mezclador antes de frenar al worker.
+///
+/// Es chico a propósito: la voz se entrega de a poco para que un gol no quede
+/// esperando detrás de frases viejas ya sintetizadas.
+pub const VOICE_READY_CAPACITY: usize = 2;
+
+/// Pedidos que el worker puede tener encolados sin bloquear al hilo del juego.
+const VOICE_JOB_CAPACITY: usize = 2;
 
 /// Fallos seguidos de síntesis tras los cuales la voz se degrada a texto.
 pub const VOICE_MAX_FAILURES: u32 = 2;
@@ -220,12 +255,44 @@ pub fn choose_backend(
     }
 }
 
+/// Aviso legible sobre el motor de voz elegido (para logs y UI).
+///
+/// Es puro y determinista: la detección ya la hicieron los proveedores y esto
+/// solo explica el resultado, para que "no hay audio" no sea un misterio.
+fn voice_notice(
+    preference: TtsPreference,
+    backend: VoiceBackend,
+    piper: Option<&PiperTts>,
+) -> Option<String> {
+    if preference == TtsPreference::Off {
+        return Some("voz apagada (RUSTBALL_TTS=off): el relato queda como texto".to_string());
+    }
+    match backend {
+        VoiceBackend::Piper => piper.map(|piper| {
+            format!(
+                "voz del relato con Piper: {} (modelo {})",
+                piper.bin().display(),
+                piper.model().display()
+            )
+        }),
+        VoiceBackend::Sapi => Some("voz del relato con SAPI (voces de Windows)".to_string()),
+        VoiceBackend::TextOnly => Some(
+            "sin voz TTS disponible: el relato se muestra como texto (instalá Piper en tools/tts)"
+                .to_string(),
+        ),
+    }
+}
+
 /// Proveedor de síntesis de voz (texto a PCM).
 ///
 /// La implementación real es [`PiperTts`] o, en Windows, `SapiTts`. Los
 /// tests usan un proveedor falso para no depender del dispositivo de audio ni
 /// de voces instaladas.
-pub trait TtsProvider {
+///
+/// Es `Send` porque el worker asíncrono se queda con el proveedor y sintetiza
+/// en su propio hilo: el modelo se construye una sola vez y no se comparte
+/// entre hilos.
+pub trait TtsProvider: Send {
     /// Nombre corto del proveedor para logs.
     fn name(&self) -> &'static str;
 
@@ -311,6 +378,11 @@ impl VoiceCache {
                 None
             }
         }
+    }
+
+    /// Busca una frase sin contarla como uso (para armar clips ya sintetizados).
+    fn peek(&self, key: &str) -> Option<Arc<Vec<f32>>> {
+        self.entries.get(key).cloned()
     }
 
     /// Guarda una frase (una clave existente se reemplaza y pasa al frente).
@@ -548,6 +620,177 @@ impl VoiceClip {
     }
 }
 
+/// Segmento de texto a sintetizar: clave de caché y texto original.
+type VoiceSegment = (String, String);
+
+/// Pedido de síntesis que viaja al worker.
+struct SynthJob {
+    /// Identidad del pedido (para descartar resultados viejos).
+    id: u64,
+    /// Generación del motor: cancelar o cambiar de partido invalida lo anterior.
+    generation: u64,
+    /// Segmentos sin cachear, en orden (frase y después prefijo).
+    segments: Vec<VoiceSegment>,
+}
+
+/// Resultado del worker para un pedido.
+struct SynthResult {
+    id: u64,
+    generation: u64,
+    /// Muestras por clave (`None` si el motor no pudo sintetizarlo).
+    segments: Vec<(String, Option<Vec<f32>>)>,
+}
+
+/// Pedido que el worker está sintetizando (mantiene el orden de entrega).
+struct InFlight {
+    id: u64,
+    request: VoiceRequest,
+}
+
+/// Worker de síntesis: un hilo propio con el proveedor TTS adentro.
+///
+/// El proveedor (y con él el modelo) se mueve al hilo una sola vez al arrancar
+/// y se reusa para todas las frases. Los canales son acotados: si el juego no
+/// consume, la síntesis se frena en vez de acumular memoria.
+struct VoiceWorker {
+    /// Pedidos al worker; `None` cierra el canal (apagado).
+    jobs: Option<mpsc::SyncSender<SynthJob>>,
+    /// Resultados del worker (canal sin límite: el worker nunca se bloquea).
+    results: mpsc::Receiver<SynthResult>,
+    /// Generación compartida: los pedidos viejos se descartan.
+    generation: Arc<AtomicU64>,
+    /// Bandera de apagado ordenado.
+    shutdown: Arc<AtomicBool>,
+    /// Hilo del worker (se une al apagar).
+    handle: Option<JoinHandle<()>>,
+}
+
+impl VoiceWorker {
+    /// Arranca el hilo con `provider` adentro.
+    fn spawn(provider: Box<dyn TtsProvider>, sample_rate: u32) -> Option<Self> {
+        let (jobs, job_rx) = mpsc::sync_channel(VOICE_JOB_CAPACITY);
+        let (result_tx, results) = mpsc::channel();
+        let generation = Arc::new(AtomicU64::new(0));
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let worker_generation = Arc::clone(&generation);
+        let worker_shutdown = Arc::clone(&shutdown);
+        let handle = std::thread::Builder::new()
+            .name("rb-voice".to_string())
+            .spawn(move || {
+                synth_worker_loop(
+                    provider,
+                    sample_rate,
+                    job_rx,
+                    result_tx,
+                    worker_generation,
+                    worker_shutdown,
+                )
+            })
+            .ok()?;
+        Some(Self {
+            jobs: Some(jobs),
+            results,
+            generation,
+            shutdown,
+            handle: Some(handle),
+        })
+    }
+
+    /// Generación actual (un número más alto invalida lo anterior).
+    fn generation(&self) -> u64 {
+        self.generation.load(Ordering::Acquire)
+    }
+
+    /// Invalida lo que esté pendiente o en vuelo.
+    fn cancel(&self) {
+        self.generation.fetch_add(1, Ordering::AcqRel);
+    }
+
+    /// Encola un pedido sin bloquear.
+    fn submit(&self, job: SynthJob) -> bool {
+        match &self.jobs {
+            Some(jobs) => jobs.try_send(job).is_ok(),
+            None => false,
+        }
+    }
+
+    /// Corta el hilo y espera a que termine (apagado ordenado).
+    fn shutdown(&mut self) {
+        self.shutdown.store(true, Ordering::Release);
+        self.cancel();
+        // Cerrar el canal despierta al worker si está esperando trabajo.
+        self.jobs = None;
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+impl Drop for VoiceWorker {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+/// Cuerpo del hilo de síntesis.
+///
+/// Sintetiza los segmentos de a un pedido por vez (orden garantizado), salta lo
+/// cancelado y termina cuando se cierra el canal o se pide el apagado.
+fn synth_worker_loop(
+    mut provider: Box<dyn TtsProvider>,
+    sample_rate: u32,
+    jobs: mpsc::Receiver<SynthJob>,
+    results: mpsc::Sender<SynthResult>,
+    generation: Arc<AtomicU64>,
+    shutdown: Arc<AtomicBool>,
+) {
+    while !shutdown.load(Ordering::Acquire) {
+        let job = match jobs.recv() {
+            Ok(job) => job,
+            Err(_) => break,
+        };
+        if shutdown.load(Ordering::Acquire)
+            || job.generation != generation.load(Ordering::Acquire)
+        {
+            let _ = results.send(SynthResult {
+                id: job.id,
+                generation: job.generation,
+                segments: Vec::new(),
+            });
+            continue;
+        }
+        let mut segments = Vec::with_capacity(job.segments.len());
+        let mut failed = false;
+        for (key, text) in job.segments {
+            if failed
+                || shutdown.load(Ordering::Acquire)
+                || job.generation != generation.load(Ordering::Acquire)
+            {
+                segments.push((key, None));
+                continue;
+            }
+            match provider.synthesize(&text, sample_rate) {
+                Some(samples) if !samples.is_empty() => segments.push((key, Some(samples))),
+                _ => {
+                    // La frase no salió: no se gasta tiempo en el prefijo.
+                    failed = true;
+                    segments.push((key, None));
+                }
+            }
+        }
+        if results
+            .send(SynthResult {
+                id: job.id,
+                generation: job.generation,
+                segments,
+            })
+            .is_err()
+        {
+            break;
+        }
+    }
+}
+
 /// Motor de voz del relato: proveedor TTS + caché + cola con prioridad.
 ///
 /// Es independiente del dispositivo de audio: `next_clip` devuelve PCM y el
@@ -561,9 +804,25 @@ pub struct VoiceEngine {
     sample_rate: u32,
     /// Prefijo dinámico aplicado a las líneas que se encolan solas.
     prefix: Option<String>,
+    /// Aviso legible sobre el motor elegido (detección o degradación).
+    notice: Option<String>,
     played: u64,
     failed: u64,
     consecutive_failures: u32,
+    /// Worker de síntesis en segundo plano (`None` = síntesis en este hilo).
+    worker: Option<VoiceWorker>,
+    /// Clips ya sintetizados esperando al mezclador.
+    ready: VecDeque<VoiceClip>,
+    /// Pedido en vuelo del worker (mantiene el orden de entrega).
+    in_flight: Option<InFlight>,
+    /// Identidad del próximo pedido al worker.
+    next_job_id: u64,
+    /// Pedidos enviados al worker.
+    submitted: u64,
+    /// Pedidos que no entraron al worker (canal lleno tras cancelar).
+    dropped: u64,
+    /// Resultados descartados (cancelados o de un partido anterior).
+    discarded: u64,
 }
 
 impl VoiceEngine {
@@ -574,7 +833,8 @@ impl VoiceEngine {
         let preference = std::env::var(TtsPreference::ENV_VAR)
             .map(|value| TtsPreference::parse(&value))
             .unwrap_or(TtsPreference::Auto);
-        let piper = PiperTts::detect();
+        let dirs = piper_dirs();
+        let piper = PiperTts::detect_with(&dirs);
         #[cfg(windows)]
         let sapi = SapiTts::detect();
         #[cfg(not(windows))]
@@ -582,6 +842,10 @@ impl VoiceEngine {
         #[cfg(windows)]
         let sapi_available = sapi.is_some();
         let backend = choose_backend(preference, piper.is_some(), sapi_available);
+        let notice = voice_notice(preference, backend, piper.as_ref());
+        if let Some(notice) = &notice {
+            eprintln!("rb-audio: {notice}");
+        }
         let provider: Box<dyn TtsProvider> = match backend {
             VoiceBackend::Piper => match piper {
                 Some(piper) => Box::new(piper),
@@ -602,7 +866,12 @@ impl VoiceEngine {
             }
             VoiceBackend::TextOnly => Box::new(SilentTts),
         };
-        Self::with_provider(backend, provider, sample_rate)
+        let mut engine = Self::with_provider(backend, provider, sample_rate);
+        engine.notice = notice;
+        // La síntesis real corre en un hilo aparte para no congelar el juego.
+        // Si no hay voz o no se puede crear el hilo, queda en modo texto.
+        engine.start_async();
+        engine
     }
 
     /// Motor sin voz (modo texto), útil para tests y entornos sin TTS.
@@ -624,16 +893,27 @@ impl VoiceEngine {
             queue: VoiceQueue::new(VOICE_QUEUE_CAPACITY),
             sample_rate: sample_rate.max(1),
             prefix: None,
+            notice: None,
             played: 0,
             failed: 0,
             consecutive_failures: 0,
+            worker: None,
+            ready: VecDeque::new(),
+            in_flight: None,
+            next_job_id: 0,
+            submitted: 0,
+            dropped: 0,
+            discarded: 0,
         }
     }
 
     /// Cambia el proveedor (por ejemplo para forzar SAPI o un fake de test).
     pub fn set_provider(&mut self, backend: VoiceBackend, provider: Box<dyn TtsProvider>) {
+        // Un proveedor nuevo invalida lo que el worker viejo tuviera.
+        self.stop_worker();
         self.backend = backend;
         self.provider = provider;
+        self.notice = None;
         self.consecutive_failures = 0;
     }
 
@@ -678,6 +958,191 @@ impl VoiceEngine {
         self.prefix.as_deref()
     }
 
+    /// Aviso legible sobre el motor de voz elegido, si lo hay.
+    ///
+    /// Lo llena la detección de [`VoiceEngine::from_environment`] (Piper
+    /// encontrado, SAPI, sin voz, voz apagada) o una degradación posterior. La
+    /// app puede mostrarlo en el HUD o en un menú de opciones.
+    pub fn notice(&self) -> Option<&str> {
+        self.notice.as_deref()
+    }
+
+    /// Arranca la síntesis en un hilo aparte (el modelo se mueve al worker).
+    ///
+    /// Devuelve `true` si el worker quedó activo. Es idempotente: con un worker
+    /// ya andando no hace nada. Sin voz disponible devuelve `false` y el relato
+    /// sigue como texto.
+    pub fn start_async(&mut self) -> bool {
+        if self.worker.is_some() {
+            return true;
+        }
+        if !self.is_available() {
+            return false;
+        }
+        let provider = std::mem::replace(&mut self.provider, Box::new(SilentTts));
+        match VoiceWorker::spawn(provider, self.sample_rate) {
+            Some(worker) => {
+                self.worker = Some(worker);
+                true
+            }
+            None => {
+                self.backend = VoiceBackend::TextOnly;
+                self.notice = Some(
+                    "no se pudo iniciar el hilo de voz: el relato sigue como texto".to_string(),
+                );
+                false
+            }
+        }
+    }
+
+    /// ¿La síntesis corre en un worker aparte?
+    pub fn is_async(&self) -> bool {
+        self.worker.is_some()
+    }
+
+    /// Avanza la síntesis asíncrona sin bloquear.
+    ///
+    /// Vacía los resultados que ya entregó el worker, los pasa a la caché y
+    /// encola el próximo pedido si no hay nada en vuelo. En modo sincrónico no
+    /// hace nada (la síntesis ocurre en [`VoiceEngine::next_clip`]).
+    pub fn poll(&mut self) {
+        if self.worker.is_none() {
+            return;
+        }
+        while let Some(result) = self
+            .worker
+            .as_ref()
+            .map(|worker| worker.results.try_recv())
+        {
+            match result {
+                Ok(result) => self.handle_result(result),
+                Err(mpsc::TryRecvError::Empty) => break,
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    // El worker murió (panic del proveedor): se degrada.
+                    self.in_flight = None;
+                    self.degrade_to_text();
+                    break;
+                }
+            }
+        }
+        while self.in_flight.is_none() && self.ready.len() < VOICE_READY_CAPACITY {
+            let Some(request) = self.queue.pop() else {
+                break;
+            };
+            if self.is_fully_cached(&request) {
+                let clip = self.clip_from_cache(&request).expect("está completa");
+                self.played = self.played.wrapping_add(1);
+                self.ready.push_back(clip);
+                continue;
+            }
+            let generation = match self.worker.as_ref() {
+                Some(worker) => worker.generation(),
+                None => break,
+            };
+            let id = self.next_job_id;
+            let job = SynthJob {
+                id,
+                generation,
+                segments: self.missing_segments(&request),
+            };
+            let submitted = self
+                .worker
+                .as_ref()
+                .map(|worker| worker.submit(job))
+                .unwrap_or(false);
+            if !submitted {
+                // Canal lleno o worker cerrado: el pedido se descarta.
+                self.dropped = self.dropped.wrapping_add(1);
+                continue;
+            }
+            self.next_job_id = id.wrapping_add(1);
+            self.in_flight = Some(InFlight { id, request });
+            self.submitted = self.submitted.wrapping_add(1);
+        }
+    }
+
+    /// Descarta lo pendiente y lo que el worker esté sintetizando.
+    ///
+    /// Es lo que conviene llamar al cambiar de partido: la caché se conserva,
+    /// pero nada de lo encolado con el contexto anterior llega al mezclador.
+    pub fn cancel_pending(&mut self) {
+        self.queue.clear();
+        self.ready.clear();
+        self.in_flight = None;
+        if let Some(worker) = self.worker.as_ref() {
+            worker.cancel();
+        }
+    }
+
+    /// Apaga el worker de forma ordenada y deja la voz en modo texto.
+    ///
+    /// Espera a que termine la frase en vuelo (el motor no la puede
+    /// interrumpir a la mitad): no se pierde nada ni queda un hilo colgado.
+    pub fn shutdown(&mut self) {
+        self.cancel_pending();
+        if let Some(mut worker) = self.worker.take() {
+            worker.shutdown();
+        }
+        self.backend = VoiceBackend::TextOnly;
+        self.provider = Box::new(SilentTts);
+        self.notice = Some("voz apagada: el relato sigue como texto".to_string());
+    }
+
+    /// Espera (bloqueante) hasta tener un clip listo o vencer el plazo.
+    ///
+    /// Es para herramientas y tests: el juego nunca la usa (llama a
+    /// [`VoiceEngine::poll`] una vez por frame). En modo sincrónico equivale a
+    /// [`VoiceEngine::next_clip`].
+    pub fn wait_for_clip(&mut self, timeout: Duration) -> Option<VoiceClip> {
+        if self.worker.is_none() {
+            return self.next_clip();
+        }
+        let deadline = Instant::now() + timeout;
+        loop {
+            self.poll();
+            if let Some(clip) = self.ready.pop_front() {
+                return Some(clip);
+            }
+            // No hay nada en camino: la cola ya se vació o el motor falló.
+            self.in_flight.as_ref()?;
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return None;
+            }
+            let result = self.worker.as_ref()?.results.recv_timeout(remaining);
+            match result {
+                Ok(result) => self.handle_result(result),
+                Err(mpsc::RecvTimeoutError::Timeout) => return None,
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    // El worker murió: no hay más resultados.
+                    self.in_flight = None;
+                    self.degrade_to_text();
+                    return None;
+                }
+            }
+        }
+    }
+
+    /// Pedidos enviados al worker.
+    pub fn submitted(&self) -> u64 {
+        self.submitted
+    }
+
+    /// Pedidos descartados antes de llegar al worker (canal lleno).
+    pub fn dropped(&self) -> u64 {
+        self.dropped
+    }
+
+    /// Resultados descartados (cancelados o de un partido anterior).
+    pub fn discarded(&self) -> u64 {
+        self.discarded
+    }
+
+    /// Clips listos esperando al mezclador.
+    pub fn ready(&self) -> usize {
+        self.ready.len()
+    }
+
     /// Encola una línea del relato (con el prefijo actual).
     pub fn enqueue_line(&mut self, line: &CommentaryLine) -> bool {
         self.enqueue(VoiceRequest::from_line(line, self.prefix.as_deref()))
@@ -706,6 +1171,12 @@ impl VoiceEngine {
     /// se traba por una frase que el motor no puede sintetizar. El prefijo es
     /// opcional: si falla, se dice igual la frase principal.
     pub fn next_clip(&mut self) -> Option<VoiceClip> {
+        if self.worker.is_some() {
+            // En asíncrono solo se entrega lo que el worker ya sintetizó: este
+            // método nunca espera.
+            self.poll();
+            return self.ready.pop_front();
+        }
         while let Some(request) = self.queue.pop() {
             if let Some(clip) = self.synthesize_request(&request) {
                 self.consecutive_failures = 0;
@@ -726,6 +1197,8 @@ impl VoiceEngine {
     /// Pedidos esperando turno.
     pub fn pending(&self) -> usize {
         self.queue.len()
+            + usize::from(self.in_flight.is_some())
+            + self.ready.len()
     }
 
     /// Caché de frases.
@@ -750,13 +1223,123 @@ impl VoiceEngine {
 
     /// Vacía la cola (la caché queda).
     pub fn clear(&mut self) {
-        self.queue.clear();
+        self.cancel_pending();
     }
 
     fn degrade_to_text(&mut self) {
+        self.stop_worker();
         self.backend = VoiceBackend::TextOnly;
         self.provider = Box::new(SilentTts);
+        self.notice = Some("el motor de voz falló: el relato sigue como texto".to_string());
+    }
+
+    /// Corta el worker sin tocar el motor elegido (para reemplazar proveedor).
+    fn stop_worker(&mut self) {
         self.queue.clear();
+        self.ready.clear();
+        self.in_flight = None;
+        if let Some(mut worker) = self.worker.take() {
+            worker.shutdown();
+        }
+    }
+
+    /// Aplica un resultado del worker: llena la caché y arma el clip.
+    fn handle_result(&mut self, result: SynthResult) {
+        let current_generation = self
+            .worker
+            .as_ref()
+            .map(VoiceWorker::generation)
+            .unwrap_or(0);
+        let matches = self
+            .in_flight
+            .as_ref()
+            .is_some_and(|flight| flight.id == result.id);
+        if !matches || result.generation != current_generation {
+            self.discarded = self.discarded.wrapping_add(1);
+            if matches {
+                self.in_flight = None;
+            }
+            return;
+        }
+        for (key, samples) in result.segments {
+            if let Some(samples) = samples {
+                if !samples.is_empty() {
+                    self.cache.insert(key, samples);
+                }
+            }
+        }
+        let flight = self.in_flight.take().expect("el pedido en vuelo existe");
+        match self.clip_from_cache(&flight.request) {
+            Some(clip) => {
+                self.consecutive_failures = 0;
+                self.played = self.played.wrapping_add(1);
+                self.ready.push_back(clip);
+            }
+            None => {
+                self.failed = self.failed.wrapping_add(1);
+                self.consecutive_failures = self.consecutive_failures.saturating_add(1);
+                if self.consecutive_failures >= VOICE_MAX_FAILURES {
+                    // El motor no está sirviendo: se degrada a texto.
+                    self.degrade_to_text();
+                }
+            }
+        }
+    }
+
+    /// Arma el clip de un pedido con lo que ya está en la caché.
+    ///
+    /// El prefijo es opcional (si falta, se dice solo la frase); la frase es
+    /// obligatoria.
+    fn clip_from_cache(&self, request: &VoiceRequest) -> Option<VoiceClip> {
+        let phrase = self.cache.peek(&normalize_text(&request.text))?;
+        let mut samples = Vec::with_capacity(phrase.len());
+        if let Some(prefix) = request.prefix.as_deref() {
+            if let Some(prefix_samples) = self.cache.peek(&normalize_text(prefix)) {
+                samples.extend_from_slice(&prefix_samples);
+                let gap = (self.sample_rate as f32 * VOICE_SEGMENT_GAP_SECONDS) as usize;
+                samples.resize(samples.len() + gap, 0.0);
+            }
+        }
+        samples.extend_from_slice(&phrase);
+        Some(VoiceClip {
+            samples,
+            text: request.spoken_text(),
+            priority: request.priority,
+        })
+    }
+
+    /// ¿Están en caché todos los segmentos del pedido (frase y prefijo)?
+    fn is_fully_cached(&self, request: &VoiceRequest) -> bool {
+        let phrase = normalize_text(&request.text);
+        if phrase.is_empty() || !self.cache.contains(&phrase) {
+            return false;
+        }
+        match request.prefix.as_deref() {
+            Some(prefix) => {
+                let prefix = normalize_text(prefix);
+                prefix.is_empty() || self.cache.contains(&prefix)
+            }
+            None => true,
+        }
+    }
+
+    /// Segmentos de un pedido que todavía no están en la caché.
+    ///
+    /// El orden importa: primero la frase (obligatoria) y después el prefijo
+    /// (opcional), así un fallo de la frase no gasta tiempo en el prefijo.
+    fn missing_segments(&self, request: &VoiceRequest) -> Vec<VoiceSegment> {
+        let mut segments = Vec::new();
+        let phrase = normalize_text(&request.text);
+        if !phrase.is_empty() && !self.cache.contains(&phrase) {
+            segments.push((phrase, request.text.clone()));
+        }
+        if let Some(prefix) = request.prefix.as_deref() {
+            let key = normalize_text(prefix);
+            if !key.is_empty() && !self.cache.contains(&key) {
+                segments.push((key, prefix.to_string()));
+            }
+        }
+        segments
     }
 
     fn synthesize_request(&mut self, request: &VoiceRequest) -> Option<VoiceClip> {
@@ -801,6 +1384,7 @@ impl std::fmt::Debug for VoiceEngine {
             .field("provider", &self.provider.name())
             .field("pending", &self.queue.len())
             .field("cached", &self.cache.len())
+            .field("async", &self.worker.is_some())
             .finish()
     }
 }
@@ -834,8 +1418,21 @@ impl PiperTts {
 
     /// Busca binario y modelo en el entorno y en las rutas convencionales.
     pub fn detect() -> Option<Self> {
-        let bin = detect_piper_binary()?;
-        let model = detect_piper_model()?;
+        Self::detect_with(&piper_dirs())
+    }
+
+    /// Detección sobre directorios ya resueltos (sin volver a mirar el entorno).
+    fn detect_with(dirs: &[PathBuf]) -> Option<Self> {
+        let bin = detect_piper_binary(dirs)?;
+        let model = detect_piper_model(dirs)?;
+        Some(Self::new(bin, model))
+    }
+
+    /// Detección pura sobre directorios dados (tests: sin entorno ni PATH).
+    #[cfg(test)]
+    fn detect_in(dirs: &[PathBuf]) -> Option<Self> {
+        let bin = piper_binary_in(dirs)?;
+        let model = piper_model_in(dirs)?;
         Some(Self::new(bin, model))
     }
 
@@ -1049,8 +1646,149 @@ fn synthesize_with_sapi(
     ))
 }
 
+/// Subdirectorios de una raíz del proyecto donde puede vivir la instalación TTS.
+///
+/// `tools/tts` es el layout del repo (binario en `piper/`, voces en `models/`);
+/// `assets/tts`, `tts` y `tools/piper` son ubicaciones alternativas que ya
+/// existían o que sirven para empaquetar el juego. El orden es la prioridad.
+const PIPER_SUBDIRS: &[&str] = &["tools/tts", "assets/tts", "tts", "tools/piper"];
+
+/// Nombres del binario de Piper, en orden de preferencia.
+#[cfg(windows)]
+const PIPER_BINARY_NAMES: &[&str] = &["piper.exe", "piper"];
+#[cfg(not(windows))]
+const PIPER_BINARY_NAMES: &[&str] = &["piper", "piper.exe"];
+
+/// Agrega un directorio si no estaba (la búsqueda queda determinista).
+fn push_unique(dirs: &mut Vec<PathBuf>, dir: PathBuf) {
+    if !dirs.iter().any(|known| known == &dir) {
+        dirs.push(dir);
+    }
+}
+
+/// Une una raíz con un subdirectorio escrito como `a/b` usando los separadores
+/// nativos de la plataforma.
+fn join_subdir(root: &Path, subdir: &str) -> PathBuf {
+    subdir
+        .split('/')
+        .fold(root.to_path_buf(), |path, part| path.join(part))
+}
+
+/// Suma `start` y todos sus ancestros (el más cercano primero).
+fn push_ancestors(roots: &mut Vec<PathBuf>, start: &Path) {
+    for ancestor in start.ancestors() {
+        if ancestor.as_os_str().is_empty() {
+            continue;
+        }
+        push_unique(roots, ancestor.to_path_buf());
+    }
+}
+
+/// Raíces donde buscar: el ejecutable y el directorio actual con sus ancestros.
+///
+/// El ejecutable cubre el juego instalado (o `target\debug`); el directorio
+/// actual cubre `cargo run` desde cualquier carpeta del repo.
+fn project_roots() -> Vec<PathBuf> {
+    let mut roots = Vec::new();
+    if let Ok(executable) = std::env::current_exe() {
+        if let Some(dir) = executable.parent() {
+            push_ancestors(&mut roots, dir);
+        }
+    }
+    if let Ok(cwd) = std::env::current_dir() {
+        push_ancestors(&mut roots, &cwd);
+    }
+    roots
+}
+
+/// Expande raíces del proyecto a directorios TTS, en orden de prioridad.
+fn piper_search_dirs(roots: impl IntoIterator<Item = PathBuf>) -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    for root in roots {
+        for subdir in PIPER_SUBDIRS {
+            push_unique(&mut dirs, join_subdir(&root, subdir));
+        }
+        // Instalación suelta al lado del ejecutable (o del directorio actual).
+        push_unique(&mut dirs, root);
+    }
+    dirs
+}
+
+/// Directorios TTS: instalación del usuario primero y después el proyecto.
+///
+/// Separado del entorno para poder probar la prioridad con rutas fijas.
+fn tts_dirs(local_app_data: Option<&Path>, roots: Vec<PathBuf>) -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    if let Some(local) = local_app_data {
+        push_unique(&mut dirs, local.join("rustball").join("tts"));
+    }
+    for dir in piper_search_dirs(roots) {
+        push_unique(&mut dirs, dir);
+    }
+    dirs
+}
+
+/// Directorios donde se buscan binario y modelos en esta máquina.
+fn piper_dirs() -> Vec<PathBuf> {
+    let local = std::env::var_os("LOCALAPPDATA").map(PathBuf::from);
+    tts_dirs(local.as_deref(), project_roots())
+}
+
+/// Primer binario de Piper que exista en los directorios dados.
+fn piper_binary_in(dirs: &[PathBuf]) -> Option<PathBuf> {
+    for dir in dirs {
+        // El binario puede estar suelto en el directorio TTS o en `piper/`
+        // (layout del repo: `tools/tts/piper/piper.exe`).
+        for bin_dir in [dir.clone(), dir.join("piper")] {
+            for name in PIPER_BINARY_NAMES {
+                let candidate = bin_dir.join(name);
+                if candidate.is_file() {
+                    return Some(candidate);
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Modelos `.onnx` que haya en un directorio (sin entrar en subdirectorios).
+fn onnx_models_in(dir: &Path) -> Vec<PathBuf> {
+    let entries = match std::fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(_) => return Vec::new(),
+    };
+    entries
+        .filter_map(|entry| entry.ok())
+        .map(|entry| entry.path())
+        .filter(|path| {
+            path.extension()
+                .is_some_and(|extension| extension.eq_ignore_ascii_case("onnx"))
+        })
+        .collect()
+}
+
+/// Primer modelo de Piper que exista en los directorios dados.
+///
+/// Mira `models/` (layout instalado) y también el propio directorio (modelo
+/// suelto al lado del binario).
+fn piper_model_in(dirs: &[PathBuf]) -> Option<PathBuf> {
+    for dir in dirs {
+        if let Some(model) = pick_model(onnx_models_in(&dir.join("models"))) {
+            return Some(model);
+        }
+        // Modelo suelto al lado del binario (sólo si el binario está ahí): así
+        // no se cuela un `.onnx` ajeno de un directorio ancestro cualquiera.
+        if piper_binary_in(std::slice::from_ref(dir)).is_some() {
+            if let Some(model) = pick_model(onnx_models_in(dir)) {
+                return Some(model);
+            }
+        }
+    }
+    None
+}
+
 /// Busca el binario de Piper: entorno, PATH y rutas convencionales.
-fn detect_piper_binary() -> Option<PathBuf> {
+fn detect_piper_binary(dirs: &[PathBuf]) -> Option<PathBuf> {
     if let Some(value) = std::env::var_os(PiperTts::BIN_ENV) {
         let path = PathBuf::from(value);
         if path.is_file() {
@@ -1063,55 +1801,18 @@ fn detect_piper_binary() -> Option<PathBuf> {
     if let Some(found) = find_in_path("piper") {
         return Some(found);
     }
-    for dir in piper_dirs() {
-        for name in ["piper.exe", "piper"] {
-            let candidate = dir.join(name);
-            if candidate.is_file() {
-                return Some(candidate);
-            }
-        }
-    }
-    None
+    piper_binary_in(dirs)
 }
 
 /// Busca el modelo de Piper: entorno y directorios convencionales.
-fn detect_piper_model() -> Option<PathBuf> {
+fn detect_piper_model(dirs: &[PathBuf]) -> Option<PathBuf> {
     if let Some(value) = std::env::var_os(PiperTts::MODEL_ENV) {
         let path = PathBuf::from(value);
         if path.is_file() {
             return Some(path);
         }
     }
-    for dir in piper_dirs() {
-        let models_dir = dir.join("models");
-        let entries = match std::fs::read_dir(&models_dir) {
-            Ok(entries) => entries,
-            Err(_) => continue,
-        };
-        let models: Vec<PathBuf> = entries
-            .filter_map(|entry| entry.ok())
-            .map(|entry| entry.path())
-            .filter(|path| {
-                path.extension()
-                    .is_some_and(|extension| extension.eq_ignore_ascii_case("onnx"))
-            })
-            .collect();
-        if let Some(model) = pick_model(models) {
-            return Some(model);
-        }
-    }
-    None
-}
-
-/// Directorios donde se buscan binario y modelos.
-fn piper_dirs() -> Vec<PathBuf> {
-    let mut dirs = Vec::new();
-    if let Some(local) = std::env::var_os("LOCALAPPDATA") {
-        dirs.push(Path::new(&local).join("rustball").join("tts"));
-    }
-    dirs.push(PathBuf::from("assets").join("tts"));
-    dirs.push(PathBuf::from("tools").join("piper"));
-    dirs
+    piper_model_in(dirs)
 }
 
 /// Elige el modelo a usar entre los encontrados.
@@ -1189,8 +1890,7 @@ fn find_in_path(program: &str) -> Option<PathBuf> {
 
 #[cfg(test)]
 mod tests {
-    use std::cell::RefCell;
-    use std::rc::Rc;
+    use std::sync::Mutex;
 
     use super::*;
     use crate::narrative::NarrativeCategory;
@@ -1198,13 +1898,13 @@ mod tests {
 
     /// Proveedor falso: registra los textos pedidos y falla los indicados.
     struct FakeTts {
-        log: Rc<RefCell<Vec<String>>>,
+        log: Arc<Mutex<Vec<String>>>,
         fail: Vec<String>,
         samples: Vec<f32>,
     }
 
     impl FakeTts {
-        fn new(log: Rc<RefCell<Vec<String>>>, samples: Vec<f32>) -> Self {
+        fn new(log: Arc<Mutex<Vec<String>>>, samples: Vec<f32>) -> Self {
             Self {
                 log,
                 fail: Vec::new(),
@@ -1224,7 +1924,7 @@ mod tests {
         }
 
         fn synthesize(&mut self, text: &str, _sample_rate: u32) -> Option<Vec<f32>> {
-            self.log.borrow_mut().push(text.to_string());
+            self.log.lock().expect("log").push(text.to_string());
             if self.fail.iter().any(|failed| failed == text) {
                 return None;
             }
@@ -1242,8 +1942,8 @@ mod tests {
         }
     }
 
-    fn engine_with_fake(samples: Vec<f32>) -> (VoiceEngine, Rc<RefCell<Vec<String>>>) {
-        let log = Rc::new(RefCell::new(Vec::new()));
+    fn engine_with_fake(samples: Vec<f32>) -> (VoiceEngine, Arc<Mutex<Vec<String>>>) {
+        let log = Arc::new(Mutex::new(Vec::new()));
         let fake = FakeTts::new(log.clone(), samples);
         (
             VoiceEngine::with_provider(VoiceBackend::Piper, Box::new(fake), 44_100),
@@ -1443,7 +2143,7 @@ mod tests {
         assert_eq!(third.text, "Boca del Sur buen pase");
 
         // "buen pase" se sintetizó una sola vez; cada prefijo, una vez.
-        let log = log.borrow();
+        let log = log.lock().expect("log");
         assert_eq!(log.iter().filter(|text| *text == "buen pase").count(), 1);
         assert_eq!(log.iter().filter(|text| *text == "Río Plate").count(), 1);
         assert_eq!(log.iter().filter(|text| *text == "Boca del Sur").count(), 1);
@@ -1454,7 +2154,7 @@ mod tests {
 
     #[test]
     fn failed_synthesis_is_counted_and_the_queue_drains() {
-        let log = Rc::new(RefCell::new(Vec::new()));
+        let log = Arc::new(Mutex::new(Vec::new()));
         let fake = FakeTts::new(log.clone(), vec![0.25; 4]).failing(["frase rota"]);
         let mut engine = VoiceEngine::with_provider(VoiceBackend::Piper, Box::new(fake), 44_100);
         assert!(engine.enqueue_text("frase rota", 100));
@@ -1472,7 +2172,7 @@ mod tests {
 
     #[test]
     fn repeated_failures_degrade_to_text() {
-        let log = Rc::new(RefCell::new(Vec::new()));
+        let log = Arc::new(Mutex::new(Vec::new()));
         let fake = FakeTts::new(log, vec![0.1; 4]).failing(["a", "b"]);
         let mut engine = VoiceEngine::with_provider(VoiceBackend::Piper, Box::new(fake), 44_100);
         assert!(engine.enqueue_text("a", 100));
@@ -1555,5 +2255,386 @@ mod tests {
         assert!(!SAPI_SCRIPT.contains("rustball_tts_"));
         assert!(SAPI_SCRIPT.contains("RUSTBALL_TTS_WAV"));
         assert!(SAPI_SCRIPT.contains("TwoLetterISOLanguageName -eq 'es'"));
+    }
+
+    /// Directorio temporal único por test, borrado al salir.
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(tag: &str) -> Self {
+            static COUNTER: AtomicU64 = AtomicU64::new(0);
+            let id = COUNTER.fetch_add(1, Ordering::Relaxed);
+            let path = std::env::temp_dir().join(format!(
+                "rb_audio_{}_{}_{}",
+                std::process::id(),
+                tag,
+                id
+            ));
+            std::fs::create_dir_all(&path).expect("directorio temporal");
+            Self(path)
+        }
+
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// Instalación TTS mínima con el layout del repo dentro de `root`.
+    fn install_tts(root: &Path, model: &str) -> (PathBuf, PathBuf) {
+        let bin_dir = root.join("tools").join("tts").join("piper");
+        let model_dir = root.join("tools").join("tts").join("models");
+        std::fs::create_dir_all(&bin_dir).expect("directorio del binario");
+        std::fs::create_dir_all(&model_dir).expect("directorio de modelos");
+        let bin = bin_dir.join(PIPER_BINARY_NAMES[0]);
+        let model = model_dir.join(model);
+        std::fs::write(&bin, b"").expect("binario falso");
+        std::fs::write(&model, b"").expect("modelo falso");
+        (bin, model)
+    }
+
+    #[test]
+    fn tts_dirs_prioritize_user_install_then_project_layout() {
+        let local = PathBuf::from("local-app-data");
+        let root = PathBuf::from("game-root");
+        let dirs = tts_dirs(Some(&local), vec![root.clone()]);
+        assert_eq!(dirs[0], local.join("rustball").join("tts"));
+        assert_eq!(dirs[1], root.join("tools").join("tts"));
+        assert!(dirs.contains(&root.join("assets").join("tts")));
+        assert!(dirs.contains(&root.join("tools").join("piper")));
+        assert_eq!(dirs.len(), 1 + PIPER_SUBDIRS.len() + 1);
+        // Sin instalación del usuario la primera es la del proyecto.
+        let dirs = tts_dirs(None, vec![root.clone()]);
+        assert_eq!(dirs[0], root.join("tools").join("tts"));
+    }
+
+    #[test]
+    fn search_dirs_are_deterministic_and_deduplicated() {
+        let root = PathBuf::from("game-root");
+        let dirs = piper_search_dirs([root.clone(), root.clone()]);
+        assert_eq!(dirs, piper_search_dirs([root.clone()]));
+        let mut unique = dirs.clone();
+        unique.sort();
+        unique.dedup();
+        assert_eq!(unique.len(), dirs.len(), "hay directorios repetidos");
+        assert_eq!(dirs.len(), PIPER_SUBDIRS.len() + 1);
+    }
+
+    #[test]
+    fn piper_is_detected_in_the_project_layout() {
+        let root = TempDir::new("project");
+        let (bin, model) = install_tts(root.path(), "es_AR-daniela-high.onnx");
+        let dirs = piper_search_dirs([root.path().to_path_buf()]);
+        assert_eq!(piper_binary_in(&dirs), Some(bin.clone()));
+        assert_eq!(piper_model_in(&dirs), Some(model.clone()));
+        let detected = PiperTts::detect_in(&dirs).expect("instalación completa");
+        assert_eq!(detected.bin(), bin.as_path());
+        assert_eq!(detected.model(), model.as_path());
+        // Sin `.onnx.json` cae en la frecuencia por defecto.
+        assert_eq!(detected.model_sample_rate(), PIPER_DEFAULT_SAMPLE_RATE);
+    }
+
+    #[test]
+    fn detection_prefers_the_first_root_over_later_ones() {
+        let first = TempDir::new("first");
+        let second = TempDir::new("second");
+        let (first_bin, first_model) = install_tts(first.path(), "es_ES-davefx-medium.onnx");
+        let (second_bin, _) = install_tts(second.path(), "es_AR-daniela-high.onnx");
+        let dirs = piper_search_dirs([first.path().to_path_buf(), second.path().to_path_buf()]);
+        assert_eq!(piper_binary_in(&dirs), Some(first_bin));
+        // La raíz manda sobre la preferencia de voz: es_ES de la primera gana
+        // al es_AR de la segunda.
+        assert_eq!(piper_model_in(&dirs), Some(first_model));
+        assert_ne!(piper_binary_in(&dirs), Some(second_bin));
+    }
+
+    #[test]
+    fn model_detection_prefers_spanish_within_a_directory() {
+        let root = TempDir::new("models");
+        let (_, _) = install_tts(root.path(), "es_MX-ald-medium.onnx");
+        let models_dir = root.path().join("tools").join("tts").join("models");
+        std::fs::write(models_dir.join("en_US-amy-medium.onnx"), b"").expect("voz inglesa");
+        std::fs::write(models_dir.join("es_ES-davefx-medium.onnx"), b"").expect("voz española");
+        let dirs = piper_search_dirs([root.path().to_path_buf()]);
+        assert_eq!(
+            piper_model_in(&dirs),
+            Some(models_dir.join("es_ES-davefx-medium.onnx"))
+        );
+    }
+
+    #[test]
+    fn detection_without_install_falls_back_to_none() {
+        let root = TempDir::new("empty");
+        let dirs = piper_search_dirs([root.path().to_path_buf()]);
+        assert_eq!(piper_binary_in(&dirs), None);
+        assert_eq!(piper_model_in(&dirs), None);
+        assert!(PiperTts::detect_in(&dirs).is_none());
+    }
+
+    #[test]
+    fn notice_explains_the_chosen_backend() {
+        let text = voice_notice(TtsPreference::Auto, VoiceBackend::TextOnly, None)
+            .expect("el fallback avisa");
+        assert!(text.contains("texto"), "{text}");
+        let piper = PiperTts::new("piper.exe", "es_AR-daniela-high.onnx");
+        let notice = voice_notice(TtsPreference::Auto, VoiceBackend::Piper, Some(&piper))
+            .expect("Piper avisa");
+        assert!(notice.contains("Piper"), "{notice}");
+        assert!(notice.contains("es_AR-daniela-high.onnx"), "{notice}");
+        let off =
+            voice_notice(TtsPreference::Off, VoiceBackend::TextOnly, None).expect("apagada avisa");
+        assert!(off.contains("apagada"), "{off}");
+        // Un motor propio (tests) no trae aviso: no hubo detección.
+        let (engine, _log) = engine_with_fake(vec![0.1; 4]);
+        assert_eq!(engine.notice(), None);
+    }
+
+    #[test]
+    fn engine_speaks_the_most_important_request_first() {
+        let (mut engine, _log) = engine_with_fake(vec![0.5; 10]);
+        assert!(engine.enqueue_text("contexto", 30));
+        assert!(engine.enqueue_text("gol", 110));
+        assert_eq!(
+            engine.next_clip().map(|clip| clip.text),
+            Some("gol".to_string())
+        );
+        assert_eq!(
+            engine.next_clip().map(|clip| clip.text),
+            Some("contexto".to_string())
+        );
+        assert!(engine.next_clip().is_none());
+    }
+
+    /// Proveedor falso que avisa cuando empieza a sintetizar y espera permiso.
+    ///
+    /// Si el motor que lo llama se bloquea esperándolo, el `recv_timeout`
+    /// vence: el test falla por la aserción en vez de colgarse para siempre.
+    struct GatedTts {
+        log: Arc<Mutex<Vec<String>>>,
+        entered: mpsc::Sender<String>,
+        release: mpsc::Receiver<()>,
+        /// Texto que se bloquea (los demás salen enseguida).
+        gate: String,
+        samples: Vec<f32>,
+    }
+
+    impl TtsProvider for GatedTts {
+        fn name(&self) -> &'static str {
+            "gated"
+        }
+
+        fn synthesize(&mut self, text: &str, _sample_rate: u32) -> Option<Vec<f32>> {
+            self.log.lock().expect("log").push(text.to_string());
+            if text == self.gate {
+                self.entered.send(text.to_string()).ok();
+                let _ = self.release.recv_timeout(Duration::from_secs(5));
+            }
+            Some(self.samples.clone())
+        }
+    }
+
+    /// Motor asíncrono + aviso de entrada + permiso de salida + log del fake.
+    type GatedEngine = (
+        VoiceEngine,
+        mpsc::Receiver<String>,
+        mpsc::Sender<()>,
+        Arc<Mutex<Vec<String>>>,
+    );
+
+    /// Motor asíncrono con una frase `gate` que queda bloqueada hasta liberarla.
+    fn engine_with_gated(gate: &str) -> GatedEngine {
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let tts = GatedTts {
+            log: log.clone(),
+            entered: entered_tx,
+            release: release_rx,
+            gate: gate.to_string(),
+            samples: vec![0.5; 16],
+        };
+        let engine =
+            VoiceEngine::with_provider(VoiceBackend::Piper, Box::new(tts), 44_100);
+        (engine, entered_rx, release_tx, log)
+    }
+
+    #[test]
+    fn async_synthesis_does_not_block_the_game_thread() {
+        let (mut engine, entered, release, _log) = engine_with_gated("frase lenta");
+        assert!(engine.start_async());
+        assert!(engine.is_async());
+        assert!(engine.enqueue_text("frase lenta", 100));
+        // El pedido viaja al worker cuando el motor hace poll (no bloquea).
+        engine.poll();
+        // El worker está adentro de la síntesis, bloqueado.
+        entered
+            .recv_timeout(Duration::from_secs(5))
+            .expect("el worker no arrancó");
+
+        // El hilo del juego puede seguir: nada de esto espera al worker.
+        engine.poll();
+        assert!(engine.next_clip().is_none(), "todavía no hay clip");
+        assert_eq!(engine.ready(), 0);
+        assert_eq!(engine.pending(), 1, "el pedido sigue en vuelo");
+
+        // Recién al liberar el worker aparece el clip.
+        release.send(()).expect("liberar el worker");
+        let clip = engine
+            .wait_for_clip(Duration::from_secs(5))
+            .expect("el clip llegó");
+        assert_eq!(clip.text, "frase lenta");
+        assert_eq!(engine.played(), 1);
+        engine.shutdown();
+    }
+
+    #[test]
+    fn async_worker_delivers_clips_in_priority_order() {
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let fake = FakeTts::new(log.clone(), vec![0.5; 8]);
+        let mut engine =
+            VoiceEngine::with_provider(VoiceBackend::Piper, Box::new(fake), 44_100);
+        assert!(engine.start_async());
+        assert!(engine.enqueue_text("contexto", 30));
+        assert!(engine.enqueue_text("gol", 110));
+        assert!(engine.enqueue_text("remate", 100));
+
+        let mut texts = Vec::new();
+        while texts.len() < 3 {
+            let clip = engine
+                .wait_for_clip(Duration::from_secs(5))
+                .expect("clip del worker");
+            texts.push(clip.text);
+        }
+        assert_eq!(texts, ["gol", "remate", "contexto"]);
+        assert_eq!(engine.played(), 3);
+        assert_eq!(engine.pending(), 0);
+        assert_eq!(engine.submitted(), 3);
+        engine.shutdown();
+    }
+
+    #[test]
+    fn async_cancel_discards_pending_and_in_flight() {
+        let (mut engine, entered, release, _log) = engine_with_gated("vieja");
+        assert!(engine.start_async());
+        assert!(engine.enqueue_text("vieja", 100));
+        engine.poll();
+        entered
+            .recv_timeout(Duration::from_secs(5))
+            .expect("el worker no arrancó");
+        assert!(engine.enqueue_text("otra vieja", 90));
+
+        // Cambia el partido: se descarta lo pendiente y lo que está en vuelo.
+        engine.cancel_pending();
+        assert_eq!(engine.pending(), 0);
+        release.send(()).expect("liberar el worker");
+
+        // Lo nuevo se sintetiza sin esperar al resultado viejo.
+        assert!(engine.enqueue_text("nueva", 100));
+        let clip = engine
+            .wait_for_clip(Duration::from_secs(5))
+            .expect("clip nuevo");
+        assert_eq!(clip.text, "nueva");
+        assert!(engine.discarded() >= 1, "el resultado viejo se descartó");
+        engine.shutdown();
+    }
+
+    /// Proveedor falso que marca cuándo se lo libera (fin del worker).
+    struct DropFlagTts {
+        dropped: Arc<AtomicBool>,
+    }
+
+    impl TtsProvider for DropFlagTts {
+        fn name(&self) -> &'static str {
+            "drop-flag"
+        }
+
+        fn synthesize(&mut self, _text: &str, _sample_rate: u32) -> Option<Vec<f32>> {
+            Some(vec![0.25; 8])
+        }
+    }
+
+    impl Drop for DropFlagTts {
+        fn drop(&mut self) {
+            self.dropped.store(true, Ordering::SeqCst);
+        }
+    }
+
+    #[test]
+    fn async_shutdown_joins_the_worker_and_frees_the_model() {
+        let dropped = Arc::new(AtomicBool::new(false));
+        let mut engine = VoiceEngine::with_provider(
+            VoiceBackend::Piper,
+            Box::new(DropFlagTts {
+                dropped: dropped.clone(),
+            }),
+            44_100,
+        );
+        assert!(engine.start_async());
+        assert!(engine.enqueue_text("hola", 100));
+        let clip = engine
+            .wait_for_clip(Duration::from_secs(5))
+            .expect("clip");
+        assert_eq!(clip.text, "hola");
+
+        engine.shutdown();
+        assert!(!engine.is_async());
+        assert!(
+            dropped.load(Ordering::SeqCst),
+            "el worker no liberó el proveedor al apagarse"
+        );
+        assert_eq!(engine.backend(), VoiceBackend::TextOnly);
+        assert!(engine.next_clip().is_none());
+    }
+
+    #[test]
+    fn async_worker_reuses_the_cache_and_the_prefix() {
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let fake = FakeTts::new(log.clone(), vec![0.5; 10]);
+        let mut engine =
+            VoiceEngine::with_provider(VoiceBackend::Piper, Box::new(fake), 44_100);
+        assert!(engine.start_async());
+
+        engine.set_prefix("Río Plate");
+        assert!(engine.enqueue_text("buen pase", 100));
+        let first = engine
+            .wait_for_clip(Duration::from_secs(5))
+            .expect("clip con prefijo");
+        assert_eq!(first.text, "Río Plate buen pase");
+        let gap = (44_100.0 * VOICE_SEGMENT_GAP_SECONDS) as usize;
+        assert_eq!(first.samples.len(), 10 + gap + 10);
+
+        // La misma frase con otro prefijo reusa el PCM de la frase.
+        engine.set_prefix("Boca del Sur");
+        assert!(engine.enqueue_text("buen pase", 100));
+        let second = engine
+            .wait_for_clip(Duration::from_secs(5))
+            .expect("clip con otro prefijo");
+        assert_eq!(second.text, "Boca del Sur buen pase");
+        let log = log.lock().expect("log");
+        assert_eq!(log.iter().filter(|text| *text == "buen pase").count(), 1);
+        assert_eq!(log.iter().filter(|text| *text == "Río Plate").count(), 1);
+        assert_eq!(log.iter().filter(|text| *text == "Boca del Sur").count(), 1);
+        drop(log);
+        engine.shutdown();
+    }
+
+    #[test]
+    fn async_failures_degrade_to_text() {
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let fake = FakeTts::new(log, vec![0.1; 4]).failing(["a", "b"]);
+        let mut engine =
+            VoiceEngine::with_provider(VoiceBackend::Piper, Box::new(fake), 44_100);
+        assert!(engine.start_async());
+        assert!(engine.enqueue_text("a", 100));
+        assert!(engine.enqueue_text("b", 100));
+        assert!(engine.wait_for_clip(Duration::from_secs(5)).is_none());
+        assert_eq!(engine.failed(), VOICE_MAX_FAILURES as u64);
+        assert_eq!(engine.backend(), VoiceBackend::TextOnly);
+        assert!(!engine.is_async());
     }
 }

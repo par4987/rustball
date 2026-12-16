@@ -14,7 +14,8 @@
 //!   líneas de texto con timestamp (la app las muestra en el HUD).
 //! - [`VoiceEngine`], [`VoiceBackend`], [`VoiceCache`] y [`VoiceQueue`]: voz
 //!   sintetizada del relato (Piper TTS neuronal local, SAPI de Windows o
-//!   texto) con caché por frase, cola por prioridad y prefijo dinámico.
+//!   texto) con caché por frase, cola por prioridad, prefijo dinámico y
+//!   síntesis asíncrona en un hilo aparte para no congelar el juego.
 //! - [`NarrativeContext`] y [`NarrativeEngine`]: relato inteligente que comenta
 //!   el contexto del partido (posesión, pases, dureza, ritmo, momentum, torneo)
 //!   además de los hechos puntuales.
@@ -67,7 +68,7 @@ pub use voice::{
     pick_model, PiperTts, SilentTts, TtsPreference, TtsProvider, VoiceBackend, VoiceCache,
     VoiceClip, VoiceEngine, VoiceQueue, VoiceRequest, PIPER_DEFAULT_SAMPLE_RATE,
     VOICE_CACHE_CAPACITY, VOICE_MAX_FAILURES, VOICE_PRIORITY_NORMAL, VOICE_QUEUE_CAPACITY,
-    VOICE_SEGMENT_GAP_SECONDS,
+    VOICE_READY_CAPACITY, VOICE_SEGMENT_GAP_SECONDS,
 };
 pub use wav::{decode_wav, encode_wav, pcm16le_to_f32, resample_linear, DecodedWav};
 
@@ -802,7 +803,13 @@ impl AudioEngine {
 
     /// Pasa el próximo clip de voz al mezclador si terminó el anterior.
     fn pump_voice(&mut self) {
-        if !self.voice.is_enabled() || self.mixer.speech_pending() {
+        if !self.voice.is_enabled() {
+            return;
+        }
+        // En asíncrono esto recoge lo sintetizado y encola el próximo pedido
+        // sin bloquear; en sincrónico no hace nada.
+        self.voice.poll();
+        if self.mixer.speech_pending() {
             return;
         }
         if let Some(clip) = self.voice.next_clip() {
@@ -1364,7 +1371,7 @@ mod tests {
 
     /// Proveedor TTS de prueba: registra el texto y devuelve un clip corto.
     struct TestTts {
-        log: std::rc::Rc<std::cell::RefCell<Vec<String>>>,
+        log: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
     }
 
     impl TtsProvider for TestTts {
@@ -1373,13 +1380,13 @@ mod tests {
         }
 
         fn synthesize(&mut self, text: &str, _sample_rate: u32) -> Option<Vec<f32>> {
-            self.log.borrow_mut().push(text.to_string());
+            self.log.lock().expect("log").push(text.to_string());
             Some(vec![0.5; 64])
         }
     }
 
-    fn engine_with_test_tts() -> (AudioEngine, std::rc::Rc<std::cell::RefCell<Vec<String>>>) {
-        let log = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    fn engine_with_test_tts() -> (AudioEngine, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+        let log = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         let mut engine = AudioEngine::silent();
         engine
             .voice_mut()
@@ -1400,11 +1407,62 @@ mod tests {
         assert_eq!(engine.voice().pending(), 1);
         engine.update();
         assert_eq!(engine.voice().played(), 1);
-        assert_eq!(log.borrow().as_slice(), std::slice::from_ref(&line.text));
+        assert_eq!(
+            log.lock().expect("log").as_slice(),
+            std::slice::from_ref(&line.text)
+        );
         for _ in 0..256 {
             engine.update();
         }
         assert!(!engine.is_active());
+    }
+
+    /// Proveedor TTS de prueba con un clip largo: dura varios bloques.
+    struct LongTts;
+
+    impl TtsProvider for LongTts {
+        fn name(&self) -> &'static str {
+            "long"
+        }
+
+        fn synthesize(&mut self, _text: &str, _sample_rate: u32) -> Option<Vec<f32>> {
+            Some(vec![0.5; 8_192])
+        }
+    }
+
+    #[test]
+    fn engine_pumps_voice_into_the_mixer_output() {
+        let mut engine = AudioEngine::silent();
+        engine
+            .voice_mut()
+            .set_provider(VoiceBackend::Piper, Box::new(LongTts));
+        assert!(engine.speak_text("¡Gol!"));
+        engine.update();
+        assert_eq!(engine.voice().played(), 1);
+        assert!(
+            engine.mixer.speech_pending(),
+            "la voz no llegó al mezclador"
+        );
+
+        let energy = |block: &[i16]| {
+            block
+                .iter()
+                .map(|sample| (*sample as i64).abs())
+                .sum::<i64>()
+        };
+        let mut audible = vec![0i16; backend::BLOCK_FRAMES];
+        engine.mixer.mix_into(&mut audible);
+        assert!(energy(&audible) > 0, "la voz no se mezcló en la salida");
+
+        // Mute del bus de voz: sin otros sonidos, la salida queda muda.
+        engine.set_bus_muted(AudioBus::Voice, true);
+        let mut muted = vec![0i16; backend::BLOCK_FRAMES];
+        engine.mixer.mix_into(&mut muted);
+        assert_eq!(
+            energy(&muted),
+            0,
+            "el mute del bus de voz no silenció el relato"
+        );
     }
 
     #[test]
@@ -1450,7 +1508,7 @@ mod tests {
         }
         assert_eq!(engine.voice().played(), 2);
         // La frase se sintetizó una sola vez; el prefijo, una.
-        let log = log.borrow();
+        let log = log.lock().expect("log");
         assert_eq!(log.iter().filter(|text| *text == "buen pase").count(), 1);
         assert_eq!(log.iter().filter(|text| *text == "Río Plate").count(), 1);
         assert_eq!(log.len(), 2);
@@ -1464,5 +1522,28 @@ mod tests {
         assert_eq!(engine.bus_volume(AudioBus::Voice), 0.4);
         engine.set_bus_muted(AudioBus::Voice, true);
         assert!(engine.bus_muted(AudioBus::Voice));
+    }
+
+    #[test]
+    fn engine_async_voice_reaches_the_mixer_without_blocking() {
+        let mut engine = AudioEngine::silent();
+        engine
+            .voice_mut()
+            .set_provider(VoiceBackend::Piper, Box::new(LongTts));
+        assert!(engine.voice_mut().start_async());
+        assert!(engine.speak_text("¡Gol!"));
+
+        // `update` bombea el worker sin bloquear; el clip llega al mezclador.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !engine.mixer.speech_pending() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "la voz del worker no llegó al mezclador"
+            );
+            engine.update();
+            std::thread::yield_now();
+        }
+        assert_eq!(engine.voice().played(), 1);
+        engine.voice_mut().shutdown();
     }
 }
