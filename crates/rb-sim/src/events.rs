@@ -12,6 +12,18 @@ pub enum MatchEventKind {
     },
     YellowCard { team: TeamId, player: PlayerId },
     RedCard { team: TeamId, player: PlayerId },
+    /// Detalle de la tarjeta mostrada justo antes: motivo y si fue la segunda
+    /// amarilla. Acompaña a `YellowCard`/`RedCard` sin reemplazarlos, para que
+    /// el HUD pueda explicar la sanción (y mostrar la secuencia en la doble
+    /// amarilla) sin cambiar los carteles que ya existían.
+    CardDetail {
+        team: TeamId,
+        player: PlayerId,
+        card: CardKind,
+        reason: CardReason,
+        /// La tarjeta nació de la segunda amarilla del mismo jugador.
+        second_yellow: bool,
+    },
     Substitution {
         team: TeamId,
         out: PlayerId,
@@ -57,6 +69,54 @@ pub enum MatchEventKind {
     DroppedBall { team: TeamId },
     /// Doble toque del ejecutor de un reinicio.
     DoubleTouch { team: TeamId },
+}
+
+/// Color de la tarjeta.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CardKind {
+    Yellow,
+    Red,
+}
+
+impl CardKind {
+    /// Nombre corto en español.
+    pub fn label(self) -> &'static str {
+        match self {
+            CardKind::Yellow => "amarilla",
+            CardKind::Red => "roja",
+        }
+    }
+}
+
+/// Motivo por el que se muestra una tarjeta (Ley 12).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CardReason {
+    /// Juego brusco grave: entrada temeraria o con fuerza excesiva.
+    SeriousFoulPlay,
+    /// Ocasión manifiesta de gol negada (DOGSO).
+    Dogso,
+    /// Segunda amarilla del mismo jugador en el partido.
+    SecondYellow,
+    /// Disidencia: protesta la decisión del árbitro.
+    Dissent,
+    /// Mano deliberada.
+    Handball,
+    /// Falta común (amarilla táctica o por reiteración).
+    Foul,
+}
+
+impl CardReason {
+    /// Texto corto para el cartel del HUD.
+    pub fn label(self) -> &'static str {
+        match self {
+            CardReason::SeriousFoulPlay => "juego brusco grave",
+            CardReason::Dogso => "ocasión manifiesta de gol",
+            CardReason::SecondYellow => "doble amarilla",
+            CardReason::Dissent => "disidencia",
+            CardReason::Handball => "mano",
+            CardReason::Foul => "falta",
+        }
+    }
 }
 
 /// Motivo por el que se anula un gol.

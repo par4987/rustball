@@ -7,14 +7,20 @@
 use rb_core::math::{FixedStep, Vec2};
 use rb_core::rng::Rng;
 use rb_core::weather::Weather;
-use rb_data::{CompetitionRules, Difficulty, PhysicsSettings, PlayerId, PositionLine, TeamId, World};
+use rb_data::{
+    CompetitionRules, Difficulty, PhysicsSettings, PlayerId, PositionLine, TeamColors, TeamId,
+    World,
+};
 
 use crate::ai::DifficultyParams;
 use crate::ball::{MatchBall, PlayerRef};
 use crate::coach::{AiCoach, CoachContext, CoachDecision, CoachPlayer, CoachSnapshot};
-use crate::events::{GoalDisallowedReason, MatchEvent, MatchEventKind};
+use crate::events::{
+    CardKind, CardReason, GoalDisallowedReason, MatchEvent, MatchEventKind,
+};
 use crate::geometry::{self, GoalSide};
-use crate::input::{PlayerInput, ShotKind};
+use crate::input::{KeeperAction, KeeperActionOption, PlayerInput, ShotKind};
+use crate::kits::{self, Rgb};
 use crate::player::{
     build_match_team, MatchPlayer, MatchTeam, BURST_SPEED_FACTOR, DIVE_SPEED_FACTOR,
     SPRINT_SPEED_FACTOR,
@@ -57,6 +63,9 @@ const KEEPER_HOLD_AI_SECONDS: f32 = 1.4;
 /// Ventana de decisión del humano que controla al arquero: tiene tiempo de
 /// elegir dirección y potencia antes de que el saque se ejecute solo.
 const KEEPER_HOLD_HUMAN_SECONDS: f32 = 6.0;
+/// Metros que se miran por delante de la carrera del arquero para decidir si
+/// conviene soltar el balón al piso antes de cruzar la línea del área.
+const KEEPER_RELEASE_LOOKAHEAD: f32 = 1.5;
 /// Espera del córner antes del centro: los jugadores entran al área.
 const CORNER_RESTART_SECONDS: f32 = 2.5;
 /// Distancia mínima del receptor de un saque de arco: un pase al pie demasiado
@@ -577,6 +586,24 @@ struct PendingCard {
     team: usize,
     player: usize,
     decision: CardDecision,
+    reason: CardReason,
+}
+
+/// Tarjeta mostrada en el partido, con su motivo, en orden cronológico.
+///
+/// Es la secuencia que el HUD puede leer para explicar una expulsión: en la
+/// doble amarilla aparecen las dos amarillas (la segunda marcada con
+/// `second_yellow`) y la roja que las cierra.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CardRecord {
+    /// Minuto de juego en que se mostró.
+    pub minute: f32,
+    pub team: TeamId,
+    pub player: PlayerId,
+    pub card: CardKind,
+    pub reason: CardReason,
+    /// La tarjeta nació de la segunda amarilla del mismo jugador.
+    pub second_yellow: bool,
 }
 
 /// Tipo de infracción reciente capaz de anular un gol.
@@ -687,6 +714,9 @@ pub struct MatchEngine {
     pub phase: MatchPhase,
     pub clock: MatchClock,
     pub events: Vec<MatchEvent>,
+    /// Tarjetas mostradas con su motivo, en orden: el HUD puede explicar una
+    /// expulsión (y su secuencia) sin reconstruirla desde los eventos.
+    card_log: Vec<CardRecord>,
     pub stats: MatchStats,
     pub time_scale: f32,
     pub finished: bool,
@@ -719,6 +749,12 @@ pub struct MatchEngine {
     set_piece_timer: f32,
     referee: Vec2,
     referee_facing: Vec2,
+    /// Colores de camiseta de cada equipo (0 = local, 1 = visitante) tal como
+    /// vienen de los datos: base para resolver el kit del árbitro. Privado
+    /// para que no se pueda cambiar sin recalcular `referee_kit`.
+    team_colors: [TeamColors; 2],
+    /// Camiseta del árbitro ya resuelta contra los cuatro kits en cancha.
+    referee_kit: Rgb,
     /// Confianza de cada equipo (-1..1): sube al convertir, baja al recibir.
     momentum: [f32; 2],
     /// Tiempo (s reales) que cada arquero lleva reteniendo la pelota en juego.
@@ -789,6 +825,19 @@ pub struct MatchEngine {
 impl MatchEngine {
     pub fn new(world: &World, config: MatchConfig) -> Self {
         let bench = config.rules.bench_size;
+        // Kits en cancha: local, visitante y los arqueros de ambos. Con ellos se
+        // elige la camiseta del árbitro más contrastante (ver `crate::kits`).
+        let team_colors = [
+            world
+                .team(config.home)
+                .map(|team| team.colors.clone())
+                .unwrap_or_default(),
+            world
+                .team(config.away)
+                .map(|team| team.colors.clone())
+                .unwrap_or_default(),
+        ];
+        let referee_kit = kits::referee_kit(&kits::on_pitch_kits(&team_colors));
         let mut teams = [
             build_match_team(world, config.home, 1.0, bench),
             build_match_team(world, config.away, -1.0, bench),
@@ -815,6 +864,7 @@ impl MatchEngine {
                 half: 1,
             },
             events: Vec::new(),
+            card_log: Vec::new(),
             stats: MatchStats::default(),
             time_scale: DEFAULT_TIME_SCALE,
             finished: false,
@@ -842,6 +892,8 @@ impl MatchEngine {
             set_piece_timer: 0.0,
             referee: geometry::CENTER + Vec2::new(0.0, 8.0),
             referee_facing: Vec2::X,
+            team_colors,
+            referee_kit,
             momentum: [0.0, 0.0],
             keeper_hold: [0.0; 2],
             free_kick_indirect: false,
@@ -907,6 +959,12 @@ impl MatchEngine {
 
     pub fn events(&self) -> &[MatchEvent] {
         &self.events
+    }
+
+    /// Tarjetas mostradas con su motivo, en orden cronológico: la secuencia
+    /// completa de una expulsión (amarilla, segunda amarilla, roja) queda acá.
+    pub fn card_log(&self) -> &[CardRecord] {
+        &self.card_log
     }
 
     pub fn stats(&self) -> &MatchStats {
@@ -4991,10 +5049,25 @@ impl MatchEngine {
             self.keeper_hold[owner.team] = 0.0;
             return;
         }
-        // Fuera de su área el arquero no puede usar las manos: es mano.
         let keeper_pos = self.teams[owner.team].players[owner.player].pos;
+        // Al humano que controla al arquero se le da una ventana real para
+        // elegir dirección y potencia: el saque no se ejecuta solo de inmediato.
+        let human_controlled = self
+            .humans
+            .iter()
+            .flatten()
+            .any(|h| h.team == owner.team && h.controlled == Some(owner.player));
+        // Fuera de su área el arquero no puede usar las manos: es mano.
         if !geometry::in_penalty_area(keeper_pos, self.defending_goal_side(owner.team)) {
             self.commit_handball(owner.team, owner.player);
+            return;
+        }
+        // IA: si la carrera lo va a sacar del área con el balón en las manos,
+        // lo suelta al piso y sigue jugando con los pies (la acción "soltar el
+        // balón" que el humano también tiene). Salir con la pelota en la mano
+        // sería mano; el humano conserva la decisión, la IA no comete la falta.
+        if !human_controlled && self.keeper_should_release(owner.team, owner.player) {
+            self.keeper_roll(owner.team, owner.player, Vec2::ZERO, 0.5);
             return;
         }
         // Métrica: cuánto retiene y cuántas veces toma el balón.
@@ -5005,13 +5078,6 @@ impl MatchEngine {
         self.stats.keeper_hold_time[owner.team] += dt;
         self.stats.keeper_hold_max[owner.team] =
             self.stats.keeper_hold_max[owner.team].max(self.keeper_hold[owner.team]);
-        // Al humano que controla al arquero se le da una ventana real para
-        // elegir dirección y potencia: el saque no se ejecuta solo de inmediato.
-        let human_controlled = self
-            .humans
-            .iter()
-            .flatten()
-            .any(|h| h.team == owner.team && h.controlled == Some(owner.player));
         let limit = if human_controlled {
             KEEPER_HOLD_HUMAN_SECONDS
         } else {
@@ -6453,6 +6519,7 @@ impl MatchEngine {
         let dissent_roll = self.rng.next_f32();
         let dissent = decision != CardDecision::None
             && MatchEngine::dissent_card(tackler_pos.distance(self.referee), dissent_roll);
+        let reason = MatchEngine::card_reason(&context, decision, dissent);
 
         // Ley de la ventaja: la tarjeta puede quedar diferida, pero una falta
         // que se sanciona con tarjeta detiene el juego (el cartel se ve en la
@@ -6476,6 +6543,11 @@ impl MatchEngine {
                     team,
                     player,
                     decision: pending,
+                    reason: if pending == CardDecision::Yellow && decision == CardDecision::None {
+                        CardReason::Dissent
+                    } else {
+                        reason
+                    },
                 });
             }
             // La falta queda registrada: si el mismo equipo convierte en la
@@ -6488,9 +6560,9 @@ impl MatchEngine {
             });
             return;
         }
-        self.show_card(team, player, decision);
+        self.show_card(team, player, decision, reason);
         if dissent && !self.teams[team].players[player].sent_off {
-            self.show_card(team, player, CardDecision::Yellow);
+            self.show_card(team, player, CardDecision::Yellow, CardReason::Dissent);
         }
 
         // Penal o tiro libre.
@@ -6544,7 +6616,33 @@ impl MatchEngine {
         CardDecision::None
     }
 
-    fn show_card(&mut self, team: usize, player: usize, decision: CardDecision) {
+    /// Motivo visible de la tarjeta decidida para una falta.
+    fn card_reason(
+        ctx: &FoulContext,
+        decision: CardDecision,
+        dissent: bool,
+    ) -> CardReason {
+        if ctx.dogso {
+            CardReason::Dogso
+        } else if decision == CardDecision::Red {
+            CardReason::SeriousFoulPlay
+        } else if decision == CardDecision::Yellow {
+            CardReason::Foul
+        } else if dissent {
+            // La amarilla nace de la protesta (se muestra aparte).
+            CardReason::Dissent
+        } else {
+            CardReason::Foul
+        }
+    }
+
+    fn show_card(
+        &mut self,
+        team: usize,
+        player: usize,
+        decision: CardDecision,
+        reason: CardReason,
+    ) {
         match decision {
             CardDecision::None => {}
             CardDecision::Yellow => {
@@ -6561,12 +6659,21 @@ impl MatchEngine {
                 self.stats.yellow_cards[team] += 1;
                 self.add_stoppage(15.0);
                 let pid = self.player_id(team, player);
+                // La segunda amarilla es una doble amarilla: el motivo que se
+                // muestra es la secuencia, no la falta original.
+                let second = self.teams[team].players[player].yellow_cards >= 2;
+                let reason = if second {
+                    CardReason::SecondYellow
+                } else {
+                    reason
+                };
                 self.event(MatchEventKind::YellowCard {
                     team: self.team_id(team),
                     player: pid,
                 });
-                if self.teams[team].players[player].yellow_cards >= 2 {
-                    self.send_off(team, player, false);
+                self.record_card(team, player, CardKind::Yellow, reason, second);
+                if second {
+                    self.send_off(team, player, CardReason::SecondYellow, false);
                 }
             }
             CardDecision::Red => {
@@ -6578,15 +6685,43 @@ impl MatchEngine {
                 ) {
                     self.restart_hold = self.restart_hold.max(CARD_SCENE_SECONDS);
                 }
-                self.send_off(team, player, true)
+                self.send_off(team, player, reason, true)
             }
         }
+    }
+
+    /// Registra la tarjeta en el log y emite el evento de detalle que acompaña
+    /// al cartel clásico (`YellowCard`/`RedCard`).
+    fn record_card(
+        &mut self,
+        team: usize,
+        player: usize,
+        card: CardKind,
+        reason: CardReason,
+        second_yellow: bool,
+    ) {
+        let record = CardRecord {
+            minute: self.minute(),
+            team: self.team_id(team),
+            player: self.player_id(team, player),
+            card,
+            reason,
+            second_yellow,
+        };
+        self.event(MatchEventKind::CardDetail {
+            team: record.team,
+            player: record.player,
+            card,
+            reason,
+            second_yellow,
+        });
+        self.card_log.push(record);
     }
 
     /// Muestra la tarjeta que quedó en el bolsillo durante una ventaja.
     fn flush_pending_card(&mut self) {
         if let Some(card) = self.pending_card.take() {
-            self.show_card(card.team, card.player, card.decision);
+            self.show_card(card.team, card.player, card.decision, card.reason);
         }
     }
 
@@ -6621,7 +6756,13 @@ impl MatchEngine {
         crate::rules::is_dogso(score)
     }
 
-    fn send_off(&mut self, team: usize, player: usize, direct: bool) {
+    fn send_off(
+        &mut self,
+        team: usize,
+        player: usize,
+        reason: CardReason,
+        direct: bool,
+    ) {
         if self.teams[team].players[player].sent_off {
             return;
         }
@@ -6633,6 +6774,7 @@ impl MatchEngine {
             team: self.team_id(team),
             player: pid,
         });
+        self.record_card(team, player, CardKind::Red, reason, !direct);
         if self.ball.owner == Some(PlayerRef { team, player }) {
             self.ball.owner = None;
         }
@@ -6658,7 +6800,6 @@ impl MatchEngine {
         // La expulsión puede dejar dos arqueros (si el arco ya estaba cubierto)
         // o ninguno: se normaliza a exactamente uno.
         self.teams[team].normalize_goalkeepers();
-        let _ = direct;
     }
 
     // ---------------------------------------------------------------------
@@ -6731,12 +6872,33 @@ impl MatchEngine {
     /// del área propia, penal.
     fn commit_handball(&mut self, team: usize, player: usize) {
         let spot = self.ball.pos;
+        // El arquero que lleva el balón en las manos no "juega" un balón que
+        // venía al arco: su infracción es sacarlo del área, no negar un gol.
+        let carried = self.ball.owner == Some(PlayerRef { team, player });
         self.ball.owner = None;
         self.keeper_hold[team] = 0.0;
         self.event(MatchEventKind::Handball {
             team: self.team_id(team),
             player: self.player_id(team, player),
         });
+        // Tarjeta por mano: amarilla para la mano deliberada; roja si el balón
+        // iba al arco y la mano lo negó (Ley 12).
+        let goal = geometry::goal_center(self.defending_goal_side(team));
+        let gravity = self.effective_physics().gravity;
+        let denies_goal = !carried
+            && crate::rules::handball_denies_goal(
+                spot,
+                self.ball.velocity,
+                self.ball.height,
+                self.ball.vertical_velocity,
+                gravity,
+                goal,
+            );
+        if denies_goal {
+            self.show_card(team, player, CardDecision::Red, CardReason::Handball);
+        } else {
+            self.show_card(team, player, CardDecision::Yellow, CardReason::Handball);
+        }
         self.last_infraction = Some(Infraction {
             team,
             kind: InfractionKind::Handball,
@@ -7081,7 +7243,18 @@ impl MatchEngine {
             let cadence = 5.0 + p.vel.length() * 0.9;
             p.dribble_phase = (p.dribble_phase + dt * cadence) % std::f32::consts::TAU;
             let touch = p.dribble_phase.sin();
-            let facing = p.facing.normalized_or(Vec2::X);
+            let mut facing = p.facing.normalized_or(Vec2::X);
+            // El arquero que tiene el balón en las manos mira a la cancha: si
+            // el cuerpo giró hacia su arco, se corrige. Así el balón queda
+            // delante del pecho y no entre el arquero y su arco.
+            if p.is_goalkeeper() && self.keeper_holding_hands[owner.team] {
+                let to_field = (owner_pos - geometry::goal_center(defending_side))
+                    .normalized_or(Vec2::new(self.teams[owner.team].attacking_dir, 0.0));
+                if facing.dot(to_field) < 0.0 {
+                    facing = (facing + to_field * 1.5).normalized_or(to_field);
+                    p.facing = facing;
+                }
+            }
             let mut offset =
                 facing * (0.42 + touch * 0.10) + facing.perp() * (touch * 0.05);
             // Cubrir la pelota: con un rival encima, el balón va del lado
@@ -7546,7 +7719,7 @@ impl MatchEngine {
         let distance = self.teams[team].players[index].pos.distance(self.referee);
         let roll = self.rng.next_f32();
         if MatchEngine::dissent_card(distance, roll) {
-            self.show_card(team, index, CardDecision::Yellow);
+            self.show_card(team, index, CardDecision::Yellow, CardReason::Dissent);
         }
     }
 
@@ -7712,25 +7885,6 @@ impl MatchEngine {
             // Atajada con despeje: el balón sigue vivo (a diferencia de la
             // atajada que queda en las manos).
             self.stats.keeper_parries[t] += 1;
-            // Una parte de los despejes sale por la línea de fondo: córner.
-            if self.rng.chance(0.25) {
-                let corner_team = 1 - t;
-                self.stats.corners[corner_team] += 1;
-                let corner_team_id = self.team_id(corner_team);
-                self.event(MatchEventKind::Corner {
-                    team: corner_team_id,
-                });
-                let corner = Vec2::new(
-                    side.x(),
-                    if self.ball.pos.y < geometry::PITCH_WIDTH / 2.0 {
-                        0.0
-                    } else {
-                        geometry::PITCH_WIDTH
-                    },
-                );
-                self.begin_restart(RestartKind::Corner, corner_team, corner);
-                return;
-            }
             // Desviar el balón lejos del arco y hacia la banda: un despeje al
             // centro del área le deja el rebote al rival.
             let away = (self.ball.pos - goal).normalized_or(Vec2::X);
@@ -7740,6 +7894,12 @@ impl MatchEngine {
             self.ball.vertical_velocity = 3.0;
             self.ball.height = 0.4;
             self.ball.last_touch = Some(PlayerRef { team: t, player: gk });
+            // El despeje no cambia de dueño: si el balón termina saliendo por la
+            // línea de fondo, la regla del último toque lo resuelve sola
+            // (`check_ball_rules`): córner sólo si fue del equipo que defiende.
+            let facing =
+                self.keeper_field_facing(t, gk, self.teams[t].players[gk].facing);
+            self.teams[t].players[gk].facing = facing;
             // Atajada deliberada: NO habilita al atacante adelantado. Si el
             // rebote le queda al que estaba en offside, se cobra offside.
             return;
@@ -7762,12 +7922,16 @@ impl MatchEngine {
         self.keeper_hold[team] = 0.0;
         self.keeper_holding_hands[team] = true;
         self.keeper_backpass[team] = false;
+        let wanted = if dive.length_sq() > 0.01 {
+            dive
+        } else {
+            self.teams[team].players[gk].facing
+        };
+        let facing = self.keeper_field_facing(team, gk, wanted);
         let p = &mut self.teams[team].players[gk];
         p.touches += 1;
         p.dive_timer = p.dive_timer.max(0.4);
-        if dive.length_sq() > 0.01 {
-            p.facing = dive.normalized_or(p.facing);
-        }
+        p.facing = facing;
         self.stats.keeper_hand_saves[team] += 1;
         // El arquero se queda con la pelota: la jugada terminó.
         self.offside_deliberate_play();
@@ -8100,6 +8264,65 @@ impl MatchEngine {
 
     pub fn referee_position(&self) -> (Vec2, Vec2) {
         (self.referee, self.referee_facing)
+    }
+
+    /// Los cuatro kits que se ven en cancha (local, visitante, arquero local y
+    /// arquero visitante), ya normalizados a RGB.
+    pub fn on_pitch_kit_colors(&self) -> Vec<Rgb> {
+        kits::on_pitch_kits(&self.team_colors)
+    }
+
+    /// Colores declarados de un equipo (0 = local, 1 = visitante).
+    pub fn team_colors(&self, team: usize) -> Option<&TeamColors> {
+        self.team_colors.get(team)
+    }
+
+    /// Camiseta del árbitro para este partido: el color de la paleta con mayor
+    /// contraste mínimo (ΔE76) contra los cuatro kits en cancha.
+    ///
+    /// La elige el motor, no el render: así el árbitro nunca se confunde con un
+    /// jugador y la decisión se puede probar de forma determinista. `rb-render`
+    /// puede dibujarla tal cual y usar [`MatchEngine::on_pitch_kit_colors`] como
+    /// referencia de lo que hay en la cancha.
+    pub fn referee_kit_color(&self) -> Rgb {
+        self.referee_kit
+    }
+
+    /// Acciones del arquero que el HUD puede mostrar en este instante.
+    ///
+    /// Con el balón en las manos, "soltar el balón al piso" (`Roll`) siempre
+    /// está disponible: es la salida legal antes de cruzar la línea del área.
+    /// Los saques con la mano sólo dentro del área y si la Ley 12 lo permite
+    /// (no acaba de soltarla, no es una cesión).
+    pub fn keeper_action_options(&self) -> Vec<KeeperActionOption> {
+        let Some(owner) = self.ball.owner else {
+            return Vec::new();
+        };
+        if !self.teams[owner.team].players[owner.player].is_goalkeeper() {
+            return Vec::new();
+        }
+        let pos = self.teams[owner.team].players[owner.player].pos;
+        let in_box = geometry::in_penalty_area(pos, self.defending_goal_side(owner.team));
+        let hands_allowed = in_box && self.keeper_hands_allowed(owner.team);
+        [
+            KeeperAction::Roll,
+            KeeperAction::Punt,
+            KeeperAction::ThrowShort,
+            KeeperAction::ThrowThrough,
+            KeeperAction::Rush,
+        ]
+        .into_iter()
+        .map(|action| KeeperActionOption {
+            action,
+            label: action.label(),
+            available: match action {
+                KeeperAction::Roll | KeeperAction::Punt => true,
+                KeeperAction::ThrowShort | KeeperAction::ThrowThrough => hands_allowed,
+                // La salida al campo es sin balón.
+                KeeperAction::Rush => false,
+            },
+        })
+        .collect()
     }
 
     /// Confianza actual de un equipo (-1..1). Positiva si viene de convertir.
@@ -9771,7 +9994,7 @@ mod tests {
     fn a_red_card_to_the_keeper_leaves_exactly_one_keeper() {
         let mut e = engine(CompetitionRules::standard(), 81);
         let keeper = e.teams[0].goalkeeper_index().unwrap();
-        e.send_off(0, keeper, true);
+        e.send_off(0, keeper, CardReason::Dogso, true);
         assert_eq!(e.teams[0].goalkeepers_on_pitch(), 1);
         assert_ne!(e.teams[0].goalkeeper_index(), Some(keeper));
     }
@@ -10168,7 +10391,7 @@ mod tests {
         assert!(e.set_human_slot(1, 0, None));
         e.phase = MatchPhase::Playing;
         let out = e.controlled_index_slot(0).unwrap();
-        e.send_off(0, out, true);
+        e.send_off(0, out, CardReason::SeriousFoulPlay, true);
         e.apply_human(0.0);
         let new = e.controlled_index_slot(0).expect("hay reemplazo");
         assert_ne!(new, out, "no se controla al expulsado");
@@ -10899,7 +11122,7 @@ mod tests {
         let mut e = engine(CompetitionRules::standard(), 117);
         e.phase = MatchPhase::Playing;
         let gk = e.teams[0].goalkeeper_index().expect("hay arquero");
-        e.send_off(0, gk, true);
+        e.send_off(0, gk, CardReason::Dogso, true);
         assert!(!e.teams[0].players[gk].on_pitch);
         let new_gk = e
             .teams[0]
@@ -11034,6 +11257,25 @@ mod tests {
         e.update_referee(0.5);
         let after = e.referee_position().0;
         assert!(after.x > before.x, "{before:?} -> {after:?}");
+    }
+
+    #[test]
+    fn referee_kit_contrasts_with_the_four_kits_on_pitch() {
+        let e = engine(CompetitionRules::standard(), 86);
+        let kits = e.on_pitch_kit_colors();
+        assert_eq!(kits.len(), 4, "local, visitante y ambos arqueros");
+        let shirt = e.referee_kit_color();
+        assert!(
+            !kits.contains(&shirt),
+            "el árbitro no puede vestir como un jugador: {}",
+            shirt.to_hex()
+        );
+        let contrast = kits::referee_contrast(shirt, &kits);
+        assert!(
+            contrast >= kits::MIN_REFEREE_CONTRAST,
+            "contraste insuficiente ({contrast}) para {} contra {kits:?}",
+            shirt.to_hex()
+        );
     }
 
     #[test]
@@ -11490,7 +11732,7 @@ mod tests {
             .find(|i| e.teams[0].players[*i].position.is_defender())
             .expect("hay defensor en cancha");
         let slot = e.teams[0].players[defender].formation_slot;
-        e.send_off(0, defender, true);
+        e.send_off(0, defender, CardReason::SeriousFoulPlay, true);
         assert!(e.teams[0].players[defender].sent_off);
         let covered = e.teams[0]
             .players
@@ -11716,6 +11958,111 @@ mod tests {
     }
 
     #[test]
+    fn a_keeper_last_touch_over_his_own_line_is_a_corner_for_the_rival() {
+        let mut e = engine(CompetitionRules::standard(), 224);
+        e.phase = MatchPhase::Playing;
+        let gk = e.teams[0].goalkeeper_index().unwrap();
+        e.ball.owner = None;
+        e.ball.pos = Vec2::new(-0.2, 10.0);
+        e.ball.height = 0.2;
+        e.ball.last_touch = Some(PlayerRef {
+            team: 0,
+            player: gk,
+        });
+        assert!(e.check_ball_rules());
+        assert_eq!(e.restart_kind, RestartKind::Corner);
+        assert_eq!(e.restart_team, 1, "el córner es del rival del arquero");
+    }
+
+    #[test]
+    fn a_rival_touch_after_a_bad_keeper_kick_decides_the_restart() {
+        let mut e = engine(CompetitionRules::standard(), 225);
+        e.phase = MatchPhase::Playing;
+        let gk = e.teams[0].goalkeeper_index().unwrap();
+        let rival = outfield_index(&e, 1);
+        // El arquero saca mal: la pelota le queda al rival.
+        e.teams[0].players[gk].pos = Vec2::new(5.0, 34.0);
+        e.give_ball_to(0, gk);
+        e.teams[1].players[rival].pos = Vec2::new(30.0, 20.0);
+        e.ball.kick(
+            Vec2::new(18.0, -6.0),
+            0.0,
+            PlayerRef {
+                team: 0,
+                player: gk,
+            },
+        );
+        e.ball.pos = e.teams[1].players[rival].pos;
+        e.ball.velocity = Vec2::ZERO;
+        e.update_possession();
+        assert_eq!(
+            e.ball.last_touch.map(|touch| touch.team),
+            Some(1),
+            "el toque del rival reemplaza al del arquero"
+        );
+        // La pelota sale por la línea de fondo del arco que defiende el
+        // arquero: el último toque fue del atacante, así que es saque de arco.
+        e.ball.owner = None;
+        e.ball.pos = Vec2::new(-0.2, 10.0);
+        assert!(e.check_ball_rules());
+        assert_eq!(
+            e.restart_kind,
+            RestartKind::GoalKick,
+            "no es córner: el último toque no fue del arquero"
+        );
+        assert_eq!(e.restart_team, 0);
+    }
+
+    #[test]
+    fn a_keeper_parry_is_not_a_corner_until_the_ball_goes_out() {
+        let mut checked = false;
+        for seed in 0..40u64 {
+            let mut e = engine(CompetitionRules::standard(), seed);
+            e.phase = MatchPhase::Playing;
+            let shooter = outfield_index(&e, 0);
+            let owner = PlayerRef {
+                team: 0,
+                player: shooter,
+            };
+            e.teams[0].players[shooter].pos = Vec2::new(95.0, 34.0);
+            e.teams[0].players[shooter].facing = Vec2::X;
+            e.ball.owner = Some(owner);
+            e.ball.pos = Vec2::new(95.5, 34.0);
+            e.shoot(owner, 10.0);
+            for _ in 0..90 {
+                let parries = e.stats.keeper_parries[1];
+                let events = e.events().len();
+                e.fixed_update();
+                if e.stats.keeper_parries[1] > parries {
+                    // El despeje acaba de ocurrir: el balón sigue en juego y el
+                    // reinicio no puede ser un córner regalado.
+                    assert!(
+                        !e.events()[events..]
+                            .iter()
+                            .any(|ev| matches!(ev.kind, MatchEventKind::Corner { .. })),
+                        "semilla {seed}: córner sin que el balón salga"
+                    );
+                    // El despeje tampoco lo deja de espaldas a la cancha.
+                    let gk = e.teams[1].goalkeeper_index().unwrap();
+                    let side = e.defending_goal_side(1);
+                    let to_field = (e.teams[1].players[gk].pos - geometry::goal_center(side))
+                        .normalized_or(Vec2::new(e.teams[1].attacking_dir, 0.0));
+                    assert!(
+                        e.teams[1].players[gk].facing.dot(to_field) >= 0.0,
+                        "semilla {seed}: el arquero queda de espaldas"
+                    );
+                    checked = true;
+                    break;
+                }
+            }
+            if checked {
+                break;
+            }
+        }
+        assert!(checked, "alguna semilla debe producir un despeje del arquero");
+    }
+
+    #[test]
     fn the_goalkeeper_holding_the_ball_never_scores_an_own_goal() {
         let mut e = engine(CompetitionRules::standard(), 62);
         e.phase = MatchPhase::Playing;
@@ -11906,6 +12253,215 @@ mod tests {
             }
         }
         assert!(released, "el arquero humano debe soltarla al vencer la ventana");
+    }
+
+    #[test]
+    fn keeper_with_the_ball_faces_the_field() {
+        let mut e = engine(CompetitionRules::standard(), 320);
+        e.phase = MatchPhase::Playing;
+        let gk = e.teams[0].goalkeeper_index().unwrap();
+        e.teams[0].players[gk].pos = Vec2::new(1.0, 34.0);
+        // Estirada hacia su propio arco: el caso raro que dejaba al arquero
+        // de espaldas a la cancha.
+        e.claim_ball_with_hands(0, gk, Vec2::new(-1.0, 0.0));
+        let facing = e.teams[0].players[gk].facing;
+        assert!(
+            facing.x > 0.2,
+            "tras atajar debe mirar a la cancha, no a su arco: {facing:?}"
+        );
+        // El objetivo de la IA tampoco lo manda hacia atrás: sale jugando.
+        let target = e.keeper_target(0, gk);
+        assert!(
+            target.x > e.teams[0].players[gk].pos.x,
+            "el arquero con el balón sale hacia el campo: {target:?}"
+        );
+        assert!(geometry::in_penalty_area(
+            target,
+            e.defending_goal_side(0)
+        ));
+        // Y el balón queda delante del pecho, no entre el arquero y su arco.
+        e.update_possession();
+        assert!(e.ball.pos.x > e.teams[0].players[gk].pos.x);
+        // El cuerpo sigue mirando a la cancha paso a paso.
+        for _ in 0..30 {
+            e.fixed_update();
+        }
+        assert!(e.teams[0].players[gk].facing.x > 0.0);
+    }
+
+    #[test]
+    fn keeper_ai_rolls_the_ball_before_leaving_the_area() {
+        let mut e = engine(CompetitionRules::standard(), 321);
+        e.phase = MatchPhase::Playing;
+        let gk = e.teams[0].goalkeeper_index().unwrap();
+        // A un metro del borde del área y corriendo hacia el campo (y el borde).
+        e.teams[0].players[gk].pos = Vec2::new(15.5, 34.0);
+        e.teams[0].players[gk].vel = Vec2::new(5.0, 0.0);
+        e.give_ball_to(0, gk);
+        e.update_keeper_hold(0.1);
+        assert!(
+            e.ball.owner.is_none(),
+            "la IA suelta el balón antes de salir del área"
+        );
+        assert!(e.keeper_release[0] > 0.0, "queda la ventana de Ley 12");
+        assert!(
+            !e.events()
+                .iter()
+                .any(|ev| matches!(ev.kind, MatchEventKind::Handball { .. })),
+            "no debe cometer mano"
+        );
+    }
+
+    #[test]
+    fn a_keeper_carrying_the_ball_outside_the_area_is_a_handball() {
+        let mut e = engine(CompetitionRules::standard(), 322);
+        e.phase = MatchPhase::Playing;
+        let gk = e.teams[0].goalkeeper_index().unwrap();
+        // Ya fuera del área con el balón en las manos: la regla se cobra.
+        e.teams[0].players[gk].pos = Vec2::new(18.0, 34.0);
+        e.give_ball_to(0, gk);
+        e.update_keeper_hold(0.1);
+        assert!(
+            e.events()
+                .iter()
+                .any(|ev| matches!(ev.kind, MatchEventKind::Handball { .. })),
+            "mano del arquero fuera del área"
+        );
+        assert!(matches!(
+            e.phase,
+            MatchPhase::Restart {
+                kind: RestartKind::FreeKick,
+                ..
+            }
+        ));
+        assert!(
+            e.card_log()
+                .iter()
+                .any(|card| card.reason == CardReason::Handball),
+            "la mano se explica con su tarjeta"
+        );
+    }
+
+    #[test]
+    fn keeper_actions_expose_the_release_option() {
+        let mut e = engine(CompetitionRules::standard(), 323);
+        let gk = e.teams[0].goalkeeper_index().unwrap();
+        e.give_ball_to(0, gk);
+        e.teams[0].players[gk].pos = Vec2::new(5.0, 34.0);
+        let options = e.keeper_action_options();
+        let roll = options
+            .iter()
+            .find(|option| option.action == KeeperAction::Roll)
+            .expect("soltar el balón es una opción");
+        assert!(roll.available);
+        assert_eq!(roll.label, "Soltar el balón al piso");
+        assert!(options
+            .iter()
+            .any(|option| option.action == KeeperAction::ThrowShort && option.available));
+        // Fuera del área se puede soltar el balón, pero no sacar con la mano.
+        e.teams[0].players[gk].pos = Vec2::new(18.0, 34.0);
+        let options = e.keeper_action_options();
+        assert!(options
+            .iter()
+            .any(|option| option.action == KeeperAction::Roll && option.available));
+        assert!(!options
+            .iter()
+            .any(|option| option.action == KeeperAction::ThrowShort && option.available));
+        // Sin arquero con el balón no hay opciones.
+        e.ball.owner = None;
+        assert!(e.keeper_action_options().is_empty());
+    }
+
+    #[test]
+    fn human_keeper_keeps_the_decision_to_release() {
+        let mut e = engine(CompetitionRules::standard(), 324);
+        e.phase = MatchPhase::Playing;
+        let gk = e.teams[0].goalkeeper_index().unwrap();
+        let id = e.player_id(0, gk);
+        assert!(
+            e.set_human_slot(0, 0, Some(id)),
+            "el humano controla al arquero"
+        );
+        // Pegado a la línea y corriendo hacia afuera: la IA soltaría, el humano
+        // conserva la decisión (tiene la acción "soltar el balón" a mano).
+        e.teams[0].players[gk].pos = Vec2::new(15.5, 34.0);
+        e.teams[0].players[gk].vel = Vec2::new(5.0, 0.0);
+        e.give_ball_to(0, gk);
+        e.update_keeper_hold(0.1);
+        assert_eq!(
+            e.ball.owner,
+            Some(PlayerRef {
+                team: 0,
+                player: gk
+            }),
+            "la IA no decide por el humano"
+        );
+        assert!(e.keeper_release[0] <= 0.0);
+    }
+
+    #[test]
+    fn keeper_ai_releases_even_without_speed_when_pinned_to_the_line() {
+        let mut e = engine(CompetitionRules::standard(), 325);
+        e.phase = MatchPhase::Playing;
+        let gk = e.teams[0].goalkeeper_index().unwrap();
+        // Quieto a 60 cm del borde del área: la IA no espera a cruzarla.
+        e.teams[0].players[gk].pos = Vec2::new(15.9, 34.0);
+        e.teams[0].players[gk].vel = Vec2::ZERO;
+        e.give_ball_to(0, gk);
+        e.update_keeper_hold(0.1);
+        assert!(e.ball.owner.is_none(), "suelta el balón antes de la línea");
+        assert!(e.keeper_release[0] > 0.0);
+    }
+
+    #[test]
+    fn keeper_releasing_prevents_the_handball_when_he_crosses_the_line() {
+        let mut e = engine(CompetitionRules::standard(), 326);
+        e.phase = MatchPhase::Playing;
+        let gk = e.teams[0].goalkeeper_index().unwrap();
+        e.teams[0].players[gk].pos = Vec2::new(15.5, 34.0);
+        e.teams[0].players[gk].vel = Vec2::new(5.0, 0.0);
+        e.give_ball_to(0, gk);
+        e.update_keeper_hold(0.1);
+        assert!(e.ball.owner.is_none());
+        // Con la pelota ya en el piso cruza la línea: no hay mano que cobrar.
+        e.teams[0].players[gk].pos = Vec2::new(18.0, 34.0);
+        for _ in 0..10 {
+            e.fixed_update();
+        }
+        assert!(
+            !e.events()
+                .iter()
+                .any(|ev| matches!(ev.kind, MatchEventKind::Handball { .. })),
+            "soltar el balón antes de salir evita la mano"
+        );
+    }
+
+    #[test]
+    fn keeper_facing_is_corrected_toward_the_field() {
+        let mut e = engine(CompetitionRules::standard(), 327);
+        let gk = e.teams[0].goalkeeper_index().unwrap();
+        // Arco izquierdo: la cancha queda hacia +x.
+        e.teams[0].players[gk].pos = Vec2::new(3.0, 34.0);
+        let facing = e.keeper_field_facing(0, gk, Vec2::new(-1.0, 0.0));
+        assert!(facing.x > 0.0, "nunca de espaldas: {facing:?}");
+        // Un gesto que ya mira a la cancha no se cambia.
+        assert_eq!(e.keeper_field_facing(0, gk, Vec2::X), Vec2::X);
+        // Un gesto hacia atrás y al costado se abre hacia la cancha sin perder
+        // el costado (no es un tirón de 180°).
+        let mixed = e.keeper_field_facing(0, gk, Vec2::new(-0.3, 1.0));
+        assert!(mixed.x > 0.0 && mixed.y > 0.0, "{mixed:?}");
+    }
+
+    #[test]
+    fn a_keeper_dive_towards_his_goal_still_faces_the_field() {
+        let mut e = engine(CompetitionRules::standard(), 328);
+        let gk = e.teams[0].goalkeeper_index().unwrap();
+        e.teams[0].players[gk].pos = Vec2::new(2.0, 34.0);
+        // El balón pasa por detrás de él, pegado a su arco.
+        e.commit_keeper_dive(0, gk, Vec2::new(0.5, 34.5));
+        let facing = e.teams[0].players[gk].facing;
+        assert!(facing.x > 0.0, "la estirada no lo deja de espaldas: {facing:?}");
+        assert!(e.teams[0].players[gk].dive_timer > 0.0);
     }
 
     #[test]
@@ -12730,9 +13286,184 @@ mod tests {
         let mut e = engine(CompetitionRules::standard(), 206);
         let player = 5;
         e.teams[0].players[player].yellow_cards = 1;
-        e.show_card(0, player, CardDecision::Yellow);
+        e.show_card(0, player, CardDecision::Yellow, CardReason::Foul);
         assert!(e.teams[0].players[player].sent_off);
         assert_eq!(e.stats.red_cards[0], 1);
+    }
+
+    #[test]
+    fn a_second_yellow_shows_the_sequence_with_its_reason() {
+        let mut e = engine(CompetitionRules::standard(), 219);
+        let player = 5;
+        e.teams[0].players[player].yellow_cards = 1;
+        e.show_card(0, player, CardDecision::Yellow, CardReason::Foul);
+        let log = e.card_log();
+        assert_eq!(log.len(), 2, "amarilla + roja: {log:?}");
+        // La segunda amarilla explica la expulsión y se marca como tal.
+        assert_eq!(log[0].card, CardKind::Yellow);
+        assert_eq!(log[0].reason, CardReason::SecondYellow);
+        assert!(log[0].second_yellow);
+        assert_eq!(log[1].card, CardKind::Red);
+        assert_eq!(log[1].reason, CardReason::SecondYellow);
+        assert!(log[1].second_yellow);
+        assert!(e.teams[0].players[player].sent_off);
+        assert_eq!(e.stats.red_cards[0], 1);
+        // El detalle también sale como evento, junto a los carteles clásicos.
+        let details: Vec<(CardKind, CardReason, bool)> = e
+            .events()
+            .iter()
+            .filter_map(|ev| match ev.kind {
+                MatchEventKind::CardDetail {
+                    card,
+                    reason,
+                    second_yellow,
+                    ..
+                } => Some((card, reason, second_yellow)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            details,
+            vec![
+                (CardKind::Yellow, CardReason::SecondYellow, true),
+                (CardKind::Red, CardReason::SecondYellow, true)
+            ]
+        );
+    }
+
+    #[test]
+    fn a_first_yellow_keeps_its_original_reason() {
+        let mut e = engine(CompetitionRules::standard(), 220);
+        e.show_card(0, 5, CardDecision::Yellow, CardReason::Dissent);
+        let log = e.card_log();
+        assert_eq!(log.len(), 1);
+        assert_eq!(log[0].card, CardKind::Yellow);
+        assert_eq!(log[0].reason, CardReason::Dissent);
+        assert!(!log[0].second_yellow);
+    }
+
+    #[test]
+    fn a_direct_red_card_records_its_reason() {
+        let mut e = engine(CompetitionRules::standard(), 329);
+        e.show_card(0, 5, CardDecision::Red, CardReason::SeriousFoulPlay);
+        let log = e.card_log();
+        assert_eq!(log.len(), 1, "{log:?}");
+        assert_eq!(log[0].card, CardKind::Red);
+        assert_eq!(log[0].reason, CardReason::SeriousFoulPlay);
+        assert!(!log[0].second_yellow, "una roja directa no es doble amarilla");
+        assert_eq!(e.stats.red_cards[0], 1);
+    }
+
+    #[test]
+    fn card_detail_event_follows_the_classic_card_event() {
+        let mut e = engine(CompetitionRules::standard(), 330);
+        e.events.clear();
+        e.show_card(0, 5, CardDecision::Yellow, CardReason::Foul);
+        let events = e.events();
+        assert_eq!(events.len(), 2, "amarilla + detalle: {events:?}");
+        assert!(matches!(events[0].kind, MatchEventKind::YellowCard { .. }));
+        assert!(matches!(
+            events[1].kind,
+            MatchEventKind::CardDetail {
+                card: CardKind::Yellow,
+                reason: CardReason::Foul,
+                second_yellow: false,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn every_card_in_a_match_has_its_explained_detail() {
+        let mut cards = 0;
+        for seed in [331u64, 332, 333, 334] {
+            let mut e = engine(CompetitionRules::standard(), seed);
+            // Ritmo realista: con el reloj muy comprimido casi no hay faltas.
+            e.set_time_scale(9.0);
+            e.simulate_to_end();
+            let classic = e
+                .events()
+                .iter()
+                .filter(|ev| {
+                    matches!(
+                        ev.kind,
+                        MatchEventKind::YellowCard { .. } | MatchEventKind::RedCard { .. }
+                    )
+                })
+                .count();
+            let details = e
+                .events()
+                .iter()
+                .filter(|ev| matches!(ev.kind, MatchEventKind::CardDetail { .. }))
+                .count();
+            assert_eq!(classic, details, "semilla {seed}: tarjeta sin detalle");
+            assert_eq!(
+                e.card_log().len(),
+                details,
+                "semilla {seed}: el log coincide con los eventos"
+            );
+            cards += details;
+        }
+        assert!(cards > 0, "algún partido de la muestra debe mostrar tarjetas");
+    }
+
+    #[test]
+    fn a_dogso_foul_reports_the_dogso_reason() {
+        let mut e = engine(CompetitionRules::standard(), 221);
+        e.teams[1].tactics.tempo = 0; // sin ventaja
+        let keeper = e.teams[0].goalkeeper_index().unwrap();
+        for p in e.teams[0].players.iter_mut() {
+            p.on_pitch = false;
+        }
+        for p in e.teams[1].players.iter_mut() {
+            p.on_pitch = false;
+        }
+        e.teams[0].players[keeper].on_pitch = true;
+        e.teams[0].players[keeper].pos = Vec2::new(0.0, 34.0);
+        let fouler = (0..e.teams[0].players.len())
+            .find(|i| *i != keeper)
+            .unwrap();
+        e.teams[0].players[fouler].pos = Vec2::new(18.0, 34.0);
+        e.teams[1].players[0].on_pitch = true;
+        e.teams[1].players[0].pos = Vec2::new(20.0, 34.0);
+        e.ball.pos = Vec2::new(20.0, 34.0);
+        e.ball.owner = Some(PlayerRef { team: 1, player: 0 });
+        assert!(e.dogso_victim(0));
+        e.commit_foul(0, fouler);
+        assert!(e
+            .card_log()
+            .iter()
+            .any(|card| card.card == CardKind::Red && card.reason == CardReason::Dogso));
+    }
+
+    #[test]
+    fn a_deliberate_handball_is_a_yellow_with_its_reason() {
+        let mut e = engine(CompetitionRules::standard(), 222);
+        e.phase = MatchPhase::Playing;
+        // Balón que se aleja del arco: mano común, no niega un gol.
+        e.ball.pos = Vec2::new(50.0, 34.0);
+        e.ball.velocity = Vec2::new(12.0, 0.0);
+        e.ball.height = 1.0;
+        e.commit_handball(0, 4);
+        let log = e.card_log();
+        assert_eq!(log.len(), 1, "{log:?}");
+        assert_eq!(log[0].card, CardKind::Yellow);
+        assert_eq!(log[0].reason, CardReason::Handball);
+    }
+
+    #[test]
+    fn a_handball_that_denies_a_goal_is_a_red() {
+        let mut e = engine(CompetitionRules::standard(), 223);
+        e.phase = MatchPhase::Playing;
+        // El equipo 0 defiende el arco izquierdo: remate entrando al arco.
+        e.ball.pos = Vec2::new(8.0, 34.0);
+        e.ball.velocity = Vec2::new(-20.0, 0.0);
+        e.ball.height = 0.4;
+        e.commit_handball(0, 4);
+        let log = e.card_log();
+        assert_eq!(log.len(), 1, "{log:?}");
+        assert_eq!(log[0].card, CardKind::Red);
+        assert_eq!(log[0].reason, CardReason::Handball);
     }
 
     #[test]
@@ -12750,6 +13481,7 @@ mod tests {
             team: 0,
             player: 6,
             decision: CardDecision::Yellow,
+            reason: CardReason::Foul,
         });
         e.advantage = Some(Advantage {
             team: 1,
@@ -13988,7 +14720,7 @@ mod tests {
         let mut e = engine(CompetitionRules::standard(), 302);
         e.phase = MatchPhase::Playing;
         let before = e.stats.yellow_cards[0];
-        e.show_card(0, 5, CardDecision::Yellow);
+        e.show_card(0, 5, CardDecision::Yellow, CardReason::Foul);
         assert_eq!(e.stats.yellow_cards[0], before + 1);
         assert_eq!(e.stats.card_stoppages[0], 1, "la tarjeta detiene el juego");
         assert!(e.scene_hold >= CARD_SCENE_SECONDS);

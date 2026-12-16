@@ -185,6 +185,26 @@ impl MatchEngine {
         let rival_owns = owner.map(|o| o.team != team).unwrap_or(false);
         let loose = owner.is_none();
 
+        // 0) Tiene el balón en las manos: sale jugando hacia la cancha, sin
+        // retroceder a su arco (eso lo dejaría de espaldas al juego y lo
+        // empujaría fuera del área con la pelota en la mano).
+        if owner == Some(crate::ball::PlayerRef { team, player: index })
+            && self.keeper_holding_hands[team]
+        {
+            let to_field = (geometry::CENTER - goal)
+                .normalized_or(Vec2::new(dir, 0.0));
+            // Punto de reparto: bien adentro del área, abierto al centro.
+            let mut spot = goal + to_field * 6.0;
+            spot.y += (geometry::CENTER.y - spot.y) * 0.35;
+            // Nunca retroceder hacia el arco: si ya está más adelantado que el
+            // punto de reparto (atrapó un centro cerca del borde), sostiene su
+            // posición y encara la cancha hasta soltar el balón.
+            if (spot.x - p.pos.x) * dir < 0.0 {
+                spot.x = p.pos.x;
+            }
+            return geometry::clamp_to_pitch(spot);
+        }
+
         // 1) Remate en vuelo hacia el arco: se tira a la trayectoria. La
         // posición lateral es la del cruce estimado, no la del balón actual.
         if loose {
@@ -291,11 +311,58 @@ impl MatchEngine {
             0.0,
             if point.y >= gk_pos.y { 1.0 } else { -1.0 },
         ));
+        // La estirada va hacia el balón, pero el cuerpo no queda de espaldas a
+        // la cancha: la orientación se corrige hacia el campo.
+        let facing = self.keeper_field_facing(team, keeper, dive);
         let p = &mut self.teams[team].players[keeper];
         p.dive_dir = dive;
         p.dive_timer = p.dive_timer.max(KEEPER_DIVE_SECONDS);
-        p.facing = dive;
+        p.facing = facing;
         self.stats.keeper_dives[team] += 1;
+    }
+
+    /// Orientación del arquero hacia la cancha: nunca de espaldas a su arco.
+    ///
+    /// `wanted` es la dirección natural del gesto (la estirada, la carrera,
+    /// el despeje). Si apunta hacia el arco propio se corrige hacia afuera,
+    /// mezclándola con la salida para que el giro sea creíble y no un tirón de
+    /// 180°: el arquero que atajó mira el campo y el balón que tiene en las
+    /// manos queda delante del pecho, no entre él y su arco.
+    pub(super) fn keeper_field_facing(
+        &self,
+        team: usize,
+        keeper: usize,
+        wanted: Vec2,
+    ) -> Vec2 {
+        let goal = geometry::goal_center(self.defending_goal_side(team));
+        let pos = self.teams[team].players[keeper].pos;
+        let to_field = (pos - goal)
+            .normalized_or(Vec2::new(self.teams[team].attacking_dir, 0.0));
+        let wanted = wanted.normalized_or(to_field);
+        if wanted.dot(to_field) >= 0.0 {
+            return wanted;
+        }
+        (wanted + to_field * 1.5).normalized_or(to_field)
+    }
+
+    /// ¿La IA del arquero debería soltar el balón al piso ya?
+    ///
+    /// Se acerca a la línea del área con la pelota en las manos: si la carrera
+    /// lo saca del área en el próximo metro y medio (o está pegado al borde),
+    /// conviene jugar con los pies antes de cometer mano.
+    pub(super) fn keeper_should_release(&self, team: usize, keeper: usize) -> bool {
+        let p = &self.teams[team].players[keeper];
+        let side = self.defending_goal_side(team);
+        if !geometry::in_penalty_area(p.pos, side) {
+            return false;
+        }
+        if p.vel.length() > 0.4 {
+            let ahead = p.pos + p.vel.normalized_or_zero() * super::KEEPER_RELEASE_LOOKAHEAD;
+            if !geometry::in_penalty_area(ahead, side) {
+                return true;
+            }
+        }
+        geometry::penalty_area_margin(p.pos, side) < 0.8
     }
 
     /// Salida del arquero a cortar un centro o un balón aéreo al área.

@@ -294,6 +294,47 @@ pub fn is_dogso(score: f32) -> bool {
 }
 
 // ---------------------------------------------------------------------------
+// Mano que niega un gol (Ley 12)
+// ---------------------------------------------------------------------------
+
+/// ¿La mano cortó un balón que iba a entrar al arco?
+///
+/// Proyecta la trayectoria del balón desde el punto de la mano hasta el plano
+/// del arco: si cruza la línea dentro de los tres palos, por debajo del
+/// travesaño y en menos de [`HAND_BALL_GOAL_TIME`] segundos, la mano negó un
+/// gol (roja). Es una lectura geométrica determinista: no depende del RNG.
+pub fn handball_denies_goal(
+    spot: Vec2,
+    velocity: Vec2,
+    height: f32,
+    vertical_velocity: f32,
+    gravity: f32,
+    goal: Vec2,
+) -> bool {
+    /// Tiempo máximo de vuelo que se considera un balón que "iba al arco".
+    const HAND_BALL_GOAL_TIME: f32 = 2.5;
+    /// Velocidad mínima para que la trayectoria signifique una ocasión real.
+    const HAND_BALL_MIN_SPEED: f32 = 6.0;
+    if velocity.length() < HAND_BALL_MIN_SPEED || velocity.x.abs() < 0.5 {
+        return false;
+    }
+    let dx = goal.x - spot.x;
+    if dx.signum() != velocity.x.signum() {
+        return false;
+    }
+    let time = dx / velocity.x;
+    if !(0.0..=HAND_BALL_GOAL_TIME).contains(&time) {
+        return false;
+    }
+    let cross_y = spot.y + velocity.y * time;
+    if !crate::geometry::in_goal_mouth(cross_y) {
+        return false;
+    }
+    let cross_height = height + vertical_velocity * time - 0.5 * gravity.max(0.0) * time * time;
+    cross_height <= crate::geometry::GOAL_HEIGHT + 0.3
+}
+
+// ---------------------------------------------------------------------------
 // Juego peligroso (Ley 12)
 // ---------------------------------------------------------------------------
 
@@ -499,5 +540,57 @@ mod tests {
         assert!(!high_foot_dangerous(0.4, 0.6, 0.2), "balón a ras del piso");
         assert!(!high_foot_dangerous(1.8, 3.0, 0.2), "sin rival cerca");
         assert!(!high_foot_dangerous(1.8, 0.6, 0.9), "tirada alta");
+    }
+
+    // -- Mano que niega un gol ------------------------------------------------
+
+    #[test]
+    fn handball_denying_a_shot_into_the_goal() {
+        let goal = Vec2::new(0.0, 34.0);
+        // Remate al centro desde 8 m: habría entrado.
+        assert!(handball_denies_goal(
+            Vec2::new(8.0, 34.0),
+            Vec2::new(-20.0, 0.0),
+            0.4,
+            0.0,
+            9.81,
+            goal
+        ));
+        // Desviado al costado: no era gol.
+        assert!(!handball_denies_goal(
+            Vec2::new(8.0, 34.0),
+            Vec2::new(-20.0, 15.0),
+            0.4,
+            0.0,
+            9.81,
+            goal
+        ));
+        // Balón que se aleja del arco: no hay gol negado.
+        assert!(!handball_denies_goal(
+            Vec2::new(8.0, 34.0),
+            Vec2::new(20.0, 0.0),
+            0.4,
+            0.0,
+            9.81,
+            goal
+        ));
+        // Muy lento: no es una ocasión.
+        assert!(!handball_denies_goal(
+            Vec2::new(8.0, 34.0),
+            Vec2::new(-3.0, 0.0),
+            0.4,
+            0.0,
+            9.81,
+            goal
+        ));
+        // Por arriba del travesaño.
+        assert!(!handball_denies_goal(
+            Vec2::new(8.0, 34.0),
+            Vec2::new(-20.0, 0.0),
+            3.0,
+            2.0,
+            9.81,
+            goal
+        ));
     }
 }

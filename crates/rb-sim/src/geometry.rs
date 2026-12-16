@@ -96,6 +96,20 @@ pub fn in_goal_area(p: Vec2, side: GoalSide) -> bool {
     }
 }
 
+/// Distancia (m) del punto al borde más cercano del área penal de `side`.
+///
+/// Es positiva adentro del área (cuánto margen queda antes de salir) y
+/// negativa afuera (cuánto se pasó).
+pub fn penalty_area_margin(p: Vec2, side: GoalSide) -> f32 {
+    let y_min = PITCH_WIDTH / 2.0 - PENALTY_AREA_WIDTH / 2.0;
+    let y_max = PITCH_WIDTH / 2.0 + PENALTY_AREA_WIDTH / 2.0;
+    let (line, other_line) = match side {
+        GoalSide::Left => (p.x, PENALTY_AREA_DEPTH - p.x),
+        GoalSide::Right => (PITCH_LENGTH - p.x, p.x - (PITCH_LENGTH - PENALTY_AREA_DEPTH)),
+    };
+    line.min(other_line).min(p.y - y_min).min(y_max - p.y)
+}
+
 pub fn penalty_spot(side: GoalSide) -> Vec2 {
     match side {
         GoalSide::Left => Vec2::new(PENALTY_SPOT_DISTANCE, PITCH_WIDTH / 2.0),
@@ -161,6 +175,10 @@ mod tests {
         assert!(!in_penalty_area(CENTER, GoalSide::Left));
         assert!(in_goal_area(Vec2::new(3.0, 34.0), GoalSide::Left));
         assert!(!in_goal_area(Vec2::new(8.0, 34.0), GoalSide::Left));
+        // Margen al borde del área: positivo adentro, negativo afuera.
+        assert_eq!(penalty_area_margin(Vec2::new(10.0, 34.0), GoalSide::Left), 6.5);
+        assert!(penalty_area_margin(Vec2::new(10.0, 5.0), GoalSide::Left) < 0.0);
+        assert!(penalty_area_margin(Vec2::new(95.0, 34.0), GoalSide::Right) > 0.0);
     }
 
     #[test]

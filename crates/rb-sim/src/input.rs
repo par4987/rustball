@@ -47,6 +47,39 @@ pub enum KeeperAction {
     Rush,
 }
 
+impl KeeperAction {
+    /// Etiqueta corta para el HUD o la ayuda de controles.
+    pub fn label(self) -> &'static str {
+        match self {
+            KeeperAction::Punt => "Saque largo de volea",
+            KeeperAction::ThrowShort => "Saque corto con la mano",
+            KeeperAction::ThrowThrough => "Saque al hueco con la mano",
+            KeeperAction::Roll => "Soltar el balón al piso",
+            KeeperAction::Rush => "Salir del arco",
+        }
+    }
+
+    /// ¿Es un saque que se hace con el balón en las manos?
+    pub fn is_distribution(self) -> bool {
+        matches!(
+            self,
+            KeeperAction::Punt
+                | KeeperAction::ThrowShort
+                | KeeperAction::ThrowThrough
+                | KeeperAction::Roll
+        )
+    }
+}
+
+/// Acción del arquero que el HUD puede ofrecer en este instante, con su
+/// etiqueta y si está disponible.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct KeeperActionOption {
+    pub action: KeeperAction,
+    pub label: &'static str,
+    pub available: bool,
+}
+
 /// Estado de los controles en un instante.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct PlayerInput {

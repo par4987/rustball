@@ -944,15 +944,26 @@ impl MatchEngine {
 
     /// Suelta el balón al piso: el arquero sigue jugando con el pie y no puede
     /// volver a tomarlo con las manos hasta que otro lo toque.
-    fn keeper_roll(&mut self, team: usize, keeper: usize, direction: Vec2, power: f32) {
+    pub(super) fn keeper_roll(
+        &mut self,
+        team: usize,
+        keeper: usize,
+        direction: Vec2,
+        power: f32,
+    ) {
         self.keeper_hold[team] = 0.0;
         let power = power.clamp(0.1, 1.0);
         let pos = self.teams[team].players[keeper].pos;
-        let facing = self.teams[team].players[keeper]
-            .facing
-            .normalized_or(Vec2::new(self.teams[team].attacking_dir, 0.0));
+        // El arquero suelta hacia la cancha: nunca hacia su propio arco.
+        let facing = self.keeper_field_facing(
+            team,
+            keeper,
+            self.teams[team].players[keeper]
+                .facing
+                .normalized_or(Vec2::new(self.teams[team].attacking_dir, 0.0)),
+        );
         let aim = if direction.length_sq() > 0.01 {
-            direction.normalized_or(facing)
+            self.keeper_field_facing(team, keeper, direction.normalized_or(facing))
         } else {
             facing
         };
@@ -970,6 +981,7 @@ impl MatchEngine {
         let p = &mut self.teams[team].players[keeper];
         p.kick_timer = 0.3;
         p.action_cooldown = 0.4;
+        p.facing = aim;
         self.keeper_release[team] = 1.0;
         self.keeper_holding_hands[team] = false;
         self.stats.keeper_hand_distributions[team] += 1;
