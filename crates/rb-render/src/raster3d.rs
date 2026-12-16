@@ -687,6 +687,21 @@ pub struct MeshDrawStats {
     pub drawn: usize,
     /// Triángulos descartados (detrás de cámara, de canto o cara trasera).
     pub culled: usize,
+    /// Rectángulo de pantalla que tocó la malla `(x0, y0, x1, y1)` inclusive.
+    /// Lo usa el anti-aliasing selectivo para suavizar sólo la zona dibujada.
+    pub bounds: Option<(i32, i32, i32, i32)>,
+}
+
+/// Une dos rectángulos de pantalla opcionales.
+fn union_bounds(
+    a: Option<(i32, i32, i32, i32)>,
+    b: Option<(i32, i32, i32, i32)>,
+) -> Option<(i32, i32, i32, i32)> {
+    match (a, b) {
+        (Some(a), Some(b)) => Some((a.0.min(b.0), a.1.min(b.1), a.2.max(b.2), a.3.max(b.3))),
+        (Some(a), None) => Some(a),
+        (None, b) => b,
+    }
 }
 
 fn edge(a: (f32, f32), b: (f32, f32), p: (f32, f32)) -> f32 {
@@ -762,7 +777,8 @@ fn clip_near(points: &[ShadedPoint], clip_z: f32) -> Vec<ShadedPoint> {
 /// rápido plano, que da exactamente el mismo píxel que el sombreado plano
 /// clásico.
 ///
-/// Devuelve `true` si al menos un píxel pasó el test del z-buffer.
+/// Devuelve el rectángulo que ocupó en pantalla si al menos un píxel pasó el
+/// test del z-buffer.
 fn raster_triangle(
     fb: &mut Framebuffer,
     depth: &mut DepthBuffer,
@@ -770,10 +786,10 @@ fn raster_triangle(
     viewport: (u32, u32),
     points: [Vec3; 3],
     colors: [[f32; 3]; 3],
-) -> bool {
+) -> Option<(i32, i32, i32, i32)> {
     let projected = points.map(|point| camera.project_camera_space(point, viewport));
     let (Some(pa), Some(pb), Some(pc)) = (projected[0], projected[1], projected[2]) else {
-        return false;
+        return None;
     };
 
     let a = (pa.x, pa.y);
@@ -781,7 +797,7 @@ fn raster_triangle(
     let c = (pc.x, pc.y);
     let area = edge(a, b, c);
     if !area.is_finite() || area.abs() < 1e-4 {
-        return false;
+        return None;
     }
 
     let min_x = a.0.min(b.0).min(c.0).floor().max(0.0) as i32;
@@ -789,7 +805,7 @@ fn raster_triangle(
     let min_y = a.1.min(b.1).min(c.1).floor().max(0.0) as i32;
     let max_y = a.1.max(b.1).max(c.1).ceil().min(fb.height() as f32 - 1.0) as i32;
     if min_x > max_x || min_y > max_y {
-        return false;
+        return None;
     }
 
     let inv_depth = [
@@ -843,7 +859,11 @@ fn raster_triangle(
             }
         }
     }
-    painted
+    if painted {
+        Some((min_x, min_y, max_x, max_y))
+    } else {
+        None
+    }
 }
 
 
@@ -956,10 +976,10 @@ pub fn draw_mesh(
             continue;
         }
 
-        let mut painted = false;
+        let mut triangle_bounds = None;
         // Abanico: un polígono convexo de n vértices son n-2 triángulos.
         for i in 1..polygon.len() - 1 {
-            painted |= raster_triangle(
+            let bounds = raster_triangle(
                 fb,
                 depth,
                 camera,
@@ -967,9 +987,11 @@ pub fn draw_mesh(
                 [polygon[0].position, polygon[i].position, polygon[i + 1].position],
                 [polygon[0].color, polygon[i].color, polygon[i + 1].color],
             );
+            triangle_bounds = union_bounds(triangle_bounds, bounds);
         }
-        if painted {
+        if triangle_bounds.is_some() {
             stats.drawn += 1;
+            stats.bounds = union_bounds(stats.bounds, triangle_bounds);
         } else {
             stats.culled += 1;
         }

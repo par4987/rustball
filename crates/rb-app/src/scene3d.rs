@@ -123,6 +123,9 @@ pub struct Scene3D<'a> {
     lighting: Lighting,
     viewport: (u32, u32),
     gpu: Option<&'a mut Vec<GpuVertex>>,
+    /// Rectángulo de pantalla que ocuparon las mallas dibujadas por software:
+    /// el anti-aliasing selectivo suaviza sólo esa zona.
+    bounds: Option<(i32, i32, i32, i32)>,
 }
 
 impl<'a> Scene3D<'a> {
@@ -143,6 +146,7 @@ impl<'a> Scene3D<'a> {
             lighting: Lighting::default(),
             viewport,
             gpu,
+            bounds: None,
         }
     }
 
@@ -160,6 +164,16 @@ impl<'a> Scene3D<'a> {
 
     /// Dibuja una malla ya armada con su transformación.
     pub fn mesh(&mut self, mesh: &Mesh3, transform: &Transform3) {
+        self.mesh_tracked(mesh, transform, true);
+    }
+
+    /// Dibuja una malla sin sumarla a la zona de anti-aliasing: para los arcos,
+    /// redes y banderines, que son líneas finas y no figuras.
+    pub fn mesh_untracked(&mut self, mesh: &Mesh3, transform: &Transform3) {
+        self.mesh_tracked(mesh, transform, false);
+    }
+
+    fn mesh_tracked(&mut self, mesh: &Mesh3, transform: &Transform3, tracked: bool) {
         match self.gpu.as_deref_mut() {
             Some(out) => out.extend(rb_render::gpu::mesh_to_gpu_vertices(
                 mesh,
@@ -169,7 +183,7 @@ impl<'a> Scene3D<'a> {
                 &self.lighting,
             )),
             None => {
-                draw_mesh(
+                let stats = draw_mesh(
                     self.fb,
                     &mut self.depth,
                     &self.camera,
@@ -177,8 +191,20 @@ impl<'a> Scene3D<'a> {
                     transform,
                     &self.lighting,
                 );
+                if let (true, Some((x0, y0, x1, y1))) = (tracked, stats.bounds) {
+                    self.bounds = Some(match self.bounds {
+                        Some(b) => (b.0.min(x0), b.1.min(y0), b.2.max(x1), b.3.max(y1)),
+                        None => (x0, y0, x1, y1),
+                    });
+                }
             }
         }
+    }
+
+    /// Rectángulo de pantalla que ocuparon las mallas rasterizadas (None si no
+    /// se dibujó nada o si todo fue por GPU).
+    pub fn screen_bounds(&self) -> Option<(i32, i32, i32, i32)> {
+        self.bounds
     }
 
     /// Sombra proyectada de una figura o balón sobre el césped.

@@ -33,11 +33,16 @@ pub struct PlayerKit {
     pub sock_band: Color,
     /// Dibuja el panel del dorsal en la espalda (los árbitros no lo llevan).
     pub number: bool,
+    /// Patrón de la camiseta (liso, franjas, aros, banda, mitades, canesú).
+    pub pattern: KitPattern,
+    /// Color secundario del patrón y de los ribetes.
+    pub trim: Color,
 }
 
 impl PlayerKit {
     /// Kit de un equipo: short, medias y cuello derivan de la camiseta.
     pub fn for_team(shirt: Color) -> Self {
+        let pattern = KitPattern::for_shirt(shirt);
         Self {
             shirt,
             shorts: shirt.shade(0.60),
@@ -45,6 +50,8 @@ impl PlayerKit {
             collar: shirt.lerp(Color::WHITE, 0.45),
             sock_band: shirt.shade(1.18),
             number: true,
+            pattern,
+            trim: pattern.accent(shirt),
         }
     }
 
@@ -58,6 +65,111 @@ impl PlayerKit {
             collar: Color::rgb(20, 20, 24),
             sock_band: shirt,
             number: false,
+            pattern: KitPattern::Plain,
+            trim: shirt.shade(0.8),
+        }
+    }
+}
+
+/// Patrón de la camiseta de un equipo.
+///
+/// No cambia la geometría: se pinta cara por cara en el loft del torso, así que
+/// el costo es cero y cada equipo se distingue desde la tribuna. El patrón sale
+/// de un hash del color de la camiseta: determinista y estable entre partidos.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KitPattern {
+    /// Color liso.
+    Plain,
+    /// Franjas verticales.
+    Stripes,
+    /// Aros horizontales.
+    Hoops,
+    /// Banda diagonal.
+    Sash,
+    /// Mitad izquierda de un color y mitad derecha de otro.
+    Halves,
+    /// Canesú: hombros y parte alta con el color secundario.
+    Shoulders,
+}
+
+impl KitPattern {
+    /// Patrón determinista para un color de camiseta.
+    pub fn for_shirt(shirt: Color) -> Self {
+        let hash = (shirt.r() as u32).wrapping_mul(73_856_093)
+            ^ (shirt.g() as u32).wrapping_mul(19_349_663)
+            ^ (shirt.b() as u32).wrapping_mul(83_492_791);
+        match (hash >> 4) % 5 {
+            0 => Self::Plain,
+            1 => Self::Stripes,
+            2 => Self::Hoops,
+            3 => Self::Halves,
+            _ => Self::Shoulders,
+        }
+    }
+
+    /// Color secundario: blanco o negro legible sobre la camiseta, apenas
+    /// mezclado con el color base para que no corte como un sticker.
+    pub fn accent(self, shirt: Color) -> Color {
+        if self == Self::Plain {
+            return shirt.shade(0.82);
+        }
+        rb_render::contrast_color(shirt).lerp(shirt, 0.18)
+    }
+
+    /// Color de una cara del torso según el patrón.
+    fn on_shirt(
+        self,
+        base: Color,
+        trim: Color,
+        segment: usize,
+        band: usize,
+        segments: usize,
+        bands: usize,
+    ) -> Color {
+        let segments = segments.max(1);
+        let bands = bands.max(1);
+        // Coordenada lateral del segmento (-1 izquierda, 1 derecha): los
+        // patrones se definen sobre ella para no depender del número de lados.
+        let lateral = (std::f32::consts::TAU * segment as f32 / segments as f32).sin();
+        match self {
+            Self::Plain => base,
+            Self::Stripes => {
+                let stripe = ((lateral * 3.0).floor() as i32).rem_euclid(2);
+                if stripe == 0 {
+                    base
+                } else {
+                    trim
+                }
+            }
+            Self::Hoops => {
+                if band % 2 == 0 {
+                    base
+                } else {
+                    trim
+                }
+            }
+            Self::Sash => {
+                let t = (lateral * 2.5 + band as f32 * 0.9).floor() as i32;
+                if t.rem_euclid(3) == 0 {
+                    trim
+                } else {
+                    base
+                }
+            }
+            Self::Halves => {
+                if lateral < 0.0 {
+                    trim
+                } else {
+                    base
+                }
+            }
+            Self::Shoulders => {
+                if band + 2 >= bands {
+                    trim
+                } else {
+                    base
+                }
+            }
         }
     }
 }
@@ -97,6 +209,9 @@ pub struct PlayerBuild {
     pub glove: Color,
     /// Color de los botines.
     pub boot: Color,
+    /// Dorsal del jugador (0 = sin dorsal): se dibuja en la espalda cuando el
+    /// kit lo permite.
+    pub dorsal: u8,
 }
 
 impl Default for PlayerBuild {
@@ -122,6 +237,7 @@ impl PlayerBuild {
             beard: 0,
             glove: Color::rgb(232, 232, 238),
             boot: Color::rgb(24, 24, 28),
+            dorsal: 0,
         }
     }
 
@@ -180,6 +296,7 @@ impl PlayerBuild {
             beard: ((hash >> 21) & 3) as u8,
             glove: glove_palette[((hash >> 15) % glove_palette.len() as u32) as usize],
             boot: boot_palette[((hash >> 18) % boot_palette.len() as u32) as usize],
+            dorsal: number,
         };
         if keeper {
             // Arqueros típicamente más altos y con guantes bien visibles.
@@ -250,7 +367,9 @@ impl PlayerDetail {
     /// Lados del torso y de la pelvis.
     fn torso_segments(self) -> usize {
         if self.is_high() {
-            8
+            // 12 lados: las franjas verticales del kit necesitan resolución
+            // para no quedar como dos manchones.
+            12
         } else {
             6
         }
@@ -449,6 +568,77 @@ fn triangle(mesh: &mut Mesh3, a: Vec3, b: Vec3, c: Vec3, color: Color) {
     mesh.colors.push(color);
 }
 
+/// Un dígito de siete segmentos dibujado plano sobre la espalda (plano y-z,
+/// mirando hacia -x). `origin` es el centro, `half_width`/`half_height` el
+/// tamaño de medio dígito. Cada segmento encendido son dos triángulos.
+fn draw_dorsal_digit(
+    mesh: &mut Mesh3,
+    origin: Vec3,
+    half_width: f32,
+    half_height: f32,
+    digit: u8,
+    color: Color,
+) {
+    // Segmentos encendidos por dígito, en el orden a, b, c, d, e, f, g:
+    // a = arriba, b = derecha-arriba, c = derecha-abajo, d = abajo,
+    // e = izquierda-abajo, f = izquierda-arriba, g = medio.
+    const SEGMENTS: [u8; 10] = [
+        0b011_1111, // 0: a b c d e f
+        0b000_0110, // 1: b c
+        0b101_1011, // 2: a b g e d
+        0b100_1111, // 3: a b g c d
+        0b110_0110, // 4: f g b c
+        0b110_1101, // 5: a f g c d
+        0b111_1101, // 6: a f g e c d
+        0b000_0111, // 7: a b c
+        0b111_1111, // 8: todos
+        0b110_1111, // 9: a b c d f g
+    ];
+    let lit = SEGMENTS[digit as usize % 10];
+    // Coordenadas de cada segmento en el espacio del dígito (s horizontal
+    // -1..1, t vertical -1..1).
+    let segments: [(f32, f32, f32, f32, bool); 7] = [
+        (-0.75, 1.0, 0.75, 1.0, true),  // a
+        (0.75, 1.0, 0.75, 0.0, false),  // b
+        (0.75, 0.0, 0.75, -1.0, false), // c
+        (-0.75, -1.0, 0.75, -1.0, true), // d
+        (-0.75, 0.0, -0.75, -1.0, false), // e
+        (-0.75, 1.0, -0.75, 0.0, false), // f
+        (-0.75, 0.0, 0.75, 0.0, true),  // g
+    ];
+    const THICKNESS: f32 = 0.20;
+    // Visto desde atrás, la horizontal del dígito corre hacia -y para que el
+    // número se lea sin espejarse.
+    let place = |s: f32, t: f32| origin + Vec3::new(0.0, -s * half_width, t * half_height);
+    for (index, (s0, t0, s1, t1, horizontal)) in segments.into_iter().enumerate() {
+        if lit & (1 << index) == 0 {
+            continue;
+        }
+        // Marco del segmento: a lo largo del segmento y el espesor al costado.
+        let (s0, s1, t0, t1) = if horizontal {
+            (s0, s1, t0 - THICKNESS, t1 + THICKNESS)
+        } else {
+            // En los segmentos verticales t0 > t1: se ordenan para que el
+            // cuadrilátero quede con la normal hacia -x y no se descarte.
+            (
+                s0 - THICKNESS * 0.8,
+                s1 + THICKNESS * 0.8,
+                t0.min(t1),
+                t0.max(t1),
+            )
+        };
+        // Orden que deja la normal hacia -x.
+        quad(
+            mesh,
+            place(s0, t0),
+            place(s1, t0),
+            place(s1, t1),
+            place(s0, t1),
+            color,
+        );
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Malla del jugador
 // ---------------------------------------------------------------------------
@@ -497,17 +687,18 @@ pub fn player_mesh_with_kit(
     let spine = rig.chest - rig.pelvis;
     let shoulder_mid = (rig.shoulders[0] + rig.shoulders[1]) * 0.5;
     let upper = shoulder_mid - rig.chest;
-    // Perfil del torso: cintura angosta, pecho ancho y una pendiente de
-    // trapecio que baja hasta el cuello en vez de cortar en una repisa plana.
+    // Perfil del torso: cintura angosta, pecho ancho, dorsales que abren hacia
+    // los hombros y una pendiente de trapecio que baja hasta el cuello en vez
+    // de cortar en una repisa plana.
     let torso_profile = [
         (rig.pelvis - Vec3::new(0.0, 0.0, 0.06), 0.100, 0.140),
         (rig.pelvis + spine * 0.25, 0.092, 0.126),
         (rig.pelvis + spine * 0.55, 0.102, 0.142),
-        (rig.chest, 0.112, 0.168),
-        (rig.chest + upper * 0.50, 0.112, 0.184),
-        (rig.chest + upper * 0.82, 0.102, 0.178),
-        (rig.chest + upper * 0.97, 0.088, 0.156),
-        (rig.chest + upper * 1.04, 0.068, 0.104),
+        (rig.chest, 0.112, 0.170),
+        (rig.chest + upper * 0.50, 0.112, 0.192),
+        (rig.chest + upper * 0.82, 0.104, 0.186),
+        (rig.chest + upper * 0.97, 0.090, 0.170),
+        (rig.chest + upper * 1.04, 0.070, 0.120),
     ];
     let torso_indices: &[usize] = if high {
         &[0, 1, 2, 3, 4, 5, 6, 7]
@@ -526,31 +717,78 @@ pub fn player_mesh_with_kit(
             })
             .collect::<Vec<_>>(),
     );
+    let torso_segments = torso_seg;
     mesh.extend(&loft(
         &torso_rings,
-        torso_seg,
-        |_, band| {
-            if band == 0 {
+        torso_segments,
+        |segment, band| {
+            let base = if band == 0 {
                 shirt.shade(0.92)
             } else if band + 1 >= torso_rings.len() - 1 {
                 shirt.shade(1.03)
             } else {
                 shirt
-            }
+            };
+            kit.pattern.on_shirt(
+                base,
+                kit.trim,
+                segment,
+                band,
+                torso_segments,
+                torso_rings.len(),
+            )
         },
         Some(shirt.shade(0.80)),
         Some(shirt.shade(0.94)),
     ));
+    // Pectorales y abdomen: el volumen sale del perfil del torso y de una
+    // sombra suave bajo el pecho, no de bultos pegados que se ven como parches.
 
-    // Número en la espalda: panel fino que sigue la superficie posterior.
+    // Dorsal en la espalda: panel fino y dígitos de siete segmentos legibles.
     if kit.number {
+        let panel_center = rig.chest + Vec3::new(-0.108, 0.0, 0.012);
         mesh.extend_translated(
-            &Mesh3::cuboid(
-                Vec3::new(0.012, 0.070, 0.092),
-                rb_render::contrast_color(shirt).shade(0.88),
-            ),
-            rig.chest + Vec3::new(-0.108, 0.0, 0.010),
+            &Mesh3::cuboid(Vec3::new(0.010, 0.090, 0.104), shirt.shade(0.88)),
+            panel_center,
         );
+        // Los dígitos van apenas detrás del panel (la cámara mira desde -x) y
+        // en el color que contrasta con la camiseta.
+        let face_x = panel_center.x - 0.006;
+        let digit_color = rb_render::contrast_color(shirt);
+        let dorsal = b.dorsal;
+        if high && dorsal > 0 {
+            let tens = dorsal / 10;
+            let units = dorsal % 10;
+            if tens > 0 {
+                // Vistos desde atrás, +y queda a la izquierda de la pantalla:
+                // las decenas van en +y para leerse "27" y no "72".
+                draw_dorsal_digit(
+                    &mut mesh,
+                    Vec3::new(face_x, panel_center.y + 0.023, panel_center.z),
+                    0.011,
+                    0.024,
+                    tens,
+                    digit_color,
+                );
+                draw_dorsal_digit(
+                    &mut mesh,
+                    Vec3::new(face_x, panel_center.y - 0.023, panel_center.z),
+                    0.011,
+                    0.024,
+                    units,
+                    digit_color,
+                );
+            } else {
+                draw_dorsal_digit(
+                    &mut mesh,
+                    Vec3::new(face_x, panel_center.y, panel_center.z),
+                    0.013,
+                    0.027,
+                    units,
+                    digit_color,
+                );
+            }
+        }
     }
 
     // --- Shorts: pelvis y dos piernas de short que acompañan el muslo ---
@@ -572,7 +810,15 @@ pub fn player_mesh_with_kit(
     mesh.extend(&loft(
         &shorts_rings,
         torso_seg,
-        |_, _| shorts,
+        |segment, _| {
+            // Franja lateral del short en el color del ribete del kit.
+            let lateral = (std::f32::consts::TAU * segment as f32 / torso_seg as f32).sin();
+            if high && lateral.abs() > 0.9 {
+                kit.trim
+            } else {
+                shorts
+            }
+        },
         None,
         Some(shorts.shade(0.97)),
     ));
@@ -606,214 +852,106 @@ pub fn player_mesh_with_kit(
     }
 
     // --- Cuello y cuello de la camiseta ---
+    // El cuello arranca ancho en la base (trapecio que baja hacia los hombros)
+    // y se afina hacia la nuca: la silueta del hombro se lee como una pendiente
+    // y no como un tubo clavado en el pecho.
     let neck_base = rig.chest + upper * 1.0;
     let neck_points = if high {
         vec![
-            (neck_base - Vec3::new(0.0, 0.0, 0.020), 0.072, 0.068),
-            (neck_base + Vec3::new(0.0, 0.0, 0.035), 0.056, 0.053),
-            (rig.head + Vec3::new(0.0, 0.0, -0.085 * h), 0.056, 0.053),
+            (neck_base - Vec3::new(0.0, 0.0, 0.022), 0.072, 0.100),
+            (neck_base + Vec3::new(0.0, 0.0, 0.016), 0.058, 0.070),
+            (rig.head + Vec3::new(0.0, 0.0, -0.082 * h), 0.052, 0.051),
         ]
     } else {
         vec![
-            (neck_base - Vec3::new(0.0, 0.0, 0.015), 0.068, 0.064),
-            (rig.head + Vec3::new(0.0, 0.0, -0.085 * h), 0.056, 0.053),
+            (neck_base - Vec3::new(0.0, 0.0, 0.018), 0.068, 0.092),
+            (rig.head + Vec3::new(0.0, 0.0, -0.082 * h), 0.052, 0.051),
         ]
     };
     mesh.extend(&loft(
         &path_rings(&neck_points),
         limb_seg,
-        |_, _| skin.shade(0.94),
+        |_, band| {
+            // Sombra bajo la mandíbula y en la base del cuello: el pliegue del
+            // trapecio oscurece sin geometría extra.
+            if band == 0 {
+                skin.shade(0.90)
+            } else {
+                skin.shade(0.97)
+            }
+        },
         None,
         None,
     ));
     if high {
         let collar_rings = [
-            Ring::vertical(neck_base - Vec3::new(0.0, 0.0, 0.016), 0.066, 0.064),
-            Ring::vertical(neck_base + Vec3::new(0.0, 0.0, 0.006), 0.059, 0.057),
-            Ring::vertical(neck_base + Vec3::new(0.0, 0.0, 0.020), 0.054, 0.052),
+            Ring::vertical(neck_base + Vec3::new(0.0, 0.0, -0.004), 0.070, 0.090),
+            Ring::vertical(neck_base + Vec3::new(0.0, 0.0, 0.006), 0.060, 0.070),
+            Ring::vertical(neck_base + Vec3::new(0.0, 0.0, 0.016), 0.052, 0.056),
         ];
         mesh.extend(&loft(&collar_rings, limb_seg, |_, _| collar, None, None));
     }
 
-    // --- Cabeza: loft de cráneo con mandíbula, pómulos y frente ---
+    // --- Cabeza: cráneo, cara, pelo y barba ---
     let head = rig.head;
-    let head_profile = [
-        (-0.105, 0.030, 0.034),
-        (-0.093, 0.046, 0.050),
-        (-0.076, 0.062, 0.065),
-        (-0.052, 0.077, 0.077),
-        (-0.022, 0.086, 0.083),
-        (0.008, 0.090, 0.085),
-        (0.038, 0.088, 0.083),
-        (0.066, 0.078, 0.076),
-        (0.090, 0.050, 0.054),
-    ];
-    let head_indices: &[usize] = if high {
-        &[0, 1, 2, 3, 4, 5, 6, 7, 8]
-    } else {
-        &[0, 2, 4, 6, 8]
-    };
-    // La mandíbula varía por jugador: cara ancha y cuadrada o fina y alargada.
     let jaw = 0.94 + 0.12 * b.face;
+    let head_indices: &[usize] = if high {
+        &[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]
+    } else {
+        &[0, 3, 6, 9, 12]
+    };
     let head_rings: Vec<Ring> = head_indices
         .iter()
         .map(|index| {
-            let (z, depth, head_width) = head_profile[*index];
-            let (depth, head_width) = if *index <= 3 {
-                (depth * jaw, head_width * jaw)
-            } else {
-                (depth, head_width)
-            };
-            Ring::vertical(head + Vec3::new(0.0, 0.0, z * h), depth * h, head_width * h)
+            let (z, depth, head_width) = HEAD_PROFILE[*index];
+            // La mandíbula se abre o se afina sólo en la mitad inferior.
+            let lower = (-z / 0.11).clamp(0.0, 1.0);
+            let factor = 1.0 + (jaw - 1.0) * lower;            Ring::vertical(
+                head + Vec3::new(0.0, 0.0, z * h),
+                depth * factor * h * HEAD_DEPTH_SCALE,
+                head_width * factor * h * HEAD_WIDTH_SCALE,
+            )
         })
         .collect();
-    let beard = b.beard;
     mesh.extend(&loft(
         &head_rings,
         head_seg,
         |segment, band| {
             let front = (std::f32::consts::TAU * segment as f32 / head_seg as f32).cos();
-            let facial_hair = match beard {
-                1 if band <= 2 && front > 0.2 => Some(skin.lerp(hair, 0.4)),
-                2 if band <= 2 && front > 0.0 => Some(hair.shade(0.92)),
-                3 if front > 0.2 && (band == 0 || band == 2) => Some(hair.shade(0.92)),
-                _ => None,
-            };
-            facial_hair.unwrap_or_else(|| {
-                skin.shade(if band <= 1 {
-                    0.97
-                } else if band >= 5 {
+            let z = HEAD_PROFILE[head_indices[band]].0;
+            if b.beard >= 1 && z < -0.025 && front > 0.15 {
+                // Sombra de barba sobre la piel: la barba incipiente es sólo
+                // sombra y la completa suma la cáscara del mentón.
+                skin.lerp(hair, if b.beard == 1 { 0.42 } else { 0.30 })
+            } else {
+                skin.shade(if z < -0.06 {
+                    0.96
+                } else if z > 0.03 {
                     1.02
                 } else {
                     1.0
                 })
-            })
+            }
         },
         Some(skin.shade(0.92)),
         Some(skin),
     ));
     if high {
-        // Pómulos: dos bultos apenas marcados sobre la cara media.
-        for side in [-1.0f32, 1.0] {
-            mesh.extend_translated(
-                &Mesh3::sphere(1.0, 1, 3, skin.shade(1.01)).scaled(Vec3::new(
-                    0.010 * h,
-                    0.018 * h,
-                    0.010 * h,
-                )),
-                head + Vec3::new(0.070 * h, side * 0.052 * h, -0.016 * h),
-            );
-        }
-        // Nariz: cuña de tres caras pegada a la cara.
-        let x0 = head.x + 0.086 * h;
-        let nose_half = (0.015 + 0.005 * b.face) * h;
-        let nose_len = (0.026 + 0.008 * b.face) * h;
-        let bridge = Vec3::new(x0, head.y, head.z + 0.020 * h);
-        let left = Vec3::new(x0 - 0.002 * h, head.y - nose_half, head.z - 0.028 * h);
-        let right = Vec3::new(x0 - 0.002 * h, head.y + nose_half, head.z - 0.028 * h);
-        let tip = Vec3::new(x0 + nose_len, head.y, head.z - 0.030 * h);
-        let nose = skin.shade(0.90);
-        triangle(&mut mesh, bridge, left, tip, nose);
-        triangle(&mut mesh, bridge, tip, right, nose);
-        triangle(&mut mesh, left, right, tip, nose.shade(0.9));
-        // Ojos: esclerótica clara y pupila oscura apoyadas sobre la curva real
-        // de la cara (si no, quedan como una máscara flotante).
-        let surface_x = |y: f32| {
-            let half = (0.085 * h).max(1e-4);
-            let inside = (1.0 - (y / half).powi(2)).max(0.0);
-            0.090 * h * inside.sqrt()
-        };
-        for side in [-1.0f32, 1.0] {
-            let y = side * 0.030 * h;
-            let x = head.x + surface_x(y) * 0.995 + 0.001;
-            let z = head.z + 0.002 * h;
-            quad(
-                &mut mesh,
-                Vec3::new(x, head.y + y - 0.011 * h, z - 0.005 * h),
-                Vec3::new(x, head.y + y + 0.011 * h, z - 0.006 * h),
-                Vec3::new(x, head.y + y + 0.011 * h, z + 0.006 * h),
-                Vec3::new(x, head.y + y - 0.011 * h, z + 0.005 * h),
-                Color::rgb(232, 228, 220),
-            );
-            quad(
-                &mut mesh,
-                Vec3::new(x + 0.002 * h, head.y + y - 0.0045 * h, z - 0.0045 * h),
-                Vec3::new(x + 0.002 * h, head.y + y + 0.0045 * h, z - 0.0045 * h),
-                Vec3::new(x + 0.002 * h, head.y + y + 0.0045 * h, z + 0.0045 * h),
-                Vec3::new(x + 0.002 * h, head.y + y - 0.0045 * h, z + 0.0045 * h),
-                Color::rgb(30, 24, 22),
-            );
-            // Párpado: una sombra fina arriba del ojo lo hunde en la cara.
-            quad(
-                &mut mesh,
-                Vec3::new(x + 0.001 * h, head.y + y - 0.011 * h, z + 0.006 * h),
-                Vec3::new(x + 0.001 * h, head.y + y + 0.011 * h, z + 0.006 * h),
-                Vec3::new(x + 0.001 * h, head.y + y + 0.011 * h, z + 0.009 * h),
-                Vec3::new(x + 0.001 * h, head.y + y - 0.011 * h, z + 0.009 * h),
-                skin.shade(0.82),
-            );
-            // Arco superciliar: el hueso de la ceja, apenas salido.
-            mesh.extend_translated(
-                &Mesh3::cuboid(
-                    Vec3::new(0.014 * h, 0.036 * h, 0.010 * h),
-                    skin.shade(0.99),
-                ),
-                head + Vec3::new(0.072 * h, y, 0.032 * h),
-            );
-            // Ceja: apenas arqueada sobre el ojo.
-            quad(
-                &mut mesh,
-                Vec3::new(x + 0.001 * h, head.y + y - 0.014 * h, z + 0.013 * h),
-                Vec3::new(x + 0.001 * h, head.y + y + 0.013 * h, z + 0.014 * h),
-                Vec3::new(x + 0.001 * h, head.y + y + 0.013 * h, z + 0.019 * h),
-                Vec3::new(x + 0.001 * h, head.y + y - 0.014 * h, z + 0.018 * h),
-                hair.shade(0.85),
-            );
-        }
-        // Boca: labio superior, línea oscura y labio inferior sobre la curva.
-        let mouth_y = 0.020 * h;
-        let mouth_x = head.x + surface_x(mouth_y) * 0.99 + 0.001;
-        let mouth_half = (0.022 + 0.008 * b.face) * h;
-        quad(
+        face_features(
             &mut mesh,
-            Vec3::new(mouth_x, head.y - mouth_half, head.z - 0.066 * h),
-            Vec3::new(mouth_x, head.y + mouth_half, head.z - 0.066 * h),
-            Vec3::new(mouth_x, head.y + mouth_half, head.z - 0.060 * h),
-            Vec3::new(mouth_x, head.y - mouth_half, head.z - 0.060 * h),
-            skin.shade(0.78),
+            head,
+            h,
+            jaw,
+            skin,
+            hair,
+            &FaceParams::from_build(&b),
+            head_seg,
         );
-        quad(
-            &mut mesh,
-            Vec3::new(mouth_x, head.y - mouth_half * 0.85, head.z - 0.060 * h),
-            Vec3::new(mouth_x, head.y + mouth_half * 0.85, head.z - 0.060 * h),
-            Vec3::new(mouth_x, head.y + mouth_half * 0.85, head.z - 0.056 * h),
-            Vec3::new(mouth_x, head.y - mouth_half * 0.85, head.z - 0.056 * h),
-            skin.shade(0.82),
-        );
-        // Orejas.
-        for side in [-1.0f32, 1.0] {
-            mesh.extend_translated(
-                &Mesh3::sphere(1.0, 1, 3, skin.shade(0.95)).scaled(Vec3::new(
-                    0.010 * h,
-                    0.008 * h,
-                    0.022 * h,
-                )),
-                head + Vec3::new(-0.010 * h, side * 0.078 * h, -0.004 * h),
-            );
-            // Patilla: pelo corto delante de la oreja, del color del peinado.
-            mesh.extend_translated(
-                &Mesh3::cuboid(
-                    Vec3::new(0.018 * h, 0.010 * h, 0.050 * h),
-                    hair.shade(0.95),
-                ),
-                head + Vec3::new(-0.006 * h, side * 0.080 * h, 0.008 * h),
-            );
-        }
     } else {
-        // A lo lejos alcanza con ojos oscuros y la boca.
+        // A lo lejos alcanza con ojos oscuros.
         for side in [-1.0f32, 1.0] {
             let y = side * 0.030 * h;
-            let x = head.x + 0.085 * h;
+            let x = head.x + 0.084 * h;
             let z = head.z + 0.002 * h;
             quad(
                 &mut mesh,
@@ -826,185 +964,74 @@ pub fn player_mesh_with_kit(
         }
     }
 
-    // --- Pelo: casco sobre la coronilla según el peinado ---
-    let mut hair_rings: Vec<Ring> = Vec::new();
-    match b.hair_style {
-        6 => {} // pelado
-        2 => {
-            // Rapado: casco fino y pegado.
-            hair_rings.push(Ring::vertical(
-                head + Vec3::new(-0.004 * h, 0.0, 0.050 * h),
-                0.085 * h,
-                0.082 * h,
-            ));
-            hair_rings.push(Ring::vertical(
-                head + Vec3::new(-0.006 * h, 0.0, 0.086 * h),
-                0.058 * h,
-                0.061 * h,
-            ));
-        }
-        1 => {
-            // Alto con volumen.
-            hair_rings.push(Ring::vertical(
-                head + Vec3::new(-0.004 * h, 0.0, 0.052 * h),
-                0.088 * h,
-                0.085 * h,
-            ));
-            hair_rings.push(Ring::vertical(
-                head + Vec3::new(-0.008 * h, 0.0, 0.100 * h),
-                0.066 * h,
-                0.070 * h,
-            ));
-            hair_rings.push(Ring::vertical(
-                head + Vec3::new(-0.010 * h, 0.0, 0.124 * h),
-                0.030 * h,
-                0.034 * h,
-            ));
-        }
-        3 => {
-            // Largo atrás: el último anillo vive detrás del cráneo.
-            hair_rings.push(Ring::vertical(
-                head + Vec3::new(-0.006 * h, 0.0, 0.048 * h),
-                0.086 * h,
-                0.083 * h,
-            ));
-            hair_rings.push(Ring::vertical(
-                head + Vec3::new(-0.014 * h, 0.0, 0.086 * h),
-                0.070 * h,
-                0.072 * h,
-            ));
-            hair_rings.push(Ring::vertical(
-                head + Vec3::new(-0.030 * h, 0.0, 0.060 * h),
-                0.070 * h,
-                0.074 * h,
-            ));
-            hair_rings.push(Ring::vertical(
-                head + Vec3::new(-0.040 * h, 0.0, 0.010 * h),
-                0.055 * h,
-                0.070 * h,
-            ));
-        }
-        4 => {
-            // Raya al costado: casco corrido.
-            hair_rings.push(Ring::vertical(
-                head + Vec3::new(-0.004 * h, 0.006 * h, 0.050 * h),
-                0.086 * h,
-                0.083 * h,
-            ));
-            hair_rings.push(Ring::vertical(
-                head + Vec3::new(-0.006 * h, 0.010 * h, 0.094 * h),
-                0.062 * h,
-                0.066 * h,
-            ));
-            hair_rings.push(Ring::vertical(
-                head + Vec3::new(-0.008 * h, 0.014 * h, 0.110 * h),
-                0.028 * h,
-                0.032 * h,
-            ));
-        }
-        5 => {
-            // Afro: volumen parejo alrededor.
-            hair_rings.push(Ring::vertical(
-                head + Vec3::new(-0.006 * h, 0.0, 0.056 * h),
-                0.096 * h,
-                0.093 * h,
-            ));
-            hair_rings.push(Ring::vertical(
-                head + Vec3::new(-0.010 * h, 0.0, 0.104 * h),
-                0.080 * h,
-                0.084 * h,
-            ));
-            hair_rings.push(Ring::vertical(
-                head + Vec3::new(-0.012 * h, 0.0, 0.134 * h),
-                0.038 * h,
-                0.042 * h,
-            ));
-        }
-        7 => {
-            // Rodete: casco corto con un moño atrás.
-            hair_rings.push(Ring::vertical(
-                head + Vec3::new(-0.004 * h, 0.0, 0.050 * h),
-                0.085 * h,
-                0.082 * h,
-            ));
-            hair_rings.push(Ring::vertical(
-                head + Vec3::new(-0.006 * h, 0.0, 0.090 * h),
-                0.060 * h,
-                0.063 * h,
-            ));
-            hair_rings.push(Ring::vertical(
-                head + Vec3::new(-0.030 * h, 0.0, 0.096 * h),
-                0.020 * h,
-                0.018 * h,
-            ));
-        }
-        _ => {
-            // Corto parejo.
-            hair_rings.push(Ring::vertical(
-                head + Vec3::new(-0.004 * h, 0.0, 0.048 * h),
-                0.085 * h,
-                0.082 * h,
-            ));
-            hair_rings.push(Ring::vertical(
-                head + Vec3::new(-0.006 * h, 0.0, 0.088 * h),
-                0.060 * h,
-                0.063 * h,
-            ));
-            hair_rings.push(Ring::vertical(
-                head + Vec3::new(-0.008 * h, 0.0, 0.106 * h),
-                0.024 * h,
-                0.028 * h,
-            ));
-        }
-    }
-    if hair_rings.len() >= 2 {
-        let last = hair_rings.len() - 1;
-        mesh.extend(&loft(
-            &hair_rings,
-            head_seg,
-            |_, band| {
-                if band == last - 1 {
-                    hair.shade(0.92)
-                } else {
-                    hair
-                }
-            },
-            None,
-            Some(hair.shade(0.88)),
-        ));
-    }
+    // Pelo y barba como volúmenes sobre el cráneo.
+    hair_volume(&mut mesh, head, h, &b, detail);
+    beard_volume(&mut mesh, head, h, jaw, hair, &b, detail);
 
-    // --- Brazos: deltoides, bíceps, codo, antebrazo y mano ---
+    // --- Brazos: deltoides, bíceps, codo, antebrazo y mano con dedos ---
     let long_sleeve = b.sleeve >= 0.9;
     for index in 0..2 {
+        let side = side_of(index);
         let shoulder = rig.shoulders[index];
         let elbow = rig.elbows[index];
         let hand = rig.hands[index];
         let arm_dir = (elbow - shoulder).normalized_or(Vec3::new(0.0, 0.0, -1.0));
         let fore_dir = (hand - elbow).normalized_or(arm_dir);
-        let upper_len = (elbow - shoulder).length();
-        let fore_len = (hand - elbow).length();
+        let upper_arm = elbow - shoulder;
+        let fore_arm = hand - elbow;
+        let upper_len = upper_arm.length();
+        let fore_len = fore_arm.length();
         let arm_len = (upper_len + fore_len).max(0.1);
         let sleeve_len = (0.08 + 0.50 * b.sleeve).min(arm_len * 0.95);
         let sleeve_fraction = sleeve_len / arm_len;
 
+        // Deltoides: cáscara redondeada sobre la unión con el torso. Hecha de
+        // anillos (no de esfera de dos anillos, que degenera en cono) para que
+        // el hombro sea una curva suave.
+        if high {
+            let deltoid = [
+                Ring::vertical(shoulder + Vec3::new(0.0, 0.0, -0.048), 0.032, 0.034),
+                Ring::vertical(shoulder + Vec3::new(0.0, 0.0, -0.014), 0.048, 0.052),
+                Ring::vertical(shoulder + Vec3::new(0.0, 0.0, 0.016), 0.026, 0.032),
+            ];
+            mesh.extend(&loft(
+                &deltoid,
+                5,
+                |_, band| {
+                    if band == 0 {
+                        shirt.shade(0.94)
+                    } else {
+                        shirt.shade(1.01)
+                    }
+                },
+                Some(shirt.shade(0.9)),
+                Some(shirt.shade(1.02)),
+            ));
+        }
+
         let arm_points: Vec<(Vec3, f32, f32)> = if high {
             vec![
-                // Anillo deltoides bien ancho: tapa la unión con el torso y da
-                // el hombro redondeado sin una costura visible.
-                (shoulder + arm_dir * 0.018, 0.067, 0.064),
-                (shoulder + (elbow - shoulder) * 0.40, 0.053, 0.051),
-                (shoulder + (elbow - shoulder) * 0.80, 0.046, 0.044),
-                (elbow, 0.042, 0.041),
-                (elbow + (hand - elbow) * 0.55, 0.046, 0.043),
-                (hand - fore_dir * 0.030, 0.030, 0.028),
+                // El tubo arranca dentro del deltoides y se ensancha en el
+                // bíceps: el hombro es una curva, no un cono.
+                (shoulder + arm_dir * 0.010, 0.044, 0.045),
+                (shoulder + upper_arm * 0.30, 0.052, 0.051),
+                (shoulder + upper_arm * 0.55, 0.050, 0.048),
+                (shoulder + upper_arm * 0.80, 0.044, 0.043),
+                // Rodeo del codo: un anillo a cada lado evita el pellizco cuando
+                // el brazo se dobla al máximo (remate, estirada).
+                (elbow - arm_dir * 0.022, 0.043, 0.042),
+                (elbow, 0.041, 0.040),
+                (elbow + fore_dir * 0.024, 0.044, 0.042),
+                (elbow + fore_arm * 0.50, 0.045, 0.042),
+                (hand - fore_dir * 0.042, 0.030, 0.027),
             ]
         } else {
             vec![
-                (shoulder + arm_dir * 0.018, 0.064, 0.061),
-                (shoulder + (elbow - shoulder) * 0.70, 0.048, 0.046),
-                (elbow, 0.042, 0.041),
-                (hand - fore_dir * 0.030, 0.032, 0.030),
+                (shoulder + arm_dir * 0.010, 0.042, 0.043),
+                (shoulder + upper_arm * 0.60, 0.047, 0.045),
+                (elbow, 0.041, 0.040),
+                (elbow + fore_arm * 0.50, 0.043, 0.041),
+                (hand - fore_dir * 0.042, 0.031, 0.028),
             ]
         };
         let arm_rings = path_rings(
@@ -1019,16 +1046,21 @@ pub fn player_mesh_with_kit(
             distances[ring] = distances[ring - 1]
                 + (arm_rings[ring].center - arm_rings[ring - 1].center).length();
         }
+        let sleeve_band = |band: usize| -> bool {
+            let midpoint = (distances[band] + distances[band + 1]) * 0.5 / arm_len;
+            midpoint < sleeve_fraction
+        };
         let arm_color = |band: usize| -> Color {
             let midpoint = (distances[band] + distances[band + 1]) * 0.5 / arm_len;
-            if midpoint < sleeve_fraction {
-                shirt.shade(1.02)
-            } else if long_sleeve {
-                if midpoint < 0.92 {
-                    shirt.shade(0.98)
+            if sleeve_band(band) {
+                // Sombra bajo la axila en el primer tramo de la manga.
+                if band == 0 {
+                    shirt.shade(0.93)
                 } else {
-                    skin
+                    shirt.shade(1.02)
                 }
+            } else if long_sleeve && midpoint < 0.92 {
+                shirt.shade(0.98)
             } else {
                 skin
             }
@@ -1040,64 +1072,164 @@ pub fn player_mesh_with_kit(
             Some(shirt.shade(1.05)),
             Some(skin.shade(0.95)),
         ));
+        // Puño de la manga: una banda fina al final del tramo de tela.
+        if high {
+            let cuff_band = (0..arm_rings.len() - 1)
+                .filter(|band| sleeve_band(*band))
+                .last();
+            if let Some(band) = cuff_band {
+                let ring = arm_rings[band + 1];
+                let ring_before = arm_rings[band];
+                let cuff_rings = [
+                    Ring {
+                        center: ring_before.center,
+                        ..ring_before
+                    },
+                    Ring {
+                        center: ring.center,
+                        ru: ring.ru * 1.04,
+                        rv: ring.rv * 1.04,
+                        ..ring
+                    },
+                ];
+                mesh.extend(&loft(
+                    &cuff_rings,
+                    limb_seg,
+                    |_, _| shirt.shade(0.88),
+                    None,
+                    None,
+                ));
+            }
+        }
 
-        // Mano: palma aplanada (más ancha que profunda) con surcos de dedos
-        // pintados por segmento y pulgar aparte.
-        let hand_points: Vec<(Vec3, f32, f32)> = if b.keeper {
-            vec![
-                (hand - fore_dir * 0.030, 0.030, 0.038),
-                (hand + fore_dir * 0.045, 0.038, 0.055),
-                (hand + fore_dir * 0.105, 0.030, 0.044),
-            ]
-        } else if high {
-            vec![
-                (hand - fore_dir * 0.030, 0.022, 0.026),
-                (hand + fore_dir * 0.040, 0.026, 0.040),
-                (hand + fore_dir * 0.100, 0.019, 0.030),
-            ]
-        } else {
-            vec![
-                (hand - fore_dir * 0.030, 0.024, 0.026),
-                (hand + fore_dir * 0.080, 0.022, 0.032),
-            ]
-        };
+        // --- Mano ---
+        // Marco propio de la mano: adelante a lo largo del antebrazo, lateral
+        // hacia los costados y normal de la palma.
+        let forward = fore_dir;
+        let lateral = (Vec3::new(0.0, 1.0, 0.0) - forward * forward.y)
+            .normalized_or(Vec3::new(0.0, 1.0, 0.0));
+        let palm_normal = forward
+            .cross(lateral)
+            .normalized_or(Vec3::new(0.0, 0.0, 1.0));
         let (hand_color, cuff_color) = if b.keeper {
             (b.glove, b.glove.shade(0.82))
         } else {
             (skin.shade(1.04), skin.shade(0.96))
         };
-        let hand_rings = path_rings(&hand_points);
-        mesh.extend(&loft(
-            &hand_rings,
-            if high { 5 } else { 4 },
-            |segment, band| {
-                if band == 0 {
-                    cuff_color
-                } else if high && segment % 2 == 1 {
-                    // Surco entre dedos: una sombra suave, no geometría extra.
-                    hand_color.shade(0.84)
-                } else {
-                    hand_color
-                }
-            },
-            Some(cuff_color),
-            Some(hand_color.shade(0.94)),
-        ));
-        if high {
-            // Pulgar: corto, hacia adentro y algo adelante, del lado del cuerpo.
-            let thumb_from =
-                hand + fore_dir * 0.025 + Vec3::new(0.010, -side_of(index) * 0.024, 0.0);
-            let thumb_to = thumb_from
-                + Vec3::new(0.024, -side_of(index) * 0.006, -0.034)
-                + fore_dir * 0.020;
-            mesh.extend(&Mesh3::tube(
-                thumb_from,
-                thumb_to,
-                0.011,
-                0.007,
-                3,
-                hand_color.shade(0.98),
+        if high && !b.keeper {
+            // Palma: anillo ancho y chato que se angosta en la muñeca.
+            let palm_rings = [
+                Ring {
+                    center: hand - forward * 0.024,
+                    u: lateral,
+                    v: palm_normal,
+                    ru: 0.024,
+                    rv: 0.014,
+                },
+                Ring {
+                    center: hand + forward * 0.020,
+                    u: lateral,
+                    v: palm_normal,
+                    ru: 0.029,
+                    rv: 0.015,
+                },
+                Ring {
+                    center: hand + forward * 0.058,
+                    u: lateral,
+                    v: palm_normal,
+                    ru: 0.027,
+                    rv: 0.012,
+                },
+            ];
+            mesh.extend(&loft(
+                &palm_rings,
+                5,
+                |_, band| {
+                    if band == 0 {
+                        cuff_color
+                    } else {
+                        hand_color
+                    }
+                },
+                Some(cuff_color),
+                Some(hand_color.shade(0.94)),
             ));
+            // Cuatro dedos: tubos cortos con largo y apertura distintos, del
+            // índice al meñique.
+            let finger_offsets = [-0.0150f32, -0.0050, 0.0050, 0.0150];
+            for (finger, offset) in finger_offsets.iter().enumerate() {
+                // Índice y mayor más largos que anular y meñique, como la mano
+                // real, y pegados entre sí: se leen como dedos, no como rastrillo.
+                let spread = 1.0 + 0.08 * (finger as f32 - 1.5).abs();
+                let length = 0.030 - 0.003 * finger as f32 + 0.004 * (1.0 - b.face);
+                let base = hand + forward * 0.052 + lateral * *offset;
+                let tip = base
+                    + forward * (length * spread)
+                    + lateral * (*offset * 0.18)
+                    - palm_normal * 0.004;
+                mesh.extend(&Mesh3::tube(base, tip, 0.0082, 0.0058, 3, hand_color));
+            }
+            // Pulgar: nace al costado interno de la palma y apunta adelante.
+            let thumb_base =
+                hand + forward * 0.008 + lateral * (-side * 0.026) + palm_normal * 0.004;
+            let thumb_tip = thumb_base
+                + forward * 0.026
+                + lateral * (-side * 0.010)
+                + palm_normal * 0.008;
+            mesh.extend(&Mesh3::tube(
+                thumb_base,
+                thumb_tip,
+                0.0090,
+                0.0060,
+                3,
+                hand_color.shade(0.97),
+            ));
+        } else {
+            // Lejos (o arquero con guante): manopla simple con surcos pintados.
+            let hand_points: Vec<(Vec3, f32, f32)> = if b.keeper {
+                vec![
+                    (hand - fore_dir * 0.030, 0.030, 0.038),
+                    (hand + fore_dir * 0.045, 0.038, 0.055),
+                    (hand + fore_dir * 0.105, 0.030, 0.044),
+                ]
+            } else {
+                vec![
+                    (hand - fore_dir * 0.030, 0.024, 0.026),
+                    (hand + fore_dir * 0.080, 0.022, 0.032),
+                ]
+            };
+            let hand_rings = path_rings(&hand_points);
+            mesh.extend(&loft(
+                &hand_rings,
+                if high { 5 } else { 4 },
+                |segment, band| {
+                    if band == 0 {
+                        cuff_color
+                    } else if high && segment % 2 == 1 {
+                        // Surco entre dedos: una sombra suave, no geometría extra.
+                        hand_color.shade(0.84)
+                    } else {
+                        hand_color
+                    }
+                },
+                Some(cuff_color),
+                Some(hand_color.shade(0.94)),
+            ));
+            if high {
+                let thumb_from =
+                    hand + fore_dir * 0.025 + Vec3::new(0.010, -side_of(index) * 0.024, 0.0);
+                let thumb_to = thumb_from
+                    + Vec3::new(0.024, -side_of(index) * 0.006, -0.034)
+                    + fore_dir * 0.020;
+                mesh.extend(&Mesh3::tube(
+                    thumb_from,
+                    thumb_to,
+                    0.011,
+                    0.007,
+                    3,
+                    hand_color.shade(0.98),
+                ));
+            }
         }
     }
 
@@ -1154,7 +1286,8 @@ pub fn player_mesh_with_kit(
                     sock
                 }
             },
-            Some(skin_leg),
+            // La tapa de arriba queda bajo el short: si asoma, debe ser tela.
+            Some(shorts),
             Some(sock.shade(0.9)),
         ));
         // Botín: cuerpo alargado hacia la punta y suela plana.
@@ -1265,6 +1398,7 @@ pub fn referee_build() -> PlayerBuild {
         beard: 0,
         glove: Color::rgb(232, 232, 238),
         boot: Color::rgb(18, 18, 22),
+        dorsal: 0,
     }
 }
 
@@ -1287,6 +1421,722 @@ fn side_of(index: usize) -> f32 {
     } else {
         1.0
     }
+}
+
+// ---------------------------------------------------------------------------
+// Cabeza: perfil, rasgos de la cara, pelo y barba
+// ---------------------------------------------------------------------------
+
+/// Perfil del cráneo en el espacio local de la cabeza: `(z, profundidad, ancho)`
+/// del mentón a la coronilla. Los anillos bajos son la mandíbula y los pómulos;
+/// los altos, la frente y el parietal.
+/// El cráneo humano es más profundo que ancho: se estira en el eje de la
+/// mirada y se angosta a los costados. Se aplica a cráneo, pelo y barba para
+/// que la cara no quede chata.
+const HEAD_DEPTH_SCALE: f32 = 1.07;
+const HEAD_WIDTH_SCALE: f32 = 0.93;
+
+const HEAD_PROFILE: [(f32, f32, f32); 13] = [
+    (-0.108, 0.024, 0.030),
+    (-0.100, 0.038, 0.042),
+    (-0.088, 0.052, 0.054),
+    (-0.072, 0.064, 0.064),
+    (-0.054, 0.074, 0.072),
+    (-0.034, 0.081, 0.078),
+    (-0.014, 0.085, 0.081),
+    (0.006, 0.087, 0.083),
+    (0.028, 0.086, 0.082),
+    (0.050, 0.081, 0.078),
+    (0.072, 0.070, 0.069),
+    (0.090, 0.048, 0.050),
+    (0.100, 0.020, 0.024),
+];
+
+/// Perfil del cráneo a una altura `z` (en unidades de cabeza, relativa al
+/// centro): interpola entre anillos y aplica el factor de mandíbula a la mitad
+/// inferior para que cada jugador tenga su forma de cara.
+fn head_profile_at(z: f32, jaw: f32) -> (f32, f32) {
+    let first = HEAD_PROFILE[0].0;
+    let last = HEAD_PROFILE[HEAD_PROFILE.len() - 1].0;
+    let z = z.clamp(first, last);
+    let mut previous = HEAD_PROFILE[0];
+    for &ring in &HEAD_PROFILE[1..] {
+        if z <= ring.0 {
+            let span = (ring.0 - previous.0).max(1e-6);
+            let t = ((z - previous.0) / span).clamp(0.0, 1.0);
+            let depth = previous.1 + (ring.1 - previous.1) * t;
+            let width = previous.2 + (ring.2 - previous.2) * t;
+            // Mandíbula: se afina o ensancha la mitad inferior de la cara.
+            let lower = (-z / 0.11).clamp(0.0, 1.0);
+            let factor = 1.0 + (jaw - 1.0) * lower;
+            return (depth * factor, width * factor);
+        }
+        previous = ring;
+    }
+    (previous.1, previous.2)
+}
+
+/// Rasgos faciales de un jugador: medidas que varían por contextura para que
+/// dos caras no sean la misma calcomanía.
+#[derive(Debug, Clone, Copy)]
+struct FaceParams {
+    /// Separación de los ojos desde el centro, en metros.
+    eye_spacing: f32,
+    eye_width: f32,
+    eye_height: f32,
+    brow_thickness: f32,
+    /// Inclinación de la ceja: positivo la sube hacia afuera.
+    brow_tilt: f32,
+    nose_width: f32,
+    /// Cuánto sobresale la punta de la nariz.
+    nose_protrusion: f32,
+    mouth_width: f32,
+    /// Curva de la boca: positivo sonrisa, negativo seriedad.
+    mouth_curve: f32,
+    ear_size: f32,
+    /// Color del iris.
+    iris: Color,
+}
+
+impl FaceParams {
+    fn from_build(build: &PlayerBuild) -> Self {
+        let hash = (build.face * 997.0) as u32
+            ^ ((build.hair_style as u32) << 5)
+            ^ ((build.beard as u32) << 9)
+            ^ ((build.head * 100.0) as u32) << 13;
+        let unit = |shift: u32| ((hash >> shift) & 15) as f32 / 15.0;
+        let iris_palette = [
+            Color::rgb(62, 42, 28),
+            Color::rgb(86, 56, 30),
+            Color::rgb(70, 82, 48),
+            Color::rgb(66, 84, 96),
+            Color::rgb(40, 44, 40),
+        ];
+        Self {
+            eye_spacing: (0.027 + 0.006 * build.face) * build.head,
+            eye_width: (0.0110 + 0.0030 * (1.0 - build.face)) * build.head,
+            eye_height: (0.0055 + 0.0015 * unit(2)) * build.head,
+            brow_thickness: (0.0040 + 0.0022 * unit(4)) * build.head,
+            brow_tilt: unit(6) * 2.0 - 1.0,
+            nose_width: (0.011 + 0.006 * build.face) * build.head,
+            nose_protrusion: (0.016 + 0.008 * unit(8)) * build.head,
+            mouth_width: (0.022 + 0.010 * build.face) * build.head,
+            // La mayoría de las caras quedan neutras y algunas sonríen o se
+            // ponen serias: no todos los jugadores tienen la misma expresión.
+            mouth_curve: (unit(10) - 0.45) * 1.4,
+            ear_size: (0.9 + 0.3 * unit(12)) * build.head,
+            iris: iris_palette[(hash >> 3) as usize % iris_palette.len()],
+        }
+    }
+}
+
+/// Punto sobre la piel de la cara para un desplazamiento `(y, z)` respecto del
+/// centro de la cabeza (en metros): resuelve la faceta real del anillo del
+/// cráneo a esa altura. El cráneo es un polígono inscripto en la elipse, así que
+/// usar la elipse ideal dejaría los rasgos flotando o escondidos; acá se
+/// interpola sobre la faceta.
+fn head_surface(
+    head: Vec3,
+    h: f32,
+    jaw: f32,
+    y: f32,
+    z: f32,
+    forward: f32,
+    segments: usize,
+) -> Vec3 {    let (depth, width) = head_profile_at(z / h.max(1e-4), jaw);
+    let depth = depth * HEAD_DEPTH_SCALE;
+    let width = width * HEAD_WIDTH_SCALE;
+    let half = (width * h).max(1e-4);
+    let ratio = (y / half).clamp(-0.999, 0.999);
+    let segments = segments.max(3);
+    let step = std::f32::consts::TAU / segments as f32;
+    // Vértice i del anillo: (x, y) = (cos θᵢ, sin θᵢ) escalado por la elipse.
+    let mut x = (1.0 - ratio * ratio).max(0.0).sqrt();
+    for index in 0..segments {
+        let (sa, ca) = ((index as f32 * step).sin(), (index as f32 * step).cos());
+        let (sb, cb) = (
+            ((index + 1) as f32 * step).sin(),
+            ((index + 1) as f32 * step).cos(),
+        );
+        let (lo, hi) = if sa <= sb { (sa, sb) } else { (sb, sa) };
+        if ratio >= lo && ratio <= hi {
+            let t = (ratio - lo) / (hi - lo).max(1e-6);
+            let (xa, xb) = if sa <= sb { (ca, cb) } else { (cb, ca) };
+            x = xa + (xb - xa) * t;
+            break;
+        }
+    }
+    head + Vec3::new(depth * h * x + forward, y, z)
+}
+
+/// Rasgos de la cara para el nivel de detalle alto: ojos con mirada, cejas
+/// inclinadas, nariz con fosa, boca con labios y expresión, pómulos, mentón y
+/// orejas.
+fn face_features(
+    mesh: &mut Mesh3,
+    head: Vec3,
+    h: f32,
+    jaw: f32,
+    skin: Color,
+    hair: Color,
+    p: &FaceParams,
+    segments: usize,
+) {
+    let surface = |y: f32, z: f32, forward: f32| {
+        head_surface(head, h, jaw, y, z, forward, segments)
+    };
+    // Parche que sigue la cara: las esquinas se proyectan una por una, así
+    // ninguna queda escondida detrás de la faceta del cráneo.
+    let patch = |mesh: &mut Mesh3,
+                 y0: f32,
+                 y1: f32,
+                 z0: f32,
+                 z1: f32,
+                 forward: f32,
+                 color: Color| {
+        let (y0, y1) = (y0.min(y1), y0.max(y1));
+        let (z0, z1) = (z0.min(z1), z0.max(z1));
+        quad(
+            mesh,
+            surface(y0, z0, forward),
+            surface(y1, z0, forward),
+            surface(y1, z1, forward),
+            surface(y0, z1, forward),
+            color,
+        );
+    };
+    // Franja entre dos columnas con borde inferior y superior propios en cada
+    // una: sirve para labios y cejas inclinadas.
+    let strip = |mesh: &mut Mesh3,
+                 y0: f32,
+                 y1: f32,
+                 bottom: (f32, f32),
+                 top: (f32, f32),
+                 forward: f32,
+                 color: Color| {
+        quad(
+            mesh,
+            surface(y0, bottom.0, forward),
+            surface(y1, bottom.1, forward),
+            surface(y1, top.1, forward),
+            surface(y0, top.0, forward),
+            color,
+        );
+    };
+
+    let eye_z = -0.010 * h;
+    let sclera = Color::rgb(244, 242, 238);
+    let socket = skin.shade(0.80);
+    let lid = skin.shade(0.88);
+    let lip = skin.lerp(Color::rgb(198, 116, 104), 0.24);
+
+    for side in [-1.0f32, 1.0] {
+        let y = side * p.eye_spacing;
+        let w = p.eye_width;
+        let ht = p.eye_height;
+        // Cuenca: mancha más oscura que hunde el ojo.
+        patch(
+            mesh,
+            y - w * 1.5,
+            y + w * 1.5,
+            eye_z - ht * 1.9,
+            eye_z + ht * 2.0,
+            0.0006,
+            socket,
+        );
+        // Esclerótica.
+        patch(
+            mesh,
+            y - w,
+            y + w,
+            eye_z - ht * 0.65,
+            eye_z + ht * 0.75,
+            0.0012,
+            sclera,
+        );
+        // Iris, pupila y brillo: la mirada.
+        patch(
+            mesh,
+            y - w * 0.48,
+            y + w * 0.48,
+            eye_z - ht * 0.55,
+            eye_z + ht * 0.65,
+            0.0018,
+            p.iris,
+        );
+        patch(
+            mesh,
+            y - w * 0.20,
+            y + w * 0.20,
+            eye_z - ht * 0.30,
+            eye_z + ht * 0.40,
+            0.0024,
+            Color::rgb(14, 11, 9),
+        );
+        patch(
+            mesh,
+            y - w * 0.34,
+            y - w * 0.06,
+            eye_z + ht * 0.22,
+            eye_z + ht * 0.52,
+            0.0030,
+            Color::rgb(250, 250, 250),
+        );
+        // Pestañas: línea oscura sobre la esclerótica que define el ojo a
+        // cualquier distancia.
+        patch(
+            mesh,
+            y - w * 1.0,
+            y + w * 1.0,
+            eye_z + ht * 0.62,
+            eye_z + ht * 0.95,
+            0.0022,
+            Color::rgb(28, 20, 16),
+        );
+        // Párpado superior y ojera.
+        patch(
+            mesh,
+            y - w * 1.02,
+            y + w * 1.02,
+            eye_z + ht * 0.95,
+            eye_z + ht * 1.55,
+            0.0014,
+            lid,
+        );
+        patch(
+            mesh,
+            y - w * 0.9,
+            y + w * 0.9,
+            eye_z - ht * 1.45,
+            eye_z - ht * 0.7,
+            0.0014,
+            skin.shade(0.92),
+        );
+        // Ceja inclinada: arranca cerca del entrecejo y sube hacia la sien.
+        let brow_z = eye_z + ht * 2.5;
+        let tilt = p.brow_tilt * h * 0.003;
+        let inner_y = y - side * w * 0.5;
+        let outer_y = y + side * w * 1.3;
+        let (y0, y1, t0, t1) = if inner_y <= outer_y {
+            (inner_y, outer_y, -tilt, tilt)
+        } else {
+            (outer_y, inner_y, tilt, -tilt)
+        };
+        strip(
+            mesh,
+            y0,
+            y1,
+            (
+                brow_z + t0 - p.brow_thickness,
+                brow_z + t1 - p.brow_thickness,
+            ),
+            (
+                brow_z + t0 + p.brow_thickness,
+                brow_z + t1 + p.brow_thickness,
+            ),
+            0.0014,
+            hair.shade(0.86),
+        );
+    }
+
+    // Pómulos: luz arriba y sombra abajo en vez de bultos que se hunden.
+    for side in [-1.0f32, 1.0] {
+        let y = side * 0.050 * h;
+        patch(
+            mesh,
+            y - 0.015 * h,
+            y + 0.015 * h,
+            -0.038 * h,
+            -0.024 * h,
+            0.0006,
+            skin.shade(1.04),
+        );
+        patch(
+            mesh,
+            y - 0.013 * h,
+            y + 0.013 * h,
+            -0.054 * h,
+            -0.040 * h,
+            0.0006,
+            skin.shade(0.93),
+        );
+    }
+
+    // Nariz: dorso largo desde el entrecejo, punta que sobresale y fosas.
+    let bridge = surface(0.0, 0.012 * h, 0.0015);
+    let mid = surface(0.0, -0.012 * h, 0.006);
+    let tip = surface(0.0, -0.030 * h, p.nose_protrusion);
+    let left = surface(-p.nose_width, -0.031 * h, 0.0015);
+    let right = surface(p.nose_width, -0.031 * h, 0.0015);
+    let nose = skin.shade(0.98);
+    triangle(mesh, bridge, left, mid, nose.shade(0.94));
+    triangle(mesh, bridge, mid, right, nose.shade(0.94));
+    triangle(mesh, left, tip, mid, nose);
+    triangle(mesh, mid, tip, right, nose);
+    triangle(mesh, left, right, tip, nose.shade(0.86));
+    for side in [-1.0f32, 1.0] {
+        let wing = surface(side * p.nose_width * 0.85, -0.032 * h, 0.0025);
+        let inner = surface(side * p.nose_width * 0.25, -0.033 * h, 0.0055);
+        triangle(
+            mesh,
+            wing,
+            inner,
+            tip + Vec3::new(0.0, 0.0, -0.0035 * h),
+            skin.shade(0.62),
+        );
+    }
+
+    // Boca: labios con expresión y línea de cierre.
+    let mouth_z = -0.060 * h;
+    let w = p.mouth_width;
+    let curve = p.mouth_curve * h * 0.0045;
+    let corner_z = mouth_z + curve;
+    let lip_height = 0.0045 * h;
+    for (y0, y1, z0, z1) in [
+        (-w, 0.0f32, corner_z, mouth_z),
+        (0.0, w, mouth_z, corner_z),
+    ] {
+        strip(
+            mesh,
+            y0,
+            y1,
+            (z0 + 0.0008 * h, z1 + 0.0008 * h),
+            (z0 + lip_height, z1 + lip_height * 0.8),
+            0.0014,
+            lip.shade(0.95),
+        );
+        strip(
+            mesh,
+            y0,
+            y1,
+            (z0 - lip_height * 1.1, z1 - lip_height * 1.1),
+            (z0 - 0.0008 * h, z1 - 0.0008 * h),
+            0.0014,
+            lip,
+        );
+        strip(
+            mesh,
+            y0,
+            y1,
+            (z0 - 0.0008 * h, z1 - 0.0008 * h),
+            (z0 + 0.0008 * h, z1 + 0.0008 * h),
+            0.0020,
+            skin.shade(0.55),
+        );
+    }
+    // Filtrum y mentón.
+    patch(
+        mesh,
+        -0.0035 * h,
+        0.0035 * h,
+        mouth_z + 0.008 * h,
+        mouth_z + 0.016 * h,
+        0.0008,
+        skin.shade(0.92),
+    );
+    patch(
+        mesh,
+        -0.013 * h,
+        0.013 * h,
+        -0.096 * h,
+        -0.084 * h,
+        0.0006,
+        skin.shade(1.03),
+    );
+
+    // Orejas.
+    for side in [-1.0f32, 1.0] {
+        let size = p.ear_size;
+        mesh.extend_translated(
+            &Mesh3::sphere(1.0, 2, 4, skin.shade(0.96)).scaled(Vec3::new(
+                0.008 * h * size,
+                0.006 * h * size,
+                0.018 * h * size,
+            )),
+            head + Vec3::new(-0.010 * h, side * 0.080 * h, -0.004 * h),
+        );
+        let ear = head + Vec3::new(-0.004 * h, side * 0.083 * h, -0.004 * h);
+        let top = ear + Vec3::new(0.0, 0.0, 0.010 * h);
+        let bottom = ear + Vec3::new(0.0, 0.0, -0.008 * h);
+        let inner = ear + Vec3::new(-0.006 * h, 0.0, 0.0);
+        if side > 0.0 {
+            triangle(mesh, top, bottom, inner, skin.shade(0.80));
+        } else {
+            triangle(mesh, top, inner, bottom, skin.shade(0.80));
+        }
+    }
+}
+/// Volumen de pelo según el peinado.
+///
+/// El anillo base va corrido hacia atrás: en la frente queda escondido dentro
+/// del cráneo, pero a los costados y en la nuca sobresale y dibuja la línea de
+/// pelo con espesor real, en vez de un casco flotante sobre la coronilla.
+fn hair_volume(mesh: &mut Mesh3, head: Vec3, h: f32, build: &PlayerBuild, detail: PlayerDetail) {
+    let hair = build.hair;
+    let high = detail == PlayerDetail::High;
+    let mut rings: Vec<Ring> = Vec::new();
+    match build.hair_style {
+        6 => return, // pelado
+        2 => {
+            // Rapado: casco fino y pegado, con la línea de pelo baja.
+            rings.push(Ring::vertical(
+                head + Vec3::new(-0.024 * h, 0.0, 0.008 * h),
+                0.060 * h,
+                0.086 * h,
+            ));
+            rings.push(Ring::vertical(
+                head + Vec3::new(-0.006 * h, 0.0, 0.052 * h),
+                0.084 * h,
+                0.081 * h,
+            ));
+            rings.push(Ring::vertical(
+                head + Vec3::new(-0.008 * h, 0.0, 0.086 * h),
+                0.056 * h,
+                0.059 * h,
+            ));
+        }
+        1 => {
+            // Alto con volumen: mechones que se levantan en la coronilla.
+            rings.push(Ring::vertical(
+                head + Vec3::new(-0.026 * h, 0.0, 0.006 * h),
+                0.062 * h,
+                0.088 * h,
+            ));
+            rings.push(Ring::vertical(
+                head + Vec3::new(-0.006 * h, 0.0, 0.050 * h),
+                0.088 * h,
+                0.084 * h,
+            ));
+            rings.push(Ring::vertical(
+                head + Vec3::new(-0.010 * h, 0.0, 0.100 * h),
+                0.066 * h,
+                0.070 * h,
+            ));
+            rings.push(Ring::vertical(
+                head + Vec3::new(-0.016 * h, 0.0, 0.126 * h),
+                0.028 * h,
+                0.032 * h,
+            ));
+        }
+        3 => {
+            // Largo atrás: baja por la nuca hasta el cuello.
+            rings.push(Ring::vertical(
+                head + Vec3::new(-0.034 * h, 0.0, -0.050 * h),
+                0.058 * h,
+                0.070 * h,
+            ));
+            rings.push(Ring::vertical(
+                head + Vec3::new(-0.030 * h, 0.0, -0.012 * h),
+                0.068 * h,
+                0.080 * h,
+            ));
+            rings.push(Ring::vertical(
+                head + Vec3::new(-0.008 * h, 0.0, 0.044 * h),
+                0.088 * h,
+                0.084 * h,
+            ));
+            rings.push(Ring::vertical(
+                head + Vec3::new(-0.014 * h, 0.0, 0.086 * h),
+                0.070 * h,
+                0.072 * h,
+            ));
+            rings.push(Ring::vertical(
+                head + Vec3::new(-0.020 * h, 0.0, 0.108 * h),
+                0.034 * h,
+                0.040 * h,
+            ));
+        }
+        4 => {
+            // Raya al costado: el casco se corre de un lado.
+            rings.push(Ring::vertical(
+                head + Vec3::new(-0.026 * h, 0.004 * h, 0.006 * h),
+                0.062 * h,
+                0.088 * h,
+            ));
+            rings.push(Ring::vertical(
+                head + Vec3::new(-0.004 * h, 0.006 * h, 0.050 * h),
+                0.086 * h,
+                0.083 * h,
+            ));
+            rings.push(Ring::vertical(
+                head + Vec3::new(-0.008 * h, 0.010 * h, 0.094 * h),
+                0.062 * h,
+                0.066 * h,
+            ));
+            rings.push(Ring::vertical(
+                head + Vec3::new(-0.012 * h, 0.014 * h, 0.112 * h),
+                0.026 * h,
+                0.030 * h,
+            ));
+        }
+        5 => {
+            // Afro: volumen parejo alrededor.
+            rings.push(Ring::vertical(
+                head + Vec3::new(-0.028 * h, 0.0, 0.004 * h),
+                0.066 * h,
+                0.092 * h,
+            ));
+            rings.push(Ring::vertical(
+                head + Vec3::new(-0.010 * h, 0.0, 0.054 * h),
+                0.098 * h,
+                0.095 * h,
+            ));
+            rings.push(Ring::vertical(
+                head + Vec3::new(-0.014 * h, 0.0, 0.104 * h),
+                0.082 * h,
+                0.086 * h,
+            ));
+            rings.push(Ring::vertical(
+                head + Vec3::new(-0.018 * h, 0.0, 0.138 * h),
+                0.036 * h,
+                0.040 * h,
+            ));
+        }
+        7 => {
+            // Rodete: casco corto con un moño atrás.
+            rings.push(Ring::vertical(
+                head + Vec3::new(-0.026 * h, 0.0, 0.006 * h),
+                0.062 * h,
+                0.088 * h,
+            ));
+            rings.push(Ring::vertical(
+                head + Vec3::new(-0.006 * h, 0.0, 0.050 * h),
+                0.086 * h,
+                0.083 * h,
+            ));
+            rings.push(Ring::vertical(
+                head + Vec3::new(-0.010 * h, 0.0, 0.092 * h),
+                0.058 * h,
+                0.061 * h,
+            ));
+            rings.push(Ring::vertical(
+                head + Vec3::new(-0.036 * h, 0.0, 0.098 * h),
+                0.018 * h,
+                0.016 * h,
+            ));
+        }
+        _ => {
+            // Corto parejo.
+            rings.push(Ring::vertical(
+                head + Vec3::new(-0.026 * h, 0.0, 0.006 * h),
+                0.062 * h,
+                0.088 * h,
+            ));
+            rings.push(Ring::vertical(
+                head + Vec3::new(-0.006 * h, 0.0, 0.048 * h),
+                0.086 * h,
+                0.083 * h,
+            ));
+            rings.push(Ring::vertical(
+                head + Vec3::new(-0.010 * h, 0.0, 0.088 * h),
+                0.058 * h,
+                0.061 * h,
+            ));
+            rings.push(Ring::vertical(
+                head + Vec3::new(-0.014 * h, 0.0, 0.110 * h),
+                0.022 * h,
+                0.026 * h,
+            ));
+        }
+    }
+    if high {
+        // Un anillo intermedio en la línea de pelo redondea la silueta.
+        if rings.len() >= 2 {
+            let a = rings[0];
+            let b = rings[1];
+            rings.insert(
+                1,
+                Ring {
+                    center: (a.center + b.center) * 0.5 + Vec3::new(-0.002 * h, 0.0, 0.0),
+                    u: a.u,
+                    v: a.v,
+                    ru: (a.ru + b.ru) * 0.5 * 1.02,
+                    rv: (a.rv + b.rv) * 0.5 * 1.02,
+                },
+            );
+        }
+    }    // El pelo acompaña la forma real del cráneo (más profundo que ancho).
+    for ring in &mut rings {
+        ring.ru *= HEAD_DEPTH_SCALE;
+        ring.rv *= HEAD_WIDTH_SCALE;
+    }
+    let last = rings.len().saturating_sub(1);
+    mesh.extend(&loft(
+        &rings,
+        if high { 8 } else { 6 },
+        |_, band| {
+            // Raíz oscura abajo y mechones más claros arriba: el degradé da
+            // volumen sin geometría extra.
+            let t = band as f32 / last.max(1) as f32;
+            hair.shade(0.90 + 0.14 * t)
+        },
+        None,
+        Some(hair.shade(0.86)),
+    ));
+    // Patillas: pelo corto delante de la oreja, del color del peinado.
+    for side in [-1.0f32, 1.0] {
+        mesh.extend_translated(
+            &Mesh3::cuboid(Vec3::new(0.016 * h, 0.009 * h, 0.052 * h), hair.shade(0.93)),
+            head + Vec3::new(-0.008 * h, side * 0.081 * h, 0.010 * h),
+        );
+    }
+}
+
+/// Barba con volumen real: una cáscara que rodea la mandíbula, corrida hacia
+/// adelante para esconderse en la nuca y abrirse en la cara. Deja libres los
+/// labios para que la boca se siga viendo.
+fn beard_volume(
+    mesh: &mut Mesh3,
+    head: Vec3,
+    h: f32,
+    jaw: f32,
+    hair: Color,
+    build: &PlayerBuild,
+    detail: PlayerDetail,
+) {
+    let beard = build.beard;
+    if beard < 2 {
+        return;
+    }
+    let high = detail == PlayerDetail::High;
+    let segments = if high { 8 } else { 6 };
+    // Los anillos quedan siempre por debajo de la boca: la barba cubre el
+    // mentón y la mandíbula y deja los labios a la vista.
+    let heights: &[f32] = if beard == 3 {
+        &[-0.106, -0.094, -0.080]
+    } else if high {
+        &[-0.108, -0.098, -0.088, -0.078]
+    } else {
+        &[-0.108, -0.092, -0.076]
+    };
+    let rings: Vec<Ring> = heights
+        .iter()
+        .map(|z| {
+            let (depth, width) = head_profile_at(*z, jaw);
+            Ring::vertical(
+                head + Vec3::new(0.008 * h, 0.0, z * h),
+                depth * h * 1.03 * HEAD_DEPTH_SCALE,
+                width * h * 1.06 * HEAD_WIDTH_SCALE,
+            )
+        })
+        .collect();
+    mesh.extend(&loft(
+        &rings,
+        segments,
+        |_, band| hair.shade(if band == 0 { 0.84 } else { 0.95 }),
+        None,
+        Some(hair.shade(0.80)),
+    ));
+    // Bigote sobre el labio superior.
+    let moustache = head_surface(head, h, jaw, 0.0, -0.050 * h, 0.004, segments);
+    quad(
+        mesh,
+        Vec3::new(moustache.x, moustache.y - 0.014 * h, moustache.z - 0.003 * h),
+        Vec3::new(moustache.x, moustache.y + 0.014 * h, moustache.z - 0.003 * h),
+        Vec3::new(moustache.x, moustache.y + 0.012 * h, moustache.z + 0.005 * h),
+        Vec3::new(moustache.x, moustache.y - 0.012 * h, moustache.z + 0.005 * h),
+        hair.shade(0.90),
+    );
 }
 
 #[cfg(test)]
@@ -1647,12 +2497,18 @@ mod tests {
         );
         assert!(low.triangle_count() > 180, "muy poca silueta: {low:?}");
         assert!(
-            low.triangle_count() <= 520,
+            // Subió de 520 a 620 en la segunda ola de realismo (manos, cara y
+            // pelo con más anillos): la malla lejana sigue siendo la liviana y
+            // el costo medido por cuadro no cambia de orden.
+            low.triangle_count() <= 620,
             "la malla lejana es cara: {}",
             low.triangle_count()
         );
         assert!(
-            high.triangle_count() <= 1200,
+            // Techo de la malla cercana: dedos, rasgos faciales y volúmenes de
+            // pelo y barba suman triángulos, pero el LOD sólo la elige para los
+            // jugadores grandes en pantalla.
+            high.triangle_count() <= 1800,
             "la malla cercana es cara: {}",
             high.triangle_count()
         );
@@ -1681,9 +2537,9 @@ mod tests {
                     let mesh = player_mesh(&rig, Color::RED, SKIN, &build, detail);
                     assert!(mesh.is_valid(), "estilo {hair_style} barba {beard}");
                     let limit = if detail == PlayerDetail::High {
-                        1200
+                        1800
                     } else {
-                        520
+                        620
                     };
                     assert!(
                         mesh.triangle_count() <= limit,
@@ -1735,6 +2591,7 @@ mod tests {
         .z;
         assert!(tall_max > short_max + 0.15, "{tall_max} vs {short_max}");
     }
+
 
     #[test]
     fn skin_tones_are_varied_and_deterministic() {

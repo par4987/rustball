@@ -18,11 +18,12 @@ use rb_core::weather::Weather;
 use rb_data::{CompetitionId, CompetitionKind, CompetitionRules, PlayerId, TeamId, World};
 use rb_render::model3d::{corner_flag_mesh, goal_frame_mesh, goal_net_mesh, PLAYER_HEIGHT};
 use rb_render::{
-    apply_post, draw_background, draw_ball_trail, draw_footer, draw_header, draw_hud, draw_lines,
-    draw_match_view, draw_match_view_at, draw_match_view_full_without_referee, draw_menu,
-    draw_message, draw_overlay, draw_panel, draw_prompt, draw_weather, text, BallTrailStyle,
-    Camera, CelebrationStyle, Color, Framebuffer, GamepadButtons, HudState, InputEvent, Key,
-    MouseButton, PlayerSprite, PostStyle, StadiumStyle, Theme, WeatherStyle, Window,
+    apply_edge_aa, apply_edge_aa_in, apply_post, draw_background, draw_ball_trail, draw_footer,
+    draw_header, draw_hud, draw_lines, draw_match_view, draw_match_view_at,
+    draw_match_view_full_without_referee, draw_menu, draw_message, draw_overlay, draw_panel,
+    draw_prompt, draw_weather, text, BallTrailStyle, Camera, CelebrationStyle, Color, Framebuffer,
+    GamepadButtons, HudState, InputEvent, Key, MouseButton, PlayerSprite, PostStyle, StadiumStyle,
+    Theme, WeatherStyle, Window,
 };
 use rb_render::menu as vmenu;
 use rb_sim::geometry::{PITCH_LENGTH, PITCH_WIDTH};
@@ -55,6 +56,13 @@ use crate::match_wire::{
 use crate::player_anim::{apply_pose, PoseAnimator, PoseContext};
 use crate::player_rig::{celebration_rig, rig_from_context, CelebrationGait};
 use crate::scene3d::{Figure3D, Scene3D};
+
+/// Fuerza del anti-aliasing de borde que se aplica a las vistas 3D antes del HUD.
+///
+/// La silueta de los jugadores y el borde del kit son lo que más escalones
+/// duros deja el rasterizador por software; 0.6 suaviza sin borronear la
+/// textura de la cancha. Se aplica sólo al bloque 3D (nunca encima del texto).
+const EDGE_AA: f32 = 0.6;
 
 /// Opciones de lanzamiento de un partido desde los menús.
 #[derive(Debug, Clone, Copy, Default)]
@@ -1811,6 +1819,7 @@ pub fn snapshot(world: World, dir: &str) -> io::Result<()> {
                     &rb_render::Lighting::default(),
                 );
             }
+            apply_edge_aa(&mut players3d, EDGE_AA);
             write_bmp(&players3d, &format!("{dir}/players3d.bmp"))?;
 
             // Hoja de poses: cada pose de simulación, de cerca y rotulada, para
@@ -1832,6 +1841,7 @@ pub fn snapshot(world: World, dir: &str) -> io::Result<()> {
                 "Idle", "Jog", "Run", "Sprint", "Brake", "Turn", "Kick", "Header", "Slide", "Dive",
             ];
             let poses_viewport = (poses_fb.width() as u32, poses_fb.height() as u32);
+            let mut pose_labels_anchor = Vec::new();
             for (index, sim_pose) in qa_poses.into_iter().enumerate() {
                 let px = 45.5 + (index % 5) as f32 * 3.5;
                 let py = 30.0 + (index / 5) as f32 * 6.0;
@@ -1857,6 +1867,12 @@ pub fn snapshot(world: World, dir: &str) -> io::Result<()> {
                     &transform,
                     &rb_render::Lighting::default(),
                 );
+                pose_labels_anchor.push((index, px, py));
+            }
+            // AA sobre las figuras y recién después los rótulos, que quedan
+            // nítidos.
+            apply_edge_aa(&mut poses_fb, EDGE_AA);
+            for (index, px, py) in pose_labels_anchor {
                 if let Some(projected) =
                     poses_camera.project(Vec2::new(px, py - 1.4), poses_viewport)
                 {
@@ -1900,6 +1916,7 @@ pub fn snapshot(world: World, dir: &str) -> io::Result<()> {
                 (2, 55, 80, false, 0.0, "Perfil"),
                 (7, 62, 70, false, std::f32::consts::FRAC_PI_2, "Espalda"),
             ];
+            let mut body_labels_anchor = Vec::new();
             for (index, (number, physical, pace, keeper, yaw, label)) in
                 bodies.into_iter().enumerate()
             {
@@ -1938,6 +1955,11 @@ pub fn snapshot(world: World, dir: &str) -> io::Result<()> {
                     &transform,
                     &rb_render::Lighting::default(),
                 );
+                body_labels_anchor.push((label, px, py));
+            }
+            // AA sobre las figuras y después los rótulos, que quedan nítidos.
+            apply_edge_aa(&mut bodies_fb, EDGE_AA);
+            for (label, px, py) in body_labels_anchor {
                 if let Some(projected) =
                     bodies_camera.project(Vec2::new(px, py - 0.9), bodies_viewport)
                 {
@@ -1952,6 +1974,93 @@ pub fn snapshot(world: World, dir: &str) -> io::Result<()> {
                 }
             }
             write_bmp(&bodies_fb, &format!("{dir}/bodies3d.bmp"))?;
+
+            // Primer plano de caras: seis contexturas distintas a distancia
+            // corta para comparar rasgos, peinados y barbas.
+            let mut faces_fb = Framebuffer::new(1280, 720);
+            let mut faces_depth = rb_render::DepthBuffer::new(1280, 720);
+            let faces_center_x = PITCH_LENGTH * 0.5;
+            let faces_camera = Camera::new(
+                rb_render::Vec3::new(faces_center_x, 32.20, 1.60),
+                rb_render::Vec3::new(faces_center_x, 34.0, 1.58),
+                32f32.to_radians(),
+            );
+            rb_render::draw_match_view_at(
+                &mut faces_fb,
+                &faces_camera,
+                &StadiumStyle::default(),
+                0.0,
+            );
+            // (dorsal, físico, ritmo, arquero, giro, etiqueta)
+            let faces: [(u8, u8, u8, bool, f32, &str); 6] = [
+                (9, 40, 62, false, -std::f32::consts::FRAC_PI_2, "Delantero"),
+                (5, 68, 76, false, -std::f32::consts::FRAC_PI_2, "Medio"),
+                (4, 92, 44, false, -std::f32::consts::FRAC_PI_2, "Defensa"),
+                (1, 58, 52, true, -std::f32::consts::FRAC_PI_2, "Arquero"),
+                (12, 55, 80, false, -std::f32::consts::FRAC_PI_2, "Extremo"),
+                (6, 74, 52, false, -std::f32::consts::FRAC_PI_2, "Central"),
+            ];
+            let faces_viewport = (faces_fb.width() as u32, faces_fb.height() as u32);
+            let mut faces_labels = Vec::new();
+            for (index, (number, physical, pace, keeper, yaw, label)) in
+                faces.into_iter().enumerate()
+            {
+                let px = faces_center_x - 0.75 + index as f32 * 0.30;
+                let py = 34.0;
+                let build =
+                    crate::player_model::PlayerBuild::for_player(number, physical, pace, keeper);
+                let rig = crate::player_rig::rig_for(
+                    rb_sim::PlayerPose::Idle,
+                    &crate::player_rig::GaitInput {
+                        speed: 0.2,
+                        keeper,
+                        time: index as f32 * 0.9,
+                        ..crate::player_rig::GaitInput::default()
+                    },
+                );
+                let kit = if index % 3 == 0 {
+                    home_color
+                } else if index % 3 == 1 {
+                    away_color
+                } else {
+                    home_gk
+                };
+                let mesh = crate::player_model::player_mesh(
+                    &rig,
+                    kit,
+                    crate::player_model::skin_tone(number, index as u32),
+                    &build,
+                    crate::player_model::PlayerDetail::High,
+                );
+                let transform =
+                    rb_render::Transform3::new(rb_render::Vec3::new(px, py, 0.0), yaw, 1.0);
+                rb_render::draw_mesh(
+                    &mut faces_fb,
+                    &mut faces_depth,
+                    &faces_camera,
+                    &mesh,
+                    &transform,
+                    &rb_render::Lighting::default(),
+                );
+                faces_labels.push((label, px, py));
+            }
+            // AA sobre las figuras y después los rótulos, que quedan nítidos.
+            apply_edge_aa(&mut faces_fb, EDGE_AA);
+            for (label, px, py) in faces_labels {
+                if let Some(projected) =
+                    faces_camera.project(Vec2::new(px, py - 0.6), faces_viewport)
+                {
+                    text::draw_text(
+                        &mut faces_fb,
+                        projected.x as i32 - text::text_width(label, 1) / 2,
+                        projected.y as i32,
+                        label,
+                        Color::rgb(240, 240, 220),
+                        1,
+                    );
+                }
+            }
+            write_bmp(&faces_fb, &format!("{dir}/faces3d.bmp"))?;
         }
 
         // Penal jugable: escenas del pateador y del arquero humanos, el remate
@@ -8397,11 +8506,16 @@ fn render_replay(
             PlayerSprite::new(position, player.number, color).with_facing(facing)
         })
         .collect();
-    {
+    let scene_bounds = {
         let mut scene = Scene3D::new(fb, camera, gpu_meshes.as_deref_mut())
             .with_lighting(rb_render::Lighting::for_weather(engine.weather()));
         scene.figures(&figures);
         scene.ball_rotated(ball, ball_height, ball_rotation);
+        scene.screen_bounds()
+    };
+    // Anti-aliasing de borde sólo sobre la escena; el HUD se dibuja después.
+    if let Some((x0, y0, x1, y1)) = scene_bounds {
+        apply_edge_aa_in(fb, EDGE_AA, Some((x0 - 2, y0 - 2, x1 + 2, y1 + 2)));
     }
     draw_weather(fb, engine.weather(), &WeatherStyle::default(), time);
 
@@ -8554,11 +8668,15 @@ fn render_celebration(
             index += 1;
         }
     }
-    {
+    let scene_bounds = {
         let mut scene = Scene3D::new(fb, camera, gpu_meshes.as_deref_mut())
             .with_lighting(rb_render::Lighting::for_weather(engine.weather()));
         scene.figures(&figures);
         scene.ball(engine.ball.pos, engine.ball.height);
+        scene.screen_bounds()
+    };
+    if let Some((x0, y0, x1, y1)) = scene_bounds {
+        apply_edge_aa_in(fb, EDGE_AA, Some((x0 - 2, y0 - 2, x1 + 2, y1 + 2)));
     }
     draw_weather(fb, engine.weather(), &WeatherStyle::default(), time);
     apply_post(fb, &PostStyle::default());
@@ -8894,11 +9012,15 @@ fn render_shootout(
             rig,
         ));
     }
-    {
+    let scene_bounds = {
         let mut scene = Scene3D::new(fb, camera, gpu_meshes.as_deref_mut());
         scene.figures(&figures);
         // Balón quieto en el punto del penal, con la misma esfera 3D.
         scene.ball(Vec2::new(94.6, 34.0), 0.0);
+        scene.screen_bounds()
+    };
+    if let Some((x0, y0, x1, y1)) = scene_bounds {
+        apply_edge_aa_in(fb, EDGE_AA, Some((x0 - 2, y0 - 2, x1 + 2, y1 + 2)));
     }
 
     // Mira sobre el arco.
@@ -9089,7 +9211,12 @@ fn render_referee_closeup(
     let yaw = facing.y.atan2(facing.x);
     let transform =
         rb_render::Transform3::new(rb_render::Vec3::new(position.x, position.y, 0.0), yaw, 1.0);
-    rb_render::draw_mesh(fb, &mut depth, &camera, &mesh, &transform, &lighting);
+    let stats = rb_render::draw_mesh(fb, &mut depth, &camera, &mesh, &transform, &lighting);
+    // El primer plano del árbitro es la vista 3D más grande de las capturas:
+    // acá el AA de borde es donde más se nota.
+    if let Some((x0, y0, x1, y1)) = stats.bounds {
+        apply_edge_aa_in(fb, EDGE_AA, Some((x0 - 2, y0 - 2, x1 + 2, y1 + 2)));
+    }
     camera
 }
 
@@ -9253,7 +9380,7 @@ fn render_match(
     ));
 
     draw_ball_trail(fb, &camera, trail, &BallTrailStyle::default());
-    {
+    let scene_bounds = {
         let mut scene = Scene3D::new(fb, camera, gpu_meshes.as_deref_mut())
             .with_lighting(rb_render::Lighting::for_weather(engine.weather()));
         scene.figures(&figures);
@@ -9265,8 +9392,8 @@ fn render_match(
         for gx in [0.0, PITCH_LENGTH] {
             let transform =
                 rb_render::Transform3::new(rb_render::Vec3::new(gx, goal_y, 0.0), yaw, 1.0);
-            scene.mesh(&goal_frame, &transform);
-            scene.mesh(&goal_net, &transform);
+            scene.mesh_untracked(&goal_frame, &transform);
+            scene.mesh_untracked(&goal_net, &transform);
         }
         let corner_flag = corner_flag_mesh();
         for (cx, cy) in [
@@ -9276,9 +9403,14 @@ fn render_match(
             (PITCH_LENGTH, PITCH_WIDTH),
         ] {
             let transform = rb_render::Transform3::at(rb_render::Vec3::new(cx, cy, 0.0));
-            scene.mesh(&corner_flag, &transform);
+            scene.mesh_untracked(&corner_flag, &transform);
         }
         scene.ball_rotated(engine.ball.pos, engine.ball.height, engine.ball.rotation);
+        scene.screen_bounds()
+    };
+    // Anti-aliasing de borde sobre la escena 3D, antes de rótulos y HUD.
+    if let Some((x0, y0, x1, y1)) = scene_bounds {
+        apply_edge_aa_in(fb, EDGE_AA, Some((x0 - 2, y0 - 2, x1 + 2, y1 + 2)));
     }
     let weather_label = engine.weather().label();
     let weather_width = text::text_width(weather_label, 1);
@@ -11318,10 +11450,14 @@ fn render_training(
             *rig,
         ));
     }
-    {
+    let scene_bounds = {
         let mut scene = Scene3D::new(fb, camera, gpu_meshes.as_deref_mut());
         scene.figures(&figures);
         scene.ball_rotated(engine.ball.pos, engine.ball.height, engine.ball.rotation);
+        scene.screen_bounds()
+    };
+    if let Some((x0, y0, x1, y1)) = scene_bounds {
+        apply_edge_aa_in(fb, EDGE_AA, Some((x0 - 2, y0 - 2, x1 + 2, y1 + 2)));
     }
 
     // Post-proceso de la escena, antes del HUD del ejercicio.

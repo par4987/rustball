@@ -239,6 +239,140 @@ pub fn apply_post(fb: &mut Framebuffer, style: &PostStyle) {
     }
 }
 
+/// Anti-aliasing direccional selectivo (estilo FXAA) sobre un framebuffer ya
+/// rasterizado.
+///
+/// El rasterizador 3D por software deja escalones duros en las siluetas y en
+/// los bordes de kit. Esta pasada detecta los píxeles de borde por el contraste
+/// de luminancia en la vecindad 3x3, elige la dirección del borde y mezcla el
+/// píxel con el promedio de sus vecinos *a través* del borde. Los píxeles de
+/// color plano no se tocan y los núcleos de líneas finas se conservan (si los
+/// dos vecinos son iguales al centro no hay gradiente que mezclar), así que el
+/// texto y las líneas de la cancha no se comen.
+///
+/// `strength` 0..1: 0 no toca nada, 0.5 es un buen compromiso para 1280x720.
+/// Todo es aritmética entera: mismo framebuffer y misma fuerza dan exactamente
+/// el mismo resultado.
+pub fn apply_edge_aa(fb: &mut Framebuffer, strength: f32) {
+    apply_edge_aa_in(fb, strength, None);
+}
+
+/// Igual que [`apply_edge_aa`] pero limitado a un rectángulo de pantalla
+/// `(x0, y0, x1, y1)` inclusivo: AA selectivo sólo donde hay figuras 3D.
+pub fn apply_edge_aa_in(
+    fb: &mut Framebuffer,
+    strength: f32,
+    region: Option<(i32, i32, i32, i32)>,
+) {
+    let strength = if strength.is_finite() {
+        strength.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let width = fb.width();
+    let height = fb.height();
+    if strength <= 0.0 || width < 3 || height < 3 {
+        return;
+    }
+    // Región a procesar, recortada para que cada píxel tenga sus 4 vecinos.
+    let (x0, x1, y0, y1) = match region {
+        Some((xa, ya, xb, yb)) => (
+            xa.max(1),
+            xb.min(width as i32 - 2),
+            ya.max(1),
+            yb.min(height as i32 - 2),
+        ),
+        None => (1, width as i32 - 2, 1, height as i32 - 2),
+    };
+    if x1 <= x0 || y1 <= y0 {
+        return;
+    }
+    // Umbral de contraste: por debajo el borde no se nota y mezclar sólo
+    // ensuciaría la textura.
+    const THRESHOLD: i32 = 10;
+    // Luminancia entera (pesos de BT.601 en punto fijo) de un píxel empaquetado.
+    let luma = |pixel: u32| -> u8 {
+        let r = ((pixel >> 16) & 0xFF) as u32;
+        let g = ((pixel >> 8) & 0xFF) as u32;
+        let b = (pixel & 0xFF) as u32;
+        ((r * 54 + g * 183 + b * 19) >> 8) as u8
+    };
+    // Recíprocos en punto fijo: evita una división por píxel de borde.
+    let mut reciprocal = [0u32; 256];
+    for (value, slot) in reciprocal.iter_mut().enumerate().skip(1) {
+        *slot = (1 << 16) / value as u32;
+    }
+    let weight = (strength * 16.0).round() as u32;
+    // Tres filas rodantes: se lee siempre el cuadro original (las filas que
+    // faltan procesar todavía no se tocaron) sin copiar el framebuffer entero.
+    let source = fb.pixels();
+    let row = |index: usize| index * width;
+    let mut prev = source[row(y0 as usize - 1)..row(y0 as usize)].to_vec();
+    let mut curr = source[row(y0 as usize)..row(y0 as usize + 1)].to_vec();
+    let mut next = source[row(y0 as usize + 1)..row(y0 as usize + 2)].to_vec();
+    let mut prev_luma: Vec<u8> = prev.iter().map(|pixel| luma(*pixel)).collect();
+    let mut curr_luma: Vec<u8> = curr.iter().map(|pixel| luma(*pixel)).collect();
+    let mut next_luma: Vec<u8> = next.iter().map(|pixel| luma(*pixel)).collect();
+    let mut out = vec![0u32; width];
+    // Mezcla entera de dos píxeles empaquetados (t en 0..=16, punto fijo).
+    let mix = |a: u32, b: u32, t: u32| -> u32 {
+        let channel = |shift: u32| -> u32 {
+            let ca = (a >> shift) & 0xFF;
+            let cb = (b >> shift) & 0xFF;
+            (ca * (16 - t) + cb * t) >> 4
+        };
+        (channel(16) << 16) | (channel(8) << 8) | channel(0)
+    };
+    let pixels = fb.pixels_mut();
+    for y in y0 as usize..=y1 as usize {
+        out.copy_from_slice(&curr);
+        for x in x0 as usize..=x1 as usize {
+            let lc = curr_luma[x] as i32;
+            let ln = prev_luma[x] as i32;
+            let ls = next_luma[x] as i32;
+            let lw = curr_luma[x - 1] as i32;
+            let le = curr_luma[x + 1] as i32;
+            let lmin = lc.min(ln).min(ls).min(lw).min(le);
+            let lmax = lc.max(ln).max(ls).max(lw).max(le);
+            if lmax - lmin < THRESHOLD {
+                continue;
+            }
+            // El borde corre a lo largo del eje donde la luma casi no cambia:
+            // se mezcla al otro lado.
+            let (a, b, la, lb) = if (le - lw).abs() >= (ln - ls).abs() {
+                (curr[x - 1], curr[x + 1], lw, le)
+            } else {
+                (prev[x], next[x], ln, ls)
+            };
+            let grad = (lb - la).abs();
+            if grad < THRESHOLD {
+                // Los dos vecinos son iguales: línea fina o zona plana, no se toca.
+                continue;
+            }
+            // Peso de mezcla en punto fijo 0..16: cobertura fraccional estimada
+            // por la asimetría del centro respecto de sus dos vecinos.
+            let offset = ((2 * lc - la - lb).abs() as u32).min(grad as u32);
+            let amount = ((offset * weight * reciprocal[grad as usize]) >> 16).min(16);
+            if amount == 0 {
+                continue;
+            }
+            let average = mix(a, b, 8);
+            out[x] = mix(curr[x], average, amount);
+        }
+        pixels[row(y)..row(y + 1)].copy_from_slice(&out);
+        // Rotar las filas rodantes y traer la siguiente del cuadro original.
+        std::mem::swap(&mut prev, &mut curr);
+        std::mem::swap(&mut curr, &mut next);
+        std::mem::swap(&mut prev_luma, &mut curr_luma);
+        std::mem::swap(&mut curr_luma, &mut next_luma);
+        if y + 2 < height {
+            next.copy_from_slice(&pixels[row(y + 2)..row(y + 3)]);
+            for (slot, pixel) in next_luma.iter_mut().zip(next.iter()) {
+                *slot = luma(*pixel);
+            }
+        }
+    }
+}
 /// Prepara el bloom: muestrea a 1/8, umbraliza por luminancia y desenfoca.
 fn build_bloom(fb: &Framebuffer, style: &PostStyle) -> Bloom {
     let width = fb.width();
@@ -469,6 +603,83 @@ mod tests {
             far.r() <= before.get_pixel(1, 1).unwrap().r() + 2,
             "lejos del brillo casi no debe cambiar: {far:?}"
         );
+    }
+
+    #[test]
+    fn edge_aa_smooths_hard_edges_but_keeps_flat_areas() {
+        // Borde vertical duro entre dos mitades planas.
+        let mut fb = Framebuffer::new(16, 8);
+        fb.clear(Color::rgb(20, 20, 20));
+        fb.fill_rect(8, 0, 8, 8, Color::rgb(220, 220, 220));
+        let original = fb.clone();
+        apply_edge_aa(&mut fb, 0.6);
+        // Lejos del borde no cambia nada.
+        assert_eq!(fb.get_pixel(2, 4).unwrap(), original.get_pixel(2, 4).unwrap());
+        assert_eq!(
+            fb.get_pixel(13, 4).unwrap(),
+            original.get_pixel(13, 4).unwrap()
+        );
+        // Justo en el borde aparece un tono intermedio en ambos lados.
+        let left = fb.get_pixel(8, 4).unwrap();
+        let right = fb.get_pixel(7, 4).unwrap();
+        assert!(
+            left.r() > 20 && left.r() < 220,
+            "el lado claro no se suavizó: {left:?}"
+        );
+        assert!(
+            right.r() > 20 && right.r() < 220,
+            "el lado oscuro no se suavizó: {right:?}"
+        );
+        assert!(left.r() > right.r(), "{left:?} {right:?}");
+    }
+
+    #[test]
+    fn edge_aa_preserves_thin_lines_and_is_deterministic() {
+        // Una línea de 1 píxel sobre fondo plano: sus vecinos son iguales al
+        // fondo, así que el núcleo no se diluye.
+        let mut fb = Framebuffer::new(16, 8);
+        fb.clear(Color::rgb(30, 30, 30));
+        for y in 0..8 {
+            fb.put_pixel(8, y, Color::rgb(240, 240, 240));
+        }
+        let line_before = fb.get_pixel(8, 4).unwrap();
+        let mut once = fb.clone();
+        apply_edge_aa(&mut once, 0.8);
+        assert_eq!(once.get_pixel(8, 4).unwrap(), line_before);
+        // Determinista y sin cambios con fuerza cero.
+        let mut twice = fb.clone();
+        apply_edge_aa(&mut twice, 0.8);
+        assert_eq!(once.pixels(), twice.pixels());
+        let mut off = fb.clone();
+        apply_edge_aa(&mut off, 0.0);
+        assert_eq!(off.pixels(), fb.pixels());
+        // Tamaños chicos no rompen.
+        for (w, h) in [(1, 1), (2, 2), (3, 3), (5, 4)] {
+            let mut tiny = Framebuffer::new(w, h);
+            apply_edge_aa(&mut tiny, 1.0);
+            assert_eq!((tiny.width(), tiny.height()), (w, h));
+        }
+    }
+
+    #[test]
+    fn edge_aa_region_leaves_the_rest_of_the_frame_untouched() {
+        let mut fb = Framebuffer::new(32, 16);
+        fb.clear(Color::rgb(20, 20, 20));
+        fb.fill_rect(16, 0, 16, 16, Color::rgb(220, 220, 220));
+        let original = fb.clone();
+        // La zona pedida cubre el borde: ahí sí se suaviza.
+        apply_edge_aa_in(&mut fb, 0.6, Some((10, 2, 22, 12)));
+        assert_ne!(fb.get_pixel(16, 6).unwrap(), original.get_pixel(16, 6).unwrap());
+        // Fuera de la zona (misma columna de borde pero otra fila) no se toca.
+        assert_eq!(fb.get_pixel(16, 0).unwrap(), original.get_pixel(16, 0).unwrap());
+        assert_eq!(fb.get_pixel(16, 15).unwrap(), original.get_pixel(16, 15).unwrap());
+        assert_eq!(fb.get_pixel(4, 6).unwrap(), original.get_pixel(4, 6).unwrap());
+        // Zona vacía o fuera del cuadro: no cambia nada ni rompe.
+        let mut untouched = original.clone();
+        apply_edge_aa_in(&mut untouched, 1.0, Some((0, 0, 0, 0)));
+        apply_edge_aa_in(&mut untouched, 1.0, Some((-50, -50, -10, -10)));
+        apply_edge_aa_in(&mut untouched, 1.0, Some((31, 15, 31, 15)));
+        assert_eq!(untouched.pixels(), original.pixels());
     }
 
     #[test]

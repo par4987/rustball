@@ -18,7 +18,7 @@ use rb_render::color::Color;
 use rb_render::framebuffer::Framebuffer;
 use rb_render::model3d::{player_mesh, PlayerPose};
 use rb_render::pitch::{Camera, PITCH_LENGTH, PITCH_WIDTH};
-use rb_render::post::{apply_post, PostStyle};
+use rb_render::post::{apply_edge_aa, apply_edge_aa_in, apply_post, PostStyle};
 use rb_render::raster3d::{draw_mesh, DepthBuffer, Lighting, Transform3};
 use rb_render::stadium::{draw_match_view_full, StadiumStyle};
 use rb_render::weather::{surface_for_weather, WeatherStyle};
@@ -162,6 +162,15 @@ fn main() {
     });
     bench("post: grado+viñeta", iterations, || {
         apply_post(&mut fb, &PostStyle::graded());
+    });
+    // Anti-aliasing de borde: pasada sobre el cuadro ya rasterizado. Se mide
+    // completa (peor caso) y limitada a la zona que ocupan las figuras 3D, que
+    // es como la usa el partido.
+    bench("post: AA de borde", iterations, || {
+        apply_edge_aa(&mut fb, 0.6);
+    });
+    bench("post: AA zona figuras", iterations, || {
+        apply_edge_aa_in(&mut fb, 0.6, Some((360, 160, 920, 560)));
     });
 
     // Calibración: costo de referencia de una pasada trivial por píxel, para
