@@ -25,6 +25,9 @@
 //! - [`ChantBook`]: repertorio editable de cantos por tribuna.
 //! - [`AudioBus`]: volumen y mute independientes por bus (efectos, tribuna,
 //!   canto, clima, música, voz).
+//! - [`AudioEngine::set_crowd_scale`] y [`crowd_scale_for_capacity`]: escala de
+//!   hinchada (0..1) que modula presencia, capas y dinámica de tribuna y cantos
+//!   según cuánto llene el estadio.
 //! - [`MenuTrack`]: pistas de música de menú que rotan sin cortar el loop.
 //! - [`Playlist`] y [`PlaylistKind`]: playlists de menú e highlight con cues y
 //!   fundidos entre pistas (crossfade sin cortes).
@@ -44,6 +47,7 @@
 
 mod backend;
 mod commentary;
+mod crowd;
 mod mixer;
 mod narrative;
 mod playlist;
@@ -54,6 +58,9 @@ mod voice;
 mod wav;
 
 pub use commentary::{Commentary, CommentaryLine, COMMENTARY_QUEUE_CAPACITY, COMMENTARY_VARIANTS};
+pub use crowd::{
+    clamp_crowd_scale, crowd_scale_for_capacity, DEFAULT_CROWD_SCALE, REFERENCE_STADIUM_CAPACITY,
+};
 pub use narrative::{
     MatchOutcome, NarrativeCategory, NarrativeContext, NarrativeEngine, TeamNarrative, TeamStyle,
     TournamentNarrative, BOREDOM_MAX_SHOTS, BOREDOM_MIN_MINUTE, LOW_TEMPO, NARRATIVE_HISTORY,
@@ -591,6 +598,22 @@ impl AudioEngine {
     /// Intensidad de tribuna pedida actualmente, en [0, 1].
     pub fn crowd_intensity(&self) -> f32 {
         self.mixer.crowd_intensity()
+    }
+
+    /// Ajusta la escala de hinchada en [0, 1] (se recorta fuera de rango).
+    ///
+    /// Modula el ambiente de tribuna y los cantos: a mayor escala, más
+    /// presencia, más capas y más dinámica; a menor escala, un estadio más
+    /// íntimo. El default es [`DEFAULT_CROWD_SCALE`] (cancha llena), que deja la
+    /// mezcla exactamente igual que antes. Para derivarla de la capacidad del
+    /// estadio: [`crowd_scale_for_capacity`].
+    pub fn set_crowd_scale(&mut self, scale: f32) {
+        self.mixer.set_crowd_scale(scale);
+    }
+
+    /// Escala de hinchada pedida actualmente, en [0, 1].
+    pub fn crowd_scale(&self) -> f32 {
+        self.mixer.crowd_scale()
     }
 
     /// Dispara una reacción de tribuna (abucheo, ovación o murmullo).
@@ -1183,6 +1206,21 @@ mod tests {
         assert_eq!(engine.crowd_intensity(), 1.0);
         engine.set_crowd_mood(CrowdMood::Attack);
         assert_eq!(engine.crowd_intensity(), 0.5);
+    }
+
+    #[test]
+    fn engine_crowd_scale_is_clamped_and_defaults_to_full_house() {
+        let mut engine = AudioEngine::silent();
+        assert_eq!(engine.crowd_scale(), DEFAULT_CROWD_SCALE);
+        engine.set_crowd_scale(-3.0);
+        assert_eq!(engine.crowd_scale(), 0.0);
+        engine.set_crowd_scale(7.0);
+        assert_eq!(engine.crowd_scale(), 1.0);
+        engine.set_crowd_scale(0.25);
+        assert_eq!(engine.crowd_scale(), 0.25);
+        // Derivada de la capacidad del estadio, recortada.
+        engine.set_crowd_scale(crowd_scale_for_capacity(REFERENCE_STADIUM_CAPACITY));
+        assert_eq!(engine.crowd_scale(), 1.0);
     }
 
     #[test]

@@ -6,6 +6,7 @@
 
 use std::collections::VecDeque;
 
+use crate::crowd::crowd_shape;
 use crate::playlist::{Playlist, PlaylistKind, PlaylistPlayer};
 use crate::stadium::{Chant, ChantBook, Scoreline, StandVoice};
 use crate::synth::{
@@ -303,6 +304,10 @@ pub struct Mixer {
     duck: f32,
     /// Intensidad de tribuna pedida, en [0, 1].
     crowd_intensity: f32,
+    /// Escala de hinchada pedida, en [0, 1]: cuánto llena el estadio.
+    crowd_scale: f32,
+    /// Factor actual del canto por la escala (rampa suave, evita clicks).
+    chant_scale: f32,
     /// Ambiente climático pedido (aunque todavía esté en transición).
     requested_ambience: Option<AmbienceKind>,
 }
@@ -331,6 +336,8 @@ impl Mixer {
             tension: Scoreline::DRAW.tension(),
             duck: 0.0,
             crowd_intensity: 0.0,
+            crowd_scale: crate::DEFAULT_CROWD_SCALE,
+            chant_scale: 1.0,
             requested_ambience: None,
         }
     }
@@ -423,9 +430,8 @@ impl Mixer {
     /// Arranca (o retoma) el ambiente de tribuna en loop.
     pub fn start_crowd(&mut self) {
         let sample_rate = self.sample_rate;
-        let intensity = (self.crowd_intensity + self.scoreline.crowd_bias()).clamp(0.0, 1.0);
+        let targets = self.effective_crowd_levels();
         let crowd = self.crowd.get_or_insert_with(|| {
-            let targets = mood_levels(intensity);
             Crowd {
                 loops: [
                     render_crowd_loop_for(CrowdMood::Calm, sample_rate),
@@ -459,15 +465,47 @@ impl Mixer {
     /// Ajusta la intensidad del ambiente en [0, 1]; se recorta fuera de rango.
     pub fn set_crowd_intensity(&mut self, intensity: f32) {
         self.crowd_intensity = intensity.clamp(0.0, 1.0);
+        let targets = self.effective_crowd_levels();
         if let Some(crowd) = &mut self.crowd {
-            let effective = (self.crowd_intensity + self.scoreline.crowd_bias()).clamp(0.0, 1.0);
-            crowd.targets = mood_levels(effective);
+            crowd.targets = targets;
         }
     }
 
     /// Intensidad de tribuna pedida actualmente.
     pub fn crowd_intensity(&self) -> f32 {
         self.crowd_intensity
+    }
+
+    /// Ajusta la escala de hinchada en [0, 1]; se recorta fuera de rango.
+    ///
+    /// La escala achica o agranda el estadio: menos escala, menos presencia,
+    /// menos capas de canto y un ambiente más íntimo. En
+    /// [`DEFAULT_CROWD_SCALE`](crate::DEFAULT_CROWD_SCALE) (cancha llena) la
+    /// mezcla no cambia.
+    pub fn set_crowd_scale(&mut self, scale: f32) {
+        self.crowd_scale = crate::clamp_crowd_scale(scale);
+        let targets = self.effective_crowd_levels();
+        if let Some(crowd) = &mut self.crowd {
+            crowd.targets = targets;
+        }
+    }
+
+    /// Escala de hinchada pedida actualmente.
+    pub fn crowd_scale(&self) -> f32 {
+        self.crowd_scale
+    }
+
+    /// Niveles objetivo de la tribuna: humor, marcador y escala de hinchada.
+    ///
+    /// La escala reparte cuánta presencia y cuántas capas se sostienen (ver
+    /// [`crowd_shape`]): es la identidad en cancha llena.
+    fn effective_crowd_levels(&self) -> [f32; CrowdMood::COUNT] {
+        let intensity = (self.crowd_intensity + self.scoreline.crowd_bias()).clamp(0.0, 1.0);
+        let mut levels = mood_levels(intensity);
+        for (level, weight) in levels.iter_mut().zip(crowd_shape(self.crowd_scale).layers) {
+            *level *= weight;
+        }
+        levels
     }
 
     /// Actualiza el marcador: la mezcla reacciona con más tensión cuanto más
@@ -763,10 +801,13 @@ impl Mixer {
         // local pierde) y el humor del canto.
         let effective_intensity =
             (self.crowd_intensity + self.scoreline.crowd_bias()).clamp(0.0, 1.0);
+        let crowd_targets = self.effective_crowd_levels();
         if let Some(crowd) = &mut self.crowd {
-            crowd.targets = mood_levels(effective_intensity);
+            crowd.targets = crowd_targets;
         }
         let chant_mood = CrowdMood::from_intensity(effective_intensity);
+        // La escala de hinchada también achica el canto, con rampa suave.
+        let chant_scale_target = crowd_shape(self.crowd_scale).chant;
         let requested_chant = self.requested_chant;
         let stand_voice = self.stand_voice;
         let auto_chant = self.auto_chant;
@@ -855,12 +896,14 @@ impl Mixer {
 
             // Canto de tribuna: loop con frases que rotan por vuelta.
             let tension_gain = 1.0 - CHANT_TENSION_DEPTH * self.tension;
+            ramp_toward(&mut self.chant_scale, chant_scale_target, mood_ramp);
             if let Some(chant) = &mut self.chant {
                 ramp_toward(&mut chant.gain, chant.target_gain, chant_ramp);
                 if chant.gain > 0.0 {
                     acc += chant.samples[chant.position]
                         * chant.gain
                         * tension_gain
+                        * self.chant_scale
                         * duck_crowd
                         * voice_ambience_duck
                         * chant_gain;
@@ -1922,5 +1965,175 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn crowd_scale_is_clamped() {
+        let mut mixer = Mixer::new(8_000);
+        assert_eq!(mixer.crowd_scale(), crate::DEFAULT_CROWD_SCALE);
+        mixer.set_crowd_scale(-2.0);
+        assert_eq!(mixer.crowd_scale(), 0.0);
+        mixer.set_crowd_scale(5.0);
+        assert_eq!(mixer.crowd_scale(), 1.0);
+        mixer.set_crowd_scale(0.25);
+        assert_eq!(mixer.crowd_scale(), 0.25);
+        mixer.set_crowd_scale(f32::NAN);
+        assert_eq!(mixer.crowd_scale(), crate::DEFAULT_CROWD_SCALE);
+    }
+
+    #[test]
+    fn crowd_scale_raises_the_ambience() {
+        // Más estadio = más presencia: la energía crece con la escala.
+        let energy = |scale: f32| {
+            let mut mixer = Mixer::new(8_000);
+            mixer.start_crowd();
+            mixer.set_crowd_mood(CrowdMood::Goal);
+            mixer.set_crowd_scale(scale);
+            let _ = mix(&mut mixer, 8_000); // asienta entrada, humor y escala
+            rms(&mix(&mut mixer, 8_000))
+        };
+        let full = energy(1.0);
+        let mid = energy(0.5);
+        let small = energy(0.0);
+        assert!(full > mid, "0.5 no fue menor que 1.0: {mid} vs {full}");
+        assert!(mid > small, "0.0 no fue menor que 0.5: {small} vs {mid}");
+        assert!(small > 0.0, "el estadio chico quedó mudo");
+    }
+
+    #[test]
+    fn crowd_scale_sustains_more_layers() {
+        let targets = |scale: f32| {
+            let mut mixer = Mixer::new(8_000);
+            mixer.start_crowd();
+            mixer.set_crowd_mood(CrowdMood::Goal);
+            mixer.set_crowd_scale(scale);
+            let _ = mix(&mut mixer, 1_000);
+            mixer
+                .crowd_targets()
+                .expect("la tribuna debería estar activa")
+        };
+        let full = targets(1.0);
+        let small = targets(0.2);
+        for (big, little) in full.iter().zip(small.iter()) {
+            assert!(big >= little, "una capa creció al achicar el estadio");
+        }
+        assert!(full[2] > small[2], "la capa de gol no bajó");
+        assert!(
+            small[2] / small[0] < full[2] / full[0],
+            "el estadio chico no tiene menos capas"
+        );
+    }
+
+    #[test]
+    fn crowd_scale_holds_back_the_chant() {
+        let energy = |scale: f32| {
+            let mut mixer = Mixer::new(8_000);
+            mixer.set_crowd_scale(scale);
+            mixer.set_stand_chant(Some(Chant::Song));
+            let _ = mix(&mut mixer, 8_000); // asienta el canto y la escala
+            rms(&mix(&mut mixer, 8_000))
+        };
+        let full = energy(1.0);
+        let small = energy(0.0);
+        assert!(full > small, "la escala no bajó el canto: {full} vs {small}");
+        assert!(small > 0.0, "el canto quedó mudo en el estadio chico");
+    }
+
+    #[test]
+    fn default_crowd_scale_does_not_change_the_mix() {
+        // Los objetivos por capa son los de siempre: la escala neutra no toca
+        // ni la densidad ni la presencia.
+        let mut levels = Mixer::new(8_000);
+        levels.start_crowd();
+        levels.set_crowd_mood(CrowdMood::Goal);
+        assert_eq!(
+            levels.crowd_targets().expect("tribuna activa"),
+            mood_levels(CrowdMood::Goal.intensity()),
+            "el default de la escala cambió los niveles"
+        );
+
+        let render = |scale: Option<f32>| {
+            let mut mixer = Mixer::new(8_000);
+            if let Some(scale) = scale {
+                mixer.set_crowd_scale(scale);
+            }
+            mixer.start_crowd();
+            mixer.set_crowd_mood(CrowdMood::Attack);
+            mixer.set_stand_chant(Some(Chant::Song));
+            mixer.play(Sound::Goal);
+            mix(&mut mixer, 4_096)
+        };
+        assert_eq!(
+            render(None),
+            render(Some(crate::DEFAULT_CROWD_SCALE)),
+            "el default de la escala cambió la mezcla"
+        );
+    }
+
+    #[test]
+    fn max_crowd_scale_does_not_clip() {
+        let mut mixer = Mixer::new(44_100);
+        mixer.set_volume(1.0);
+        mixer.set_crowd_scale(1.0);
+        mixer.start_crowd();
+        mixer.set_crowd_mood(CrowdMood::Goal);
+        mixer.set_stand_chant(Some(Chant::Whistle));
+        mixer.start_menu_music();
+        mixer.set_weather_ambience(Some(AmbienceKind::Storm));
+        mixer.play_speech(voice_clip(44_100, 3.0, 0.9));
+        for _ in 0..MAX_VOICES {
+            mixer.play(Sound::Goal);
+        }
+        for _ in 0..40 {
+            for sample in mix(&mut mixer, 4096) {
+                assert!(
+                    sample.unsigned_abs() < i16::MAX as u16,
+                    "clipping con escala máxima: {sample}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn commentary_stays_audible_over_a_full_stadium() {
+        #[derive(Clone, Copy)]
+        enum Track {
+            Crowd,
+            DuckedCrowd,
+            Voice,
+        }
+        let render = |track: Track| {
+            let sr = 8_000u32;
+            let mut mixer = Mixer::new(sr);
+            mixer.set_volume(1.0);
+            mixer.start_crowd();
+            mixer.set_crowd_mood(CrowdMood::Goal);
+            mixer.set_crowd_scale(1.0);
+            let _ = mix(&mut mixer, sr as usize); // asienta la tribuna
+            match track {
+                Track::Crowd => {}
+                Track::DuckedCrowd => {
+                    // La voz se mutea: se mide sólo el ducking que hace.
+                    mixer.set_bus_muted(AudioBus::Voice, true);
+                    mixer.play_speech(voice_clip(sr, 6.0, 0.5));
+                }
+                Track::Voice => mixer.play_speech(voice_clip(sr, 6.0, 0.5)),
+            }
+            let level = rms(&mix(&mut mixer, sr as usize));
+            (level, mixer.speech_duck())
+        };
+        let (crowd, _) = render(Track::Crowd);
+        let (ducked, duck) = render(Track::DuckedCrowd);
+        let (voice, _) = render(Track::Voice);
+        assert!(crowd > 0.0, "la tribuna quedó muda");
+        assert!(duck > 0.9, "el ducking no llegó a su objetivo");
+        assert!(
+            ducked < crowd * 0.5,
+            "hablar no bajó la tribuna llena: {ducked} vs {crowd}"
+        );
+        assert!(
+            voice > ducked,
+            "la voz no se oyó sobre la tribuna agachada: {voice} vs {ducked}"
+        );
     }
 }
