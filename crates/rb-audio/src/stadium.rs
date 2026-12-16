@@ -8,6 +8,7 @@
 //! - [`StadiumEvent`]: un evento del partido con sus sonidos y su reacción.
 //! - [`Chant`] y [`StandVoice`]: los cantos de tribuna y su variación por
 //!   equipo (la variación por momento la aporta [`crate::CrowdMood`]).
+//! - [`ChantBook`]: el repertorio editable de cada tribuna.
 
 use std::fmt;
 
@@ -148,6 +149,8 @@ pub enum StadiumEvent {
     Save,
     /// Falta del árbitro.
     Foul,
+    /// Tiro libre para un equipo.
+    FreeKick,
     /// Córner.
     Corner,
     /// Penal.
@@ -162,7 +165,7 @@ pub enum StadiumEvent {
 
 impl StadiumEvent {
     /// Cantidad de eventos del catálogo (con sus variantes).
-    pub const COUNT: usize = 12;
+    pub const COUNT: usize = 13;
 
     /// Todos los eventos del catálogo.
     pub const ALL: [StadiumEvent; StadiumEvent::COUNT] = [
@@ -172,6 +175,7 @@ impl StadiumEvent {
         StadiumEvent::Shot { on_target: false },
         StadiumEvent::Save,
         StadiumEvent::Foul,
+        StadiumEvent::FreeKick,
         StadiumEvent::Corner,
         StadiumEvent::Penalty,
         StadiumEvent::Card { red: false },
@@ -191,6 +195,8 @@ impl StadiumEvent {
             StadiumEvent::Save => &[Sound::Save, Sound::CrowdOh],
             // La falta trae silbato y protesta (silbidos y abucheo).
             StadiumEvent::Foul => &[Sound::Foul],
+            // El tiro libre: silbato corto y murmullo de expectación.
+            StadiumEvent::FreeKick => &[Sound::FreeKick],
             // El córner alborota la tribuna con palmas.
             StadiumEvent::Corner => &[Sound::Corner],
             // El penal: silbato insistente y latido de tensión.
@@ -214,6 +220,7 @@ impl StadiumEvent {
             StadiumEvent::Shot { on_target: false } => CrowdReaction::Murmur,
             StadiumEvent::Save => CrowdReaction::Murmur,
             StadiumEvent::Foul => CrowdReaction::Boo,
+            StadiumEvent::FreeKick => CrowdReaction::Murmur,
             StadiumEvent::Corner => CrowdReaction::Murmur,
             StadiumEvent::Penalty => CrowdReaction::Murmur,
             StadiumEvent::Card { red: false } => CrowdReaction::Boo,
@@ -236,6 +243,8 @@ impl StadiumEvent {
             StadiumEvent::Save => 0.45,
             // Protesta.
             StadiumEvent::Foul => 0.55,
+            // Expectación contenida: la barrera se arma.
+            StadiumEvent::FreeKick => 0.45,
             // Córner: alboroto contenido.
             StadiumEvent::Corner => 0.4,
             // Penal: la tribuna contiene el aliento (tensión, no volumen).
@@ -258,6 +267,7 @@ impl StadiumEvent {
             StadiumEvent::Shot { on_target: false } => "Remate afuera",
             StadiumEvent::Save => "Atajada",
             StadiumEvent::Foul => "Falta",
+            StadiumEvent::FreeKick => "Tiro libre",
             StadiumEvent::Corner => "Córner",
             StadiumEvent::Penalty => "Penal",
             StadiumEvent::Card { red: false } => "Tarjeta amarilla",
@@ -349,6 +359,147 @@ impl StandVoice {
             StandVoice::Home => 0.0,
             StandVoice::Away => 0.5,
         }
+    }
+
+    /// Lado de la cancha que representa esta tribuna.
+    pub fn side(self) -> Side {
+        match self {
+            StandVoice::Home => Side::Home,
+            StandVoice::Away => Side::Away,
+        }
+    }
+}
+
+/// Repertorio editable de cantos, uno por tribuna.
+///
+/// Cada equipo tiene su lista de cantos (se puede editar desde las opciones) y
+/// el momento del partido influye en cuál toca: tranquilo arranca por el canto,
+/// ataque por los aplausos y gol por los silbidos, y después rota dentro de la
+/// lista del equipo. Si la lista de una tribuna queda vacía no hay canto.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ChantBook {
+    chants: [Vec<Chant>; Side::COUNT],
+}
+
+impl ChantBook {
+    /// Cantidad máxima de cantos por tribuna.
+    pub const MAX_CHANTS: usize = 8;
+
+    /// Repertorio estándar: las dos tribunas con el catálogo completo.
+    pub fn new() -> Self {
+        Self {
+            chants: [Chant::ALL.to_vec(), Chant::ALL.to_vec()],
+        }
+    }
+
+    /// Repertorio vacío: ninguna tribuna canta hasta que se edite.
+    pub fn empty() -> Self {
+        Self {
+            chants: [Vec::new(), Vec::new()],
+        }
+    }
+
+    /// Cantos de una tribuna, en orden.
+    pub fn chants(&self, side: Side) -> &[Chant] {
+        &self.chants[side.index()]
+    }
+
+    /// ¿La tribuna no tiene cantos?
+    pub fn is_empty(&self, side: Side) -> bool {
+        self.chants[side.index()].is_empty()
+    }
+
+    /// Reemplaza la lista de una tribuna.
+    ///
+    /// Descarta duplicados (conserva el primero) y recorta a
+    /// [`ChantBook::MAX_CHANTS`].
+    pub fn set_chants(&mut self, side: Side, chants: impl IntoIterator<Item = Chant>) {
+        let list = &mut self.chants[side.index()];
+        list.clear();
+        for chant in chants {
+            if list.len() >= Self::MAX_CHANTS {
+                break;
+            }
+            if !list.contains(&chant) {
+                list.push(chant);
+            }
+        }
+    }
+
+    /// Agrega un canto a una tribuna; `false` si ya estaba o la lista está llena.
+    pub fn push_chant(&mut self, side: Side, chant: Chant) -> bool {
+        let list = &mut self.chants[side.index()];
+        if list.len() >= Self::MAX_CHANTS || list.contains(&chant) {
+            return false;
+        }
+        list.push(chant);
+        true
+    }
+
+    /// Quita un canto de una tribuna; `false` si no estaba.
+    pub fn remove_chant(&mut self, side: Side, chant: Chant) -> bool {
+        let list = &mut self.chants[side.index()];
+        match list.iter().position(|candidate| *candidate == chant) {
+            Some(position) => {
+                list.remove(position);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Vacía el repertorio de una tribuna.
+    pub fn clear(&mut self, side: Side) {
+        self.chants[side.index()].clear();
+    }
+
+    /// Canto que representa un momento del partido.
+    pub fn mood_chant(mood: crate::CrowdMood) -> Chant {
+        match mood {
+            crate::CrowdMood::Calm => Chant::Song,
+            crate::CrowdMood::Attack => Chant::Clap,
+            crate::CrowdMood::Goal => Chant::Whistle,
+        }
+    }
+
+    /// Canto que toca en una tribuna para un momento y una vuelta dadas.
+    ///
+    /// Arranca por el canto del momento (si está en la lista) y rota desde ahí:
+    /// la misma vuelta en otra tribuna puede dar otro canto porque cada una
+    /// tiene su propio repertorio.
+    pub fn pick(&self, side: Side, mood: crate::CrowdMood, round: u32) -> Option<Chant> {
+        let list = self.chants(side);
+        if list.is_empty() {
+            return None;
+        }
+        let preferred = Self::mood_chant(mood);
+        let start = list
+            .iter()
+            .position(|chant| *chant == preferred)
+            .unwrap_or(0);
+        Some(list[(start + round as usize) % list.len()])
+    }
+
+    /// Canto que sigue a `current` en la tribuna, ajustado al momento.
+    ///
+    /// Si `current` ya no está en la lista (la editaron) o la lista está vacía,
+    /// vuelve a elegir por momento. Devuelve `None` sólo si la tribuna no tiene
+    /// cantos.
+    pub fn next_after(&self, side: Side, current: Chant, mood: crate::CrowdMood) -> Option<Chant> {
+        let list = self.chants(side);
+        if list.is_empty() {
+            return None;
+        }
+        match list.iter().position(|chant| *chant == current) {
+            Some(position) => Some(list[(position + 1) % list.len()]),
+            None => self.pick(side, mood, 0),
+        }
+    }
+}
+
+impl Default for ChantBook {
+    fn default() -> Self {
+        Self::new()
     }
 }
 
@@ -442,6 +593,36 @@ mod tests {
     }
 
     #[test]
+    fn key_match_events_have_audio() {
+        // Los eventos que el partido necesita cubrir: córner, tiro libre,
+        // silbato final, gol, atajada, tarjeta y penal.
+        let key_events = [
+            StadiumEvent::Corner,
+            StadiumEvent::FreeKick,
+            StadiumEvent::FullTime,
+            StadiumEvent::Goal { home: true },
+            StadiumEvent::Goal { home: false },
+            StadiumEvent::Save,
+            StadiumEvent::Card { red: false },
+            StadiumEvent::Card { red: true },
+            StadiumEvent::Penalty,
+        ];
+        for event in key_events {
+            assert!(
+                !event.sounds().is_empty(),
+                "{event:?} no tiene audio de estadio"
+            );
+            assert!(
+                StadiumEvent::ALL.contains(&event),
+                "{event:?} no está en el catálogo"
+            );
+        }
+        // El tiro libre suena a silbato de tiro libre, no a falta común.
+        assert_eq!(StadiumEvent::FreeKick.sounds(), &[Sound::FreeKick]);
+        assert_ne!(StadiumEvent::FreeKick.sounds(), StadiumEvent::Foul.sounds());
+    }
+
+    #[test]
     fn events_catalog_has_distinct_labels() {
         let mut labels: Vec<&str> = StadiumEvent::ALL.iter().map(|e| e.label()).collect();
         labels.sort_unstable();
@@ -475,6 +656,88 @@ mod tests {
         );
         for voice in StandVoice::ALL {
             assert!(!voice.label().is_empty());
+            assert_eq!(voice.side().index(), voice as usize);
+            assert_eq!(
+                voice.side().other(),
+                StandVoice::ALL[1 - voice as usize].side()
+            );
         }
+    }
+
+    #[test]
+    fn chant_book_is_editable_per_side() {
+        let mut book = ChantBook::new();
+        assert_eq!(book.chants(Side::Home), Chant::ALL.as_slice());
+        assert_eq!(book.chants(Side::Away), Chant::ALL.as_slice());
+        // Editar una tribuna no toca la otra.
+        book.set_chants(Side::Home, [Chant::Whistle, Chant::Song]);
+        assert_eq!(book.chants(Side::Home), &[Chant::Whistle, Chant::Song]);
+        assert_eq!(book.chants(Side::Away), Chant::ALL.as_slice());
+        // Duplicados y capacidad.
+        assert!(!book.push_chant(Side::Home, Chant::Song));
+        assert!(book.push_chant(Side::Home, Chant::Clap));
+        while book.push_chant(Side::Home, Chant::Clap) {}
+        assert!(book.chants(Side::Home).len() <= ChantBook::MAX_CHANTS);
+        assert!(book.remove_chant(Side::Home, Chant::Clap));
+        assert!(!book.remove_chant(Side::Home, Chant::Clap));
+        book.clear(Side::Home);
+        assert!(book.is_empty(Side::Home));
+        assert!(!book.is_empty(Side::Away));
+    }
+
+    #[test]
+    fn chant_book_varies_by_team_and_moment() {
+        let mut book = ChantBook::new();
+        book.set_chants(Side::Home, [Chant::Song, Chant::Clap, Chant::Whistle]);
+        book.set_chants(Side::Away, [Chant::Whistle, Chant::Clap]);
+        // Misma vuelta y momento, distinta tribuna: distinto canto.
+        assert_eq!(
+            book.pick(Side::Home, crate::CrowdMood::Calm, 0),
+            Some(Chant::Song)
+        );
+        assert_eq!(
+            book.pick(Side::Away, crate::CrowdMood::Calm, 0),
+            Some(Chant::Whistle)
+        );
+        // El momento elige el punto de partida.
+        assert_eq!(
+            book.pick(Side::Home, crate::CrowdMood::Attack, 0),
+            Some(Chant::Clap)
+        );
+        assert_eq!(
+            book.pick(Side::Home, crate::CrowdMood::Goal, 0),
+            Some(Chant::Whistle)
+        );
+        // La vuelta rota y da la vuelta completa.
+        assert_eq!(
+            book.pick(Side::Home, crate::CrowdMood::Calm, 1),
+            Some(Chant::Clap)
+        );
+        assert_eq!(
+            book.pick(Side::Home, crate::CrowdMood::Calm, 3),
+            Some(Chant::Song)
+        );
+        // Siguiente canto tras uno dado.
+        assert_eq!(
+            book.next_after(Side::Home, Chant::Song, crate::CrowdMood::Calm),
+            Some(Chant::Clap)
+        );
+        assert_eq!(
+            book.next_after(Side::Home, Chant::Whistle, crate::CrowdMood::Calm),
+            Some(Chant::Song)
+        );
+        // Un canto que ya no está en la lista vuelve a elegir por momento.
+        book.remove_chant(Side::Home, Chant::Clap);
+        assert_eq!(
+            book.next_after(Side::Home, Chant::Clap, crate::CrowdMood::Goal),
+            Some(Chant::Whistle)
+        );
+        // Tribuna sin cantos: no hay nada que elegir.
+        book.clear(Side::Away);
+        assert_eq!(book.pick(Side::Away, crate::CrowdMood::Goal, 0), None);
+        assert_eq!(
+            book.next_after(Side::Away, Chant::Song, crate::CrowdMood::Calm),
+            None
+        );
     }
 }

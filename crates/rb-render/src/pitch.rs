@@ -13,8 +13,8 @@ use crate::color::Color;
 use crate::crest::{self, CrestStyle};
 use crate::framebuffer::Framebuffer;
 use crate::fx::{self, SurfaceStyle};
+use crate::hud::{CardTally, ControlledPlayer, HudEvent};
 use crate::sprite;
-use crate::text;
 
 /// Largo reglamentario de la cancha en metros.
 pub const PITCH_LENGTH: f32 = 105.0;
@@ -1646,6 +1646,12 @@ pub struct HudState {
     pub stoppage_seconds: u32,
     /// Sentido de ataque del local en el radar: 1 = derecha, -1 = izquierda.
     pub attack_direction: i8,
+    /// Jugador controlado: placa de nombre y barra de stamina.
+    pub controlled: Option<ControlledPlayer>,
+    /// Tarjetas acumuladas de cada equipo (0 = local, 1 = visitante).
+    pub cards: [CardTally; 2],
+    /// Último evento del partido, con su vida restante.
+    pub event: Option<HudEvent>,
 }
 
 impl HudState {
@@ -1661,6 +1667,9 @@ impl HudState {
             half: 1,
             stoppage_seconds: 0,
             attack_direction: 1,
+            controlled: None,
+            cards: [CardTally::default(); 2],
+            event: None,
         }
     }
 }
@@ -1777,7 +1786,7 @@ fn radar_rect(
     }
 }
 
-fn draw_radar(
+pub(crate) fn draw_radar(
     fb: &mut Framebuffer,
     rect: (i32, i32, i32, i32),
     players: &[PlayerSprite],
@@ -1899,241 +1908,15 @@ fn draw_radar(
     }
 }
 
-/// Dibuja el marcador con escudos, el reloj con descuento y el radar orientado.
+/// Dibuja el HUD de partido por widgets: marcador, reloj con descuento,
+/// tarjetas, placa de nombre, stamina, ticker de evento y radar.
 pub fn draw_hud(
     fb: &mut Framebuffer,
     hud: &HudState,
     players: &[PlayerSprite],
     ball: Option<Vec2>,
 ) {
-    let w = fb.width() as i32;
-    let h = fb.height() as i32;
-    let unit = (h / 180).clamp(2, 8);
-    let pad = unit * 3;
-    let text_scale = (unit / 2).max(1);
-
-    // ---- Marcador ----
-    let board_w = (unit * 80).min((w - pad * 2).max(unit * 16));
-    let board_h = unit * 16;
-    let bx = pad;
-    let by = pad;
-    // Sombra del panel para despegarlo del césped.
-    fb.fill_rounded_rect(
-        bx + 1,
-        by + 2,
-        board_w,
-        board_h,
-        unit * 2,
-        Color::rgb(4, 8, 12),
-    );
-    fb.fill_rounded_rect(bx, by, board_w, board_h, unit * 2, Color::rgb(16, 22, 30));
-    // Brillo arriba y sombra abajo: el panel gana volumen sin dejar de ser plano.
-    fb.blend_rect(
-        bx + unit,
-        by + 1,
-        board_w - unit * 2,
-        (unit / 2).max(1),
-        Color::WHITE,
-        0.08,
-    );
-    fb.blend_rect(
-        bx + unit,
-        by + board_h - (unit / 2).max(1) - 1,
-        board_w - unit * 2,
-        (unit / 2).max(1),
-        Color::BLACK,
-        0.28,
-    );
-    // Franjas de color de cada equipo en los extremos.
-    fb.fill_rect(bx, by, unit * 2, board_h, hud.home_color);
-    fb.fill_rect(
-        bx + board_w - unit * 2,
-        by,
-        unit * 2,
-        board_h,
-        hud.away_color,
-    );
-
-    // Escudos de cada equipo: estilo determinista por nombre de club.
-    let crest_size = (unit * 6).max(4);
-    let crest_y = by + unit * 2;
-    crest::draw_team_crest(
-        fb,
-        bx + unit * 4,
-        crest_y,
-        crest_size,
-        &hud.home_name,
-        hud.home_color,
-        hud.home_color.lerp(Color::WHITE, 0.6),
-    );
-    crest::draw_team_crest(
-        fb,
-        bx + board_w - unit * 4 - crest_size,
-        crest_y,
-        crest_size,
-        &hud.away_name,
-        hud.away_color,
-        hud.away_color.lerp(Color::WHITE, 0.6),
-    );
-
-    // Nombres junto a cada escudo.
-    let name_max = (board_w / 2 - unit * 14).max(unit * 4);
-    let home = text::truncate(&hud.home_name.to_uppercase(), name_max, text_scale);
-    let away = text::truncate(&hud.away_name.to_uppercase(), name_max, text_scale);
-    text::draw_text_shadowed(
-        fb,
-        bx + unit * 4 + crest_size + unit * 2,
-        by + unit * 4,
-        &home,
-        Color::WHITE,
-        text_scale,
-    );
-    let away_w = text::text_width(&away, text_scale);
-    text::draw_text_shadowed(
-        fb,
-        bx + board_w - unit * 4 - crest_size - unit * 2 - away_w,
-        by + unit * 4,
-        &away,
-        Color::WHITE,
-        text_scale,
-    );
-
-    // Separador y marcador grande.
-    let div_y = by + unit * 8;
-    fb.blend_rect(
-        bx + unit * 3,
-        div_y,
-        board_w - unit * 6,
-        1,
-        Color::WHITE,
-        0.16,
-    );
-    let score = format!("{} - {}", hud.home_score, hud.away_score);
-    let score_scale = unit.max(1);
-    let score_w = text::text_width(&score, score_scale);
-    text::draw_text_shadowed(
-        fb,
-        bx + board_w / 2 - score_w / 2,
-        by + unit * 9,
-        &score,
-        Color::WHITE,
-        score_scale,
-    );
-
-    // Barra partida con los colores de cada equipo al pie del marcador: el
-    // panel gana identidad sin sumar texto.
-    let bar_y = by + board_h - unit * 2;
-    fb.blend_rect(
-        bx + unit * 2,
-        bar_y,
-        board_w / 2 - unit * 2,
-        unit / 2,
-        hud.home_color,
-        0.85,
-    );
-    fb.blend_rect(
-        bx + board_w / 2,
-        bar_y,
-        board_w / 2 - unit * 2,
-        unit / 2,
-        hud.away_color,
-        0.85,
-    );
-
-    // ---- Reloj ----
-    let clock_w = unit * 30;
-    let clock_h = unit * 11;
-    let clock_x = (w - clock_w) / 2;
-    let clock_y = pad;
-    fb.fill_rounded_rect(
-        clock_x + 1,
-        clock_y + 2,
-        clock_w,
-        clock_h,
-        unit,
-        Color::rgb(4, 8, 12),
-    );
-    fb.fill_rounded_rect(
-        clock_x,
-        clock_y,
-        clock_w,
-        clock_h,
-        unit,
-        Color::rgb(16, 22, 30),
-    );
-    // Filo superior del reloj, para despegarlo del césped.
-    fb.blend_rect(
-        clock_x + unit,
-        clock_y + 1,
-        clock_w - unit * 2,
-        1,
-        Color::WHITE,
-        0.10,
-    );
-    let minute = format_match_minute(hud.clock_seconds, hud.half);
-    let minute_scale = (unit * 2 / 3).max(1);
-    let minute_w = text::text_width(&minute, minute_scale);
-    // Etiqueta de la mitad a la izquierda del reloj (1T, 2T, ...).
-    let half_label = format!("{}T", hud.half.clamp(1, 4));
-    text::draw_text_blended(
-        fb,
-        clock_x + unit,
-        clock_y + unit * 2,
-        &half_label,
-        Color::rgb(150, 168, 190),
-        0.9,
-        text_scale,
-    );
-    text::draw_text_shadowed(
-        fb,
-        clock_x + (clock_w - minute_w) / 2,
-        clock_y + unit * 2,
-        &minute,
-        Color::WHITE,
-        minute_scale,
-    );
-
-    // Descuento anunciado: se muestra desde el último minuto de la mitad.
-    let (_, half_end) = half_bounds_minutes(hud.half);
-    let near_stoppage = hud.clock_seconds + 60 >= half_end * 60;
-    if hud.stoppage_seconds > 0 && near_stoppage {
-        let badge = format!("+{}", hud.stoppage_seconds.div_ceil(60));
-        let badge_w = text::text_width(&badge, text_scale);
-        text::draw_text_shadowed(
-            fb,
-            clock_x + clock_w - badge_w - unit,
-            clock_y + unit * 3,
-            &badge,
-            Color::rgb(240, 210, 90),
-            text_scale,
-        );
-    }
-
-    // Barra de progreso de la mitad.
-    let bar_h = (unit / 2).max(1);
-    let bar_y = clock_y + clock_h - bar_h - unit;
-    let bar_w = (clock_w - unit * 4).max(1);
-    fb.fill_rect(
-        clock_x + unit * 2,
-        bar_y,
-        bar_w,
-        bar_h,
-        Color::rgb(40, 52, 66),
-    );
-    let progress = half_progress(hud.clock_seconds, hud.half);
-    fb.fill_rect(
-        clock_x + unit * 2,
-        bar_y,
-        (bar_w as f32 * progress) as i32,
-        bar_h,
-        hud.home_color.lerp(Color::WHITE, 0.35),
-    );
-
-    // ---- Radar ----
-    let radar_w = unit * 36;
-    let radar_h = (radar_w as f32 * PITCH_WIDTH / PITCH_LENGTH) as i32;
-    let radar_rect = (w - radar_w - pad, h - radar_h - pad, radar_w, radar_h);
-    draw_radar(fb, radar_rect, players, ball, hud.attack_direction);
+    crate::hud::MatchHud::new(hud, players, ball).draw(fb);
 }
 
 #[cfg(test)]

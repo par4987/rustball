@@ -6,7 +6,7 @@
 //! camino y se pueda testear sin abrir ventana.
 
 use rb_core::math::Rect;
-use rb_render::{text, Color, Framebuffer};
+use rb_render::{text, CardTally, Color, ControlledPlayer, Framebuffer, HudEvent, HudState};
 use rb_sim::{GoalDisallowedReason, MatchEngine, MatchEventKind};
 
 use crate::controls::ControlProfile;
@@ -123,9 +123,190 @@ pub fn draw_event_feed(fb: &mut Framebuffer, feed: &[(String, f32)]) {
     }
 }
 
+/// Completa el HUD del partido con el estado rico por widgets: jugador
+/// controlado (dorsal, nombre y stamina), tarjetas acumuladas por equipo y el
+/// último evento.
+///
+/// El HUD se arma en un solo lugar para que el partido jugable, las
+/// repeticiones y las capturas de QA muestren lo mismo.
+pub fn fill_hud(hud: &mut HudState, engine: &MatchEngine) {
+    hud.controlled = controlled_player(hud, engine);
+    hud.cards = team_cards(engine);
+    hud.event = latest_event(engine);
+}
+
+/// Jugador controlado por la ranura humana 1 (el primero si hay varias).
+pub fn controlled_player(hud: &HudState, engine: &MatchEngine) -> Option<ControlledPlayer> {
+    let team = engine.human_team_slot(0)?;
+    let index = engine.controlled_index_slot(0)?;
+    let player = engine.teams.get(team)?.players.get(index)?;
+    Some(ControlledPlayer {
+        number: player.number,
+        name: player.short_name.clone(),
+        stamina: if player.stamina.is_finite() {
+            player.stamina.clamp(0.0, 1.0)
+        } else {
+            0.0
+        },
+        color: if team == 0 {
+            hud.home_color
+        } else {
+            hud.away_color
+        },
+    })
+}
+
+/// Tarjetas acumuladas de cada equipo: amarillas por jugador y expulsiones.
+///
+/// Cuenta las amarillas de todos los jugadores (incluidos los ya expulsados) y
+/// marca roja si hay algún expulsado: la segunda amarilla también expulsa.
+pub fn team_cards(engine: &MatchEngine) -> [CardTally; 2] {
+    [0usize, 1].map(|team| {
+        let players = &engine.teams[team].players;
+        CardTally {
+            // La placa muestra como mucho tres amarillas (estados `_y3`).
+            yellows: players
+                .iter()
+                .map(|player| player.yellow_cards as u16)
+                .sum::<u16>()
+                .min(3) as u8,
+            red: players.iter().any(|player| player.sent_off),
+        }
+    })
+}
+
+/// Último evento del partido con texto en el HUD (con vida completa: el cartel
+/// se queda hasta que lo reemplaza el siguiente).
+pub fn latest_event(engine: &MatchEngine) -> Option<HudEvent> {
+    engine
+        .events()
+        .iter()
+        .rev()
+        .find_map(|event| {
+            crate::window_ui::describe_event(engine, &event.kind).map(|(label, _)| label)
+        })
+        .map(|label| HudEvent::new(label, 1.0))
+}
+
 // ---------------------------------------------------------------------------
 // Pelota parada y penal
 // ---------------------------------------------------------------------------
+
+/// Límite legal de retención del arquero con las manos en su área.
+///
+/// Ley 12.2: si el arquero controla el balón con las manos más de ocho
+/// segundos, el rival saca de esquina. El motor lleva la cuenta
+/// ([`rb_sim::MatchEngine::keeper_hold_seconds`]) y el HUD la muestra.
+pub const KEEPER_HOLD_LIMIT_SECONDS: f32 = 8.0;
+
+/// Aviso en pantalla de la regla de los ocho segundos del arquero.
+#[derive(Debug, Clone, PartialEq)]
+pub struct KeeperHoldWarning {
+    /// Equipo del arquero (0 local, 1 visitante).
+    pub team: usize,
+    /// Nombre corto del equipo, para el texto.
+    pub team_name: String,
+    /// Segundos que lleva reteniendo el balón.
+    pub held: f32,
+    /// Segundos que le quedan antes de que el rival saque de esquina.
+    pub remaining: f32,
+    /// Fracción retenida de los ocho segundos, en `[0, 1]`.
+    pub fraction: f32,
+    /// Texto listo para el HUD.
+    pub text: String,
+    /// Queda poco tiempo: el aviso se pinta en rojo.
+    pub urgent: bool,
+}
+
+/// Aviso del arquero que está reteniendo el balón con las manos, si hay uno.
+///
+/// Sólo un arquero puede tener el balón en las manos a la vez: se recorren los
+/// dos equipos y se devuelve el primero con retención en curso.
+pub fn keeper_hold_warning(engine: &MatchEngine) -> Option<KeeperHoldWarning> {
+    (0..2).find_map(|team| {
+        keeper_hold_warning_for(team, &engine.teams[team].short_name, engine.keeper_hold_seconds(team))
+    })
+}
+
+/// Aviso para un equipo y una retención dados, sin motor: se puede probar sin
+/// abrir ventana. `None` si el arquero no tiene el balón en las manos.
+pub fn keeper_hold_warning_for(
+    team: usize,
+    team_name: &str,
+    held: f32,
+) -> Option<KeeperHoldWarning> {
+    if !(held > 0.0) || !held.is_finite() {
+        return None;
+    }
+    let held = held.min(KEEPER_HOLD_LIMIT_SECONDS);
+    let remaining = (KEEPER_HOLD_LIMIT_SECONDS - held).max(0.0);
+    Some(KeeperHoldWarning {
+        team,
+        team_name: team_name.to_string(),
+        held,
+        remaining,
+        fraction: held / KEEPER_HOLD_LIMIT_SECONDS,
+        text: format!("ARQUERO {team_name}: {remaining:.1} s para sacar"),
+        urgent: remaining <= 2.0,
+    })
+}
+
+/// Dibuja el aviso de los ocho segundos encima del HUD del partido.
+///
+/// Va centrado arriba de la placa del jugador controlado, con una barra que
+/// avanza hacia el límite y pasa a rojo cuando queda poco tiempo.
+pub fn draw_keeper_hold_warning(fb: &mut Framebuffer, engine: &MatchEngine) {
+    if let Some(warning) = keeper_hold_warning(engine) {
+        draw_keeper_hold_card(fb, &warning);
+    }
+}
+
+/// Dibuja un aviso del arquero ya calculado.
+///
+/// Separado del motor para que las capturas de QA puedan mostrar el aviso sin
+/// tener que simular una retención real.
+pub fn draw_keeper_hold_card(fb: &mut Framebuffer, warning: &KeeperHoldWarning) {
+    let layout = rb_render::HudLayout::for_framebuffer(fb);
+    let scale = layout.text_scale.max(1);
+    let bar_h = (layout.unit / 2).max(3);
+    let width = (text::text_width(&warning.text, scale) + layout.pad * 2).max(layout.unit * 40);
+    let height = text::text_height(scale) + bar_h + layout.pad * 2;
+    let (_, plate_y, _, _) = layout.name_plate();
+    let x = (fb.width() as i32 - width) / 2;
+    let y = plate_y - height - layout.unit;
+    let edge = if warning.urgent {
+        Color::rgb(240, 80, 60)
+    } else {
+        Color::rgb(250, 210, 60)
+    };
+    fb.fill_rounded_rect(x, y, width, height, 6, Color::rgb(8, 14, 18));
+    fb.draw_rect(x, y, width, height, edge);
+    text::draw_text_centered(
+        fb,
+        x + width / 2,
+        y + layout.pad,
+        &warning.text,
+        Color::WHITE,
+        scale,
+    );
+    // Barra: lo retenido avanza hacia el límite y el color es lo que queda.
+    let bar_w = width - layout.pad * 2;
+    let bar_y = y + height - bar_h - layout.pad / 2;
+    fb.fill_rect(
+        x + layout.pad,
+        bar_y,
+        bar_w,
+        bar_h,
+        Color::rgb(24, 32, 40),
+    );
+    fb.fill_rect(
+        x + layout.pad,
+        bar_y,
+        (bar_w as f32 * warning.fraction) as i32,
+        bar_h,
+        timer_color(1.0 - warning.fraction),
+    );
+}
 
 /// Fondo del panel de pelota parada.
 const SET_PIECE_BG: Color = Color::rgb(8, 14, 20);
@@ -695,5 +876,100 @@ mod tests {
         let keeper = penalty_engine(1);
         let hint = set_piece_hint(&keeper, ControlProfile::Pes).expect("hay penal");
         assert!(hint.contains("arquero") && hint.contains("palo"), "{hint}");
+    }
+
+    #[test]
+    fn fill_hud_brings_controlled_player_cards_and_event() {
+        let mut engine = engine_for_rules();
+        engine.set_human_team(Some(0));
+        // Un par de cuadros para que el motor asiente el jugador controlado.
+        engine.step(1.0 / 60.0);
+        let mut hud = HudState::new("Local", "Visitante");
+        hud.home_color = Color::rgb(200, 40, 40);
+        fill_hud(&mut hud, &engine);
+        let controlled = hud.controlled.as_ref().expect("hay jugador controlado");
+        assert!(!controlled.name.is_empty());
+        assert!(controlled.number <= 99);
+        assert!((0.0..=1.0).contains(&controlled.stamina));
+        assert_eq!(controlled.color, hud.home_color);
+    }
+
+    #[test]
+    fn team_cards_count_yellows_and_sendings_off() {
+        let mut engine = engine_for_rules();
+        assert_eq!(team_cards(&engine), [CardTally::default(); 2]);
+        engine.teams[0].players[3].yellow_cards = 1;
+        engine.teams[0].players[5].yellow_cards = 2;
+        engine.teams[1].players[4].sent_off = true;
+        let cards = team_cards(&engine);
+        assert_eq!(cards[0].yellows, 3, "la placa satura en tres amarillas");
+        assert!(!cards[0].red);
+        assert!(cards[1].red);
+        // Más de tres amarillas no rompe el estado de placa de PES.
+        engine.teams[0].players[6].yellow_cards = 2;
+        assert_eq!(team_cards(&engine)[0].yellows, 3);
+    }
+
+    #[test]
+    fn latest_event_uses_the_last_described_event() {
+        let mut engine = engine_for_rules();
+        // Sin eventos no hay cartel.
+        assert_eq!(latest_event(&engine), None);
+        // Un partido completo genera eventos con texto: el cartel toma el
+        // último que se puede describir.
+        engine.set_time_scale(rb_sim::DEFAULT_TIME_SCALE);
+        engine.simulate_to_end();
+        let event = latest_event(&engine).expect("el partido generó eventos");
+        assert!(!event.label.is_empty());
+        assert_eq!(event.life, 1.0);
+        // El texto coincide con el del último evento describible.
+        let expected = engine
+            .events()
+            .iter()
+            .rev()
+            .find_map(|event| {
+                crate::window_ui::describe_event(&engine, &event.kind).map(|(label, _)| label)
+            })
+            .unwrap();
+        assert_eq!(event.label, expected);
+    }
+
+    #[test]
+    fn keeper_hold_warning_counts_down_the_eight_seconds() {
+        assert_eq!(keeper_hold_warning_for(0, "Local", 0.0), None);
+        assert_eq!(keeper_hold_warning_for(0, "Local", -1.0), None);
+        let warning = keeper_hold_warning_for(0, "Local", 3.0).expect("aviso");
+        assert_eq!(warning.held, 3.0);
+        assert_eq!(warning.remaining, 5.0);
+        assert!((warning.fraction - 0.375).abs() < 1e-6);
+        assert_eq!(warning.text, "ARQUERO Local: 5.0 s para sacar");
+        assert!(!warning.urgent);
+        // Queda poco: el aviso se vuelve urgente (rojo).
+        let urgent = keeper_hold_warning_for(1, "Visita", 7.5).unwrap();
+        assert!(urgent.urgent);
+        assert_eq!(urgent.remaining, 0.5);
+        // Pasado el límite no se muestran números negativos.
+        let late = keeper_hold_warning_for(0, "Local", 9.9).unwrap();
+        assert_eq!(late.fraction, 1.0);
+        assert_eq!(late.remaining, 0.0);
+    }
+
+    #[test]
+    fn keeper_hold_warning_reads_the_engine() {
+        let engine = engine_for_rules();
+        // Sin arquero reteniendo el balón no hay aviso.
+        assert_eq!(keeper_hold_warning(&engine), None);
+        assert_eq!(engine.keeper_hold_seconds(0), 0.0);
+        assert_eq!(engine.keeper_hold_seconds(1), 0.0);
+    }
+
+    #[test]
+    fn keeper_hold_card_draws_over_the_hud() {
+        let mut fb = Framebuffer::new(1280, 720);
+        fb.clear(Color::BLACK);
+        let before: Vec<u32> = fb.pixels().to_vec();
+        let warning = keeper_hold_warning_for(0, "Local", 3.0).expect("aviso");
+        draw_keeper_hold_card(&mut fb, &warning);
+        assert_ne!(fb.pixels(), before.as_slice(), "el aviso se pinta");
     }
 }

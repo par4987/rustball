@@ -199,6 +199,14 @@ pub fn kind_for_command(command: &Command) -> CardKind {
         | Command::SignCareerTarget(_)
         | Command::SellCareerPlayer(_)
         | Command::RenewCareerContract(_)
+        | Command::AcceptCareerOffer(_)
+        | Command::RejectCareerOffer(_)
+        | Command::CounterCareerOffer(_)
+        | Command::NegotiateCareerTransfer(_)
+        | Command::AcceptCareerTransferCounter(_)
+        | Command::RequestCareerLoan(_)
+        | Command::NegotiateCareerRenewal(_)
+        | Command::AcceptCareerRenewal(_)
         | Command::RenewManagerContract
         | Command::AcceptCareerJob(_)
         | Command::DeclineCareerJobs
@@ -318,6 +326,14 @@ pub fn hint_for_command(command: &Command) -> &'static str {
         Command::SignCareerTarget(_) => "Fichá al jugador",
         Command::SellCareerPlayer(_) => "Vendé al jugador",
         Command::RenewCareerContract(_) => "Renová el contrato",
+        Command::AcceptCareerOffer(_) => "Aceptá la oferta",
+        Command::RejectCareerOffer(_) => "Rechazá la oferta",
+        Command::CounterCareerOffer(_) => "Pedí más dinero",
+        Command::NegotiateCareerTransfer(_) => "Negociá el fichaje",
+        Command::AcceptCareerTransferCounter(_) => "Cerrá el fichaje",
+        Command::RequestCareerLoan(_) => "Pedí una cesión",
+        Command::NegotiateCareerRenewal(_) => "Negociá la renovación",
+        Command::AcceptCareerRenewal(_) => "Aceptá el pedido",
         Command::RenewManagerContract => "Renová tu contrato",
         Command::AcceptCareerJob(_) => "Aceptá la oferta",
         Command::DeclineCareerJobs => "Rechazá las ofertas",

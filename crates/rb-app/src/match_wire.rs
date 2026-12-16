@@ -969,6 +969,24 @@ pub fn narrative_event(engine: &MatchEngine, kind: &MatchEventKind) -> Option<St
     }
 }
 
+/// Evento de estadio de un reinicio del motor, si tiene reacción propia.
+///
+/// Los tiros libres no son un [`MatchEventKind`]: el motor los modela como un
+/// [`RestartKind`] en la pausa de escena. Este mapeo permite que la tribuna (y
+/// el relato) reaccionen al tiro libre igual que a los demás hechos del
+/// partido. Los otros reinicios ya tienen su evento propio (el córner y el
+/// penal llegan como `MatchEventKind`), así que no se duplican acá.
+pub fn restart_stadium_event(kind: RestartKind) -> Option<StadiumEvent> {
+    match kind {
+        RestartKind::FreeKick => Some(StadiumEvent::FreeKick),
+        RestartKind::Kickoff
+        | RestartKind::ThrowIn
+        | RestartKind::GoalKick
+        | RestartKind::Corner
+        | RestartKind::Penalty => None,
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Subtítulos
 // ---------------------------------------------------------------------------
@@ -1615,6 +1633,36 @@ mod tests {
         let classification = classify_restart(RestartKind::ThrowIn, &mismatched, 570.0);
         assert_eq!(classification.kind, RestartCardKind::ThrowIn);
         assert!(classification.event.is_none());
+    }
+
+    #[test]
+    fn free_kick_restart_maps_to_its_stadium_event() {
+        // El tiro libre del motor es un `RestartKind`, no un `MatchEventKind`:
+        // el mapeo a `StadiumEvent` lo agrega a la tribuna y al relato.
+        assert_eq!(
+            restart_stadium_event(RestartKind::FreeKick),
+            Some(StadiumEvent::FreeKick)
+        );
+        // Los demás reinicios no duplican eventos que ya llegan como hecho del
+        // partido (córner, penal) o que no tienen reacción propia.
+        for kind in [
+            RestartKind::Kickoff,
+            RestartKind::ThrowIn,
+            RestartKind::GoalKick,
+            RestartKind::Corner,
+            RestartKind::Penalty,
+        ] {
+            assert_eq!(restart_stadium_event(kind), None, "{kind:?}");
+        }
+        // El saque inicial es una pausa de escena del motor pero no un tiro libre.
+        let engine = sample_engine(7);
+        assert!(engine.restart_scene().is_some());
+        assert_eq!(
+            engine
+                .restart_scene()
+                .and_then(|(kind, _)| restart_stadium_event(kind)),
+            None
+        );
     }
 
     #[test]

@@ -15,6 +15,7 @@
 
 use std::path::{Path, PathBuf};
 
+use rb_audio::{AudioBus, AudioConfig};
 use rb_core::json::{self, Json};
 use rb_data::GameSettings;
 use rb_render::{
@@ -162,6 +163,10 @@ pub enum DisplayOption {
     CommentarySubtitles,
     /// Volumen del relato (cicla 0 → 100%).
     CommentaryVolume,
+    /// Volumen de un bus de audio (cicla 0 → 100% de a 10%).
+    BusVolume(AudioBus),
+    /// Mute de un bus de audio.
+    BusMute(AudioBus),
 }
 
 /// Menú de pantalla: lista de opciones y cursor.
@@ -182,6 +187,15 @@ impl DisplayMenu {
             DisplayOption::CommentarySubtitles,
             DisplayOption::CommentaryVolume,
         ];
+        // Volumen y mute de cada bus. El bus de voz no va acá: lo manejan las
+        // opciones del relato de arriba (volumen y prendido/apagado de voz).
+        options.extend(
+            AudioBus::ALL
+                .iter()
+                .copied()
+                .filter(|bus| *bus != AudioBus::Voice)
+                .flat_map(|bus| [DisplayOption::BusVolume(bus), DisplayOption::BusMute(bus)]),
+        );
         options.extend(
             resolution_options(monitor, native)
                 .into_iter()
@@ -203,8 +217,8 @@ impl DisplayMenu {
     }
 
     /// Texto de una opción; la resolución activa se marca con `*`.
-    pub fn label(&self, index: usize, config: &DisplayConfig) -> String {
-        self.label_with_voice(index, config, None)
+    pub fn label(&self, index: usize, config: &DisplayConfig, audio: &AudioConfig) -> String {
+        self.label_with_voice(index, config, audio, None)
     }
 
     /// Como [`DisplayMenu::label`], pero la opción de voz muestra además el
@@ -213,6 +227,7 @@ impl DisplayMenu {
         &self,
         index: usize,
         config: &DisplayConfig,
+        audio: &AudioConfig,
         voice: Option<&VoiceStatus>,
     ) -> String {
         match self.options.get(index) {
@@ -259,6 +274,16 @@ impl DisplayMenu {
                     config.commentary.volume_percent()
                 )
             }
+            Some(DisplayOption::BusVolume(bus)) => format!(
+                "Volumen {}: {}%",
+                bus.label(),
+                (audio.volume(*bus) * 100.0).round() as i32
+            ),
+            Some(DisplayOption::BusMute(bus)) => format!(
+                "Silenciar {}: {}",
+                bus.label(),
+                if audio.muted(*bus) { "sí" } else { "no" }
+            ),
             None => String::new(),
         }
     }
@@ -276,8 +301,9 @@ impl DisplayMenu {
     ///
     /// Elegir una resolución también deja la pantalla completa activa: es el
     /// uso normal del juego (PES se juega a pantalla completa).
-    pub fn activate(&mut self, config: &mut DisplayConfig) -> bool {
+    pub fn activate(&mut self, config: &mut DisplayConfig, audio: &mut AudioConfig) -> bool {
         let before = *config;
+        let audio_before = audio.clone();
         match self.current() {
             Some(DisplayOption::Fullscreen) => config.fullscreen = !config.fullscreen,
             Some(DisplayOption::Resolution(width, height)) => {
@@ -297,9 +323,15 @@ impl DisplayMenu {
             Some(DisplayOption::CommentaryVolume) => {
                 config.commentary = config.commentary.cycled_volume()
             }
+            Some(DisplayOption::BusVolume(bus)) => {
+                // Ciclo de 10%: 0.7 → 0.8 → ... → 1.0 → 0.0.
+                let step = (audio.volume(bus) * 10.0).round() as i32;
+                audio.set_volume(bus, ((step + 1) % 11) as f32 / 10.0);
+            }
+            Some(DisplayOption::BusMute(bus)) => audio.set_muted(bus, !audio.muted(bus)),
             None => {}
         }
-        *config != before
+        *config != before || *audio != audio_before
     }
 }
 
@@ -409,32 +441,33 @@ mod tests {
     #[test]
     fn commentary_options_are_edited_from_the_overlay_menu() {
         let mut config = DisplayConfig::default();
+        let mut audio = AudioConfig::default();
         let mut menu = DisplayMenu::new(&config, &[(1920, 1080)], (1920, 1080));
         let index = |menu: &DisplayMenu, option: DisplayOption| {
             menu.options.iter().position(|item| *item == option).unwrap()
         };
 
         menu.cursor = index(&menu, DisplayOption::CommentaryEnabled);
-        assert!(menu.activate(&mut config));
+        assert!(menu.activate(&mut config, &mut audio));
         assert!(!config.commentary.enabled);
-        assert!(menu.label(menu.cursor, &config).contains("no"));
+        assert!(menu.label(menu.cursor, &config, &audio).contains("no"));
 
         menu.cursor = index(&menu, DisplayOption::CommentaryVoice);
-        assert!(menu.activate(&mut config));
+        assert!(menu.activate(&mut config, &mut audio));
         assert!(!config.commentary.voice);
-        assert!(menu.label(menu.cursor, &config).contains("no"));
+        assert!(menu.label(menu.cursor, &config, &audio).contains("no"));
 
         menu.cursor = index(&menu, DisplayOption::CommentarySubtitles);
-        assert!(menu.activate(&mut config));
+        assert!(menu.activate(&mut config, &mut audio));
         assert!(!config.commentary.subtitles);
 
         menu.cursor = index(&menu, DisplayOption::CommentaryVolume);
         let before = config.commentary.volume;
-        assert!(menu.activate(&mut config));
+        assert!(menu.activate(&mut config, &mut audio));
         assert!(config.commentary.volume > before);
         // Después del máximo vuelve al mínimo.
         config.commentary.volume = 1.0;
-        assert!(menu.activate(&mut config));
+        assert!(menu.activate(&mut config, &mut audio));
         assert_eq!(config.commentary.volume, 0.0);
     }
 
@@ -443,6 +476,7 @@ mod tests {
         use rb_audio::VoiceBackend;
 
         let config = DisplayConfig::default();
+        let audio = AudioConfig::default();
         let menu = DisplayMenu::new(&config, &[(1920, 1080)], (1920, 1080));
         let index = menu
             .options
@@ -451,7 +485,7 @@ mod tests {
             .unwrap();
 
         // Sin estado de voz se muestra sólo el interruptor.
-        assert_eq!(menu.label(index, &config), "Voz del relato: sí");
+        assert_eq!(menu.label(index, &config, &audio), "Voz del relato: sí");
 
         // Con el estado del motor se ve cuál voz va a sonar.
         let piper = VoiceStatus {
@@ -459,7 +493,7 @@ mod tests {
             enabled: true,
         };
         assert_eq!(
-            menu.label_with_voice(index, &config, Some(&piper)),
+            menu.label_with_voice(index, &config, &audio, Some(&piper)),
             "Voz del relato: sí · Piper (neuronal)"
         );
         let text = VoiceStatus {
@@ -467,7 +501,7 @@ mod tests {
             enabled: true,
         };
         assert!(menu
-            .label_with_voice(index, &config, Some(&text))
+            .label_with_voice(index, &config, &audio, Some(&text))
             .contains("sin voz"));
 
         // Apagada no promete motor.
@@ -479,7 +513,7 @@ mod tests {
             ..config
         };
         assert_eq!(
-            menu.label_with_voice(index, &off, Some(&piper)),
+            menu.label_with_voice(index, &off, &audio, Some(&piper)),
             "Voz del relato: no"
         );
     }
@@ -493,10 +527,11 @@ mod tests {
             ..DisplayConfig::default()
         };
         let menu = DisplayMenu::new(&config, &[(1920, 1080), (1280, 720)], (1920, 1080));
+        let audio = AudioConfig::default();
         assert_eq!(menu.options[0], DisplayOption::Fullscreen);
         assert_eq!(menu.current(), Some(DisplayOption::Resolution(1280, 720)));
         assert_eq!(
-            menu.label(menu.cursor, &config),
+            menu.label(menu.cursor, &config, &audio),
             "* 1280x720 (HD)"
         );
         let native_index = menu
@@ -505,7 +540,7 @@ mod tests {
             .position(|option| *option == DisplayOption::Resolution(1920, 1080))
             .unwrap();
         assert_eq!(
-            menu.label(native_index, &config),
+            menu.label(native_index, &config, &audio),
             "  1920x1080 (nativa)"
         );
     }
@@ -518,9 +553,10 @@ mod tests {
             height: 720,
             ..DisplayConfig::default()
         };
+        let mut audio = AudioConfig::default();
         let mut menu = DisplayMenu::new(&config, &[(1920, 1080)], (1920, 1080));
         menu.cursor = 0;
-        assert!(menu.activate(&mut config));
+        assert!(menu.activate(&mut config, &mut audio));
         assert!(!config.fullscreen);
 
         let index = menu
@@ -529,10 +565,55 @@ mod tests {
             .position(|option| *option == DisplayOption::Resolution(1920, 1080))
             .unwrap();
         menu.cursor = index;
-        assert!(menu.activate(&mut config));
+        assert!(menu.activate(&mut config, &mut audio));
         assert_eq!((config.width, config.height), (1920, 1080));
         assert!(config.fullscreen, "elegir resolución vuelve a pantalla completa");
-        assert!(!menu.activate(&mut config), "repetir la misma opción no cambia nada");
+        assert!(
+            !menu.activate(&mut config, &mut audio),
+            "repetir la misma opción no cambia nada"
+        );
+    }
+
+    #[test]
+    fn audio_bus_options_edit_each_bus() {
+        let mut config = DisplayConfig::default();
+        let mut audio = AudioConfig::default();
+        let mut menu = DisplayMenu::new(&config, &[(1920, 1080)], (1920, 1080));
+        let index = |menu: &DisplayMenu, option: DisplayOption| {
+            menu.options.iter().position(|item| *item == option).unwrap()
+        };
+
+        // Todos los buses menos la voz (la maneja el relato) están en el menú.
+        for bus in AudioBus::ALL
+            .iter()
+            .copied()
+            .filter(|bus| *bus != AudioBus::Voice)
+        {
+            assert!(menu.options.contains(&DisplayOption::BusVolume(bus)));
+            assert!(menu.options.contains(&DisplayOption::BusMute(bus)));
+        }
+        assert!(!menu
+            .options
+            .iter()
+            .any(|option| matches!(option, DisplayOption::BusVolume(AudioBus::Voice) | DisplayOption::BusMute(AudioBus::Voice))));
+
+        // El volumen de la música arranca al máximo y cicla de a 10% con vuelta.
+        menu.cursor = index(&menu, DisplayOption::BusVolume(AudioBus::Music));
+        let label = menu.label(menu.cursor, &config, &audio);
+        assert!(label.contains("Música") && label.contains("100%"), "{label}");
+        assert!(menu.activate(&mut config, &mut audio));
+        assert_eq!(audio.volume(AudioBus::Music), 0.0);
+        assert!(menu
+            .label(menu.cursor, &config, &audio)
+            .contains("0%"));
+
+        // El mute es independiente por bus.
+        menu.cursor = index(&menu, DisplayOption::BusMute(AudioBus::Crowd));
+        assert!(menu.activate(&mut config, &mut audio));
+        assert!(audio.muted(AudioBus::Crowd));
+        assert!(!audio.muted(AudioBus::Music));
+        assert!(menu.activate(&mut config, &mut audio));
+        assert!(!audio.muted(AudioBus::Crowd));
     }
 
     #[test]

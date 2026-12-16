@@ -230,6 +230,7 @@ fn event_delay(event: StadiumEvent) -> f32 {
         StadiumEvent::Shot { .. } => 0.15,
         StadiumEvent::Save => 0.20,
         StadiumEvent::Foul => 0.25,
+        StadiumEvent::FreeKick => 0.25,
         StadiumEvent::Corner => 0.20,
         StadiumEvent::Penalty => 0.25,
         StadiumEvent::Card { .. } => 0.30,
@@ -277,6 +278,11 @@ pub(crate) fn phrase(
             0 => "Falta: el árbitro no duda.".to_string(),
             1 => "Silbato y protesta: falta en la mitad de la cancha.".to_string(),
             _ => "El árbitro cobra falta y la tribuna se queja.".to_string(),
+        },
+        StadiumEvent::FreeKick => match variant {
+            0 => "Tiro libre: la barrera se acomoda.".to_string(),
+            1 => "Silbato y pelota quieta: se viene el tiro libre.".to_string(),
+            _ => "Tiro libre peligroso: todos miran la pelota.".to_string(),
         },
         StadiumEvent::Corner => match variant {
             0 => "Córner: todos al área.".to_string(),

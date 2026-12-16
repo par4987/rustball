@@ -201,7 +201,10 @@ impl TeamField {
                     .collect();
                 let index = parse_choice(raw, &options)?;
                 let name = options[index].clone();
-                t.tactics.formation = Formation::preset(&name).ok_or("formación desconocida")?;
+                // `set_preset` reinicia también los contextos (con pelota / sin pelota).
+                if !t.tactics.formation.set_preset(&name) {
+                    return Err("formación desconocida".into());
+                }
                 Ok(format!("formación: {name}"))
             }
             TeamField::Attacking => {

@@ -1,12 +1,15 @@
 //! Punto de entrada del juego.
 
+mod audio_settings;
 mod cli;
 mod console;
 mod controls;
 mod display;
+mod formation_screen;
 mod hud_rules;
 mod match_wire;
 mod player_anim;
+mod player_layers;
 mod player_model;
 mod player_rig;
 mod scene3d;

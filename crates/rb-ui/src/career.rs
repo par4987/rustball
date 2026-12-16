@@ -50,7 +50,7 @@
 //! - Persistencia: [`Career`] y [`CareerSave`] (mundo + carrera) se serializan
 //!   a JSON legible en `saves/careers/`.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use rb_comp::{
@@ -71,6 +71,12 @@ use crate::contracts::{
 use crate::gameplan::GamePlanBook;
 use crate::match_mode::{shootout, simulate_match_with_plans};
 use crate::save::sanitize_name;
+use crate::transfers::{
+    ai_transfer_round, asking_price, generate_incoming_offers, negotiate_contract, negotiate_fee,
+    performance_index, ContractDemand, ContractOffer, FeeReply, LoanDeal, NegotiationReply,
+    OfferKind, OfferStatus, PendingRenewal, PendingTransfer, TransferMarket, TransferOffer,
+    TransferWindow, LOAN_FEE_PERCENT, LOAN_WAGE_SHARE, MAX_AI_DEALS, MAX_INCOMING_OFFERS,
+};
 
 // ---------------------------------------------------------------------------
 // Constantes
@@ -337,6 +343,10 @@ pub struct Career {
     pub job_offers: Vec<JobOffer>,
     /// Últimas noticias del plantel (lesiones, sanciones, libres).
     pub last_news: Vec<String>,
+    /// Mercado de pases: ventana, ofertas, cesiones, contraofertas y contabilidad.
+    pub market: TransferMarket,
+    /// Partidos jugados por cada jugador del plantel en la temporada.
+    pub appearances: BTreeMap<PlayerId, u32>,
     season_state: Season,
     seed: u64,
 }
@@ -373,6 +383,17 @@ impl Career {
         let reputation = world.team(team).map(|club| club.reputation).unwrap_or(50);
         let objectives = board_objectives(world, team, competition);
         let contracts = initial_contracts(world, team, seed);
+        let mut market = TransferMarket::new();
+        market.window = TransferWindow::for_round(0, 0);
+        market.incoming = generate_incoming_offers(
+            world,
+            team,
+            &contracts,
+            seed,
+            season_number,
+            0,
+            MAX_INCOMING_OFFERS,
+        );
         Ok(Self {
             team,
             competition,
@@ -393,6 +414,8 @@ impl Career {
             trophies: Vec::new(),
             job_offers: Vec::new(),
             last_news: Vec::new(),
+            market,
+            appearances: BTreeMap::new(),
             season_state,
             seed,
         })
@@ -671,12 +694,16 @@ impl Career {
             .any(|played| played.home == self.team || played.away == self.team);
         self.results.extend(played.iter().copied());
         self.round += 1;
+        // La ventana de pases sigue a la jornada: al abrir o cerrar se renuevan
+        // (o expiran) las ofertas del mercado.
+        self.sync_market_window(world);
         // Primero se descuentan las lesiones/sanciones vigentes y después se
         // sortean las nuevas: una lesión de k partidos hace perder k fechas.
         self.status.tick_match();
         let mut news = availability_news;
         if team_played {
             news.extend(self.roll_squad_events(world, seed));
+            self.register_appearances(world);
         }
         self.last_news = news;
         self.finished = self.season_finished();
@@ -787,6 +814,9 @@ impl Career {
         if !self.finished {
             return Err("hay que terminar la temporada actual primero".into());
         }
+        // Primero vuelven los cedidos: así el vencimiento de contratos y el
+        // mínimo de plantel se calculan con el plantel real.
+        let loan_news = self.return_loans(world);
         let report = self.season_state.finish()?;
         let league_index = self
             .season_state
@@ -901,11 +931,22 @@ impl Career {
         self.qualified_for_cup = cup_qualified;
         self.reviews.push(review);
 
+        // Contabilidad de la temporada y movimientos del resto del mercado.
+        self.market.ledger.wages = wage_bill;
+        self.market.ledger.season_income = season_income;
+        self.market.ledger.prize = award.budget;
+        let ai_news = ai_transfer_round(
+            world,
+            self.team,
+            self.seed ^ self.season as u64,
+            MAX_AI_DEALS,
+        );
+
         // Contratos: pasa una temporada. Los que vencen se van si el plantel
         // tiene margen; si no, la dirigencia renueva para no romper el mínimo.
         let expired = self.contracts.tick_season();
         let mut squad_size = self.squad_size(world);
-        let mut news = Vec::new();
+        let mut news = loan_news;
         for player in expired {
             let squad = self.squad_players(world);
             if !squad.contains(&player) {
@@ -972,6 +1013,28 @@ impl Career {
         self.results.clear();
         self.finished = false;
         self.objectives = board_objectives(world, self.team, self.competition);
+        self.appearances.clear();
+
+        // Mercado nuevo: pretemporada con ofertas frescas y noticias del resto.
+        self.market.window = TransferWindow::for_round(0, 0);
+        self.market.pending_transfers.clear();
+        self.market.pending_renewals.clear();
+        self.market.incoming = generate_incoming_offers(
+            world,
+            self.team,
+            &self.contracts,
+            self.seed,
+            self.season,
+            0,
+            MAX_INCOMING_OFFERS,
+        );
+        for line in ai_news {
+            self.market.push_news(line);
+        }
+        self.market.push_news(format!(
+            "temporada {}: mercado de pretemporada abierto",
+            self.season
+        ));
         Ok(())
     }
 
@@ -1168,6 +1231,19 @@ impl Career {
         self.manager_years = offer.years;
         self.manager_wage = offer.wage;
         self.contracts = initial_contracts(world, self.team, self.seed ^ offer.club.0 as u64);
+        self.appearances.clear();
+        self.market.pending_transfers.clear();
+        self.market.pending_renewals.clear();
+        self.market.window = TransferWindow::for_round(0, 0);
+        self.market.incoming = generate_incoming_offers(
+            world,
+            self.team,
+            &self.contracts,
+            self.seed ^ offer.club.0 as u64,
+            self.season,
+            0,
+            MAX_INCOMING_OFFERS,
+        );
         self.status.clear_season();
         self.job_offers.clear();
         self.objectives = board_objectives(world, self.team, self.competition);
@@ -1342,6 +1418,7 @@ impl Career {
 
     /// Ficha un jugador (o agente libre) respetando presupuesto y plantel.
     pub fn sign_player(&mut self, world: &mut World, player: PlayerId) -> Result<String, String> {
+        self.require_window()?;
         let target = world.player(player).cloned().ok_or("jugador inexistente")?;
         if target.team == Some(self.team) {
             return Err("ese jugador ya está en tu equipo".into());
@@ -1358,6 +1435,7 @@ impl Career {
                 "presupuesto insuficiente: cuesta {cost} y tenés {budget}"
             ));
         }
+        self.check_salary_room(world, player_wage(&target), 0)?;
         let seller = target.team;
         world.transfer_player(player, Some(self.team))?;
         self.contracts.set(
@@ -1372,6 +1450,9 @@ impl Career {
                 club.budget = club.budget.saturating_add(cost * 3 / 4);
             }
         }
+        self.market.ledger.transfer_spend =
+            self.market.ledger.transfer_spend.saturating_add(cost);
+        self.market.push_news(format!("fichaste a {} por {cost}", target.name));
         Ok(format!(
             "{} fichado por {cost} · presupuesto restante {}",
             target.name,
@@ -1385,6 +1466,7 @@ impl Career {
     /// pagar la operación y tenga lugar en el plantel. Si no hay comprador, el
     /// jugador queda libre y el club no recibe dinero.
     pub fn sell_player(&mut self, world: &mut World, player: PlayerId) -> Result<String, String> {
+        self.require_window()?;
         let target = world.player(player).cloned().ok_or("jugador inexistente")?;
         if target.team != Some(self.team) {
             return Err("ese jugador no está en tu plantel".into());
@@ -1422,6 +1504,9 @@ impl Career {
                 if let Some(club) = world.team_mut(buyer) {
                     club.budget = club.budget.saturating_sub(fee);
                 }
+                self.market.ledger.transfer_income =
+                    self.market.ledger.transfer_income.saturating_add(fee);
+                self.market.push_news(format!("vendiste a {} por {fee}", target.name));
                 Ok(format!(
                     "{} vendido por {fee} · presupuesto {}",
                     target.name,
@@ -1432,12 +1517,600 @@ impl Career {
                 world.transfer_player(player, None)?;
                 self.contracts.remove(player);
                 self.status.retain_players(&self.squad_players(world));
+                self.market
+                    .push_news(format!("{} quedó libre", target.name));
                 Ok(format!(
                     "{} quedó libre: ningún club pudo pagar {fee}",
                     target.name
                 ))
             }
         }
+    }
+
+    // -- ventana, negociaciones, cesiones y finanzas -----------------------
+
+    /// Ventana de pases que corresponde a la jornada actual.
+    pub fn transfer_window(&self) -> TransferWindow {
+        TransferWindow::for_round(self.round, self.total_rounds())
+    }
+
+    /// Ofertas entrantes pendientes o resueltas de la ventana actual.
+    pub fn market_offers(&self) -> &[TransferOffer] {
+        &self.market.incoming
+    }
+
+    /// Sincroniza la ventana persistida con la jornada y renueva ofertas al abrir.
+    fn sync_market_window(&mut self, world: &World) {
+        let window = self.transfer_window();
+        if window == self.market.window {
+            return;
+        }
+        self.market.window = window;
+        if window.is_open() {
+            self.market.incoming = generate_incoming_offers(
+                world,
+                self.team,
+                &self.contracts,
+                self.seed ^ self.round as u64,
+                self.season,
+                self.round,
+                MAX_INCOMING_OFFERS,
+            );
+            self.market.push_news(format!("abrió el {}", window.label()));
+        } else {
+            self.market.close_window();
+        }
+    }
+
+    fn require_window(&self) -> Result<(), String> {
+        let window = self.transfer_window();
+        if window.is_open() {
+            Ok(())
+        } else {
+            Err(format!(
+                "el mercado está cerrado (ventana: {})",
+                window.label()
+            ))
+        }
+    }
+
+    /// Presupuesto salarial de la temporada: ingresos + margen del club.
+    pub fn salary_budget(&self, world: &World) -> u32 {
+        self.season_income()
+            .saturating_add(self.budget(world) / 2)
+            .saturating_add(self.reputation as u32 * 50)
+    }
+
+    /// Saldo financiero: caja + ingresos − sueldos del plantel.
+    pub fn financial_balance(&self, world: &World) -> i64 {
+        self.budget(world) as i64 + self.season_income() as i64 - self.wage_bill() as i64
+    }
+
+    fn check_salary_room(
+        &self,
+        world: &World,
+        new_wage: u32,
+        old_wage: u32,
+    ) -> Result<(), String> {
+        let after = self
+            .wage_bill()
+            .saturating_sub(old_wage)
+            .saturating_add(new_wage);
+        let cap = self.salary_budget(world);
+        if after > cap {
+            return Err(format!(
+                "presupuesto salarial excedido: {after} de {cap} (liberá sueldos o vendé)"
+            ));
+        }
+        Ok(())
+    }
+
+    /// Pedido de renovación del jugador (edad y rendimiento ya aplicados).
+    pub fn renewal_demand(&self, world: &World, player: PlayerId) -> Option<ContractDemand> {
+        let footballer = world.player(player)?;
+        if footballer.team != Some(self.team) {
+            return None;
+        }
+        let appearances = self.appearances.get(&player).copied().unwrap_or(0);
+        Some(ContractDemand::for_player(
+            footballer,
+            self.team,
+            world,
+            performance_index(footballer, appearances),
+        ))
+    }
+
+    /// Negocia la renovación: hace una oferta y, si el jugador contraoferta,
+    /// la deja pendiente para aceptarla o mejorarla.
+    pub fn negotiate_renewal(
+        &mut self,
+        world: &mut World,
+        player: PlayerId,
+    ) -> Result<String, String> {
+        let contract = self
+            .contracts
+            .get(player)
+            .ok_or("ese jugador no tiene contrato")?;
+        let demand = self
+            .renewal_demand(world, player)
+            .ok_or("ese jugador no está en tu plantel")?;
+        let (round, base_wage) = match self.market.pending_renewal(player) {
+            Some(pending) => (pending.round + 1, pending.demand.wage),
+            None => (0, contract.wage),
+        };
+        let offer = ContractOffer::new(
+            base_wage.saturating_mul(100 + round as u32 * 8) / 100,
+            demand.years.max(1),
+            contract.wage / 3,
+        );
+        let name = world
+            .player(player)
+            .map(|footballer| footballer.name.clone())
+            .unwrap_or_default();
+        match negotiate_contract(demand, offer, round) {
+            NegotiationReply::Accepted => {
+                let accepted = ContractDemand {
+                    wage: offer.wage,
+                    signing_bonus: offer.signing_bonus,
+                    ..demand
+                };
+                self.finalize_renewal(world, player, accepted)?;
+                self.market
+                    .pending_renewals
+                    .retain(|pending| pending.player != player);
+                Ok(format!(
+                    "{name} renovó: sueldo {} · {} año(s)",
+                    offer.wage, offer.years
+                ))
+            }
+            NegotiationReply::Counter(counter) => {
+                self.market
+                    .pending_renewals
+                    .retain(|pending| pending.player != player);
+                self.market.pending_renewals.push(PendingRenewal {
+                    player,
+                    demand: counter,
+                    round,
+                });
+                Ok(format!("{name} pide: {}", counter.label()))
+            }
+            NegotiationReply::Rejected(reason) => {
+                self.market
+                    .pending_renewals
+                    .retain(|pending| pending.player != player);
+                Err(format!("{name} rechazó la renovación: {reason}"))
+            }
+        }
+    }
+
+    /// Acepta el pedido pendiente de un jugador y firma la renovación.
+    pub fn accept_renewal_demand(
+        &mut self,
+        world: &mut World,
+        player: PlayerId,
+    ) -> Result<String, String> {
+        let pending = self
+            .market
+            .pending_renewal(player)
+            .ok_or("no hay contraoferta pendiente de ese jugador")?;
+        self.finalize_renewal(world, player, pending.demand)?;
+        self.market
+            .pending_renewals
+            .retain(|entry| entry.player != player);
+        let name = world
+            .player(player)
+            .map(|footballer| footballer.name.clone())
+            .unwrap_or_default();
+        Ok(format!("{name} renovó: {}", pending.demand.label()))
+    }
+
+    fn finalize_renewal(
+        &mut self,
+        world: &mut World,
+        player: PlayerId,
+        demand: ContractDemand,
+    ) -> Result<(), String> {
+        let old_wage = self
+            .contracts
+            .get(player)
+            .map(|contract| contract.wage)
+            .unwrap_or(0);
+        self.check_salary_room(world, demand.wage, old_wage)?;
+        let cost = demand.wage / 2 + demand.signing_bonus;
+        let budget = self.budget(world);
+        if budget < cost {
+            return Err(format!(
+                "presupuesto insuficiente para la prima: cuesta {cost} y tenés {budget}"
+            ));
+        }
+        let contract = Contract::new(demand.years, demand.wage)
+            .with_clause(demand.release_clause)
+            .with_bonuses(
+                demand.appearance_bonus,
+                demand.goal_bonus,
+                demand.win_bonus,
+            );
+        self.contracts.set(player, contract);
+        if let Some(club) = world.team_mut(self.team) {
+            club.budget = club.budget.saturating_sub(cost);
+        }
+        Ok(())
+    }
+
+    /// Negocia el fichaje de un jugador de otro club. Si el vendedor
+    /// contraoferta, queda pendiente para aceptar o mejorar.
+    pub fn negotiate_transfer(
+        &mut self,
+        world: &mut World,
+        player: PlayerId,
+    ) -> Result<String, String> {
+        self.require_window()?;
+        let target = world.player(player).cloned().ok_or("jugador inexistente")?;
+        if target.team == Some(self.team) {
+            return Err("ese jugador ya está en tu equipo".into());
+        }
+        if self.squad_size(world) >= self.max_squad(world) {
+            return Err(format!(
+                "plantel completo: {}/{}",
+                self.squad_size(world),
+                self.max_squad(world)
+            ));
+        }
+        let name = target.name.clone();
+        let Some(seller) = target.team else {
+            let cost = signing_cost(&target);
+            self.finalize_signing(world, player, cost)?;
+            return Ok(format!("{name} fichado como agente libre por {cost}"));
+        };
+        let seller_squad = world
+            .team(seller)
+            .map(|club| club.squad.len())
+            .unwrap_or(0);
+        let asking = asking_price(&target, seller_squad);
+        let (round, offer) = match self.market.pending_transfer(player) {
+            Some(pending) => (
+                pending.round + 1,
+                pending
+                    .counter
+                    .saturating_mul(100 + pending.round as u32 * 5)
+                    / 100,
+            ),
+            None => (0, player_value(&target) * 85 / 100),
+        };
+        match negotiate_fee(asking, offer, round) {
+            FeeReply::Accepted => {
+                self.market
+                    .pending_transfers
+                    .retain(|pending| pending.player != player);
+                self.finalize_signing(world, player, offer)?;
+                Ok(format!("{name} fichado por {offer}"))
+            }
+            FeeReply::Counter(counter) => {
+                self.market
+                    .pending_transfers
+                    .retain(|pending| pending.player != player);
+                self.market.pending_transfers.push(PendingTransfer {
+                    player,
+                    seller,
+                    asking,
+                    counter,
+                    round,
+                });
+                Ok(format!(
+                    "el club pide {counter} por {name} (contraoferta pendiente)"
+                ))
+            }
+            FeeReply::Rejected(reason) => {
+                self.market
+                    .pending_transfers
+                    .retain(|pending| pending.player != player);
+                Err(format!("no se pudo fichar a {name}: {reason}"))
+            }
+        }
+    }
+
+    /// Acepta la contraoferta pendiente por un jugador.
+    pub fn accept_pending_transfer(
+        &mut self,
+        world: &mut World,
+        player: PlayerId,
+    ) -> Result<String, String> {
+        self.require_window()?;
+        let pending = self
+            .market
+            .pending_transfer(player)
+            .ok_or("no hay contraoferta pendiente por ese jugador")?;
+        if world.player(player).and_then(|footballer| footballer.team) != Some(pending.seller) {
+            self.market
+                .pending_transfers
+                .retain(|entry| entry.player != player);
+            return Err("el jugador ya no está en el club que contraofertó".into());
+        }
+        self.finalize_signing(world, player, pending.counter)?;
+        self.market
+            .pending_transfers
+            .retain(|entry| entry.player != player);
+        Ok(format!("fichaje cerrado por {}", pending.counter))
+    }
+
+    fn finalize_signing(
+        &mut self,
+        world: &mut World,
+        player: PlayerId,
+        fee: u32,
+    ) -> Result<(), String> {
+        let target = world.player(player).cloned().ok_or("jugador inexistente")?;
+        let demand = ContractDemand::for_player(
+            &target,
+            self.team,
+            world,
+            performance_index(&target, 0),
+        );
+        let total = fee.saturating_add(demand.signing_bonus);
+        let budget = self.budget(world);
+        if budget < total {
+            return Err(format!(
+                "presupuesto insuficiente: cuesta {total} (fichaje {fee} + prima {}) y tenés {budget}",
+                demand.signing_bonus
+            ));
+        }
+        let old_wage = self
+            .contracts
+            .get(player)
+            .map(|contract| contract.wage)
+            .unwrap_or(0);
+        self.check_salary_room(world, demand.wage, old_wage)?;
+        let seller = target.team;
+        world.transfer_player(player, Some(self.team))?;
+        let contract = Contract::new(demand.years, demand.wage)
+            .with_clause(demand.release_clause)
+            .with_bonuses(
+                demand.appearance_bonus,
+                demand.goal_bonus,
+                demand.win_bonus,
+            );
+        self.contracts.set(player, contract);
+        if let Some(club) = world.team_mut(self.team) {
+            club.budget = club.budget.saturating_sub(total);
+        }
+        if let Some(seller) = seller {
+            if let Some(club) = world.team_mut(seller) {
+                club.budget = club.budget.saturating_add(fee * 3 / 4);
+            }
+        }
+        self.market.ledger.transfer_spend =
+            self.market.ledger.transfer_spend.saturating_add(total);
+        self.market
+            .push_news(format!("fichaste a {} por {fee}", target.name));
+        Ok(())
+    }
+
+    /// Acepta una oferta entrante (traspaso o cesión) por uno de tus jugadores.
+    pub fn accept_incoming_offer(
+        &mut self,
+        world: &mut World,
+        index: usize,
+    ) -> Result<String, String> {
+        self.require_window()?;
+        let offer = *self
+            .market
+            .incoming
+            .get(index)
+            .ok_or("oferta inexistente")?;
+        if !offer.is_pending() {
+            return Err("esa oferta ya se resolvió".into());
+        }
+        let target = world
+            .player(offer.player)
+            .cloned()
+            .ok_or("jugador inexistente")?;
+        if target.team != Some(self.team) {
+            return Err("ese jugador ya no está en tu plantel".into());
+        }
+        if self.squad_size(world) <= CAREER_MIN_SQUAD {
+            return Err(format!(
+                "plantel mínimo: no podés dejar ir jugadores con {} en el plantel",
+                self.squad_size(world)
+            ));
+        }
+        let buyer_budget = world.team(offer.club).map(|club| club.budget).unwrap_or(0);
+        if buyer_budget < offer.fee {
+            return Err("el club comprador ya no tiene presupuesto".into());
+        }
+        if self
+            .market
+            .loans
+            .iter()
+            .any(|loan| loan.player == offer.player)
+        {
+            return Err("ese jugador ya está cedido".into());
+        }
+        match offer.kind {
+            OfferKind::Transfer => {
+                world.transfer_player(offer.player, Some(offer.club))?;
+                self.contracts.remove(offer.player);
+            }
+            OfferKind::Loan => {
+                world.transfer_player(offer.player, Some(offer.club))?;
+                self.market.loans.push(LoanDeal {
+                    player: offer.player,
+                    from: self.team,
+                    to: offer.club,
+                    fee: offer.fee,
+                    wage_share: LOAN_WAGE_SHARE,
+                    buy_option: 0,
+                    return_season: self.season + 1,
+                });
+            }
+        }
+        self.status.retain_players(&self.squad_players(world));
+        if let Some(club) = world.team_mut(self.team) {
+            club.budget = club.budget.saturating_add(offer.fee);
+        }
+        if let Some(club) = world.team_mut(offer.club) {
+            club.budget = club.budget.saturating_sub(offer.fee);
+        }
+        self.market.ledger.transfer_income =
+            self.market.ledger.transfer_income.saturating_add(offer.fee);
+        self.market.incoming[index].status = OfferStatus::Accepted;
+        self.market.push_news(format!(
+            "{} se fue a {} por {}",
+            target.name,
+            crate::text::team_name(world, offer.club),
+            offer.fee
+        ));
+        Ok(format!(
+            "{} {} por {}",
+            target.name,
+            offer.kind.label(),
+            offer.fee
+        ))
+    }
+
+    /// Rechaza una oferta entrante.
+    pub fn reject_incoming_offer(&mut self, index: usize) -> Result<String, String> {
+        let offer = self
+            .market
+            .incoming
+            .get_mut(index)
+            .ok_or("oferta inexistente")?;
+        if !offer.is_pending() {
+            return Err("esa oferta ya se resolvió".into());
+        }
+        offer.status = OfferStatus::Rejected;
+        Ok("oferta rechazada".into())
+    }
+
+    /// Contraoferta una oferta entrante: el comprador puede subir o retirarse.
+    pub fn counter_incoming_offer(
+        &mut self,
+        world: &World,
+        index: usize,
+    ) -> Result<String, String> {
+        let offer = *self
+            .market
+            .incoming
+            .get(index)
+            .ok_or("oferta inexistente")?;
+        if !offer.is_pending() {
+            return Err("esa oferta ya se resolvió".into());
+        }
+        let counter = offer.fee + offer.fee / 5;
+        let buyer_budget = world.team(offer.club).map(|club| club.budget).unwrap_or(0);
+        let value = world
+            .player(offer.player)
+            .map(player_value)
+            .unwrap_or(offer.fee);
+        if counter <= buyer_budget && counter <= value.saturating_mul(2).max(offer.fee) {
+            let entry = &mut self.market.incoming[index];
+            entry.fee = counter;
+            entry.counter_fee = counter;
+            Ok(format!("el club mejoró su oferta a {counter}"))
+        } else {
+            self.market.incoming[index].status = OfferStatus::Rejected;
+            Ok("el club no mejoró la oferta y se retiró".into())
+        }
+    }
+
+    /// Pide una cesión de un jugador de otro club (con opción de compra).
+    pub fn request_loan(&mut self, world: &mut World, player: PlayerId) -> Result<String, String> {
+        self.require_window()?;
+        let target = world.player(player).cloned().ok_or("jugador inexistente")?;
+        let seller = target
+            .team
+            .ok_or("ese jugador es libre: fichalo directamente")?;
+        if seller == self.team {
+            return Err("ese jugador ya es tuyo".into());
+        }
+        if self.squad_size(world) >= self.max_squad(world) {
+            return Err("plantel completo".into());
+        }
+        let seller_club = world.team(seller).ok_or("el club dueño no existe")?;
+        let better = seller_club
+            .squad
+            .iter()
+            .filter(|id| {
+                world
+                    .player(**id)
+                    .map(|other| other.overall() > target.overall())
+                    .unwrap_or(false)
+            })
+            .count();
+        if seller_club.squad.len() <= CAREER_MIN_SQUAD || better < 2 {
+            return Err(format!(
+                "{} no quiere ceder a {}",
+                seller_club.name, target.name
+            ));
+        }
+        let fee = (player_value(&target) * LOAN_FEE_PERCENT / 100).max(1);
+        let budget = self.budget(world);
+        if budget < fee {
+            return Err(format!(
+                "presupuesto insuficiente para la cesión: cuesta {fee} y tenés {budget}"
+            ));
+        }
+        world.transfer_player(player, Some(self.team))?;
+        self.market.loans.push(LoanDeal {
+            player,
+            from: seller,
+            to: self.team,
+            fee,
+            wage_share: LOAN_WAGE_SHARE,
+            buy_option: player_value(&target) * 120 / 100,
+            return_season: self.season + 1,
+        });
+        if let Some(club) = world.team_mut(self.team) {
+            club.budget = club.budget.saturating_sub(fee);
+        }
+        if let Some(club) = world.team_mut(seller) {
+            club.budget = club.budget.saturating_add(fee);
+        }
+        self.market.ledger.transfer_spend =
+            self.market.ledger.transfer_spend.saturating_add(fee);
+        self.market
+            .push_news(format!("cedido {} por una temporada", target.name));
+        Ok(format!(
+            "{} llega cedido · cuota {fee} · opción de compra {}",
+            target.name,
+            player_value(&target) * 120 / 100
+        ))
+    }
+
+    /// Suma un partido jugado a los once titulares disponibles (rendimiento).
+    fn register_appearances(&mut self, world: &World) {
+        let mut available: Vec<PlayerId> = self
+            .squad_players(world)
+            .into_iter()
+            .filter(|player| self.status.is_available(*player))
+            .collect();
+        available.sort_by_key(|player| {
+            (
+                std::cmp::Reverse(world.player(*player).map(|p| p.overall()).unwrap_or(0)),
+                player.0,
+            )
+        });
+        for player in available.into_iter().take(11) {
+            *self.appearances.entry(player).or_insert(0) += 1;
+        }
+    }
+
+    /// Devuelve los cedidos a su club de origen antes del cierre de temporada.
+    fn return_loans(&mut self, world: &mut World) -> Vec<String> {
+        let deals = std::mem::take(&mut self.market.loans);
+        let mut news = Vec::new();
+        for deal in deals {
+            let Some(player) = world.player(deal.player).cloned() else {
+                continue;
+            };
+            if world.transfer_player(deal.player, Some(deal.from)).is_ok() {
+                news.push(format!(
+                    "{} volvió a {}",
+                    player.name,
+                    crate::text::team_name(world, deal.from)
+                ));
+            }
+        }
+        news
     }
 
     // -- historial --------------------------------------------------------
@@ -1514,6 +2187,16 @@ impl Career {
                 "last_news",
                 jarr(self.last_news.iter().cloned().map(Json::Str).collect()),
             ),
+            (
+                "appearances",
+                Json::Obj(
+                    self.appearances
+                        .iter()
+                        .map(|(player, count)| (player.0.to_string(), jnum(*count as f64)))
+                        .collect(),
+                ),
+            ),
+            ("market", self.market.to_json()),
             ("seed", jstr(self.seed.to_string())),
             ("season_state", self.season_state.to_json()),
         ])
@@ -1586,6 +2269,24 @@ impl Career {
                             .ok_or("noticia sin texto")
                     })
                     .collect::<Result<_, _>>()?,
+            },
+            appearances: match j.get("appearances") {
+                None | Some(Json::Null) => BTreeMap::new(),
+                Some(value) => {
+                    let fields = value.as_obj().ok_or("'appearances' no es un objeto")?;
+                    let mut map = BTreeMap::new();
+                    for (key, count) in fields {
+                        let player: u32 = key
+                            .parse()
+                            .map_err(|_| format!("id inválido en apariciones: {key}"))?;
+                        map.insert(PlayerId(player), count.as_f64().unwrap_or(0.0) as u32);
+                    }
+                    map
+                }
+            },
+            market: match j.get("market") {
+                None | Some(Json::Null) => TransferMarket::new(),
+                Some(value) => TransferMarket::from_json(value)?,
             },
             seed: u64_text(j, "seed")?,
             season_state: Season::from_json(jfield(j, "season_state")?)?,
@@ -2973,5 +3674,213 @@ mod tests {
             loaded.world.team(career.team).unwrap().budget,
             world.team(career.team).unwrap().budget
         );
+    }
+
+    #[test]
+    fn transfer_window_gates_the_market() {
+        let (mut world, mut career) = career_for_sample();
+        world.team_mut(career.team).unwrap().budget = 1_000_000;
+        assert!(career.salary_budget(&world) > 0);
+        assert!(career.financial_balance(&world) > 0);
+        let player = career.market_candidates(&world)[0];
+        assert!(career.transfer_window().is_open());
+        career.round = 10;
+        assert!(!career.transfer_window().is_open());
+        let error = career.sign_player(&mut world, player).unwrap_err();
+        assert!(error.contains("mercado"));
+        career.round = 0;
+        career.sign_player(&mut world, player).unwrap();
+    }
+
+    #[test]
+    fn negotiated_transfer_creates_a_clause_and_updates_the_ledger() {
+        let (mut world, mut career) = career_for_sample();
+        world.team_mut(career.team).unwrap().budget = 1_000_000;
+        let target = world
+            .players
+            .values()
+            .find(|player| player.team.is_some() && player.team != Some(career.team))
+            .unwrap()
+            .id;
+        let message = career.negotiate_transfer(&mut world, target).unwrap();
+        assert!(message.contains("contraoferta") || message.contains("fichado"));
+        if career.market.pending_transfer(target).is_some() {
+            career.accept_pending_transfer(&mut world, target).unwrap();
+        }
+        assert_eq!(world.player(target).unwrap().team, Some(career.team));
+        let contract = career.contract_of(target).unwrap();
+        assert!(contract.release_clause > 0);
+        assert!(career.market.ledger.transfer_spend > 0);
+        assert!(world.validate().is_empty());
+    }
+
+    #[test]
+    fn incoming_offer_accept_and_counter_move_the_player() {
+        let (mut world, mut career) = career_for_sample();
+        let player = career.squad_players(&world)[0];
+        let buyer = world
+            .teams
+            .values()
+            .find(|club| club.id != career.team)
+            .unwrap()
+            .id;
+        world.team_mut(buyer).unwrap().budget = 1_000_000;
+        let value = player_value(world.player(player).unwrap());
+        career.market.incoming.push(TransferOffer {
+            player,
+            club: buyer,
+            fee: value,
+            wage: 100,
+            years: 3,
+            kind: OfferKind::Transfer,
+            status: OfferStatus::Pending,
+            counter_fee: 0,
+        });
+        let index = career.market.incoming.len() - 1;
+        let message = career.counter_incoming_offer(&world, index).unwrap();
+        assert!(message.contains("mejoró"), "{message}");
+        let improved = career.market.incoming[index].fee;
+        assert!(improved > value);
+
+        let budget = career.budget(&world);
+        career.accept_incoming_offer(&mut world, index).unwrap();
+        assert_eq!(world.player(player).unwrap().team, Some(buyer));
+        assert!(career.budget(&world) > budget);
+        assert_eq!(career.market.incoming[index].status, OfferStatus::Accepted);
+        assert!(world.validate().is_empty());
+    }
+
+    #[test]
+    fn renewal_negotiation_accepts_the_demand() {
+        let (mut world, mut career) = career_for_sample();
+        world.team_mut(career.team).unwrap().budget = 1_000_000;
+        let player = career.squad_players(&world)[0];
+        // Un sueldo alto asegura que la oferta supere el pedido.
+        career.contracts.set(player, Contract::new(2, 100_000));
+        career.negotiate_renewal(&mut world, player).unwrap();
+        let contract = career.contract_of(player).unwrap();
+        assert!(contract.release_clause > 0);
+        assert!(contract.years >= 1);
+    }
+
+    #[test]
+    fn renewal_counter_can_be_accepted() {
+        let (mut world, mut career) = career_for_sample();
+        world.team_mut(career.team).unwrap().budget = 1_000_000;
+        let player = career.squad_players(&world)[0];
+        // Sueldo por debajo del pedido: el jugador contraoferta.
+        let demand = career.renewal_demand(&world, player).unwrap();
+        career
+            .contracts
+            .set(player, Contract::new(1, demand.wage * 70 / 100));
+        let message = career.negotiate_renewal(&mut world, player).unwrap();
+        assert!(
+            career.market.pending_renewal(player).is_some(),
+            "{message}"
+        );
+        let counter = career.market.pending_renewal(player).unwrap().demand;
+        career.accept_renewal_demand(&mut world, player).unwrap();
+        let contract = career.contract_of(player).unwrap();
+        assert_eq!(contract.wage, counter.wage);
+        assert!(contract.release_clause > 0);
+    }
+
+    #[test]
+    fn loan_moves_the_player_and_returns_him_next_season() {
+        let (mut world, mut career) = career_for_sample();
+        world.team_mut(career.team).unwrap().budget = 1_000_000;
+        let player = world
+            .teams
+            .values()
+            .filter(|club| club.id != career.team && club.squad.len() >= 18)
+            .find_map(|club| {
+                let mut squad = club.squad.clone();
+                squad.sort_by_key(|id| world.player(*id).map(|p| p.overall()).unwrap_or(0));
+                squad.first().copied()
+            })
+            .unwrap();
+        career.request_loan(&mut world, player).unwrap();
+        assert_eq!(world.player(player).unwrap().team, Some(career.team));
+        assert!(career.market.loans.iter().any(|loan| loan.player == player));
+
+        career.simulate_rest(&mut world, 5).unwrap();
+        career.next_season(&mut world).unwrap();
+        assert!(career.market.loans.is_empty());
+        let returned = world.player(player).unwrap().team.expect("vuelve a un club");
+        assert!(world.team(returned).is_some());
+        assert_ne!(returned, career.team);
+    }
+
+    #[test]
+    fn expiring_contracts_leave_players_free() {
+        let (mut world, mut career) = career_for_sample();
+        let player = career.squad_players(&world)[0];
+        for squad_player in career.squad_players(&world) {
+            career.contracts.set(squad_player, Contract::new(3, 100));
+        }
+        career.contracts.set(player, Contract::new(1, 100));
+        career.simulate_rest(&mut world, 3).unwrap();
+        career.next_season(&mut world).unwrap();
+        assert_eq!(world.player(player).unwrap().team, None);
+    }
+
+    #[test]
+    fn salary_cap_blocks_impossible_renewals() {
+        let (mut world, mut career) = career_for_sample();
+        world.team_mut(career.team).unwrap().budget = 0;
+        let player = career.squad_players(&world)[0];
+        let demand = ContractDemand {
+            wage: 50_000_000,
+            years: 3,
+            signing_bonus: 0,
+            release_clause: 0,
+            appearance_bonus: 0,
+            goal_bonus: 0,
+            win_bonus: 0,
+        };
+        career
+            .market
+            .pending_renewals
+            .push(PendingRenewal { player, demand, round: 0 });
+        let error = career.accept_renewal_demand(&mut world, player).unwrap_err();
+        assert!(error.contains("presupuesto salarial"), "{error}");
+    }
+
+    #[test]
+    fn market_and_appearances_persist_in_the_save() {
+        let (world, mut career) = career_for_sample();
+        career.appearances.insert(PlayerId(1), 4);
+        career.market.pending_transfers.push(PendingTransfer {
+            player: PlayerId(2),
+            seller: TeamId(3),
+            asking: 100,
+            counter: 90,
+            round: 0,
+        });
+        let pack = CareerSave {
+            world: world.clone(),
+            career: career.clone(),
+        };
+        let json = pack.to_json();
+        let loaded = CareerSave::from_json(&json).unwrap();
+        assert_eq!(loaded.career.market, career.market);
+        assert_eq!(loaded.career.appearances, career.appearances);
+
+        // Un guardado viejo sin mercado ni apariciones se migra con defaults.
+        let Json::Obj(fields) = json else {
+            panic!("la partida no es un objeto");
+        };
+        let career_json = fields
+            .into_iter()
+            .find(|(key, _)| key.as_str() == "career")
+            .map(|(_, value)| value)
+            .unwrap();
+        let Json::Obj(mut career_fields) = career_json else {
+            panic!("la carrera no es un objeto");
+        };
+        career_fields.retain(|(key, _)| key.as_str() != "market" && key.as_str() != "appearances");
+        let old = Career::from_json(&Json::Obj(career_fields)).unwrap();
+        assert!(old.market.incoming.is_empty());
+        assert!(old.appearances.is_empty());
     }
 }

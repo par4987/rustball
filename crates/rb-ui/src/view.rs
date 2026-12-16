@@ -383,12 +383,48 @@ fn detail_lines(state: &AppState) -> Vec<String> {
                 let budget = career.budget(&state.world);
                 let squad = career.squad_size(&state.world);
                 let max_squad = career.max_squad(&state.world);
-                vec![
+                let mut lines = vec![
                     format!("Presupuesto: {budget} · plantel {squad}/{max_squad}"),
-                    format!("Agentes libres disponibles: {}", career.free_agents(&state.world).len()),
-                    "Elegí un jugador para ficharlo. Los jóvenes y los mejores valen más."
+                    format!(
+                        "Ventana: {} · sueldos {} · tope salarial {}",
+                        career.transfer_window().label(),
+                        career.wage_bill(),
+                        career.salary_budget(&state.world)
+                    ),
+                    format!("Contabilidad: {}", career.market.ledger.summary()),
+                ];
+                let offers = career.market.pending_offers();
+                if offers.is_empty() {
+                    lines.push("Sin ofertas entrantes por tus jugadores.".into());
+                } else {
+                    lines.push(format!("Ofertas entrantes ({}):", offers.len()));
+                    for (_, offer) in offers.iter().take(5) {
+                        lines.push(format!("· {}", offer.label(&state.world)));
+                    }
+                }
+                for pending in &career.market.pending_transfers {
+                    let name = state
+                        .world
+                        .player(pending.player)
+                        .map(|footballer| footballer.name.clone())
+                        .unwrap_or_else(|| format!("#{}", pending.player.0));
+                    lines.push(format!(
+                        "· contraoferta pendiente: {} por {name} (pedían {})",
+                        pending.counter, pending.asking
+                    ));
+                }
+                for loan in &career.market.loans {
+                    lines.push(format!("· cesión: {}", loan.label(&state.world)));
+                }
+                lines.push(
+                    "Fichar es directo; negociar puede bajar el precio y pedir una cesión cuesta menos."
                         .into(),
-                ]
+                );
+                lines.push(format!(
+                    "Agentes libres disponibles: {}",
+                    career.free_agents(&state.world).len()
+                ));
+                lines
             }
             None => vec!["No hay carrera activa.".into()],
         },
@@ -429,16 +465,22 @@ fn detail_lines(state: &AppState) -> Vec<String> {
             Some(career) => {
                 let mut lines = vec![
                     format!(
-                        "Presupuesto {} · sueldos {} · ingresos {} por temporada",
+                        "Presupuesto {} · sueldos {} · tope salarial {}",
                         career.budget(&state.world),
                         career.wage_bill(),
-                        career.season_income()
+                        career.salary_budget(&state.world)
+                    ),
+                    format!(
+                        "Ingresos {} por temporada · saldo financiero {:+} · ventana: {}",
+                        career.season_income(),
+                        career.financial_balance(&state.world),
+                        career.transfer_window().label()
                     ),
                     format!(
                         "Técnico: {} año(s) de contrato · sueldo {}",
                         career.manager_years, career.manager_wage
                     ),
-                    "Renovar paga una prima de medio sueldo anual y extiende 3 años."
+                    "Renovar paga una prima; negociar puede conseguir mejores condiciones."
                         .into(),
                 ];
                 let mut squad = career.squad_players(&state.world);
@@ -464,14 +506,22 @@ fn detail_lines(state: &AppState) -> Vec<String> {
                         } else {
                             ""
                         };
+                        let pending = career
+                            .market
+                            .pending_renewal(player)
+                            .map(|pending| {
+                                format!(" · pide sueldo {}", pending.demand.wage)
+                            })
+                            .unwrap_or_default();
                         lines.push(format!(
-                            "· {} ({}) overall {} · edad {} · {}{}",
+                            "· {} ({}) overall {} · edad {} · {}{}{}",
                             footballer.name,
                             footballer.position.short(),
                             footballer.overall(),
                             footballer.age,
                             contract,
-                            status
+                            status,
+                            pending
                         ));
                     }
                 }
@@ -803,6 +853,12 @@ fn career_lines(state: &AppState, career: &Career) -> Vec<String> {
             "Sueldos del plantel: {} · ingresos estimados: {} por temporada",
             career.wage_bill(),
             career.season_income()
+        ),
+        format!(
+            "Mercado: {} · {} ofertas entrantes · saldo financiero {:+}",
+            career.transfer_window().label(),
+            career.market.pending_offers().len(),
+            career.financial_balance(&state.world)
         ),
     ];
     if !career.status.injuries.is_empty() || !career.status.suspensions.is_empty() {

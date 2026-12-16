@@ -2,6 +2,8 @@
 
 use std::fmt;
 
+use crate::formation::FormationContexts;
+
 macro_rules! define_id {
     ($name:ident) => {
         #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -371,13 +373,56 @@ pub struct FormationSlot {
 
 crate::impl_json_struct!(FormationSlot { position, x, y });
 
+/// Formación de un equipo.
+///
+/// `slots` es la alineación base (la de "inicio"). Los otros dos contextos
+/// estilo PES ("con pelota" y "sin pelota") viven en [`Formation::contexts`]:
+/// mientras no se editen, cada contexto usa `slots`. El JSON conserva el
+/// formato histórico `{name, slots}` cuando no hay variantes, y agrega
+/// `contexts` sólo si el usuario las editó.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Formation {
     pub name: String,
     pub slots: Vec<FormationSlot>,
+    pub contexts: FormationContexts,
 }
 
-crate::impl_json_struct!(Formation { name, slots });
+impl crate::jsonable::Jsonable for Formation {
+    fn to_json(&self) -> crate::jsonable::Json {
+        let mut fields: Vec<(String, crate::jsonable::Json)> = vec![
+            (
+                "name".to_string(),
+                crate::jsonable::Jsonable::to_json(&self.name),
+            ),
+            (
+                "slots".to_string(),
+                crate::jsonable::Jsonable::to_json(&self.slots),
+            ),
+        ];
+        if !self.contexts.is_empty() {
+            fields.push((
+                "contexts".to_string(),
+                crate::jsonable::Jsonable::to_json(&self.contexts),
+            ));
+        }
+        crate::jsonable::Json::Obj(fields)
+    }
+
+    fn from_json(j: &crate::jsonable::Json) -> Result<Self, String> {
+        use crate::jsonable::field;
+        let name = String::from_json(field(j, "name")?)?;
+        let slots = Vec::<FormationSlot>::from_json(field(j, "slots")?)?;
+        let contexts = match j.get("contexts") {
+            Some(value) => FormationContexts::from_json(value)?,
+            None => FormationContexts::default(),
+        };
+        Ok(Self {
+            name,
+            slots,
+            contexts,
+        })
+    }
+}
 
 impl Formation {
     pub fn from_preset(name: &str, rows: &[(u8, Position)]) -> Self {
@@ -408,6 +453,7 @@ impl Formation {
         Self {
             name: name.to_string(),
             slots,
+            contexts: FormationContexts::default(),
         }
     }
 
@@ -479,6 +525,7 @@ impl Formation {
         Some(Self {
             name: name.to_string(),
             slots,
+            contexts: FormationContexts::default(),
         })
     }
 

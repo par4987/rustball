@@ -457,6 +457,22 @@ pub enum Command {
     SignCareerTarget(PlayerId),
     SellCareerPlayer(PlayerId),
     RenewCareerContract(PlayerId),
+    /// Acepta una oferta entrante del mercado (índice en la lista).
+    AcceptCareerOffer(usize),
+    /// Rechaza una oferta entrante del mercado.
+    RejectCareerOffer(usize),
+    /// Contraoferta una oferta entrante: el comprador sube o se retira.
+    CounterCareerOffer(usize),
+    /// Negocia el fichaje de un jugador con su club.
+    NegotiateCareerTransfer(PlayerId),
+    /// Acepta la contraoferta pendiente por un jugador.
+    AcceptCareerTransferCounter(PlayerId),
+    /// Pide una cesión de un jugador de otro club.
+    RequestCareerLoan(PlayerId),
+    /// Negocia la renovación de un contrato.
+    NegotiateCareerRenewal(PlayerId),
+    /// Acepta el pedido pendiente de renovación.
+    AcceptCareerRenewal(PlayerId),
     RenewManagerContract,
     AcceptCareerJob(usize),
     DeclineCareerJobs,
@@ -1111,7 +1127,58 @@ impl AppState {
             Screen::CareerMarket => {
                 let mut items = Vec::new();
                 if let Some(career) = &self.career {
-                    for player in career.market_candidates(&self.world) {
+                    let offers = career.market.pending_offers();
+                    if !offers.is_empty() {
+                        items.push(item("Ofertas por tus jugadores", Action::Heading));
+                        for (index, offer) in offers.iter().take(5) {
+                            let player = self
+                                .world
+                                .player(offer.player)
+                                .map(|footballer| footballer.name.clone())
+                                .unwrap_or_else(|| format!("#{}", offer.player.0));
+                            let club = self
+                                .world
+                                .team(offer.club)
+                                .map(|team| team.short_name.clone())
+                                .unwrap_or_else(|| format!("EQ{}", offer.club.0));
+                            items.push(item(
+                                format!("Aceptar {} de {club} por {player}", offer.fee),
+                                Action::Run(Command::AcceptCareerOffer(*index)),
+                            ));
+                            items.push(item(
+                                format!("Contraofertar por {player}"),
+                                Action::Run(Command::CounterCareerOffer(*index)),
+                            ));
+                            items.push(item(
+                                format!("Rechazar oferta por {player}"),
+                                Action::Run(Command::RejectCareerOffer(*index)),
+                            ));
+                        }
+                    }
+                    if !career.market.pending_transfers.is_empty() {
+                        items.push(item("Contraofertas de compra", Action::Heading));
+                        for pending in &career.market.pending_transfers {
+                            let name = self
+                                .world
+                                .player(pending.player)
+                                .map(|footballer| footballer.name.clone())
+                                .unwrap_or_else(|| format!("#{}", pending.player.0));
+                            items.push(item(
+                                format!("Aceptar {} por {name}", pending.counter),
+                                Action::Run(Command::AcceptCareerTransferCounter(pending.player)),
+                            ));
+                        }
+                    }
+                    if !career.market.loans.is_empty() {
+                        items.push(item("Cesiones activas", Action::Heading));
+                        for loan in &career.market.loans {
+                            items.push(item(loan.label(&self.world), Action::Heading));
+                        }
+                    }
+                    items.push(item("Jugadores en el mercado", Action::Heading));
+                    for (position, player) in
+                        career.market_candidates(&self.world).into_iter().enumerate()
+                    {
                         if let Some(p) = self.world.player(player) {
                             items.push(item(
                                 format!(
@@ -1123,6 +1190,18 @@ impl AppState {
                                 ),
                                 Action::Run(Command::SignCareerTarget(player)),
                             ));
+                            if position < 6 {
+                                items.push(item(
+                                    format!("Negociar por {}", p.name),
+                                    Action::Run(Command::NegotiateCareerTransfer(player)),
+                                ));
+                            }
+                            if position < 3 {
+                                items.push(item(
+                                    format!("Pedir cesión de {}", p.name),
+                                    Action::Run(Command::RequestCareerLoan(player)),
+                                ));
+                            }
                         }
                     }
                 }
@@ -1154,6 +1233,20 @@ impl AppState {
                                 format!("Renovar {} · {}", footballer.name, contract),
                                 Action::Run(Command::RenewCareerContract(player)),
                             ));
+                            match career.market.pending_renewal(player) {
+                                Some(pending) => items.push(item(
+                                    format!(
+                                        "Aceptar pedido de {}: {}",
+                                        footballer.name,
+                                        pending.demand.label()
+                                    ),
+                                    Action::Run(Command::AcceptCareerRenewal(player)),
+                                )),
+                                None => items.push(item(
+                                    format!("Negociar renovación de {}", footballer.name),
+                                    Action::Run(Command::NegotiateCareerRenewal(player)),
+                                )),
+                            }
                         }
                     }
                     if career.manager_years <= 1 {
@@ -2397,6 +2490,20 @@ impl AppState {
 
     // -- comandos ----------------------------------------------------------
 
+    /// Ejecuta una acción de carrera que necesita el mundo y devuelve la
+    /// carrera al estado (aunque la acción falle).
+    fn run_career<T>(
+        &mut self,
+        action: impl FnOnce(&mut Career, &mut World) -> Result<T, String>,
+    ) -> Result<T, String> {
+        let Some(mut career) = self.career.take() else {
+            return Err("no hay carrera activa".into());
+        };
+        let result = action(&mut career, &mut self.world);
+        self.career = Some(career);
+        result
+    }
+
     fn run_command(&mut self, command: Command) -> Outcome {
         match command {
             Command::CycleMatchMode => {
@@ -2619,6 +2726,55 @@ impl AppState {
                 let result = career.renew_contract(&mut self.world, player);
                 self.career = Some(career);
                 match result {
+                    Ok(message) => self.info(message),
+                    Err(error) => self.error(error),
+                }
+            }
+            Command::AcceptCareerOffer(index) => {
+                match self.run_career(|career, world| career.accept_incoming_offer(world, index)) {
+                    Ok(message) => self.info(message),
+                    Err(error) => self.error(error),
+                }
+            }
+            Command::RejectCareerOffer(index) => {
+                match self.run_career(|career, _| career.reject_incoming_offer(index)) {
+                    Ok(message) => self.info(message),
+                    Err(error) => self.error(error),
+                }
+            }
+            Command::CounterCareerOffer(index) => {
+                match self.run_career(|career, world| career.counter_incoming_offer(world, index)) {
+                    Ok(message) => self.info(message),
+                    Err(error) => self.error(error),
+                }
+            }
+            Command::NegotiateCareerTransfer(player) => {
+                match self.run_career(|career, world| career.negotiate_transfer(world, player)) {
+                    Ok(message) => self.info(message),
+                    Err(error) => self.error(error),
+                }
+            }
+            Command::AcceptCareerTransferCounter(player) => {
+                match self.run_career(|career, world| career.accept_pending_transfer(world, player))
+                {
+                    Ok(message) => self.info(message),
+                    Err(error) => self.error(error),
+                }
+            }
+            Command::RequestCareerLoan(player) => {
+                match self.run_career(|career, world| career.request_loan(world, player)) {
+                    Ok(message) => self.info(message),
+                    Err(error) => self.error(error),
+                }
+            }
+            Command::NegotiateCareerRenewal(player) => {
+                match self.run_career(|career, world| career.negotiate_renewal(world, player)) {
+                    Ok(message) => self.info(message),
+                    Err(error) => self.error(error),
+                }
+            }
+            Command::AcceptCareerRenewal(player) => {
+                match self.run_career(|career, world| career.accept_renewal_demand(world, player)) {
                     Ok(message) => self.info(message),
                     Err(error) => self.error(error),
                 }

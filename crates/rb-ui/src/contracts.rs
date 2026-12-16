@@ -34,10 +34,23 @@ pub const LONG_TERM_INJURY: u8 = 3;
 // ---------------------------------------------------------------------------
 
 /// Contrato de un jugador con el club de la carrera.
+///
+/// Además de duración y sueldo guarda las cláusulas que negocian jugador y
+/// club: la cláusula de rescisión (una oferta que la iguale obliga a vender) y
+/// las primas por partido, gol y victoria (se muestran y se usan en la
+/// negociación; el cierre económico de la temporada solo descuenta el sueldo).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Contract {
     pub years: u8,
     pub wage: u32,
+    /// Cláusula de rescisión: 0 = sin cláusula.
+    pub release_clause: u32,
+    /// Prima por partido jugado.
+    pub appearance_bonus: u32,
+    /// Prima por gol.
+    pub goal_bonus: u32,
+    /// Prima por victoria.
+    pub win_bonus: u32,
 }
 
 impl Contract {
@@ -45,7 +58,25 @@ impl Contract {
         Self {
             years: years.clamp(1, CONTRACT_MAX_YEARS),
             wage: wage.max(1),
+            release_clause: 0,
+            appearance_bonus: 0,
+            goal_bonus: 0,
+            win_bonus: 0,
         }
+    }
+
+    /// Contrato con cláusula de rescisión.
+    pub fn with_clause(mut self, clause: u32) -> Self {
+        self.release_clause = clause;
+        self
+    }
+
+    /// Contrato con primas por partido, gol y victoria.
+    pub fn with_bonuses(mut self, appearance: u32, goal: u32, win: u32) -> Self {
+        self.appearance_bonus = appearance;
+        self.goal_bonus = goal;
+        self.win_bonus = win;
+        self
     }
 
     /// ¿Vence al final de la temporada?
@@ -53,20 +84,53 @@ impl Contract {
         self.years <= 1
     }
 
+    /// ¿Una oferta de `fee` activa la cláusula de rescisión?
+    pub fn clause_triggered(&self, fee: u32) -> bool {
+        self.release_clause > 0 && fee >= self.release_clause
+    }
+
+    /// Suma informativa de las primas anuales máximas del contrato.
+    pub fn bonus_total(&self) -> u32 {
+        self.appearance_bonus
+            .saturating_mul(38)
+            .saturating_add(self.goal_bonus.saturating_mul(10))
+            .saturating_add(self.win_bonus.saturating_mul(19))
+    }
+
     pub fn label(&self) -> String {
-        format!(
+        let mut label = format!(
             "{} año{} restante{} · sueldo {}",
             self.years,
             if self.years == 1 { "" } else { "s" },
             if self.years == 1 { "" } else { "s" },
             self.wage
-        )
+        );
+        if self.release_clause > 0 {
+            label.push_str(&format!(" · cláusula {}", self.release_clause));
+        }
+        if self.appearance_bonus + self.goal_bonus + self.win_bonus > 0 {
+            label.push_str(&format!(
+                " · primas {}/{}/{}",
+                self.appearance_bonus, self.goal_bonus, self.win_bonus
+            ));
+        }
+        label
     }
 
     fn to_json(self) -> Json {
         Json::Obj(vec![
             ("years".into(), Json::Num(self.years as f64)),
             ("wage".into(), Json::Num(self.wage as f64)),
+            (
+                "release_clause".into(),
+                Json::Num(self.release_clause as f64),
+            ),
+            (
+                "appearance_bonus".into(),
+                Json::Num(self.appearance_bonus as f64),
+            ),
+            ("goal_bonus".into(), Json::Num(self.goal_bonus as f64)),
+            ("win_bonus".into(), Json::Num(self.win_bonus as f64)),
         ])
     }
 
@@ -74,6 +138,10 @@ impl Contract {
         Ok(Self {
             years: ju8_of(j, "years")?.clamp(1, CONTRACT_MAX_YEARS),
             wage: ju32_of(j, "wage")?.max(1),
+            release_clause: ju32_opt(j, "release_clause"),
+            appearance_bonus: ju32_opt(j, "appearance_bonus"),
+            goal_bonus: ju32_opt(j, "goal_bonus"),
+            win_bonus: ju32_opt(j, "win_bonus"),
         })
     }
 }
@@ -477,6 +545,11 @@ fn ju32_of(j: &Json, key: &str) -> Result<u32, String> {
         .ok_or_else(|| format!("'{key}' no es número"))
 }
 
+/// Número opcional: los campos nuevos toleran guardados viejos sin ellos.
+fn ju32_opt(j: &Json, key: &str) -> u32 {
+    j.get(key).and_then(|value| value.as_f64()).unwrap_or(0.0) as u32
+}
+
 fn map_to_json<T>(map: &BTreeMap<PlayerId, T>, value: impl Fn(&T) -> Json) -> Json {
     Json::Obj(
         map.iter()
@@ -532,6 +605,24 @@ mod tests {
         assert!(renewal_wage(&player, 5) > renewal_wage(&player, 1));
         assert_eq!(Contract::new(0, 0).years, 1);
         assert_eq!(Contract::new(9, 0).wage, 1);
+    }
+
+    #[test]
+    fn contract_clauses_and_bonuses_survive_json() {
+        let contract = Contract::new(3, 400)
+            .with_clause(2_500)
+            .with_bonuses(10, 20, 30);
+        assert!(!contract.clause_triggered(2_499));
+        assert!(contract.clause_triggered(2_500));
+        assert!(contract.bonus_total() > 0);
+        assert!(contract.label().contains("cláusula"));
+        let parsed = rb_core::json::parse(&contract.to_json().to_string_compact()).unwrap();
+        assert_eq!(Contract::from_json(&parsed).unwrap(), contract);
+        // Un guardado viejo (solo años y sueldo) se lee sin cláusulas.
+        let old = rb_core::json::parse("{\"years\":2,\"wage\":90}").unwrap();
+        let migrated = Contract::from_json(&old).unwrap();
+        assert_eq!(migrated.release_clause, 0);
+        assert_eq!(migrated.bonus_total(), 0);
     }
 
     #[test]

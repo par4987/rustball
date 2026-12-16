@@ -6,7 +6,8 @@
 
 use std::collections::VecDeque;
 
-use crate::stadium::{Chant, Scoreline, StandVoice};
+use crate::playlist::{Playlist, PlaylistKind, PlaylistPlayer};
+use crate::stadium::{Chant, ChantBook, Scoreline, StandVoice};
 use crate::synth::{
     render_ambience_loop, render_chant_loop, render_crowd_loop_for, render_menu_music_track,
     render_sound,
@@ -139,6 +140,13 @@ struct Music {
     target: f32,
 }
 
+/// Playlist de música con su rampa de entrada/salida.
+struct PlaylistLayer {
+    player: PlaylistPlayer,
+    gain: f32,
+    target_gain: f32,
+}
+
 /// Canto de tribuna en loop: cada vuelta re-sintetiza la frase siguiente, así
 /// el patrón nunca se repite igual (no es un bucle monótono).
 struct ChantLayer {
@@ -262,10 +270,13 @@ pub struct Mixer {
     voices: Vec<Voice>,
     crowd: Option<Crowd>,
     music: Option<Music>,
+    playlist: Option<PlaylistLayer>,
     ambience: Option<Ambience>,
     chant: Option<ChantLayer>,
     /// Canto pedido aunque todavía no esté sonando.
     requested_chant: Option<Chant>,
+    /// Repertorio editable de cantos por tribuna.
+    chant_book: ChantBook,
     /// Rotación automática de cantos (evita el bucle monótono).
     auto_chant: bool,
     /// Voz de tribuna (equipo) que tiñe los cantos.
@@ -299,9 +310,11 @@ impl Mixer {
             voices: Vec::new(),
             crowd: None,
             music: None,
+            playlist: None,
             ambience: None,
             chant: None,
             requested_chant: None,
+            chant_book: ChantBook::new(),
             auto_chant: false,
             stand_voice: StandVoice::Home,
             menu_track: MenuTrack::Main,
@@ -524,11 +537,12 @@ impl Mixer {
         self.auto_chant = auto;
         if auto && self.requested_chant.is_none() {
             let mood = self.chant_mood();
-            let chant = match mood {
-                CrowdMood::Calm => Chant::Song,
-                CrowdMood::Attack => Chant::Clap,
-                CrowdMood::Goal => Chant::Whistle,
-            };
+            // Manda el repertorio editable del equipo; si está vacío, el
+            // catálogo estándar por momento.
+            let chant = self
+                .chant_book
+                .pick(self.stand_voice.side(), mood, 0)
+                .unwrap_or_else(|| ChantBook::mood_chant(mood));
             self.set_stand_chant(Some(chant));
         }
     }
@@ -536,6 +550,16 @@ impl Mixer {
     /// ¿La rotación automática de cantos está prendida?
     pub fn is_auto_chant(&self) -> bool {
         self.auto_chant
+    }
+
+    /// Reemplaza el repertorio editable de cantos por tribuna.
+    pub fn set_chant_book(&mut self, book: ChantBook) {
+        self.chant_book = book;
+    }
+
+    /// Repertorio de cantos actual.
+    pub fn chant_book(&self) -> &ChantBook {
+        &self.chant_book
     }
 
     /// Arranca la música de menú en loop.
@@ -594,6 +618,51 @@ impl Mixer {
         self.music.as_ref().is_some_and(|music| music.target > 0.0)
     }
 
+    /// Arranca una playlist estándar (menú o highlight).
+    pub fn start_playlist(&mut self, kind: PlaylistKind) {
+        self.set_playlist(Playlist::standard(kind));
+    }
+
+    /// Arranca una playlist armada a mano (reemplaza la que sonaba).
+    pub fn set_playlist(&mut self, playlist: Playlist) {
+        if playlist.is_empty() {
+            self.stop_playlist();
+            return;
+        }
+        match self.playlist.as_mut() {
+            Some(layer) => {
+                layer.player.set_playlist(playlist);
+                layer.target_gain = 1.0;
+            }
+            None => {
+                self.playlist = Some(PlaylistLayer {
+                    player: PlaylistPlayer::new(playlist, self.sample_rate),
+                    gain: 0.0,
+                    target_gain: 1.0,
+                });
+            }
+        }
+    }
+
+    /// Detiene la playlist con un fundido de salida.
+    pub fn stop_playlist(&mut self) {
+        if let Some(layer) = &mut self.playlist {
+            layer.target_gain = 0.0;
+        }
+    }
+
+    /// Tipo de playlist sonando (aunque esté terminando el fundido).
+    pub fn playlist_kind(&self) -> Option<PlaylistKind> {
+        self.playlist.as_ref().map(|layer| layer.player.kind())
+    }
+
+    /// ¿La playlist está pedida?
+    pub fn is_playlist_playing(&self) -> bool {
+        self.playlist
+            .as_ref()
+            .is_some_and(|layer| layer.target_gain > 0.0)
+    }
+
     /// Ajusta el ambiente climático con fundidos suaves.
     ///
     /// Al cambiar de ambiente el actual se apaga y el nuevo entra cuando llegó
@@ -643,6 +712,10 @@ impl Mixer {
                 .music
                 .as_ref()
                 .is_some_and(|music| music.gain > 0.0 || music.target > 0.0)
+            || self
+                .playlist
+                .as_ref()
+                .is_some_and(|layer| layer.gain > 0.0 || layer.target_gain > 0.0)
             || self
                 .chant
                 .as_ref()
@@ -792,7 +865,16 @@ impl Mixer {
                     // Con rotación automática pasa al patrón siguiente; si no,
                     // manda el canto pedido por la app.
                     let next = if auto_chant {
-                        Some(requested_chant.unwrap_or(chant.chant).next())
+                        let side = stand_voice.side();
+                        let current = requested_chant.unwrap_or(chant.chant);
+                        // Si cambió el momento, salta al canto del momento; si
+                        // no, rota dentro del repertorio editable del equipo.
+                        let picked = if chant.mood == chant_mood {
+                            self.chant_book.next_after(side, current, chant_mood)
+                        } else {
+                            self.chant_book.pick(side, chant_mood, chant.round + 1)
+                        };
+                        Some(picked.unwrap_or_else(|| current.next()))
                     } else {
                         requested_chant
                     };
@@ -825,6 +907,15 @@ impl Mixer {
                         music.track = track;
                         music.samples = render_menu_music_track(track, sample_rate);
                     }
+                }
+            }
+
+            // Playlist de música: cues encadenados con crossfade.
+            if let Some(layer) = &mut self.playlist {
+                ramp_toward(&mut layer.gain, layer.target_gain, music_ramp);
+                let sample = layer.player.next_sample();
+                if layer.gain > 0.0 {
+                    acc += sample * layer.gain * duck_crowd * voice_ambience_duck * music_gain;
                 }
             }
 
@@ -888,6 +979,13 @@ impl Mixer {
         {
             self.music = None;
         }
+        if self
+            .playlist
+            .as_ref()
+            .is_some_and(|layer| layer.gain == 0.0 && layer.target_gain == 0.0)
+        {
+            self.playlist = None;
+        }
         if self.requested_ambience.is_none()
             && self.ambience.as_ref().is_some_and(|ambience| {
                 ambience.gain == 0.0 && ambience.target_gain == 0.0 && ambience.pending.is_none()
@@ -939,6 +1037,14 @@ impl Mixer {
         self.music.as_ref().map(|music| music.track)
     }
 
+    /// Cue de la playlist que suena (para tests de rotación).
+    #[cfg(test)]
+    fn playlist_cue(&self) -> Option<usize> {
+        self.playlist
+            .as_ref()
+            .and_then(|layer| layer.player.current_cue())
+    }
+
     /// Ducking actual de la voz sobre el ambiente (para tests).
     #[cfg(test)]
     fn speech_duck(&self) -> f32 {
@@ -955,6 +1061,7 @@ impl Mixer {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::stadium::Side;
 
     fn mix(mixer: &mut Mixer, frames: usize) -> Vec<i16> {
         let mut out = vec![0i16; frames];
@@ -1560,5 +1667,109 @@ mod tests {
         for _ in 0..4 {
             assert_eq!(mix(&mut a, 512), mix(&mut b, 512));
         }
+    }
+
+    #[test]
+    fn playlist_starts_rotates_and_stops() {
+        let sr = 8_000;
+        let mut mixer = Mixer::new(sr);
+        assert_eq!(mixer.playlist_kind(), None);
+        assert!(!mixer.is_playlist_playing());
+        mixer.start_playlist(PlaylistKind::Menu);
+        assert_eq!(mixer.playlist_kind(), Some(PlaylistKind::Menu));
+        assert!(mixer.is_playlist_playing());
+        // Entrada y primer cue.
+        let _ = mix(&mut mixer, sr as usize);
+        assert_eq!(mixer.playlist_cue(), Some(0));
+        // Una estadía completa del primer cue: rota al segundo.
+        let slot = Playlist::standard(PlaylistKind::Menu)
+            .cue(0)
+            .expect("cue 0")
+            .slot_seconds();
+        let remaining = (slot * sr as f32) as usize - sr as usize;
+        let _ = mix(&mut mixer, remaining);
+        assert_eq!(mixer.playlist_cue(), Some(1), "la playlist no rotó");
+        // Cambiar de playlist reinicia en el primer cue.
+        mixer.start_playlist(PlaylistKind::Highlight);
+        assert_eq!(mixer.playlist_kind(), Some(PlaylistKind::Highlight));
+        assert_eq!(mixer.playlist_cue(), Some(0));
+        // Detener: fundido de salida y liberación.
+        mixer.stop_playlist();
+        assert!(!mixer.is_playlist_playing());
+        let _ = mix(&mut mixer, sr as usize);
+        assert!(!mixer.is_active(), "la playlist no se liberó");
+    }
+
+    #[test]
+    fn playlist_mixes_without_clipping() {
+        let mut mixer = Mixer::new(44_100);
+        mixer.set_volume(1.0);
+        mixer.start_playlist(PlaylistKind::Highlight);
+        mixer.start_crowd();
+        mixer.set_crowd_mood(CrowdMood::Goal);
+        mixer.set_stand_chant(Some(Chant::Whistle));
+        mixer.set_weather_ambience(Some(AmbienceKind::Storm));
+        for _ in 0..MAX_VOICES {
+            mixer.play(Sound::Goal);
+        }
+        for _ in 0..20 {
+            for sample in mix(&mut mixer, 4096) {
+                assert!(
+                    sample.unsigned_abs() < i16::MAX as u16,
+                    "clipping con playlist: {sample}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn mixing_with_playlist_is_deterministic() {
+        let setup = |mixer: &mut Mixer| {
+            mixer.start_playlist(PlaylistKind::Menu);
+            mixer.start_crowd();
+            mixer.set_bus_volume(AudioBus::Music, 0.6);
+            mixer.play(Sound::Corner);
+        };
+        let mut a = Mixer::new(8_000);
+        let mut b = Mixer::new(8_000);
+        setup(&mut a);
+        setup(&mut b);
+        assert_eq!(mix(&mut a, 4_096), mix(&mut b, 4_096));
+    }
+
+    #[test]
+    fn chant_book_edits_drive_the_rotation() {
+        let sr = 8_000;
+        let loop_len = (crate::CHANT_LOOP_SECONDS * sr as f32) as usize;
+        let mut mixer = Mixer::new(sr);
+        mixer.start_crowd();
+        mixer.set_stand_voice(StandVoice::Away);
+        let mut book = ChantBook::new();
+        book.set_chants(Side::Away, [Chant::Whistle, Chant::Clap]);
+        mixer.set_chant_book(book);
+        mixer.set_auto_chant(true);
+        // La tribuna visitante arranca con su repertorio, no con el catálogo.
+        assert_eq!(mixer.stand_chant(), Some(Chant::Whistle));
+        let _ = mix(&mut mixer, loop_len);
+        assert_eq!(
+            mixer.stand_chant(),
+            Some(Chant::Clap),
+            "no rotó el repertorio"
+        );
+        // Editar el repertorio cambia la próxima vuelta.
+        let mut book = ChantBook::new();
+        book.set_chants(Side::Away, [Chant::Clap]);
+        mixer.set_chant_book(book);
+        let _ = mix(&mut mixer, loop_len);
+        assert_eq!(mixer.stand_chant(), Some(Chant::Clap));
+        // Un repertorio vacío cae al catálogo estándar en vez de quedarse mudo.
+        let mut book = ChantBook::empty();
+        book.clear(Side::Home);
+        mixer.set_chant_book(book);
+        let _ = mix(&mut mixer, loop_len);
+        assert!(
+            mixer.stand_chant().is_some(),
+            "la tribuna se quedó sin canto"
+        );
     }
 }

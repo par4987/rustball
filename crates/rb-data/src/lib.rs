@@ -7,6 +7,7 @@ pub mod import;
 pub mod international;
 pub mod jsonable;
 mod league_data;
+pub mod formation;
 pub mod model;
 pub mod modern;
 pub mod presets;
@@ -16,6 +17,7 @@ pub mod world;
 
 pub use import::*;
 pub use model::*;
+pub use formation::*;
 pub use world::*;
 
 // Reexport para que las macros de JSON funcionen en crates consumidores.

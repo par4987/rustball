@@ -13,6 +13,7 @@ pub mod contracts;
 pub mod edit_fields;
 pub mod editor;
 pub mod fields;
+pub mod formation_editor;
 pub mod gameplan;
 pub mod hub;
 pub mod kits;
@@ -28,6 +29,7 @@ pub mod setpiece;
 pub mod settings;
 pub mod text;
 pub mod training;
+pub mod transfers;
 pub mod view;
 
 pub use awards::{
@@ -59,6 +61,9 @@ pub use editor::{
     parse_color, position_options, AttributeKind, Editor, ATTRIBUTES, POSITIONS,
 };
 pub use fields::{parse_bool, parse_choice, parse_integer, require_text, ValueKind};
+pub use formation_editor::{
+    FormationEditor, FormationEditorLayout, FormationHit, FormationInput, FormationOutcome,
+};
 pub use gameplan::{
     GamePlanBook, GamePlanLayout, GamePlanState, PlanHit, PlanInput, PlanMenu, PlanOutcome,
     PlanField, PlanPlayer, PlanRow, RoleField, SavedGamePlan, GAMEPLAN_FILE, GAMEPLAN_HEADER,
@@ -119,5 +124,13 @@ pub use text::{
 };
 pub use training::{
     attempt_lines, TrainingAttempt, TrainingDrill, TrainingSession, TRAINING_DRILLS,
+};
+pub use transfers::{
+    ai_transfer_round, asking_price, generate_incoming_offers, negotiate_contract, negotiate_fee,
+    performance_index, ContractDemand, ContractOffer, FeeReply, FinanceLedger, LoanDeal,
+    NegotiationReply, OfferKind, OfferStatus, PendingRenewal, PendingTransfer, TransferMarket,
+    TransferOffer as MarketOffer, TransferWindow, LOAN_FEE_PERCENT, LOAN_WAGE_SHARE,
+    MAX_AI_DEALS, MAX_INCOMING_OFFERS, MAX_NEGOTIATION_ROUNDS, MAX_SQUAD_TARGET,
+    WINDOW_EDGE_ROUNDS,
 };
 pub use view::{build as build_view, PromptView, ScreenView};

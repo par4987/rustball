@@ -56,7 +56,16 @@ impl MenuTrack {
 
     /// Pista siguiente (rota el repertorio).
     pub fn next(self) -> MenuTrack {
-        MenuTrack::ALL[(self as usize + 1) % MenuTrack::COUNT]
+        MenuTrack::ALL[(self.index() + 1) % MenuTrack::COUNT]
+    }
+
+    /// Índice estable de la pista (para buffers y tablas).
+    pub fn index(self) -> usize {
+        match self {
+            MenuTrack::Main => 0,
+            MenuTrack::Calm => 1,
+            MenuTrack::Tension => 2,
+        }
     }
 }
 
@@ -175,6 +184,7 @@ pub fn render_sound(sound: Sound, sample_rate: u32) -> Vec<f32> {
         Sound::Shot => shot(frames, sample_rate),
         Sound::CrowdOh => crowd_oh(frames, sample_rate),
         Sound::Foul => foul(frames, sample_rate),
+        Sound::FreeKick => free_kick(frames, sample_rate),
         Sound::Corner => corner(frames, sample_rate),
         Sound::PenaltyTension => penalty_tension(frames, sample_rate),
         Sound::AddedTime => added_time(frames, sample_rate),
@@ -688,6 +698,32 @@ fn foul(frames: usize, sample_rate: u32) -> Vec<f32> {
         let whistle = phase.sin() * 0.30;
         let boo = (TAU * 118.0 * t).sin() * 0.18;
         *slot += (air + whistle + boo) * env;
+    }
+    out
+}
+
+/// Tiro libre: silbato corto del árbitro y murmullo expectante de la tribuna.
+///
+/// Es más corto y menos protestón que la falta: la pelota queda quieta y el
+/// estadio contiene el aliento mientras se arma la barrera.
+fn free_kick(frames: usize, sample_rate: u32) -> Vec<f32> {
+    let sr = sample_rate as f32;
+    let dur = frames as f32 / sr;
+    let mut out = vec![0.0; frames];
+    whistle_tone(&mut out, sample_rate, 2280.0, |t| {
+        burst_gate(t, 0.01, 0.2) * 0.75
+    });
+    let mut noise = Noise::new(0xF7EE_0001);
+    let mut murmur = LowPass::new(820.0, sample_rate);
+    let mut body = LowPass::new(170.0, sample_rate);
+    for (i, slot) in out.iter_mut().enumerate() {
+        let t = i as f32 / sr;
+        let env = smooth_step(t, 0.08, 0.32) * (1.0 - smooth_step(t, dur * 0.55, dur));
+        let n = noise.next();
+        let voice = (murmur.process(n) - body.process(n)) * env * 0.9;
+        // La expectación sube: un tono grave que crece despacio.
+        let swell = (TAU * 220.0 * t).sin() * env * 0.12;
+        *slot += voice + swell;
     }
     out
 }

@@ -14,6 +14,7 @@ use rb_render::{PlayerPose as RenderPose, PlayerSprite};
 use rb_sim::{MatchPlayer, PlayerPose as SimPose};
 
 use crate::player_rig::{PlayerRig, RigAnimator};
+use crate::player_layers::{FeintKind, FeintMotion};
 
 /// Radianes de ciclo de zancada por metro recorrido: la zancada se sincroniza
 /// con la distancia real y no con el reloj, así que no patina al acelerar.
@@ -58,6 +59,8 @@ pub struct PoseContext {
     pub close_control: f32,
     /// Fase del ciclo de toques al conducir, en radianes.
     pub dribble_phase: f32,
+    /// Finta en curso (gambeta): la capa de finta del rig la mezcla por partes.
+    pub feint: Option<FeintMotion>,
 }
 
 impl Default for PoseContext {
@@ -74,6 +77,7 @@ impl Default for PoseContext {
             ball: Vec2::new(20.0, 0.0),
             close_control: 0.0,
             dribble_phase: 0.0,
+            feint: None,
         }
     }
 }
@@ -112,6 +116,19 @@ impl PoseContext {
         // Balón en el espacio del modelo, para los toques y la recepción.
         let to_ball = ball - player.pos;
         let ball_local = Vec2::new(facing.dot(to_ball), facing.perp().dot(to_ball));
+        // Gambeta en curso: se muestra como finta del catálogo. El tipo sale
+        // del jugador (determinista) y el lado de la inercia del giro.
+        let feint = if player.burst_timer > 0.0 {
+            let index = (player.number as usize + player.player_id.0 as usize)
+                % FeintKind::ALL.len();
+            Some(FeintMotion::at(
+                FeintKind::ALL[index],
+                if lateral >= 0.0 { 1.0 } else { -1.0 },
+                1.0 - (player.burst_timer / 0.5).clamp(0.0, 1.0),
+            ))
+        } else {
+            None
+        };
         Self {
             speed,
             max_speed: player.max_speed().max(0.1),
@@ -123,6 +140,7 @@ impl PoseContext {
             ball: ball_local,
             close_control: (player.close_control_timer / 0.7).clamp(0.0, 1.0),
             dribble_phase: player.dribble_phase,
+            feint,
         }
     }
 
@@ -394,6 +412,8 @@ impl PoseAnimator {
             ball: ball_local,
             close_control: 0.0,
             dribble_phase: 0.0,
+            // El árbitro no gambetea: sin capa de finta.
+            feint: None,
         };
         self.rigs.sample(REFEREE_KEY, pose, context, dt)
     }

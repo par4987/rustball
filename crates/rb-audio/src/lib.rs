@@ -22,9 +22,13 @@
 //! - [`Scoreline`]: marcador; tensiona la mezcla cuando el local va perdiendo.
 //! - [`Chant`] y [`StandVoice`]: cantos de tribuna con variación por equipo y
 //!   momento.
+//! - [`ChantBook`]: repertorio editable de cantos por tribuna.
 //! - [`AudioBus`]: volumen y mute independientes por bus (efectos, tribuna,
 //!   canto, clima, música, voz).
 //! - [`MenuTrack`]: pistas de música de menú que rotan sin cortar el loop.
+//! - [`Playlist`] y [`PlaylistKind`]: playlists de menú e highlight con cues y
+//!   fundidos entre pistas (crossfade sin cortes).
+//! - [`AudioConfig`]: volúmenes y mutes por bus, persistidos a archivo.
 //! - [`render_sound`], [`render_crowd_loop_for`], [`render_ambience_loop`],
 //!   [`render_chant_loop`], [`render_menu_music`] y
 //!   [`render_menu_music_track`]: síntesis pura y determinista, testeable sin
@@ -42,6 +46,8 @@ mod backend;
 mod commentary;
 mod mixer;
 mod narrative;
+mod playlist;
+mod settings;
 mod stadium;
 mod synth;
 mod voice;
@@ -55,7 +61,11 @@ pub use narrative::{
     POSSESSION_DOMINANCE, POSSESSION_MIN_MINUTE, POSSESSION_SWING, ROUGH_CARDS, ROUGH_FOULS,
     ROUGH_FOULS_PER_MINUTE, STYLE_MIN_MINUTE,
 };
-pub use stadium::{Chant, Scoreline, Side, StadiumEvent, StandVoice};
+pub use playlist::{
+    fade_in, fade_out, Cue, Playlist, PlaylistKind, PlaylistPlayer, MAX_OVERLAPPING_CUES,
+};
+pub use settings::{AudioConfig, AUDIO_SETTINGS_HEADER, DEFAULT_MASTER_VOLUME};
+pub use stadium::{Chant, ChantBook, Scoreline, Side, StadiumEvent, StandVoice};
 pub use synth::{
     render_ambience_loop, render_chant_loop, render_crowd_loop, render_crowd_loop_for,
     render_menu_music, render_menu_music_track, MenuTrack, AMBIENCE_LOOP_SECONDS,
@@ -71,6 +81,8 @@ pub use voice::{
     VOICE_READY_CAPACITY, VOICE_SEGMENT_GAP_SECONDS,
 };
 pub use wav::{decode_wav, encode_wav, pcm16le_to_f32, resample_linear, DecodedWav};
+
+use std::path::Path;
 
 use backend::Backend;
 use mixer::Mixer;
@@ -234,6 +246,19 @@ impl AudioBus {
             AudioBus::Voice => "Voz",
         }
     }
+
+    /// Clave estable para archivos de configuración (no cambia con el idioma).
+    pub fn key(self) -> &'static str {
+        match self {
+            AudioBus::Master => "master",
+            AudioBus::Effects => "effects",
+            AudioBus::Crowd => "crowd",
+            AudioBus::Chant => "chant",
+            AudioBus::Ambience => "ambience",
+            AudioBus::Music => "music",
+            AudioBus::Voice => "voice",
+        }
+    }
 }
 
 /// Efectos de sonido del juego.
@@ -271,6 +296,8 @@ pub enum Sound {
     CrowdOh,
     /// Falta: silbato del árbitro y protesta (silbidos y abucheo).
     Foul,
+    /// Tiro libre: silbato corto y murmullo expectante de la tribuna.
+    FreeKick,
     /// Córner: alboroto de tribuna con palmas.
     Corner,
     /// Tensión de penal: latido doble y drone que sube.
@@ -282,7 +309,7 @@ pub enum Sound {
 }
 
 impl Sound {
-    pub const ALL: [Sound; 25] = [
+    pub const ALL: [Sound; 26] = [
         Sound::UiMove,
         Sound::UiSelect,
         Sound::MenuConfirm,
@@ -304,6 +331,7 @@ impl Sound {
         Sound::Shot,
         Sound::CrowdOh,
         Sound::Foul,
+        Sound::FreeKick,
         Sound::Corner,
         Sound::PenaltyTension,
         Sound::AddedTime,
@@ -333,6 +361,7 @@ impl Sound {
             Sound::Shot => 0.9,
             Sound::CrowdOh => 0.8,
             Sound::Foul => 1.0,
+            Sound::FreeKick => 1.1,
             Sound::Corner => 1.2,
             Sound::PenaltyTension => 2.0,
             Sound::AddedTime => 1.0,
@@ -482,6 +511,39 @@ impl AudioEngine {
     /// ¿El bus está muteado?
     pub fn bus_muted(&self, bus: AudioBus) -> bool {
         self.mixer.bus_muted(bus)
+    }
+
+    /// Configuración persistible de todos los buses (volumen y mute).
+    ///
+    /// Es el estado que conviene guardar en las opciones de sonido; ver
+    /// [`AudioConfig`].
+    pub fn config(&self) -> AudioConfig {
+        let mut config = AudioConfig::new();
+        for bus in AudioBus::ALL {
+            config.set_volume(bus, self.mixer.bus_volume(bus));
+            config.set_muted(bus, self.mixer.bus_muted(bus));
+        }
+        config
+    }
+
+    /// Aplica una configuración a todos los buses.
+    pub fn apply_config(&mut self, config: &AudioConfig) {
+        for bus in AudioBus::ALL {
+            self.mixer.set_bus_volume(bus, config.volume(bus));
+            self.mixer.set_bus_muted(bus, config.muted(bus));
+        }
+    }
+
+    /// Guarda la configuración actual de buses en `path`.
+    pub fn save_config(&self, path: impl AsRef<Path>) -> std::io::Result<()> {
+        self.config().save(path)
+    }
+
+    /// Carga una configuración de `path` y la aplica.
+    pub fn load_config(&mut self, path: impl AsRef<Path>) -> Result<(), String> {
+        let config = AudioConfig::load(path)?;
+        self.apply_config(&config);
+        Ok(())
     }
 
     /// Dispara un efecto (no bloqueante).
@@ -733,6 +795,16 @@ impl AudioEngine {
         self.mixer.is_auto_chant()
     }
 
+    /// Reemplaza el repertorio editable de cantos por tribuna.
+    pub fn set_chant_book(&mut self, book: ChantBook) {
+        self.mixer.set_chant_book(book);
+    }
+
+    /// Repertorio de cantos actual.
+    pub fn chant_book(&self) -> &ChantBook {
+        self.mixer.chant_book()
+    }
+
     /// Ajusta el ambiente climático con fundidos suaves.
     ///
     /// - `None`: apaga el ambiente.
@@ -780,6 +852,31 @@ impl AudioEngine {
     /// Pista de menú pedida.
     pub fn menu_music_track(&self) -> MenuTrack {
         self.mixer.menu_music_track()
+    }
+
+    /// Arranca una playlist (menú o highlight) con fundido de entrada.
+    pub fn start_playlist(&mut self, kind: PlaylistKind) {
+        self.mixer.start_playlist(kind);
+    }
+
+    /// Arranca una playlist armada a mano (reemplaza la que sonaba).
+    pub fn set_playlist(&mut self, playlist: Playlist) {
+        self.mixer.set_playlist(playlist);
+    }
+
+    /// Detiene la playlist con fundido de salida.
+    pub fn stop_playlist(&mut self) {
+        self.mixer.stop_playlist();
+    }
+
+    /// Tipo de playlist sonando (aunque esté terminando el fundido).
+    pub fn playlist_kind(&self) -> Option<PlaylistKind> {
+        self.mixer.playlist_kind()
+    }
+
+    /// ¿La playlist está pedida?
+    pub fn is_playlist_playing(&self) -> bool {
+        self.mixer.is_playlist_playing()
     }
 
     /// ¿Queda algo sonando o por sonar?
@@ -1545,5 +1642,80 @@ mod tests {
         }
         assert_eq!(engine.voice().played(), 1);
         engine.voice_mut().shutdown();
+    }
+
+    #[test]
+    fn engine_playlist_controls() {
+        let mut engine = AudioEngine::silent();
+        assert_eq!(engine.playlist_kind(), None);
+        assert!(!engine.is_playlist_playing());
+        engine.start_playlist(PlaylistKind::Menu);
+        assert_eq!(engine.playlist_kind(), Some(PlaylistKind::Menu));
+        assert!(engine.is_playlist_playing());
+        for _ in 0..16 {
+            engine.update();
+        }
+        engine.start_playlist(PlaylistKind::Highlight);
+        assert_eq!(engine.playlist_kind(), Some(PlaylistKind::Highlight));
+        engine.stop_playlist();
+        assert!(!engine.is_playlist_playing());
+        for _ in 0..64 {
+            engine.update();
+        }
+        assert!(!engine.is_active());
+    }
+
+    #[test]
+    fn engine_chant_book_is_editable() {
+        let mut engine = AudioEngine::silent();
+        assert_eq!(
+            engine.chant_book().chants(Side::Home),
+            Chant::ALL.as_slice()
+        );
+        let mut book = ChantBook::new();
+        book.set_chants(Side::Home, [Chant::Whistle]);
+        engine.set_chant_book(book);
+        assert_eq!(engine.chant_book().chants(Side::Home), &[Chant::Whistle]);
+        assert_eq!(
+            engine.chant_book().chants(Side::Away),
+            Chant::ALL.as_slice()
+        );
+    }
+
+    #[test]
+    fn engine_config_round_trips() {
+        let mut engine = AudioEngine::silent();
+        assert_eq!(engine.config(), AudioConfig::default());
+        let mut config = AudioConfig::new();
+        config.set_volume(AudioBus::Crowd, 0.35);
+        config.set_muted(AudioBus::Music, true);
+        engine.apply_config(&config);
+        assert_eq!(engine.bus_volume(AudioBus::Crowd), 0.35);
+        assert!(engine.bus_muted(AudioBus::Music));
+        assert_eq!(engine.config(), config);
+    }
+
+    #[test]
+    fn engine_saves_and_loads_config_file() {
+        let mut path = std::env::temp_dir();
+        path.push(format!(
+            "rb-audio-engine-{}-{}.cfg",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|elapsed| elapsed.as_nanos())
+                .unwrap_or(0)
+        ));
+        let mut engine = AudioEngine::silent();
+        engine.set_bus_volume(AudioBus::Voice, 0.2);
+        engine.set_bus_muted(AudioBus::Chant, true);
+        engine.save_config(&path).expect("guardar la configuración");
+        let saved = engine.config();
+        let mut loaded = AudioEngine::silent();
+        loaded.load_config(&path).expect("cargar la configuración");
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(loaded.config(), saved);
+        assert_eq!(loaded.bus_volume(AudioBus::Voice), 0.2);
+        assert!(loaded.bus_muted(AudioBus::Chant));
     }
 }

@@ -15,6 +15,7 @@ use rb_render::Vec3;
 use rb_sim::PlayerPose as SimPose;
 
 use crate::player_anim::PoseContext;
+use crate::player_layers::layered_rig;
 
 /// Altura de cadera con el jugador de pie, en metros.
 pub const HIP_HEIGHT: f32 = 0.95;
@@ -1009,7 +1010,7 @@ pub fn rig_from_context(
         time: if phase.is_finite() { phase * 0.4 } else { 0.0 },
         ..GaitInput::default()
     };
-    rig_for(pose, &gait)
+    layered_rig(pose, &gait, context.feint.as_ref())
 }
 
 /// Parámetros de un festejo en un instante: los calcula la presentación a
@@ -1228,7 +1229,7 @@ impl RigAnimator {
             leg_bias: ((key % 13) as f32 / 13.0 - 0.5) * 0.12,
             time: state.time,
         };
-        let target = rig_for(rig_pose, &gait);
+        let target = layered_rig(rig_pose, &gait, context.feint.as_ref());
         if state.initialized {
             // Solo se suaviza el tren superior: los pies siguen el apoyo exacto
             // para no volver a patinar en las transiciones.
@@ -2029,7 +2030,8 @@ mod tests {
             ..PoseContext::default()
         };
         let phase = 1.3f32;
-        let expected = rig_for(
+        // La composición en vivo pasa por las capas: la referencia es la misma.
+        let expected = layered_rig(
             SimPose::Run,
             &GaitInput {
                 speed: 5.0,
@@ -2041,6 +2043,7 @@ mod tests {
                 time: phase * 0.4,
                 ..GaitInput::default()
             },
+            None,
         );
         assert_eq!(rig_from_context(SimPose::Run, &context, phase, 0.0), expected);
         // Es determinista y la acción con peso extiende la pierna de remate.

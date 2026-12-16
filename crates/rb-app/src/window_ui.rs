@@ -32,11 +32,14 @@ use rb_sim::{
     PlayerInput, RestartKind,
 };
 use rb_ui::{
-    Action, AppState, CoachMode, CoachWatcher, Command, GamePlanBook,
+    Action, AppState, CoachMode, CoachWatcher, Command, FormationHit, FormationInput,
+    FormationOutcome, GamePlanBook,
     GamePlanLayout, GamePlanState, MatchReport, MenuItem, Message, PlanField, PlanHit, PlanInput,
     PlanMenu, PlanOutcome, PlanRow, PlanSource, PromptTarget, RoleField, Screen, TeamField,
 };
 use rb_ui::hub::{CardKind, MenuCard};
+
+use crate::formation_screen::FormationScreen;
 
 use crate::controls::{
     action_key_block, numpad_actions, ActionSet, ControlAction, ControlProfile, KeyContext,
@@ -45,14 +48,14 @@ use crate::controls::{
 use crate::display::{DisplayConfig, DisplayMenu, DisplayOption};
 use crate::hud_rules::{
     added_time_banner, clock_added_time, draw_event_banner, draw_event_feed,
-    draw_penalty_execution, draw_penalty_result, draw_set_piece_hud, goal_disallowed_reason_label,
-    set_piece_hint, FEED_LIFETIME, FEED_LINES,
+    draw_keeper_hold_warning, draw_penalty_execution, draw_penalty_result, draw_set_piece_hud,
+    goal_disallowed_reason_label, set_piece_hint, FEED_LIFETIME, FEED_LINES,
 };
 use crate::match_wire::{
     apply_commentary_audio, classify_restart, draw_kit_swatches, draw_restart_card,
-    draw_subtitles, draw_voice_badge, narrative_context, outcome_for, round_label,
-    CommentarySettings, MatchKitColors, MatchNarrative, NarrativeSession, RestartCards,
-    RestartNotice, SubtitleFeed, TeamForm, VoiceStatus,
+    draw_subtitles, draw_voice_badge, narrative_context, outcome_for, restart_stadium_event,
+    round_label, CommentarySettings, MatchKitColors, MatchNarrative, NarrativeSession,
+    RestartCards, RestartNotice, SubtitleFeed, TeamForm, VoiceStatus,
 };
 use crate::player_anim::{apply_pose, PoseAnimator, PoseContext};
 use crate::player_rig::{celebration_rig, rig_from_context, CelebrationGait};
@@ -108,6 +111,10 @@ pub fn run(world: World, max_frames: Option<u32>) -> io::Result<()> {
     let mut last_settings_display = settings_display_key(&state.world.settings);
     let mut audio = AudioEngine::default();
     audio.set_muted(max_frames.is_some() || !sound_enabled);
+    // Opciones de sonido guardadas (volumen y mute por bus): se aplican antes
+    // que los ajustes del relato, que mandan sobre el bus de voz.
+    let mut audio_config = crate::audio_settings::load(&state.save_dir);
+    audio.apply_config(&audio_config);
     // Los ajustes guardados del relato (incluida la voz) valen desde el menú.
     apply_commentary_audio(display.commentary, &mut audio);
     if music_enabled {
@@ -345,13 +352,17 @@ pub fn run(world: World, max_frames: Option<u32>) -> io::Result<()> {
             }
         }
         if overlay_apply {
-            apply_display_overlay(
+            let audio_changed = apply_display_overlay(
                 &mut display_overlay,
                 &mut display,
+                &mut audio_config,
                 &mut window,
                 &mut fb,
                 &state.save_dir,
             );
+            if audio_changed {
+                audio.apply_config(&audio_config);
+            }
             // F10 también manda al bus de voz: el volumen y el interruptor
             // tienen que sonar, no quedar sólo guardados.
             apply_commentary_audio(display.commentary, &mut audio);
@@ -390,7 +401,14 @@ pub fn run(world: World, max_frames: Option<u32>) -> io::Result<()> {
         menu_hits = render_screen(&mut fb, &state, &theme, &prompt_buffer, launch, motion);
         if let Some(overlay) = &mut display_overlay {
             let voice = VoiceStatus::from_audio(&audio);
-            let hits = draw_display_overlay(&mut fb, &theme, &overlay.menu, &display, Some(&voice));
+            let hits = draw_display_overlay(
+                &mut fb,
+                &theme,
+                &overlay.menu,
+                &display,
+                &audio_config,
+                Some(&voice),
+            );
             overlay.hits = hits;
         }
         window.present(&fb);
@@ -847,7 +865,15 @@ pub fn snapshot(world: World, dir: &str) -> io::Result<()> {
         &[(1920, 1080), (1600, 900), (1366, 768), (1280, 720)],
         native,
     );
-    let _ = draw_display_overlay(&mut fb, &theme, &display_menu, &display, None);
+    let audio_config = rb_audio::AudioConfig::default();
+    let _ = draw_display_overlay(
+        &mut fb,
+        &theme,
+        &display_menu,
+        &display,
+        &audio_config,
+        None,
+    );
     write_bmp(&fb, &format!("{dir}/display_menu.bmp"))?;
     // El mismo cuadro 16:9 escalado a una ventana 4:3 (letterbox) y a 1080p
     // (sin barras): el aspecto se preserva y las barras quedan negras.
@@ -992,19 +1018,15 @@ pub fn snapshot(world: World, dir: &str) -> io::Result<()> {
     );
     write_bmp(&fb, &format!("{dir}/settings_coach.bmp"))?;
 
-    // Editor visual de formación.
+    // Editor visual de formación: tres contextos, con "con pelota" editado
+    // para que la captura muestre la pestaña marcada y el token movido.
     if let Some(team) = world.teams.values().next() {
         let kit = Color::from_hex(&team.colors.primary).unwrap_or(theme.accent);
         let mut formation_fb = Framebuffer::new(1280, 720);
-        render_formation_editor(
-            &mut formation_fb,
-            &team.tactics.formation,
-            9,
-            &team.name,
-            kit,
-            &theme,
-            None,
-        );
+        let mut screen = FormationScreen::for_team(&world, team.id, 1280, 720);
+        screen.set_context(rb_data::FormationContext::WithBall);
+        screen.input(FormationInput::Right);
+        render_formation_editor(&mut formation_fb, &screen, &team.name, kit, &theme);
         write_bmp(&formation_fb, &format!("{dir}/formation.bmp"))?;
     }
 
@@ -1096,7 +1118,24 @@ pub fn snapshot(world: World, dir: &str) -> io::Result<()> {
 
         // Un mismo momento del partido visto con cada cámara, para comparar
         // encuadres (jugadores en pantalla, horizonte, cancha visible).
-        for mode in CameraMode::ALL {
+        // La última captura es una transición a mitad de camino entre dos
+        // cámaras: evidencia de que el cambio de plano se funde.
+        // En pelota parada el encuadre dedicado tapa las diferencias entre
+        // cámaras: se avanza hasta que el juego esté abierto.
+        for _ in 0..600 {
+            if engine.set_piece_kind().is_none() {
+                break;
+            }
+            engine.step(1.0 / 60.0);
+        }
+        let mut shots: Vec<(String, CameraShot)> = CameraMode::ALL
+            .iter()
+            .map(|mode| (format!("camera_{}", mode.slug()), CameraShot::new(*mode)))
+            .collect();
+        let mut blend = CameraShot::switching(CameraMode::Broadcast, CameraMode::Blimp);
+        blend.update(CameraShot::DURATION * 0.5);
+        shots.push(("camera_transition".to_string(), blend));
+        for (name, shot) in shots {
             let mut animator = PoseAnimator::new();
             warm_up_animator(&mut animator, &engine, 45);
             render_match(
@@ -1108,7 +1147,7 @@ pub fn snapshot(world: World, dir: &str) -> io::Result<()> {
                 away_color,
                 home_gk,
                 away_gk,
-                mode,
+                shot,
                 world.settings.camera_height,
                 engine.ball.pos,
                 ControlProfile::default(),
@@ -1120,7 +1159,7 @@ pub fn snapshot(world: World, dir: &str) -> io::Result<()> {
                 0.0,
                 None,
             );
-            write_bmp(&match_fb, &format!("{dir}/camera_{}.bmp", mode.slug()))?;
+            write_bmp(&match_fb, &format!("{dir}/{name}.bmp"))?;
         }
 
         // Primer plano del árbitro: mismo cuadro del partido con la cámara
@@ -2415,8 +2454,500 @@ pub fn snapshot(world: World, dir: &str) -> io::Result<()> {
         );
         write_bmp(&mut slide_fb, &format!("{dir}/action_slide_phases.bmp"))?;
 
+        // Ola 3: HUD por widgets, cámaras y animación en capas, con costos.
+        snapshot_wave3(
+            dir,
+            &world,
+            &engine,
+            &mut match_fb,
+            home_color,
+            away_color,
+        )?;
         // Relato en pantalla, carteles de reglamento y kits sin choque.
         snapshot_commentary(dir, &world, &engine, &mut match_fb)?;
+    }
+    Ok(())
+}
+
+/// Capturas y costos de la ola 3 de presentación/animación.
+///
+/// Deja en `dir` el HUD por widgets antes/después, las variantes de tarjetas,
+/// tiempo añadido y stamina, la matriz de locomoción 4x2 con y sin capas, las
+/// fintas con su blending por partes y un `costs.txt` con el costo por cuadro
+/// medido de cada pieza.
+fn snapshot_wave3(
+    dir: &str,
+    world: &World,
+    engine: &MatchEngine,
+    fb: &mut Framebuffer,
+    home_color: Color,
+    away_color: Color,
+) -> io::Result<()> {
+    use crate::player_layers::{
+        blend_layers, layered_rig, BodyPart, FeintKind, FeintMotion, LayerWeights, LocomotionSpeed,
+        LocomotionState,
+    };
+    use crate::player_model::{player_mesh, PlayerBuild, PlayerDetail};
+    use crate::player_rig::{rig_for, GaitInput, PlayerRig};
+    use rb_sim::PlayerPose as SimPose;
+
+    type RigFigure = (PlayerRig, Color, PlayerBuild);
+
+    let ball = engine.ball.pos;
+    let camera_height = world.settings.camera_height;
+    let camera = match_camera(CameraMode::Broadcast, ball, camera_height);
+    let sprites: Vec<PlayerSprite> = engine
+        .teams
+        .iter()
+        .enumerate()
+        .flat_map(|(team, squad)| {
+            squad
+                .players
+                .iter()
+                .filter(|player| player.on_pitch && !player.sent_off)
+                .map(move |player| {
+                    PlayerSprite::new(
+                        player.pos,
+                        player.number,
+                        if team == 0 { home_color } else { away_color },
+                    )
+                    .with_facing(player.facing)
+                })
+        })
+        .collect();
+    let figure_build = |column: usize, keeper: bool| {
+        PlayerBuild::for_player(
+            column as u8 * 5 + 3,
+            45 + column as u8 * 9,
+            40 + column as u8 * 11,
+            keeper,
+        )
+    };
+    let figure_color = |column: usize| {
+        if column % 2 == 0 {
+            home_color
+        } else {
+            away_color
+        }
+    };
+
+    // ---- HUD: antes (marcador y reloj) vs después (widgets ricos) ----
+    let mut legacy = HudState::new(
+        engine.teams[0].name.clone(),
+        engine.teams[1].name.clone(),
+    );
+    legacy.home_color = home_color;
+    legacy.away_color = away_color;
+    legacy.home_score = engine.teams[0].score;
+    legacy.away_score = engine.teams[1].score;
+    legacy.clock_seconds = engine.clock.elapsed as u32;
+    legacy.half = engine.clock.half;
+    legacy.stoppage_seconds = clock_added_time(engine);
+    let mut rich = legacy.clone();
+    crate::hud_rules::fill_hud(&mut rich, engine);
+    if rich.controlled.is_none() {
+        // Partido de QA sin control humano: la placa muestra al jugador de
+        // cancha más cercano al balón, que es el que la cámara seguiría.
+        let nearest = engine
+            .teams
+            .iter()
+            .flat_map(|squad| squad.players.iter())
+            .filter(|player| player.on_pitch && !player.sent_off)
+            .min_by(|a, b| {
+                a.pos
+                    .distance_sq(ball)
+                    .total_cmp(&b.pos.distance_sq(ball))
+            });
+        if let Some(player) = nearest {
+            rich.controlled = Some(rb_render::ControlledPlayer {
+                number: player.number,
+                name: player.short_name.clone(),
+                stamina: player.stamina.clamp(0.0, 1.0),
+                color: home_color,
+            });
+        }
+    }
+    for (name, hud) in [("hud_before", &legacy), ("hud_after", &rich)] {
+        fb.clear(Color::rgb(18, 70, 34));
+        draw_match_view_at(fb, &camera, &StadiumStyle::default(), 0.0);
+        draw_hud(fb, hud, &sprites, Some(ball));
+        write_bmp(fb, &format!("{dir}/{name}.bmp"))?;
+    }
+    // Variantes del HUD: tarjetas combinadas, tiempo añadido y stamina baja.
+    let variants: [(&str, fn(&mut HudState)); 4] = [
+        ("hud_cards", |hud| {
+            hud.cards[0] = rb_render::CardTally {
+                yellows: 2,
+                red: false,
+            };
+            hud.cards[1] = rb_render::CardTally {
+                yellows: 1,
+                red: true,
+            };
+        }),
+        // El descuento no se anuncia a mitad de la mitad: sin cartel.
+        ("hud_added_time_hidden", |hud| {
+            hud.half = 2;
+            hud.clock_seconds = 60 * 60;
+            hud.stoppage_seconds = 180;
+        }),
+        // Al final de la mitad (y del partido) el cartel aparece.
+        ("hud_added_time", |hud| {
+            hud.half = 2;
+            hud.clock_seconds = 90 * 60;
+            hud.stoppage_seconds = 180;
+        }),
+        ("hud_stamina", |hud| {
+            if let Some(controlled) = hud.controlled.as_mut() {
+                controlled.stamina = 0.12;
+            }
+            hud.event = Some(rb_render::HudEvent::new("Gol de Local", 0.6));
+        }),
+    ];
+    for (name, tweak) in variants {
+        let mut hud = rich.clone();
+        tweak(&mut hud);
+        fb.clear(Color::rgb(18, 70, 34));
+        draw_match_view_at(fb, &camera, &StadiumStyle::default(), 0.0);
+        draw_hud(fb, &hud, &sprites, Some(ball));
+        write_bmp(fb, &format!("{dir}/{name}.bmp"))?;
+    }
+
+    // Aviso de los ocho segundos del arquero (Ley 12.2): normal y urgente.
+    for (name, held) in [("hud_keeper_hold", 3.0f32), ("hud_keeper_hold_urgent", 7.5)] {
+        fb.clear(Color::rgb(18, 70, 34));
+        draw_match_view_at(fb, &camera, &StadiumStyle::default(), 0.0);
+        draw_hud(fb, &rich, &sprites, Some(ball));
+        if let Some(warning) =
+            crate::hud_rules::keeper_hold_warning_for(0, &engine.teams[0].name, held)
+        {
+            crate::hud_rules::draw_keeper_hold_card(fb, &warning);
+        }
+        write_bmp(fb, &format!("{dir}/{name}.bmp"))?;
+    }
+
+    // ---- Animación en capas: matriz de locomoción 4x2 ----
+    let gait_for = |state: LocomotionState, phase: f32| GaitInput {
+        speed: state.speed.speed_fraction() * 8.0,
+        max_speed: 8.0,
+        phase,
+        ball: if state.has_ball {
+            Vec2::new(0.45, 0.06)
+        } else {
+            Vec2::new(20.0, 0.0)
+        },
+        dribble_phase: phase * 1.4,
+        close_control: if state.has_ball { 0.35 } else { 0.0 },
+        time: phase * 0.1,
+        ..GaitInput::default()
+    };
+    let clips = LocomotionState::all();
+    let mut matrix_before: Vec<RigFigure> = Vec::with_capacity(clips.len());
+    let mut matrix_after: Vec<RigFigure> = Vec::with_capacity(clips.len());
+    for (column, state) in clips.iter().enumerate() {
+        let phase = column as f32 / clips.len() as f32 * std::f32::consts::TAU;
+        let gait = gait_for(*state, phase);
+        matrix_before.push((
+            rig_for(SimPose::Run, &gait),
+            figure_color(column),
+            figure_build(column, false),
+        ));
+        matrix_after.push((
+            layered_rig(SimPose::Run, &gait, None),
+            figure_color(column),
+            figure_build(column, false),
+        ));
+    }
+    let matrix_labels = |row: &mut Framebuffer| {
+        for (column, state) in clips.iter().enumerate() {
+            let x = 10 + column as i32 * 158;
+            text::draw_text(
+                row,
+                x,
+                332,
+                &format!("#{} {}", state.clip_index(), state.label()),
+                Color::rgb(235, 244, 240),
+                1,
+            );
+            // Nombre de la velocidad una vez por par de columnas (con/sin balón).
+            if column % 2 == 0 {
+                text::draw_text(
+                    row,
+                    x,
+                    344,
+                    state.speed.label(),
+                    Color::rgb(150, 168, 190),
+                    1,
+                );
+            }
+        }
+    };
+    for (slug, title, figures) in [
+        ("anim_matrix_before", "Locomoción 4×2 · antes (marcha)", &matrix_before),
+        ("anim_matrix_after", "Locomoción 4×2 · después (capas)", &matrix_after),
+    ] {
+        let mut row = rig_strip_background(title);
+        draw_rig_row_at(&mut row, &rig_strip_camera(), figures, 0.0, 1.15, 10.0);
+        matrix_labels(&mut row);
+        write_bmp(&row, &format!("{dir}/{slug}.bmp"))?;
+    }
+
+    // ---- Fintas: cada gesto en cinco instantes ----
+    let dribble_gait = gait_for(
+        LocomotionState {
+            speed: LocomotionSpeed::Normal,
+            has_ball: true,
+        },
+        1.3,
+    );
+    for kind in FeintKind::ALL {
+        let mut row = rig_strip_background(kind.label());
+        let mut feint = FeintMotion::new(kind, 1.0);
+        let figures: Vec<RigFigure> = (0..5)
+            .map(|column| {
+                if column > 0 && !feint.done() {
+                    // Avance real del gesto: la duración de cada finta manda.
+                    feint.advance(kind.duration() / 4.0);
+                }
+                (
+                    layered_rig(SimPose::Run, &dribble_gait, Some(&feint)),
+                    figure_color(column),
+                    figure_build(column, false),
+                )
+            })
+            .collect();
+        draw_rig_row(&mut row, &rig_strip_camera(), &figures, 0.0);
+        write_bmp(&row, &format!("{dir}/feint_{}.bmp", kind.slug()))?;
+    }
+
+    // ---- Blending por partes: la finta entra capa por capa ----
+    let base = layered_rig(SimPose::Run, &dribble_gait, None);
+    let feint = FeintMotion::at(FeintKind::StepOver, 1.0, 0.5);
+    let target = crate::player_layers::feint_rig(&base, &feint);
+    let mut layers: Vec<(String, RigFigure)> =
+        vec![("base".to_string(), (base, home_color, figure_build(0, false)))];
+    let mut weights = LayerWeights::all(0.0);
+    for (part, weight, half) in [
+        (BodyPart::Arms, 0.5, true),
+        (BodyPart::Arms, 1.0, false),
+        (BodyPart::Torso, 1.0, false),
+        (BodyPart::Head, 0.8, false),
+        (BodyPart::Legs, 0.35, false),
+    ] {
+        match part {
+            BodyPart::Legs => weights.legs = weight,
+            BodyPart::Torso => weights.torso = weight,
+            BodyPart::Arms => weights.arms = weight,
+            BodyPart::Head => weights.head = weight,
+        }
+        let composed = blend_layers(&base, &[target; 4], weights);
+        layers.push((
+            format!("+{}{}", part.label(), if half { " ½" } else { "" }),
+            (composed, away_color, figure_build(1, false)),
+        ));
+    }
+    let mut row = rig_strip_background("Finta por capas · paso por encima");
+    let figures: Vec<RigFigure> = layers.iter().map(|(_, figure)| *figure).collect();
+    draw_rig_row_at(&mut row, &rig_strip_camera(), &figures, 0.0, 1.35, 10.0);
+    for (column, (label, _)) in layers.iter().enumerate() {
+        text::draw_text(
+            &mut row,
+            12 + column as i32 * 210,
+            332,
+            label,
+            Color::rgb(235, 244, 240),
+            1,
+        );
+    }
+    write_bmp(&row, &format!("{dir}/anim_layers.bmp"))?;
+
+    // ---- Costo por cuadro medido (antes vs después) ----
+    fn measure(iterations: u32, mut run: impl FnMut()) -> f64 {
+        for _ in 0..5 {
+            run();
+        }
+        // Tres rondas y mediana: el escritorio puede estar ocupado por otros
+        // procesos y el mínimo/mediana mide el costo real, no la pausa.
+        let mut samples = Vec::with_capacity(3);
+        for _ in 0..3 {
+            let start = Instant::now();
+            for _ in 0..iterations {
+                run();
+            }
+            samples.push(start.elapsed().as_secs_f64() * 1e6 / f64::from(iterations));
+        }
+        samples.sort_by(f64::total_cmp);
+        samples[1]
+    }
+    let frames = 90u32;
+    let on_pitch: Vec<&MatchPlayer> = engine
+        .teams
+        .iter()
+        .flat_map(|squad| squad.players.iter())
+        .filter(|player| player.on_pitch && !player.sent_off)
+        .collect();
+    let gaits: Vec<(SimPose, GaitInput)> = on_pitch
+        .iter()
+        .enumerate()
+        .map(|(index, player)| {
+            let context = PoseContext::from_player(player, ball);
+            (
+                player.pose(),
+                GaitInput {
+                    speed: context.speed,
+                    max_speed: context.max_speed,
+                    lateral: context.lateral,
+                    move_dir: context.move_dir,
+                    dive_side: context.dive_side,
+                    action: context.action,
+                    action_weight: 0.0,
+                    keeper: context.keeper,
+                    ball: context.ball,
+                    close_control: context.close_control,
+                    dribble_phase: context.dribble_phase,
+                    phase: index as f32 * 0.37,
+                    time: index as f32 * 0.11,
+                    ..GaitInput::default()
+                },
+            )
+        })
+        .collect();
+    let live_feints: Vec<FeintMotion> = gaits
+        .iter()
+        .enumerate()
+        .map(|(index, _)| {
+            FeintMotion::at(
+                FeintKind::ALL[index % FeintKind::ALL.len()],
+                if index % 2 == 0 { 1.0 } else { -1.0 },
+                0.45,
+            )
+        })
+        .collect();
+    let rig_before = measure(frames, || {
+        for (pose, gait) in &gaits {
+            std::hint::black_box(rig_for(*pose, gait));
+        }
+    });
+    let rig_after = measure(frames, || {
+        for (index, (pose, gait)) in gaits.iter().enumerate() {
+            std::hint::black_box(layered_rig(*pose, gait, Some(&live_feints[index])));
+        }
+    });
+    let rig_layers = measure(frames, || {
+        for (pose, gait) in &gaits {
+            std::hint::black_box(layered_rig(*pose, gait, None));
+        }
+    });
+    let mut animator = PoseAnimator::new();
+    for player in &on_pitch {
+        let context = PoseContext::from_player(player, ball);
+        animator.sample_rig(player.player_id.0, player.pose(), context, 1.0 / 60.0);
+    }
+    let rig_live = measure(frames, || {
+        for player in &on_pitch {
+            let context = PoseContext::from_player(player, ball);
+            animator.sample_rig(player.player_id.0, player.pose(), context, 1.0 / 60.0);
+        }
+    });
+    let mesh_rig = layered_rig(
+        SimPose::Run,
+        &dribble_gait,
+        Some(&FeintMotion::at(FeintKind::Roulette, 1.0, 0.5)),
+    );
+    let mesh_low = measure(frames, || {
+        std::hint::black_box(player_mesh(
+            &mesh_rig,
+            home_color,
+            rb_render::DEFAULT_SKIN_TONE,
+            &PlayerBuild::neutral(),
+            PlayerDetail::Low,
+        ));
+    });
+    let mesh_high = measure(frames, || {
+        std::hint::black_box(player_mesh(
+            &mesh_rig,
+            home_color,
+            rb_render::DEFAULT_SKIN_TONE,
+            &PlayerBuild::neutral(),
+            PlayerDetail::High,
+        ));
+    });
+    let hud_before = measure(frames, || {
+        draw_hud(fb, &legacy, &sprites, Some(ball));
+    });
+    let hud_after = measure(frames, || {
+        draw_hud(fb, &rich, &sprites, Some(ball));
+    });
+    let camera_single = measure(frames, || {
+        std::hint::black_box(match_camera(CameraMode::Broadcast, ball, camera_height));
+    });
+    let mut transition = CameraShot::switching(CameraMode::Broadcast, CameraMode::Blimp);
+    let camera_blend = measure(frames, || {
+        transition.update(1.0 / 60.0);
+        if transition.blend >= 1.0 {
+            transition = CameraShot::switching(CameraMode::Blimp, CameraMode::Broadcast);
+        }
+        std::hint::black_box(transition.camera(ball, camera_height));
+    });
+    // Presupuesto de triángulos de toda la matriz x fintas.
+    let mut max_low = 0;
+    let mut max_high = 0;
+    for state in LocomotionState::all() {
+        let gait = gait_for(state, 1.1);
+        for kind in FeintKind::ALL {
+            for progress in [0.0f32, 0.5, 1.0] {
+                let rig = layered_rig(
+                    SimPose::Run,
+                    &gait,
+                    Some(&FeintMotion::at(kind, 1.0, progress)),
+                );
+                for (detail, max) in [
+                    (PlayerDetail::Low, &mut max_low),
+                    (PlayerDetail::High, &mut max_high),
+                ] {
+                    let triangles = player_mesh(
+                        &rig,
+                        home_color,
+                        rb_render::DEFAULT_SKIN_TONE,
+                        &PlayerBuild::neutral(),
+                        detail,
+                    )
+                    .triangle_count();
+                    *max = (*max).max(triangles);
+                }
+            }
+        }
+    }
+    let percent = |before: f64, after: f64| {
+        if before > 0.0 {
+            (after - before) / before * 100.0
+        } else {
+            0.0
+        }
+    };
+    let mut lines = vec![
+        "Rustball · Ola 3 presentación · costo por cuadro (μs, promedio)".to_string(),
+        format!("Rig de 22 jugadores · antes (rig_for):      {rig_before:8.2}"),
+        format!(
+            "Rig de 22 jugadores · capas + finta (peor caso): {rig_after:8.2}  ({:+.1}%)",
+            percent(rig_before, rig_after)
+        ),
+        format!("Rig de 22 jugadores · capas sin finta:       {rig_layers:8.2}"),
+        format!("Rig en vivo (PoseAnimator, 22 jugadores):   {rig_live:8.2}"),
+        format!("Malla de jugador · LOD bajo:                 {mesh_low:8.2}"),
+        format!("Malla de jugador · LOD alto:                 {mesh_high:8.2}"),
+        format!("HUD por cuadro · antes (marcador+reloj):     {hud_before:8.2}"),
+        format!(
+            "HUD por cuadro · widgets:                    {hud_after:8.2}  ({:+.1}%)",
+            percent(hud_before, hud_after)
+        ),
+        format!("Cámara por cuadro · modo simple:             {camera_single:8.2}"),
+        format!("Cámara por cuadro · con transición:          {camera_blend:8.2}"),
+        format!("Triángulos máx. (matriz × fintas): LOD bajo {max_low} / presupuesto 620 · LOD alto {max_high} / presupuesto 1800"),
+    ];
+    std::fs::write(format!("{dir}/costs.txt"), lines.join("\n"))?;
+    for line in lines.drain(..) {
+        println!("{line}");
     }
     Ok(())
 }
@@ -2451,7 +2982,15 @@ fn snapshot_commentary(
     }
     let mut settings_fb = Framebuffer::new(1280, 720);
     draw_menu_background(&mut settings_fb, &theme);
-    draw_display_overlay(&mut settings_fb, &theme, &settings_menu, &display, None);
+    let audio_config = rb_audio::AudioConfig::default();
+    draw_display_overlay(
+        &mut settings_fb,
+        &theme,
+        &settings_menu,
+        &display,
+        &audio_config,
+        None,
+    );
     write_bmp(&settings_fb, &format!("{dir}/commentary_settings.bmp"))?;
 
     // Cuadro de partido con los kits elegidos: base de las capturas del relato.
@@ -4245,21 +4784,28 @@ fn overlay_hit_test(hits: &[MenuHit], x: i32, y: i32) -> Option<usize> {
 fn apply_display_overlay(
     overlay: &mut Option<DisplayOverlay>,
     display: &mut DisplayConfig,
+    audio_config: &mut rb_audio::AudioConfig,
     window: &mut Window,
     fb: &mut Framebuffer,
     save_dir: &std::path::Path,
-) {
+) -> bool {
     let Some(overlay) = overlay.as_mut() else {
-        return;
+        return false;
     };
-    if !overlay.menu.activate(display) {
-        return;
+    let audio_before = audio_config.clone();
+    if !overlay.menu.activate(display, audio_config) {
+        return false;
+    }
+    let audio_changed = *audio_config != audio_before;
+    if audio_changed {
+        let _ = crate::audio_settings::save(save_dir, audio_config);
     }
     if fb.width() != display.width as usize || fb.height() != display.height as usize {
         fb.resize(display.width as usize, display.height as usize);
     }
     display.apply(window);
     let _ = display.save(save_dir);
+    audio_changed
 }
 
 /// Dibuja el menú de pantalla encima del cuadro actual y devuelve sus zonas.
@@ -4268,6 +4814,7 @@ fn draw_display_overlay(
     theme: &Theme,
     menu: &DisplayMenu,
     display: &DisplayConfig,
+    audio: &rb_audio::AudioConfig,
     voice: Option<&VoiceStatus>,
 ) -> Vec<MenuHit> {
     let mut hits = Vec::new();
@@ -4288,7 +4835,7 @@ fn draw_display_overlay(
         y,
         panel_w,
         panel_h,
-        Some("PANTALLA Y RELATO"),
+        Some("PANTALLA, RELATO Y AUDIO"),
     );
 
     let row_h = 30;
@@ -4325,8 +4872,8 @@ fn draw_display_overlay(
             );
         }
         let option_label = match voice {
-            Some(status) => menu.label_with_voice(index, display, Some(status)),
-            None => menu.label(index, display),
+            Some(status) => menu.label_with_voice(index, display, audio, Some(status)),
+            None => menu.label(index, display, audio),
         };
         let label = text::truncate(&option_label, rect.2 - 28, 1);
         text::draw_text(
@@ -6920,6 +7467,9 @@ fn play_match(
     };
     // Foco suavizado de la cámara; arranca en el balón.
     let mut camera_rig = CameraRig::new(engine.ball.pos);
+    // Plano activo con transición: al cambiar de cámara el plano se funde en
+    // vez de cortar.
+    let mut camera_shot = CameraShot::new(camera_mode);
     // Poses suavizadas de los jugadores: se conservan entre fotogramas.
     let mut pose_animator = PoseAnimator::new();
     let mut last = Instant::now();
@@ -6979,6 +7529,9 @@ fn play_match(
     audio.set_crowd_mood(CrowdMood::Calm);
     audio.start_crowd();
     let mut restart_cards = RestartCards::default();
+    // Último reinicio de escena visto: sólo se reacciona al cambio (tiro libre,
+    // córner, penal...), no en cada cuadro de la pausa.
+    let mut last_restart: Option<RestartKind> = None;
     let mut mood_timer = 0.0f32;
     let mut visual_time = 0.0f32;
     // Decisiones de pelota parada (apuntado, palo, potencia) y cartel del penal.
@@ -7128,7 +7681,9 @@ fn play_match(
                             }
                             Key::M => audio.set_muted(!audio.is_muted()),
                             Key::C => {
-                                camera_mode = camera_mode.next();
+                                let next = camera_mode.next();
+                                camera_shot = CameraShot::switching(camera_mode, next);
+                                camera_mode = next;
                                 banner = Some(Banner::new(
                                     format!("Cámara: {}", camera_mode.label()),
                                     1.2,
@@ -7160,7 +7715,9 @@ fn play_match(
                         }
                         Key::M => audio.set_muted(!audio.is_muted()),
                         Key::C => {
-                            camera_mode = camera_mode.next();
+                            let next = camera_mode.next();
+                            camera_shot = CameraShot::switching(camera_mode, next);
+                            camera_mode = next;
                             banner =
                                 Some(Banner::new(format!("Cámara: {}", camera_mode.label()), 1.2));
                         }
@@ -7926,6 +8483,7 @@ fn play_match(
         // Un click del mouse dura un solo fotograma.
         mouse_click = None;
         transition.update(frame_dt);
+        camera_shot.update(frame_dt);
         audio.update();
 
         // Foco de cámara suavizado: persigue al balón (o al jugador
@@ -8019,7 +8577,7 @@ fn play_match(
                 away_color,
                 home_gk,
                 away_gk,
-                camera_mode,
+                camera_shot,
                 world.settings.camera_height,
                 view_focus,
                 profile,
@@ -8037,7 +8595,7 @@ fn play_match(
             );
             // Polvo de las barridas encima de la cancha.
             if !dust.is_empty() {
-                let camera = match_camera(camera_mode, view_focus, world.settings.camera_height);
+                let camera = camera_shot.camera(view_focus, world.settings.camera_height);
                 for (origin, direction, age) in &dust {
                     let amount = (1.0 - age / 0.6).clamp(0.0, 1.0);
                     rb_render::draw_grass_dust(fb, &camera, *origin, *direction, amount, *age);
@@ -8046,7 +8604,7 @@ fn play_match(
         }
 
         if let Some((kind, age)) = card_overlay {
-            let camera = match_camera(camera_mode, view_focus, world.settings.camera_height);
+            let camera = camera_shot.camera(view_focus, world.settings.camera_height);
             let progress = (age / 1.5).clamp(0.0, 1.0);
             let color = if kind == 0 {
                 Color::rgb(250, 210, 40)
@@ -8063,6 +8621,19 @@ fn play_match(
         } else {
             None
         };
+        // Reacción al empezar un reinicio: los tiros libres llegan como
+        // `RestartKind` (no como hecho del partido), así que se mapean acá a
+        // `StadiumEvent` para que suenen y entren al relato.
+        if pause.is_none() && celebration.is_none() && replay.is_none() {
+            let restart_now = engine.restart_scene().map(|(kind, _)| kind);
+            if restart_now != last_restart {
+                last_restart = restart_now;
+                if let Some(event) = restart_now.and_then(restart_stadium_event) {
+                    audio.play_event(event);
+                    narrative_session.push_stadium_event(event);
+                }
+            }
+        }
         if let Some(current) = &banner {
             if restart_card.is_none() {
                 match current.kind {
@@ -8564,6 +9135,7 @@ fn render_replay(
     hud.clock_seconds = engine.clock.elapsed as u32;
     hud.half = engine.clock.half;
     hud.stoppage_seconds = clock_added_time(engine);
+    crate::hud_rules::fill_hud(&mut hud, engine);
     draw_hud(fb, &hud, &sprites, Some(frame.ball));
 
     rb_render::draw_replay_badge(
@@ -9139,6 +9711,24 @@ fn draw_rig_row(
     )],
     yaw: f32,
 ) {
+    draw_rig_row_at(fb, camera, rigs, yaw, 1.6, 10.0);
+}
+
+/// Igual que [`draw_rig_row`] con separación entre columnas y distancia a la
+/// cámara configurables: las tiras con más columnas se abren más y las filas
+/// múltiples se separan en profundidad.
+fn draw_rig_row_at(
+    fb: &mut Framebuffer,
+    camera: &Camera,
+    rigs: &[(
+        crate::player_rig::PlayerRig,
+        Color,
+        crate::player_model::PlayerBuild,
+    )],
+    yaw: f32,
+    spacing: f32,
+    depth_y: f32,
+) {
     let mut depth = rb_render::DepthBuffer::new(fb.width(), fb.height());
     let half = (rigs.len() as f32 - 1.0) * 0.5;
     for (column, (rig, color, build)) in rigs.iter().enumerate() {
@@ -9150,7 +9740,11 @@ fn draw_rig_row(
             crate::player_model::PlayerDetail::High,
         );
         let transform = rb_render::Transform3::new(
-            rb_render::Vec3::new(PITCH_LENGTH * 0.5 + (column as f32 - half) * 1.6, 10.0, 0.0),
+            rb_render::Vec3::new(
+                PITCH_LENGTH * 0.5 + (column as f32 - half) * spacing,
+                depth_y,
+                0.0,
+            ),
             yaw,
             1.0,
         );
@@ -9294,7 +9888,8 @@ fn render_match(
     away_color: Color,
     home_gk: Color,
     away_gk: Color,
-    camera_mode: CameraMode,
+    // Un modo suelto o un plano con transición en curso (`CameraShot`).
+    camera_mode: impl Into<CameraShot>,
     camera_height: f32,
     view_focus: Vec2,
     profile: ControlProfile,
@@ -9307,22 +9902,23 @@ fn render_match(
     set_piece_charge: f32,
     mut gpu_meshes: Option<&mut Vec<rb_render::gpu::GpuVertex>>,
 ) {
+    let camera_shot: CameraShot = camera_mode.into();
     fb.clear(Color::rgb(18, 70, 34));
     // En pelota parada, encuadre dedicado (se mezcla con la cámara normal).
     let camera = match engine.set_piece_kind() {
         Some(kind) => {
-            let base = match_camera(camera_mode, view_focus, camera_height);
+            let base = camera_shot.camera(view_focus, camera_height);
             let close = Camera::set_piece(engine.ball.pos, set_piece_kind(kind));
             base.lerp(&close, 0.85)
         }
         // El penal rematado conserva el encuadre cercano mientras la pelota
         // está en juego: el resultado se ve en escena, no sólo en el marcador.
         None if engine.penalty_in_play() => {
-            let base = match_camera(camera_mode, view_focus, camera_height);
+            let base = camera_shot.camera(view_focus, camera_height);
             let close = Camera::set_piece(engine.ball.pos, rb_render::SetPieceKind::Penalty);
             base.lerp(&close, 0.85)
         }
-        None => match_camera(camera_mode, view_focus, camera_height),
+        None => camera_shot.camera(view_focus, camera_height),
     };
     let weather = engine.weather();
     // El árbitro 2D queda afuera: se dibuja en 3D con la malla del jugador.
@@ -9560,14 +10156,19 @@ fn render_match(
     } else {
         -1
     };
+    crate::hud_rules::fill_hud(&mut hud, engine);
     // Post-proceso de la escena, antes del HUD.
     apply_post(fb, &PostStyle::default());
     draw_hud(fb, &hud, &sprites, Some(engine.ball.pos));
     // Panel de la pelota parada: temporizador, zona elegida, potencia y teclas.
     draw_set_piece_hud(fb, engine, profile, set_piece_charge);
+    // Aviso de los ocho segundos del arquero (Ley 12.2) mientras retiene el balón.
+    draw_keeper_hold_warning(fb, engine);
 
     // Lista de ranuras humanas: color, dispositivo y jugador controlado.
-    let mut slot_y = 70;
+    // Arranca debajo de los widgets del HUD (tarjetas) para no pisarlos.
+    let hud_layout = rb_render::HudLayout::for_framebuffer(fb);
+    let mut slot_y = hud_layout.cards().1 + hud_layout.cards().3 + hud_layout.unit;
     for (seat, device) in controls.active_slots() {
         let (r, g, b) = rb_ui::slot_color(seat.slot);
         let color = Color::rgb(r, g, b);
@@ -9631,7 +10232,10 @@ fn match_hud_hint(
 }
 
 /// Texto para el feed del partido y si merece un cartel grande.
-fn describe_event(engine: &MatchEngine, kind: &MatchEventKind) -> Option<(String, bool)> {
+pub(crate) fn describe_event(
+    engine: &MatchEngine,
+    kind: &MatchEventKind,
+) -> Option<(String, bool)> {
     let team_name = |team: TeamId| {
         engine
             .teams
@@ -9789,17 +10393,20 @@ fn formation_editor(
         return Ok(false);
     };
     let team_name = team_data.name.clone();
-    let mut formation = formation_for_editor(&team_data.tactics.formation);
-    let mut selected = 0usize;
+    let mut screen = FormationScreen::for_team(
+        world,
+        team,
+        fb.width() as i32,
+        fb.height() as i32,
+    );
     let mut pad_buttons = GamepadButtons::NONE;
-    let mut hover: Option<FormationTarget> = None;
 
     loop {
         let kit = world
             .team(team)
             .and_then(|t| Color::from_hex(&t.colors.primary))
             .unwrap_or(theme.accent);
-        let hits = render_formation_editor(fb, &formation, selected, &team_name, kit, theme, hover);
+        render_formation_editor(fb, &screen, &team_name, kit, theme);
         window.present(fb);
 
         let mut save = false;
@@ -9810,100 +10417,104 @@ fn formation_editor(
                     window.close();
                     return Ok(false);
                 }
-                InputEvent::Resize { .. } => {}
+                InputEvent::Resize { width, height } => {
+                    screen.resize(width as i32, height as i32)
+                }
                 InputEvent::MouseMove { x, y } => {
-                    hover = hits
-                        .iter()
-                        .find(|hit| hit_contains(hit.rect, x, y))
-                        .map(|hit| hit.target);
+                    // Arrastre de tokens: el editor decide si hay uno en curso.
+                    screen.mouse_move(x, y);
                 }
                 InputEvent::MouseDown {
                     button: rb_render::MouseButton::Left,
                     x,
                     y,
+                } => match screen.mouse_down(x, y) {
+                    FormationOutcome::SaveRequested => save = true,
+                    FormationOutcome::CancelRequested => cancel = true,
+                    outcome => {
+                        if let Some(sound) = formation_sound(&outcome) {
+                            audio.play(sound);
+                        }
+                    }
+                },
+                InputEvent::MouseUp {
+                    button: rb_render::MouseButton::Left,
+                    ..
                 } => {
-                    if let Some(target) = hits
-                        .iter()
-                        .find(|hit| hit_contains(hit.rect, x, y))
-                        .map(|hit| hit.target)
-                    {
-                        match target {
-                            FormationTarget::Slot(index) => {
-                                selected = index;
-                                audio.play(Sound::UiMove);
-                            }
-                            FormationTarget::Preset(index) => {
-                                if apply_formation_preset(&mut formation, &mut selected, index) {
-                                    audio.play(Sound::UiSelect);
+                    screen.mouse_up();
+                }
+                InputEvent::KeyDown(key) => {
+                    if let Some(input) = formation_input(key) {
+                        let outcome = screen.input(input);
+                        if let Some(sound) = formation_sound(&outcome) {
+                            audio.play(sound);
+                        }
+                    } else {
+                        match key {
+                            Key::Num1
+                            | Key::Num2
+                            | Key::Num3
+                            | Key::Num4
+                            | Key::Num5
+                            | Key::Num6 => {
+                                let index = match key {
+                                    Key::Num1 => 0,
+                                    Key::Num2 => 1,
+                                    Key::Num3 => 2,
+                                    Key::Num4 => 3,
+                                    Key::Num5 => 4,
+                                    _ => 5,
+                                };
+                                let outcome = screen.preset(index);
+                                if let Some(sound) = formation_sound(&outcome) {
+                                    audio.play(sound);
                                 }
                             }
-                            FormationTarget::Save => save = true,
-                            FormationTarget::Cancel => cancel = true,
+                            Key::Enter => save = true,
+                            Key::Escape => cancel = true,
+                            _ => {}
                         }
                     }
                 }
-                InputEvent::KeyDown(key) => match key {
-                    Key::Tab => {
-                        selected = (selected + 1) % formation.slots.len();
-                        audio.play(Sound::UiMove);
-                    }
-                    Key::W | Key::Up => shift_formation_slot(&mut formation, selected, 0.0, -0.02),
-                    Key::S | Key::Down => shift_formation_slot(&mut formation, selected, 0.0, 0.02),
-                    Key::A | Key::Left => {
-                        shift_formation_slot(&mut formation, selected, -0.02, 0.0)
-                    }
-                    Key::D | Key::Right => {
-                        shift_formation_slot(&mut formation, selected, 0.02, 0.0)
-                    }
-                    Key::Num1 | Key::Num2 | Key::Num3 | Key::Num4 | Key::Num5 | Key::Num6 => {
-                        let preset_index = match key {
-                            Key::Num1 => 0,
-                            Key::Num2 => 1,
-                            Key::Num3 => 2,
-                            Key::Num4 => 3,
-                            Key::Num5 => 4,
-                            _ => 5,
-                        };
-                        if apply_formation_preset(&mut formation, &mut selected, preset_index) {
-                            audio.play(Sound::UiSelect);
-                        }
-                    }
-                    Key::Enter => save = true,
-                    Key::Escape => cancel = true,
-                    _ => {}
-                },
                 _ => {}
             }
         }
 
         // Gamepad: cruceta mueve el puesto, LB/RB cambia de puesto,
-        // A guarda y B cancela.
+        // X/Y cambia de contexto, A guarda y B cancela.
         if let Some(pad) = window.poll_gamepads()[0] {
             let buttons = pad.buttons;
             let edge = |now: bool, before: bool| now && !before;
+            let mut inputs: Vec<FormationInput> = Vec::new();
             if edge(buttons.right_shoulder, pad_buttons.right_shoulder) {
-                selected = (selected + 1) % formation.slots.len();
-                audio.play(Sound::UiMove);
+                inputs.push(FormationInput::NextSlot);
             }
             if edge(buttons.left_shoulder, pad_buttons.left_shoulder) {
-                selected = if selected == 0 {
-                    formation.slots.len() - 1
-                } else {
-                    selected - 1
-                };
-                audio.play(Sound::UiMove);
+                inputs.push(FormationInput::PrevSlot);
             }
             if edge(buttons.dpad_up, pad_buttons.dpad_up) {
-                shift_formation_slot(&mut formation, selected, 0.0, -0.02);
+                inputs.push(FormationInput::Up);
             }
             if edge(buttons.dpad_down, pad_buttons.dpad_down) {
-                shift_formation_slot(&mut formation, selected, 0.0, 0.02);
+                inputs.push(FormationInput::Down);
             }
             if edge(buttons.dpad_left, pad_buttons.dpad_left) {
-                shift_formation_slot(&mut formation, selected, -0.02, 0.0);
+                inputs.push(FormationInput::Left);
             }
             if edge(buttons.dpad_right, pad_buttons.dpad_right) {
-                shift_formation_slot(&mut formation, selected, 0.02, 0.0);
+                inputs.push(FormationInput::Right);
+            }
+            if edge(buttons.x, pad_buttons.x) {
+                inputs.push(FormationInput::NextContext);
+            }
+            if edge(buttons.y, pad_buttons.y) {
+                inputs.push(FormationInput::PrevContext);
+            }
+            for input in inputs {
+                let outcome = screen.input(input);
+                if let Some(sound) = formation_sound(&outcome) {
+                    audio.play(sound);
+                }
             }
             if edge(buttons.a, pad_buttons.a) {
                 save = true;
@@ -9915,11 +10526,12 @@ fn formation_editor(
         }
 
         if save {
-            if let Some(team_data) = world.team_mut(team) {
-                team_data.tactics.formation = edited_formation(&formation);
+            if screen.save(world) {
+                audio.play(Sound::UiSelect);
+                return Ok(true);
             }
-            audio.play(Sound::UiSelect);
-            return Ok(true);
+            // Formación inválida: el editor deja el motivo en pantalla.
+            audio.play(Sound::UiMove);
         }
         if cancel {
             return Ok(false);
@@ -9928,195 +10540,212 @@ fn formation_editor(
     }
 }
 
-/// Formación lista para editar: si viene incompleta se usa el preset 4-3-3.
-fn formation_for_editor(formation: &rb_data::Formation) -> rb_data::Formation {
-    if formation.slots.len() >= 11 {
-        formation.clone()
-    } else {
-        rb_data::Formation::preset("4-3-3").unwrap_or_else(|| formation.clone())
+/// Acción del editor de formación que corresponde a una tecla, si hay alguna.
+fn formation_input(key: Key) -> Option<FormationInput> {
+    match key {
+        Key::W | Key::Up => Some(FormationInput::Up),
+        Key::S | Key::Down => Some(FormationInput::Down),
+        Key::A | Key::Left => Some(FormationInput::Left),
+        Key::D | Key::Right => Some(FormationInput::Right),
+        Key::Tab | Key::E => Some(FormationInput::NextContext),
+        Key::Q => Some(FormationInput::PrevContext),
+        Key::Z | Key::Other(0xDB) => Some(FormationInput::PrevSlot),
+        Key::X | Key::Other(0xDD) => Some(FormationInput::NextSlot),
+        _ => None,
     }
 }
 
-/// Copia de la formación marcada como editada, sin acumular el sufijo.
-fn edited_formation(formation: &rb_data::Formation) -> rb_data::Formation {
-    let mut saved = formation.clone();
-    let base = saved.name.trim_end_matches(" (editada)").trim().to_string();
-    saved.name = format!("{base} (editada)");
-    saved
-}
-
-/// Mueve un puesto de la formación dentro de los límites de la cancha.
-fn shift_formation_slot(formation: &mut rb_data::Formation, selected: usize, dx: f32, dy: f32) {
-    if let Some(slot) = formation.slots.get_mut(selected) {
-        slot.x = (slot.x + dx).clamp(0.02, 0.98);
-        slot.y = (slot.y + dy).clamp(0.02, 0.98);
+/// Sonido corto para el resultado de una acción del editor.
+fn formation_sound(outcome: &FormationOutcome) -> Option<Sound> {
+    match outcome {
+        FormationOutcome::Selected(_)
+        | FormationOutcome::Moved { .. }
+        | FormationOutcome::ContextChanged(_) => Some(Sound::UiMove),
+        FormationOutcome::PresetApplied(_) => Some(Sound::UiSelect),
+        FormationOutcome::Blocked(_)
+        | FormationOutcome::None
+        | FormationOutcome::SaveRequested
+        | FormationOutcome::CancelRequested => None,
     }
 }
 
-/// Reemplaza la formación por el preset `index`. Devuelve `false` si no existe.
-fn apply_formation_preset(
-    formation: &mut rb_data::Formation,
-    selected: &mut usize,
-    index: usize,
-) -> bool {
-    let Some(preset) = rb_data::Formation::preset_names()
-        .get(index)
-        .and_then(|name| rb_data::Formation::preset(name))
-    else {
-        return false;
-    };
-    *formation = preset;
-    *selected = (*selected).min(formation.slots.len().saturating_sub(1));
-    true
-}
-
-/// Zona interactiva del editor de formación.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum FormationTarget {
-    Slot(usize),
-    Preset(usize),
-    Save,
-    Cancel,
-}
-
-#[derive(Debug, Clone, Copy)]
-struct FormationHitBox {
-    target: FormationTarget,
-    rect: rb_render::MenuHit,
-}
-
+/// Dibuja el editor de formación de tres contextos.
+///
+/// Todo lo que se ve sale del layout de [`FormationScreen`] (el mismo que usa
+/// el hit-test del mouse): pestañas, cancha con tokens, presets, validación y
+/// botones de guardar/cancelar.
 fn render_formation_editor(
     fb: &mut Framebuffer,
-    formation: &rb_data::Formation,
-    selected: usize,
+    screen: &FormationScreen,
     team_name: &str,
     kit: Color,
     theme: &Theme,
-    hover: Option<FormationTarget>,
-) -> Vec<FormationHitBox> {
-    let mut hits: Vec<FormationHitBox> = Vec::new();
+) {
     draw_menu_background(fb, theme);
-    let width = fb.width() as i32;
-    let height = fb.height() as i32;
-    let header_y = draw_pes_header(fb, theme, "Editor de formación", team_name, &formation.name);
+    let editor = screen.editor();
+    let layout = screen.layout();
+    let hover = screen.hover();
 
-    let pitch_x = 40;
-    let pitch_y = header_y;
-    let pitch_w = 620;
-    let pitch_h = height - pitch_y - 52;
-    draw_pes_panel(
-        fb,
-        theme,
-        pitch_x - 12,
-        pitch_y - 12,
-        pitch_w + 24,
-        pitch_h + 24,
-        None,
-    );
-    draw_vertical_pitch(fb, pitch_x, pitch_y, pitch_w, pitch_h);
-
-    for index in 0..formation.slots.len().min(11) {
-        let (px, py) = lineup_slot_xy(formation, index, pitch_x, pitch_y, pitch_w, pitch_h);
-        let px = px.clamp(pitch_x + 30, pitch_x + pitch_w - 30);
-        let py = py.clamp(pitch_y + 30, pitch_y + pitch_h - 30);
-        let is_selected = index == selected;
-        let is_hover = hover == Some(FormationTarget::Slot(index));
-        if is_selected || is_hover {
-            fb.draw_circle(px, py, 23, GOLD);
-            fb.draw_circle(px, py, 24, GOLD.shade(0.7));
+    // Pestañas de contexto: Inicio / Con pelota / Sin pelota. El punto indica
+    // que el contexto tiene una variante propia guardada.
+    for (context, rect) in &layout.tabs {
+        let (x, y) = (rect.min.x as i32, rect.min.y as i32);
+        let (w, h) = (rect.width() as i32, rect.height() as i32);
+        let active = *context == editor.context();
+        let hovered = hover == Some(FormationHit::Tab(*context));
+        let background = if active {
+            GOLD
+        } else if hovered {
+            theme.panel_border
+        } else {
+            theme.panel.lerp(theme.background, 0.25)
+        };
+        fb.fill_rounded_rect(x, y, w, h, 6, background);
+        if editor.formation().has_context_override(*context) {
+            fb.fill_circle(
+                x + w - 12,
+                y + 9,
+                4,
+                if active { Color::BLACK } else { MINT },
+            );
         }
-        fb.fill_circle(px, py, 18, if is_selected { GOLD } else { kit });
-        fb.draw_circle(px, py, 18, Color::rgb(12, 12, 12));
-        let slot = &formation.slots[index];
-        let label = slot.position.short();
+        let label = editor.context_label(*context);
+        text::draw_text(
+            fb,
+            x + (w - text::text_width(&label, 1)) / 2,
+            y + (h - text::text_height(1)) / 2,
+            &label,
+            if active { Color::BLACK } else { theme.text },
+            1,
+        );
+    }
+
+    // Cancha vertical (arco propio abajo) con el token de cada puesto.
+    let pitch = layout.pitch;
+    draw_vertical_pitch(
+        fb,
+        pitch.min.x as i32,
+        pitch.min.y as i32,
+        pitch.width() as i32,
+        pitch.height() as i32,
+    );
+    for (index, rect) in layout.tokens.iter().enumerate() {
+        let center = rect.center();
+        let (px, py) = (center.x as i32, center.y as i32);
+        let selected = index == editor.selected();
+        let hovered = hover == Some(FormationHit::Token(index));
+        if selected || hovered {
+            fb.draw_circle(px, py, 22, GOLD);
+            fb.draw_circle(px, py, 23, GOLD.shade(0.7));
+        }
+        fb.fill_circle(px, py, 17, if selected { GOLD } else { kit });
+        fb.draw_circle(px, py, 17, Color::rgb(12, 12, 12));
+        let label = editor.slots()[index].position.short();
         text::draw_text(
             fb,
             px - text::text_width(label, 1) / 2,
             py - 3,
-            label,
-            if is_selected {
+            &label,
+            if selected {
                 Color::BLACK
             } else {
                 Color::WHITE
             },
             1,
         );
-        hits.push(FormationHitBox {
-            target: FormationTarget::Slot(index),
-            rect: (px - 26, py - 26, 52, 52),
-        });
     }
 
-    // Panel derecho: presets, datos del puesto y botones.
-    let panel_x = pitch_x + pitch_w + 36;
-    let panel_w = width - panel_x - 40;
+    // Panel derecho: equipo, resumen, presets, puesto, validación y ayuda.
+    let panel_x = layout
+        .presets
+        .first()
+        .map(|(_, rect)| rect.min.x as i32)
+        .unwrap_or(fb.width() as i32 - 340)
+        - 16;
+    let panel_y = layout
+        .tabs
+        .first()
+        .map(|(_, rect)| rect.max.y as i32)
+        .unwrap_or(48)
+        + 14;
+    let panel_right = layout.cancel.max.x as i32;
+    let panel_bottom = layout.cancel.max.y as i32 + 12;
+    let panel_w = panel_right - panel_x;
     draw_pes_panel(
         fb,
         theme,
         panel_x,
-        pitch_y,
+        panel_y,
         panel_w,
-        pitch_h,
+        panel_bottom - panel_y,
         Some("FORMACIÓN"),
     );
+    // El nombre del equipo va en la franja del título, alineado a la derecha:
+    // la lista de presets arranca justo debajo del panel (su posición fija el
+    // layout de rb-ui, el mismo que usa el hit-test) y no se puede correr.
+    let name = text::truncate(team_name, panel_w - 200, 2);
     text::draw_text(
         fb,
-        panel_x + 16,
-        pitch_y + 44,
-        &formation.name,
+        panel_x + panel_w - 14 - text::text_width(&name, 2),
+        panel_y + 8,
+        &name,
         theme.text,
         2,
     );
-    let mut preset_y = pitch_y + 78;
-    for (index, name) in rb_data::Formation::preset_names().iter().enumerate() {
-        let active = formation.name.starts_with(name);
-        let hovered = hover == Some(FormationTarget::Preset(index));
-        let row = (panel_x + 16, preset_y, panel_w - 32, 28);
+
+    for (index, (name, rect)) in layout.presets.iter().enumerate() {
+        let (x, y) = (rect.min.x as i32, rect.min.y as i32);
+        let (w, h) = (rect.width() as i32, rect.height() as i32);
+        let active = editor.formation().name == *name;
+        let hovered = hover == Some(FormationHit::Preset(index));
         if active || hovered {
             fb.fill_rounded_rect(
-                row.0,
-                row.1,
-                row.2,
-                row.3,
+                x,
+                y,
+                w,
+                h,
                 5,
                 if active { GOLD } else { theme.panel_border },
             );
-            fb.fill_rect(row.0, row.1, 4, row.3, GOLD);
+            fb.fill_rect(x, y, 4, h, GOLD);
         } else {
-            fb.fill_rounded_rect(
-                row.0,
-                row.1,
-                row.2,
-                row.3,
-                5,
-                theme.panel.lerp(theme.background, 0.3),
-            );
+            fb.fill_rounded_rect(x, y, w, h, 5, theme.panel.lerp(theme.background, 0.3));
         }
         text::draw_text(
             fb,
-            row.0 + 12,
-            row.1 + 10,
+            x + 12,
+            y + 8,
             &format!("{}. {name}", index + 1),
             if active { Color::BLACK } else { theme.text },
             1,
         );
-        hits.push(FormationHitBox {
-            target: FormationTarget::Preset(index),
-            rect: row,
-        });
-        preset_y += 34;
     }
 
-    if let Some(slot) = formation.slots.get(selected) {
-        let info_y = preset_y + 16;
-        text::draw_text(
-            fb,
-            panel_x + 16,
-            info_y,
-            "PUESTO SELECCIONADO",
-            theme.dim,
-            1,
-        );
+    // Resumen del editor debajo de los presets: dice formación, contexto,
+    // puesto elegido y si el contexto activo es válido.
+    let summary_y = layout
+        .presets
+        .last()
+        .map(|(_, rect)| rect.max.y as i32)
+        .unwrap_or(panel_y + 140)
+        + 3;
+    text::draw_text(
+        fb,
+        panel_x + 16,
+        summary_y,
+        &editor.summary(),
+        theme.dim,
+        1,
+    );
+
+    let info_y = layout
+        .presets
+        .last()
+        .map(|(_, rect)| rect.max.y as i32)
+        .unwrap_or(panel_y + 140)
+        + 26;
+    text::draw_text(fb, panel_x + 16, info_y, "PUESTO ELEGIDO", theme.dim, 1);
+    if let Some(slot) = editor.selected_slot() {
         text::draw_text(
             fb,
             panel_x + 16,
@@ -10130,66 +10759,94 @@ fn render_formation_editor(
             theme.text,
             2,
         );
+    }
+    text::draw_text(
+        fb,
+        panel_x + 16,
+        info_y + 42,
+        &format!("{} de {}", editor.selected() + 1, editor.slots().len()),
+        theme.dim,
+        1,
+    );
+
+    // Validación: primero los problemas del contexto activo y el total.
+    let issues = screen.issues();
+    let all_issues = screen.all_issues();
+    let mut y = info_y + 68;
+    text::draw_text(
+        fb,
+        panel_x + 16,
+        y,
+        &format!("VALIDACIÓN · {} en total", all_issues.len()),
+        if issues.is_empty() {
+            theme.success
+        } else {
+            theme.error
+        },
+        1,
+    );
+    y += 16;
+    if issues.is_empty() && all_issues.is_empty() {
         text::draw_text(
             fb,
-            panel_x + 16,
-            info_y + 40,
-            &format!("{} de {}", selected + 1, formation.slots.len()),
-            theme.dim,
+            panel_x + 20,
+            y,
+            "· los tres contextos son válidos",
+            theme.success,
             1,
         );
+    } else {
+        for issue in issues.iter().take(4) {
+            let line = text::truncate(&format!("· {issue}"), panel_w - 40, 1);
+            text::draw_text(fb, panel_x + 20, y, &line, theme.error, 1);
+            y += 14;
+        }
+        for (context, issue) in all_issues.iter().take(3) {
+            let line = text::truncate(
+                &format!("· {}: {issue}", context.short_label()),
+                panel_w - 40,
+                1,
+            );
+            text::draw_text(fb, panel_x + 20, y, &line, theme.dim, 1);
+            y += 14;
+        }
     }
 
-    let button_y = pitch_y + pitch_h - 46;
+    if let Some(message) = editor.message() {
+        let line = text::truncate(message, panel_w - 32, 1);
+        text::draw_text(fb, panel_x + 16, y + 4, &line, theme.dim, 1);
+    }
+
+    // Ayuda de controles arriba de los botones.
+    let help = editor.help_lines();
+    let mut help_y = layout.save.min.y as i32 - 14 * help.len() as i32 - 12;
+    for line in help {
+        text::draw_text(fb, panel_x + 16, help_y, line, theme.dim, 1);
+        help_y += 14;
+    }
+
     draw_button(
         fb,
         theme,
-        panel_x + 16,
-        button_y,
-        (panel_w - 44) / 2,
-        32,
+        layout.save.min.x as i32,
+        layout.save.min.y as i32,
+        layout.save.width() as i32,
+        layout.save.height() as i32,
         "GUARDAR",
-        hover == Some(FormationTarget::Save),
+        hover == Some(FormationHit::Save),
         true,
     );
-    hits.push(FormationHitBox {
-        target: FormationTarget::Save,
-        rect: (panel_x + 16, button_y, (panel_w - 44) / 2, 32),
-    });
     draw_button(
         fb,
         theme,
-        panel_x + 16 + (panel_w - 44) / 2 + 12,
-        button_y,
-        (panel_w - 44) / 2,
-        32,
+        layout.cancel.min.x as i32,
+        layout.cancel.min.y as i32,
+        layout.cancel.width() as i32,
+        layout.cancel.height() as i32,
         "CANCELAR",
-        hover == Some(FormationTarget::Cancel),
+        hover == Some(FormationHit::Cancel),
         false,
     );
-    hits.push(FormationHitBox {
-        target: FormationTarget::Cancel,
-        rect: (
-            panel_x + 16 + (panel_w - 44) / 2 + 12,
-            button_y,
-            (panel_w - 44) / 2,
-            32,
-        ),
-    });
-
-    draw_hint_bar(
-        fb,
-        theme,
-        &[
-            ("WASD", "MOVER"),
-            ("TAB", "PUESTO"),
-            ("1-6", "PRESET"),
-            ("ENTER", "GUARDAR"),
-            ("ESC", "CANCELAR"),
-            ("MOUSE", "CLIC"),
-        ],
-    );
-    hits
 }
 
 fn draw_formation_pitch(fb: &mut Framebuffer, x: i32, y: i32, w: i32, h: i32) {
@@ -11557,34 +12214,101 @@ fn render_training(
 // Cámara del partido
 // ---------------------------------------------------------------------------
 
+/// Modos de cámara del partido, alineados con la taxonomía de PES 2017
+/// (`Normal`, `Wide`, `Long`, `Vertical`, `Zoom`, `Tailing Camera`
+/// Player/Ball, `Pitch Side`, `Mid Range`, `Live Broadcast`, `Blimp`,
+/// `Fan View`, `3D`).
+///
+/// La variante `Dynamic Wide Custom` no es un modo aparte: es el ajuste de
+/// altura de cámara del editor (`world.settings.camera_height`) que todos los
+/// modos respetan.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum CameraMode {
-    /// Plano general de transmisión, bajo y cercano al césped.
+    /// `Normal`: plano general de transmisión, bajo y cercano al césped.
     Broadcast,
-    /// Plano cerrado, pegado a la línea de banda.
+    /// `Wide`: plano ancho, la cancha entera entra en cuadro.
+    Wide,
+    /// `Long`: lente largo, jugadores grandes y campo comprimido.
+    Long,
+    /// `Vertical`: picada alta desde la banda.
+    Vertical,
+    /// `Zoom`: plano cerrado, pegado a la línea de banda.
     Close,
-    /// Sigue al jugador controlado.
+    /// `Tailing Camera` con sub-opción `Player`: sigue al jugador controlado.
     FollowPlayer,
-    /// Plano ancho que acompaña al balón con seguimiento suave.
+    /// `Tailing Camera` con sub-opción `Ball`: sigue al balón.
     Dynamic,
+    /// `Pitch Side`: cámara a ras del césped.
+    PitchSide,
+    /// `Mid Range`: distancia media.
+    MidRange,
+    /// `Live Broadcast`: transmisión en vivo, algo más alta.
+    LiveBroadcast,
+    /// `Blimp`: cámara aérea del dirigible.
+    Blimp,
+    /// `Fan View`: vista alta desde la tribuna.
+    FanView,
+    /// `3D`: gran angular bajo y dramático.
+    ThreeD,
+}
+
+/// Qué punto persigue la cámara antes del suavizado.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FocusTarget {
+    Ball,
+    Controlled,
+}
+
+/// Parámetros que distinguen a cada modo de cámara.
+///
+/// `eye_y` es la posición del ojo detrás de la banda (negativo = afuera de la
+/// cancha), `height_factor` escala la altura configurada y `fov_degrees` es el
+/// ángulo base del lente antes de la compensación por distancia.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct CameraParams {
+    eye_y: f32,
+    height_factor: f32,
+    fov_degrees: f32,
 }
 
 impl CameraMode {
+    /// Todas las cámaras del partido, en el orden del ciclo de la tecla `C`.
+    const ALL: [CameraMode; 13] = [
+        CameraMode::Broadcast,
+        CameraMode::Wide,
+        CameraMode::Long,
+        CameraMode::Vertical,
+        CameraMode::Close,
+        CameraMode::FollowPlayer,
+        CameraMode::Dynamic,
+        CameraMode::PitchSide,
+        CameraMode::MidRange,
+        CameraMode::LiveBroadcast,
+        CameraMode::Blimp,
+        CameraMode::FanView,
+        CameraMode::ThreeD,
+    ];
+
     fn next(self) -> Self {
-        match self {
-            CameraMode::Broadcast => CameraMode::Close,
-            CameraMode::Close => CameraMode::FollowPlayer,
-            CameraMode::FollowPlayer => CameraMode::Dynamic,
-            CameraMode::Dynamic => CameraMode::Broadcast,
-        }
+        let index = Self::ALL.iter().position(|mode| *mode == self).unwrap_or(0);
+        Self::ALL[(index + 1) % Self::ALL.len()]
     }
 
     fn label(self) -> &'static str {
         match self {
             CameraMode::Broadcast => "Transmisión",
+            CameraMode::Wide => "Amplia",
+            CameraMode::Long => "Larga",
+            CameraMode::Vertical => "Vertical",
             CameraMode::Close => "Cercana",
             CameraMode::FollowPlayer => "Seguir jugador",
-            CameraMode::Dynamic => "Dinámica",
+            CameraMode::Dynamic => "Seguir balón",
+            CameraMode::PitchSide => "Costado",
+            CameraMode::MidRange => "Rango medio",
+            CameraMode::LiveBroadcast => "Transmisión en vivo",
+            CameraMode::Blimp => "Dirigible",
+            CameraMode::FanView => "Vista de hincha",
+            CameraMode::ThreeD => "3D",
         }
     }
 
@@ -11592,34 +12316,145 @@ impl CameraMode {
     fn slug(self) -> &'static str {
         match self {
             CameraMode::Broadcast => "broadcast",
+            CameraMode::Wide => "wide",
+            CameraMode::Long => "long",
+            CameraMode::Vertical => "vertical",
             CameraMode::Close => "close",
             CameraMode::FollowPlayer => "follow",
             CameraMode::Dynamic => "dynamic",
+            CameraMode::PitchSide => "pitch_side",
+            CameraMode::MidRange => "mid_range",
+            CameraMode::LiveBroadcast => "live_broadcast",
+            CameraMode::Blimp => "blimp",
+            CameraMode::FanView => "fan_view",
+            CameraMode::ThreeD => "three_d",
         }
     }
 
-    /// Todas las cámaras del partido, en el orden del ciclo de la tecla `C`.
-    const ALL: [CameraMode; 4] = [
-        CameraMode::Broadcast,
-        CameraMode::Close,
-        CameraMode::FollowPlayer,
-        CameraMode::Dynamic,
-    ];
+    fn focus_target(self) -> FocusTarget {
+        match self {
+            CameraMode::FollowPlayer => FocusTarget::Controlled,
+            _ => FocusTarget::Ball,
+        }
+    }
+
+    /// Cámaras elevadas (aéreas o picadas): no comparten los límites de altura
+    /// de las de banda.
+    fn is_elevated(self) -> bool {
+        matches!(
+            self,
+            CameraMode::Vertical | CameraMode::Blimp | CameraMode::FanView
+        )
+    }
+
+    fn params(self) -> CameraParams {
+        let (eye_y, height_factor, fov_degrees) = match self {
+            CameraMode::Broadcast => (-9.5, 1.00, 27.0),
+            CameraMode::Wide => (-12.5, 1.05, 31.0),
+            CameraMode::Long => (-14.0, 1.00, 21.0),
+            CameraMode::Vertical => (-5.0, 3.30, 30.0),
+            CameraMode::Close => (-6.5, 0.72, 24.0),
+            CameraMode::FollowPlayer => (-8.0, 0.80, 25.0),
+            CameraMode::Dynamic => (-11.0, 0.90, 30.0),
+            CameraMode::PitchSide => (-4.0, 0.55, 27.0),
+            CameraMode::MidRange => (-10.0, 0.85, 26.0),
+            CameraMode::LiveBroadcast => (-11.5, 1.15, 29.0),
+            CameraMode::Blimp => (-18.0, 3.20, 38.0),
+            CameraMode::FanView => (-15.0, 2.30, 35.0),
+            CameraMode::ThreeD => (-7.0, 0.85, 32.0),
+        };
+        CameraParams {
+            eye_y,
+            height_factor,
+            fov_degrees,
+        }
+    }
+}
+
+/// Plano de cámara activo con transición suave al cambiar de modo.
+///
+/// Al elegir otra cámara no se corta el plano: durante [`Self::DURATION`] la
+/// vista anterior se funde con la nueva (interpolando ojo, objetivo y lente).
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct CameraShot {
+    mode: CameraMode,
+    from: Option<CameraMode>,
+    /// Avance de la transición 0..1.
+    blend: f32,
+}
+
+impl CameraShot {
+    /// Duración de la transición entre cámaras, en segundos.
+    const DURATION: f32 = 0.45;
+
+    fn new(mode: CameraMode) -> Self {
+        Self {
+            mode,
+            from: None,
+            blend: 1.0,
+        }
+    }
+
+    /// Arranca una transición de `from` a `to`.
+    fn switching(from: CameraMode, to: CameraMode) -> Self {
+        Self {
+            mode: to,
+            from: Some(from),
+            blend: 0.0,
+        }
+    }
+
+    /// Avanza la transición `dt` segundos.
+    fn update(&mut self, dt: f32) {
+        if self.from.is_none() {
+            return;
+        }
+        let dt = if dt.is_finite() { dt.max(0.0) } else { 0.0 };
+        self.blend = (self.blend + dt / Self::DURATION).min(1.0);
+        if self.blend >= 1.0 {
+            self.from = None;
+        }
+    }
+
+    /// Curva de la transición: arranca y termina sin salto de velocidad.
+    fn eased(&self) -> f32 {
+        let t = self.blend.clamp(0.0, 1.0);
+        t * t * (3.0 - 2.0 * t)
+    }
+
+    /// Cámara del cuadro: la del modo activo, mezclada con la anterior si hay
+    /// transición en curso.
+    fn camera(&self, focus: Vec2, camera_height: f32) -> Camera {
+        let target = match_camera(self.mode, focus, camera_height);
+        match self.from {
+            Some(from) if self.blend < 1.0 => {
+                match_camera(from, focus, camera_height).lerp(&target, self.eased())
+            }
+            _ => target,
+        }
+    }
+}
+
+impl From<CameraMode> for CameraShot {
+    fn from(mode: CameraMode) -> Self {
+        Self::new(mode)
+    }
 }
 
 /// Altura del ojo de cámara en metros para el ajuste del editor.
 ///
 /// El ajuste (6..30, por defecto 20) se comprime a un rango bajo (3.8..8 m):
-/// todas las cámaras del partido quedan a ras del césped, como en PES.
+/// las cámaras de banda quedan a ras del césped, como en PES; los modos
+/// elevados lo multiplican por su propio factor.
 fn camera_height_meters(camera_height: f32) -> f32 {
     (3.8 + (camera_height.clamp(6.0, 30.0) - 10.0) * 0.21).clamp(3.8, 8.0)
 }
 
 /// Foco al que apunta cada cámara antes del suavizado.
 fn camera_focus(mode: CameraMode, ball: Vec2, controlled: Option<Vec2>) -> Vec2 {
-    match mode {
-        CameraMode::FollowPlayer => controlled.unwrap_or(ball),
-        _ => ball,
+    match mode.focus_target() {
+        FocusTarget::Controlled => controlled.unwrap_or(ball),
+        FocusTarget::Ball => ball,
     }
 }
 
@@ -11661,7 +12496,7 @@ impl CameraRig {
 
 /// Cámara del partido: arma la vista según el modo con el foco ya suavizado.
 ///
-/// Estilo PES: cámara baja pegada a la línea de banda, lente larga y
+/// Estilo PES: cámara baja pegada a la línea de banda, lente largo y
 /// seguimiento del balón. La distancia al césped se compensa con el zoom para
 /// que la jugada no se agrande ni se achique de más cuando se va de un costado
 /// al otro.
@@ -11669,24 +12504,21 @@ fn match_camera(mode: CameraMode, focus: Vec2, camera_height: f32) -> Camera {
     let fx = focus.x.clamp(0.0, PITCH_LENGTH);
     let fy = focus.y.clamp(-2.0, PITCH_WIDTH + 2.0);
     let height = camera_height_meters(camera_height);
+    let params = mode.params();
     // Desplazamiento lateral: la cámara acompaña al balón hacia su banda sin
     // meterse en la cancha.
     let lateral = ((fy - PITCH_WIDTH * 0.5) * 0.16).clamp(-4.5, 4.5);
-    let (base_y, height_factor, base_fov) = match mode {
-        CameraMode::Broadcast => (-9.5, 1.0, 27.0),
-        CameraMode::Close => (-6.5, 0.72, 24.0),
-        CameraMode::FollowPlayer => (-8.0, 0.80, 25.0),
-        CameraMode::Dynamic => (-11.0, 0.90, 30.0),
-    };
-    let eye_y = base_y + lateral;
-    let eye_z = height * height_factor;
+    let eye_y = params.eye_y + lateral;
+    let eye_z = (height * params.height_factor).max(1.2);
     // Lente dinámica: cuando la jugada se va al costado opuesto la cámara se
     // aleja, así que se cierra el ángulo para acercarla; cuando viene al
     // costado cercano se abre para no marear. La respuesta es suave porque el
     // foco ya viene amortiguado.
     let distance = (fy - eye_y).abs().max(6.0);
     let zoom = (distance / 40.0).powf(0.45).clamp(0.85, 1.45);
-    let fov = (base_fov / zoom).clamp(14.0, 40.0);
+    // Las cámaras elevadas admiten lentes más abiertos: ven la cancha entera.
+    let max_fov = if mode.is_elevated() { 52.0 } else { 40.0 };
+    let fov = (params.fov_degrees / zoom).clamp(14.0, max_fov);
     Camera::new(
         rb_render::Vec3::new(fx, eye_y, eye_z),
         rb_render::Vec3::new(fx, fy, 0.0),
@@ -13543,49 +14375,67 @@ mod tests {
     }
 
     #[test]
-    fn edited_formation_marks_once_and_keeps_base_name() {
-        let formation = rb_data::Formation::preset("4-4-2").unwrap();
-        let first = edited_formation(&formation);
-        assert_eq!(first.name, "4-4-2 (editada)");
-        assert_eq!(first.slots, formation.slots);
-        // Volver a editar no acumula el sufijo.
-        let second = edited_formation(&first);
-        assert_eq!(second.name, "4-4-2 (editada)");
+    fn formation_context_tab_marks_once_and_keeps_base_name() {
+        // La pestaña marca el contexto con variante propia una sola vez:
+        // editar de nuevo no acumula marcas ni cambia el nombre base.
+        let mut editor = rb_ui::FormationEditor::new(rb_data::Formation::preset("4-4-2").unwrap());
+        let with_ball = rb_data::FormationContext::WithBall;
+        assert!(!editor.context_label(with_ball).ends_with('*'));
+        editor.set_context(with_ball);
+        editor.input(FormationInput::Right);
+        assert!(editor.formation().has_context_override(with_ball));
+        assert_eq!(editor.context_label(with_ball), "Con pelota *");
+        editor.input(FormationInput::Right);
+        assert_eq!(editor.context_label(with_ball), "Con pelota *");
+        assert_eq!(editor.formation().name, "4-4-2");
     }
 
     #[test]
     fn formation_for_editor_completes_short_formations() {
+        // El editor de la app abre la formación del equipo; una incompleta se
+        // completa con el preset 4-3-3 y una válida se respeta tal cual.
+        let mut world = World::sample();
+        let team = *world.teams.keys().next().expect("el mundo tiene equipos");
         let mut short = rb_data::Formation::preset("4-3-3").unwrap();
         short.slots.truncate(5);
-        let completed = formation_for_editor(&short);
-        assert_eq!(completed.slots.len(), 11);
-        // Una formación válida se respeta tal cual.
+        world.team_mut(team).unwrap().tactics.formation = short;
+        let screen = FormationScreen::for_team(&world, team, 1280, 720);
+        assert_eq!(screen.editor().slots().len(), 11);
+
         let full = rb_data::Formation::preset("3-5-2").unwrap();
-        assert_eq!(formation_for_editor(&full), full);
+        world.team_mut(team).unwrap().tactics.formation = full.clone();
+        let screen = FormationScreen::for_team(&world, team, 1280, 720);
+        assert_eq!(screen.editor().formation(), &full);
     }
 
     #[test]
     fn formation_slot_moves_are_clamped() {
-        let mut formation = rb_data::Formation::preset("4-3-3").unwrap();
-        shift_formation_slot(&mut formation, 0, 5.0, 5.0);
-        assert_eq!(formation.slots[0].x, 0.98);
-        assert_eq!(formation.slots[0].y, 0.98);
-        shift_formation_slot(&mut formation, 0, -5.0, -5.0);
-        assert_eq!(formation.slots[0].x, 0.02);
-        assert_eq!(formation.slots[0].y, 0.02);
-        // Un índice inválido no rompe.
-        shift_formation_slot(&mut formation, 999, 0.1, 0.1);
+        // Las flechas mueven el puesto elegido y lo acotan a la cancha.
+        let mut editor = rb_ui::FormationEditor::new(rb_data::Formation::preset("4-3-3").unwrap());
+        for _ in 0..200 {
+            editor.input(FormationInput::Up);
+            editor.input(FormationInput::Right);
+        }
+        let slot = editor.slots()[0].clone();
+        assert_eq!((slot.x, slot.y), (0.98, 0.98));
+        for _ in 0..200 {
+            editor.input(FormationInput::Down);
+            editor.input(FormationInput::Left);
+        }
+        let slot = editor.slots()[0].clone();
+        assert_eq!((slot.x, slot.y), (0.02, 0.02));
     }
 
     #[test]
     fn formation_presets_replace_slots_and_clamp_selection() {
-        let mut formation = rb_data::Formation::preset("4-3-3").unwrap();
-        let mut selected = 10;
-        assert!(apply_formation_preset(&mut formation, &mut selected, 1));
-        assert_eq!(formation.name, "4-4-2");
-        assert_eq!(formation.slots.len(), 11);
-        assert!(selected < formation.slots.len());
-        assert!(!apply_formation_preset(&mut formation, &mut selected, 99));
+        let mut editor = rb_ui::FormationEditor::new(rb_data::Formation::preset("4-3-3").unwrap());
+        editor.select(10);
+        assert!(editor.apply_preset("4-4-2"));
+        assert_eq!(editor.formation().name, "4-4-2");
+        assert_eq!(editor.slots().len(), 11);
+        assert!(editor.selected() < editor.slots().len());
+        assert!(!editor.apply_preset("9-9-9"));
+        assert!(editor.message().is_some(), "el preset inválido deja el motivo");
     }
 
     #[test]
@@ -14826,9 +15676,16 @@ mod tests {
             let camera = match_camera(mode, center, 20.0);
             let fraction = player_fraction(&camera, center);
             // Un jugador en el centro ocupa entre 5% y 12% del alto de la
-            // pantalla: se lee la equipación sin que tape la cancha.
+            // pantalla: se lee la equipación sin que tape la cancha. Las
+            // cámaras elevadas (dirigible, tribuna, picada) ven más cancha y
+            // el jugador se achica, así que tienen su propio rango.
+            let (min, max) = if mode.is_elevated() {
+                (0.035, 0.08)
+            } else {
+                (0.05, 0.12)
+            };
             assert!(
-                (0.05..=0.12).contains(&fraction),
+                (min..=max).contains(&fraction),
                 "{mode:?}: fracción de pantalla {fraction:.3}"
             );
             // El foco queda proyectado en el centro del cuadro.
@@ -14926,6 +15783,9 @@ mod tests {
         // chico). Además la cámara no se aleja más de media cancha del balón.
         let center = Vec2::new(PITCH_LENGTH * 0.5, PITCH_WIDTH * 0.5);
         for mode in CameraMode::ALL {
+            if mode.is_elevated() {
+                continue;
+            }
             let camera = match_camera(mode, center, 20.0);
             assert!(camera.eye.z <= 8.0, "{mode:?} altura {}", camera.eye.z);
             assert!(
@@ -14935,6 +15795,73 @@ mod tests {
             );
             let distance = (camera.target - camera.eye).length();
             assert!(distance < 50.0, "{mode:?} distancia {distance}");
+        }
+    }
+
+    #[test]
+    fn elevated_cameras_look_down_from_above() {
+        // Las cámaras aéreas no son cámaras de banda: ven el partido desde
+        // arriba, con el balón igual de centrado y sin salirse de rango.
+        let center = Vec2::new(PITCH_LENGTH * 0.5, PITCH_WIDTH * 0.5);
+        let mut elevated = 0;
+        for mode in CameraMode::ALL {
+            if !mode.is_elevated() {
+                continue;
+            }
+            elevated += 1;
+            let camera = match_camera(mode, center, 20.0);
+            assert!(camera.eye.z > 8.0, "{mode:?} altura {}", camera.eye.z);
+            assert!(
+                (14f32..=52f32).contains(&camera.fov_y.to_degrees()),
+                "{mode:?} fov {}",
+                camera.fov_y.to_degrees()
+            );
+            let distance = (camera.target - camera.eye).length();
+            assert!(distance < 80.0, "{mode:?} distancia {distance}");
+            let projected = camera.project(center, VIEWPORT).unwrap();
+            assert!((projected.x - VIEWPORT.0 as f32 * 0.5).abs() < 1.0);
+            assert!((projected.y - VIEWPORT.1 as f32 * 0.5).abs() < 1.0);
+        }
+        assert!(elevated >= 3, "faltan cámaras elevadas: {elevated}");
+    }
+
+    #[test]
+    fn camera_transition_blends_between_modes() {
+        let focus = Vec2::new(52.5, 34.0);
+        let from = CameraMode::Broadcast;
+        let to = CameraMode::Blimp;
+        let a = match_camera(from, focus, 20.0);
+        let b = match_camera(to, focus, 20.0);
+        let mut shot = CameraShot::switching(from, to);
+        // Al arrancar se ve exactamente la cámara anterior.
+        assert_eq!(shot.camera(focus, 20.0), a);
+        shot.update(CameraShot::DURATION * 0.5);
+        assert!((shot.eased() - 0.5).abs() < 1e-3, "{}", shot.eased());
+        let mid = shot.camera(focus, 20.0);
+        assert!(mid.eye.z > a.eye.z && mid.eye.z < b.eye.z, "{:?}", mid.eye.z);
+        // Terminada la transición es exactamente la cámara destino.
+        shot.update(CameraShot::DURATION);
+        assert_eq!(shot.camera(focus, 20.0), b);
+        // Un modo suelto no transiciona.
+        let direct = CameraShot::new(from);
+        assert_eq!(direct.camera(focus, 20.0), a);
+    }
+
+    #[test]
+    fn tailing_player_camera_follows_the_controlled_player() {
+        let ball = Vec2::new(30.0, 20.0);
+        let controlled = Vec2::new(70.0, 40.0);
+        assert_eq!(
+            camera_focus(CameraMode::FollowPlayer, ball, Some(controlled)),
+            controlled
+        );
+        // Sin jugador controlado cae al balón.
+        assert_eq!(camera_focus(CameraMode::FollowPlayer, ball, None), ball);
+        // El resto de las cámaras sigue el balón aunque haya jugador.
+        for mode in CameraMode::ALL {
+            if mode.focus_target() == FocusTarget::Ball {
+                assert_eq!(camera_focus(mode, ball, Some(controlled)), ball);
+            }
         }
     }
 
@@ -14990,11 +15917,14 @@ mod tests {
         // Barriendo el foco de un costado al otro, el ángulo del lente cambia de
         // a poco: no hay saltos que mareen.
         for mode in CameraMode::ALL {
+            // Las cámaras elevadas usan lentes más abiertos: el ángulo cambia
+            // algo más rápido con la distancia, pero siempre sin saltos.
+            let limit: f32 = if mode.is_elevated() { 0.75 } else { 0.5 };
             let mut previous = match_camera(mode, Vec2::new(52.5, 0.0), 20.0).fov_y;
             for step in 1..=68 {
                 let current = match_camera(mode, Vec2::new(52.5, step as f32), 20.0).fov_y;
                 assert!(
-                    (current - previous).abs() < 0.5f32.to_radians(),
+                    (current - previous).abs() < limit.to_radians(),
                     "{mode:?} salto de {previous} a {current} en y={step}"
                 );
                 previous = current;
@@ -15049,15 +15979,25 @@ mod tests {
             height: 720,
             ..DisplayConfig::default()
         };
-        let menu = DisplayMenu::new(
+        let mut menu = DisplayMenu::new(
             &display,
             &[(1920, 1080), (1600, 900), (1280, 720)],
             (1920, 1080),
         );
         let mut fb = Framebuffer::new(1280, 720);
         fb.clear(Color::rgb(10, 20, 30));
-        let hits = draw_display_overlay(&mut fb, &theme, &menu, &display, None);
-        assert_eq!(hits.len(), menu.options.len());
+        let audio = rb_audio::AudioConfig::default();
+        let hits = draw_display_overlay(&mut fb, &theme, &menu, &display, &audio, None);
+        // El menú ya no entra de una vez: se dibuja una ventana con scroll.
+        assert!(!hits.is_empty());
+        assert!(hits.len() < menu.options.len(), "hay scroll");
+        let first = hits[0].index;
+        assert_eq!(
+            hits.iter().map(|hit| hit.index).collect::<Vec<_>>(),
+            (first..first + hits.len()).collect::<Vec<_>>(),
+            "las filas dibujadas son consecutivas"
+        );
+        assert!(hits.iter().any(|hit| hit.index == menu.cursor));
         for hit in &hits {
             let (x, y, w, h) = hit.rect;
             assert_eq!(
@@ -15067,6 +16007,11 @@ mod tests {
             );
         }
         assert_eq!(overlay_hit_test(&hits, -5, -5), None);
+
+        // Con el cursor en la última opción, esa opción entra en la ventana.
+        menu.cursor = menu.options.len() - 1;
+        let hits = draw_display_overlay(&mut fb, &theme, &menu, &display, &audio, None);
+        assert_eq!(hits.last().map(|hit| hit.index), Some(menu.options.len() - 1));
     }
 
     #[test]
@@ -15315,30 +16260,93 @@ mod tests {
     }
 
     #[test]
-    fn render_formation_editor_has_slot_preset_and_save_hits() {
+    fn formation_editor_draws_and_layout_hits_tokens_tabs_presets_and_buttons() {
         let world = World::sample();
         let team = *world.teams.keys().next().unwrap();
-        let formation = rb_ui::formation_of(&world, team);
         let mut fb = Framebuffer::new(1280, 720);
         let theme = menu_theme();
-        let hits = render_formation_editor(
+        let screen = FormationScreen::for_team(&world, team, 1280, 720);
+        render_formation_editor(
             &mut fb,
-            &formation,
-            0,
+            &screen,
             "Equipo",
             Color::rgb(200, 40, 40),
             &theme,
-            None,
         );
-        assert!(hits
-            .iter()
-            .any(|hit| matches!(hit.target, FormationTarget::Slot(0))));
-        assert!(hits
-            .iter()
-            .any(|hit| matches!(hit.target, FormationTarget::Preset(0))));
-        assert!(hits
-            .iter()
-            .any(|hit| matches!(hit.target, FormationTarget::Save)));
+
+        // El dibujo usa el mismo layout que el hit-test del mouse: cada zona
+        // interactiva se encuentra en su centro.
+        let layout = screen.layout().clone();
+        for (index, token) in layout.tokens.iter().enumerate() {
+            let center = token.center();
+            assert_eq!(
+                layout.hit(center.x as i32, center.y as i32),
+                Some(FormationHit::Token(index)),
+                "token {index}"
+            );
+        }
+        for (context, tab) in &layout.tabs {
+            let center = tab.center();
+            assert_eq!(
+                layout.hit(center.x as i32, center.y as i32),
+                Some(FormationHit::Tab(*context)),
+                "{context:?}"
+            );
+        }
+        for (index, (_, preset)) in layout.presets.iter().enumerate() {
+            let center = preset.center();
+            assert_eq!(
+                layout.hit(center.x as i32, center.y as i32),
+                Some(FormationHit::Preset(index)),
+                "preset {index}"
+            );
+        }
+        for (rect, expected) in [
+            (layout.save, FormationHit::Save),
+            (layout.cancel, FormationHit::Cancel),
+        ] {
+            let center = rect.center();
+            assert_eq!(
+                layout.hit(center.x as i32, center.y as i32),
+                Some(expected)
+            );
+        }
+        // La cancha se dibujó con los tokens adentro.
+        for token in &layout.tokens {
+            assert!(layout.pitch.contains(token.center()));
+        }
+    }
+
+    #[test]
+    fn formation_editor_keys_map_to_the_editor_actions() {
+        assert_eq!(formation_input(Key::W), Some(FormationInput::Up));
+        assert_eq!(formation_input(Key::Down), Some(FormationInput::Down));
+        assert_eq!(formation_input(Key::A), Some(FormationInput::Left));
+        assert_eq!(formation_input(Key::Right), Some(FormationInput::Right));
+        assert_eq!(formation_input(Key::Tab), Some(FormationInput::NextContext));
+        assert_eq!(formation_input(Key::Q), Some(FormationInput::PrevContext));
+        assert_eq!(formation_input(Key::Z), Some(FormationInput::PrevSlot));
+        assert_eq!(formation_input(Key::X), Some(FormationInput::NextSlot));
+        assert_eq!(formation_input(Key::Enter), None);
+        assert_eq!(formation_input(Key::Escape), None);
+
+        assert_eq!(
+            formation_sound(&FormationOutcome::Moved {
+                context: rb_data::FormationContext::WithBall,
+                slot: 0,
+            }),
+            Some(Sound::UiMove)
+        );
+        assert_eq!(
+            formation_sound(&FormationOutcome::PresetApplied("4-4-2".into())),
+            Some(Sound::UiSelect)
+        );
+        assert_eq!(formation_sound(&FormationOutcome::SaveRequested), None);
+        assert_eq!(formation_sound(&FormationOutcome::CancelRequested), None);
+        assert_eq!(
+            formation_sound(&FormationOutcome::Blocked("borde".into())),
+            None
+        );
     }
 
     #[test]
