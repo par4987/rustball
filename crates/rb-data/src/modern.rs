@@ -326,7 +326,7 @@ fn create_modern_team(world: &mut World, name: &str, folder: &str) -> TeamId {
         team.short_name = name.chars().take(12).collect();
         team.code = team_code(name);
         team.country = league_country(folder).to_string();
-        team.stadium = format!("Estadio {name}");
+        team.set_stadium_name(format!("Estadio {name}"));
         team.colors = kit_colors(name);
     }
     id

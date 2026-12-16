@@ -3,6 +3,7 @@
 use std::fmt;
 
 use crate::formation::FormationContexts;
+use crate::stadium::Stadium;
 
 macro_rules! define_id {
     ($name:ident) => {
@@ -579,7 +580,10 @@ pub struct Team {
     pub code: String,
     pub country: String,
     pub city: String,
+    /// Nombre corto del estadio (histórico, lo muestra la interfaz).
     pub stadium: String,
+    /// Modelo completo del estadio: capacidad, instalaciones y economía.
+    pub venue: Stadium,
     pub colors: TeamColors,
     pub tactics: Tactics,
     pub squad: Vec<PlayerId>,
@@ -588,20 +592,54 @@ pub struct Team {
     pub reputation: u8,
 }
 
-crate::impl_json_struct!(Team {
-    id,
-    name,
-    short_name,
-    code,
-    country,
-    city,
-    stadium,
-    colors,
-    tactics,
-    squad,
-    budget,
-    reputation,
-});
+impl crate::jsonable::Jsonable for Team {
+    fn to_json(&self) -> crate::jsonable::Json {
+        crate::jsonable::Json::Obj(vec![
+            ("id".into(), self.id.to_json()),
+            ("name".into(), self.name.to_json()),
+            ("short_name".into(), self.short_name.to_json()),
+            ("code".into(), self.code.to_json()),
+            ("country".into(), self.country.to_json()),
+            ("city".into(), self.city.to_json()),
+            ("stadium".into(), self.stadium.to_json()),
+            ("colors".into(), self.colors.to_json()),
+            ("tactics".into(), self.tactics.to_json()),
+            ("squad".into(), self.squad.to_json()),
+            ("budget".into(), self.budget.to_json()),
+            ("reputation".into(), self.reputation.to_json()),
+            ("venue".into(), self.venue.to_json()),
+        ])
+    }
+
+    fn from_json(j: &crate::jsonable::Json) -> Result<Self, String> {
+        use crate::jsonable::field;
+        let stadium = String::from_json(field(j, "stadium")?)?;
+        // Compatibilidad con guardados viejos: `venue` es nuevo. Si falta, se
+        // arma un estadio por defecto con el nombre que ya tenía el equipo.
+        let venue = match j.get("venue") {
+            Some(value) => Stadium::from_json(value)?,
+            None => Stadium {
+                name: stadium.clone(),
+                ..Stadium::default()
+            },
+        };
+        Ok(Self {
+            id: TeamId::from_json(field(j, "id")?)?,
+            name: String::from_json(field(j, "name")?)?,
+            short_name: String::from_json(field(j, "short_name")?)?,
+            code: String::from_json(field(j, "code")?)?,
+            country: String::from_json(field(j, "country")?)?,
+            city: String::from_json(field(j, "city")?)?,
+            stadium,
+            venue,
+            colors: TeamColors::from_json(field(j, "colors")?)?,
+            tactics: Tactics::from_json(field(j, "tactics")?)?,
+            squad: Vec::<PlayerId>::from_json(field(j, "squad")?)?,
+            budget: u32::from_json(field(j, "budget")?)?,
+            reputation: u8::from_json(field(j, "reputation")?)?,
+        })
+    }
+}
 
 impl Team {
     pub fn empty(id: TeamId) -> Self {
@@ -613,12 +651,21 @@ impl Team {
             country: "Sin país".into(),
             city: String::new(),
             stadium: String::new(),
+            venue: Stadium::default(),
             colors: TeamColors::default(),
             tactics: Tactics::default(),
             squad: Vec::new(),
             budget: 10_000,
             reputation: 50,
         }
+    }
+
+    /// Cambia el nombre del estadio en los dos campos que lo guardan: el string
+    /// histórico (`stadium`) y el modelo completo (`venue`).
+    pub fn set_stadium_name(&mut self, name: impl Into<String>) {
+        let name = name.into();
+        self.stadium = name.clone();
+        self.venue.name = name;
     }
 }
 
@@ -1004,6 +1051,38 @@ mod tests {
         let json = team.to_json();
         let back = Team::from_json(&json).unwrap();
         assert_eq!(team, back);
+    }
+
+    #[test]
+    fn team_roundtrip_keeps_the_stadium_model() {
+        let mut team = Team::empty(TeamId(9));
+        team.set_stadium_name("La Caldera");
+        team.venue.capacity = 55_000;
+        team.venue.roof = crate::stadium::Roof::Full;
+        team.venue.facilities = 8;
+        let back = Team::from_json(&team.to_json()).unwrap();
+        assert_eq!(team, back);
+        assert_eq!(back.venue.name, "La Caldera");
+    }
+
+    #[test]
+    fn old_team_json_without_venue_still_loads() {
+        let mut team = Team::empty(TeamId(3));
+        team.set_stadium_name("Viejo Estadio");
+        let mut json = team.to_json();
+        if let crate::jsonable::Json::Obj(fields) = &mut json {
+            fields.retain(|(key, _)| key != "venue");
+        }
+        let back = Team::from_json(&json).unwrap();
+        assert_eq!(back.stadium, "Viejo Estadio");
+        assert_eq!(back.venue.name, "Viejo Estadio");
+        assert_eq!(
+            back.venue,
+            Stadium {
+                name: "Viejo Estadio".into(),
+                ..Stadium::default()
+            }
+        );
     }
 
     #[test]

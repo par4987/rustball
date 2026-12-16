@@ -33,6 +33,7 @@
 use rb_core::rng::Rng;
 
 use crate::model::*;
+use crate::stadium::sample_stadium;
 use crate::world::World;
 
 /// Datos mínimos para crear un club. El lifetime permite reusar el mismo
@@ -229,6 +230,7 @@ pub fn build_sample_world() -> World {
             team.country = club.country.into();
             team.city = club.city.into();
             team.stadium = club.stadium.into();
+            team.venue = sample_stadium(club.stadium, club.strength);
             team.colors = TeamColors {
                 primary: club.primary.into(),
                 secondary: club.secondary.into(),
@@ -448,6 +450,7 @@ pub(crate) fn spawn_team(
         team.country = club.country.into();
         team.city = club.city.into();
         team.stadium = club.stadium.into();
+        team.venue = sample_stadium(club.stadium, club.strength);
         team.colors = TeamColors {
             primary: club.primary.into(),
             secondary: club.secondary.into(),
@@ -614,6 +617,7 @@ mod tests {
 
     use super::*;
     use crate::international::national_teams;
+    use crate::stadium::{MAX_CAPACITY, MIN_CAPACITY};
 
     #[test]
     fn deterministic_sample() {
@@ -726,6 +730,36 @@ mod tests {
     fn sample_world_is_valid() {
         let world = build_sample_world();
         assert!(world.validate().is_empty(), "{:?}", world.validate());
+    }
+
+    #[test]
+    fn sample_world_has_varied_stadiums() {
+        let world = build_sample_world();
+        let capacities: BTreeSet<u32> = world
+            .teams
+            .values()
+            .map(|team| team.venue.capacity)
+            .collect();
+        assert!(
+            capacities.len() >= 15,
+            "capacidades distintas: {}",
+            capacities.len()
+        );
+        assert!(
+            capacities.iter().min().copied().unwrap() < capacities.iter().max().copied().unwrap()
+        );
+        for team in world.teams.values() {
+            assert!(!team.venue.name.is_empty(), "{} sin nombre de estadio", team.name);
+            assert_eq!(team.venue.name, team.stadium);
+            assert!(
+                (MIN_CAPACITY..=MAX_CAPACITY).contains(&team.venue.capacity),
+                "{}: capacidad {}",
+                team.name,
+                team.venue.capacity
+            );
+            let crowd = team.venue.crowd_factor();
+            assert!((0.0..=1.0).contains(&crowd), "{}: factor {crowd}", team.name);
+        }
     }
 
     #[test]

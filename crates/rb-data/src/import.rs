@@ -113,7 +113,7 @@ pub fn import_squad(world: &mut World, seed: &SquadSeed) -> Result<TeamId, Strin
             .collect::<String>()
             .to_uppercase();
         team.country = "Argentina".into();
-        team.stadium = format!("Estadio {}", seed.team);
+        team.set_stadium_name(format!("Estadio {}", seed.team));
         team.colors = kit_colors(&seed.team);
     }
     Ok(team_id)

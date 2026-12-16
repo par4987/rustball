@@ -12,6 +12,17 @@ pub fn field<'a>(j: &'a Json, key: &str) -> Result<&'a Json, String> {
         .ok_or_else(|| format!("campo faltante: '{key}' en objeto JSON"))
 }
 
+/// Lee un campo opcional: si falta en el JSON devuelve `fallback`.
+///
+/// Es la base de la compatibilidad hacia atrás de los guardados: los campos
+/// nuevos se agregan al modelo sin romper los archivos viejos.
+pub fn field_or<T: Jsonable>(j: &Json, key: &str, fallback: T) -> Result<T, String> {
+    match j.get(key) {
+        Some(value) => T::from_json(value),
+        None => Ok(fallback),
+    }
+}
+
 pub fn as_object(j: &Json) -> Result<&[(String, Json)], String> {
     j.as_obj().ok_or_else(|| "se esperaba un objeto JSON".to_string())
 }

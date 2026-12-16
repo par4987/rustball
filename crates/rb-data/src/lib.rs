@@ -13,11 +13,13 @@ pub mod modern;
 pub mod presets;
 pub mod pyramid;
 pub mod sample;
+pub mod stadium;
 pub mod world;
 
 pub use import::*;
 pub use model::*;
 pub use formation::*;
+pub use stadium::*;
 pub use world::*;
 
 // Reexport para que las macros de JSON funcionen en crates consumidores.
