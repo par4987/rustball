@@ -1440,6 +1440,61 @@ mod tests {
         draw_stars(&mut four, 4, 4, 10, 5, 4, color, Color::BLACK);
         assert!(painted_count(&four) > painted_count(&two));
     }
+
+    #[test]
+    fn shortcut_badge_fits_its_text_and_paints() {
+        let theme = Theme::default();
+        let mut fb = Framebuffer::new(160, 40);
+        let w = draw_shortcut_badge(&mut fb, &theme, 6, 6, "1", theme.accent);
+        assert!(w >= text::text_width("1", 1) + 12);
+        assert!(painted_count(&fb) > 0);
+        let bounds = painted_bounds(&fb).unwrap();
+        assert!(bounds.0 >= 6 && bounds.1 >= 6 && bounds.2 < 6 + w && bounds.3 < 40);
+        // Una tecla más larga agranda la píldora.
+        let mut wide = Framebuffer::new(160, 40);
+        let wide_w = draw_shortcut_badge(&mut wide, &theme, 6, 6, "ENTER", theme.accent);
+        assert!(wide_w > w);
+        // En un framebuffer mínimo no rompe.
+        let mut tiny = Framebuffer::new(4, 4);
+        draw_shortcut_badge(&mut tiny, &theme, -2, -2, "1", theme.accent);
+    }
+
+    #[test]
+    fn status_row_draws_label_value_and_clips() {
+        let theme = Theme::default();
+        let mut fb = Framebuffer::new(220, 20);
+        draw_status_row(
+            &mut fb,
+            &theme,
+            8,
+            4,
+            200,
+            "Equipo",
+            "Rustball FC · Primera",
+            Color::rgb(0, 220, 255),
+        );
+        assert!(painted_count(&fb) > 40);
+        let bounds = painted_bounds(&fb).unwrap();
+        assert!(bounds.0 >= 8 && bounds.2 < 208, "se sale del ancho: {bounds:?}");
+        // Un valor larguísimo se recorta y no se sale de la fila.
+        let mut clipped = Framebuffer::new(220, 20);
+        draw_status_row(
+            &mut clipped,
+            &theme,
+            8,
+            4,
+            120,
+            "Última partida",
+            "Un texto larguísimo que no entra ni de casualidad",
+            Color::WHITE,
+        );
+        let bounds = painted_bounds(&clipped).unwrap();
+        assert!(bounds.2 < 8 + 120, "el valor recortado se sale: {bounds:?}");
+        // Ancho insuficiente: no dibuja.
+        let mut none = Framebuffer::new(20, 20);
+        draw_status_row(&mut none, &theme, 0, 0, 4, "A", "B", Color::WHITE);
+        assert_eq!(painted_bounds(&none), None);
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1811,4 +1866,71 @@ pub fn draw_mode_emblem(
     let ox = cx + (angle.cos() * radius as f32 * 1.22) as i32;
     let oy = cy + (angle.sin() * radius as f32 * 1.22) as i32;
     fb.fill_circle(ox, oy, 2, Color::WHITE);
+}
+
+// ---------------------------------------------------------------------------
+// Piezas del menú principal
+// ---------------------------------------------------------------------------
+
+/// Insignia de atajo (número o tecla) con forma de píldora; devuelve su ancho.
+pub fn draw_shortcut_badge(
+    fb: &mut Framebuffer,
+    theme: &Theme,
+    x: i32,
+    y: i32,
+    key: &str,
+    accent: Color,
+) -> i32 {
+    let size = (text::text_height(1) + 12).max(18);
+    let w = (text::text_width(key, 1) + 12).max(size);
+    blend_rounded_rect(fb, x, y, w, size, size / 2, accent, 0.60);
+    blend_rounded_rect(
+        fb,
+        x + 1,
+        y + 1,
+        w - 2,
+        size - 2,
+        (size - 2) / 2,
+        theme.panel,
+        0.90,
+    );
+    text::draw_text(
+        fb,
+        x + (w - text::text_width(key, 1)) / 2,
+        y + (size - text::text_height(1)) / 2,
+        key,
+        theme.text,
+        1,
+    );
+    w
+}
+
+/// Fila de estado del menú: punto de color, etiqueta tenue y valor a la
+/// derecha (recortado si no entra).
+pub fn draw_status_row(
+    fb: &mut Framebuffer,
+    theme: &Theme,
+    x: i32,
+    y: i32,
+    w: i32,
+    label: &str,
+    value: &str,
+    tone: Color,
+) {
+    if w < 24 {
+        return;
+    }
+    let label = label.to_uppercase();
+    fb.fill_circle(x + 2, y + 4, 2, tone);
+    text::draw_text(fb, x + 9, y, &label, theme.dim, 1);
+    let used = 9 + text::text_width(&label, 1) + 12;
+    let value = text::truncate(value, (w - used).max(8), 1);
+    text::draw_text(
+        fb,
+        x + w - text::text_width(&value, 1),
+        y,
+        &value,
+        tone,
+        1,
+    );
 }

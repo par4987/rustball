@@ -19,6 +19,7 @@ pub mod hub;
 pub mod kits;
 pub mod legend;
 pub mod lineup;
+pub mod main_menu;
 pub mod match_mode;
 pub mod multiplayer;
 pub mod picker;
@@ -83,6 +84,10 @@ pub use legend::{
     LegendSetup, LegendStats, LegendSummary, NationalCallup, NationalCareer, TransferOffer,
     LEGEND_FIELDS, LEGEND_FORCED_RETIRE_AGE, LEGEND_MARKET_LIMIT, LEGEND_RETIRE_AGE,
     LEGEND_SAVE_SUBDIR,
+};
+pub use main_menu::{
+    featured_team, footer_groups, shortcut_label, status_lines, world_headline, ControlProfile,
+    Device, HintGroup, MainMenuLayout, ScreenInfo, StatusLine, StatusTone,
 };
 pub use lineup::{
     formation_of, player_by_number, squad_players, Lineup, LineupBook, LINEUP_FILE,

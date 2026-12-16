@@ -40,6 +40,10 @@ use rb_ui::{
     PlanMenu, PlanOutcome, PlanRow, PlanSource, PromptTarget, RoleField, Screen, TeamField,
 };
 use rb_ui::hub::{CardKind, MenuCard};
+use rb_ui::main_menu::{
+    ControlProfile as MenuControlProfile, Device, HintGroup, MainMenuLayout, ScreenInfo,
+    StatusTone,
+};
 
 use crate::formation_screen::FormationScreen;
 
@@ -79,6 +83,8 @@ const EDGE_AA: f32 = 0.6;
 struct LaunchOptions {
     /// Bloquea el control a un solo jugador (estilo "Ser leyenda").
     player_lock: bool,
+    /// Modo y resolución de pantalla para el panel de estado del menú.
+    screen: ScreenInfo,
 }
 
 /// Abre la ventana y corre el juego hasta que el usuario salga.
@@ -263,6 +269,11 @@ pub fn run(world: World, max_frames: Option<u32>) -> io::Result<()> {
                                     }
                                 }
                                 audio.play(Sound::UiMove);
+                            } else if index == MENU_OPEN_DISPLAY {
+                                // El chip de pantalla del menú principal abre el
+                                // mismo overlay que F10.
+                                display_overlay = Some(DisplayOverlay::open(&display, &window));
+                                audio.play(Sound::UiSelect);
                             } else {
                                 state.set_cursor(index);
                                 audio.play(Sound::UiSelect);
@@ -282,6 +293,13 @@ pub fn run(world: World, max_frames: Option<u32>) -> io::Result<()> {
                     }
                 }
                 InputEvent::KeyDown(key) => {
+                    let before = state.cursor;
+                    if navigate_main_menu(&mut state, &fb, key) {
+                        if state.cursor != before {
+                            audio.play(Sound::UiMove);
+                        }
+                        continue;
+                    }
                     let cursor_before = state.cursor;
                     handle_key(
                         &mut state,
@@ -322,6 +340,10 @@ pub fn run(world: World, max_frames: Option<u32>) -> io::Result<()> {
                 Some(Key::Up)
             } else if buttons.dpad_down && !previous.dpad_down {
                 Some(Key::Down)
+            } else if buttons.dpad_left && !previous.dpad_left {
+                Some(Key::Left)
+            } else if buttons.dpad_right && !previous.dpad_right {
+                Some(Key::Right)
             } else {
                 None
             };
@@ -336,23 +358,30 @@ pub fn run(world: World, max_frames: Option<u32>) -> io::Result<()> {
                         _ => {}
                     }
                 } else {
-                    let cursor_before = state.cursor;
-                    handle_key(
-                        &mut state,
-                        key,
-                        false,
-                        &mut prompt_buffer,
-                        &mut window,
-                        &mut fb,
-                        &theme,
-                        &mut audio,
-                        &mut launch,
-                    )?;
-                    if state.cursor != cursor_before {
-                        audio.play(Sound::UiMove);
-                    }
-                    if music_enabled {
-                        audio.start_menu_music();
+                    let before = state.cursor;
+                    if navigate_main_menu(&mut state, &fb, key) {
+                        if state.cursor != before {
+                            audio.play(Sound::UiMove);
+                        }
+                    } else {
+                        let cursor_before = state.cursor;
+                        handle_key(
+                            &mut state,
+                            key,
+                            false,
+                            &mut prompt_buffer,
+                            &mut window,
+                            &mut fb,
+                            &theme,
+                            &mut audio,
+                            &mut launch,
+                        )?;
+                        if state.cursor != cursor_before {
+                            audio.play(Sound::UiMove);
+                        }
+                        if music_enabled {
+                            audio.start_menu_music();
+                        }
                     }
                 }
             }
@@ -402,6 +431,7 @@ pub fn run(world: World, max_frames: Option<u32>) -> io::Result<()> {
         // Reloj de animación y transición entre pantallas: la entrada se
         // reinicia cada vez que cambia la pantalla.
         let now = started.elapsed().as_secs_f32();
+        launch.screen = ScreenInfo::new(display.fullscreen, display.width, display.height);
         let _ = transition.update(state.screen, now);
         let motion = rb_render::Motion::entering(now, transition.progress(now, 0.28));
         menu_hits = render_screen(&mut fb, &state, &theme, &prompt_buffer, launch, motion);
@@ -426,6 +456,33 @@ pub fn run(world: World, max_frames: Option<u32>) -> io::Result<()> {
 // ---------------------------------------------------------------------------
 // Entrada de la UI
 // ---------------------------------------------------------------------------
+
+/// Eje de navegación del menú principal según la tecla.
+fn main_menu_axis(key: Key) -> Option<(isize, isize)> {
+    match key {
+        Key::Up | Key::W => Some((0, -1)),
+        Key::Down | Key::S => Some((0, 1)),
+        Key::Left | Key::A => Some((-1, 0)),
+        Key::Right | Key::D => Some((1, 0)),
+        _ => None,
+    }
+}
+
+/// En el menú principal la grilla tiene dos columnas: las flechas se mueven en
+/// dos ejes en vez de recorrer la lista lineal. Devuelve `true` si consumió la
+/// tecla (aunque el cursor no se haya movido).
+fn navigate_main_menu(state: &mut AppState, fb: &Framebuffer, key: Key) -> bool {
+    if state.screen != Screen::MainMenu || state.pending_prompt.is_some() {
+        return false;
+    }
+    let Some((dx, dy)) = main_menu_axis(key) else {
+        return false;
+    };
+    let cards = rb_ui::cards_from_menu(&state.menu_items());
+    let layout = MainMenuLayout::for_size(fb.width() as i32, fb.height() as i32, cards.len());
+    layout.step_cursor(state, dx, dy);
+    true
+}
 
 fn handle_key(
     state: &mut AppState,
@@ -835,16 +892,57 @@ pub fn snapshot(world: World, dir: &str) -> io::Result<()> {
     std::fs::create_dir_all(dir)?;
     let theme = menu_theme();
     let mut state = AppState::new(world.clone());
+    let menu_launch = LaunchOptions {
+        screen: ScreenInfo::new(true, 1280, 720),
+        ..LaunchOptions::default()
+    };
     let mut fb = Framebuffer::new(1280, 720);
     let _ = render_screen(
         &mut fb,
         &state,
         &theme,
         "",
-        LaunchOptions::default(),
+        menu_launch,
         rb_render::Motion::settled(),
     );
     write_bmp(&fb, &format!("{dir}/menu.bmp"))?;
+    // Foco en otra tarjeta: el héroe y la tarjeta cambian con la selección.
+    state.set_cursor(3);
+    let _ = render_screen(
+        &mut fb,
+        &state,
+        &theme,
+        "",
+        menu_launch,
+        rb_render::Motion::settled(),
+    );
+    write_bmp(&fb, &format!("{dir}/menu_focus.bmp"))?;
+    state.set_cursor(0);
+    // Modo ventana: el panel de estado muestra el modo y la resolución reales.
+    let windowed = LaunchOptions {
+        screen: ScreenInfo::new(false, 1280, 720),
+        ..LaunchOptions::default()
+    };
+    let _ = render_screen(
+        &mut fb,
+        &state,
+        &theme,
+        "",
+        windowed,
+        rb_render::Motion::settled(),
+    );
+    write_bmp(&fb, &format!("{dir}/menu_windowed.bmp"))?;
+    // Ventana angosta: una sola columna de tarjetas y pie en dos filas.
+    let mut compact = Framebuffer::new(800, 600);
+    let _ = render_screen(
+        &mut compact,
+        &state,
+        &theme,
+        "",
+        LaunchOptions::default(),
+        rb_render::Motion::settled(),
+    );
+    write_bmp(&compact, &format!("{dir}/menu_compact.bmp"))?;
     // Cuadro a mitad de la transición de entrada: evidencia de la animación
     // de aparición (las capturas normales usan el estado ya asentado).
     let mut transition_fb = Framebuffer::new(1280, 720);
@@ -853,7 +951,7 @@ pub fn snapshot(world: World, dir: &str) -> io::Result<()> {
         &state,
         &theme,
         "",
-        LaunchOptions::default(),
+        menu_launch,
         rb_render::Motion::entering(0.9, 0.55),
     );
     write_bmp(&transition_fb, &format!("{dir}/menu_transition.bmp"))?;
@@ -4035,6 +4133,9 @@ fn render_screen(
     motion: rb_render::Motion,
 ) -> Vec<MenuHit> {
     let view = state.view();
+    if state.screen == Screen::MainMenu {
+        return render_main_menu(fb, state, &view, theme, launch, motion);
+    }
     if state.screen == Screen::FriendlySetup {
         return render_friendly_setup(fb, state, &view, theme, prompt_buffer, launch, motion);
     }
@@ -4165,6 +4266,579 @@ fn render_generic_screen(
     }
     draw_hint_bar(fb, theme, &hints);
     menu_hits
+}
+
+// ---------------------------------------------------------------------------
+// Menú principal
+// ---------------------------------------------------------------------------
+
+/// Dibuja el menú principal: encabezado de marca, grilla de tarjetas grandes,
+/// panel de estado del mundo y pie de teclas por dispositivo.
+fn render_main_menu(
+    fb: &mut Framebuffer,
+    state: &AppState,
+    view: &rb_ui::ScreenView,
+    theme: &Theme,
+    launch: LaunchOptions,
+    motion: rb_render::Motion,
+) -> Vec<MenuHit> {
+    let width = fb.width() as i32;
+    let height = fb.height() as i32;
+    let cards = rb_ui::cards_from_menu(&state.menu_items());
+    let layout = MainMenuLayout::for_size(width, height, cards.len());
+    draw_menu_background_motion(fb, theme, motion);
+    let display_hit = draw_main_header(fb, theme, state, view, launch.screen, &layout, motion);
+    let mut hits = draw_main_cards(fb, theme, state, &cards, &layout, motion);
+    if let Some(hit) = display_hit {
+        hits.push(hit);
+    }
+    if let Some(status) = layout.status {
+        draw_main_status(
+            fb,
+            theme,
+            status,
+            state,
+            &cards,
+            state.cursor,
+            launch.screen,
+            motion,
+        );
+    }
+    let profile = MenuControlProfile::from_setup(&state.multiplayer);
+    draw_main_footer(
+        fb,
+        theme,
+        layout.footer,
+        &rb_ui::footer_groups(profile),
+        layout.footer_stacked(),
+    );
+    hits
+}
+
+/// Encabezado: marca, título, subtítulo, migas y chips de contexto a la
+/// derecha (versión, temporada, mundo y pantalla).
+fn draw_main_header(
+    fb: &mut Framebuffer,
+    theme: &Theme,
+    state: &AppState,
+    view: &rb_ui::ScreenView,
+    screen: ScreenInfo,
+    layout: &MainMenuLayout,
+    motion: rb_render::Motion,
+) -> Option<MenuHit> {
+    let width = layout.header.w;
+    let height = layout.header.h;
+    if width <= 0 || height <= 0 {
+        return None;
+    }
+    vmenu::draw_vertical_gradient(
+        fb,
+        0,
+        0,
+        width,
+        height,
+        Color::rgb(14, 26, 48),
+        Color::rgb(6, 11, 22),
+    );
+    fb.fill_rect(0, 0, width, 2, theme.accent);
+    fb.fill_rect(0, height - 2, width, 2, theme.panel_border);
+
+    let wide = width >= 720;
+    vmenu::draw_brand(fb, theme, if wide { 36 } else { 12 }, if wide { 20 } else { 8 });
+    if wide {
+        fb.fill_rect(232, 22, 1, 52, theme.panel_border);
+    }
+
+    // Chips de la derecha: versión, temporada, mundo y pantalla.
+    let mut right_w = 0;
+    let mut display_hit = None;
+    if wide {
+        let version = format!("v{}", env!("CARGO_PKG_VERSION"));
+        let display = screen.label().to_uppercase();
+        let headline = rb_ui::world_headline(state);
+        right_w = (text::text_width(&version, 1) + 16)
+            .max(text::text_width(&display, 1) + 16)
+            .max(text::text_width(&headline, 1));
+
+        vmenu::draw_chip(
+            fb,
+            width - 40 - text::text_width(&version, 1) - 16,
+            14,
+            &version,
+            theme.dim,
+            theme.panel.lerp(theme.panel_border, 0.35),
+        );
+        text::draw_text(
+            fb,
+            width - 40 - text::text_width(&headline, 1),
+            42,
+            &headline,
+            theme.dim,
+            1,
+        );
+        let chip_x = width - 40 - text::text_width(&display, 1) - 16;
+        let chip_w = vmenu::draw_chip(
+            fb,
+            chip_x,
+            56,
+            &display,
+            theme.text,
+            theme.panel.lerp(theme.accent, 0.22),
+        );
+        display_hit = Some(MenuHit {
+            index: MENU_OPEN_DISPLAY,
+            rect: (chip_x, 56, chip_w, 18),
+        });
+    }
+
+    // Título de la pantalla (la marca ya dice "Rustball").
+    let title = match view.title.split_once(" · ") {
+        Some((first, rest)) if first.eq_ignore_ascii_case("rustball") => rest,
+        _ => view.title.as_str(),
+    }
+    .to_uppercase();
+    let title_x = if wide { 252 } else { 12 };
+    let title_y = if wide { 16 } else { 34 };
+    let available = (width - 40 - right_w - 24 - title_x).max(60);
+    let title = text::truncate(&title, available, 2);
+    text::draw_text(fb, title_x, title_y, &title, theme.text, 2);
+    if wide {
+        let subtitle = text::truncate(state.screen.help(), available, 1);
+        text::draw_text(fb, title_x, 40, &subtitle, theme.dim, 1);
+        // Migas de pan: inicio › menú principal.
+        let mut cx = title_x;
+        let max_x = width - 40 - right_w - 24;
+        for (index, part) in ["INICIO", "MENÚ PRINCIPAL"].iter().enumerate() {
+            if cx > max_x - 40 {
+                break;
+            }
+            let label = text::truncate(part, max_x - cx - 8, 1);
+            let background = theme.panel.lerp(theme.panel_border, 0.45);
+            let used = vmenu::draw_chip(
+                fb,
+                cx,
+                56,
+                &label,
+                if index == 0 { theme.text } else { theme.dim },
+                background,
+            );
+            cx += used + 6;
+            if index == 0 {
+                vmenu::draw_arrow(fb, cx, 62, 6, vmenu::Arrow::Right, theme.dim);
+                cx += 12;
+            }
+        }
+    }
+
+    // Barra de acento que respira bajo el encabezado.
+    let glow = 0.35 + 0.65 * motion.pulse(1.4);
+    fb.blend_rect(
+        0,
+        height - 3,
+        ((width as f32) * glow) as i32,
+        1,
+        theme.accent,
+        0.55,
+    );
+    display_hit
+}
+
+/// Grilla de tarjetas grandes con ícono, color, descripción y atajo. Devuelve
+/// las zonas clickeables de cada tarjeta.
+fn draw_main_cards(
+    fb: &mut Framebuffer,
+    theme: &Theme,
+    state: &AppState,
+    cards: &[MenuCard],
+    layout: &MainMenuLayout,
+    motion: rb_render::Motion,
+) -> Vec<MenuHit> {
+    let mut hits = Vec::new();
+    let mut position = 0;
+    for (index, card) in cards.iter().enumerate() {
+        let Some(rect) = layout.card(index) else {
+            continue;
+        };
+        if card.is_heading() {
+            continue;
+        }
+        let entry = motion.entry_at(index, 0.05);
+        let x = rect.x - ((1.0 - entry) * 14.0) as i32;
+        let y = rect.y + ((1.0 - entry) * 24.0) as i32;
+        let focused = card.index == state.cursor;
+        let accent = accent_for_card(card.kind, theme);
+        let focus = if focused {
+            0.72 + 0.28 * motion.pulse(2.2)
+        } else {
+            0.0
+        };
+        if focused {
+            vmenu::blend_rounded_rect(
+                fb,
+                x - 3,
+                y - 3,
+                rect.w + 6,
+                rect.h + 6,
+                11,
+                accent,
+                0.12,
+            );
+        }
+        vmenu::draw_menu_card(
+            fb,
+            theme,
+            x,
+            y,
+            rect.w,
+            rect.h,
+            vmenu::CardStyle::new(accent).focused(focus),
+        );
+        if focused {
+            draw_focus_corners(fb, (x, y, rect.w, rect.h), accent, 10);
+        }
+        // Placa del ícono.
+        let compact = rect.h < 56;
+        let icon = if compact {
+            (rect.h - 12).clamp(12, 26)
+        } else {
+            (rect.h - 40).clamp(24, 52)
+        };
+        let plaque = icon + if compact { 8 } else { 16 };
+        let plaque_x = x + 14;
+        let plaque_y = y + (rect.h - plaque) / 2;
+        vmenu::blend_rounded_rect(
+            fb,
+            plaque_x,
+            plaque_y,
+            plaque,
+            plaque,
+            7,
+            accent,
+            if focused { 0.32 } else { 0.14 },
+        );
+        vmenu::draw_icon(
+            fb,
+            plaque_x + (plaque - icon) / 2,
+            plaque_y + (plaque - icon) / 2,
+            icon,
+            icon_for_card(card.kind),
+            if focused { Color::WHITE } else { accent },
+        );
+        let text_x = plaque_x + plaque + 14;
+        let right = if compact { 14 } else { 88 };
+        let text_w = (x + rect.w - text_x - right).max(24);
+        let label_color = if focused {
+            theme.text
+        } else {
+            theme.text.lerp(theme.dim, 0.30)
+        };
+        if compact {
+            let label = text::truncate(&card.label, text_w, 1);
+            text::draw_text(
+                fb,
+                text_x,
+                y + (rect.h - text::text_height(1)) / 2,
+                &label,
+                label_color,
+                1,
+            );
+        } else {
+            let label = text::truncate(&card.label, text_w, 2);
+            text::draw_text(fb, text_x, y + rect.h / 2 - 18, &label, label_color, 2);
+            if rect.h >= 56 {
+                let hint = text::truncate(&card.hint, text_w, 1);
+                text::draw_text(fb, text_x, y + rect.h / 2 + 4, &hint, theme.dim, 1);
+            }
+            if let Some(shortcut) = rb_ui::shortcut_label(position) {
+                vmenu::draw_shortcut_badge(fb, theme, x + rect.w - 34, y + 10, &shortcut, accent);
+            }
+            if focused {
+                vmenu::draw_arrow(
+                    fb,
+                    x + rect.w - 26,
+                    y + rect.h - 24,
+                    10,
+                    vmenu::Arrow::Right,
+                    GOLD,
+                );
+            }
+        }
+        hits.push(MenuHit {
+            index: card.index,
+            rect: (x, y, rect.w, rect.h),
+        });
+        position += 1;
+    }
+    hits
+}
+
+/// Esquinas en L del foco: refuerzan la tarjeta activa sin recargar el cuadro.
+fn draw_focus_corners(
+    fb: &mut Framebuffer,
+    rect: (i32, i32, i32, i32),
+    color: Color,
+    len: i32,
+) {
+    // Se dibujan por dentro del borde redondeado para no quedar flotando.
+    let (x, y, w, h) = (rect.0 + 3, rect.1 + 3, rect.2 - 6, rect.3 - 6);
+    let len = len.min(w / 3).min(h / 3).max(2);
+    if w < 8 || h < 8 {
+        return;
+    }
+    // Superior izquierda y derecha.
+    fb.fill_rect(x, y, len, 2, color);
+    fb.fill_rect(x, y, 2, len, color);
+    fb.fill_rect(x + w - len, y, len, 2, color);
+    fb.fill_rect(x + w - 2, y, 2, len, color);
+    // Inferior izquierda y derecha.
+    fb.fill_rect(x, y + h - 2, len, 2, color);
+    fb.fill_rect(x, y + h - len, 2, len, color);
+    fb.fill_rect(x + w - len, y + h - 2, len, 2, color);
+    fb.fill_rect(x + w - 2, y + h - len, 2, len, color);
+}
+
+/// Panel de estado: foco actual como emblema, club activo y datos del mundo.
+#[allow(clippy::too_many_arguments)]
+fn draw_main_status(
+    fb: &mut Framebuffer,
+    theme: &Theme,
+    rect: rb_ui::hub::Rect,
+    state: &AppState,
+    cards: &[MenuCard],
+    cursor: usize,
+    screen: ScreenInfo,
+    motion: rb_render::Motion,
+) {
+    let (x, y, w, h) = (rect.x, rect.y, rect.w, rect.h);
+    if w < 120 || h < 220 {
+        return;
+    }
+    let x = x + ((1.0 - motion.entry()) * 24.0) as i32;
+    vmenu::draw_glass_panel(
+        fb,
+        x,
+        y,
+        w,
+        h,
+        12,
+        theme.panel,
+        theme.panel_border,
+        0.45 + 0.25 * motion.pulse(1.6),
+    );
+    vmenu::draw_section_title(fb, theme, x + 16, y + 14, "ESTADO DEL MUNDO", theme.accent);
+
+    let focused = cards
+        .get(cursor)
+        .filter(|card| !card.is_heading())
+        .or_else(|| cards.iter().find(|card| !card.is_heading()));
+    let kind = focused.map(|card| card.kind).unwrap_or(CardKind::Generic);
+    let accent = accent_for_card(kind, theme);
+    let cx = x + w / 2;
+    let emblem_r = (w / 10).clamp(26, 42);
+    let cy = y + 60 + emblem_r;
+    vmenu::draw_mode_emblem(fb, cx, cy, emblem_r, icon_for_card(kind), accent, motion);
+    let title = focused
+        .map(|card| card.label.to_uppercase())
+        .unwrap_or_default();
+    let title = text::truncate(&title, w - 40, 2);
+    text::draw_text_centered(fb, cx, cy + emblem_r + 12, &title, theme.text, 2);
+    if let Some(card) = focused {
+        let hint = text::truncate(&card.hint, w - 40, 1);
+        text::draw_text_centered(fb, cx, cy + emblem_r + 32, &hint, theme.dim, 1);
+    }
+    let divider_y = cy + emblem_r + 46;
+    vmenu::draw_divider(
+        fb,
+        x + 16,
+        divider_y,
+        w - 32,
+        theme.panel_border,
+        accent,
+    );
+
+    // Club activo con escudo.
+    let mut row_y = divider_y + 12;
+    if let Some(team_id) = rb_ui::featured_team(state) {
+        if let Some(team) = state.world.team(team_id) {
+            let primary = Color::from_hex(&team.colors.primary).unwrap_or(accent);
+            let secondary = Color::from_hex(&team.colors.secondary).unwrap_or(Color::WHITE);
+            vmenu::draw_team_badge(fb, x + 16, row_y, 46, &team.name, primary, secondary, None);
+            let info_x = x + 74;
+            let info_w = (x + w - info_x - 16).max(24);
+            text::draw_text(
+                fb,
+                info_x,
+                row_y + 2,
+                &text::truncate(&team.name, info_w, 2),
+                theme.text,
+                2,
+            );
+            let league = rb_ui::picker::team_league(&state.world, team_id);
+            let sub = if league.is_empty() {
+                team.code.clone()
+            } else {
+                league
+            };
+            text::draw_text(
+                fb,
+                info_x,
+                row_y + 22,
+                &text::truncate(&sub, info_w, 1),
+                theme.dim,
+                1,
+            );
+            row_y += 58;
+        }
+    }
+
+    // Filas de estado (EQUIPO ya se muestra arriba con el escudo).
+    let lines = rb_ui::status_lines(state, screen);
+    let rows = lines.len().saturating_sub(1) as i32;
+    let dock_y = y + h - 56;
+    let row_step = if rows > 0 {
+        ((dock_y - 24 - row_y) / rows).clamp(24, 40)
+    } else {
+        24
+    };
+    for line in lines.iter().skip(1) {
+        vmenu::draw_status_row(
+            fb,
+            theme,
+            x + 16,
+            row_y,
+            w - 32,
+            line.label,
+            &line.value,
+            status_tone_color(line.tone, theme),
+        );
+        row_y += row_step;
+    }
+
+    // Muelle de íconos y medidor de foco al pie del panel.
+    if dock_y > row_y {
+        text::draw_text(
+            fb,
+            x + 16,
+            dock_y - 14,
+            &format!("{:02} / {:02}", cursor + 1, cards.len()),
+            theme.dim,
+            1,
+        );
+        vmenu::draw_meter(
+            fb,
+            x + 72,
+            dock_y - 8,
+            w - 88,
+            4,
+            (cursor as f32 + 1.0) / cards.len().max(1) as f32,
+            GOLD,
+            theme.panel_border,
+        );
+        draw_menu_dock(fb, theme, x + 16, dock_y, w - 32, cards, cursor, accent);
+    }
+}
+
+/// Color del valor de una fila de estado según su tono.
+fn status_tone_color(tone: StatusTone, theme: &Theme) -> Color {
+    match tone {
+        StatusTone::Normal => theme.text,
+        StatusTone::Accent => theme.accent,
+        StatusTone::Good => MINT,
+        StatusTone::Muted => theme.dim,
+    }
+}
+
+/// Pie de teclas: agrupado por dispositivo. En ventanas angostas cada grupo va
+/// en su propia fila.
+fn draw_main_footer(
+    fb: &mut Framebuffer,
+    theme: &Theme,
+    rect: rb_ui::hub::Rect,
+    groups: &[HintGroup],
+    stacked: bool,
+) {
+    if rect.w <= 0 || rect.h <= 0 {
+        return;
+    }
+    vmenu::draw_vertical_gradient(
+        fb,
+        rect.x,
+        rect.y,
+        rect.w,
+        rect.h,
+        Color::rgb(8, 15, 28),
+        Color::rgb(3, 6, 12),
+    );
+    fb.fill_rect(rect.x, rect.y, rect.w, 1, theme.panel_border);
+    let margin = (rect.w / 32).clamp(12, 40);
+    if stacked {
+        let mut y = rect.y + 8;
+        for group in groups {
+            draw_hint_group(fb, theme, margin, y, rect.w - margin * 2, group);
+            y += 24;
+        }
+    } else {
+        let keyboard = groups
+            .iter()
+            .find(|group| group.device == Device::Keyboard);
+        let pad = groups.iter().find(|group| group.device == Device::Pad);
+        let pad_w = pad.map(hint_group_width).unwrap_or(0);
+        if let Some(group) = keyboard {
+            let keyboard_max = (rect.w - margin * 2 - pad_w - 24).max(120);
+            draw_hint_group(fb, theme, margin, rect.y + 14, keyboard_max, group);
+        }
+        if let Some(group) = pad {
+            let wanted = hint_group_width(group);
+            let x = (rect.w - margin - wanted).max(margin);
+            draw_hint_group(fb, theme, x, rect.y + 14, rect.w - margin - x, group);
+        }
+    }
+}
+
+/// Ancho que necesita un grupo del pie ya dibujado.
+fn hint_group_width(group: &HintGroup) -> i32 {
+    let mut width = text::text_width(group.device.label(), 1) + 16 + 10;
+    for (key, label) in &group.hints {
+        width += text::text_width(key, 1) + 12 + 6 + text::text_width(label, 1) + 20;
+    }
+    width
+}
+
+/// Dibuja un grupo de teclas y devuelve el ancho usado, recortando lo que no
+/// entra en `max_w`.
+fn draw_hint_group(
+    fb: &mut Framebuffer,
+    theme: &Theme,
+    x: i32,
+    y: i32,
+    max_w: i32,
+    group: &HintGroup,
+) -> i32 {
+    let accent = if group.device == Device::Pad {
+        GOLD
+    } else {
+        theme.accent
+    };
+    let mut cx = x;
+    cx += vmenu::draw_chip(
+        fb,
+        cx,
+        y,
+        group.device.label(),
+        theme.text,
+        theme.panel.lerp(accent, 0.25),
+    ) + 10;
+    for (key, label) in &group.hints {
+        let item_w =
+            text::text_width(key, 1) + 12 + 6 + text::text_width(label, 1) + 20;
+        if cx + item_w > x + max_w {
+            break;
+        }
+        cx += vmenu::draw_keycap(fb, theme, cx, y, key) + 6;
+        text::draw_text(fb, cx, y + 6, label, theme.dim, 1);
+        cx += text::text_width(label, 1) + 20;
+    }
+    cx - x
 }
 
 /// Equipo que conviene mostrar en el héroe según la pantalla actual.
@@ -5106,6 +5780,8 @@ struct MenuHit {
 /// menú, mueven el cursor. Se usan porque la capa de ventana no expone la rueda.
 const MENU_SCROLL_UP: usize = usize::MAX - 1;
 const MENU_SCROLL_DOWN: usize = usize::MAX - 2;
+/// Chip de pantalla del menú principal: abre el overlay de F10 con el clic.
+const MENU_OPEN_DISPLAY: usize = usize::MAX - 3;
 
 /// Índice del ítem de menú bajo el puntero.
 fn menu_hit_test(hits: &[MenuHit], x: i32, y: i32) -> Option<usize> {
@@ -16885,6 +17561,169 @@ mod tests {
         assert_eq!(menu_hit_test(&hits, 50, 45), Some(7));
         assert_eq!(menu_hit_test(&hits, 5, 15), None);
         assert_eq!(menu_hit_test(&hits, 50, 100), None);
+    }
+
+    #[test]
+    fn main_menu_renders_cards_status_and_clickable_hits() {
+        let state = AppState::sample();
+        let theme = menu_theme();
+        let view = state.view();
+        let launch = LaunchOptions {
+            screen: ScreenInfo::new(true, 1920, 1080),
+            ..LaunchOptions::default()
+        };
+        let mut fb = Framebuffer::new(1280, 720);
+        let hits = render_main_menu(
+            &mut fb,
+            &state,
+            &view,
+            &theme,
+            launch,
+            rb_render::Motion::settled(),
+        );
+        // Cada ítem del menú principal tiene su tarjeta clickeable, en orden.
+        let items = state.menu_items();
+        let item_hits: Vec<&MenuHit> = hits
+            .iter()
+            .filter(|hit| hit.index < items.len())
+            .collect();
+        assert_eq!(item_hits.len(), items.len());
+        assert_eq!(
+            item_hits.iter().map(|hit| hit.index).collect::<Vec<_>>(),
+            (0..items.len()).collect::<Vec<_>>()
+        );
+        // El chip de pantalla del encabezado abre el overlay con el clic.
+        assert!(hits.iter().any(|hit| hit.index == MENU_OPEN_DISPLAY));
+        for hit in &hits {
+            let (x, y, w, h) = hit.rect;
+            assert!(w > 0 && h > 0, "hit vacío: {hit:?}");
+            assert_eq!(
+                menu_hit_test(&hits, x + w / 2, y + h / 2),
+                Some(hit.index),
+                "la tarjeta {} no responde al clic",
+                hit.index
+            );
+        }
+        // El cuadro dibuja de verdad (fondo de estadio + paneles + texto).
+        let first = fb.pixels()[0];
+        assert!(fb.pixels().iter().any(|pixel| *pixel != first));
+    }
+
+    #[test]
+    fn main_menu_focus_and_time_change_the_frame() {
+        let mut state = AppState::sample();
+        let theme = menu_theme();
+        let view = state.view();
+        let launch = LaunchOptions::default();
+        let mut first = Framebuffer::new(1280, 720);
+        render_main_menu(
+            &mut first,
+            &state,
+            &view,
+            &theme,
+            launch,
+            rb_render::Motion::settled(),
+        );
+        // Mover el foco cambia la tarjeta resaltada y el emblema del panel.
+        state.set_cursor(3);
+        let mut focused = Framebuffer::new(1280, 720);
+        render_main_menu(
+            &mut focused,
+            &state,
+            &view,
+            &theme,
+            launch,
+            rb_render::Motion::settled(),
+        );
+        assert_ne!(first.pixels(), focused.pixels(), "el foco no se nota");
+        // El reloj anima el fondo con la misma selección.
+        let mut later = Framebuffer::new(1280, 720);
+        render_main_menu(
+            &mut later,
+            &state,
+            &view,
+            &theme,
+            launch,
+            rb_render::Motion::at(2.6),
+        );
+        assert_ne!(focused.pixels(), later.pixels(), "el fondo no se anima");
+    }
+
+    #[test]
+    fn main_menu_renders_compact_without_losing_hits() {
+        let state = AppState::sample();
+        let theme = menu_theme();
+        let view = state.view();
+        let mut fb = Framebuffer::new(800, 600);
+        let hits = render_main_menu(
+            &mut fb,
+            &state,
+            &view,
+            &theme,
+            LaunchOptions::default(),
+            rb_render::Motion::settled(),
+        );
+        let item_hits = hits
+            .iter()
+            .filter(|hit| hit.index < state.menu_items().len())
+            .count();
+        assert_eq!(item_hits, state.menu_items().len());
+        for hit in &hits {
+            let (x, y, w, h) = hit.rect;
+            assert!(x >= 0 && y >= 0 && x + w <= 800 && y + h <= 600, "{hit:?}");
+        }
+        // La ventana mínima del juego (640x360) también dibuja sin romper.
+        let mut tiny = Framebuffer::new(640, 360);
+        let tiny_hits = render_main_menu(
+            &mut tiny,
+            &state,
+            &view,
+            &theme,
+            LaunchOptions::default(),
+            rb_render::Motion::settled(),
+        );
+        let tiny_items = tiny_hits
+            .iter()
+            .filter(|hit| hit.index < state.menu_items().len())
+            .count();
+        assert_eq!(tiny_items, state.menu_items().len());
+    }
+
+    #[test]
+    fn footer_groups_fit_the_hint_bar() {
+        for profile in [
+            MenuControlProfile::KeyboardMouse,
+            MenuControlProfile::Gamepad,
+            MenuControlProfile::Mixed,
+        ] {
+            for group in rb_ui::footer_groups(profile) {
+                assert!(
+                    hint_group_width(&group) <= 1280 - 80,
+                    "{:?} no entra en el pie",
+                    group.device
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn main_menu_arrows_move_in_two_axes() {
+        let mut state = AppState::sample();
+        let fb = Framebuffer::new(1280, 720);
+        assert!(navigate_main_menu(&mut state, &fb, Key::Right));
+        assert_eq!(state.cursor, 1);
+        assert!(navigate_main_menu(&mut state, &fb, Key::Down));
+        assert_eq!(state.cursor, 3, "abajo baja de fila, no avanza lineal");
+        assert!(navigate_main_menu(&mut state, &fb, Key::Left));
+        assert_eq!(state.cursor, 2);
+        assert!(navigate_main_menu(&mut state, &fb, Key::Up));
+        assert_eq!(state.cursor, 0);
+        // Otra pantalla: el helper no consume la tecla.
+        state.navigate(Screen::Settings);
+        assert!(!navigate_main_menu(&mut state, &fb, Key::Down));
+        assert_eq!(main_menu_axis(Key::W), Some((0, -1)));
+        assert_eq!(main_menu_axis(Key::A), Some((-1, 0)));
+        assert_eq!(main_menu_axis(Key::Enter), None);
     }
 
     #[test]
