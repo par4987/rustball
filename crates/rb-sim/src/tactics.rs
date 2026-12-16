@@ -586,6 +586,88 @@ pub fn header_rating(height_cm: u16, physical: u8, finishing: u8) -> f32 {
     height_cm as f32 * 0.45 + physical as f32 * 0.40 + finishing as f32 * 0.15
 }
 
+/// Alcance vertical (m) de un jugador en un duelo aéreo: estatura más el salto
+/// que le dan el físico (impulso) y la explosividad (arranque del salto).
+pub fn aerial_reach(height_cm: u16, physical: u8, acceleration: u8) -> f32 {
+    let height = height_cm as f32 / 100.0;
+    let jump = 0.30 + physical as f32 / 99.0 * 0.28 + acceleration as f32 / 99.0 * 0.12;
+    height * 0.94 + jump
+}
+
+/// Habilidad aérea (0..100) de un jugador: salto (estatura, físico y
+/// explosividad), fuerza y técnica de cabeceo (definición y control del balón).
+///
+/// Es el número que se compara en un duelo aéreo y el que decide la calidad del
+/// cabezazo: no alcanza con ser alto, hay que ganar el salto y dirigirlo.
+pub fn aerial_skill(
+    height_cm: u16,
+    physical: u8,
+    acceleration: u8,
+    finishing: u8,
+    ball_control: u8,
+) -> f32 {
+    let height = ((height_cm as f32 - 150.0) / 60.0).clamp(0.0, 1.0);
+    (height * 22.0
+        + physical as f32 * 0.30
+        + acceleration as f32 * 0.12
+        + finishing as f32 * 0.18
+        + ball_control as f32 * 0.18)
+        .clamp(0.0, 100.0)
+}
+
+/// Probabilidad de que el jugador con habilidad aérea `mine` gane el duelo
+/// contra uno con `rival` que está a `rival_distance` metros del punto de
+/// caída.
+///
+/// La habilidad decide entre iguales y la cercanía pesa: el que llega antes al
+/// balón tiene ventaja aunque sea un poco peor en el aire. Nunca es una
+/// certeza: en un duelo aéreo el que salta antes puede perder igual.
+pub fn aerial_duel_share(mine: f32, rival: f32, rival_distance: f32) -> f32 {
+    let skill = (mine.max(0.0) + 20.0) / (mine.max(0.0) + rival.max(0.0) + 40.0);
+    let proximity = (1.0 - rival_distance.clamp(0.0, 2.5) / 2.5).clamp(0.0, 1.0);
+    (skill * (1.0 - proximity * 0.30) + proximity * 0.10).clamp(0.08, 0.92)
+}
+
+/// Qué hace un jugador cuando le llega un balón aéreo.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AerialAction {
+    /// Cabezazo ofensivo: se ataca el arco.
+    AttackingHeader,
+    /// Cabezazo defensivo: se despeja lejos del arco propio.
+    DefensiveHeader,
+    /// Control orientado: el pecho amortigua y baja el balón al piso.
+    ChestControl,
+}
+
+/// Decide la acción aérea según dónde está la jugada, la presión rival, la
+/// altura del balón y la técnica del jugador.
+///
+/// Orden de prioridad (cascada de selector):
+/// 1. dentro del área propia se despeja, sin adornos;
+/// 2. un balón a media altura, con espacio y técnica suficiente se baja con el
+///    pecho (control orientado) en vez de cabecearlo sin destino;
+/// 3. en campo rival se cabecea al arco;
+/// 4. en el resto de la cancha se despeja.
+pub fn aerial_action(
+    attacking_half: bool,
+    own_box: bool,
+    rival_distance: f32,
+    height: f32,
+    skill: f32,
+) -> AerialAction {
+    if own_box {
+        return AerialAction::DefensiveHeader;
+    }
+    if height <= 1.7 && rival_distance >= 2.0 && skill >= 40.0 {
+        return AerialAction::ChestControl;
+    }
+    if attacking_half {
+        AerialAction::AttackingHeader
+    } else {
+        AerialAction::DefensiveHeader
+    }
+}
+
 fn parse_u8(text: &str) -> Option<u8> {
     text.trim().parse().ok()
 }
@@ -1108,5 +1190,75 @@ mod tests {
         assert!(header_rating(180, 90, 60) > base, "más físico gana");
         assert!(header_rating(180, 60, 90) > base, "mejor definición gana");
         assert!(header_rating(160, 20, 20) < base);
+    }
+
+    #[test]
+    fn a_taller_stronger_player_reaches_higher() {
+        let base = aerial_reach(180, 60, 60);
+        assert!(aerial_reach(195, 60, 60) > base, "más alto llega más arriba");
+        assert!(aerial_reach(180, 90, 60) > base, "más físico salta más");
+        assert!(aerial_reach(180, 60, 90) > base, "más explosivo salta más");
+        assert!(aerial_reach(160, 20, 20) < base);
+        // Un jugador de 1,80 m llega a unos 2,2 m con el salto incluido.
+        assert!((2.0..2.6).contains(&base), "alcance razonable: {base}");
+    }
+
+    #[test]
+    fn aerial_skill_rewards_jump_physical_and_technique() {
+        let base = aerial_skill(180, 60, 60, 60, 60);
+        assert!(aerial_skill(195, 60, 60, 60, 60) > base, "más alto gana");
+        assert!(aerial_skill(180, 90, 60, 60, 60) > base, "más físico gana");
+        assert!(aerial_skill(180, 60, 90, 60, 60) > base, "más explosivo gana");
+        assert!(aerial_skill(180, 60, 60, 90, 60) > base, "mejor cabeceo gana");
+        assert!(aerial_skill(180, 60, 60, 60, 90) > base, "más técnica gana");
+        assert!(aerial_skill(160, 20, 20, 20, 20) < base);
+    }
+
+    #[test]
+    fn the_better_and_closer_player_wins_more_aerial_duels() {
+        // Iguales: si el rival llega más cerca, mi chance baja.
+        let rival_close = aerial_duel_share(60.0, 60.0, 0.3);
+        let rival_far = aerial_duel_share(60.0, 60.0, 2.4);
+        assert!(rival_close < rival_far, "cerca {rival_close} vs lejos {rival_far}");
+        // Y desde el otro lado: estar cerca da ventaja.
+        assert!(aerial_duel_share(60.0, 60.0, 2.4) > 0.5 - 0.05);
+        // Mejor habilidad gana más.
+        assert!(aerial_duel_share(90.0, 40.0, 1.0) > aerial_duel_share(40.0, 90.0, 1.0));
+        // Nunca es una certeza.
+        assert!(aerial_duel_share(100.0, 0.0, 0.0) < 1.0);
+        assert!(aerial_duel_share(0.0, 100.0, 2.5) > 0.0);
+    }
+
+    #[test]
+    fn aerial_action_cascades_from_own_box_to_chest_to_header() {
+        // En el área propia, despeje.
+        assert_eq!(
+            aerial_action(false, true, 5.0, 1.4, 80.0),
+            AerialAction::DefensiveHeader
+        );
+        // Media altura, con espacio y técnica: se baja con el pecho.
+        assert_eq!(
+            aerial_action(true, false, 4.0, 1.4, 70.0),
+            AerialAction::ChestControl
+        );
+        // Con un rival encima no hay tiempo de bajar el balón: cabezazo.
+        assert_eq!(
+            aerial_action(true, false, 0.8, 1.4, 70.0),
+            AerialAction::AttackingHeader
+        );
+        // Poca técnica: no arriesga el control, cabecea.
+        assert_eq!(
+            aerial_action(true, false, 4.0, 1.4, 20.0),
+            AerialAction::AttackingHeader
+        );
+        // En campo propio sin área: despeje; en campo rival: al arco.
+        assert_eq!(
+            aerial_action(false, false, 4.0, 2.0, 70.0),
+            AerialAction::DefensiveHeader
+        );
+        assert_eq!(
+            aerial_action(true, false, 4.0, 2.0, 70.0),
+            AerialAction::AttackingHeader
+        );
     }
 }

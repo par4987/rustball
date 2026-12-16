@@ -102,6 +102,82 @@ pub fn keeper_choice(
     KeeperChoice::Claim
 }
 
+/// Con qué parte del cuerpo juega el arquero un balón que no puede tomar con
+/// las manos (cesión de un compañero o balón que acaba de soltar, Ley 12).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KeeperBodyControl {
+    /// Al piso: se controla con los pies.
+    Feet,
+    /// Media altura: se baja con el pecho.
+    Chest,
+    /// Alta y lenta: se cabecea hacia adelante.
+    Head,
+    /// A altura de manos y demasiado rápida para otra parte: las manos salen
+    /// por instinto y se comete la infracción.
+    Hands,
+    /// Pasa por encima: ni saltando llega.
+    Over,
+}
+
+/// Decide con qué parte del cuerpo controla el arquero un balón que no puede
+/// tomar con las manos.
+///
+/// `control` es su habilidad de control (0..99: manejo de arquero y control del
+/// balón): a mayor control tolera más velocidad con el pecho o la cabeza. La
+/// altura manda la parte del cuerpo y la velocidad decide si puede usarla o si
+/// las manos reaccionan solas. Un balón muy alto pasa por encima.
+pub fn keeper_body_control(height: f32, speed: f32, control: f32) -> KeeperBodyControl {
+    let control = control.clamp(0.0, 99.0);
+    if height <= 0.9 {
+        return KeeperBodyControl::Feet;
+    }
+    // Tope de velocidad para bajar el balón con el pecho: un balón lento se
+    // amortigua; uno fuerte rebota contra el cuerpo.
+    let chest_limit = 14.0 + control * 0.10;
+    if height <= 1.8 {
+        return if speed <= chest_limit {
+            KeeperBodyControl::Chest
+        } else {
+            KeeperBodyControl::Hands
+        };
+    }
+    // A la altura de la cabeza, el margen es menor: cabecear un balón rápido es
+    // riesgoso y el arquero levanta las manos.
+    let head_limit = 9.0 + control * 0.07;
+    if height <= 2.7 {
+        return if speed <= head_limit {
+            KeeperBodyControl::Head
+        } else {
+            KeeperBodyControl::Hands
+        };
+    }
+    KeeperBodyControl::Over
+}
+
+/// Probabilidad de que el primer toque quede controlado.
+///
+/// Pesa la técnica del jugador (`ball_control`), si el balón llega por el aire
+/// (más difícil de amortiguar), si viene con control cerrado o si el jugador va
+/// al encuentro del balón (más fácil), y la presión rival: con un rival encima
+/// el control se complica, con espacio se resuelve cómodo.
+pub fn first_touch_keep(
+    ball_control: u8,
+    airborne: bool,
+    close_control: bool,
+    meeting: bool,
+    rival_distance: f32,
+) -> f32 {
+    let control = ball_control as f32;
+    let base = (0.35 + control / 160.0).clamp(0.3, 0.9);
+    let pressure = 0.82 + (rival_distance / 9.0).clamp(0.0, 0.33);
+    (base
+        * if airborne { 0.75 } else { 1.0 }
+        * if close_control { 1.5 } else { 1.0 }
+        * if meeting { 1.15 } else { 1.0 }
+        * pressure)
+        .clamp(0.05, 0.95)
+}
+
 /// Cómo recibe un pase el jugador que va a controlarlo.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ReceptionChoice {
@@ -211,5 +287,46 @@ mod tests {
         assert_eq!(reception_choice(4.0, 2.0, true), ReceptionChoice::Lateral);
         let dir = reception_direction(ReceptionChoice::Forward, Vec2::X, -Vec2::Y, 1.0);
         assert!(dir.x > 0.9);
+    }
+
+    #[test]
+    fn a_keeper_uses_his_body_on_a_backpass_and_never_the_hands_for_free() {
+        // Raso: pies.
+        assert_eq!(keeper_body_control(0.2, 20.0, 70.0), KeeperBodyControl::Feet);
+        // Media altura y lento: pecho, no manos.
+        assert_eq!(keeper_body_control(1.3, 6.0, 70.0), KeeperBodyControl::Chest);
+        // Alta y lenta: cabezazo.
+        assert_eq!(keeper_body_control(2.0, 5.0, 70.0), KeeperBodyControl::Head);
+        // A altura de manos y rápido: las manos reaccionan (infracción).
+        assert_eq!(keeper_body_control(1.3, 28.0, 70.0), KeeperBodyControl::Hands);
+        assert_eq!(keeper_body_control(2.0, 24.0, 70.0), KeeperBodyControl::Hands);
+        // Muy alto: pasa por encima.
+        assert_eq!(keeper_body_control(2.8, 5.0, 70.0), KeeperBodyControl::Over);
+    }
+
+    #[test]
+    fn more_control_tolerates_faster_balls_with_the_chest() {
+        let speed = 20.0;
+        let clumsy = keeper_body_control(1.4, speed, 20.0);
+        let skilled = keeper_body_control(1.4, speed, 95.0);
+        assert_eq!(clumsy, KeeperBodyControl::Hands);
+        assert_eq!(skilled, KeeperBodyControl::Chest);
+    }
+
+    #[test]
+    fn the_first_touch_improves_with_technique_and_space() {
+        let base = first_touch_keep(60, false, false, false, 5.0);
+        assert!(first_touch_keep(90, false, false, false, 5.0) > base, "más técnica");
+        assert!(first_touch_keep(60, true, false, false, 5.0) < base, "por el aire");
+        assert!(first_touch_keep(60, false, true, false, 5.0) > base, "control cerrado");
+        assert!(first_touch_keep(60, false, false, true, 5.0) > base, "va al encuentro");
+        assert!(first_touch_keep(60, false, false, false, 0.5) < base, "rival encima");
+        assert!(
+            first_touch_keep(60, false, false, false, 12.0) > first_touch_keep(60, false, false, false, 0.5),
+            "con espacio se controla mejor que con un rival encima"
+        );
+        // Nunca es una certeza ni un imposible.
+        assert!(first_touch_keep(99, false, true, true, 30.0) <= 0.95);
+        assert!(first_touch_keep(1, true, false, false, 0.0) >= 0.05);
     }
 }

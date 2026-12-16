@@ -361,8 +361,26 @@ pub struct MatchStats {
     pub throw_ins: [u32; 2],
     /// Cesiones al arquero jugadas legalmente con el pie.
     pub keeper_backpass_feet: [u32; 2],
+    /// Cesiones al arquero controladas con el pecho (sin manos).
+    pub keeper_backpass_chest: [u32; 2],
+    /// Cesiones al arquero controladas de cabeza (sin manos).
+    pub keeper_backpass_head: [u32; 2],
     /// Cesiones tomadas con la mano: tiro libre indirecto contra el arquero.
     pub keeper_backpass_offences: [u32; 2],
+    /// Balones que el arquero bloqueó con el cuerpo cuando no podía usar las
+    /// manos (cesión): no los dejó pasar hacia su arco.
+    pub keeper_body_blocks: [u32; 2],
+    // -- métricas del juego aéreo --
+    /// Balones aéreos disputados (duelos de cabeza o de pecho).
+    pub aerial_duels: [u32; 2],
+    /// Balones aéreos ganados (cabezazo o bajada de pecho).
+    pub aerial_won: [u32; 2],
+    /// Balones aéreos perdidos contra un rival.
+    pub aerial_lost: [u32; 2],
+    /// Cabezazos conectados (ofensivos o defensivos).
+    pub headers: [u32; 2],
+    /// Bajadas de balón con el pecho (control orientado).
+    pub chest_controls: [u32; 2],
     /// Cargas ilegales contra el arquero que tenía el balón en las manos.
     pub keeper_challenges: [u32; 2],
     /// Tarjetas que detuvieron el juego (cartel + pausa antes de reanudar).
@@ -914,7 +932,7 @@ impl MatchEngine {
                 .map(|team| team.colors.clone())
                 .unwrap_or_default(),
         ];
-        let referee_kit = kits::referee_kit(&kits::on_pitch_kits(&team_colors));
+        let referee_kit = kits::referee_kit(&kits::match_kit_colors(&team_colors));
         let mut teams = [
             build_match_team(world, config.home, 1.0, bench),
             build_match_team(world, config.away, -1.0, bench),
@@ -4836,12 +4854,14 @@ impl MatchEngine {
             }
         }
         let mut base = self.tactical_base(team, p, has_possession);
-        // Con el rival en su propio campo, la línea se adelanta y comprime.
-        if !has_possession && possession.is_some() {
-            let opponent_half = (ball.x - geometry::CENTER.x) * dir > 0.0;
-            if opponent_half && p.role != crate::ai::AiRole::Attacker {
-                let push = 4.0 * self.instructions(team).pressing.factor();
-                base += Vec2::new(dir * push, 0.0);
+        // Coordinación de la línea con el balón: el bloque sin balón acompaña la
+        // altura de la jugada (ni clavado atrás ni colgado en ataque) y el que
+        // tiene el balón no adelanta la defensa más allá de la pelota.
+        if possession.is_some() {
+            if has_possession {
+                base = self.coordinate_attacking_line(team, index, base);
+            } else {
+                base = self.coordinate_defending_block(team, index, base);
             }
         }
 
@@ -5357,6 +5377,87 @@ impl MatchEngine {
         }
 
         base
+    }
+
+    /// Con el balón propio, la defensa no se adelanta más que la pelota cuando
+    /// la jugada está en campo propio: la línea sube con el ataque, no antes.
+    fn coordinate_attacking_line(&self, team: usize, index: usize, base: Vec2) -> Vec2 {
+        let p = &self.teams[team].players[index];
+        if !p.position.is_defender() {
+            return base;
+        }
+        let dir = self.teams[team].attacking_dir;
+        let own_goal = geometry::goal_center(self.defending_goal_side(team));
+        let ball_advance = (self.ball.pos.x - own_goal.x) * dir;
+        let base_advance = (base.x - own_goal.x) * dir;
+        // En campo propio la línea no puede jugar adelantada de la pelota: si el
+        // balón está en el área, los defensores están en el área.
+        if ball_advance < 45.0 {
+            let cap = ball_advance + 6.0;
+            if base_advance > cap {
+                return Vec2::new(own_goal.x + dir * cap, base.y);
+            }
+        }
+        base
+    }
+
+    /// Altura coordinada de la línea defensiva de un equipo sin balón, medida
+    /// como avance (m) desde su propio arco.
+    ///
+    /// La línea acompaña al balón con una separación que fija la instrucción de
+    /// línea (18 m con línea alta, 34 m con línea baja), nunca cruza más de
+    /// ~10 m la mitad de cancha ni queda pegada al arco.
+    fn coordinated_line_advance(&self, team: usize) -> f32 {
+        let dir = self.teams[team].attacking_dir;
+        let own_goal = geometry::goal_center(self.defending_goal_side(team));
+        let ball_advance = (self.ball.pos.x - own_goal.x) * dir;
+        let plan = self.instructions(team);
+        // La presión alta juega el bloque más adelante y la baja lo repliega:
+        // la altura de la línea no es sólo la instrucción de línea.
+        let line_offset = (34.0
+            - plan.defensive_line as f32 * 0.16
+            - (plan.pressing.factor() - 1.0) * 8.0)
+            .clamp(12.0, 40.0);
+        (ball_advance - line_offset).clamp(6.0, (ball_advance - 3.0).max(6.0).min(62.0))
+    }
+
+    /// Coordina la altura del bloque sin balón con la jugada.
+    ///
+    /// La línea defensiva acompaña al balón (ni clavada 50 m atrás ni adelantada
+    /// de más) y las líneas de adelante se mantienen a distancia de equipo, no
+    /// colgadas en ataque. Es la respuesta a "mi línea avanza y sus delanteros
+    /// se quedan en posición ofensiva": el bloque entero se mueve junto.
+    ///
+    /// Además, un delantero que defiende respeta la línea de offside rival: se
+    /// queda habilitado en vez de esperar un pase que nunca podría recibir.
+    fn coordinate_defending_block(&self, team: usize, index: usize, base: Vec2) -> Vec2 {
+        let p = &self.teams[team].players[index];
+        if p.is_goalkeeper() {
+            return base;
+        }
+        let dir = self.teams[team].attacking_dir;
+        let own_goal = geometry::goal_center(self.defending_goal_side(team));
+        let base_advance = (base.x - own_goal.x) * dir;
+        let back_advance = self.coordinated_line_advance(team);
+        // Distancia de cada línea a la última: el bloque se arma escalonado y
+        // no como una fila de once jugadores.
+        let offset = match p.role {
+            crate::ai::AiRole::Attacker => 28.0,
+            crate::ai::AiRole::Midfielder => 15.0,
+            _ => 0.0,
+        };
+        let anchor = back_advance + offset;
+        // La defensa manda la línea; el resto del bloque la acompaña más suave.
+        let weight = if p.position.is_defender() { 0.85 } else { 0.55 };
+        let mut desired = base_advance + (anchor - base_advance) * weight;
+        // El delantero respeta el offside: no se queda detrás de la última
+        // línea rival esperando un pase que, recibido así, no valdría.
+        if p.role == crate::ai::AiRole::Attacker {
+            let line = self.offside_line(team);
+            let line_advance = (line - own_goal.x) * dir;
+            desired = desired.min(line_advance - 0.3);
+        }
+        Vec2::new(own_goal.x + dir * desired, base.y)
     }
 
     /// Punto estimado donde un jugador puede interceptar el balón.
@@ -5995,6 +6096,103 @@ impl MatchEngine {
         self.keeper_can_claim(team) && !self.keeper_backpass[team]
     }
 
+    /// El arquero ante una cesión: juega el balón con el cuerpo que corresponde
+    /// a su altura (pie, pecho o cabeza), nunca con las manos, y nunca lo deja
+    /// pasar. Devuelve `true` si resolvió la jugada.
+    ///
+    /// Es la respuesta a "para no tocar con las manos pueden dejar pasar la
+    /// pelota": con el balón a su alcance, el arquero lo amortigua con el cuerpo
+    /// y se lo queda a los pies. Sólo si llega a altura de manos y demasiado
+    /// rápido para otra parte del cuerpo reacciona con las manos: eso sí es la
+    /// infracción de la Ley 12 (indirecto dentro del área, mano común fuera).
+    fn keeper_body_play(&mut self) -> bool {
+        let height = self.ball.height;
+        let speed = self.ball.speed();
+        for team in 0..2 {
+            // Sólo la cesión de un compañero: un balón suelto lo resuelven las
+            // reglas del arquero (atajada, salida, puños).
+            if !self.keeper_backpass[team] {
+                continue;
+            }
+            let Some(gk) = self.teams[team].goalkeeper_index() else {
+                continue;
+            };
+            if self.teams[team].players[gk].kick_timer > 0.0 {
+                continue;
+            }
+            let gk_pos = self.teams[team].players[gk].pos;
+            let distance = gk_pos.distance(self.ball.pos);
+            // Alcance del cuerpo: piernas abajo, pecho a media altura y cabeza
+            // saltando: más que el radio de control del pie.
+            let reach = 1.15 + height.clamp(0.0, 2.7) * 0.30;
+            if distance > reach {
+                continue;
+            }
+            // Si un compañero está más cerca, el arquero no se cruza.
+            let closer_mate = self.teams[team].players.iter().enumerate().any(|(i, q)| {
+                i != gk
+                    && q.on_pitch
+                    && !q.sent_off
+                    && q.pos.distance(self.ball.pos) + 0.25 < distance
+            });
+            if closer_mate {
+                continue;
+            }
+            // Y si un rival llega antes, tampoco: primero se disputa el balón.
+            if self.nearest_opponent_distance(team, self.ball.pos) + 0.1 < distance {
+                continue;
+            }
+            let control = (self.teams[team].players[gk].attributes.gk_handling as f32
+                + self.teams[team].players[gk].attributes.ball_control as f32)
+                * 0.5;
+            let part = crate::decisions::keeper_body_control(height, speed, control);
+            use crate::decisions::KeeperBodyControl;
+            match part {
+                KeeperBodyControl::Hands => {
+                    let side = self.defending_goal_side(team);
+                    if geometry::in_penalty_area(gk_pos, side) {
+                        self.commit_keeper_backpass(team, gk);
+                    } else {
+                        self.commit_handball(team, gk, true);
+                    }
+                    return true;
+                }
+                KeeperBodyControl::Over => continue,
+                KeeperBodyControl::Feet
+                | KeeperBodyControl::Chest
+                | KeeperBodyControl::Head => {
+                    // El cuerpo amortigua el balón: queda muerto a sus pies y la
+                    // posesión es legal (sin manos).
+                    let owner = PlayerRef {
+                        team,
+                        player: gk,
+                    };
+                    let p = &mut self.teams[team].players[gk];
+                    p.touches += 1;
+                    // Un instante de bloqueo: el balón no le queda soldado al
+                    // cuerpo y no lo retoma en el mismo cuadro.
+                    p.kick_timer = 0.2;
+                    p.facing = (self.ball.pos - gk_pos).normalized_or(p.facing);
+                    self.ball.owner = Some(owner);
+                    self.ball.last_touch = Some(owner);
+                    self.ball.height = 0.0;
+                    self.ball.vertical_velocity = 0.0;
+                    self.ball.spin = 0.0;
+                    self.ball.velocity = self.teams[team].players[gk].vel;
+                    self.keeper_holding_hands[team] = false;
+                    self.keeper_backpass = [false; 2];
+                    match part {
+                        KeeperBodyControl::Feet => self.stats.keeper_backpass_feet[team] += 1,
+                        KeeperBodyControl::Chest => self.stats.keeper_backpass_chest[team] += 1,
+                        _ => self.stats.keeper_backpass_head[team] += 1,
+                    }
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
     /// Cesión tomada con las manos: tiro libre indirecto para el rival en el
     /// lugar de la infracción (Ley 12).
     fn commit_keeper_backpass(&mut self, team: usize, _keeper: usize) {
@@ -6009,6 +6207,61 @@ impl MatchEngine {
         });
         let spot = self.ball.pos;
         self.begin_free_kick(1 - team, spot, true);
+    }
+
+    /// El arquero bloquea con el cuerpo un balón que vuelve hacia su arco y que
+    /// no puede tomar con las manos (cesión o balón recién soltado). Evita el
+    /// gol en contra por dejar pasar la pelota. Devuelve `true` si la despejó.
+    fn keeper_body_block(&mut self) -> bool {
+        if self.ball.owner.is_some() || self.ball.speed() < 2.0 {
+            return false;
+        }
+        for team in 0..2 {
+            if self.keeper_hands_allowed(team) || self.keeper_save_cooldown[team] > 0.0 {
+                continue;
+            }
+            let Some(gk) = self.teams[team].goalkeeper_index() else {
+                continue;
+            };
+            let gk_pos = self.teams[team].players[gk].pos;
+            let side = self.defending_goal_side(team);
+            let goal = geometry::goal_center(side);
+            // Sólo un balón que amenaza el arco: el que se va a otra parte no se
+            // toca (el arquero no se lo juega a lo loco).
+            if (goal - self.ball.pos).dot(self.ball.velocity) <= 0.0 {
+                continue;
+            }
+            let relative = self.ball.pos - gk_pos;
+            let speed_sq = self.ball.velocity.length_sq().max(1e-4);
+            let closest_t = (-relative.dot(self.ball.velocity) / speed_sq).clamp(0.0, 1.0);
+            let closest = (relative + self.ball.velocity * closest_t).length();
+            let reach = 1.2 + self.ball.height.clamp(0.0, 2.7) * 0.3;
+            if closest > reach {
+                continue;
+            }
+            self.keeper_save_cooldown[team] = 0.5;
+            self.stats.keeper_body_blocks[team] += 1;
+            // Bloqueo: el balón rebota lejos del arco y del cuerpo del arquero.
+            let away = (self.ball.pos - goal)
+                .normalized_or((geometry::CENTER - goal).normalized_or(Vec2::X));
+            let lateral = if self.ball.pos.y < goal.y { -1.0 } else { 1.0 };
+            let speed = self.ball.speed();
+            self.ball.velocity = (away * 0.7 + Vec2::new(0.0, lateral * 0.6))
+                .normalized_or(away)
+                * (speed * 0.35).max(2.0);
+            self.ball.vertical_velocity = 2.0;
+            self.ball.height = self.ball.height.min(0.6);
+            self.ball.spin = 0.0;
+            self.ball.last_touch = Some(PlayerRef {
+                team,
+                player: gk,
+            });
+            self.teams[team].players[gk].kick_timer = 0.15;
+            self.teams[team].players[gk].jump_timer = 0.25;
+            self.commit_keeper_dive(team, gk, self.ball.pos);
+            return true;
+        }
+        false
     }
 
     /// Saque rápido del arquero: pase seguro a un compañero o despeje largo.
@@ -6895,121 +7148,207 @@ impl MatchEngine {
         self.ball.spin = if pos.y < target.y { 5.5 } else { -5.5 };
     }
 
-    /// Duelo aéreo: cabezazo de ataque al arco o despeje defensivo.
+    /// Duelo aéreo: cabezazo ofensivo o defensivo, o control orientado con el
+    /// pecho.
+    ///
+    /// El alcance depende del salto (estatura + físico + explosividad), el duelo
+    /// de la habilidad aérea de cada uno y de la cercanía al punto de caída, y
+    /// la acción de la situación del balón, la presión rival y la técnica.
     fn try_header(&mut self) {
         if self.ball.height > 3.0 || self.ball.speed() > 30.0 {
             return;
         }
         let ball_pos = self.ball.pos;
         let ball_height = self.ball.height;
-        // Alcance de cabeza: cuanto más alto viene el balón, más salto hace
-        // falta y menos margen hay para llegar.
-        let mut best: Option<(usize, usize, f32)> = None;
+        // El que llega primero al balón: el más cercano que puede cabecear.
+        // (índice, equipo, distancia, habilidad aérea)
+        let mut best: Option<(usize, usize, f32, f32)> = None;
         for t in 0..2 {
             for (i, p) in self.teams[t].players.iter().enumerate() {
                 if !p.on_pitch || p.sent_off || p.kick_timer > 0.0 {
                     continue;
                 }
+                // Un arquero que puede usar las manos en su área va a buscar el
+                // balón con las manos, no de cabeza.
+                if p.is_goalkeeper()
+                    && self.keeper_hands_allowed(t)
+                    && geometry::in_penalty_area(p.pos, self.defending_goal_side(t))
+                {
+                    continue;
+                }
                 let d = p.pos.distance(ball_pos);
-                let reach = 1.15 + (ball_height - 1.0).max(0.0) * 0.35;
-                if d <= reach && best.map(|(_, _, bd)| d < bd).unwrap_or(true) {
-                    best = Some((t, i, d));
+                // Alcance vertical: el balón no puede estar por encima del salto.
+                let reach = crate::tactics::aerial_reach(
+                    p.height_cm,
+                    p.attributes.physical,
+                    p.attributes.acceleration,
+                );
+                if ball_height > reach {
+                    continue;
+                }
+                // Alcance horizontal: hay que estar debajo del balón.
+                if d > 1.3 {
+                    continue;
+                }
+                let skill = crate::tactics::aerial_skill(
+                    p.height_cm,
+                    p.attributes.physical,
+                    p.attributes.acceleration,
+                    p.attributes.finishing,
+                    p.attributes.ball_control,
+                );
+                if best.map(|(_, _, bd, _)| d < bd - 1e-3).unwrap_or(true) {
+                    best = Some((i, t, d, skill));
                 }
             }
         }
-        let Some((team, index, distance)) = best else {
+        let Some((index, team, _, skill)) = best else {
             return;
         };
+        // Duelo aéreo: un rival que salta al mismo balón (aunque no llegue a
+        // cabecearlo) molesta. Pesa la habilidad de cada uno y la cercanía:
+        // perder el salto no impide conectar, pero lo hace mucho más difícil.
+        let mut execution_scale = 1.0;
+        let rival: Option<(usize, usize)> = self
+            .closest_players(1 - team, ball_pos, 1)
+            .first()
+            .filter(|(_, distance)| *distance <= 2.2)
+            .map(|(i, _)| (1 - team, *i));
+        if let Some((other_team, other_index)) = rival {
+            let other = &self.teams[other_team].players[other_index];
+            let other_skill = crate::tactics::aerial_skill(
+                other.height_cm,
+                other.attributes.physical,
+                other.attributes.acceleration,
+                other.attributes.finishing,
+                other.attributes.ball_control,
+            );
+            let other_distance = other.pos.distance(ball_pos);
+            let share = crate::tactics::aerial_duel_share(skill, other_skill, other_distance);
+            self.stats.aerial_duels[team] += 1;
+            self.stats.aerial_duels[other_team] += 1;
+            self.teams[other_team].players[other_index].jump_timer = 0.35;
+            if !self.rng.chance(share) {
+                execution_scale = 0.45;
+            }
+        }
         // Doble toque del ejecutor de un reinicio.
         if self.register_touch(PlayerRef { team, player: index }) {
             self.commit_double_touch(team);
             return;
         }
-        // Un cabezazo es un toque: si el que llega estaba adelantado en la
+        // Un toque aéreo es un toque: si el que llega estaba adelantado en la
         // jugada, se cobra offside antes de que juegue el balón.
         if self.resolve_offside_touch(PlayerRef { team, player: index }) {
             return;
         }
-        // Cesión: un cabezazo de un compañero sí habilita al arquero a usar
-        // las manos (Ley 12). El toque cambia la última jugada del balón.
-        self.keeper_backpass = [false; 2];
-        let physical = self.teams[team].players[index].attributes.physical as f32;
-        let mut chance = (0.32 + physical / 240.0).clamp(0.32, 0.8);
-        // Duelo aéreo: si un rival llega casi igual, pesa la fuerza de cada uno.
-        if let Some((other_team, other_index, other_d)) = self.closest_players(1 - team, ball_pos, 1)
-            .first()
-            .map(|(i, d)| (1 - team, *i, *d))
-        {
-            if other_d < distance + 0.7 {
-                let other_physical =
-                    self.teams[other_team].players[other_index].attributes.physical as f32;
-                chance *= physical / (physical + other_physical).max(1.0);
-                self.teams[other_team].players[other_index].jump_timer = 0.35;
-                // Pie alto: los dos van al mismo balón alto y uno llega con la
-                // pierna extendida. Juego peligroso: tiro libre indirecto.
-                if ball_height > 1.5 {
-                    let roll = self.rng.next_f32() * 4.0;
-                    if crate::rules::high_foot_dangerous(ball_height, other_d, roll) {
-                        self.begin_free_kick(other_team, ball_pos, true);
-                        return;
-                    }
+        // Pie alto: los dos van al mismo balón y uno llega con la pierna
+        // extendida. Juego peligroso: tiro libre indirecto.
+        if let Some((other_team, other_index)) = rival {
+            if ball_height > 1.5 {
+                let other_d = self.teams[other_team].players[other_index]
+                    .pos
+                    .distance(ball_pos);
+                let roll = self.rng.next_f32() * 4.0;
+                if crate::rules::high_foot_dangerous(ball_height, other_d, roll) {
+                    self.begin_free_kick(other_team, ball_pos, true);
+                    return;
                 }
-                // Choque de cabezas: lesión sin falta y balón a tierra.
-                if self.rng.chance(0.001) {
-                    let injured_team = if self.rng.chance(0.5) { team } else { other_team };
-                    let injured = if injured_team == team { index } else { other_index };
-                    if self.injure_player(injured_team, injured, false) {
-                        self.drop_ball(ball_pos);
-                        return;
-                    }
+            }
+            // Choque de cabezas: lesión sin falta y balón a tierra.
+            if self.rng.chance(0.001) {
+                let injured_team = if self.rng.chance(0.5) { team } else { other_team };
+                let injured = if injured_team == team { index } else { other_index };
+                if self.injure_player(injured_team, injured, false) {
+                    self.drop_ball(ball_pos);
+                    return;
                 }
             }
         }
-        chance *= (1.0 - (ball_height - 1.2).max(0.0) * 0.18).clamp(0.35, 1.0);
-        if !self.rng.chance(chance) {
+        // Ejecución: ganar el salto no garantiza conectar bien el balón.
+        let execution = (0.42 + skill / 180.0).clamp(0.42, 0.92)
+            * execution_scale
+            * (1.0 - (ball_height - 1.8).max(0.0) * 0.15).clamp(0.5, 1.0);
+        if !self.rng.chance(execution) {
             return;
         }
 
         let dir = self.teams[team].attacking_dir;
         let goal = self.attacking_goal(team);
         let own_goal = geometry::goal_center(self.defending_goal_side(team));
-        let attacking = (ball_pos.x - geometry::CENTER.x) * dir > 0.0;
+        let attacking_half = (ball_pos.x - geometry::CENTER.x) * dir > 0.0;
+        let own_box = geometry::in_penalty_area(ball_pos, self.defending_goal_side(team));
+        let rival_distance = self.nearest_opponent_distance(team, ball_pos);
+        let action = crate::tactics::aerial_action(
+            attacking_half,
+            own_box,
+            rival_distance,
+            ball_height,
+            skill,
+        );
 
-        let (target, power, lift, is_shot) = if attacking {
-            (
-                Vec2::new(
-                    goal.x,
-                    goal.y + self.rng.range_f32(
-                        -geometry::GOAL_WIDTH / 2.0,
-                        geometry::GOAL_WIDTH / 2.0,
+        self.stats.aerial_won[team] += 1;
+        if let Some((other_team, _)) = rival {
+            self.stats.aerial_lost[other_team] += 1;
+        }
+
+        // Control orientado: el pecho amortigua el balón y lo baja al piso.
+        if action == crate::tactics::AerialAction::ChestControl {
+            let owner = PlayerRef { team, player: index };
+            let space = (ball_pos - own_goal).normalized_or(Vec2::new(dir, 0.0));
+            self.keeper_backpass = [false; 2];
+            let p = &mut self.teams[team].players[index];
+            p.touches += 1;
+            p.close_control_timer = p.close_control_timer.max(0.25);
+            p.facing = space;
+            self.ball.owner = Some(owner);
+            self.ball.last_touch = Some(owner);
+            self.ball.height = 0.0;
+            self.ball.vertical_velocity = 0.0;
+            self.ball.velocity = self.teams[team].players[index].vel;
+            self.stats.chest_controls[team] += 1;
+            return;
+        }
+
+        let physical = self.teams[team].players[index].attributes.physical as f32;
+        let (target, power, lift, is_shot) =
+            if action == crate::tactics::AerialAction::AttackingHeader {
+                (
+                    Vec2::new(
+                        goal.x,
+                        goal.y + self.rng.range_f32(
+                            -geometry::GOAL_WIDTH / 2.0,
+                            geometry::GOAL_WIDTH / 2.0,
+                        ),
                     ),
-                ),
-                16.0 + physical / 6.0,
-                0.5,
-                true,
-            )
-        } else {
-            let away = (ball_pos - own_goal).normalized_or(Vec2::X);
-            (
-                geometry::clamp_to_pitch(
-                    ball_pos
-                        + away * 30.0
-                        + Vec2::new(0.0, self.rng.range_f32(-15.0, 15.0)),
-                ),
-                18.0 + physical / 8.0,
-                4.5,
-                false,
-            )
-        };
+                    16.0 + physical / 6.0,
+                    0.5,
+                    true,
+                )
+            } else {
+                let away = (ball_pos - own_goal).normalized_or(Vec2::X);
+                (
+                    geometry::clamp_to_pitch(
+                        ball_pos
+                            + away * 30.0
+                            + Vec2::new(0.0, self.rng.range_f32(-15.0, 15.0)),
+                    ),
+                    18.0 + physical / 8.0,
+                    4.5,
+                    false,
+                )
+            };
 
         let owner = PlayerRef { team, player: index };
         let direction = (target - ball_pos).normalized_or(Vec2::new(dir, 0.0));
+        self.keeper_backpass = [false; 2];
         self.ball.kick(direction * power, lift, owner);
         self.ball.height = ball_height.max(1.4);
-        if attacking {
+        if is_shot {
             // Cabezazo hacia abajo: baja rápido y entra bajo el travesaño.
             self.ball.vertical_velocity = -1.5;
         }
+        self.stats.headers[team] += 1;
         self.teams[team].players[index].touches += 1;
         self.teams[team].players[index].jump_timer = 0.35;
         self.teams[team].players[index].kick_timer = 0.25;
@@ -8423,6 +8762,11 @@ impl MatchEngine {
         if height > 2.9 {
             return;
         }
+        // Arquero ante una cesión: juega con el cuerpo (pie, pecho o cabeza),
+        // nunca con las manos y sin dejar pasar el balón (Ley 12).
+        if self.keeper_body_play() {
+            return;
+        }
         // A la altura de la cabeza se dispute de arriba: cabezazo, no control.
         if height > 1.1 {
             self.try_header();
@@ -8562,7 +8906,6 @@ impl MatchEngine {
             }
             // Primer toque: una pelota rápida puede rebotar.
             let speed = self.ball.speed();
-            let control = self.teams[t].players[i].attributes.ball_control as f32;
             // Ir al encuentro del balón mejora el primer toque: se recibe de
             // frente y con el cuerpo en la jugada, no de espaldas.
             let meeting = self.teams[t].players[i]
@@ -8572,12 +8915,17 @@ impl MatchEngine {
                         .normalized_or(self.teams[t].players[i].facing),
                 )
                 > 0.0;
-            // Control cerrado: se recibe amortiguando y sin rebote.
+            // Control cerrado: se recibe amortiguando y sin rebote. La técnica,
+            // el aire del balón, el control cerrado, ir al encuentro y la
+            // presión rival deciden si el primer toque queda dominado.
             let close_control = self.close_control_receiving(t, i);
-            let keep = (0.35 + control / 160.0).clamp(0.3, 0.9)
-                * if airborne { 0.75 } else { 1.0 }
-                * if close_control { 1.5 } else { 1.0 }
-                * if meeting { 1.15 } else { 1.0 };
+            let keep = crate::decisions::first_touch_keep(
+                self.teams[t].players[i].attributes.ball_control,
+                airborne,
+                close_control,
+                meeting,
+                self.nearest_opponent_distance(t, self.ball.pos),
+            );
             if speed > 17.0 || airborne {
                 if !self.rng.chance(keep) {
                     let away = self.ball.velocity.normalized_or(Vec2::X);
@@ -9018,6 +9366,11 @@ impl MatchEngine {
         // llegó al punto de caída, lo toma con las manos (o lo despeja de
         // puños) en vez de esperar que le caiga en la línea.
         if self.keeper_claim_cross() {
+            return;
+        }
+        // Cesión: el arquero no puede usar las manos, pero tampoco deja pasar
+        // el balón hacia su arco: lo bloquea con el cuerpo.
+        if self.keeper_body_block() {
             return;
         }
         // Las manos llegan hasta la cruz del arco; por arriba pasa el balón.
@@ -9642,9 +9995,22 @@ impl MatchEngine {
     }
 
     /// Los cuatro kits que se ven en cancha (local, visitante, arquero local y
-    /// arquero visitante), ya normalizados a RGB.
+    /// arquero visitante), en RGB y ya resueltos los choques de color como los
+    /// resuelve la capa de UI ([`kits::match_kit_colors`]).
     pub fn on_pitch_kit_colors(&self) -> Vec<Rgb> {
-        kits::on_pitch_kits(&self.team_colors)
+        kits::match_kit_colors(&self.team_colors).to_vec()
+    }
+
+    /// Fija los cuatro kits que realmente se ven en cancha (por ejemplo, los
+    /// que resolvió la app con `rb-ui`) y recalcula la camiseta del árbitro.
+    ///
+    /// Es la vía para que el render use el quinto color del motor cuando los
+    /// kits del partido no son los titulares crudos: la app tiene los colores
+    /// resueltos y el motor garantiza el contraste.
+    pub fn set_on_pitch_kit_colors(&mut self, on_pitch: &[Rgb]) {
+        if !on_pitch.is_empty() {
+            self.referee_kit = kits::referee_kit(on_pitch);
+        }
     }
 
     /// Colores declarados de un equipo (0 = local, 1 = visitante).
@@ -9652,8 +10018,8 @@ impl MatchEngine {
         self.team_colors.get(team)
     }
 
-    /// Camiseta del árbitro para este partido: el color de la paleta con mayor
-    /// contraste mínimo (ΔE76) contra los cuatro kits en cancha.
+    /// Camiseta del árbitro para este partido: el color más separado posible
+    /// (ΔE00) de los cuatro kits en cancha.
     ///
     /// La elige el motor, no el render: así el árbitro nunca se confunde con un
     /// jugador y la decisión se puede probar de forma determinista. `rb-render`
@@ -11782,6 +12148,139 @@ mod tests {
         assert!(headed, "algún jugador debería cabecear");
     }
 
+    /// Deja un solo jugador en cancha por equipo, en el punto indicado, con los
+    /// atributos dados: escena mínima para probar el juego aéreo sin ruido.
+    fn aerial_scene(
+        seed: u64,
+        ball: Vec2,
+        home: (Vec2, u16, u8),
+        away: Option<(Vec2, u16, u8)>,
+    ) -> MatchEngine {
+        let mut e = engine(CompetitionRules::standard(), seed);
+        e.phase = MatchPhase::Playing;
+        for p in e.teams[0].players.iter_mut() {
+            p.on_pitch = false;
+        }
+        for p in e.teams[1].players.iter_mut() {
+            p.on_pitch = false;
+        }
+        let set = |hot: &mut crate::player::MatchPlayer, (pos, height, skill): (Vec2, u16, u8)| {
+            hot.on_pitch = true;
+            hot.sent_off = false;
+            hot.pos = pos;
+            hot.height_cm = height;
+            hot.attributes.physical = skill;
+            hot.attributes.acceleration = skill;
+            hot.attributes.finishing = skill;
+            hot.attributes.ball_control = skill;
+            hot.kick_timer = 0.0;
+        };
+        set(&mut e.teams[0].players[0], home);
+        if let Some(away) = away {
+            set(&mut e.teams[1].players[0], away);
+        }
+        e.ball.pos = ball;
+        e.ball.height = 1.9;
+        e.ball.velocity = Vec2::new(0.4, 0.0);
+        e.ball.vertical_velocity = 0.0;
+        e.ball.last_touch = None;
+        e
+    }
+
+    #[test]
+    fn a_taller_stronger_player_wins_most_aerial_duels() {
+        // Los dos llegan al mismo balón: el alto y fuerte gana la mayoría.
+        let mut wins = 0u32;
+        let mut losses = 0u32;
+        for seed in 0..120u64 {
+            let mut e = aerial_scene(
+                seed,
+                Vec2::new(52.5, 34.0),
+                (Vec2::new(52.4, 34.0), 198, 95),
+                Some((Vec2::new(52.6, 34.0), 162, 25)),
+            );
+            e.try_header();
+            if e.stats.aerial_won[0] > 0 {
+                wins += 1;
+            }
+            if e.stats.aerial_lost[0] > 0 {
+                losses += 1;
+            }
+        }
+        assert!(
+            wins > losses * 2,
+            "el alto debe ganar claramente: {wins} a {losses}"
+        );
+    }
+
+    #[test]
+    fn a_free_mid_height_ball_is_chest_controlled() {
+        let mut e = aerial_scene(
+            7,
+            Vec2::new(60.0, 34.0),
+            (Vec2::new(60.1, 34.0), 182, 90),
+            None,
+        );
+        e.ball.height = 1.4;
+        e.try_header();
+        assert_eq!(e.stats.chest_controls[0], 1, "baja el balón con el pecho");
+        assert_eq!(e.ball.owner, Some(PlayerRef { team: 0, player: 0 }));
+        assert_eq!(e.ball.height, 0.0, "el pecho lo deja en el piso");
+        assert_eq!(e.stats.headers[0], 0, "no fue un cabezazo");
+    }
+
+    #[test]
+    fn an_attacking_header_attacks_the_goal_and_counts_a_shot() {
+        let mut e = aerial_scene(
+            8,
+            Vec2::new(80.0, 34.0),
+            (Vec2::new(80.1, 34.0), 188, 92),
+            None,
+        );
+        e.try_header();
+        assert_eq!(e.stats.headers[0], 1);
+        assert_eq!(e.stats.shots[0], 1, "cabezazo al arco = remate");
+        assert!(
+            e.ball.velocity.x > 0.0,
+            "ataca el arco rival (+x): {:?}",
+            e.ball.velocity
+        );
+    }
+
+    #[test]
+    fn a_defensive_header_clears_the_ball_away_from_own_goal() {
+        let mut e = aerial_scene(
+            9,
+            Vec2::new(20.0, 34.0),
+            (Vec2::new(20.1, 34.0), 188, 92),
+            None,
+        );
+        e.try_header();
+        assert_eq!(e.stats.headers[0], 1);
+        assert_eq!(e.stats.shots[0], 0, "despeje, no remate");
+        assert!(
+            e.ball.velocity.x > 0.0,
+            "despeja lejos del arco propio (x=0): {:?}",
+            e.ball.velocity
+        );
+        assert!(e.ball.is_airborne(), "el despeje sale por arriba");
+    }
+
+    #[test]
+    fn a_high_ball_over_the_jump_is_not_headed() {
+        // Balón a 3 m: nadie llega de cabeza (el alcance máximo ronda 2,5 m).
+        let mut e = aerial_scene(
+            10,
+            Vec2::new(52.5, 34.0),
+            (Vec2::new(52.4, 34.0), 182, 80),
+            Some((Vec2::new(52.6, 34.0), 182, 80)),
+        );
+        e.ball.height = 3.0;
+        e.try_header();
+        assert_eq!(e.stats.headers.iter().sum::<u32>(), 0);
+        assert_eq!(e.stats.chest_controls.iter().sum::<u32>(), 0);
+    }
+
     #[test]
     fn attacker_target_stays_onside() {
         let mut e = engine(CompetitionRules::standard(), 48);
@@ -12220,7 +12719,11 @@ mod tests {
         let gk = e.teams[0].goalkeeper_index().unwrap();
         e.ball.pos = Vec2::new(80.0, 10.0);
         let target = e.compute_target(0, gk, None, Some(1));
-        assert!(target.x < 5.0, "el arquero debe estar cerca de su arco: {target:?}");
+        // Se adelanta para barrer la espalda de su línea, pero no sale del área.
+        assert!(
+            target.x < 12.0,
+            "el arquero debe estar cerca de su arco: {target:?}"
+        );
         assert!(
             target.y > 10.0 && target.y <= 34.0 + 0.01,
             "el arquero debe cubrir el ángulo: {target:?}"
@@ -12448,6 +12951,101 @@ mod tests {
             "debe ir hacia la banda lejana: {:?}",
             e.ball.velocity
         );
+    }
+
+    #[test]
+    fn the_defending_block_follows_the_ball_and_stays_compact() {
+        let mut e = engine(CompetitionRules::standard(), 73);
+        e.phase = MatchPhase::Playing;
+        let indices = e.teams[0].on_pitch_indices();
+        // Avances (m desde el arco propio) de los jugadores de campo coordinados.
+        let advances = |e: &MatchEngine| -> Vec<f32> {
+            indices
+                .iter()
+                .filter(|i| !e.teams[0].players[**i].is_goalkeeper())
+                .map(|i| {
+                    let p = &e.teams[0].players[*i];
+                    let base = e.tactical_base(0, p, false);
+                    let coordinated = e.coordinate_defending_block(0, *i, base);
+                    (coordinated.x - 0.0) * e.teams[0].attacking_dir
+                })
+                .collect()
+        };
+        let mut line_heights = Vec::new();
+        for ball_x in [5.0f32, 20.0, 52.5, 80.0, 102.0] {
+            e.ball.pos = Vec2::new(ball_x, 34.0);
+            let values = advances(&e);
+            let min = values.iter().cloned().fold(f32::INFINITY, f32::min);
+            let max = values.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
+            assert!(
+                max - min <= 46.0,
+                "equipo estirado con balón en {ball_x}: largo {}",
+                max - min
+            );
+            line_heights.push(min);
+        }
+        // La línea sube a medida que la jugada se aleja del arco propio.
+        for pair in line_heights.windows(2) {
+            assert!(
+                pair[1] >= pair[0] - 0.1,
+                "la línea no puede retroceder cuando el balón se aleja: {line_heights:?}"
+            );
+        }
+        assert!(
+            *line_heights.last().unwrap() > line_heights[0] + 30.0,
+            "la línea debe acompañar de verdad: {line_heights:?}"
+        );
+    }
+
+    #[test]
+    fn a_defending_forward_holds_the_rival_offside_line() {
+        let mut e = engine(CompetitionRules::standard(), 74);
+        e.phase = MatchPhase::Playing;
+        let forward = e.teams[0]
+            .players
+            .iter()
+            .enumerate()
+            .find(|(_, p)| p.on_pitch && p.role == crate::ai::AiRole::Attacker)
+            .map(|(i, _)| i)
+            .expect("hay delantero");
+        for ball_x in [10.0f32, 40.0, 70.0, 95.0] {
+            e.ball.pos = Vec2::new(ball_x, 34.0);
+            let p = &e.teams[0].players[forward];
+            let base = e.tactical_base(0, p, false);
+            let coordinated = e.coordinate_defending_block(0, forward, base);
+            let line = e.offside_line(0);
+            let dir = e.teams[0].attacking_dir;
+            assert!(
+                (coordinated.x - line) * dir <= -0.2,
+                "el delantero quedó adelantado con balón en {ball_x}: {coordinated:?} vs línea {line}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_attacking_back_line_does_not_go_past_the_ball_in_own_half() {
+        let mut e = engine(CompetitionRules::standard(), 75);
+        e.phase = MatchPhase::Playing;
+        let defender = e.teams[0]
+            .players
+            .iter()
+            .enumerate()
+            .find(|(_, p)| p.on_pitch && p.position.is_defender())
+            .map(|(i, _)| i)
+            .expect("hay defensor");
+        e.ball.pos = Vec2::new(18.0, 34.0);
+        let p = &e.teams[0].players[defender];
+        let base = e.tactical_base(0, p, true);
+        let coordinated = e.coordinate_attacking_line(0, defender, base);
+        assert!(
+            coordinated.x <= 18.0 + 6.0 + 0.01,
+            "la línea no se adelanta a la pelota en campo propio: {coordinated:?}"
+        );
+        // Con el balón en campo rival no hay tope.
+        e.ball.pos = Vec2::new(80.0, 34.0);
+        let p = &e.teams[0].players[defender];
+        let base = e.tactical_base(0, p, true);
+        assert_eq!(e.coordinate_attacking_line(0, defender, base), base);
     }
 
     #[test]
@@ -16810,8 +17408,56 @@ mod tests {
     }
 
     #[test]
-    fn an_aerial_foot_backpass_taken_by_hand_is_an_indirect_free_kick() {
+    fn a_fast_foot_backpass_at_hand_height_is_an_indirect_free_kick() {
         let mut e = engine(CompetitionRules::standard(), 307);
+        e.phase = MatchPhase::Playing;
+        let gk = e.teams[0].goalkeeper_index().unwrap();
+        e.teams[0].players[gk].pos = Vec2::new(8.0, 34.0);
+        // Arquero de reflejos flojos: un balón rápido a la altura del pecho le
+        // gana la reacción y lo toma con las manos.
+        e.teams[0].players[gk].attributes.gk_handling = 1;
+        e.teams[0].players[gk].attributes.ball_control = 1;
+        let mate = e
+            .teams[0]
+            .players
+            .iter()
+            .enumerate()
+            .find(|(i, p)| *i != gk && p.on_pitch && !p.sent_off && !p.is_goalkeeper())
+            .map(|(i, _)| i)
+            .unwrap();
+        e.give_ball_to(0, mate);
+        e.teams[0].players[mate].pos = Vec2::new(4.0, 34.0);
+        e.kick_ball(
+            PlayerRef {
+                team: 0,
+                player: mate,
+            },
+            Vec2::new(9.0, 34.0),
+            6.0,
+            3.0,
+            false,
+            None,
+        );
+        // El balón llega fuerte a la altura del pecho: las manos salen solas.
+        e.ball.pos = Vec2::new(8.3, 34.0);
+        e.ball.height = 1.0;
+        e.ball.velocity = Vec2::new(18.0, 0.0);
+        e.update_possession();
+        assert_eq!(e.stats.keeper_backpass_offences[0], 1);
+        assert!(matches!(
+            e.phase,
+            MatchPhase::Restart {
+                kind: RestartKind::FreeKick,
+                team: 1
+            }
+        ));
+        assert!(e.free_kick_is_indirect(), "la cesión es indirecta");
+    }
+
+    /// Escena de cesión aérea: el compañero juega el balón al arquero con el
+    /// pie y el balón llega a `height` con `speed`.
+    fn backpass_scene(seed: u64, height: f32, speed: f32) -> MatchEngine {
+        let mut e = engine(CompetitionRules::standard(), seed);
         e.phase = MatchPhase::Playing;
         let gk = e.teams[0].goalkeeper_index().unwrap();
         e.teams[0].players[gk].pos = Vec2::new(8.0, 34.0);
@@ -16836,21 +17482,88 @@ mod tests {
             false,
             None,
         );
-        // El balón llega a la altura del pecho: el arquero la toma con las
-        // manos por instinto y se cobra el indirecto.
+        assert!(e.keeper_backpass[0], "la cesión quedó marcada");
         e.ball.pos = Vec2::new(8.3, 34.0);
-        e.ball.height = 1.0;
-        e.ball.velocity = Vec2::new(1.0, 0.0);
+        e.ball.height = height;
+        e.ball.velocity = Vec2::new(speed, 0.0);
+        e
+    }
+
+    #[test]
+    fn a_slow_aerial_backpass_is_chest_controlled_not_handled() {
+        let mut e = backpass_scene(310, 1.3, 5.0);
+        let gk = e.teams[0].goalkeeper_index().unwrap();
         e.update_possession();
-        assert_eq!(e.stats.keeper_backpass_offences[0], 1);
-        assert!(matches!(
-            e.phase,
-            MatchPhase::Restart {
-                kind: RestartKind::FreeKick,
-                team: 1
+        assert_eq!(e.stats.keeper_backpass_offences[0], 0, "no hay infracción");
+        assert_eq!(e.ball.owner, Some(PlayerRef { team: 0, player: gk }));
+        assert!(!e.keeper_holding_hands[0], "nunca con las manos");
+        assert_eq!(e.stats.keeper_backpass_chest[0], 1);
+        assert_eq!(e.ball.height, 0.0, "el pecho baja el balón al piso");
+    }
+
+    #[test]
+    fn a_high_slow_backpass_is_headed_down_by_the_keeper() {
+        let mut e = backpass_scene(311, 2.1, 4.0);
+        let gk = e.teams[0].goalkeeper_index().unwrap();
+        e.update_possession();
+        assert_eq!(e.stats.keeper_backpass_offences[0], 0);
+        assert_eq!(e.ball.owner, Some(PlayerRef { team: 0, player: gk }));
+        assert!(!e.keeper_holding_hands[0]);
+        assert_eq!(e.stats.keeper_backpass_head[0], 1);
+    }
+
+    #[test]
+    fn a_backpass_is_never_let_through_the_keeper() {
+        // Balón raso de cesión que entra al área: el arquero lo controla con el
+        // pie en vez de dejarlo pasar hacia su arco.
+        let mut e = backpass_scene(312, 0.1, 9.0);
+        let gk = e.teams[0].goalkeeper_index().unwrap();
+        e.update_possession();
+        assert_eq!(e.ball.owner, Some(PlayerRef { team: 0, player: gk }));
+        assert!(!e.keeper_holding_hands[0]);
+        assert_eq!(e.stats.keeper_backpass_feet[0], 1);
+    }
+
+    #[test]
+    fn a_fast_backpass_is_blocked_with_the_body_instead_of_going_in() {
+        // Cesión fuerte hacia el arco: no llega a controlarla, pero la bloquea.
+        let mut e = backpass_scene(313, 0.2, 26.0);
+        let gk = e.teams[0].goalkeeper_index().unwrap();
+        e.teams[0].players[gk].pos = Vec2::new(6.0, 34.0);
+        e.ball.pos = Vec2::new(9.0, 34.0);
+        e.ball.velocity = Vec2::new(-26.0, 0.0);
+        let before = e.ball.velocity.x;
+        e.check_goalkeeper_save(1.0 / 60.0);
+        assert_eq!(e.stats.keeper_body_blocks[0], 1);
+        assert!(
+            e.ball.velocity.x > before,
+            "el balón rebota hacia afuera: {:?}",
+            e.ball.velocity
+        );
+        assert!(
+            e.ball.velocity.x >= 0.0,
+            "nunca sigue hacia el arco propio: {:?}",
+            e.ball.velocity
+        );
+    }
+
+    #[test]
+    fn the_keeper_ai_plays_the_ball_after_a_backpass_control() {
+        // Después de controlar la cesión con el cuerpo, la IA del arquero la
+        // juega: no se queda parado con la pelota en el área.
+        let mut e = backpass_scene(314, 1.2, 5.0);
+        let gk = e.teams[0].goalkeeper_index().unwrap();
+        e.update_possession();
+        assert_eq!(e.ball.owner, Some(PlayerRef { team: 0, player: gk }));
+        let mut played = false;
+        for _ in 0..240 {
+            e.owner_decision(PlayerRef { team: 0, player: gk }, 1.0 / 60.0);
+            if e.ball.owner != Some(PlayerRef { team: 0, player: gk }) {
+                played = true;
+                break;
             }
-        ));
-        assert!(e.free_kick_is_indirect(), "la cesión es indirecta");
+        }
+        assert!(played, "el arquero debe jugarla con los pies");
     }
 
     #[test]
@@ -16866,6 +17579,54 @@ mod tests {
         e.ball.velocity = Vec2::new(2.0, 0.0);
         e.try_header();
         assert_eq!(e.keeper_backpass, [false, false]);
+    }
+
+    #[test]
+    fn a_forward_who_stayed_behind_the_line_is_caught_offside() {
+        // "Salgo jugando": mi línea defensiva sube y su delantero queda atrás,
+        // entre mi línea y mi arquero. Cuando su equipo juega el balón hacia
+        // él, el offside se cobra: no puede aprovecharse de quedarse atrás.
+        let mut e = offside_scene(315);
+        e.phase = MatchPhase::Playing;
+        // Mi línea (equipo 0) alta, con el arquero en su arco.
+        e.teams[0].players[0].pos = Vec2::new(2.0, 34.0);
+        e.teams[0].players[1].pos = Vec2::new(60.0, 34.0);
+        e.teams[0].players[2].pos = Vec2::new(60.0, 30.0);
+        // Su delantero se quedó atrás; su pasador está en la mitad.
+        e.teams[1].players[1].pos = Vec2::new(30.0, 34.0);
+        e.teams[1].players[2].pos = Vec2::new(70.0, 20.0);
+        e.teams[1].players[0].pos = Vec2::new(100.0, 34.0);
+        e.ball.pos = Vec2::new(70.0, 20.0);
+        e.give_ball_to(1, 2);
+        e.kick_ball(
+            PlayerRef { team: 1, player: 2 },
+            Vec2::new(30.0, 34.0),
+            12.0,
+            0.0,
+            true,
+            Some(1),
+        );
+        assert!(
+            e.offside_pending
+                .as_ref()
+                .map(|pending| pending.players.contains(&1))
+                .unwrap_or(false),
+            "la foto del toque lo marca adelantado"
+        );
+        // El delantero toca el balón: se cobra offside contra su equipo.
+        e.ball.pos = Vec2::new(30.3, 34.0);
+        e.ball.height = 0.0;
+        e.ball.velocity = Vec2::new(-1.0, 0.0);
+        e.update_possession();
+        assert_eq!(e.stats.offsides[1], 1);
+        assert!(matches!(
+            e.phase,
+            MatchPhase::Restart {
+                kind: RestartKind::FreeKick,
+                team: 0
+            }
+        ));
+        assert!(e.free_kick_is_indirect());
     }
 
     #[test]
@@ -17811,7 +18572,9 @@ mod tests {
         e.ball.pos = e.teams[1].players[1].pos;
         let base = {
             let p = &e.teams[0].players[1];
-            e.tactical_base(0, p, false)
+            let raw = e.tactical_base(0, p, false);
+            // El bloque coordinado con el balón: la línea acompaña la jugada.
+            e.coordinate_defending_block(0, 1, raw)
         };
         let target = e.compute_target(0, 1, None, Some(1));
         assert!(

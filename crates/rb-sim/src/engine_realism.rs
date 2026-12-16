@@ -261,9 +261,12 @@ impl MatchEngine {
         }
 
         // 5) Posición base: sobre la línea balón-arco. Cuanto más lejos está
-        // el balón, más se adelanta para barrer el área.
+        // el balón, más se adelanta para barrer el área. Con la línea defensiva
+        // alta acompaña: un arquero que se queda en la línea con su equipo
+        // jugando 50 m adelante regala toda la espalda.
         let distance = ball.distance(goal);
-        let depth = (1.2 + distance * 0.05).clamp(0.8, 4.8);
+        let sweep = (self.coordinated_line_advance(team) * 0.15).clamp(0.0, 6.0);
+        let depth = (1.2 + distance * 0.05 + sweep).clamp(0.8, 4.8 + sweep);
         let t = (depth / distance.max(1.0)).clamp(0.02, 0.35);
         let mut pos = goal.lerp(ball, t);
         pos.y = pos.y.clamp(goal.y - 5.0, goal.y + 5.0);
@@ -766,7 +769,12 @@ mod tests {
         e.ball.pos = geometry::CENTER;
         e.ball.velocity = Vec2::ZERO;
         let target = e.keeper_target(0, gk);
-        assert!(target.distance(goal) < 6.0, "no deambula lejos del arco");
+        // Barre detrás de la línea pero no deambula: sigue dentro del área.
+        assert!(
+            target.distance(goal) < 12.0,
+            "no deambula lejos del arco: {}",
+            target.distance(goal)
+        );
     }
 
     #[test]
