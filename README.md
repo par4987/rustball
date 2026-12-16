@@ -29,6 +29,9 @@ un editor completo de equipos, jugadores, competiciones y reglas.
 - **Entrenamiento jugable**: remate, pases, gambeta, tiro libre, velocidad y
   práctica de arquero, con puntaje, combos y tiempo límite.
 - **Editor** completo de equipos, jugadores, competiciones y reglas.
+- **Multijugador local**: de 1 a 4 humanos con hasta 2 teclados y 2 gamepads, en
+  modos 1P vs PC, 2P (1v1), co-op contra la PC, 2v1 y 2v2, con controles
+  asignables por jugador.
 
 En el partido hay set pieces humanas (tiro libre, córner, penal, saques de banda
 y de arco con apuntado y potencia), **tanda de penales interactiva** cuando tu
@@ -107,6 +110,15 @@ composición en un solo frame (escena 2D + mallas 3D con z-buffer). Si no hay GP
 todo cae automáticamente al rasterizador por software. En builds de desarrollo el
 camino GPU todavía puede ser más lento que la presentación por DIB; el detalle
 está en [STATUS.md](STATUS.md).
+
+## Relato y voz
+
+El partido tiene relato con contexto (posesión, estilo de cada equipo, calidad
+de los pases, dureza, ritmo y evolución del torneo) que se muestra en pantalla y,
+si hay una voz TTS disponible, se sintetiza en español. El proyecto incluye
+soporte para Piper TTS con una voz argentina (`es_AR-daniela-high`) y cae a las
+voces del sistema o al texto si no hay ninguna. El público canta de fondo con
+variación, y hay música de menú.
 
 ## Contenido y datos
 
