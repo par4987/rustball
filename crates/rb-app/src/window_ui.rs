@@ -49,9 +49,10 @@ use crate::hud_rules::{
     set_piece_hint, FEED_LIFETIME, FEED_LINES,
 };
 use crate::match_wire::{
-    classify_restart, draw_kit_swatches, draw_restart_card, draw_subtitles,
-    narrative_context, outcome_for, round_label, CommentarySettings, MatchKitColors,
-    MatchNarrative, NarrativeSession, RestartCards, RestartNotice, SubtitleFeed, TeamForm,
+    apply_commentary_audio, classify_restart, draw_kit_swatches, draw_restart_card,
+    draw_subtitles, draw_voice_badge, narrative_context, outcome_for, round_label,
+    CommentarySettings, MatchKitColors, MatchNarrative, NarrativeSession, RestartCards,
+    RestartNotice, SubtitleFeed, TeamForm, VoiceStatus,
 };
 use crate::player_anim::{apply_pose, PoseAnimator, PoseContext};
 use crate::player_rig::{celebration_rig, rig_from_context, CelebrationGait};
@@ -107,6 +108,8 @@ pub fn run(world: World, max_frames: Option<u32>) -> io::Result<()> {
     let mut last_settings_display = settings_display_key(&state.world.settings);
     let mut audio = AudioEngine::default();
     audio.set_muted(max_frames.is_some() || !sound_enabled);
+    // Los ajustes guardados del relato (incluida la voz) valen desde el menú.
+    apply_commentary_audio(display.commentary, &mut audio);
     if music_enabled {
         audio.start_menu_music();
     }
@@ -349,6 +352,9 @@ pub fn run(world: World, max_frames: Option<u32>) -> io::Result<()> {
                 &mut fb,
                 &state.save_dir,
             );
+            // F10 también manda al bus de voz: el volumen y el interruptor
+            // tienen que sonar, no quedar sólo guardados.
+            apply_commentary_audio(display.commentary, &mut audio);
         }
         // F11/Alt+Enter cambian el modo dentro de la ventana: se persiste.
         if window.is_fullscreen() != display.fullscreen {
@@ -383,7 +389,8 @@ pub fn run(world: World, max_frames: Option<u32>) -> io::Result<()> {
         let motion = rb_render::Motion::entering(now, transition.progress(now, 0.28));
         menu_hits = render_screen(&mut fb, &state, &theme, &prompt_buffer, launch, motion);
         if let Some(overlay) = &mut display_overlay {
-            let hits = draw_display_overlay(&mut fb, &theme, &overlay.menu, &display);
+            let voice = VoiceStatus::from_audio(&audio);
+            let hits = draw_display_overlay(&mut fb, &theme, &overlay.menu, &display, Some(&voice));
             overlay.hits = hits;
         }
         window.present(&fb);
@@ -840,7 +847,7 @@ pub fn snapshot(world: World, dir: &str) -> io::Result<()> {
         &[(1920, 1080), (1600, 900), (1366, 768), (1280, 720)],
         native,
     );
-    let _ = draw_display_overlay(&mut fb, &theme, &display_menu, &display);
+    let _ = draw_display_overlay(&mut fb, &theme, &display_menu, &display, None);
     write_bmp(&fb, &format!("{dir}/display_menu.bmp"))?;
     // El mismo cuadro 16:9 escalado a una ventana 4:3 (letterbox) y a 1080p
     // (sin barras): el aspecto se preserva y las barras quedan negras.
@@ -2444,7 +2451,7 @@ fn snapshot_commentary(
     }
     let mut settings_fb = Framebuffer::new(1280, 720);
     draw_menu_background(&mut settings_fb, &theme);
-    draw_display_overlay(&mut settings_fb, &theme, &settings_menu, &display);
+    draw_display_overlay(&mut settings_fb, &theme, &settings_menu, &display, None);
     write_bmp(&settings_fb, &format!("{dir}/commentary_settings.bmp"))?;
 
     // Cuadro de partido con los kits elegidos: base de las capturas del relato.
@@ -4261,6 +4268,7 @@ fn draw_display_overlay(
     theme: &Theme,
     menu: &DisplayMenu,
     display: &DisplayConfig,
+    voice: Option<&VoiceStatus>,
 ) -> Vec<MenuHit> {
     let mut hits = Vec::new();
     let width = fb.width() as i32;
@@ -4316,7 +4324,11 @@ fn draw_display_overlay(
                 theme.panel.lerp(theme.background, 0.3),
             );
         }
-        let label = text::truncate(&menu.label(index, display), rect.2 - 28, 1);
+        let option_label = match voice {
+            Some(status) => menu.label_with_voice(index, display, Some(status)),
+            None => menu.label(index, display),
+        };
+        let label = text::truncate(&option_label, rect.2 - 28, 1);
         text::draw_text(
             fb,
             rect.0 + 14,
@@ -5051,7 +5063,7 @@ fn draw_pause_menu(
                 fb,
                 content_x,
                 content_y + (offset + active.len() as i32 + 1) * line_height,
-                "Relato: N prende/apaga · V subtítulos · F6/F7 volumen",
+                "Relato: N prende/apaga · V subtítulos · F6/F7 volumen · F8 voz",
                 theme.dim,
                 1,
             );
@@ -7159,20 +7171,22 @@ fn play_match(
                                 1.6,
                             ));
                         }
-                        // Relato en pantalla: prender/apagar, subtítulos y
-                        // volumen, sin salir del partido.
+                        // Relato en pantalla: prender/apagar, subtítulos,
+                        // volumen y voz, sin salir del partido.
                         Key::N => {
                             commentary = commentary.toggled_enabled();
                             narrative_session.set_settings(commentary, audio);
                             persist_commentary(commentary);
+                            let status = VoiceStatus::from_audio(audio);
                             banner = Some(Banner::new(
                                 format!(
-                                    "Relato: {}",
+                                    "Relato: {} · voz: {}",
                                     if commentary.enabled {
                                         "activado"
                                     } else {
                                         "desactivado"
-                                    }
+                                    },
+                                    status.label()
                                 ),
                                 1.6,
                             ));
@@ -7205,6 +7219,21 @@ fn play_match(
                             banner = Some(Banner::new(
                                 format!("Volumen del relato: {}%", commentary.volume_percent()),
                                 1.4,
+                            ));
+                        }
+                        Key::F8 => {
+                            // La voz se apaga sin apagar el relato escrito.
+                            commentary = commentary.toggled_voice();
+                            narrative_session.set_settings(commentary, audio);
+                            persist_commentary(commentary);
+                            let status = VoiceStatus::from_audio(audio);
+                            banner = Some(Banner::new(
+                                format!(
+                                    "Voz del relato: {} · {}",
+                                    if commentary.voice { "sí" } else { "no" },
+                                    status.label()
+                                ),
+                                1.6,
                             ));
                         }
                         other => {
@@ -8045,6 +8074,11 @@ fn play_match(
             }
         }
         draw_event_feed(fb, &feed);
+        // Estado de la voz del relato: se ve siempre (Piper/SAPI/sin voz) y
+        // recuerda que F8 la apaga.
+        if replay.is_none() && celebration.is_none() {
+            draw_voice_badge(fb, &VoiceStatus::from_audio(audio));
+        }
         if replay.is_none() && celebration.is_none() {
             let moments_x = fb.width() as i32 - 450;
             rb_render::draw_moment_bar(fb, &moments, moments_x, 64);
@@ -15022,7 +15056,7 @@ mod tests {
         );
         let mut fb = Framebuffer::new(1280, 720);
         fb.clear(Color::rgb(10, 20, 30));
-        let hits = draw_display_overlay(&mut fb, &theme, &menu, &display);
+        let hits = draw_display_overlay(&mut fb, &theme, &menu, &display, None);
         assert_eq!(hits.len(), menu.options.len());
         for hit in &hits {
             let (x, y, w, h) = hit.rect;

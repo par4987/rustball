@@ -15,8 +15,11 @@
 //!   [`MatchNarrative`] aporta los datos del torneo, y [`NarrativeSession`]
 //!   administra la observación periódica, la cola de relato de
 //!   [`AudioEngine`] y los subtítulos que se muestran y expiran.
-//! - **Ajustes del relato**: [`CommentarySettings`] con el interruptor, los
-//!   subtítulos y el volumen, que la app persiste junto a sus preferencias.
+//! - **Ajustes del relato**: [`CommentarySettings`] con el interruptor, la voz,
+//!   los subtítulos y el volumen, que la app persiste junto a sus preferencias.
+//! - **Voz del relato**: [`VoiceStatus`] muestra el motor TTS efectivo
+//!   (Piper/SAPI/texto) y [`apply_commentary_audio`] conecta los ajustes con el
+//!   bus [`AudioBus::Voice`] del mezclador.
 //!
 //! Es lógica pura de presentación: no abre ventanas ni dispositivo de audio, así
 //! que todo se puede probar sin ventana.
@@ -28,8 +31,8 @@
 use std::collections::VecDeque;
 
 use rb_audio::{
-    AudioEngine, CommentaryLine, MatchOutcome, NarrativeCategory, NarrativeContext, Scoreline,
-    StadiumEvent, TeamNarrative, TeamStyle, TournamentNarrative,
+    AudioBus, AudioEngine, CommentaryLine, MatchOutcome, NarrativeCategory, NarrativeContext,
+    Scoreline, StadiumEvent, TeamNarrative, TeamStyle, TournamentNarrative, VoiceBackend,
 };
 use rb_comp::{MatchPhase as SchedulePhase, MatchResult, Season};
 use rb_core::json::Json;
@@ -132,21 +135,23 @@ pub fn kits_are_distinct(colors: &MatchKitColors) -> bool {
 /// Paso del volumen del relato por toque.
 pub const COMMENTARY_VOLUME_STEP: f32 = 0.1;
 
-/// Preferencias del relato en pantalla.
+/// Preferencias del relato en pantalla y en voz.
 ///
 /// Se guardan con las preferencias de la app (ver `display.json`) y se pueden
 /// cambiar en el menú de pantalla (F10) o en pleno partido.
 ///
-/// El relato de Rustball es texto: `rb-audio` no sintetiza voz. Por eso
-/// `volume` regula qué tan presente está el relato: cuántas líneas puede
-/// soltar cada observación y cuánto se agacha el ambiente de tribuna mientras
-/// hay un subtítulo visible.
+/// El relato tiene texto y voz sintetizada: `volume` es la ganancia del bus
+/// [`AudioBus::Voice`] (además de regular cuántas líneas se muestran y cuánto se
+/// agacha la tribuna mientras hay un subtítulo visible), así el volumen afecta
+/// el audio real de la voz, no sólo la cantidad de texto.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct CommentarySettings {
     /// Relato prendido o apagado (también apaga los subtítulos).
     pub enabled: bool,
     /// Mostrar los subtítulos del relator.
     pub subtitles: bool,
+    /// Voz sintetizada del relato (Piper/SAPI); apagada queda sólo el texto.
+    pub voice: bool,
     /// Volumen del relato en `[0, 1]`.
     pub volume: f32,
 }
@@ -156,6 +161,7 @@ impl Default for CommentarySettings {
         Self {
             enabled: true,
             subtitles: true,
+            voice: true,
             volume: 0.7,
         }
     }
@@ -188,6 +194,15 @@ impl CommentarySettings {
     pub fn toggled_subtitles(self) -> Self {
         Self {
             subtitles: !self.subtitles,
+            ..self
+        }
+        .clamped()
+    }
+
+    /// Prende/apaga la voz del relato (el texto sigue igual).
+    pub fn toggled_voice(self) -> Self {
+        Self {
+            voice: !self.voice,
             ..self
         }
         .clamped()
@@ -241,8 +256,9 @@ impl CommentarySettings {
     /// Texto corto del estado, para banners y menús.
     pub fn summary(self) -> String {
         format!(
-            "Relato {} · subtítulos {} · volumen {}%",
+            "Relato {} · voz {} · subtítulos {} · volumen {}%",
             if self.enabled { "sí" } else { "no" },
+            if self.voice { "sí" } else { "no" },
             if self.subtitles { "sí" } else { "no" },
             self.volume_percent()
         )
@@ -253,6 +269,7 @@ impl CommentarySettings {
         Json::Obj(vec![
             ("enabled".into(), Json::Bool(self.enabled)),
             ("subtitles".into(), Json::Bool(self.subtitles)),
+            ("voice".into(), Json::Bool(self.voice)),
             ("volume".into(), Json::Num(self.volume as f64)),
         ])
     }
@@ -270,6 +287,10 @@ impl CommentarySettings {
                 .get("subtitles")
                 .and_then(Json::as_bool)
                 .unwrap_or(defaults.subtitles),
+            voice: value
+                .get("voice")
+                .and_then(Json::as_bool)
+                .unwrap_or(defaults.voice),
             volume: value
                 .get("volume")
                 .and_then(Json::as_f64)
@@ -277,6 +298,99 @@ impl CommentarySettings {
                 .unwrap_or(defaults.volume),
         }
         .clamped()
+    }
+}
+
+/// Aplica los ajustes del relato al motor de audio.
+///
+/// Además de prender/apagar el texto, conecta el interruptor y el volumen con
+/// el bus [`AudioBus::Voice`] del mezclador: es el que escala la voz sintetizada
+/// que realmente suena (y el que la mutea cuando el relato o la voz se apagan).
+pub fn apply_commentary_audio(settings: CommentarySettings, audio: &mut AudioEngine) {
+    let settings = settings.clamped();
+    audio.set_commentary_enabled(settings.enabled);
+    audio.narrative_mut().set_enabled(settings.enabled);
+    audio.narrative_mut().set_max_lines(settings.max_lines());
+    // El volumen del relato es la ganancia del bus de voz: sin esto F6/F7 sólo
+    // cambiarían cuántas líneas se muestran y la voz sonaría siempre igual.
+    audio.set_bus_volume(AudioBus::Voice, settings.volume);
+    let voice_on = settings.enabled && settings.voice;
+    audio.set_bus_muted(AudioBus::Voice, !voice_on);
+    audio.set_voice_enabled(voice_on);
+}
+
+/// Estado de la voz del relato, para mostrarlo en el HUD y en los ajustes.
+///
+/// Lo arma [`VoiceStatus::from_audio`] desde el motor real: el motor TTS
+/// elegido (Piper/SAPI/texto) y si la voz está prendida.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VoiceStatus {
+    /// Motor TTS efectivo.
+    pub backend: VoiceBackend,
+    /// ¿La voz está prendida?
+    pub enabled: bool,
+}
+
+impl VoiceStatus {
+    /// Foto del estado de voz del motor de audio.
+    pub fn from_audio(audio: &AudioEngine) -> Self {
+        let voice = audio.voice();
+        Self {
+            backend: voice.backend(),
+            enabled: voice.is_enabled(),
+        }
+    }
+
+    /// ¿Hay voz sintetizada habilitada?
+    pub fn is_speaking(&self) -> bool {
+        self.enabled && self.backend.is_synthesized()
+    }
+
+    /// Etiqueta corta del motor para el HUD.
+    pub fn short_label(&self) -> &'static str {
+        if !self.enabled {
+            return "OFF";
+        }
+        match self.backend {
+            VoiceBackend::Piper => "PIPER",
+            VoiceBackend::Sapi => "SAPI",
+            VoiceBackend::TextOnly => "SIN VOZ",
+        }
+    }
+
+    /// Etiqueta larga del estado para ajustes y banners.
+    pub fn label(&self) -> &'static str {
+        if !self.enabled {
+            return "apagada";
+        }
+        match self.backend {
+            VoiceBackend::Piper => "Piper (neuronal)",
+            VoiceBackend::Sapi => "SAPI (Windows)",
+            VoiceBackend::TextOnly => "sin voz (texto)",
+        }
+    }
+
+    /// Línea compacta del indicador del HUD.
+    pub fn hud_label(&self) -> String {
+        if !self.enabled {
+            "VOZ: OFF · F8".to_string()
+        } else if self.backend.is_synthesized() {
+            format!("VOZ: {} · F8", self.short_label())
+        } else {
+            format!("VOZ: {}", self.short_label())
+        }
+    }
+
+    /// Color del indicador: verde Piper, celeste SAPI, ámbar sin voz, gris off.
+    pub fn color(&self) -> Color {
+        if !self.enabled {
+            return Color::rgb(150, 160, 170);
+        }
+        match self.backend {
+            VoiceBackend::Piper => Color::rgb(120, 220, 140),
+            VoiceBackend::Sapi => Color::rgb(90, 200, 255),
+            VoiceBackend::TextOnly => Color::rgb(255, 205, 72),
+        }
     }
 }
 
@@ -1044,23 +1158,25 @@ impl NarrativeSession {
         !self.feed.is_empty()
     }
 
-    /// Aplica los ajustes al motor de audio: relato prendido/apagado y
-    /// cantidad máxima de líneas por observación.
+    /// Aplica los ajustes al motor de audio: relato prendido/apagado, voz y
+    /// bus de voz con el volumen elegido (ver [`apply_commentary_audio`]).
     pub fn apply_audio(&self, audio: &mut AudioEngine) {
-        audio.set_commentary_enabled(self.settings.enabled);
-        audio.narrative_mut().set_enabled(self.settings.enabled);
-        audio
-            .narrative_mut()
-            .set_max_lines(self.settings.max_lines());
+        apply_commentary_audio(self.settings, audio);
     }
 
     /// Cambia los ajustes: si se apaga, vacía la cola y los subtítulos.
+    ///
+    /// Con la voz (o el relato) apagada también descarta la voz pendiente: no
+    /// tiene sentido sintetizar frases que el bus ya no va a dejar sonar.
     pub fn set_settings(&mut self, settings: CommentarySettings, audio: &mut AudioEngine) {
         self.settings = settings.clamped();
         if !self.settings.enabled {
             self.feed.clear();
             self.pending_events.clear();
             audio.commentary_mut().clear();
+        }
+        if !self.settings.enabled || !self.settings.voice {
+            audio.voice_mut().cancel_pending();
         }
         self.apply_audio(audio);
     }
@@ -1175,6 +1291,32 @@ pub fn category_color(category: NarrativeCategory) -> Color {
         NarrativeCategory::Style => Color::rgb(210, 160, 255),
         NarrativeCategory::Boredom => Color::rgb(170, 180, 190),
     }
+}
+
+/// Y del indicador de voz del HUD: arriba a la derecha, sobre la barra de
+/// momentos y lejos del marcador y del radar.
+pub const VOICE_BADGE_Y: i32 = 12;
+
+/// Dibuja el estado de la voz del relato en el HUD (arriba a la derecha).
+///
+/// Es el mismo texto que se prueba sin ventana en [`VoiceStatus::hud_label`]:
+/// motor efectivo (Piper/SAPI/sin voz) y, si hay voz, la tecla que la apaga.
+pub fn draw_voice_badge(fb: &mut Framebuffer, status: &VoiceStatus) {
+    let label = status.hud_label();
+    let scale = 1;
+    let width = text::text_width(&label, scale);
+    let height = text::text_height(scale);
+    let x = (fb.width() as i32 - width - 16).max(0);
+    let y = VOICE_BADGE_Y;
+    fb.blend_rect(
+        x - 6,
+        y - 3,
+        width + 12,
+        height + 6,
+        Color::rgb(6, 12, 16),
+        0.62,
+    );
+    text::draw_text(fb, x, y, &label, status.color(), scale);
 }
 
 /// Dibuja el cartel de la pausa de escena (no tapa el marcador).
@@ -1319,6 +1461,7 @@ fn draw_kit_row(fb: &mut Framebuffer, x: i32, y: i32, label: &str, choice: rb_ui
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rb_audio::{SilentTts, TtsProvider};
     use rb_data::CompetitionRules;
     use rb_sim::MatchConfig;
 
@@ -1711,8 +1854,10 @@ mod tests {
     fn settings_toggle_and_volume_scale_the_relato() {
         let settings = CommentarySettings::default();
         assert!(settings.enabled);
+        assert!(settings.voice);
         assert!(!settings.toggled_enabled().enabled);
         assert!(!settings.toggled_subtitles().subtitles);
+        assert!(!settings.toggled_voice().voice);
         assert!((settings.stepped_volume(1).volume - 0.8).abs() < 1e-5);
         assert!((settings.stepped_volume(-1).volume - 0.6).abs() < 1e-5);
         let mut loud = settings;
@@ -1749,6 +1894,7 @@ mod tests {
         let settings = CommentarySettings {
             enabled: false,
             subtitles: true,
+            voice: false,
             volume: 0.4,
         };
         assert_eq!(CommentarySettings::from_json(&settings.to_json()), settings);
@@ -1757,8 +1903,147 @@ mod tests {
             CommentarySettings::from_json(&legacy),
             CommentarySettings::default()
         );
+        // Un display.json viejo sin `voice` recupera la voz prendida.
+        let without_voice = Json::Obj(vec![("volume".into(), Json::Num(0.3))]);
+        assert!(CommentarySettings::from_json(&without_voice).voice);
         let out_of_range = Json::Obj(vec![("volume".into(), Json::Num(9.0))]);
         assert_eq!(CommentarySettings::from_json(&out_of_range).volume, 1.0);
+    }
+
+    #[test]
+    fn commentary_settings_drive_the_voice_bus() {
+        let mut audio = AudioEngine::silent();
+        let settings = CommentarySettings {
+            enabled: true,
+            subtitles: true,
+            voice: true,
+            volume: 0.4,
+        };
+        apply_commentary_audio(settings, &mut audio);
+        assert_eq!(audio.bus_volume(AudioBus::Voice), 0.4);
+        assert!(!audio.bus_muted(AudioBus::Voice));
+        assert!(audio.is_commentary_enabled());
+        assert!(audio.is_voice_enabled());
+
+        // F6/F7: el volumen llega al bus, no sólo a las líneas mostradas.
+        apply_commentary_audio(settings.stepped_volume(1), &mut audio);
+        assert!((audio.bus_volume(AudioBus::Voice) - 0.5).abs() < 1e-5);
+        assert_eq!(settings.stepped_volume(1).max_lines(), settings.max_lines());
+
+        // F8: voz apagada (el texto sigue) => bus muteado y voz deshabilitada.
+        let text_only = CommentarySettings {
+            voice: false,
+            ..settings
+        };
+        apply_commentary_audio(text_only, &mut audio);
+        assert!(audio.is_commentary_enabled());
+        assert!(!audio.is_voice_enabled());
+        assert!(audio.bus_muted(AudioBus::Voice));
+        assert_eq!(audio.bus_volume(AudioBus::Voice), 0.4);
+
+        // N: relato apagado => también apaga voz y comentario.
+        apply_commentary_audio(settings.toggled_enabled(), &mut audio);
+        assert!(!audio.is_commentary_enabled());
+        assert!(!audio.is_voice_enabled());
+        assert!(audio.bus_muted(AudioBus::Voice));
+    }
+
+    #[test]
+    fn voice_status_reports_the_effective_backend() {
+        let mut audio = AudioEngine::silent();
+        let status = VoiceStatus::from_audio(&audio);
+        assert_eq!(status.backend, VoiceBackend::TextOnly);
+        assert!(status.enabled);
+        assert!(!status.is_speaking());
+        assert_eq!(status.label(), "sin voz (texto)");
+        assert_eq!(status.hud_label(), "VOZ: SIN VOZ");
+
+        // Un motor con voz disponible se muestra como tal.
+        audio
+            .voice_mut()
+            .set_provider(VoiceBackend::Piper, Box::new(SilentTts));
+        let status = VoiceStatus::from_audio(&audio);
+        assert_eq!(status.backend, VoiceBackend::Piper);
+        assert!(status.is_speaking());
+        assert_eq!(status.label(), "Piper (neuronal)");
+        assert!(status.hud_label().contains("PIPER"));
+        assert!(status.hud_label().contains("F8"));
+
+        audio
+            .voice_mut()
+            .set_provider(VoiceBackend::Sapi, Box::new(SilentTts));
+        assert_eq!(VoiceStatus::from_audio(&audio).label(), "SAPI (Windows)");
+
+        // Apagada se ve OFF y no promete la tecla de encendido.
+        audio.set_voice_enabled(false);
+        let status = VoiceStatus::from_audio(&audio);
+        assert!(!status.enabled);
+        assert_eq!(status.label(), "apagada");
+        assert_eq!(status.hud_label(), "VOZ: OFF · F8");
+    }
+
+    #[test]
+    fn voice_lines_are_synthesized_into_the_mixer_when_the_voice_is_on() {
+        /// Proveedor falso: sintetiza siempre un tono corto, sin dispositivo.
+        struct ToneTts;
+
+        impl TtsProvider for ToneTts {
+            fn name(&self) -> &'static str {
+                "tono"
+            }
+
+            fn synthesize(&mut self, text: &str, sample_rate: u32) -> Option<Vec<f32>> {
+                if text.trim().is_empty() || sample_rate == 0 {
+                    return None;
+                }
+                Some(vec![0.25; 128])
+            }
+        }
+
+        let mut audio = AudioEngine::silent();
+        audio
+            .voice_mut()
+            .set_provider(VoiceBackend::Piper, Box::new(ToneTts));
+        apply_commentary_audio(CommentarySettings::default(), &mut audio);
+        assert!(audio.speak_text("Gol de Río Plate"));
+        audio.update();
+        assert_eq!(audio.voice().played(), 1, "la voz se sintetizó y sonó");
+        assert_eq!(audio.voice().failed(), 0);
+
+        // Con la voz apagada no se encola nada nuevo.
+        apply_commentary_audio(
+            CommentarySettings {
+                voice: false,
+                ..CommentarySettings::default()
+            },
+            &mut audio,
+        );
+        assert!(!audio.speak_text("Otra línea"));
+        audio.update();
+        assert_eq!(audio.voice().played(), 1);
+    }
+
+    #[test]
+    fn voice_badge_draws_without_window() {
+        let status = VoiceStatus {
+            backend: VoiceBackend::Piper,
+            enabled: true,
+        };
+        let mut fb = Framebuffer::new(640, 360);
+        fb.clear(Color::BLACK);
+        draw_voice_badge(&mut fb, &status);
+        assert!(fb.pixels().iter().any(|pixel| *pixel != 0));
+        // Determinista.
+        let mut again = Framebuffer::new(640, 360);
+        again.clear(Color::BLACK);
+        draw_voice_badge(&mut again, &status);
+        assert_eq!(fb.pixels(), again.pixels());
+        // Vive arriba a la derecha: la mitad izquierda queda limpia.
+        for y in 0..fb.height() {
+            for x in 0..(fb.width() / 2) as i32 {
+                assert_eq!(fb.get_pixel(x, y as i32), Some(Color::BLACK));
+            }
+        }
     }
 
     #[test]

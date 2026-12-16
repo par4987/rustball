@@ -22,7 +22,7 @@ use rb_render::{
 };
 use rb_ui::CoachSettings;
 
-use crate::match_wire::CommentarySettings;
+use crate::match_wire::{CommentarySettings, VoiceStatus};
 
 /// Nombre del archivo de configuración de pantalla dentro de `saves/`.
 pub const DISPLAY_FILE: &str = "display.json";
@@ -156,6 +156,8 @@ pub enum DisplayOption {
     Resolution(u32, u32),
     /// Prende/apaga el relato del partido.
     CommentaryEnabled,
+    /// Prende/apaga la voz del relato (muestra el motor efectivo).
+    CommentaryVoice,
     /// Prende/apaga los subtítulos del relato.
     CommentarySubtitles,
     /// Volumen del relato (cicla 0 → 100%).
@@ -176,6 +178,7 @@ impl DisplayMenu {
         let mut options = vec![
             DisplayOption::Fullscreen,
             DisplayOption::CommentaryEnabled,
+            DisplayOption::CommentaryVoice,
             DisplayOption::CommentarySubtitles,
             DisplayOption::CommentaryVolume,
         ];
@@ -201,6 +204,17 @@ impl DisplayMenu {
 
     /// Texto de una opción; la resolución activa se marca con `*`.
     pub fn label(&self, index: usize, config: &DisplayConfig) -> String {
+        self.label_with_voice(index, config, None)
+    }
+
+    /// Como [`DisplayMenu::label`], pero la opción de voz muestra además el
+    /// motor TTS efectivo (Piper/SAPI/sin voz) cuando se conoce.
+    pub fn label_with_voice(
+        &self,
+        index: usize,
+        config: &DisplayConfig,
+        voice: Option<&VoiceStatus>,
+    ) -> String {
         match self.options.get(index) {
             Some(DisplayOption::Fullscreen) => format!(
                 "Pantalla completa: {}",
@@ -222,6 +236,15 @@ impl DisplayMenu {
                     "no"
                 }
             ),
+            Some(DisplayOption::CommentaryVoice) => {
+                let state = if config.commentary.voice { "sí" } else { "no" };
+                match voice {
+                    Some(status) if config.commentary.voice => {
+                        format!("Voz del relato: {state} · {}", status.label())
+                    }
+                    _ => format!("Voz del relato: {state}"),
+                }
+            }
             Some(DisplayOption::CommentarySubtitles) => format!(
                 "Subtítulos del relato: {}",
                 if config.commentary.subtitles {
@@ -264,6 +287,9 @@ impl DisplayMenu {
             }
             Some(DisplayOption::CommentaryEnabled) => {
                 config.commentary = config.commentary.toggled_enabled()
+            }
+            Some(DisplayOption::CommentaryVoice) => {
+                config.commentary = config.commentary.toggled_voice()
             }
             Some(DisplayOption::CommentarySubtitles) => {
                 config.commentary = config.commentary.toggled_subtitles()
@@ -311,6 +337,7 @@ mod tests {
             commentary: CommentarySettings {
                 enabled: false,
                 subtitles: true,
+                voice: false,
                 volume: 0.4,
             },
         };
@@ -392,6 +419,11 @@ mod tests {
         assert!(!config.commentary.enabled);
         assert!(menu.label(menu.cursor, &config).contains("no"));
 
+        menu.cursor = index(&menu, DisplayOption::CommentaryVoice);
+        assert!(menu.activate(&mut config));
+        assert!(!config.commentary.voice);
+        assert!(menu.label(menu.cursor, &config).contains("no"));
+
         menu.cursor = index(&menu, DisplayOption::CommentarySubtitles);
         assert!(menu.activate(&mut config));
         assert!(!config.commentary.subtitles);
@@ -404,6 +436,52 @@ mod tests {
         config.commentary.volume = 1.0;
         assert!(menu.activate(&mut config));
         assert_eq!(config.commentary.volume, 0.0);
+    }
+
+    #[test]
+    fn voice_option_shows_the_effective_tts_engine() {
+        use rb_audio::VoiceBackend;
+
+        let config = DisplayConfig::default();
+        let menu = DisplayMenu::new(&config, &[(1920, 1080)], (1920, 1080));
+        let index = menu
+            .options
+            .iter()
+            .position(|option| *option == DisplayOption::CommentaryVoice)
+            .unwrap();
+
+        // Sin estado de voz se muestra sólo el interruptor.
+        assert_eq!(menu.label(index, &config), "Voz del relato: sí");
+
+        // Con el estado del motor se ve cuál voz va a sonar.
+        let piper = VoiceStatus {
+            backend: VoiceBackend::Piper,
+            enabled: true,
+        };
+        assert_eq!(
+            menu.label_with_voice(index, &config, Some(&piper)),
+            "Voz del relato: sí · Piper (neuronal)"
+        );
+        let text = VoiceStatus {
+            backend: VoiceBackend::TextOnly,
+            enabled: true,
+        };
+        assert!(menu
+            .label_with_voice(index, &config, Some(&text))
+            .contains("sin voz"));
+
+        // Apagada no promete motor.
+        let off = DisplayConfig {
+            commentary: CommentarySettings {
+                voice: false,
+                ..config.commentary
+            },
+            ..config
+        };
+        assert_eq!(
+            menu.label_with_voice(index, &off, Some(&piper)),
+            "Voz del relato: no"
+        );
     }
 
     #[test]
