@@ -101,7 +101,10 @@ En multijugador el segundo bloque de teclado usa el numérico (`Num0` pasar,
 | `rb-ui` | pantallas, modos offline, editor, carrera y Game Plan |
 | `rb-app` | binario `rustball`: bucle de juego en ventana, CLI y consola interactiva |
 
-Más detalle en [DESIGN.md](DESIGN.md) y [STATUS.md](STATUS.md).
+Más detalle en [DESIGN.md](DESIGN.md) y [STATUS.md](STATUS.md). La arquitectura
+real del código (crates, dependencias y flujo de datos de un frame y de un
+partido) está en [docs/ARQUITECTURA.md](docs/ARQUITECTURA.md), y el motor de
+partido paso a paso en [docs/PARTIDO.md](docs/PARTIDO.md).
 
 ## Contenido y datos
 

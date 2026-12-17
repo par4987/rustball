@@ -2,6 +2,11 @@
 
 Todo lo que vive en `docs/`. Las capturas y GIFs están en `media/`.
 
+## Arquitectura y motor
+
+- [ARQUITECTURA.md](ARQUITECTURA.md) — los 8 crates, dependencias sin ciclos, módulos principales y flujo de datos de un frame y de un partido completo.
+- [PARTIDO.md](PARTIDO.md) — el motor de partido paso a paso: estados, reinicios, reglas, IA y métricas.
+
 ## Juego y presentación
 
 - [COMPETENCIA.md](COMPETENCIA.md) — qué presentamos en la Contextmaxxing Competition, pitch y hashtags.
