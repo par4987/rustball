@@ -243,6 +243,9 @@ impl Playlist {
                 Cue::new(MenuTrack::Tension)
                     .with_fadeout_start(18.0)
                     .with_fadeout(1.6),
+                Cue::new(MenuTrack::Victory)
+                    .with_fadeout_start(14.0)
+                    .with_fadeout(1.6),
             ],
             PlaylistKind::Highlight => vec![
                 Cue::new(MenuTrack::Tension)
@@ -540,7 +543,7 @@ mod tests {
     #[test]
     fn playlist_rotates_in_order_and_wraps() {
         let playlist = Playlist::standard(PlaylistKind::Menu);
-        assert_eq!(playlist.len(), 3);
+        assert_eq!(playlist.len(), MenuTrack::COUNT);
         let first = playlist.cue(0).expect("cue 0");
         let second = playlist.cue(1).expect("cue 1");
         let third = playlist.cue(2).expect("cue 2");

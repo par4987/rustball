@@ -430,6 +430,7 @@ fn event_delay(event: StadiumEvent) -> f32 {
         StadiumEvent::Shot { .. } => 0.05,
         StadiumEvent::Save => 0.06,
         StadiumEvent::Foul => 0.08,
+        StadiumEvent::Offside => 0.08,
         StadiumEvent::FreeKick => 0.08,
         StadiumEvent::Corner => 0.06,
         StadiumEvent::Penalty => 0.08,
@@ -510,6 +511,13 @@ pub(crate) fn phrase(
             2 => "¡Silbato y falta! ¡Se juega cortado!".to_string(),
             3 => "¡Ufa, qué dura la entrada! ¡Cobró falta!".to_string(),
             _ => "¡Falta clara! ¡La tribuna protesta!".to_string(),
+        },
+        StadiumEvent::Offside => match variant {
+            0 => "¡Offside! ¡Se levanta la bandera y se corta la jugada!".to_string(),
+            1 => "¡Ojo con eso! ¡Estaba adelantado y el linier no perdona!".to_string(),
+            2 => "¡Offside claro! ¡La tribuna protesta y la jugada se anula!".to_string(),
+            3 => "¡Se fue antes! ¡Bandera del juez de línea, offside!".to_string(),
+            _ => "¡Offside! ¡Se enfría la jugada y el estadio se queja!".to_string(),
         },
         StadiumEvent::FreeKick => match variant {
             0 => "¡Tiro libre! ¡Se acomoda la barrera!".to_string(),

@@ -574,9 +574,10 @@ impl Prosody {
             | StadiumEvent::Shot { .. }
             | StadiumEvent::Save
             | StadiumEvent::Corner => Prosody::CHANCE,
-            StadiumEvent::Foul | StadiumEvent::FreeKick | StadiumEvent::Card { .. } => {
-                Prosody::FOUL
-            }
+            StadiumEvent::Foul
+            | StadiumEvent::Offside
+            | StadiumEvent::FreeKick
+            | StadiumEvent::Card { .. } => Prosody::FOUL,
             StadiumEvent::AddedTime | StadiumEvent::FullTime => Prosody::FINAL,
         }
     }

@@ -12,7 +12,7 @@
 
 use std::fmt;
 
-use crate::{CrowdReaction, Sound};
+use crate::{CrowdMood, CrowdReaction, Sound};
 
 /// Lado de la cancha.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -126,11 +126,213 @@ impl Scoreline {
     pub fn crowd_bias(self) -> f32 {
         (self.tension() - 0.45) * 0.4
     }
+
+    /// Resultado del partido desde el punto de vista del local.
+    pub fn outcome(self) -> MatchResult {
+        MatchResult::from_scoreline(self)
+    }
 }
 
 impl fmt::Display for Scoreline {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{}-{}", self.home, self.away)
+    }
+}
+
+/// Resultado de un partido desde el punto de vista del equipo local.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum MatchResult {
+    /// Ganó el local.
+    HomeWin,
+    /// Empate.
+    Draw,
+    /// Ganó el visitante.
+    AwayWin,
+}
+
+impl MatchResult {
+    /// Cantidad de resultados.
+    pub const COUNT: usize = 3;
+
+    /// Todos los resultados.
+    pub const ALL: [MatchResult; MatchResult::COUNT] = [
+        MatchResult::HomeWin,
+        MatchResult::Draw,
+        MatchResult::AwayWin,
+    ];
+
+    /// Resultado que corresponde a un marcador.
+    pub fn from_scoreline(scoreline: Scoreline) -> Self {
+        match scoreline.diff() {
+            diff if diff > 0 => MatchResult::HomeWin,
+            diff if diff < 0 => MatchResult::AwayWin,
+            _ => MatchResult::Draw,
+        }
+    }
+
+    /// ¿Ganó el local?
+    pub fn is_home_win(self) -> bool {
+        self == MatchResult::HomeWin
+    }
+
+    /// Texto para UI y logs.
+    pub fn label(self) -> &'static str {
+        match self {
+            MatchResult::HomeWin => "Gana el local",
+            MatchResult::Draw => "Empate",
+            MatchResult::AwayWin => "Gana el visitante",
+        }
+    }
+}
+
+/// Momento del partido: marcador más reloj.
+///
+/// El marcador solo ya define la tensión ([`Scoreline::tension`]); el reloj
+/// agrega la presión del final: con resultado ajustado y poco tiempo por jugar
+/// la tribuna se pone más expectante. Sin reloj (`total` en cero) el momento es
+/// exactamente el marcador, así que la mezcla por defecto no cambia.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MatchMoment {
+    scoreline: Scoreline,
+    elapsed: f32,
+    total: f32,
+}
+
+impl MatchMoment {
+    /// Momento con marcador y reloj del partido en segundos.
+    ///
+    /// El tiempo transcurrido se recorta a `[0, total]`; un total no positivo
+    /// significa "sin reloj".
+    pub fn new(scoreline: Scoreline, elapsed: f32, total: f32) -> Self {
+        let total = if total.is_finite() && total > 0.0 {
+            total
+        } else {
+            0.0
+        };
+        let elapsed = if elapsed.is_finite() {
+            elapsed.clamp(0.0, total.max(0.0))
+        } else {
+            0.0
+        };
+        Self {
+            scoreline,
+            elapsed,
+            total,
+        }
+    }
+
+    /// Momento sin reloj: solo manda el marcador.
+    pub fn from_scoreline(scoreline: Scoreline) -> Self {
+        Self::new(scoreline, 0.0, 0.0)
+    }
+
+    /// Marcador del momento.
+    pub fn scoreline(self) -> Scoreline {
+        self.scoreline
+    }
+
+    /// Segundos jugados.
+    pub fn elapsed(self) -> f32 {
+        self.elapsed
+    }
+
+    /// Duración total del partido (0 = sin reloj).
+    pub fn total(self) -> f32 {
+        self.total
+    }
+
+    /// ¿Hay reloj?
+    pub fn is_known(self) -> bool {
+        self.total > 0.0
+    }
+
+    /// Progreso del partido en [0, 1] (0 sin reloj).
+    pub fn progress(self) -> f32 {
+        if self.is_known() {
+            (self.elapsed / self.total).clamp(0.0, 1.0)
+        } else {
+            0.0
+        }
+    }
+
+    /// Fracción de partido que falta, en [0, 1] (1 sin reloj).
+    pub fn remaining(self) -> f32 {
+        1.0 - self.progress()
+    }
+
+    /// ¿Se terminó el tiempo?
+    pub fn is_final(self) -> bool {
+        self.is_known() && self.remaining() <= f32::EPSILON
+    }
+
+    /// Cuán ajustado es el resultado en [0, 1]: 1 empatado y baja con la
+    /// diferencia (a partir de tres goles ya no hay suspenso).
+    pub fn closeness(self) -> f32 {
+        (1.0 - self.scoreline.diff().unsigned_abs() as f32 / 3.0).clamp(0.0, 1.0)
+    }
+
+    /// Presión del reloj en [0, 1]: crece rápido en el tramo final.
+    pub fn time_pressure(self) -> f32 {
+        if !self.is_known() {
+            return 0.0;
+        }
+        let u = ((self.progress() - 0.55) / 0.45).clamp(0.0, 1.0);
+        u * u * (3.0 - 2.0 * u)
+    }
+
+    /// Expectativa del final en [0, 1]: resultado ajustado y poco tiempo.
+    pub fn expectation(self) -> f32 {
+        self.closeness() * self.time_pressure()
+    }
+
+    /// Tensión de la tribuna en [0, 1], con la presión del final encima de la
+    /// que ya aporta el marcador.
+    pub fn tension(self) -> f32 {
+        let base = self.scoreline.tension();
+        if !self.is_known() {
+            return base;
+        }
+        (base + (1.0 - base) * 0.35 * self.expectation()).clamp(0.0, 1.0)
+    }
+
+    /// Sesgo de intensidad de tribuna en [0, 1] o negativo, como
+    /// [`Scoreline::crowd_bias`] pero con la expectativa del final sumada.
+    pub fn crowd_bias(self) -> f32 {
+        let base = self.scoreline.crowd_bias();
+        if !self.is_known() {
+            return base;
+        }
+        (base + 0.15 * self.expectation()).clamp(-0.2, 0.4)
+    }
+
+    /// Humor de tribuna sugerido por el momento.
+    pub fn mood(self) -> CrowdMood {
+        CrowdMood::from_intensity(self.tension())
+    }
+
+    /// Humor del canto sugerido por el momento (mismo modelo que el ambiente).
+    pub fn chant_mood(self) -> CrowdMood {
+        self.mood()
+    }
+
+    /// Reacción de tribuna del momento, si hay una clara.
+    ///
+    /// Al terminar el partido es la celebración (si gana el local) o el
+    /// murmullo bajo de la derrota/empate; cerca del final de un partido
+    /// ajustado, la expectativa contenida.
+    pub fn reaction(self) -> Option<CrowdReaction> {
+        if self.is_final() {
+            return Some(if self.scoreline.outcome().is_home_win() {
+                CrowdReaction::Ovation
+            } else {
+                CrowdReaction::Murmur
+            });
+        }
+        if self.expectation() >= 0.8 {
+            Some(CrowdReaction::Murmur)
+        } else {
+            None
+        }
     }
 }
 
@@ -149,6 +351,8 @@ pub enum StadiumEvent {
     Save,
     /// Falta del árbitro.
     Foul,
+    /// Offside sancionado por el juez de línea.
+    Offside,
     /// Tiro libre para un equipo.
     FreeKick,
     /// Córner.
@@ -165,7 +369,7 @@ pub enum StadiumEvent {
 
 impl StadiumEvent {
     /// Cantidad de eventos del catálogo (con sus variantes).
-    pub const COUNT: usize = 13;
+    pub const COUNT: usize = 14;
 
     /// Todos los eventos del catálogo.
     pub const ALL: [StadiumEvent; StadiumEvent::COUNT] = [
@@ -175,6 +379,7 @@ impl StadiumEvent {
         StadiumEvent::Shot { on_target: false },
         StadiumEvent::Save,
         StadiumEvent::Foul,
+        StadiumEvent::Offside,
         StadiumEvent::FreeKick,
         StadiumEvent::Corner,
         StadiumEvent::Penalty,
@@ -195,6 +400,8 @@ impl StadiumEvent {
             StadiumEvent::Save => &[Sound::Save, Sound::CrowdOh],
             // La falta trae silbato y protesta (silbidos y abucheo).
             StadiumEvent::Foul => &[Sound::Foul],
+            // El offside: silbato del linier y la queja de la tribuna.
+            StadiumEvent::Offside => &[Sound::Offside],
             // El tiro libre: silbato corto y murmullo de expectación.
             StadiumEvent::FreeKick => &[Sound::FreeKick],
             // El córner alborota la tribuna con palmas.
@@ -211,6 +418,51 @@ impl StadiumEvent {
         }
     }
 
+    /// Sonidos del evento con el marcador en mano.
+    ///
+    /// Es [`StadiumEvent::sounds`] pero el final depende del resultado: si
+    /// gana el local el silbato es largo y festivo; si empata o pierde es
+    /// corto. El resto de los eventos no cambia.
+    pub fn sounds_for(self, scoreline: Scoreline) -> &'static [Sound] {
+        match self {
+            StadiumEvent::FullTime => match scoreline.outcome() {
+                MatchResult::HomeWin => &[Sound::FinalWhistle, Sound::Applause, Sound::CrowdCheer],
+                MatchResult::Draw => &[Sound::FinalWhistle, Sound::Applause],
+                MatchResult::AwayWin => &[Sound::FinalWhistleShort, Sound::CrowdMurmur],
+            },
+            _ => self.sounds(),
+        }
+    }
+
+    /// Reacción de tribuna con el marcador en mano.
+    ///
+    /// Como [`StadiumEvent::reaction`], pero el final distingue: victoria
+    /// local es ovación y derrota (o empate) es murmullo bajo.
+    pub fn reaction_for(self, scoreline: Scoreline) -> CrowdReaction {
+        match self {
+            StadiumEvent::FullTime => match scoreline.outcome() {
+                MatchResult::HomeWin => CrowdReaction::Ovation,
+                MatchResult::Draw | MatchResult::AwayWin => CrowdReaction::Murmur,
+            },
+            _ => self.reaction(),
+        }
+    }
+
+    /// Intensidad de tribuna con el marcador en mano.
+    ///
+    /// El final no deja la tribuna al máximo si el local no ganó: la victoria
+    /// es celebración, el empate un aplauso tibio y la derrota un murmullo.
+    pub fn intensity_for(self, scoreline: Scoreline) -> f32 {
+        match self {
+            StadiumEvent::FullTime => match scoreline.outcome() {
+                MatchResult::HomeWin => 1.0,
+                MatchResult::Draw => 0.55,
+                MatchResult::AwayWin => 0.35,
+            },
+            _ => self.intensity(),
+        }
+    }
+
     /// Reacción semántica de tribuna (la capa de humor de [`CrowdReaction`]).
     pub fn reaction(self) -> CrowdReaction {
         match self {
@@ -220,6 +472,7 @@ impl StadiumEvent {
             StadiumEvent::Shot { on_target: false } => CrowdReaction::Murmur,
             StadiumEvent::Save => CrowdReaction::Murmur,
             StadiumEvent::Foul => CrowdReaction::Boo,
+            StadiumEvent::Offside => CrowdReaction::Boo,
             StadiumEvent::FreeKick => CrowdReaction::Murmur,
             StadiumEvent::Corner => CrowdReaction::Murmur,
             StadiumEvent::Penalty => CrowdReaction::Murmur,
@@ -243,6 +496,8 @@ impl StadiumEvent {
             StadiumEvent::Save => 0.45,
             // Protesta.
             StadiumEvent::Foul => 0.55,
+            // Offside: protesta y desconcierto.
+            StadiumEvent::Offside => 0.5,
             // Expectación contenida: la barrera se arma.
             StadiumEvent::FreeKick => 0.45,
             // Córner: alboroto contenido.
@@ -267,6 +522,7 @@ impl StadiumEvent {
             StadiumEvent::Shot { on_target: false } => "Remate afuera",
             StadiumEvent::Save => "Atajada",
             StadiumEvent::Foul => "Falta",
+            StadiumEvent::Offside => "Offside",
             StadiumEvent::FreeKick => "Tiro libre",
             StadiumEvent::Corner => "Córner",
             StadiumEvent::Penalty => "Penal",
@@ -291,14 +547,17 @@ pub enum Chant {
     Clap,
     /// Silbidos colectivos.
     Whistle,
+    /// Himno: acordes largos con llamada y respuesta armónica.
+    Anthem,
 }
 
 impl Chant {
     /// Cantidad de patrones de canto.
-    pub const COUNT: usize = 3;
+    pub const COUNT: usize = 4;
 
     /// Todos los patrones de canto.
-    pub const ALL: [Chant; Chant::COUNT] = [Chant::Song, Chant::Clap, Chant::Whistle];
+    pub const ALL: [Chant; Chant::COUNT] =
+        [Chant::Song, Chant::Clap, Chant::Whistle, Chant::Anthem];
 
     /// Índice estable del patrón (para rotar el repertorio).
     pub fn index(self) -> usize {
@@ -306,6 +565,7 @@ impl Chant {
             Chant::Song => 0,
             Chant::Clap => 1,
             Chant::Whistle => 2,
+            Chant::Anthem => 3,
         }
     }
 
@@ -320,6 +580,7 @@ impl Chant {
             Chant::Song => "Canto",
             Chant::Clap => "Aplausos",
             Chant::Whistle => "Silbidos",
+            Chant::Anthem => "Himno",
         }
     }
 }
@@ -739,5 +1000,163 @@ mod tests {
             book.next_after(Side::Away, Chant::Song, crate::CrowdMood::Calm),
             None
         );
+    }
+
+    #[test]
+    fn match_result_follows_the_scoreline() {
+        assert_eq!(Scoreline::new(2, 0).outcome(), MatchResult::HomeWin);
+        assert_eq!(Scoreline::new(1, 1).outcome(), MatchResult::Draw);
+        assert_eq!(Scoreline::new(0, 2).outcome(), MatchResult::AwayWin);
+        assert!(MatchResult::HomeWin.is_home_win());
+        assert!(!MatchResult::Draw.is_home_win());
+        let mut labels: Vec<&str> = MatchResult::ALL.iter().map(|r| r.label()).collect();
+        labels.sort_unstable();
+        labels.dedup();
+        assert_eq!(labels.len(), MatchResult::COUNT);
+    }
+
+    #[test]
+    fn match_moment_without_clock_is_the_scoreline() {
+        for scoreline in [
+            Scoreline::DRAW,
+            Scoreline::new(1, 0),
+            Scoreline::new(0, 2),
+            Scoreline::new(2, 2),
+        ] {
+            let moment = MatchMoment::from_scoreline(scoreline);
+            assert!(!moment.is_known());
+            assert_eq!(moment.tension(), scoreline.tension());
+            assert_eq!(moment.crowd_bias(), scoreline.crowd_bias());
+            assert_eq!(moment.time_pressure(), 0.0);
+            assert_eq!(moment.remaining(), 1.0);
+        }
+    }
+
+    #[test]
+    fn match_moment_tension_grows_near_the_end_and_with_a_close_score() {
+        let early = MatchMoment::new(Scoreline::new(1, 1), 10.0, 90.0);
+        let late = MatchMoment::new(Scoreline::new(1, 1), 85.0, 90.0);
+        assert!(
+            late.tension() > early.tension(),
+            "el final no sumó tensión: {} vs {}",
+            late.tension(),
+            early.tension()
+        );
+        assert!(late.expectation() > early.expectation());
+        // Mismo reloj, resultado ajustado contra goleada: el ajustado tensa más.
+        let blowout = MatchMoment::new(Scoreline::new(3, 0), 85.0, 90.0);
+        assert!(
+            late.tension() > blowout.tension(),
+            "la goleada tensó más que el empate: {} vs {}",
+            late.tension(),
+            blowout.tension()
+        );
+        // El reloj se recorta al total: pasado el final no sigue subiendo.
+        let finished = MatchMoment::new(Scoreline::DRAW, 200.0, 90.0);
+        assert!(finished.is_final());
+        assert_eq!(finished.elapsed(), 90.0);
+        // Sin reloj no hay presión de tiempo.
+        assert_eq!(
+            MatchMoment::new(Scoreline::DRAW, 80.0, 0.0).time_pressure(),
+            0.0
+        );
+        // Un total inválido tampoco rompe: queda sin reloj.
+        assert!(!MatchMoment::new(Scoreline::DRAW, 10.0, f32::NAN).is_known());
+    }
+
+    #[test]
+    fn match_moment_reactions_celebrate_or_murmur_at_the_end() {
+        let home_win = MatchMoment::new(Scoreline::new(2, 0), 90.0, 90.0);
+        assert_eq!(home_win.reaction(), Some(CrowdReaction::Ovation));
+        let away_win = MatchMoment::new(Scoreline::new(0, 1), 90.0, 90.0);
+        assert_eq!(away_win.reaction(), Some(CrowdReaction::Murmur));
+        let draw = MatchMoment::new(Scoreline::new(1, 1), 90.0, 90.0);
+        assert_eq!(draw.reaction(), Some(CrowdReaction::Murmur));
+        // Cerca del final de un partido ajustado aparece la expectativa.
+        let tight_end = MatchMoment::new(Scoreline::new(1, 1), 88.0, 90.0);
+        assert_eq!(tight_end.reaction(), Some(CrowdReaction::Murmur));
+        // Al principio no hay reacción clara.
+        let kickoff = MatchMoment::new(Scoreline::DRAW, 2.0, 90.0);
+        assert_eq!(kickoff.reaction(), None);
+    }
+
+    #[test]
+    fn final_whistle_depends_on_the_result() {
+        let home = StadiumEvent::FullTime.sounds_for(Scoreline::new(2, 0));
+        let draw = StadiumEvent::FullTime.sounds_for(Scoreline::new(1, 1));
+        let away = StadiumEvent::FullTime.sounds_for(Scoreline::new(0, 2));
+        assert!(home.contains(&Sound::FinalWhistle));
+        assert!(!home.contains(&Sound::FinalWhistleShort));
+        assert!(draw.contains(&Sound::FinalWhistle));
+        assert!(away.contains(&Sound::FinalWhistleShort));
+        assert!(!away.contains(&Sound::FinalWhistle));
+        assert_ne!(home, away);
+        assert_ne!(home, draw);
+        // El resto de los eventos conserva sus sonidos base.
+        for event in StadiumEvent::ALL {
+            if event != StadiumEvent::FullTime {
+                assert_eq!(event.sounds_for(Scoreline::new(2, 0)), event.sounds());
+            }
+        }
+    }
+
+    #[test]
+    fn referee_events_map_to_their_whistles() {
+        // Silbato corto de la falta.
+        assert!(StadiumEvent::Foul.sounds().contains(&Sound::Foul));
+        // Silbato del offside.
+        assert_eq!(StadiumEvent::Offside.sounds(), &[Sound::Offside]);
+        // Silbato doble/largo del penal.
+        assert!(StadiumEvent::Penalty
+            .sounds()
+            .contains(&Sound::PenaltyWhistle));
+        // Pitido de la tarjeta (amarilla y roja).
+        assert!(StadiumEvent::Card { red: false }
+            .sounds()
+            .contains(&Sound::Card));
+        assert!(StadiumEvent::Card { red: true }
+            .sounds()
+            .contains(&Sound::RedCard));
+        // Cada sonido usado por un evento pertenece al catálogo.
+        for event in StadiumEvent::ALL {
+            for sound in event.sounds_for(Scoreline::new(1, 1)) {
+                assert!(
+                    Sound::ALL.contains(sound),
+                    "{event:?} usa {sound:?}, que no está en el catálogo"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn full_time_reaction_and_intensity_follow_the_result() {
+        let win = Scoreline::new(2, 0);
+        let draw = Scoreline::new(1, 1);
+        let loss = Scoreline::new(0, 2);
+        assert_eq!(
+            StadiumEvent::FullTime.reaction_for(win),
+            CrowdReaction::Ovation
+        );
+        assert_eq!(
+            StadiumEvent::FullTime.reaction_for(draw),
+            CrowdReaction::Murmur
+        );
+        assert_eq!(
+            StadiumEvent::FullTime.reaction_for(loss),
+            CrowdReaction::Murmur
+        );
+        assert!(
+            StadiumEvent::FullTime.intensity_for(win) > StadiumEvent::FullTime.intensity_for(draw)
+        );
+        assert!(
+            StadiumEvent::FullTime.intensity_for(draw) > StadiumEvent::FullTime.intensity_for(loss)
+        );
+        // El resto de los eventos no depende del marcador.
+        for event in StadiumEvent::ALL {
+            if event != StadiumEvent::FullTime {
+                assert_eq!(event.intensity_for(loss), event.intensity());
+                assert_eq!(event.reaction_for(loss), event.reaction());
+            }
+        }
     }
 }

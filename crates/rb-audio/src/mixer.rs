@@ -9,7 +9,7 @@ use std::f32::consts::TAU;
 
 use crate::crowd::{crowd_shape, tension_shape};
 use crate::playlist::{Playlist, PlaylistKind, PlaylistPlayer};
-use crate::stadium::{Chant, ChantBook, Scoreline, StandVoice};
+use crate::stadium::{Chant, ChantBook, MatchMoment, Scoreline, StandVoice};
 use crate::synth::{
     render_ambience_loop, render_chant_loop, render_crowd_loop_for, render_foley,
     render_menu_music_track, render_sound, FoleySound, PitchCondition,
@@ -308,6 +308,10 @@ pub struct Mixer {
     bus_muted: [bool; AudioBus::COUNT],
     /// Marcador que tensiona la mezcla.
     scoreline: Scoreline,
+    /// Reloj del partido (segundos jugados y duración) para la tensión por
+    /// tiempo. En cero, manda solo el marcador.
+    match_elapsed: f32,
+    match_total: f32,
     /// Tensión actual (rampa hacia la del marcador).
     tension: f32,
     /// Ducking actual en [0, 1]: cuánto se agachó el ambiente.
@@ -349,6 +353,8 @@ impl Mixer {
             bus_volumes: [1.0; AudioBus::COUNT],
             bus_muted: [false; AudioBus::COUNT],
             scoreline: Scoreline::DRAW,
+            match_elapsed: 0.0,
+            match_total: 0.0,
             tension: Scoreline::DRAW.tension(),
             duck: 0.0,
             crowd_intensity: 0.0,
@@ -542,7 +548,7 @@ impl Mixer {
     /// La escala reparte cuánta presencia y cuántas capas se sostienen (ver
     /// [`crowd_shape`]): es la identidad en cancha llena.
     fn effective_crowd_levels(&self) -> [f32; CrowdMood::COUNT] {
-        let intensity = (self.crowd_intensity + self.scoreline.crowd_bias()).clamp(0.0, 1.0);
+        let intensity = (self.crowd_intensity + self.match_moment().crowd_bias()).clamp(0.0, 1.0);
         let mut levels = mood_levels(intensity);
         for (level, weight) in levels.iter_mut().zip(crowd_shape(self.crowd_scale).layers) {
             *level *= weight;
@@ -561,6 +567,18 @@ impl Mixer {
         self.scoreline
     }
 
+    /// Actualiza el momento del partido (marcador y reloj).
+    pub fn set_match_moment(&mut self, moment: MatchMoment) {
+        self.scoreline = moment.scoreline();
+        self.match_elapsed = moment.elapsed();
+        self.match_total = moment.total();
+    }
+
+    /// Momento del partido actual.
+    pub fn match_moment(&self) -> MatchMoment {
+        MatchMoment::new(self.scoreline, self.match_elapsed, self.match_total)
+    }
+
     /// Tensión actual de la tribuna en [0, 1].
     ///
     /// Sigue al marcador con una rampa lenta: no salta de golpe.
@@ -570,7 +588,7 @@ impl Mixer {
 
     /// Humor de la tribuna según la intensidad pedida y el marcador.
     fn chant_mood(&self) -> CrowdMood {
-        let intensity = (self.crowd_intensity + self.scoreline.crowd_bias()).clamp(0.0, 1.0);
+        let intensity = (self.crowd_intensity + self.match_moment().crowd_bias()).clamp(0.0, 1.0);
         CrowdMood::from_intensity(intensity)
     }
 
@@ -871,10 +889,11 @@ impl Mixer {
         // Coeficiente del pasabajos con el que la tensión separa agudos.
         let tension_tone = 1.0 - (-TAU * CROWD_TENSION_TONE_HZ / sr).exp();
 
-        // El marcador sesga la intensidad de la tribuna (más agitada si el
-        // local pierde) y el humor del canto.
-        let effective_intensity =
-            (self.crowd_intensity + self.scoreline.crowd_bias()).clamp(0.0, 1.0);
+        // El momento del partido (marcador + reloj) sesga la intensidad de la
+        // tribuna (más agitada si el local pierde o si el final está ajustado)
+        // y el humor del canto.
+        let moment = self.match_moment();
+        let effective_intensity = (self.crowd_intensity + moment.crowd_bias()).clamp(0.0, 1.0);
         let crowd_targets = self.effective_crowd_levels();
         if let Some(crowd) = &mut self.crowd {
             crowd.targets = crowd_targets;
@@ -899,8 +918,8 @@ impl Mixer {
         for slot in out.iter_mut() {
             let mut acc = 0.0f32;
 
-            // Tensión: sigue al marcador con una rampa lenta.
-            ramp_toward(&mut self.tension, self.scoreline.tension(), tension_step);
+            // Tensión: sigue al momento del partido con una rampa lenta.
+            ramp_toward(&mut self.tension, moment.tension(), tension_step);
             // Tensión pedida del público: rampa propia, más rápida.
             ramp_toward(
                 &mut self.crowd_tension_current,
@@ -1671,6 +1690,8 @@ mod tests {
         assert_eq!(mixer.chant_round(), Some(1));
         let _ = mix(&mut mixer, loop_len);
         assert_eq!(mixer.stand_chant(), Some(Chant::Whistle));
+        let _ = mix(&mut mixer, loop_len);
+        assert_eq!(mixer.stand_chant(), Some(Chant::Anthem));
         // El repertorio da la vuelta: no se agota.
         let _ = mix(&mut mixer, loop_len);
         assert_eq!(mixer.stand_chant(), Some(Chant::Song));
@@ -2410,6 +2431,79 @@ mod tests {
                 assert!(
                     sample.unsigned_abs() < i16::MAX as u16,
                     "clipping con foley: {sample}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn match_moment_round_trips_through_the_mixer() {
+        let mut mixer = Mixer::new(8_000);
+        assert_eq!(
+            mixer.match_moment(),
+            MatchMoment::from_scoreline(Scoreline::DRAW)
+        );
+        mixer.set_match_moment(MatchMoment::new(Scoreline::new(2, 1), 75.0, 90.0));
+        let moment = mixer.match_moment();
+        assert_eq!(moment.scoreline(), Scoreline::new(2, 1));
+        assert_eq!(moment.elapsed(), 75.0);
+        assert_eq!(moment.total(), 90.0);
+        // Cambiar el marcador no borra el reloj.
+        mixer.set_scoreline(Scoreline::new(2, 2));
+        assert_eq!(mixer.match_moment().elapsed(), 75.0);
+        assert_eq!(mixer.scoreline(), Scoreline::new(2, 2));
+    }
+
+    #[test]
+    fn match_moment_clock_raises_tension() {
+        let tension_at = |elapsed: f32, scoreline: Scoreline| {
+            let mut mixer = Mixer::new(8_000);
+            mixer.set_match_moment(MatchMoment::new(scoreline, elapsed, 90.0));
+            // Tres segundos: la rampa lenta de tensión ya terminó.
+            let _ = mix(&mut mixer, 8_000 * 3);
+            mixer.tension()
+        };
+        let early = tension_at(10.0, Scoreline::new(1, 1));
+        let late = tension_at(85.0, Scoreline::new(1, 1));
+        assert!(
+            late > early + 0.05,
+            "el reloj no sumó tensión: {late} vs {early}"
+        );
+        // Con el mismo reloj, el resultado ajustado tensa más que la goleada.
+        let blowout = tension_at(85.0, Scoreline::new(3, 0));
+        assert!(
+            late > blowout,
+            "la goleada tensó más que el empate: {late} vs {blowout}"
+        );
+        // Y la tensión queda acotada.
+        assert!((0.0..=1.0).contains(&late));
+    }
+
+    #[test]
+    fn referee_calls_and_commentary_mix_without_clipping() {
+        let mut mixer = Mixer::new(44_100);
+        mixer.set_volume(1.0);
+        mixer.start_crowd();
+        mixer.set_crowd_mood(CrowdMood::Goal);
+        mixer.set_match_moment(MatchMoment::new(Scoreline::new(1, 1), 89.0, 90.0));
+        mixer.start_menu_music();
+        mixer.play_speech(voice_clip(44_100, 2.0, 0.9));
+        for sound in [
+            Sound::FinalWhistle,
+            Sound::FinalWhistleShort,
+            Sound::Foul,
+            Sound::Offside,
+            Sound::PenaltyWhistle,
+            Sound::Card,
+            Sound::RedCard,
+        ] {
+            mixer.play(sound);
+        }
+        for _ in 0..20 {
+            for sample in mix(&mut mixer, 4_096) {
+                assert!(
+                    sample.unsigned_abs() < i16::MAX as u16,
+                    "clipping con árbitro y relato: {sample}"
                 );
             }
         }

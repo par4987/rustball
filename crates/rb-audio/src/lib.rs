@@ -8,8 +8,9 @@
 //! - [`CrowdReaction`]: abucheo, ovación o murmullo sobre el humor existente.
 //! - [`AmbienceKind`]: lluvia, viento suave o tormenta para el clima.
 //! - [`StadiumEvent`]: capa semántica de eventos del partido (gol, remate,
-//!   atajada, falta, córner, penal, tarjeta, añadido, final) que dispara los
-//!   sonidos y la reacción correctos.
+//!   atajada, falta, offside, córner, penal, tarjeta, añadido, final) que
+//!   dispara los sonidos y la reacción correctos, con silbato final corto o
+//!   largo según el resultado.
 //! - [`Commentary`] y [`CommentaryLine`]: relato del partido como cola de
 //!   líneas de texto con timestamp (la app las muestra en el HUD).
 //! - [`VoiceEngine`], [`VoiceBackend`], [`VoiceCache`] y [`VoiceQueue`]: voz
@@ -23,8 +24,10 @@
 //!   el contexto del partido (posesión, pases, dureza, ritmo, momentum, torneo)
 //!   además de los hechos puntuales.
 //! - [`Scoreline`]: marcador; tensiona la mezcla cuando el local va perdiendo.
+//! - [`MatchMoment`] y [`MatchResult`]: marcador más reloj; la presión del
+//!   final de un partido ajustado suma tensión y expectativa a la tribuna.
 //! - [`Chant`] y [`StandVoice`]: cantos de tribuna con variación por equipo y
-//!   momento.
+//!   momento (incluye el himno armónico).
 //! - [`ChantBook`]: repertorio editable de cantos por tribuna.
 //! - [`AudioBus`]: volumen y mute independientes por bus (efectos, tribuna,
 //!   canto, clima, música, voz).
@@ -37,7 +40,8 @@
 //! - [`FoleySound`], [`PitchCondition`] y [`render_foley`]: foley reactivo al
 //!   clima (barridas, pases rasos y piques sobre césped seco o húmedo) y el
 //!   impacto metálico resonante del balón en el poste o travesaño.
-//! - [`MenuTrack`]: pistas de música de menú que rotan sin cortar el loop.
+//! - [`MenuTrack`]: pistas de música de menú (principal, tranquila, tensa y
+//!   triunfal) que rotan sin cortar el loop.
 //! - [`Playlist`] y [`PlaylistKind`]: playlists de menú e highlight con cues y
 //!   fundidos entre pistas (crossfade sin cortes).
 //! - [`AudioConfig`]: volúmenes y mutes por bus, persistidos a archivo.
@@ -94,7 +98,9 @@ pub use settings::{
     AudioConfig, AUDIO_SETTINGS_HEADER, DEFAULT_COMMENTARY_SPEED, DEFAULT_MASTER_VOLUME,
     MAX_COMMENTARY_SPEED, MIN_COMMENTARY_SPEED,
 };
-pub use stadium::{Chant, ChantBook, Scoreline, Side, StadiumEvent, StandVoice};
+pub use stadium::{
+    Chant, ChantBook, MatchMoment, MatchResult, Scoreline, Side, StadiumEvent, StandVoice,
+};
 pub use synth::{
     render_ambience_loop, render_chant_loop, render_crowd_loop, render_crowd_loop_for,
     render_foley, render_menu_music, render_menu_music_track, FoleySound, MenuTrack,
@@ -301,6 +307,8 @@ pub enum Sound {
     MenuConfirm,
     Whistle,
     FinalWhistle,
+    /// Silbato final corto: cierre con resultado adverso o incierto.
+    FinalWhistleShort,
     Kick,
     Goal,
     /// Bocina de gol (corneta de estadio).
@@ -340,12 +348,13 @@ pub enum Sound {
 }
 
 impl Sound {
-    pub const ALL: [Sound; 26] = [
+    pub const ALL: [Sound; 27] = [
         Sound::UiMove,
         Sound::UiSelect,
         Sound::MenuConfirm,
         Sound::Whistle,
         Sound::FinalWhistle,
+        Sound::FinalWhistleShort,
         Sound::Kick,
         Sound::Goal,
         Sound::GoalHorn,
@@ -376,6 +385,7 @@ impl Sound {
             Sound::MenuConfirm => 0.18,
             Sound::Whistle => 0.5,
             Sound::FinalWhistle => 1.4,
+            Sound::FinalWhistleShort => 0.7,
             Sound::Kick => 0.12,
             Sound::Goal => 2.0,
             Sound::GoalHorn => 0.9,
@@ -694,10 +704,13 @@ impl AudioEngine {
     /// Es la forma completa de [`AudioEngine::react_crowd`]: el mapeo desde los
     /// eventos del motor de partido a [`StadiumEvent`] lo hace quien llama.
     pub fn play_event(&mut self, event: StadiumEvent) {
-        for sound in event.sounds() {
+        // El marcador decide el silbato final (largo si gana el local).
+        let scoreline = self.mixer.scoreline();
+        for sound in event.sounds_for(scoreline) {
             self.mixer.play(*sound);
         }
-        self.mixer.set_crowd_intensity(event.intensity());
+        self.mixer
+            .set_crowd_intensity(event.intensity_for(scoreline));
     }
 
     /// Dispara un evento del partido y encola su relato.
@@ -859,6 +872,26 @@ impl AudioEngine {
     /// Marcador actual.
     pub fn scoreline(&self) -> Scoreline {
         self.mixer.scoreline()
+    }
+
+    /// Actualiza el momento del partido (marcador y reloj).
+    ///
+    /// Con el reloj en cero la mezcla depende solo del marcador, como siempre;
+    /// con el reloj andando, el final de un partido ajustado suma tensión y
+    /// expectativa a la tribuna (ver [`MatchMoment`]).
+    pub fn set_match_moment(&mut self, moment: MatchMoment) {
+        self.mixer.set_match_moment(moment);
+    }
+
+    /// Momento del partido actual.
+    pub fn match_moment(&self) -> MatchMoment {
+        self.mixer.match_moment()
+    }
+
+    /// Atajo a [`AudioEngine::set_match_moment`] con reloj en segundos.
+    pub fn set_match_clock(&mut self, elapsed: f32, total: f32) {
+        self.mixer
+            .set_match_moment(MatchMoment::new(self.mixer.scoreline(), elapsed, total));
     }
 
     /// Tensión actual de la tribuna en [0, 1].
@@ -1161,6 +1194,10 @@ mod tests {
         let final_whistle = render_sound(Sound::FinalWhistle, SAMPLE_RATE).len();
         let whistle = render_sound(Sound::Whistle, SAMPLE_RATE).len();
         assert!(final_whistle > whistle);
+        // El cierre con resultado adverso es más corto que el festejo.
+        let short = render_sound(Sound::FinalWhistleShort, SAMPLE_RATE).len();
+        assert!(short > whistle);
+        assert!(short < final_whistle);
     }
 
     #[test]
@@ -1421,7 +1458,7 @@ mod tests {
         for event in StadiumEvent::ALL {
             engine.play_event(event);
             assert!(
-                (engine.crowd_intensity() - event.intensity()).abs() < 1e-6,
+                (engine.crowd_intensity() - event.intensity_for(engine.scoreline())).abs() < 1e-6,
                 "{event:?}: la tribuna no quedó en su intensidad"
             );
             assert!(engine.is_active(), "{event:?} no encoló sonido");
@@ -1989,5 +2026,41 @@ mod tests {
         engine.update();
         assert_eq!(engine.voice().played(), 1);
         assert_eq!(log.lock().expect("log").len(), synthesized);
+    }
+
+    #[test]
+    fn engine_plays_the_result_dependent_final_whistle() {
+        let mut win = AudioEngine::silent();
+        win.set_scoreline(Scoreline::new(2, 0));
+        win.play_event(StadiumEvent::FullTime);
+        let win_sounds = StadiumEvent::FullTime.sounds_for(Scoreline::new(2, 0));
+        assert_eq!(win.mixer.active_voices(), win_sounds.len());
+
+        let mut loss = AudioEngine::silent();
+        loss.set_scoreline(Scoreline::new(0, 2));
+        loss.play_event(StadiumEvent::FullTime);
+        let loss_sounds = StadiumEvent::FullTime.sounds_for(Scoreline::new(0, 2));
+        assert_eq!(loss.mixer.active_voices(), loss_sounds.len());
+
+        assert_ne!(win_sounds, loss_sounds);
+        assert!(win_sounds.contains(&Sound::FinalWhistle));
+        assert!(loss_sounds.contains(&Sound::FinalWhistleShort));
+    }
+
+    #[test]
+    fn engine_exposes_the_match_moment() {
+        let mut engine = AudioEngine::silent();
+        assert!(!engine.match_moment().is_known());
+        engine.set_scoreline(Scoreline::new(1, 0));
+        engine.set_match_clock(80.0, 90.0);
+        let moment = engine.match_moment();
+        assert_eq!(moment.scoreline(), Scoreline::new(1, 0));
+        assert_eq!(moment.elapsed(), 80.0);
+        assert_eq!(moment.total(), 90.0);
+        assert!(moment.tension() > Scoreline::new(1, 0).tension());
+        // El marcador sigue mandando cuando el reloj no está.
+        engine.set_match_moment(MatchMoment::from_scoreline(Scoreline::new(0, 2)));
+        assert!(!engine.match_moment().is_known());
+        assert_eq!(engine.scoreline(), Scoreline::new(0, 2));
     }
 }

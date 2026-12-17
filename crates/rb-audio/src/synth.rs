@@ -35,15 +35,21 @@ pub enum MenuTrack {
     Calm,
     /// Versión tensa: menor, pulso grave y arpegio staccato.
     Tension,
+    /// Versión triunfal: fanfarria mayor, bajo caminante y redoble.
+    Victory,
 }
 
 impl MenuTrack {
     /// Cantidad de pistas.
-    pub const COUNT: usize = 3;
+    pub const COUNT: usize = 4;
 
     /// Todas las pistas.
-    pub const ALL: [MenuTrack; MenuTrack::COUNT] =
-        [MenuTrack::Main, MenuTrack::Calm, MenuTrack::Tension];
+    pub const ALL: [MenuTrack; MenuTrack::COUNT] = [
+        MenuTrack::Main,
+        MenuTrack::Calm,
+        MenuTrack::Tension,
+        MenuTrack::Victory,
+    ];
 
     /// Texto para UI y logs.
     pub fn label(self) -> &'static str {
@@ -51,6 +57,7 @@ impl MenuTrack {
             MenuTrack::Main => "Tema principal",
             MenuTrack::Calm => "Tranquila",
             MenuTrack::Tension => "Tensa",
+            MenuTrack::Victory => "Triunfal",
         }
     }
 
@@ -65,6 +72,7 @@ impl MenuTrack {
             MenuTrack::Main => 0,
             MenuTrack::Calm => 1,
             MenuTrack::Tension => 2,
+            MenuTrack::Victory => 3,
         }
     }
 }
@@ -168,6 +176,7 @@ pub fn render_sound(sound: Sound, sample_rate: u32) -> Vec<f32> {
         Sound::MenuConfirm => menu_confirm(frames, sample_rate),
         Sound::Whistle => whistle(frames, sample_rate),
         Sound::FinalWhistle => final_whistle(frames, sample_rate),
+        Sound::FinalWhistleShort => final_whistle_short(frames, sample_rate),
         Sound::Kick => kick(frames, sample_rate),
         Sound::Goal => goal(frames, sample_rate),
         Sound::GoalHorn => goal_horn(frames, sample_rate),
@@ -307,6 +316,28 @@ fn final_whistle(frames: usize, sample_rate: u32) -> Vec<f32> {
         let t = i as f32 / sr;
         let env = smooth_step(t, 0.15, 0.6) * (1.0 - smooth_step(t, dur - 0.35, dur));
         *slot += lp.process(noise.next()) * env * 0.9;
+    }
+    out
+}
+
+/// Silbato final corto: una sola ráfaga seca y la tribuna que se desinfla.
+///
+/// Es el cierre cuando el resultado no es una victoria local: el árbitro pita
+/// una vez y la hinchada baja el volumen. El silbato final largo
+/// ([`final_whistle`]) queda para el festejo.
+fn final_whistle_short(frames: usize, sample_rate: u32) -> Vec<f32> {
+    let sr = sample_rate as f32;
+    let dur = frames as f32 / sr;
+    let mut out = vec![0.0; frames];
+    whistle_tone(&mut out, sample_rate, 2210.0, |t| {
+        burst_gate(t, 0.02, (dur * 0.55).min(0.52)) * 0.9
+    });
+    let mut noise = Noise::new(0xF1A1_0002);
+    let mut lp = LowPass::new(620.0, sample_rate);
+    for (i, slot) in out.iter_mut().enumerate() {
+        let t = i as f32 / sr;
+        let env = smooth_step(t, 0.06, 0.30) * (1.0 - smooth_step(t, dur * 0.45, dur));
+        *slot += lp.process(noise.next()) * env * 0.7;
     }
     out
 }
@@ -1289,6 +1320,7 @@ pub fn render_menu_music_track(track: MenuTrack, sample_rate: u32) -> Vec<f32> {
         MenuTrack::Main => menu_music_main(&mut out, sample_rate),
         MenuTrack::Calm => menu_music_calm(&mut out, sample_rate),
         MenuTrack::Tension => menu_music_tension(&mut out, sample_rate),
+        MenuTrack::Victory => menu_music_victory(&mut out, sample_rate),
     }
     normalize(&mut out, MUSIC_PEAK);
     out
@@ -1412,6 +1444,60 @@ fn menu_music_tension(out: &mut [f32], sample_rate: u32) {
             if step % 2 == 0 {
                 add_shaker(out, sample_rate, at, &mut noise, 0.035);
             }
+        }
+    }
+}
+
+/// Versión triunfal: fanfarria mayor, bajo caminante y redoble de tambor.
+fn menu_music_victory(out: &mut [f32], sample_rate: u32) {
+    let bar = MENU_MUSIC_LOOP_SECONDS / 4.0;
+    let beat = bar / 4.0;
+    let chords = [
+        [261.63f32, 329.63, 392.0], // C
+        [196.0, 246.94, 293.66],    // G
+        [220.0, 261.63, 329.63],    // Am
+        [174.61, 220.0, 261.63],    // F
+    ];
+    let roots = [130.81f32, 98.0, 110.0, 87.31];
+    let mut noise = Noise::new(0x71C7_0001);
+    for (bar_index, chord) in chords.iter().enumerate() {
+        let start = bar_index as f32 * bar;
+        add_pad(out, sample_rate, start, bar, *chord, 0.28);
+        for beat_index in 0..4 {
+            let at = start + beat_index as f32 * beat;
+            // Bajo caminante en cada tiempo.
+            add_note(
+                out,
+                sample_rate,
+                at,
+                beat * 0.8,
+                roots[bar_index],
+                0.20,
+                4.0,
+            );
+            add_shaker(out, sample_rate, at + beat * 0.5, &mut noise, 0.04);
+        }
+        // Fanfarria ascendente sobre el acorde, una octava arriba.
+        for (k, degree) in [0usize, 1, 2, 1].iter().enumerate() {
+            add_note(
+                out,
+                sample_rate,
+                start + k as f32 * (beat * 0.75),
+                beat * 0.6,
+                chord[*degree] * 2.0,
+                0.12,
+                5.0,
+            );
+        }
+        // Redoble que cierra el compás.
+        for k in 0..4 {
+            add_shaker(
+                out,
+                sample_rate,
+                start + bar - 0.25 + k as f32 * 0.06,
+                &mut noise,
+                0.05,
+            );
         }
     }
 }
@@ -1737,6 +1823,82 @@ fn chant_whistles(
     }
 }
 
+/// Himno: acordes largos, llamada del solista y respuesta del coro.
+///
+/// Es el patrón más armónico del repertorio: la tribuna sostiene un acorde a
+/// cuatro voces por frase y contesta con una melodía corta. La progresión rota
+/// con la ronda (nunca es el mismo himno dos veces) y el momento decide la
+/// energía y el color de la tercera (menor en calma, mayor con empuje).
+fn chant_anthem(out: &mut [f32], voice: StandVoice, mood: CrowdMood, round: u32, sample_rate: u32) {
+    let root = match voice {
+        StandVoice::Home => 174.61,
+        StandVoice::Away => 155.56,
+    };
+    let energy = 0.55 + 0.45 * mood.intensity();
+    let mood_shift = (mood.intensity() * 2.0).round() as usize;
+    let scale = [1.0f32, 1.125, 1.25, 1.5, 1.6875, 2.0];
+    // Progresión de himno: tónica, dominante, relativa menor y subdominante.
+    let progression = [0usize, 4, 2, 3];
+    let third = match mood {
+        CrowdMood::Calm => 1.2,
+        _ => 1.25,
+    };
+    // Drone de tónica y quinta: mantiene la tonalidad toda la vuelta.
+    add_chant_drone(out, sample_rate, root, 0.06 * energy);
+    add_chant_drone(out, sample_rate, root * 1.5, 0.03 * energy);
+    let phrase_len = CHANT_LOOP_SECONDS / 4.0;
+    for phrase in 0..4 {
+        let start = phrase as f32 * phrase_len;
+        let degree = progression[(phrase + round as usize + mood_shift) % progression.len()];
+        let base = root * scale[degree];
+        // Acorde sostenido a cuatro voces: la tribuna canta el himno.
+        add_chant_harmony(
+            out,
+            sample_rate,
+            start,
+            phrase_len * 0.85,
+            base,
+            0.22 * energy,
+            &[1.0, third, 1.5, 2.0],
+        );
+        // Llamada del solista al abrir la frase.
+        add_chant_note(
+            out,
+            sample_rate,
+            start + 0.05,
+            0.5,
+            base * 2.0,
+            0.35 * energy,
+        );
+        // Respuesta del coro en contratiempo, con variante por ronda y frase.
+        let response: &[(f32, f32, usize)] = match (round as usize + phrase) % 3 {
+            0 => &[(0.8, 0.35, 2), (1.25, 0.5, 1)],
+            1 => &[(0.7, 0.4, 1), (1.15, 0.55, 3)],
+            _ => &[(0.9, 0.45, 3), (1.4, 0.4, 2)],
+        };
+        for &(offset, duration, degree) in response {
+            add_chant_note(
+                out,
+                sample_rate,
+                start + offset,
+                duration,
+                base * scale[degree % scale.len()],
+                0.30 * energy,
+            );
+        }
+        // Pisotones lentos del himno y una palma en el último tiempo.
+        add_stomp_at(out, sample_rate, start, 0.35 * energy);
+        add_stomp_at(out, sample_rate, start + phrase_len * 0.5, 0.25 * energy);
+        add_clap_at(
+            out,
+            sample_rate,
+            start + phrase_len * 0.75,
+            0.30 * energy,
+            0xA17E_0001 + phrase as u32 + round,
+        );
+    }
+}
+
 /// Loop de canto de tribuna, periódico y con variación interna.
 ///
 /// - `voice`: variación por equipo (tonalidad, timbre y desplazamiento rítmico).
@@ -1759,6 +1921,7 @@ pub fn render_chant_loop(
         Chant::Song => chant_song(&mut out, voice, mood, round, sample_rate),
         Chant::Clap => chant_claps(&mut out, voice, mood, round, sample_rate),
         Chant::Whistle => chant_whistles(&mut out, voice, mood, round, sample_rate),
+        Chant::Anthem => chant_anthem(&mut out, voice, mood, round, sample_rate),
     }
     // Fundido corto en los bordes: garantiza la costura silenciosa del loop.
     let edge = ((0.02 * sample_rate as f32) as usize)
@@ -2226,6 +2389,26 @@ mod tests {
             loops.windows(2).all(|pair| pair[0] != pair[1]),
             "el canto no varía entre rondas"
         );
+    }
+
+    #[test]
+    fn anthem_chant_is_harmonic_and_distinct_from_song() {
+        let sr = 8_000;
+        let anthem = render_chant_loop(Chant::Anthem, StandVoice::Home, CrowdMood::Attack, 0, sr);
+        let song = render_chant_loop(Chant::Song, StandVoice::Home, CrowdMood::Attack, 0, sr);
+        assert_ne!(anthem, song, "el himno suena igual que el canto");
+        let loop_seconds = anthem.len() as f32 / sr as f32;
+        let tuned = |freq: f32| (freq * loop_seconds).round() / loop_seconds;
+        let root = 174.61;
+        // Un semitono arriba no pertenece a la armonía del himno.
+        let off = tone_energy(&anthem, sr, tuned(root * 1.06));
+        for ratio in [1.0f32, 1.5] {
+            let energy = tone_energy(&anthem, sr, tuned(root * ratio));
+            assert!(
+                energy > off * 2.0,
+                "el himno no canta {ratio}x la tónica ({energy} vs {off})"
+            );
+        }
     }
 
     #[test]
