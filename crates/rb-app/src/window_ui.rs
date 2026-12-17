@@ -29,7 +29,7 @@ use rb_render::menu as vmenu;
 use rb_sim::geometry::{PITCH_LENGTH, PITCH_WIDTH};
 use rb_sim::{
     KeeperAction, MatchConfig, MatchEngine, MatchEvent, MatchEventKind, MatchPlayer, MatchScore,
-    PlayerInput, RestartKind,
+    PlayInstruction, PlayKey, PlayKind, PlayRole, PlayerInput, RestartKind, SetPlay,
 };
 // La tarjeta del partido no es la tarjeta de los menús (`rb_ui::hub::CardKind`).
 use rb_sim::{CardKind as MatchCardKind, CardReason};
@@ -37,7 +37,9 @@ use rb_ui::{
     Action, AppState, CoachMode, CoachWatcher, Command, FormationHit, FormationInput,
     FormationOutcome, GamePlanBook,
     GamePlanLayout, GamePlanState, MatchReport, MenuItem, Message, PlanField, PlanHit, PlanInput,
-    PlanMenu, PlanOutcome, PlanRow, PlanSource, PromptTarget, RoleField, Screen, TeamField,
+    PlanMenu, PlanOutcome, PlanRow, PlanSource, PlayField, PlaybookBook, PlaybookEditor,
+    PlaybookInput, PlaybookOutcome, PlaybookPage, PlaybookRow, PromptTarget, RoleField, Screen,
+    TeamField,
 };
 use rb_ui::hub::{CardKind, MenuCard};
 use rb_ui::main_menu::{
@@ -3211,6 +3213,7 @@ pub fn snapshot(world: World, dir: &str) -> io::Result<()> {
     }
     // Ola 5 UI: una captura por tipo de pelota parada con el panel nuevo.
     snapshot_set_piece_ui(dir, &world, &ids)?;
+    snapshot_playbook(dir, &world, &ids)?;
     Ok(())
 }
 
@@ -4228,6 +4231,9 @@ fn snapshot_set_piece_ui(dir: &str, world: &World, ids: &[TeamId]) -> io::Result
                     ..Default::default()
                 });
                 engine.step(1.0 / 60.0);
+                // Jugadas preparadas cargadas: el HUD muestra los botones
+                // asignados al contexto de esta pelota parada.
+                seed_playbook(&mut engine, 0);
                 render(
                     &engine,
                     &mut animator,
@@ -4289,6 +4295,24 @@ fn snapshot_set_piece_ui(dir: &str, world: &World, ids: &[TeamId]) -> io::Result
         &format!("{dir}/setpiece_ui_penalty_shooter.bmp"),
         0.55,
     )?;
+    // Variante con otro ejecutor elegido: la tira marca al nuevo y el balón
+    // queda a su pie.
+    if let Some(other) = shooter
+        .set_piece_takers()
+        .into_iter()
+        .find(|taker| !taker.is_current)
+        .map(|taker| taker.index)
+    {
+        if shooter.select_set_piece_taker(other) {
+            render(
+                &shooter,
+                &mut animator,
+                &controls,
+                &format!("{dir}/setpiece_ui_taker.bmp"),
+                0.55,
+            )?;
+        }
+    }
     // Variante con teclado y gamepad conectados: se ven las tres ayudas.
     let mut both_devices = rb_ui::MultiplayerSetup::new(rb_ui::MatchMode::TwoPlayers);
     both_devices.set_device(0, rb_ui::SlotDevice::Keyboard(rb_ui::KeyboardBlock::Main));
@@ -4318,6 +4342,108 @@ fn snapshot_set_piece_ui(dir: &str, world: &World, ids: &[TeamId]) -> io::Result
         &format!("{dir}/setpiece_ui_penalty_keeper.bmp"),
         0.0,
     )?;
+    Ok(())
+}
+
+/// Carga una biblioteca de ejemplo y asigna jugadas a todos los contextos, para
+/// que las capturas del editor y el HUD del partido muestren datos reales.
+fn seed_playbook(engine: &mut MatchEngine, team: usize) {
+    let plays = [
+        (
+            22u16,
+            "Córner 22",
+            PlayKind::Corner,
+            vec![PlayRole::NearPost, PlayRole::FarPost, PlayRole::Decoy],
+        ),
+        (
+            23,
+            "Córner 23",
+            PlayKind::Corner,
+            vec![PlayRole::Block, PlayRole::NearPost, PlayRole::SecondWave],
+        ),
+        (
+            24,
+            "Libre 24",
+            PlayKind::FreeKick,
+            vec![PlayRole::FarPost, PlayRole::ShortPass, PlayRole::CheckBack],
+        ),
+    ];
+    for (id, name, kind, roles) in plays {
+        let instructions: Vec<PlayInstruction> = roles
+            .into_iter()
+            .enumerate()
+            .map(|(index, role)| {
+                PlayInstruction::new(role).with_delay(index as f32 * 0.15)
+            })
+            .collect();
+        let _ = engine.add_play(
+            team,
+            SetPlay::new(id, name, kind).with_instructions(instructions),
+        );
+    }
+    for context in rb_ui::assignment_contexts() {
+        for button in 1..=rb_sim::MAX_PLAY_BUTTONS {
+            let play = match (context.kind, button) {
+                (PlayKind::Corner, 1) => 22,
+                (PlayKind::Corner, _) => 23,
+                (_, 1) => 24,
+                (_, 2) => 22,
+                _ => 23,
+            };
+            let key = PlayKey {
+                kind: context.kind,
+                side: context.side,
+                sector: context.sector,
+                button,
+            };
+            let _ = engine.set_play_assignment(team, key, play);
+        }
+    }
+    engine.set_play_button(team, 1);
+}
+
+/// Capturas de QA del editor de jugadas preparadas: biblioteca, movimiento
+/// enfocado y matriz de asignación.
+fn snapshot_playbook(dir: &str, world: &World, ids: &[TeamId]) -> io::Result<()> {
+    if ids.len() < 2 {
+        return Ok(());
+    }
+    let mut engine = MatchEngine::new(
+        world,
+        MatchConfig {
+            home: ids[0],
+            away: ids[1],
+            rules: CompetitionRules::standard(),
+            physics: world.physics,
+            seed: 5,
+        },
+    );
+    engine.set_human_team(Some(0));
+    seed_playbook(&mut engine, 0);
+    let editor = PlaybookEditor::from_engine(&engine, 0);
+    let theme = menu_theme();
+    let mut fb = Framebuffer::new(1280, 720);
+
+    let render = |fb: &mut Framebuffer, editor: PlaybookEditor| {
+        let mut menu = PauseMenu::new();
+        menu.playbook = Some(editor);
+        draw_playbook(fb, &menu, &theme);
+    };
+
+    render(&mut fb, editor.clone());
+    write_bmp(&fb, &format!("{dir}/playbook_library.bmp"))?;
+    // Foco en un movimiento del área: se resalta el token y su fila.
+    let mut focused = editor.clone();
+    focused.row = focused.plays().len() + PlayField::ALL.len();
+    render(&mut fb, focused);
+    write_bmp(&fb, &format!("{dir}/playbook_movement.bmp"))?;
+    // Matriz de asignación con el botón 1 enfocado.
+    let mut matrix = editor;
+    matrix.page = PlaybookPage::Assignments;
+    matrix.row = 0;
+    matrix.matrix_button = 0;
+    render(&mut fb, matrix);
+    write_bmp(&fb, &format!("{dir}/playbook_assignment.bmp"))?;
     Ok(())
 }
 
@@ -6804,6 +6930,8 @@ enum PauseView {
     Lineup,
     Tactics,
     GamePlan,
+    /// Editor de jugadas preparadas (biblioteca y matriz de asignación).
+    Playbook,
     Controls,
     /// Panel de datos del partido (estadísticas, fatiga y momento).
     Data,
@@ -6829,8 +6957,12 @@ struct PauseMenu {
     team_slot: usize,
     /// Estrategia completa abierta: cancha, panel, deberes y balón parado.
     plan: Option<GamePlanState>,
+    /// Editor de jugadas preparadas abierto desde la estrategia.
+    playbook: Option<PlaybookEditor>,
     /// Planes guardados por equipo (persistencia con encode/decode).
     plan_book: GamePlanBook,
+    /// Jugadas preparadas guardadas por equipo.
+    playbook_book: PlaybookBook,
     /// Directorio de guardado; `None` en tests para no tocar el disco.
     save_dir: Option<PathBuf>,
     /// Última dirección del stick del gamepad, para repetir por cambio.
@@ -6882,7 +7014,9 @@ impl PauseMenu {
             message: None,
             team_slot: 0,
             plan: None,
+            playbook: None,
             plan_book: GamePlanBook::new(),
+            playbook_book: PlaybookBook::new(),
             save_dir: None,
             pad_stick: (0, 0),
             lineup_pick: None,
@@ -6896,6 +7030,7 @@ impl PauseMenu {
         let dir = rb_ui::saves_dir();
         let mut menu = Self::new();
         menu.plan_book = GamePlanBook::load(&dir);
+        menu.playbook_book = PlaybookBook::load(&dir);
         menu.save_dir = Some(dir);
         menu
     }
@@ -6942,6 +7077,7 @@ impl PauseMenu {
                 .as_ref()
                 .map(|plan| plan.targets().len())
                 .unwrap_or(0),
+            PauseView::Playbook => 0,
             PauseView::Controls => 0,
             // El panel de datos es informativo: no hay lista que recorrer.
             PauseView::Data => 0,
@@ -7083,6 +7219,7 @@ impl PauseMenu {
                 PauseAction::Redraw
             }
             PauseView::GamePlan => PauseAction::Redraw,
+            PauseView::Playbook => PauseAction::Redraw,
             PauseView::Controls => PauseAction::Redraw,
             PauseView::Data => PauseAction::Redraw,
             PauseView::Halftime => {
@@ -7267,6 +7404,93 @@ impl PauseMenu {
         plan.apply_to_engine(engine);
     }
 
+    /// Abre el editor de jugadas preparadas del equipo administrado, con lo
+    /// guardado en disco si hay algo mejor que lo que trae el motor.
+    fn open_playbook(&mut self, engine: &MatchEngine) {
+        let team = engine.human_team_slot(self.team_slot).unwrap_or(0);
+        let mut editor = PlaybookEditor::from_engine(engine, team);
+        if let Some(saved) = self.playbook_book.get(editor.team_id) {
+            editor.apply_saved(saved);
+        }
+        self.playbook = Some(editor);
+        self.view = PauseView::Playbook;
+        self.message = None;
+    }
+
+    /// Procesa una acción del editor de jugadas y sincroniza el motor.
+    fn playbook_input(&mut self, engine: &mut MatchEngine, input: PlaybookInput) {
+        let outcome = match self.playbook.as_mut() {
+            Some(editor) => {
+                let outcome = editor.input(input);
+                editor.apply_to_engine(engine);
+                outcome
+            }
+            None => PlaybookOutcome::None,
+        };
+        match outcome {
+            PlaybookOutcome::None => {}
+            PlaybookOutcome::Save => self.playbook_save(),
+            PlaybookOutcome::Load => self.playbook_load(engine),
+            PlaybookOutcome::Close => {
+                self.playbook = None;
+                self.view = PauseView::GamePlan;
+            }
+        }
+    }
+
+    /// Clic del mouse en el editor de jugadas.
+    fn playbook_click(
+        &mut self,
+        engine: &mut MatchEngine,
+        width: i32,
+        height: i32,
+        x: i32,
+        y: i32,
+    ) {
+        let Some(editor) = self.playbook.as_mut() else {
+            return;
+        };
+        let layout = rb_ui::PlaybookLayout::new(width, height, editor);
+        layout.click(editor, x, y);
+        editor.apply_to_engine(engine);
+    }
+
+    /// Persiste la biblioteca y las asignaciones del equipo en
+    /// `saves/playbooks.txt`.
+    fn playbook_save(&mut self) {
+        let Some(editor) = self.playbook.as_ref() else {
+            return;
+        };
+        let team = editor.team_id;
+        let saved = editor.to_saved();
+        self.playbook_book.set(team, saved);
+        let message = match &self.save_dir {
+            Some(dir) => match self.playbook_book.save(dir) {
+                Ok(_) => "Jugadas guardadas.".to_string(),
+                Err(error) => error,
+            },
+            None => "Jugadas actualizadas en memoria.".to_string(),
+        };
+        if let Some(editor) = self.playbook.as_mut() {
+            editor.message = Some(message);
+            editor.dirty = false;
+        }
+    }
+
+    /// Recupera lo guardado del equipo y lo aplica al editor y al motor.
+    fn playbook_load(&mut self, engine: &mut MatchEngine) {
+        let Some(editor) = self.playbook.as_mut() else {
+            return;
+        };
+        let Some(saved) = self.playbook_book.get(editor.team_id).cloned() else {
+            editor.message = Some("No hay jugadas guardadas para este equipo.".into());
+            return;
+        };
+        editor.apply_saved(&saved);
+        editor.message = Some("Jugadas cargadas.".into());
+        editor.apply_to_engine(engine);
+    }
+
     /// Alterna la ranura administrada cuando hay más de un jugador humano.
     fn cycle_team_slot(&mut self, engine: &MatchEngine) {
         let slots: Vec<usize> = engine.human_slots().iter().map(|slot| slot.slot).collect();
@@ -7364,6 +7588,11 @@ fn draw_pause_menu(
     // La estrategia completa ocupa toda la pantalla y tiene su propio dibujo.
     if menu.view == PauseView::GamePlan {
         draw_game_plan(fb, engine, menu, theme);
+        return;
+    }
+    // El editor de jugadas también ocupa toda la pantalla.
+    if menu.view == PauseView::Playbook {
+        draw_playbook(fb, menu, theme);
         return;
     }
     let (x, y, w, h) = pause_panel_rect(fb);
@@ -7822,6 +8051,7 @@ fn draw_pause_menu(
             }
         }
         PauseView::GamePlan => {}
+        PauseView::Playbook => {}
         PauseView::Controls => {
             text::draw_text(
                 fb,
@@ -7929,7 +8159,7 @@ fn match_overlay_rects(
 ) -> Vec<rb_render::gpu::OverlayRect> {
     let mut rects = Vec::new();
     if let Some(menu) = pause {
-        if menu.view == PauseView::GamePlan {
+        if matches!(menu.view, PauseView::GamePlan | PauseView::Playbook) {
             rects.push((0, 0, fb.width() as i32, fb.height() as i32));
         } else {
             rects.push(pause_panel_rect(fb));
@@ -8162,6 +8392,7 @@ fn draw_game_plan_with_origin(
             ("TAB", "PANEL"),
             ("ENTER", "FICHA"),
             ("1-5", "PRESET"),
+            ("J", "JUGADAS"),
             ("G/L", "GUARDAR/CARGAR"),
             ("ESC", "VOLVER"),
         ]
@@ -8172,11 +8403,643 @@ fn draw_game_plan_with_origin(
             ("ENTER", "ABRIR"),
             ("TAB", "CANCHA"),
             ("1-5", "PRESET"),
+            ("J", "JUGADAS"),
             ("G/L", "GUARDAR/CARGAR"),
             ("ESC", "VOLVER"),
         ]
     };
     draw_hint_bar(fb, theme, hints);
+}
+
+// ---------------------------------------------------------------------------
+// Editor de jugadas preparadas
+// ---------------------------------------------------------------------------
+
+/// Carácter que representa una tecla para escribir el nombre de una jugada.
+fn playbook_key_char(key: Key) -> Option<char> {
+    let digits = [
+        Key::Num0,
+        Key::Num1,
+        Key::Num2,
+        Key::Num3,
+        Key::Num4,
+        Key::Num5,
+        Key::Num6,
+        Key::Num7,
+        Key::Num8,
+        Key::Num9,
+    ];
+    if let Some(index) = digits.iter().position(|digit| *digit == key) {
+        return Some((b'0' + index as u8) as char);
+    }
+    if key == Key::Space {
+        return Some(' ');
+    }
+    // Las letras sueltas se leen de su nombre de variante ("A".."Z").
+    let name = format!("{key:?}");
+    let mut chars = name.chars();
+    match (chars.next(), chars.next()) {
+        (Some(c), None) if c.is_ascii_uppercase() => Some(c),
+        _ => None,
+    }
+}
+
+/// Traduce una tecla a la acción del editor de jugadas, según la fila enfocada.
+fn playbook_input_for_key(key: Key, editor: &PlaybookEditor) -> Option<PlaybookInput> {
+    use PlaybookInput as Input;
+    let name_focus = matches!(editor.focused(), Some(PlaybookRow::Field(PlayField::Name)));
+    match key {
+        Key::Up => Some(Input::Up),
+        Key::Down => Some(Input::Down),
+        Key::Left => Some(Input::Left),
+        Key::Right => Some(Input::Right),
+        Key::Enter => Some(Input::Confirm),
+        Key::Escape => Some(Input::Back),
+        Key::Tab => Some(Input::Tab),
+        Key::Backspace => Some(if name_focus {
+            Input::Backspace
+        } else {
+            Input::Delete
+        }),
+        Key::A if !name_focus => Some(Input::Add),
+        Key::Space if !name_focus => Some(Input::ToggleActive),
+        Key::G | Key::F5 if !name_focus => Some(Input::Save),
+        Key::L | Key::F9 if !name_focus => Some(Input::Load),
+        Key::B if !name_focus => Some(Input::Back),
+        other => {
+            if name_focus {
+                playbook_key_char(other).map(Input::Char)
+            } else {
+                None
+            }
+        }
+    }
+}
+
+/// Color de un rol de jugada preparada.
+fn play_role_color(role: PlayRole) -> Color {
+    match role {
+        PlayRole::Block => Color::rgb(120, 170, 220),
+        PlayRole::NearPost => Color::rgb(250, 200, 70),
+        PlayRole::FarPost => Color::rgb(250, 150, 60),
+        PlayRole::CheckBack => Color::rgb(140, 220, 160),
+        PlayRole::Decoy => Color::rgb(230, 120, 160),
+        PlayRole::ShortPass => Color::rgb(130, 210, 230),
+        PlayRole::SecondWave => Color::rgb(200, 160, 250),
+    }
+}
+
+/// Dibuja el editor completo de jugadas preparadas (biblioteca o matriz).
+fn draw_playbook(fb: &mut Framebuffer, menu: &PauseMenu, theme: &Theme) {
+    let Some(editor) = menu.playbook.as_ref() else {
+        return;
+    };
+    let width = fb.width() as i32;
+    let height = fb.height() as i32;
+    let layout = rb_ui::PlaybookLayout::new(width, height, editor);
+    draw_menu_background(fb, theme);
+    let breadcrumb = format!(
+        "PAUSA · ESTRATEGIA · JUGADAS · {}",
+        editor.team_name
+    );
+    let context = if editor.dirty {
+        format!("{} · SIN GUARDAR", editor.page.label())
+    } else {
+        editor.page.label().to_string()
+    };
+    draw_pes_header(fb, theme, "Jugadas preparadas", &breadcrumb, &context);
+
+    for (index, page) in [PlaybookPage::Library, PlaybookPage::Assignments]
+        .iter()
+        .enumerate()
+    {
+        let rect = layout.tabs[index];
+        let active = editor.page == *page;
+        draw_button(
+            fb,
+            theme,
+            rect.min.x as i32,
+            rect.min.y as i32,
+            rect.width() as i32,
+            rect.height() as i32,
+            page.label(),
+            active,
+            active,
+        );
+    }
+
+    match editor.page {
+        PlaybookPage::Library => draw_playbook_library(fb, theme, editor, &layout),
+        PlaybookPage::Assignments => draw_playbook_matrix(fb, theme, editor, &layout),
+    }
+
+    if let Some(message) = &editor.message {
+        let y = layout.footer.min.y as i32 - 14;
+        text::draw_text(
+            fb,
+            layout.footer.min.x as i32,
+            y,
+            &text::truncate(message, width - 40, 1),
+            GOLD,
+            1,
+        );
+    }
+
+    let hints: &[(&str, &str)] = match editor.page {
+        PlaybookPage::Library => &[
+            ("↑↓", "MOVER"),
+            ("←→", "AJUSTAR"),
+            ("ENTER", "CONFIRMAR"),
+            ("A", "AGREGAR"),
+            ("RETROCESO", "BORRAR"),
+            ("ESPACIO", "ACTIVAR"),
+            ("TAB", "ASIGNACIÓN"),
+            ("G/L", "GUARDAR/CARGAR"),
+            ("ESC", "VOLVER"),
+        ],
+        PlaybookPage::Assignments => &[
+            ("↑↓", "FILA"),
+            ("←→", "BOTÓN"),
+            ("ENTER", "ASIGNAR"),
+            ("RETROCESO", "QUITAR"),
+            ("TAB", "BIBLIOTECA"),
+            ("G/L", "GUARDAR/CARGAR"),
+            ("ESC", "VOLVER"),
+        ],
+    };
+    draw_hint_bar(fb, theme, hints);
+}
+
+/// Página de biblioteca: lista de jugadas, cancha con movimientos y detalle.
+fn draw_playbook_library(
+    fb: &mut Framebuffer,
+    theme: &Theme,
+    editor: &rb_ui::PlaybookEditor,
+    layout: &rb_ui::PlaybookLayout,
+) {
+    let plays = editor.plays();
+    // Lista de jugadas.
+    draw_pes_panel(
+        fb,
+        theme,
+        layout.list.min.x as i32,
+        layout.list.min.y as i32,
+        layout.list.width() as i32,
+        layout.list.height() as i32,
+        None,
+    );
+    text::draw_text(
+        fb,
+        layout.list.min.x as i32 + 10,
+        layout.list.min.y as i32 + 6,
+        &format!("BIBLIOTECA ({}/{})", plays.len(), rb_ui::MAX_EDITOR_PLAYS),
+        theme.dim,
+        1,
+    );
+    if plays.is_empty() {
+        text::draw_text(
+            fb,
+            layout.list.min.x as i32 + 10,
+            layout.list.min.y as i32 + 26,
+            "A: crear la primera jugada",
+            theme.text,
+            1,
+        );
+    }
+    for (index, play) in plays.iter().enumerate() {
+        let Some(rect) = layout.list_rows.get(index) else {
+            continue;
+        };
+        let focused = editor.row == index;
+        let active = editor.library.is_active(play.id);
+        let (x, y) = (rect.min.x as i32, rect.min.y as i32);
+        let (w, h) = (rect.width() as i32, rect.height() as i32);
+        fb.fill_rounded_rect(
+            x,
+            y,
+            w,
+            h,
+            4,
+            if focused {
+                theme.accent.shade(0.30)
+            } else {
+                theme.panel.lerp(theme.background, 0.35)
+            },
+        );
+        if focused {
+            fb.fill_rect(x, y, 4, h, GOLD);
+        }
+        let marker = if active { "●" } else { "○" };
+        let label = text::truncate(
+            &format!("{marker} {:>2}  {}", play.id, play.name),
+            w - 12,
+            1,
+        );
+        text::draw_text(fb, x + 8, y + 7, &label, theme.text, 1);
+    }
+
+    // Cancha con los movimientos de la jugada elegida.
+    draw_pes_panel(
+        fb,
+        theme,
+        layout.pitch.min.x as i32 - 10,
+        layout.pitch.min.y as i32 - 10,
+        layout.pitch.width() as i32 + 20,
+        layout.pitch.height() as i32 + 20,
+        None,
+    );
+    let (px, py) = (layout.pitch.min.x as i32, layout.pitch.min.y as i32);
+    let (pw, ph) = (layout.pitch.width() as i32, layout.pitch.height() as i32);
+    fb.fill_rect(px, py, pw, ph, Color::rgb(16, 52, 28));
+    for stripe in 0..6 {
+        if stripe % 2 == 0 {
+            fb.fill_rect(px + stripe * pw / 6, py, pw / 6, ph, Color::rgb(20, 62, 34));
+        }
+    }
+    let line = Color::rgb(190, 220, 200);
+    fb.draw_rect(px, py, pw, ph, line);
+    fb.draw_line(px + pw / 2, py, px + pw / 2, py + ph, line);
+    // Área grande y chica sobre el arco rival (derecha), más el arco.
+    let area_w = pw * 16 / 100;
+    let area_h = ph * 55 / 100;
+    fb.draw_rect(
+        px + pw - area_w,
+        py + (ph - area_h) / 2,
+        area_w,
+        area_h,
+        line,
+    );
+    let small_w = pw * 6 / 100;
+    let small_h = ph * 28 / 100;
+    fb.draw_rect(
+        px + pw - small_w,
+        py + (ph - small_h) / 2,
+        small_w,
+        small_h,
+        line,
+    );
+    fb.fill_rect(
+        px + pw - 2,
+        py + ph * 38 / 100,
+        2,
+        ph * 24 / 100,
+        Color::rgb(240, 240, 240),
+    );
+    text::draw_text(fb, px + 8, py + 8, "ARCO RIVAL →", theme.dim, 1);
+
+    // Movimientos repartidos en la cancha.
+    let tokens = rb_ui::pitch_tokens(editor);
+    for token in &tokens {
+        let Some((_, rect)) = layout.tokens.iter().find(|(index, _)| *index == token.instruction)
+        else {
+            continue;
+        };
+        let cx = rect.center().x as i32;
+        let cy = rect.center().y as i32;
+        let color = play_role_color(token.role);
+        let focused = matches!(
+            editor.rows().get(editor.row),
+            Some(PlaybookRow::Instruction(index)) if *index == token.instruction
+        );
+        if focused {
+            fb.draw_circle(cx, cy, 10, GOLD);
+        }
+        fb.fill_circle(cx, cy, 7, color);
+        fb.draw_circle(cx, cy, 7, Color::rgb(8, 12, 20));
+        let label = token.role.label();
+        fb.fill_rounded_rect(
+            cx - text::text_width(label, 1) as i32 / 2 - 3,
+            cy + 9,
+            text::text_width(label, 1) as i32 + 6,
+            11,
+            2,
+            Color::rgb(8, 14, 20),
+        );
+        text::draw_text(
+            fb,
+            cx - text::text_width(label, 1) as i32 / 2,
+            cy + 11,
+            label,
+            color,
+            1,
+        );
+        if let Some(player) = token.player.and_then(|index| {
+            editor.players.iter().find(|player| player.index == index)
+        }) {
+            let number = player.number.to_string();
+            text::draw_text(fb, cx - 4, cy - 3, &number, Color::BLACK, 1);
+        }
+    }
+
+    // Detalle de la jugada.
+    draw_pes_panel(
+        fb,
+        theme,
+        layout.detail.min.x as i32,
+        layout.detail.min.y as i32,
+        layout.detail.width() as i32,
+        layout.detail.height() as i32,
+        None,
+    );
+    let Some(play) = editor.selected_play() else {
+        return;
+    };
+    let player_label = |index: usize| {
+        editor
+            .players
+            .iter()
+            .find(|player| player.index == index)
+            .map(|player| player.label())
+            .unwrap_or_else(|| format!("#{index}"))
+    };
+    let field_values: Vec<(PlayField, String)> = vec![
+        (PlayField::Id, play.id.to_string()),
+        (PlayField::Name, play.name.clone()),
+        (PlayField::Kind, play.kind.label().to_string()),
+        (PlayField::Timing, format!("{:.2}", play.timing)),
+        (
+            PlayField::TargetRole,
+            play.target_role
+                .map(|role| role.label().to_string())
+                .unwrap_or_else(|| "mejor del área".into()),
+        ),
+        (
+            PlayField::TargetPlayer,
+            play.preferred_target
+                .map(player_label)
+                .unwrap_or_else(|| "automático".into()),
+        ),
+    ];
+    text::draw_text(
+        fb,
+        layout.detail.min.x as i32 + 10,
+        layout.detail.min.y as i32 + 6,
+        "DETALLE DE LA JUGADA",
+        theme.dim,
+        1,
+    );
+    for (index, (field, value)) in field_values.iter().enumerate() {
+        let Some(rect) = layout.detail_rows.get(index) else {
+            continue;
+        };
+        let focused = matches!(
+            editor.rows().get(editor.row),
+            Some(PlaybookRow::Field(f)) if f == field
+        );
+        let (x, y, w, h) = (
+            rect.min.x as i32,
+            rect.min.y as i32,
+            rect.width() as i32,
+            rect.height() as i32,
+        );
+        fb.fill_rounded_rect(
+            x,
+            y,
+            w,
+            h,
+            4,
+            if focused {
+                theme.accent.shade(0.30)
+            } else {
+                theme.panel.lerp(theme.background, 0.35)
+            },
+        );
+        if focused {
+            fb.fill_rect(x, y, 4, h, GOLD);
+        }
+        text::draw_text(fb, x + 8, y + 7, field.label(), theme.text, 1);
+        let value = text::truncate(value, w - text::text_width(field.label(), 1) - 24, 1);
+        text::draw_text(
+            fb,
+            x + w - text::text_width(&value, 1) - 8,
+            y + 7,
+            &value,
+            if focused { GOLD } else { theme.dim },
+            1,
+        );
+    }
+    for (index, instruction) in play.instructions.iter().enumerate() {
+        let Some(rect) = layout
+            .detail_rows
+            .get(PlayField::ALL.len() + index)
+        else {
+            continue;
+        };
+        let focused = matches!(
+            editor.rows().get(editor.row),
+            Some(PlaybookRow::Instruction(i)) if *i == index
+        );
+        let (x, y, w, h) = (
+            rect.min.x as i32,
+            rect.min.y as i32,
+            rect.width() as i32,
+            rect.height() as i32,
+        );
+        fb.fill_rounded_rect(
+            x,
+            y,
+            w,
+            h,
+            4,
+            if focused {
+                theme.accent.shade(0.30)
+            } else {
+                theme.panel.lerp(theme.background, 0.55)
+            },
+        );
+        let who = instruction
+            .player
+            .map(player_label)
+            .unwrap_or_else(|| "automático".into());
+        let label = format!(
+            "{} · {} · retardo {:.2}",
+            who,
+            instruction.role.label(),
+            instruction.delay
+        );
+        text::draw_text(
+            fb,
+            x + 10,
+            y + 7,
+            &text::truncate(&label, w - 16, 1),
+            play_role_color(instruction.role),
+            1,
+        );
+    }
+}
+
+/// Página de asignación: matriz tipo × lado × sector × botón.
+fn draw_playbook_matrix(
+    fb: &mut Framebuffer,
+    theme: &Theme,
+    editor: &rb_ui::PlaybookEditor,
+    layout: &rb_ui::PlaybookLayout,
+) {
+    draw_pes_panel(
+        fb,
+        theme,
+        layout.matrix.min.x as i32,
+        layout.matrix.min.y as i32,
+        layout.matrix.width() as i32,
+        layout.matrix.height() as i32,
+        None,
+    );
+    let rows = rb_ui::assignment_contexts();
+    let assigned = rows
+        .iter()
+        .enumerate()
+        .map(|(row, _)| {
+            editor
+                .row_assignments(row)
+                .iter()
+                .filter(|(_, play)| play.is_some())
+                .count()
+        })
+        .sum::<usize>();
+    let total = rows.len() * rb_sim::MAX_PLAY_BUTTONS as usize;
+    text::draw_text(
+        fb,
+        layout.matrix.min.x as i32 + 10,
+        layout.matrix.min.y as i32 + 6,
+        &format!(
+            "MATRIZ DE ASIGNACIÓN · {assigned}/{total} combinaciones · Enter cicla sin asignar → jugadas activas"
+        ),
+        theme.dim,
+        1,
+    );
+    for (button, rect) in layout.matrix_headers.iter().enumerate() {
+        let label = rb_ui::trigger_label(button as u8 + 1);
+        let selected = editor.matrix_button == button;
+        text::draw_text(
+            fb,
+            rect.center().x as i32 - text::text_width(label, 1) as i32 / 2,
+            rect.min.y as i32,
+            label,
+            if selected { GOLD } else { theme.dim },
+            1,
+        );
+    }
+    for (row, context) in rows.iter().enumerate() {
+        let Some(rect) = layout.matrix_rows.get(row) else {
+            continue;
+        };
+        let focused_row = editor.row == row;
+        let (x, y) = (rect.min.x as i32, rect.min.y as i32);
+        let (w, h) = (rect.width() as i32, rect.height() as i32);
+        fb.fill_rounded_rect(
+            x,
+            y,
+            w,
+            h,
+            3,
+            if focused_row {
+                theme.panel.lerp(theme.accent, 0.16)
+            } else {
+                theme.panel.lerp(theme.background, 0.45)
+            },
+        );
+        text::draw_text(fb, x + 8, y + 6, &context.label(), theme.text, 1);
+        for (button, play) in editor.row_assignments(row) {
+            let cell = layout.matrix_cells[row * rb_sim::MAX_PLAY_BUTTONS as usize
+                + (button - 1) as usize];
+            let (cx, cy) = (cell.min.x as i32, cell.min.y as i32);
+            let (cw, ch) = (cell.width() as i32, cell.height() as i32);
+            let focused = focused_row && editor.matrix_button == (button - 1) as usize;
+            let (bg, border, color, label) = match play {
+                Some(play) => (
+                    Color::rgb(20, 58, 40),
+                    if focused { GOLD } else { Color::rgb(70, 170, 110) },
+                    Color::rgb(150, 240, 180),
+                    format!("{play}"),
+                ),
+                None => (
+                    Color::rgb(14, 20, 26),
+                    if focused { GOLD } else { Color::rgb(42, 54, 64) },
+                    theme.dim,
+                    "--".to_string(),
+                ),
+            };
+            fb.fill_rounded_rect(cx, cy, cw, ch, 3, bg);
+            fb.draw_rect(cx, cy, cw, ch, border);
+            text::draw_text_centered(
+                fb,
+                cx + cw / 2,
+                cy + ch / 2 - text::text_height(1) / 2,
+                &label,
+                color,
+                1,
+            );
+        }
+    }
+    // Leyenda de la biblioteca activa, para saber qué ids se pueden asignar.
+    let active: Vec<String> = editor
+        .library
+        .active_plays()
+        .iter()
+        .map(|play| format!("{} {}", play.id, play.name))
+        .collect();
+    text::draw_text(
+        fb,
+        layout.matrix.min.x as i32 + 10,
+        layout.matrix.max.y as i32 - 13,
+        &text::truncate(
+            &format!(
+                "Activas: {}",
+                if active.is_empty() {
+                    "ninguna (activá una en la biblioteca)".to_string()
+                } else {
+                    active.join(" · ")
+                }
+            ),
+            layout.matrix.width() as i32 - 20,
+            1,
+        ),
+        theme.dim,
+        1,
+    );
+}
+
+/// Indicador breve del HUD del partido: contexto de pelota parada, botones
+/// disparadores asignados y jugada activa.
+fn draw_playbook_hud(fb: &mut Framebuffer, engine: &MatchEngine) {
+    let Some(team) = engine.human_team().or_else(|| {
+        engine
+            .human_slots()
+            .first()
+            .map(|slot| slot.team)
+    }) else {
+        return;
+    };
+    let Some(hud) = rb_ui::PlaybookHud::from_engine(engine, team) else {
+        return;
+    };
+    let active_line = hud.active_line();
+    let x = 16;
+    // Debajo del marcador y del reloj, para no pisar el HUD superior.
+    let y = 150;
+    let width = (560).min(fb.width() as i32 - 32);
+    let height = if active_line.is_some() { 34 } else { 20 };
+    fb.fill_rounded_rect(x, y, width, height, 4, Color::rgb(8, 14, 20));
+    fb.draw_rect(x, y, width, height, Color::rgb(52, 76, 92));
+    fb.fill_rect(x, y, 3, height, GOLD);
+    text::draw_text(
+        fb,
+        x + 8,
+        y + 5,
+        &text::truncate(&hud.line(), width - 14, 1),
+        Color::rgb(214, 228, 236),
+        1,
+    );
+    if let Some(active) = active_line {
+        text::draw_text(
+            fb,
+            x + 8,
+            y + 18,
+            &text::truncate(&active, width - 14, 1),
+            GOLD,
+            1,
+        );
+    }
 }
 
 /// Tokens del once: dorsal, nombre, selección, hover, marca al hombre y
@@ -8857,6 +9720,10 @@ fn run_game_plan_overlay(
             match event {
                 InputEvent::Close => window.close(),
                 InputEvent::KeyDown(key) => {
+                    if key == Key::J {
+                        run_playbook_overlay(window, fb, menu, engine, theme)?;
+                        continue;
+                    }
                     let plan_input = match key {
                         Key::Up | Key::W => Some(PlanInput::Up),
                         Key::Down | Key::S => Some(PlanInput::Down),
@@ -8909,6 +9776,54 @@ fn run_game_plan_overlay(
                 } => {
                     mouse_left_down = false;
                     menu.plan_end_drag();
+                }
+                _ => {}
+            }
+        }
+        std::thread::sleep(Duration::from_millis(16));
+    }
+    Ok(())
+}
+
+/// Corre el editor de jugadas preparadas encima de la estrategia hasta volver
+/// (Esc/B). Los cambios se aplican al motor al cerrar y se guardan con G.
+fn run_playbook_overlay(
+    window: &mut Window,
+    fb: &mut Framebuffer,
+    menu: &mut PauseMenu,
+    engine: &mut MatchEngine,
+    theme: &Theme,
+) -> io::Result<()> {
+    while window.is_open() {
+        draw_playbook(fb, menu, theme);
+        window.present(fb);
+        for event in window.poll_events() {
+            match event {
+                InputEvent::Close => window.close(),
+                InputEvent::KeyDown(key) => {
+                    let action = menu
+                        .playbook
+                        .as_ref()
+                        .and_then(|editor| playbook_input_for_key(key, editor));
+                    if let Some(input) = action {
+                        menu.playbook_input(engine, input);
+                        if menu.view != PauseView::Playbook {
+                            return Ok(());
+                        }
+                    }
+                }
+                InputEvent::MouseDown {
+                    button: MouseButton::Left,
+                    x,
+                    y,
+                } => {
+                    menu.playbook_click(
+                        engine,
+                        fb.width() as i32,
+                        fb.height() as i32,
+                        x,
+                        y,
+                    );
                 }
                 _ => {}
             }
@@ -9190,6 +10105,41 @@ fn pause_pad_action(
     previous: GamepadButtons,
 ) -> PauseAction {
     let buttons = pad.buttons;
+    // En el editor de jugadas el gamepad navega y edita como el teclado.
+    if menu.view == PauseView::Playbook {
+        let mut input = None;
+        if buttons.dpad_up && !previous.dpad_up {
+            input = Some(PlaybookInput::Up);
+        } else if buttons.dpad_down && !previous.dpad_down {
+            input = Some(PlaybookInput::Down);
+        } else if buttons.dpad_left && !previous.dpad_left {
+            input = Some(PlaybookInput::Left);
+        } else if buttons.dpad_right && !previous.dpad_right {
+            input = Some(PlaybookInput::Right);
+        }
+        if buttons.a && !previous.a {
+            input = Some(PlaybookInput::Confirm);
+        }
+        if buttons.b && !previous.b {
+            input = Some(PlaybookInput::Back);
+        }
+        if buttons.left_shoulder && !previous.left_shoulder {
+            input = Some(PlaybookInput::Tab);
+        }
+        if buttons.right_shoulder && !previous.right_shoulder {
+            input = Some(PlaybookInput::Tab);
+        }
+        if buttons.x && !previous.x {
+            input = Some(PlaybookInput::Add);
+        }
+        if buttons.y && !previous.y {
+            input = Some(PlaybookInput::ToggleActive);
+        }
+        if let Some(input) = input {
+            menu.playbook_input(engine, input);
+        }
+        return PauseAction::Redraw;
+    }
     // En la estrategia completa el gamepad navega el Game Plan: D-pad/stick
     // mueven, A confirma, B vuelve y LB/RB cambian de preset.
     if menu.view == PauseView::GamePlan {
@@ -9633,6 +10583,10 @@ struct SetPieceControls {
     target: [Option<usize>; 2],
     /// Flanco anterior del ciclo de destinos (Q/E o D-pad).
     prev_cycle: [(bool, bool); 2],
+    /// Flanco anterior del cambio de ejecutor (R/F o LB/RB).
+    prev_taker: [(bool, bool); 2],
+    /// Flanco anterior de los botones disparadores de jugadas (F1..F4).
+    prev_play: [bool; 4],
 }
 
 impl Default for SetPieceControls {
@@ -9647,6 +10601,8 @@ impl Default for SetPieceControls {
             prev_pass: [false; 2],
             target: [None; 2],
             prev_cycle: [(false, false); 2],
+            prev_taker: [(false, false); 2],
+            prev_play: [false; 4],
         }
     }
 }
@@ -9671,7 +10627,9 @@ impl SetPieceControls {
                 self.prev_pass[slot] = false;
                 self.target[slot] = None;
                 self.prev_cycle[slot] = (false, false);
+                self.prev_taker[slot] = (false, false);
             }
+            self.prev_play = [false; 4];
         }
         if !active {
             for slot in 0..2 {
@@ -9680,7 +10638,9 @@ impl SetPieceControls {
                 self.prev_pass[slot] = false;
                 self.target[slot] = None;
                 self.prev_cycle[slot] = (false, false);
+                self.prev_taker[slot] = (false, false);
             }
+            self.prev_play = [false; 4];
         }
         self.active = active;
     }
@@ -9784,12 +10744,13 @@ fn handle_set_piece_inputs(
             continue;
         };
         let actions: Vec<SetPieceAction> = view.options.iter().map(|option| option.action).collect();
-        let layout = setpiece_ui::layout(
+        let layout = setpiece_ui::layout_with_takers(
             viewport.0,
             viewport.1,
             keeper_role,
             &actions,
             view.targets.len(),
+            view.takers.len(),
             view.devices.lines(profile, view.role).len(),
         );
 
@@ -9804,6 +10765,8 @@ fn handle_set_piece_inputs(
 
         let mut shoot_now = false;
         let mut pass_now = false;
+        // Ejecutor elegido con el mouse: se aplica después de mandar la entrada.
+        let mut select_taker: Option<usize> = None;
         // Mouse: sólo el panel dibujado (jugador 1) es clickeable.
         if slot == 0 {
             if mouse_held {
@@ -9839,6 +10802,11 @@ fn handle_set_piece_inputs(
                         }
                     }
                     Some(SetPieceHit::Target(index)) => controls.target[slot] = Some(index),
+                    Some(SetPieceHit::Taker(index)) => {
+                        if view.taker_can_change {
+                            select_taker = view.takers.get(index).map(|taker| taker.index);
+                        }
+                    }
                     None => {}
                 }
             }
@@ -9859,6 +10827,17 @@ fn handle_set_piece_inputs(
             controls.cycle_target(slot, 1, view.targets.len());
         }
         controls.prev_cycle[slot] = (cycle_left, cycle_right);
+        // Cambio de ejecutor: R/F en teclado, LB/RB en gamepad (por flanco).
+        let taker_next = pressed.contains(&Key::R) || pad.buttons.right_shoulder;
+        let taker_prev = pressed.contains(&Key::F) || pad.buttons.left_shoulder;
+        let mut taker_step = (false, false);
+        if !keeper_role && view.taker_can_change {
+            taker_step = (
+                taker_next && !controls.prev_taker[slot].0,
+                taker_prev && !controls.prev_taker[slot].1,
+            );
+        }
+        controls.prev_taker[slot] = (taker_next, taker_prev);
         if direction.length_sq() > 0.01 {
             controls.target[slot] = None;
         }
@@ -9924,8 +10903,27 @@ fn handle_set_piece_inputs(
                 input.pass = true;
             }
             controls.prev_pass[slot] = pass_down;
+            input.taker_next = taker_step.0;
+            input.taker_prev = taker_step.1;
         }
         engine.apply_input_slot(slot, input);
+        if let Some(index) = select_taker {
+            engine.select_set_piece_taker(index);
+        }
+        // Botones disparadores de jugadas preparadas (F1..F4): eligen la jugada
+        // asignada al contexto y la rearman, sin tocar remate ni pase.
+        if !keeper_role && slot == 0 {
+            let keys = [Key::F1, Key::F2, Key::F3, Key::F4];
+            for (index, key) in keys.iter().enumerate() {
+                let down = pressed.contains(key);
+                if down && !controls.prev_play[index] {
+                    if let Some(team) = engine.human_team_slot(slot) {
+                        rb_ui::trigger_play(engine, team, index as u8 + 1);
+                    }
+                }
+                controls.prev_play[index] = down;
+            }
+        }
         if let Some(index) = pad_index {
             pad_states[index] = pad;
         }
@@ -10003,6 +11001,17 @@ fn play_match(
         .map(|slot| engine.teams[slot.team].team_id)
         .collect();
     let _ = rb_ui::apply_match_plans(&mut engine, world, &plan_book, &human_teams);
+    // Jugadas preparadas: la biblioteca y las asignaciones guardadas del equipo
+    // humano se cargan en el motor para que los disparadores del HUD tengan algo.
+    let playbook_book = PlaybookBook::load(&rb_ui::saves_dir());
+    for slot in engine.human_slots() {
+        let team = slot.team;
+        let team_id = engine.teams[team].team_id;
+        if let Some(saved) = playbook_book.get(team_id) {
+            *engine.play_library_mut(team) = saved.library.clone();
+            *engine.play_assignments_mut(team) = saved.assignments.clone();
+        }
+    }
     // Entrenador dinámico del rival: parte del plan recién aplicado y lo
     // reajusta durante el partido. Sus decisiones se avisan en el HUD.
     let mut coach_watchers = attach_match_coaches(&mut engine, world, &human_teams, coach);
@@ -10177,9 +11186,31 @@ fn play_match(
                     // La estrategia completa maneja sus propias teclas.
                     if pause
                         .as_ref()
+                        .map(|menu| menu.view == PauseView::Playbook)
+                        .unwrap_or(false)
+                    {
+                        let action = pause
+                            .as_ref()
+                            .and_then(|menu| menu.playbook.as_ref())
+                            .and_then(|editor| playbook_input_for_key(key, editor));
+                        if let Some(input) = action {
+                            if let Some(menu) = pause.as_mut() {
+                                menu.playbook_input(&mut engine, input);
+                            }
+                            continue;
+                        }
+                    }
+                    if pause
+                        .as_ref()
                         .map(|menu| menu.view == PauseView::GamePlan)
                         .unwrap_or(false)
                     {
+                        if key == Key::J {
+                            if let Some(menu) = pause.as_mut() {
+                                menu.open_playbook(&engine);
+                            }
+                            continue;
+                        }
                         let plan_input = match key {
                             Key::Up | Key::W => Some(PlanInput::Up),
                             Key::Down | Key::S => Some(PlanInput::Down),
@@ -10522,6 +11553,14 @@ fn play_match(
                         if let Some(menu) = pause.as_mut() {
                             if menu.view == PauseView::GamePlan {
                                 menu.plan_click(
+                                    &mut engine,
+                                    fb.width() as i32,
+                                    fb.height() as i32,
+                                    x,
+                                    y,
+                                );
+                            } else if menu.view == PauseView::Playbook {
+                                menu.playbook_click(
                                     &mut engine,
                                     fb.width() as i32,
                                     fb.height() as i32,
@@ -13712,6 +14751,9 @@ fn render_match(
         set_piece_charge,
         SetPieceDevices::from_setup(controls),
     );
+    // Indicador breve de jugadas preparadas: contexto, botones asignados y
+    // jugada activa (sólo aparece cuando hay pelota parada o jugada en curso).
+    draw_playbook_hud(fb, engine);
     // Aviso de los ocho segundos del arquero (Ley 12.2) mientras retiene el balón.
     draw_keeper_hold_warning(fb, engine);
 
@@ -21589,12 +22631,13 @@ mod tests {
         .expect("penal");
         let actions: Vec<SetPieceAction> =
             view.options.iter().map(|option| option.action).collect();
-        let layout = setpiece_ui::layout(
+        let layout = setpiece_ui::layout_with_takers(
             1280,
             720,
             false,
             &actions,
             view.targets.len(),
+            view.takers.len(),
             view.devices
                 .lines(ControlProfile::Classic, view.role)
                 .len(),
@@ -21698,12 +22741,13 @@ mod tests {
         .expect("penal");
         let actions: Vec<SetPieceAction> =
             view.options.iter().map(|option| option.action).collect();
-        let layout = setpiece_ui::layout(
+        let layout = setpiece_ui::layout_with_takers(
             1280,
             720,
             false,
             &actions,
             view.targets.len(),
+            view.takers.len(),
             view.devices
                 .lines(ControlProfile::Classic, view.role)
                 .len(),
@@ -21738,6 +22782,231 @@ mod tests {
             }
         }
         assert!(engine.penalty_in_play() || engine.set_piece_state().is_none());
+    }
+
+    #[test]
+    fn set_piece_taker_rotates_with_r_and_f_on_key_edges() {
+        let mut engine = penalty_engine(0);
+        let before = engine.set_piece_taker().expect("ejecutor").index;
+        let mut controls = SetPieceControls::default();
+        let mut pressed = HashSet::new();
+        pressed.insert(Key::R);
+        run_set_piece_frame(&mut engine, &mut controls, &pressed, (0, 0), None, false);
+        let after = engine.set_piece_taker().expect("ejecutor").index;
+        assert_ne!(after, before, "R pasa al siguiente elegible");
+        // Mantener R no sigue rotando: hace falta soltar y volver a tocar.
+        for _ in 0..3 {
+            run_set_piece_frame(&mut engine, &mut controls, &pressed, (0, 0), None, false);
+        }
+        assert_eq!(engine.set_piece_taker().expect("ejecutor").index, after);
+        pressed.clear();
+        run_set_piece_frame(&mut engine, &mut controls, &pressed, (0, 0), None, false);
+        pressed.insert(Key::R);
+        run_set_piece_frame(&mut engine, &mut controls, &pressed, (0, 0), None, false);
+        assert_ne!(engine.set_piece_taker().expect("ejecutor").index, after);
+        // F vuelve al anterior.
+        pressed.clear();
+        run_set_piece_frame(&mut engine, &mut controls, &pressed, (0, 0), None, false);
+        pressed.insert(Key::F);
+        run_set_piece_frame(&mut engine, &mut controls, &pressed, (0, 0), None, false);
+        assert_eq!(engine.set_piece_taker().expect("ejecutor").index, after);
+    }
+
+    #[test]
+    fn set_piece_mouse_click_on_taker_chip_selects_him() {
+        let mut engine = penalty_engine(0);
+        let view = SetPieceView::from_engine(
+            &engine,
+            Some(0),
+            0.0,
+            SetPieceDevices::keyboard_and_mouse(),
+        )
+        .expect("penal");
+        let actions: Vec<SetPieceAction> =
+            view.options.iter().map(|option| option.action).collect();
+        let layout = setpiece_ui::layout_with_takers(
+            1280,
+            720,
+            false,
+            &actions,
+            view.targets.len(),
+            view.takers.len(),
+            view.devices
+                .lines(ControlProfile::Classic, view.role)
+                .len(),
+        );
+        let index = view
+            .takers
+            .iter()
+            .position(|taker| !taker.is_current)
+            .expect("otro ejecutor");
+        let wanted = view.takers[index].index;
+        let chip = layout.takers[index].center();
+        let mut controls = SetPieceControls::default();
+        run_set_piece_frame(
+            &mut engine,
+            &mut controls,
+            &HashSet::new(),
+            (chip.x as i32, chip.y as i32),
+            Some(MouseButton::Left),
+            false,
+        );
+        assert_eq!(engine.set_piece_taker().expect("ejecutor").index, wanted);
+    }
+
+    // --- Jugadas preparadas ----------------------------------------------
+
+    #[test]
+    fn playbook_key_mapping_depends_on_the_focused_row() {
+        let engine = engine_for_pause();
+        let mut editor = PlaybookEditor::from_engine(&engine, 0);
+        editor.add_play();
+        // Con una fila de nombre enfocada, las letras se escriben.
+        let name_row = editor.plays().len()
+            + PlayField::ALL
+                .iter()
+                .position(|field| *field == PlayField::Name)
+                .unwrap();
+        editor.row = name_row;
+        assert_eq!(
+            playbook_input_for_key(Key::A, &editor),
+            Some(PlaybookInput::Char('A'))
+        );
+        assert_eq!(
+            playbook_input_for_key(Key::Space, &editor),
+            Some(PlaybookInput::Char(' '))
+        );
+        assert_eq!(
+            playbook_input_for_key(Key::Backspace, &editor),
+            Some(PlaybookInput::Backspace)
+        );
+        // En una fila de jugada, las mismas teclas son acciones.
+        editor.row = 0;
+        assert_eq!(
+            playbook_input_for_key(Key::A, &editor),
+            Some(PlaybookInput::Add)
+        );
+        assert_eq!(
+            playbook_input_for_key(Key::Space, &editor),
+            Some(PlaybookInput::ToggleActive)
+        );
+        assert_eq!(
+            playbook_input_for_key(Key::Backspace, &editor),
+            Some(PlaybookInput::Delete)
+        );
+        assert_eq!(
+            playbook_input_for_key(Key::Tab, &editor),
+            Some(PlaybookInput::Tab)
+        );
+        assert_eq!(
+            playbook_input_for_key(Key::Escape, &editor),
+            Some(PlaybookInput::Back)
+        );
+        assert_eq!(playbook_input_for_key(Key::M, &editor), None);
+    }
+
+    #[test]
+    fn pause_playbook_edits_assigns_and_persists() {
+        let mut engine = engine_for_pause();
+        engine.set_human_team(Some(0));
+        let mut menu = PauseMenu::new();
+        menu.open_playbook(&engine);
+        assert_eq!(menu.view, PauseView::Playbook);
+        // Crear una jugada desde el editor: llega al motor.
+        menu.playbook_input(&mut engine, PlaybookInput::Add);
+        assert_eq!(engine.play_library(0).len(), 1);
+        let id = engine.play_library(0).active_ids()[0];
+        // Página de asignación: Enter asigna la jugada activa al botón 1 de la
+        // primera fila de la matriz.
+        menu.playbook_input(&mut engine, PlaybookInput::Tab);
+        assert_eq!(
+            menu.playbook.as_ref().unwrap().page,
+            PlaybookPage::Assignments
+        );
+        menu.playbook_input(&mut engine, PlaybookInput::Confirm);
+        assert_eq!(engine.play_assignments(0).len(), 1);
+        assert_eq!(
+            engine.play_assignments(0).get(PlayKey::corner(
+                rb_sim::PlaySide::Left,
+                1
+            )),
+            Some(id)
+        );
+        // Guardar y cargar desde un directorio temporal.
+        let dir = std::env::temp_dir().join(format!(
+            "rustball-app-playbook-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        menu.save_dir = Some(dir.clone());
+        menu.playbook_input(&mut engine, PlaybookInput::Save);
+        assert!(PlaybookBook::path(&dir).exists());
+        let loaded = PlaybookBook::load(&dir);
+        assert!(loaded.get(engine.teams[0].team_id).is_some());
+        // Borrar la asignación con retroceso y volver a la estrategia.
+        menu.playbook_input(&mut engine, PlaybookInput::Delete);
+        assert!(engine.play_assignments(0).is_empty());
+        menu.playbook_input(&mut engine, PlaybookInput::Back);
+        assert_eq!(menu.view, PauseView::GamePlan);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Motor con un córner a favor del equipo humano (slot 0), o `None` si el
+    /// partido acelerado no llega a uno.
+    fn corner_engine_for_human() -> Option<MatchEngine> {
+        let mut engine = engine_for_pause();
+        engine.set_human_team(Some(0));
+        engine.set_time_scale(40.0);
+        engine.configure_set_piece_decision(2.0);
+        for _ in 0..80_000 {
+            engine.step(1.0 / 60.0);
+            if engine.set_piece_kind() == Some(RestartKind::Corner)
+                && engine.ball.owner.map(|owner| owner.team) == Some(0)
+            {
+                return Some(engine);
+            }
+            if engine.set_piece_state().is_some() {
+                engine.apply_input(PlayerInput {
+                    shoot: true,
+                    shot_power: 0.7,
+                    ..Default::default()
+                });
+            }
+        }
+        None
+    }
+
+    #[test]
+    fn play_trigger_keys_arm_the_assigned_play_and_draw_the_hud() {
+        let Some(mut engine) = corner_engine_for_human() else {
+            // Sin córner en el partido acelerado no hay nada que probar: el
+            // resto de la lógica ya está cubierto en rb-ui.
+            return;
+        };
+        seed_playbook(&mut engine, 0);
+        let hud = rb_ui::PlaybookHud::from_engine(&engine, 0).expect("córner");
+        assert!(hud.assigned().len() >= 2);
+        let armed = engine.active_play_info().map(|info| info.play);
+        let shots = engine.stats().shots[0];
+        let mut controls = SetPieceControls::default();
+        let mut pressed = HashSet::new();
+        pressed.insert(Key::F2);
+        run_set_piece_frame(&mut engine, &mut controls, &pressed, (0, 0), None, false);
+        assert_eq!(engine.play_button(0), 2);
+        let info = engine.active_play_info().expect("jugada rearmada");
+        assert_eq!(info.button, 2);
+        assert_eq!(info.play, 23);
+        assert_ne!(armed, Some(info.play), "cambió de jugada");
+        assert_eq!(engine.stats().shots[0], shots, "disparar no remata");
+        // Mantener la tecla no vuelve a disparar.
+        run_set_piece_frame(&mut engine, &mut controls, &pressed, (0, 0), None, false);
+        assert_eq!(engine.play_button(0), 2);
+        // El HUD dibuja el contexto y la jugada activa.
+        let mut fb = Framebuffer::new(1280, 720);
+        fb.clear(Color::BLACK);
+        draw_playbook_hud(&mut fb, &engine);
+        assert!(fb.pixels().iter().any(|pixel| *pixel != 0));
     }
 
     #[test]

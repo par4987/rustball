@@ -79,6 +79,38 @@ pub struct SetPieceTargetHint {
     pub lateral: Option<f32>,
 }
 
+/// Ejecutor elegible de la pelota parada, tal como se muestra en el panel:
+/// quién es, qué habilidad se le mide y cuánto saca en ella.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SetPieceTakerHint {
+    /// Índice en la plantilla del equipo (lo que espera el motor).
+    pub index: usize,
+    /// Rótulo corto ("#10 GÓMEZ").
+    pub label: String,
+    /// Habilidad relevante del tipo de jugada ("pase", "remate"...).
+    pub skill: &'static str,
+    /// Puntaje 1..99 en esa habilidad.
+    pub rating: u8,
+    /// Es el ejecutor actual.
+    pub is_current: bool,
+    /// Es el arquero (sólo aparece en saques de arco).
+    pub is_goalkeeper: bool,
+}
+
+impl SetPieceTakerHint {
+    /// Texto compacto del chip: `"#10 GÓMEZ 88"`.
+    pub fn chip_label(&self) -> String {
+        format!("{} {}", self.label, self.rating)
+    }
+
+    /// Texto completo con la habilidad: `"#10 GÓMEZ · pase 88"` (lo usa el
+    /// detalle de la tira y las pruebas).
+    #[cfg(test)]
+    pub fn full_label(&self) -> String {
+        format!("{} · {} {}", self.label, self.skill, self.rating)
+    }
+}
+
 /// Acción que expone el motor para la jugada en curso, con su tecla.
 ///
 /// Es el repertorio real (no la lista fija de dos botones del panel): remate,
@@ -181,7 +213,7 @@ impl SetPieceDevices {
         let mut keyboard = String::new();
         if self.keyboard {
             keyboard.push_str(&format!(
-                "TECLADO {} apuntar · {} remate (mantener) · {} pase · Q/E destino",
+                "TECLADO {} apuntar · {} remate (mantener) · {} pase · Q/E destino · R/F ejecutor",
                 profile.move_label(),
                 profile.key_shoot_label(),
                 profile.key_pass_label()
@@ -199,8 +231,8 @@ impl SetPieceDevices {
         }
         if self.gamepad {
             lines.push(format!(
-                "GAMEPAD stick apuntar · D-pad destino · {}",
-                profile.pad_pass_shoot_label()
+                "GAMEPAD stick apuntar · D-pad destino · {} · LB/RB ejecutor",
+                profile.pad_pass_shoot_label(),
             ));
         }
         if lines.is_empty() {
@@ -252,6 +284,10 @@ pub struct SetPieceView {
     /// Todas las acciones que expone el motor para esta jugada, con su tecla.
     pub engine_actions: Vec<SetPieceEngineAction>,
     pub targets: Vec<SetPieceTargetHint>,
+    /// Ejecutores elegibles, mejor primero; el actual marcado.
+    pub takers: Vec<SetPieceTakerHint>,
+    /// El humano que ejecuta puede cambiar de ejecutor.
+    pub taker_can_change: bool,
     pub devices: SetPieceDevices,
     /// Distancia del balón al arco que se ataca (m).
     pub distance_to_goal: f32,
@@ -322,6 +358,31 @@ impl SetPieceView {
         } else {
             format!("{team_label}{slot_label}")
         };
+        // Ejecutores elegibles del reinicio: el motor los ordena por la
+        // habilidad que importa y marca al actual.
+        // El arquero que ataja un penal no elige ejecutores: la tira es del
+        // que saca.
+        let takers: Vec<SetPieceTakerHint> = if role == SetPieceRoleView::Keeper {
+            Vec::new()
+        } else {
+            engine
+                .set_piece_takers()
+                .into_iter()
+                .map(|taker| {
+                    let player = &engine.teams[team].players[taker.index];
+                    SetPieceTakerHint {
+                        index: taker.index,
+                        label: format!("#{} {}", player.number, player.short_name),
+                        skill: taker.skill.label(),
+                        rating: taker.rating,
+                        is_current: taker.is_current,
+                        is_goalkeeper: taker.is_goalkeeper,
+                    }
+                })
+                .collect()
+        };
+        let taker_can_change =
+            role == SetPieceRoleView::Shooter && engine.set_piece_taker_slot().is_some();
         Some(SetPieceView {
             kind: hud.kind,
             role,
@@ -347,6 +408,8 @@ impl SetPieceView {
                 engine_actions(&engine.set_piece_options())
             },
             targets: targets_for(engine, team, owner.player, &hud, goal),
+            takers,
+            taker_can_change,
             devices,
             distance_to_goal,
             ball,
@@ -719,6 +782,8 @@ pub enum SetPieceHit {
     Action(SetPieceAction),
     /// Destino de la lista (compañero, zona o palo).
     Target(usize),
+    /// Ejecutor de la lista de elegibles.
+    Taker(usize),
 }
 
 /// Posiciones del panel para un tamaño de pantalla dado.
@@ -733,6 +798,8 @@ pub struct SetPieceLayout {
     pub power: Rect,
     pub options: Vec<(SetPieceAction, Rect)>,
     pub targets: Vec<Rect>,
+    /// Chips de ejecutores elegibles, en el orden de la vista.
+    pub takers: Vec<Rect>,
 }
 
 impl SetPieceLayout {
@@ -744,6 +811,11 @@ impl SetPieceLayout {
     /// Hit-test del mouse: qué control cae en `(x, y)`.
     pub fn hit(&self, x: i32, y: i32) -> Option<SetPieceHit> {
         let point = Vec2::new(x as f32, y as f32);
+        for (index, rect) in self.takers.iter().enumerate() {
+            if rect.contains(point) {
+                return Some(SetPieceHit::Taker(index));
+            }
+        }
         for (index, rect) in self.targets.iter().enumerate() {
             if rect.contains(point) {
                 return Some(SetPieceHit::Target(index));
@@ -786,13 +858,28 @@ pub fn ui_scale(width: i32, height: i32) -> f32 {
         .clamp(0.5, 1.6)
 }
 
-/// Calcula el panel para la pantalla actual.
+/// Calcula el panel para la pantalla actual sin tira de ejecutores.
+#[cfg(test)]
 pub fn layout(
     width: i32,
     height: i32,
     keeper: bool,
     options: &[SetPieceAction],
     targets: usize,
+    device_lines: usize,
+) -> SetPieceLayout {
+    layout_with_takers(width, height, keeper, options, targets, 0, device_lines)
+}
+
+/// Calcula el panel para la pantalla actual, con `takers` ejecutores
+/// elegibles en la tira inferior.
+pub fn layout_with_takers(
+    width: i32,
+    height: i32,
+    keeper: bool,
+    options: &[SetPieceAction],
+    targets: usize,
+    takers: usize,
     device_lines: usize,
 ) -> SetPieceLayout {
     let scale = ui_scale(width, height);
@@ -802,7 +889,9 @@ pub fn layout(
     let panel_w = p(1232).min(width - p(24)).max(p(520));
     // Un renglón más que antes: el repertorio de acciones del motor va debajo
     // de la mira, sin pisar el pie con las teclas.
-    let panel_h = p(162 + (lines - 1) * 10);
+    // Un renglón extra para la tira de ejecutores (si hay elegibles).
+    let taker_row = if takers > 0 { p(26) } else { 0 };
+    let panel_h = p(162 + (lines - 1) * 10) + taker_row;
     let panel_x = (width - panel_w) / 2;
     let panel_y = height - panel_h - p(34);
     let panel = rect(panel_x, panel_y, panel_w, panel_h);
@@ -812,7 +901,7 @@ pub fn layout(
     let content_y = panel_y + p(44);
     let lines_h = lines * p(10);
     let footer_y = panel_y + panel_h - p(8) - lines_h;
-    let main_h = (footer_y - p(6) - content_y).max(p(40));
+    let main_h = (footer_y - taker_row - p(6) - content_y).max(p(40));
 
     let goal_w = if keeper { p(420) } else { p(190) };
     let goal_h = p(52).min(main_h - p(12)).max(p(24));
@@ -883,6 +972,22 @@ pub fn layout(
     }
     let _ = rows;
 
+    // Tira de ejecutores entre el contenido y el pie: cada chip es clickeable.
+    let mut taker_rects = Vec::new();
+    if takers > 0 {
+        let strip_y = footer_y - taker_row + p(8);
+        let gap = p(4);
+        let chip_w = ((inner_w - gap * (takers as i32 - 1)) / takers as i32).max(p(28));
+        for index in 0..takers {
+            taker_rects.push(rect(
+                inner_x + index as i32 * (chip_w + gap),
+                strip_y,
+                chip_w,
+                p(16),
+            ));
+        }
+    }
+
     SetPieceLayout {
         scale,
         panel,
@@ -896,6 +1001,7 @@ pub fn layout(
             .map(|(rect, action)| (action, rect))
             .collect(),
         targets: target_rects,
+        takers: taker_rects,
     }
 }
 
@@ -1045,6 +1151,7 @@ pub fn draw(
     draw_power(fb, view, layout);
     draw_options(fb, view, layout, profile);
     draw_targets(fb, view, layout, nearest);
+    draw_takers(fb, view, layout, profile);
     draw_footer(fb, view, layout, profile);
     nearest
 }
@@ -1383,6 +1490,62 @@ fn draw_targets(
     }
 }
 
+/// Tira de ejecutores elegibles: el actual resaltado, cada uno con su puntaje
+/// en la habilidad que importa. Los chips son clickeables (ver
+/// [`SetPieceHit::Taker`]).
+fn draw_takers(
+    fb: &mut Framebuffer,
+    view: &SetPieceView,
+    layout: &SetPieceLayout,
+    profile: ControlProfile,
+) {
+    if layout.takers.is_empty() {
+        return;
+    }
+    let first = layout.takers[0];
+    let header = if view.taker_can_change {
+        match view.devices {
+            SetPieceDevices { gamepad: true, .. } => format!(
+                "EJECUTOR · R/F o {} cambiar · click elegir",
+                profile.pad_shoulder_label()
+            ),
+            _ => "EJECUTOR · R/F cambiar · click elegir".to_string(),
+        }
+    } else {
+        "EJECUTOR".to_string()
+    };
+    text::draw_text(
+        fb,
+        first.min.x as i32,
+        first.min.y as i32 - text::text_height(1) - 2,
+        &text::truncate(&header, layout.panel.width() as i32, 1),
+        MUTED,
+        1,
+    );
+    for (taker, rect) in view.takers.iter().zip(layout.takers.iter()) {
+        let (x, y) = (rect.min.x as i32, rect.min.y as i32);
+        let (w, h) = (rect.width() as i32, rect.height() as i32);
+        let (bg, border, label_color) = if taker.is_current {
+            (AIM.shade(0.28), AIM, Color::WHITE)
+        } else if taker.is_goalkeeper {
+            (Color::rgb(20, 38, 48), Color::rgb(48, 92, 116), SOFT)
+        } else {
+            (CARD, Color::rgb(38, 54, 66), MUTED)
+        };
+        fb.fill_rounded_rect(x, y, w, h, 3, bg);
+        fb.draw_rect(x, y, w, h, border);
+        let label = text::truncate(&taker.chip_label(), w - 6, 1);
+        text::draw_text(
+            fb,
+            x + 3,
+            y + h / 2 - text::text_height(1) / 2,
+            &label,
+            label_color,
+            1,
+        );
+    }
+}
+
 fn draw_footer(
     fb: &mut Framebuffer,
     view: &SetPieceView,
@@ -1695,6 +1858,29 @@ mod tests {
                     lateral: Some(zone as f32 - 1.0),
                 })
                 .collect(),
+            takers: if role == SetPieceRoleView::Keeper {
+                Vec::new()
+            } else {
+                vec![
+                    SetPieceTakerHint {
+                        index: 8,
+                        label: "#10 GÓMEZ".to_string(),
+                        skill: "pase",
+                        rating: 88,
+                        is_current: true,
+                        is_goalkeeper: false,
+                    },
+                    SetPieceTakerHint {
+                        index: 4,
+                        label: "#4 PÉREZ".to_string(),
+                        skill: "pase",
+                        rating: 74,
+                        is_current: false,
+                        is_goalkeeper: false,
+                    },
+                ]
+            },
+            taker_can_change: role == SetPieceRoleView::Shooter,
             devices: SetPieceDevices::ALL,
             distance_to_goal: ball.distance(goal),
             ball,
@@ -2236,5 +2422,123 @@ mod tests {
         // Completamente afuera: no hay nada que dibujar.
         assert_eq!(clip_segment((-100, -100, -50, -50), viewport), None);
         assert_eq!(clip_segment((2000, 100, 2500, 200), viewport), None);
+    }
+
+    // --- Ejecutor de la pelota parada -----------------------------------
+
+    #[test]
+    fn takers_list_the_eligible_players_with_the_current_one_marked() {
+        let mut engine = penalty_engine(0);
+        let view =
+            SetPieceView::from_engine(&engine, Some(0), 0.0, SetPieceDevices::all())
+                .expect("penal en curso");
+        assert!(view.taker_can_change, "el humano ejecuta y puede cambiar");
+        assert!(view.takers.len() >= 2, "hay varios elegibles");
+        assert_eq!(
+            view.takers.iter().filter(|taker| taker.is_current).count(),
+            1,
+            "un solo ejecutor actual"
+        );
+        // El motor los ordena por la habilidad relevante, mejor primero.
+        assert!(view
+            .takers
+            .windows(2)
+            .all(|pair| pair[0].rating >= pair[1].rating));
+        for taker in &view.takers {
+            assert!(!taker.label.is_empty());
+            assert!(!taker.skill.is_empty());
+            assert!(taker.chip_label().contains(&taker.rating.to_string()));
+            assert!(taker.full_label().contains(taker.skill));
+        }
+        // Elegir otro cambia el ejecutor y el balón queda a su pie.
+        let other = view
+            .takers
+            .iter()
+            .find(|taker| !taker.is_current)
+            .map(|taker| taker.index)
+            .expect("otro elegible");
+        assert!(engine.select_set_piece_taker(other));
+        let view =
+            SetPieceView::from_engine(&engine, Some(0), 0.0, SetPieceDevices::all())
+                .expect("penal en curso");
+        assert_eq!(
+            view.takers
+                .iter()
+                .find(|taker| taker.is_current)
+                .map(|taker| taker.index),
+            Some(other)
+        );
+        assert_eq!(engine.ball.owner.map(|owner| owner.player), Some(other));
+        // El arquero que ataja no ve la tira de ejecutores.
+        let keeper_engine = penalty_engine(1);
+        let keeper_view = SetPieceView::from_engine(
+            &keeper_engine,
+            Some(1),
+            0.0,
+            SetPieceDevices::all(),
+        )
+        .expect("penal en curso");
+        assert!(keeper_view.takers.is_empty());
+        assert!(!keeper_view.taker_can_change);
+    }
+
+    #[test]
+    fn taker_chips_have_layout_and_are_clickable() {
+        let view = preview_view(RestartKind::FreeKick, SetPieceRoleView::Shooter);
+        let layout = layout_with_takers(
+            1280,
+            720,
+            false,
+            &actions(&view),
+            view.targets.len(),
+            view.takers.len(),
+            2,
+        );
+        assert_eq!(layout.takers.len(), view.takers.len());
+        for (index, chip) in layout.takers.iter().enumerate() {
+            assert!(layout.panel.contains(chip.center()));
+            assert_eq!(
+                layout.hit(chip.center().x as i32, chip.center().y as i32),
+                Some(SetPieceHit::Taker(index))
+            );
+        }
+        // Sin ejecutores no hay tira y el panel no reserva ese alto.
+        let bare = layout_with_takers(
+            1280,
+            720,
+            false,
+            &actions(&view),
+            view.targets.len(),
+            0,
+            2,
+        );
+        assert!(bare.takers.is_empty());
+        assert!(bare.panel.height() < layout.panel.height());
+    }
+
+    #[test]
+    fn taker_strip_draws_inside_the_panel() {
+        let view = preview_view(RestartKind::FreeKick, SetPieceRoleView::Shooter);
+        let layout = layout_with_takers(
+            1280,
+            720,
+            false,
+            &actions(&view),
+            view.targets.len(),
+            view.takers.len(),
+            2,
+        );
+        let mut fb = Framebuffer::new(1280, 720);
+        fb.clear(Color::BLACK);
+        draw(&mut fb, &view, &layout, ControlProfile::Classic);
+        for chip in &layout.takers {
+            let (x, y) = (chip.center().x as usize, chip.center().y as usize);
+            assert_ne!(fb.pixels()[y * 1280 + x], 0, "el chip se dibuja");
+        }
+        // Determinista.
+        let mut again = Framebuffer::new(1280, 720);
+        again.clear(Color::BLACK);
+        draw(&mut again, &view, &layout, ControlProfile::Classic);
+        assert_eq!(fb.pixels(), again.pixels());
     }
 }

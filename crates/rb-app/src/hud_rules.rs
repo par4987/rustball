@@ -442,12 +442,13 @@ pub fn draw_set_piece_hud_with_devices(
         .iter()
         .map(|option| option.action)
         .collect();
-    let layout = crate::setpiece_ui::layout(
+    let layout = crate::setpiece_ui::layout_with_takers(
         fb.width() as i32,
         fb.height() as i32,
         view.role == crate::setpiece_ui::SetPieceRoleView::Keeper,
         &actions,
         view.targets.len(),
+        view.takers.len(),
         view.devices.lines(profile, view.role).len(),
     );
     crate::setpiece_ui::draw(fb, &view, &layout, profile);
@@ -476,12 +477,13 @@ pub fn set_piece_panel_rect(
         .iter()
         .map(|option| option.action)
         .collect();
-    let layout = crate::setpiece_ui::layout(
+    let layout = crate::setpiece_ui::layout_with_takers(
         width,
         height,
         view.role == crate::setpiece_ui::SetPieceRoleView::Keeper,
         &actions,
         view.targets.len(),
+        view.takers.len(),
         view.devices.lines(profile, view.role).len(),
     );
     let panel = layout.panel;

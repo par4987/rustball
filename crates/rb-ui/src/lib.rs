@@ -23,6 +23,7 @@ pub mod main_menu;
 pub mod match_mode;
 pub mod multiplayer;
 pub mod picker;
+pub mod playbook;
 pub mod prematch;
 pub mod save;
 pub mod screen;
@@ -99,6 +100,12 @@ pub use match_mode::{
 pub use multiplayer::{
     slot_color, slot_label, KeyboardBlock, MatchMode, MultiplayerSetup, Seat, SlotDevice,
     MAX_GAMEPADS,
+};
+pub use playbook::{
+    assignment_contexts, pitch_tokens, role_spot, trigger_label, trigger_play, AssignmentContext,
+    PitchToken, PlayField, PlaybookBook, PlaybookEditor, PlaybookHit, PlaybookHud, PlaybookInput,
+    PlaybookLayout, PlaybookOutcome, PlaybookPage, PlaybookPlayer, PlaybookRow, SavedPlaybook,
+    MAX_EDITOR_PLAYS, PLAYBOOK_FILE, PLAYBOOK_HEADER, PLAY_NAME_MAX, TRIGGER_KEYS,
 };
 pub use picker::{
     country_entries, division_entries, scope_teams, team_division, team_groups, CountryEntry,

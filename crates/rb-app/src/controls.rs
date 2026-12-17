@@ -985,6 +985,11 @@ impl ControlProfile {
         }
     }
 
+    /// Botones de hombro del gamepad (cambian el ejecutor de la pelota parada).
+    pub fn pad_shoulder_label(self) -> &'static str {
+        "LB/RB"
+    }
+
     /// Tecla de pase que cuenta para el doble toque (centro raso).
     pub fn key_double_tap_key(self) -> Key {
         match self {
