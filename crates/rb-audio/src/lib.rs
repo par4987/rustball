@@ -68,7 +68,9 @@ mod voice;
 mod wav;
 
 pub use commentary::{
-    Commentary, CommentaryLine, COMMENTARY_HISTORY, COMMENTARY_QUEUE_CAPACITY, COMMENTARY_VARIANTS,
+    Commentary, CommentaryLine, COMMENTARY_HISTORY, COMMENTARY_QUEUE_CAPACITY,
+    COMMENTARY_READING_CHARS_PER_SECOND, COMMENTARY_VARIANTS, COMMENTARY_VISIBLE_GAP,
+    COMMENTARY_VISIBLE_MAX, COMMENTARY_VISIBLE_MIN,
 };
 pub use crowd::{
     clamp_crowd_scale, clamp_crowd_tension, crowd_scale_for_capacity, DEFAULT_CROWD_SCALE,
@@ -78,11 +80,12 @@ pub use narrative::{
     MatchOutcome, NarrativeCategory, NarrativeContext, NarrativeEngine, TeamNarrative, TeamStyle,
     TournamentNarrative, BOREDOM_MAX_SHOTS, BOREDOM_MIN_MINUTE, LOW_TEMPO, NARRATIVE_HISTORY,
     NARRATIVE_MAX_LINES, NARRATIVE_SEED, PASS_ACCURACY_HIGH, PASS_ACCURACY_LOW, PASS_MIN_ATTEMPTS,
-    POSSESSION_DOMINANCE, POSSESSION_MIN_MINUTE, POSSESSION_SWING, ROUGH_CARDS, ROUGH_FOULS,
-    ROUGH_FOULS_PER_MINUTE, STYLE_MIN_MINUTE,
+    PASS_MIN_ATTEMPTS_PER_SIDE, POSSESSION_DOMINANCE, POSSESSION_MIN_MINUTE, POSSESSION_SWING,
+    ROUGH_CARDS, ROUGH_FOULS, ROUGH_FOULS_PER_MINUTE, STYLE_MIN_MINUTE,
 };
 pub use numbers::{
-    counted, number_to_words, ordinal_to_words, percent_to_words, scoreline_to_words,
+    counted, number_to_words, ordinal_to_words, percent_from_fraction, percent_number_to_words,
+    percent_to_words, scoreline_to_words, SPOKEN_PERCENT_MAX,
 };
 pub use playlist::{
     fade_in, fade_out, Cue, Playlist, PlaylistKind, PlaylistPlayer, MAX_OVERLAPPING_CUES,
@@ -1538,10 +1541,13 @@ mod tests {
         assert!(lines
             .iter()
             .any(|line| line.category == NarrativeCategory::Roughness));
-        // Las líneas quedan encoladas para el HUD, en orden.
+        // Las líneas quedan encoladas para el HUD, de a una por vez.
         let mut due = Vec::new();
         engine.commentary_mut().drain_due(1501.0, &mut due);
-        assert_eq!(due, lines);
+        assert_eq!(due.len(), 1, "una sola línea visible por vez");
+        assert_eq!(due[0], lines[0]);
+        // La segunda espera a que la primera termine en pantalla.
+        assert!(engine.next_commentary(due[0].at + 0.5).is_none());
         // El relato toma los nombres del contexto.
         assert_eq!(engine.commentary().home(), "Río Plate");
         assert_eq!(engine.commentary().away(), "Boca del Sur");

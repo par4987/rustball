@@ -19,6 +19,7 @@ use crate::events::{
     CardKind, CardReason, GoalDisallowedReason, MatchEvent, MatchEventKind,
 };
 use crate::geometry::{self, GoalSide};
+use crate::injury;
 use crate::input::{KeeperAction, KeeperActionOption, PlayerInput, ShotKind};
 use crate::kits::{self, Rgb};
 use crate::offball::{self, AttributeEffects, FormationContext};
@@ -109,6 +110,11 @@ const RESTART_HOLD_PENALTY: f32 = 1.6;
 /// Pausa mínima cuando el árbitro muestra una tarjeta: el cartel manda sobre
 /// cualquier reinicio apurado.
 const CARD_SCENE_SECONDS: f32 = 2.0;
+
+/// Ventana (s reales) para rearmar el bloque tras perder el balón: el rearme se
+/// mide igual, pero pasado ese tiempo cuenta como incompleto. Ocho segundos
+/// cubren la vuelta de un lateral o un volante que se había sumado al ataque.
+const REARM_WINDOW: f32 = 8.0;
 
 #[derive(Debug, Clone)]
 pub struct MatchConfig {
@@ -410,6 +416,10 @@ pub struct MatchStats {
     /// Desmarques, coberturas, intercepciones, offsides y goles de la IA sin
     /// balón (ver [`offball::OffBallMetrics`]).
     pub off_ball: offball::OffBallMetrics,
+    /// Transiciones defensivas: jugadores fuera de posición tras la pérdida,
+    /// tiempo de rearme del bloque y goles recibidos en contraataque (ver
+    /// [`crate::transition::TransitionMetrics`]).
+    pub defensive_transitions: [crate::transition::TransitionMetrics; 2],
 }
 
 impl MatchStats {
@@ -805,6 +815,19 @@ struct CrossFlight {
     max_box: u32,
 }
 
+/// Rearme defensivo en curso tras una pérdida de balón.
+#[derive(Debug, Clone, Copy, Default)]
+struct DefensiveRecovery {
+    /// Hay una pérdida reciente en seguimiento.
+    active: bool,
+    /// Segundos reales restantes de la ventana de rearme.
+    timer: f32,
+    /// Instante real de la pérdida.
+    started: f32,
+    /// Se decidió contra-presionar en esta transición.
+    counter_press: bool,
+}
+
 pub struct MatchEngine {
     pub config: MatchConfig,
     /// Instrucciones tácticas base de cada equipo (Game Plan).
@@ -909,6 +932,8 @@ pub struct MatchEngine {
     /// Ventana de transición tras un cambio de posesión (segundos reales):
     /// contragolpe para el que ganó el balón, contra-presión para el que lo perdió.
     transition: [f32; 2],
+    /// Rearme defensivo en curso por equipo tras una pérdida.
+    transition_defence: [DefensiveRecovery; 2],
     /// La trampa de offside acaba de fallar (segundos reales): la línea no
     /// vuelve a subir hasta que se reacomode.
     trap_broken: [f32; 2],
@@ -961,6 +986,12 @@ pub struct MatchEngine {
     /// sostiene la intención 20-30 ticks antes de cambiarla. `Cell` porque el
     /// objetivo se calcula en un método de sólo lectura.
     off_ball_intents: [Vec<std::cell::Cell<offball::AttackIntentState>>; 2],
+    /// Tipo de partido: amistoso (lesiones raras) o competición.
+    match_kind: injury::MatchKind,
+    /// Parte médico que venía de antes del partido (lo carga la carrera).
+    injury_list: injury::InjuryList,
+    /// Lesiones nuevas de este partido, en orden de producción.
+    match_injuries: Vec<injury::InjuryRecord>,
 }
 
 impl MatchEngine {
@@ -1063,6 +1094,7 @@ impl MatchEngine {
             central_last: None,
             counter_timer: [0.0; 2],
             transition: [0.0; 2],
+            transition_defence: [DefensiveRecovery::default(); 2],
             trap_broken: [0.0; 2],
             real_time: 0.0,
             restart_hold: 0.0,
@@ -1080,6 +1112,9 @@ impl MatchEngine {
             pitch_control: spatial::PitchControl::neutral(),
             pitch_control_timer: 0.0,
             off_ball_intents,
+            match_kind: injury::MatchKind::Competitive,
+            injury_list: injury::InjuryList::new(),
+            match_injuries: Vec::new(),
         };
         engine.rng = Rng::new(engine.config.seed);
         engine.begin_restart(RestartKind::Kickoff, 0, geometry::CENTER);
@@ -1129,6 +1164,69 @@ impl MatchEngine {
 
     pub fn stats(&self) -> &MatchStats {
         &self.stats
+    }
+
+    /// Tipo de partido (amistoso o competición): decide la rareza de las
+    /// lesiones.
+    pub fn match_kind(&self) -> injury::MatchKind {
+        self.match_kind
+    }
+
+    /// Fija el tipo de partido. En amistoso las lesiones son raras
+    /// ([`injury::MatchKind::Friendly`]).
+    pub fn set_match_kind(&mut self, kind: injury::MatchKind) {
+        self.match_kind = kind;
+    }
+
+    /// Atajo de [`MatchEngine::set_match_kind`]: `true` = amistoso.
+    pub fn set_friendly(&mut self, friendly: bool) {
+        self.match_kind = if friendly {
+            injury::MatchKind::Friendly
+        } else {
+            injury::MatchKind::Competitive
+        };
+    }
+
+    /// Parte médico previo al partido (bajas de la carrera).
+    pub fn injury_list(&self) -> &injury::InjuryList {
+        &self.injury_list
+    }
+
+    /// Carga el parte médico de la carrera. Los jugadores en cancha que
+    /// figuran de baja arrastran su lesión al partido: la grave fuerza el
+    /// cambio, la leve lo deja mermado.
+    pub fn set_injury_list(&mut self, list: injury::InjuryList) {
+        self.injury_list = list;
+        for team in 0..2 {
+            for index in 0..self.teams[team].players.len() {
+                let player_id = self.teams[team].players[index].player_id;
+                let Some(record) = self.injury_list.record(player_id) else {
+                    continue;
+                };
+                if record.is_healed() {
+                    continue;
+                }
+                let level = if record.kind.forces_substitution() { 2 } else { 1 };
+                let current = self.teams[team].players[index].injury;
+                self.teams[team].players[index].injury = current.max(level);
+            }
+        }
+    }
+
+    /// Lesiones nuevas producidas en este partido, en orden cronológico.
+    pub fn match_injury_report(&self) -> &[injury::InjuryRecord] {
+        &self.match_injuries
+    }
+
+    /// Parte médico para guardar al terminar: las bajas previas más las
+    /// lesiones de este partido. No descuenta partidos; eso lo hace
+    /// [`injury::InjuryList::advance_match`] en la carrera.
+    pub fn post_match_injury_list(&self) -> injury::InjuryList {
+        let mut list = self.injury_list.clone();
+        for record in &self.match_injuries {
+            list.register(*record);
+        }
+        list
     }
 
     /// Métricas de la IA sin balón del partido.
@@ -4555,6 +4653,9 @@ impl MatchEngine {
         for t in 0..2 {
             self.offball_context[t].update(dt, possession_now, t, restarting);
         }
+        // Rearme defensivo: cierra la transición abierta por una pérdida en
+        // cuanto el bloque vuelve a su forma (o vence la ventana).
+        self.update_defensive_recovery(dt);
 
         // Un centro en vuelo caduca si nadie lo juega o si el balón ya tiene
         // dueño: la jugada terminó.
@@ -4669,7 +4770,9 @@ impl MatchEngine {
                 };
                 let player = &mut self.teams[t].players[i];
                 if refresh {
-                    player.decision_timer = reactions[t].max(0.02);
+                    // El cansado reacciona y decide más tarde.
+                    player.decision_timer = reactions[t].max(0.02)
+                        * crate::fitness::decision_delay_factor(player.stamina);
                 }
                 player.target = target;
                 let pressing = owner_ref.map(|o| o.team != t).unwrap_or(false);
@@ -4806,19 +4909,43 @@ impl MatchEngine {
             return;
         }
         // Transición: el que ganó el balón lanza el contragolpe y el que lo
-        // perdió contra-presiona unos segundos (en vez de volver trotando).
+        // perdió decide entre contra-presionar y replegarse según su plan.
+        let loser = 1 - team;
+        let loss_advance =
+            (self.ball.pos.x - geometry::CENTER.x) * self.teams[loser].attacking_dir;
+        let mode = crate::transition::transition_mode(
+            self.instructions(loser).pressing,
+            loss_advance,
+        );
+        let counter_press = mode == crate::transition::TransitionMode::CounterPress;
         self.transition[team] = 2.5;
-        self.transition[1 - team] = 2.5;
+        self.transition[loser] = if counter_press { 2.5 } else { 0.0 };
         self.stats.recoveries[team] += 1;
-        // Contra-presión: si el que perdió el balón tiene gente cerca, va a
-        // recuperarlo en la ventana de transición en vez de replegarse.
+        // Métricas del rearme defensivo: cuántos quedaron fuera de puesto al
+        // perder y cuánto tarda el bloque en ordenarse.
+        let out_of_position = self.out_of_position_players(loser);
+        let metrics = &mut self.stats.defensive_transitions[loser];
+        metrics.losses += 1;
+        metrics.out_of_position_at_loss += out_of_position;
+        metrics.max_out_of_position = metrics.max_out_of_position.max(out_of_position);
+        if counter_press {
+            metrics.counter_presses += 1;
+        }
+        self.transition_defence[loser] = DefensiveRecovery {
+            active: true,
+            timer: REARM_WINDOW,
+            started: self.real_time,
+            counter_press,
+        };
+        // Contra-presión: si el que perdió el balón tiene gente cerca y su
+        // plan lo permite, va a recuperarlo en vez de replegarse.
         let nearest_loser = self
-            .closest_players(1 - team, self.ball.pos, 1)
+            .closest_players(loser, self.ball.pos, 1)
             .first()
             .map(|(_, distance)| *distance)
             .unwrap_or(f32::MAX);
-        if nearest_loser < 12.0 {
-            self.stats.off_ball.counter_presses[1 - team] += 1;
+        if counter_press && nearest_loser < 12.0 {
+            self.stats.off_ball.counter_presses[loser] += 1;
         }
         let dir = self.teams[team].attacking_dir;
         if (self.ball.pos.x - geometry::CENTER.x) * dir > 0.0 {
@@ -4864,6 +4991,164 @@ impl MatchEngine {
             }
         }
         self.central_last = Some((owner.team, self.ball.pos.x));
+    }
+
+    // ---------------------------------------------------------------------
+    // Rearme defensivo tras la pérdida
+    // ---------------------------------------------------------------------
+
+    /// Lleva el seguimiento del rearme del bloque: cierra la transición cuando
+    /// el equipo volvió a su forma o cuando venció la ventana.
+    fn update_defensive_recovery(&mut self, dt: f32) {
+        for team in 0..2 {
+            let recovery = self.transition_defence[team];
+            if !recovery.active {
+                continue;
+            }
+            if self.block_rearmed(team) {
+                let elapsed = (self.real_time - recovery.started).max(0.0);
+                let metrics = &mut self.stats.defensive_transitions[team];
+                metrics.rearmed += 1;
+                metrics.rearm_seconds += elapsed;
+                self.transition_defence[team].active = false;
+            } else if recovery.timer <= dt {
+                // Venció la ventana sin rearmar: se registra el tiempo completo
+                // y el rearme fallido, para que la métrica no esconda el
+                // problema de que el equipo quedó abierto.
+                let elapsed = (self.real_time - recovery.started).max(0.0);
+                let metrics = &mut self.stats.defensive_transitions[team];
+                metrics.rearmed += 1;
+                metrics.rearm_seconds += elapsed;
+                metrics.failed_rearms += 1;
+                self.transition_defence[team].active = false;
+            } else {
+                self.transition_defence[team].timer = recovery.timer - dt;
+            }
+        }
+    }
+
+    /// Puesto defensivo de un jugador: su base de formación coordinada con la
+    /// altura del bloque. Es la referencia para medir si está fuera de puesto.
+    fn defensive_slot(&self, team: usize, index: usize) -> Vec2 {
+        let player = &self.teams[team].players[index];
+        let base = self.tactical_base(team, player, false);
+        // En el rearme el bloque se cierra con más urgencia que en defensa
+        // posicional: respeta las distancias entre líneas.
+        self.coordinate_defending_block_with_urgency(team, index, base, 1.6)
+    }
+
+    /// Jugadores de campo que quedaron más lejos que la tolerancia de rearme
+    /// respecto de su puesto defensivo.
+    fn out_of_position_players(&self, team: usize) -> u32 {
+        self.teams[team]
+            .on_pitch_indices()
+            .into_iter()
+            .filter(|index| !self.teams[team].players[*index].is_goalkeeper())
+            .filter(|index| {
+                let pos = self.teams[team].players[*index].pos;
+                let slot = self.defensive_slot(team, *index);
+                crate::transition::excess_distance(
+                    pos,
+                    slot,
+                    crate::transition::REARM_TOLERANCE,
+                ) > 0.0
+            })
+            .count() as u32
+    }
+
+    /// ¿El bloque defensivo ya está armado? Los que contra-presionan no
+    /// cuentan: están yendo al balón a propósito.
+    fn block_rearmed(&self, team: usize) -> bool {
+        let mut outfield = 0u32;
+        for index in self.teams[team].on_pitch_indices() {
+            if self.teams[team].players[index].is_goalkeeper() {
+                continue;
+            }
+            outfield += 1;
+            if self.is_counter_presser(team, index) {
+                continue;
+            }
+            let pos = self.teams[team].players[index].pos;
+            let slot = self.defensive_slot(team, index);
+            if crate::transition::excess_distance(pos, slot, crate::transition::REARM_TOLERANCE)
+                > 0.0
+            {
+                return false;
+            }
+        }
+        outfield > 0
+    }
+
+    /// ¿Este jugador es de los que salen a contra-presionar en la transición?
+    fn is_counter_presser(&self, team: usize, index: usize) -> bool {
+        if !self.transition_defence[team].counter_press {
+            return false;
+        }
+        // La contra-presión dura la ventana de transición: agotada, todos
+        // vuelven al bloque.
+        if self.transition[team] <= 0.0 {
+            return false;
+        }
+        if self.teams[team].players[index].is_goalkeeper() {
+            return false;
+        }
+        let limit =
+            crate::transition::counter_press_limit(self.instructions(team).pressing);
+        if limit == 0 {
+            return false;
+        }
+        let mut closest: Vec<usize> = self
+            .closest_players(team, self.ball.pos, limit + 2)
+            .into_iter()
+            .map(|(index, _)| index)
+            .filter(|index| !self.teams[team].players[*index].is_goalkeeper())
+            .collect();
+        closest.truncate(limit);
+        closest.contains(&index)
+    }
+
+    /// Objetivo de un jugador durante el rearme: contra-presionar si el plan lo
+    /// pide y le toca, o volver al puesto defensivo sin perseguir la jugada.
+    fn recovery_target(
+        &self,
+        team: usize,
+        index: usize,
+        chaser: Option<usize>,
+    ) -> Option<Vec2> {
+        let recovery = self.transition_defence[team];
+        if !recovery.active {
+            return None;
+        }
+        if self.teams[team].players[index].is_goalkeeper() {
+            return Some(self.keeper_target(team, index));
+        }
+        let slot = self.defensive_slot(team, index);
+        if self.is_counter_presser(team, index) {
+            let decision = offball::defence_decision(&self.defence_off_ball_input(
+                team, index, slot, chaser,
+            ));
+            if decision.intent == offball::DefenceIntent::CounterPress {
+                return Some(geometry::clamp_to_pitch(
+                    slot.lerp(decision.target, decision.weight.max(0.55)),
+                ));
+            }
+        }
+        // Repliegue: se vuelve al puesto. El perseguidor que no contra-presiona
+        // contiene (retrasa) en vez de tirarse a robar y dejar la espalda libre.
+        let mut target = slot;
+        if Some(index) == chaser {
+            if let Some(owner) = self.ball.owner {
+                let carrier = self.teams[owner.team].players[owner.player].pos;
+                let own_goal = geometry::goal_center(self.defending_goal_side(team));
+                let contain = carrier
+                    + (own_goal - carrier).normalized_or(-Vec2::new(
+                        self.teams[team].attacking_dir,
+                        0.0,
+                    )) * 2.2;
+                target = slot.lerp(contain, 0.3);
+            }
+        }
+        Some(geometry::clamp_to_pitch(target))
     }
 
     /// Mantiene al árbitro a distancia reglamentaria del balón aunque la
@@ -5257,12 +5542,21 @@ impl MatchEngine {
         let mut base = self.tactical_base(team, p, has_possession);
         // Coordinación de la línea con el balón: el bloque sin balón acompaña la
         // altura de la jugada (ni clavado atrás ni colgado en ataque) y el que
-        // tiene el balón no adelanta la defensa más allá de la pelota.
-        if possession.is_some() {
-            if has_possession {
-                base = self.coordinate_attacking_line(team, index, base);
-            } else {
-                base = self.coordinate_defending_block(team, index, base);
+        // tiene el balón no adelanta la defensa más allá de la pelota. Con el
+        // balón suelto se coordina sólo si hay una transición abierta: el
+        // rearme no es excusa para que el bloque quede partido.
+        if has_possession {
+            base = self.coordinate_attacking_line(team, index, base);
+        } else if possession.is_some() || self.transition_defence[team].active {
+            base = self.coordinate_defending_block(team, index, base);
+        }
+
+        // Rearme tras una pérdida: los que se habían sumado vuelven a su puesto
+        // (o contra-presionan, si el plan lo pide) y el bloque se cierra
+        // respetando las distancias entre líneas.
+        if !has_possession {
+            if let Some(target) = self.recovery_target(team, index, chaser) {
+                return target;
             }
         }
 
@@ -5846,6 +6140,19 @@ impl MatchEngine {
     /// Además, un delantero que defiende respeta la línea de offside rival: se
     /// queda habilitado en vez de esperar un pase que nunca podría recibir.
     fn coordinate_defending_block(&self, team: usize, index: usize, base: Vec2) -> Vec2 {
+        self.coordinate_defending_block_with_urgency(team, index, base, 1.0)
+    }
+
+    /// Igual que [`MatchEngine::coordinate_defending_block`] pero con una
+    /// urgencia que aprieta el bloque: en el rearme tras una pérdida las líneas
+    /// se cierran más que en defensa posicional.
+    fn coordinate_defending_block_with_urgency(
+        &self,
+        team: usize,
+        index: usize,
+        base: Vec2,
+        urgency: f32,
+    ) -> Vec2 {
         let p = &self.teams[team].players[index];
         if p.is_goalkeeper() {
             return base;
@@ -5863,7 +6170,8 @@ impl MatchEngine {
         };
         let anchor = back_advance + offset;
         // La defensa manda la línea; el resto del bloque la acompaña más suave.
-        let weight = if p.position.is_defender() { 0.85 } else { 0.55 };
+        let weight =
+            ((if p.position.is_defender() { 0.85 } else { 0.55 }) * urgency).clamp(0.0, 1.0);
         let mut desired = base_advance + (anchor - base_advance) * weight;
         // El delantero respeta el offside: no se queda detrás de la última
         // línea rival esperando un pase que, recibido así, no valdría.
@@ -6302,10 +6610,12 @@ impl MatchEngine {
             }
         }
         // Instrucción individual: quedarse atrás repliega el puesto; subir
-        // siempre lo adelanta, juegue el equipo con balón o sin él.
+        // siempre lo adelanta cuando el equipo ataca.
         match self.orders[team].duty(player.player_id) {
             PlayerDuty::StayBack => base.x -= dir * 6.0,
-            PlayerDuty::AlwaysAttack => base.x += dir * 6.0,
+            // Subir siempre vale con el equipo en ataque: sin balón el bloque
+            // manda y la transición devuelve al jugador a su puesto.
+            PlayerDuty::AlwaysAttack if has_possession => base.x += dir * 6.0,
             _ => {}
         }
         // Forma por situación: el bloque se abre, se junta o se corre según la
@@ -7345,7 +7655,8 @@ impl MatchEngine {
         let error = (1.0 - passing / 99.0)
             * 0.10
             * self.difficulty_params(team).pass_error
-            * self.weather.pass_error_factor();
+            * self.weather.pass_error_factor()
+            * crate::fitness::error_factor(self.teams[team].players[owner.player].stamina);
         let dir = (target - from)
             .normalized_or(Vec2::X)
             .rotate(self.rng.range_f32(-error, error));
@@ -7406,12 +7717,17 @@ impl MatchEngine {
         let dir = (target - from).normalized_or(Vec2::X);
         // Error de puntería según el atributo de pase.
         let passing = self.teams[owner.team].players[owner.player].attributes.passing as f32;
+        // El cansancio agranda el error: el pase del fatigado se va más largo.
+        let fatigue = crate::fitness::error_factor(
+            self.teams[owner.team].players[owner.player].stamina,
+        );
         let error = (1.0 - passing / 99.0)
             * 0.18
             * (1.2 - self.ai_skill(owner.team) * 0.5)
             * self.difficulty_params(owner.team).pass_error
             * self.weather.pass_error_factor()
-            * (1.0 - self.momentum(owner.team) * 0.12);
+            * (1.0 - self.momentum(owner.team) * 0.12)
+            * fatigue;
         let angle_error = self.rng.range_f32(-error, error);
         let velocity = dir.rotate(angle_error) * power;
         self.ball.kick(velocity, lift, owner);
@@ -7585,6 +7901,7 @@ impl MatchEngine {
             * (1.15 - self.ai_skill(team) * 0.3)
             * self.difficulty_params(team).shot_error
             * (1.0 - self.momentum(team) * 0.12)
+            * crate::fitness::error_factor(self.teams[team].players[owner.player].stamina)
             * spread_scale.clamp(0.1, 2.0);
         let aim_y = (goal.y
             + aim_offset.clamp(-1.0, 1.0) * (geometry::GOAL_WIDTH / 2.0 - 0.25) * aim_scale
@@ -7874,7 +8191,7 @@ impl MatchEngine {
                 }
             }
             // Choque de cabezas: lesión sin falta y balón a tierra.
-            if self.rng.chance(0.001) {
+            if self.rng.chance(0.001 * self.match_kind.injury_risk_factor()) {
                 let injured_team = if self.rng.chance(0.5) { team } else { other_team };
                 let injured = if injured_team == team { index } else { other_index };
                 if self.injure_player(injured_team, injured, false) {
@@ -8386,6 +8703,18 @@ impl MatchEngine {
         self.stats.injuries[team] += 1;
         self.add_stoppage(if severe { 30.0 } else { 15.0 });
         let pid = self.player_id(team, player);
+        // La lesión queda en el parte médico del partido para que la carrera
+        // la guarde: leve = molestia, grave = varios partidos de baja.
+        let kind = if severe {
+            injury::InjuryKind::Serious
+        } else {
+            injury::InjuryKind::Minor
+        };
+        let matches_out = kind.matches_out(self.rng.next_f32());
+        self.match_injuries.push(
+            injury::InjuryRecord::new(pid, Some(self.team_id(team)), kind, matches_out)
+                .with_minute(self.clock.minute()),
+        );
         self.event(MatchEventKind::Injury {
             team: self.team_id(team),
             player: pid,
@@ -8409,7 +8738,7 @@ impl MatchEngine {
         if let Some(victim) = self.ball.owner {
             if victim.team != team {
                 let roll = self.rng.next_f32();
-                let chance = 0.015;
+                let chance = 0.015 * self.match_kind.injury_risk_factor();
                 if roll < chance {
                     let severe = roll < chance * 0.35;
                     self.injure_player(victim.team, victim.player, severe);
@@ -9224,7 +9553,15 @@ impl MatchEngine {
                     p.vel = p.slide_dir * slide_speed;
                     p.pos = geometry::clamp_to_pitch(p.pos + p.vel * dt);
                     p.facing = p.slide_dir;
-                    p.stamina = (p.stamina - 0.0005 * game_dt).clamp(0.0, 1.0);
+                    // Una barrida es un esfuerzo máximo: gasta como un sprint.
+                    let cost = crate::fitness::drain(
+                        1.0,
+                        true,
+                        0.0,
+                        p.attributes.stamina,
+                        game_dt,
+                    );
+                    p.stamina = (p.stamina - cost).clamp(0.0, 1.0);
                     continue;
                 }
                 // Estirada del arquero: impulso corto y fuerte hacia el balón,
@@ -9238,7 +9575,14 @@ impl MatchEngine {
                     p.vel = p.dive_dir.normalized_or(p.facing) * speed;
                     p.pos = geometry::clamp_to_pitch(p.pos + p.vel * dt);
                     p.facing = p.vel.normalized_or(p.facing);
-                    p.stamina = (p.stamina - 0.0002 * game_dt).clamp(0.0, 1.0);
+                    let cost = crate::fitness::drain(
+                        0.9,
+                        true,
+                        0.0,
+                        p.attributes.stamina,
+                        game_dt,
+                    );
+                    p.stamina = (p.stamina - cost).clamp(0.0, 1.0);
                     continue;
                 }
                 let delta = p.target - p.pos;
@@ -9270,6 +9614,7 @@ impl MatchEngine {
                 } else {
                     accel
                 };
+                let before = p.vel;
                 p.vel += dv.clamp_length(accel_limit * dt);
                 p.pos += p.vel * dt;
                 p.pos = geometry::clamp_to_pitch(p.pos);
@@ -9279,8 +9624,15 @@ impl MatchEngine {
                     let max_turn = (11.0 - p.vel.length() * 0.7).clamp(4.0, 11.0) * dt;
                     p.facing = geometry::rotate_towards(p.facing, target_facing, max_turn);
                 }
+                // Cansancio: gasta según esfuerzo, sprint y cambio de ritmo
+                // (acelerar o frenar); recupera al trotar suave, caminar o
+                // pararse. La resistencia del jugador escala las dos cosas.
                 let effort = (p.vel.length() / p.max_speed().max(0.1)).clamp(0.0, 1.0);
-                p.stamina = (p.stamina - effort * effort * 0.00016 * game_dt).clamp(0.0, 1.0);
+                let accel = (p.vel - before).length() / dt.max(1.0e-4);
+                let endurance = p.attributes.stamina;
+                let cost = crate::fitness::drain(effort, p.sprint, accel, endurance, game_dt);
+                let regain = crate::fitness::recovery(effort, endurance, game_dt);
+                p.stamina = (p.stamina - cost + regain).clamp(0.0, 1.0);
                 p.minutes_played += game_dt / 60.0;
             }
         }
@@ -10525,6 +10877,11 @@ impl MatchEngine {
     fn score_goal(&mut self, side: GoalSide) {
         let defending = self.team_defending(side);
         let scoring = 1 - defending;
+        // Métrica: gol recibido con la transición defensiva todavía abierta
+        // (contraataque tras pérdida).
+        if self.transition_defence[defending].active {
+            self.stats.defensive_transitions[defending].counter_goals_conceded += 1;
+        }
         // El que lleva el balón es el último en tocarlo; si no hay dueño, vale
         // el último toque registrado.
         let scorer = self.ball.owner.or(self.ball.last_touch);
@@ -10857,9 +11214,11 @@ impl MatchEngine {
                     .filter(|(_, p)| {
                         p.on_pitch && !p.sent_off && !p.is_goalkeeper() && !p.must_leave()
                     })
-                    .min_by(|(_, a), (_, b)| {
-                        a.stamina
-                            .partial_cmp(&b.stamina)
+                    // La urgencia de rotación pesa el cansancio por la
+                    // resistencia: el fatigado que no aguanta es el primero.
+                    .max_by(|(_, a), (_, b)| {
+                        a.rotation_urgency()
+                            .partial_cmp(&b.rotation_urgency())
                             .unwrap_or(std::cmp::Ordering::Equal)
                     })
                     .map(|(i, p)| (i, p.stamina, p.overall()))
@@ -10868,6 +11227,7 @@ impl MatchEngine {
                 continue;
             };
             let forced = self.teams[t].players[out].must_leave();
+            let urgency = self.teams[t].players[out].rotation_urgency();
             let out_is_keeper = self.teams[t].players[out].is_goalkeeper();
             // Si sale un jugador de campo, no se trae otro arquero: quedarían
             // dos en cancha. Si sale el arquero, primero se busca un arquero.
@@ -10894,7 +11254,11 @@ impl MatchEngine {
                 continue;
             };
             let in_overall = self.teams[t].players[incoming].overall();
-            if forced || stamina < 0.45 || in_overall > out_overall + 2 {
+            if forced
+                || urgency >= crate::fitness::ROTATION_THRESHOLD
+                || stamina < 0.45
+                || in_overall > out_overall + 2
+            {
                 self.do_substitution(t, out, incoming);
             }
         }
@@ -10989,8 +11353,11 @@ impl MatchEngine {
                 for t in 0..2 {
                     self.teams[t].attacking_dir *= -1.0;
                     // Descanso: los jugadores recuperan parte de la energía.
+                    // El resistente descansa mejor.
                     for player in self.teams[t].players.iter_mut() {
-                        player.stamina = (player.stamina + 0.18).min(1.0);
+                        player.stamina = (player.stamina
+                            + crate::fitness::half_time_recovery(player.attributes.stamina))
+                        .min(1.0);
                     }
                 }
             }
@@ -19762,6 +20129,240 @@ mod tests {
             "hubo avance por el centro: {:?}",
             e.stats.central_advance
         );
+    }
+
+    // ------------------------------------------------------------------
+    // Cansancio, lesiones persistentes y rearme defensivo
+    // ------------------------------------------------------------------
+
+    #[test]
+    fn fatigue_slows_the_player_and_its_acceleration() {
+        let world = World::sample();
+        let data = world.players.values().next().unwrap();
+        let mut player = MatchPlayer::from_data(data, 0);
+        player.stamina = 1.0;
+        let fresh_speed = player.effective_speed();
+        let fresh_accel = player.acceleration();
+        player.stamina = 0.2;
+        assert!(
+            player.effective_speed() < fresh_speed,
+            "la fatiga baja la velocidad máxima"
+        );
+        assert!(
+            player.acceleration() < fresh_accel,
+            "la fatiga también cuesta acelerar"
+        );
+        // La resistencia cambia el gasto, no la velocidad instantánea.
+        assert!(
+            crate::fitness::drain(0.8, true, 4.0, 30, 1.0)
+                > crate::fitness::drain(0.8, true, 4.0, 90, 1.0) * 1.5
+        );
+    }
+
+    #[test]
+    fn the_ai_rotates_a_tired_player() {
+        let mut e = engine(CompetitionRules::standard(), 411);
+        e.phase = MatchPhase::Playing;
+        let tired = e.teams[0]
+            .on_pitch_indices()
+            .into_iter()
+            .find(|i| !e.teams[0].players[*i].is_goalkeeper())
+            .expect("hay jugador de campo");
+        assert!(!e.teams[0].bench_indices().is_empty(), "hay banco");
+        for p in e.teams[0].players.iter_mut() {
+            if p.on_pitch && !p.is_goalkeeper() {
+                p.stamina = 0.92;
+            }
+        }
+        e.teams[0].players[tired].stamina = 0.15;
+        let subs_before = e.teams[0].subs_used;
+        e.sub_check_timer = 0.0;
+        e.update_substitutions(1.0);
+        assert!(
+            e.teams[0].subs_used > subs_before,
+            "la IA debe rotar al cansado"
+        );
+        assert!(!e.teams[0].players[tired].on_pitch);
+    }
+
+    #[test]
+    fn a_match_injury_is_saved_in_the_persistent_medical_list() {
+        let mut e = engine(CompetitionRules::standard(), 41);
+        e.phase = MatchPhase::Playing;
+        let index = e.teams[0]
+            .on_pitch_indices()
+            .into_iter()
+            .find(|i| !e.teams[0].players[*i].is_goalkeeper())
+            .unwrap();
+        let player_id = e.teams[0].players[index].player_id;
+        assert!(e.injure_player(0, index, true));
+        let report = e.match_injury_report();
+        assert_eq!(report.len(), 1, "una lesión deja un registro");
+        assert_eq!(report[0].player, player_id);
+        assert_eq!(report[0].kind, injury::InjuryKind::Serious);
+        assert!(report[0].matches_remaining >= 3, "{:?}", report[0]);
+
+        // El parte médico sobrevive al partido y se recupera tras la baja.
+        let mut list = e.post_match_injury_list();
+        assert!(!list.is_available(player_id));
+        let remaining = list.matches_remaining(player_id);
+        for _ in 0..remaining {
+            list.advance_match();
+        }
+        assert!(list.is_available(player_id), "cumplida la baja, se recupera");
+        // Guardar y cargar no pierde nada.
+        assert_eq!(
+            injury::InjuryList::from_entries(&e.post_match_injury_list().entries()),
+            e.post_match_injury_list()
+        );
+    }
+
+    #[test]
+    fn a_preexisting_injury_reaches_the_pitch_and_forces_a_substitution() {
+        let mut e = engine(CompetitionRules::standard(), 412);
+        e.phase = MatchPhase::Playing;
+        let index = e.teams[0]
+            .on_pitch_indices()
+            .into_iter()
+            .find(|i| !e.teams[0].players[*i].is_goalkeeper())
+            .unwrap();
+        let player_id = e.teams[0].players[index].player_id;
+        let mut list = injury::InjuryList::new();
+        list.register(injury::InjuryRecord::new(
+            player_id,
+            Some(e.teams[0].team_id),
+            injury::InjuryKind::Serious,
+            3,
+        ));
+        e.set_injury_list(list);
+        assert_eq!(e.teams[0].players[index].injury, 2);
+        assert!(e.teams[0].players[index].must_leave());
+        for p in e.teams[0].players.iter_mut() {
+            if p.on_pitch && !p.is_goalkeeper() {
+                p.stamina = 0.95;
+            }
+        }
+        let subs_before = e.teams[0].subs_used;
+        e.sub_check_timer = 0.0;
+        e.update_substitutions(1.0);
+        assert!(e.teams[0].subs_used > subs_before);
+        assert!(!e.teams[0].players[index].on_pitch);
+    }
+
+    #[test]
+    fn a_friendly_carries_less_injury_risk() {
+        let mut e = engine(CompetitionRules::standard(), 413);
+        assert_eq!(e.match_kind(), injury::MatchKind::Competitive);
+        e.set_friendly(true);
+        assert_eq!(e.match_kind(), injury::MatchKind::Friendly);
+        assert!(
+            e.match_kind().injury_risk_factor()
+                < injury::MatchKind::Competitive.injury_risk_factor() * 0.25
+        );
+    }
+
+    /// Escena de pérdida: el equipo 0 ataca con tres jugadores adelantados y
+    /// pierde la pelota en campo rival. La presión del equipo 0 decide si
+    /// contra-presiona o repliega.
+    fn loss_scene(seed: u64, pressing: PressingLevel) -> MatchEngine {
+        let mut e = engine(CompetitionRules::standard(), seed);
+        e.set_time_scale(12.0);
+        e.phase = MatchPhase::Playing;
+        let mut instructions = e.base_instructions(0);
+        instructions.pressing = pressing;
+        e.set_instructions(0, instructions);
+        let outfield: Vec<usize> = e.teams[0]
+            .on_pitch_indices()
+            .into_iter()
+            .filter(|i| !e.teams[0].players[*i].is_goalkeeper())
+            .collect();
+        let carrier = outfield[0];
+        for (rank, index) in outfield.iter().take(4).enumerate() {
+            let base = e.teams[0].formation_base(&e.teams[0].players[*index]);
+            e.teams[0].players[*index].pos = Vec2::new(
+                (base.x + 24.0 + rank as f32 * 3.0).min(geometry::PITCH_LENGTH - 3.0),
+                base.y,
+            );
+        }
+        e.ball.pos = e.teams[0].players[carrier].pos;
+        e.ball.owner = Some(PlayerRef {
+            team: 0,
+            player: carrier,
+        });
+        e.ball.last_touch = e.ball.owner;
+        e.last_owner_team = Some(0);
+        // El rival recupera: un jugador suyo aparece sobre el balón.
+        let rival = e.teams[1]
+            .on_pitch_indices()
+            .into_iter()
+            .find(|i| !e.teams[1].players[*i].is_goalkeeper())
+            .unwrap();
+        e.teams[1].players[rival].pos = e.ball.pos + Vec2::new(1.0, 0.0);
+        e.ball.owner = Some(PlayerRef {
+            team: 1,
+            player: rival,
+        });
+        e.ball.last_touch = e.ball.owner;
+        e.track_tactical_events(1.0 / 60.0);
+        e
+    }
+
+    #[test]
+    fn defensive_transition_follows_the_pressing_instruction() {
+        let low = loss_scene(37, PressingLevel::Low);
+        assert!(
+            !low.transition_defence[0].counter_press,
+            "con presión baja se repliega"
+        );
+        let low_pressers = (0..low.teams[0].players.len())
+            .filter(|i| low.is_counter_presser(0, *i))
+            .count();
+        assert_eq!(low_pressers, 0);
+
+        let high = loss_scene(37, PressingLevel::High);
+        assert!(
+            high.transition_defence[0].counter_press,
+            "con presión alta se contra-presiona"
+        );
+        let high_pressers = (0..high.teams[0].players.len())
+            .filter(|i| high.is_counter_presser(0, *i))
+            .count();
+        assert!(
+            (1..=3).contains(&high_pressers),
+            "contra-presionan los primeros, no todos: {high_pressers}"
+        );
+    }
+
+    #[test]
+    fn the_block_rearms_after_losing_the_ball() {
+        let mut e = loss_scene(37, PressingLevel::Low);
+        let at_loss = e.stats.defensive_transitions[0];
+        assert!(at_loss.losses >= 1, "se registró la pérdida");
+        assert!(
+            at_loss.max_out_of_position >= 2,
+            "había jugadores adelantados al perder: {at_loss:?}"
+        );
+        let mut guard = 0;
+        while e.transition_defence[0].active && guard < 4000 {
+            e.step(1.0 / 60.0);
+            guard += 1;
+        }
+        assert!(
+            !e.transition_defence[0].active,
+            "la ventana de rearme debe cerrarse"
+        );
+        let metrics = e.stats.defensive_transitions[0];
+        assert_eq!(metrics.rearmed, 1);
+        assert_eq!(
+            metrics.failed_rearms, 0,
+            "el bloque debe rearmarse dentro de la ventana: {metrics:?}"
+        );
+        assert!(
+            metrics.average_rearm_seconds() <= REARM_WINDOW + 0.01,
+            "tiempo de rearme: {}",
+            metrics.average_rearm_seconds()
+        );
+        assert!(e.block_rearmed(0), "nadie queda colgado");
     }
 
 }

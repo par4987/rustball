@@ -1055,6 +1055,21 @@ impl GpuPresenter {
         fb: &crate::framebuffer::Framebuffer,
         vertices: &[GpuVertex],
     ) -> bool {
+        self.present_scene_with_overlays(fb, vertices, &[])
+    }
+
+    /// Igual que [`GpuPresenter::present_scene`] pero recortando las mallas 3D
+    /// fuera de los paneles de UI: `overlays` son rectángulos opacos (en
+    /// coordenadas del framebuffer lógico, `(x, y, ancho, alto)`) dibujados
+    /// encima de la escena. Las mallas se rasterizan sólo en el resto de la
+    /// pantalla, así un jugador 3D nunca tapa el menú de pausa, la estrategia
+    /// ni el panel de pelota parada.
+    pub fn present_scene_with_overlays(
+        &mut self,
+        fb: &crate::framebuffer::Framebuffer,
+        vertices: &[GpuVertex],
+        overlays: &[OverlayRect],
+    ) -> bool {
         if vertices.is_empty() {
             return self.present(fb);
         }
@@ -1102,6 +1117,20 @@ impl GpuPresenter {
             (width, height),
             (self.config.width.max(1), self.config.height.max(1)),
         );
+        // Regiones de la ventana que quedan libres de paneles de UI. Las
+        // mallas 3D se dibujan una vez por región con el scissor puesto: el
+        // z-buffer es el mismo, así que la escena no cambia fuera del recorte.
+        let holes: Vec<OverlayRect> = overlays
+            .iter()
+            .map(|overlay| overlay_to_target(*overlay, (width, height), viewport))
+            .collect();
+        let area = (
+            viewport.x,
+            viewport.y,
+            viewport.width as i32,
+            viewport.height as i32,
+        );
+        let regions = visible_regions(area, &holes);
         let frame = match self.surface.get_current_texture() {
             wgpu::CurrentSurfaceTexture::Success(frame)
             | wgpu::CurrentSurfaceTexture::Suboptimal(frame) => frame,
@@ -1146,8 +1175,9 @@ impl GpuPresenter {
             pass.set_bind_group(0, hud_bind_group, &[]);
             pass.draw(0..6, 0..1);
         }
-        // Pasada 2: mallas 3D con z-buffer encima de la escena 2D.
-        {
+        // Pasada 2: mallas 3D con z-buffer encima de la escena 2D, recortadas
+        // a las regiones que no tapan los paneles de UI.
+        if !regions.is_empty() {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("scene-mesh-pass"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -1183,12 +1213,97 @@ impl GpuPresenter {
             );
             pass.set_pipeline(&self.mesh_pipeline);
             pass.set_vertex_buffer(0, vertex_buffer.slice(..));
-            pass.draw(0..vertices.len() as u32, 0..1);
+            for region in regions {
+                pass.set_scissor_rect(
+                    region.0 as u32,
+                    region.1 as u32,
+                    region.2 as u32,
+                    region.3 as u32,
+                );
+                pass.draw(0..vertices.len() as u32, 0..1);
+            }
         }
         self.context.queue.submit(Some(encoder.finish()));
         self.context.queue.present(frame);
         true
     }
+}
+
+/// Rectángulo en píxeles: `(x, y, ancho, alto)`.
+pub type OverlayRect = (i32, i32, i32, i32);
+
+/// Lleva un rectángulo del framebuffer lógico al espacio de la ventana.
+///
+/// Usa el mismo [`crate::scale::FitRect`] que el viewport, así el recorte de
+/// las mallas coincide exactamente con lo que se ve en pantalla. Se expande un
+/// píxel por lado para no dejar restos del panel por redondeo.
+pub fn overlay_to_target(
+    overlay: OverlayRect,
+    source: (u32, u32),
+    target: crate::scale::FitRect,
+) -> OverlayRect {
+    let sx = target.width as f32 / source.0.max(1) as f32;
+    let sy = target.height as f32 / source.1.max(1) as f32;
+    let x0 = target.x as f32 + overlay.0 as f32 * sx;
+    let y0 = target.y as f32 + overlay.1 as f32 * sy;
+    let x1 = target.x as f32 + (overlay.0 + overlay.2.max(0)) as f32 * sx;
+    let y1 = target.y as f32 + (overlay.1 + overlay.3.max(0)) as f32 * sy;
+    let left = x0.floor() as i32 - 1;
+    let top = y0.floor() as i32 - 1;
+    let right = x1.ceil() as i32 + 1;
+    let bottom = y1.ceil() as i32 + 1;
+    (left, top, right - left, bottom - top)
+}
+
+/// Regiones de `area` que no caen dentro de ningún rectángulo de `holes`.
+///
+/// Resta rectángulo por rectángulo: cada agujero parte la región en hasta
+/// cuatro pedazos (arriba, abajo, izquierda y derecha). Es lo que usa la
+/// pasada de mallas para no dibujar sobre los paneles de UI.
+pub fn visible_regions(area: OverlayRect, holes: &[OverlayRect]) -> Vec<OverlayRect> {
+    let mut regions = vec![area];
+    for hole in holes {
+        if hole.2 <= 0 || hole.3 <= 0 {
+            continue;
+        }
+        let mut next = Vec::with_capacity(regions.len());
+        for region in regions {
+            next.extend(subtract_rect(region, *hole));
+        }
+        regions = next;
+        if regions.is_empty() {
+            break;
+        }
+    }
+    regions.retain(|region| region.2 > 0 && region.3 > 0);
+    regions
+}
+
+/// `region` sin la parte que tapa `hole` (hasta cuatro rectángulos).
+fn subtract_rect(region: OverlayRect, hole: OverlayRect) -> Vec<OverlayRect> {
+    let (rx, ry, rw, rh) = region;
+    let (hx, hy, hw, hh) = hole;
+    let left = rx.max(hx);
+    let top = ry.max(hy);
+    let right = (rx + rw).min(hx + hw);
+    let bottom = (ry + rh).min(hy + hh);
+    if left >= right || top >= bottom {
+        return vec![region];
+    }
+    let mut out = Vec::with_capacity(4);
+    if top > ry {
+        out.push((rx, ry, rw, top - ry));
+    }
+    if bottom < ry + rh {
+        out.push((rx, bottom, rw, ry + rh - bottom));
+    }
+    if left > rx {
+        out.push((rx, top, left - rx, bottom - top));
+    }
+    if right < rx + rw {
+        out.push((right, top, rx + rw - right, bottom - top));
+    }
+    out
 }
 
 
@@ -1641,3 +1756,74 @@ mod projection_tests {
         assert!(pixels[center + 2] < 50, "el azul lejano no debe verse en el centro");
     }
 
+#[cfg(test)]
+mod overlay_clip_tests {
+    use super::*;
+
+    fn area_of(regions: &[OverlayRect]) -> i32 {
+        regions.iter().map(|region| region.2 * region.3).sum()
+    }
+
+    #[test]
+    fn no_overlays_keeps_the_whole_area() {
+        let regions = visible_regions((0, 0, 1280, 720), &[]);
+        assert_eq!(regions, vec![(0, 0, 1280, 720)]);
+    }
+
+    #[test]
+    fn a_centered_panel_is_cut_into_four_regions() {
+        let panel = (200, 100, 400, 300);
+        let regions = visible_regions((0, 0, 800, 600), &[panel]);
+        assert_eq!(regions.len(), 4);
+        // Nada de lo que queda dibuja dentro del panel...
+        for (x, y, w, h) in &regions {
+            let overlaps = *x < panel.0 + panel.2
+                && *x + *w > panel.0
+                && *y < panel.1 + panel.3
+                && *y + *h > panel.1;
+            assert!(!overlaps, "la región {x},{y},{w},{h} pisa el panel");
+        }
+        // ...y el área total es la de la pantalla menos la del panel.
+        assert_eq!(area_of(&regions), 800 * 600 - 400 * 300);
+    }
+
+    #[test]
+    fn a_fullscreen_overlay_leaves_nothing() {
+        assert!(visible_regions((0, 0, 1280, 720), &[(0, 0, 1280, 720)]).is_empty());
+    }
+
+    #[test]
+    fn overlapping_overlays_do_not_duplicate_area() {
+        let regions = visible_regions(
+            (0, 0, 100, 100),
+            &[(10, 10, 30, 30), (25, 25, 30, 30), (0, 0, 5, 5)],
+        );
+        // Unión de los tres agujeros: 900 + 900 - 225 (solape) + 25.
+        assert_eq!(area_of(&regions), 100 * 100 - (900 + 900 - 225 + 25));
+        for region in &regions {
+            assert!(region.2 > 0 && region.3 > 0);
+        }
+    }
+
+    #[test]
+    fn empty_holes_are_ignored() {
+        let regions = visible_regions((0, 0, 10, 10), &[(2, 2, 0, 5), (3, 3, 5, 0)]);
+        assert_eq!(regions, vec![(0, 0, 10, 10)]);
+    }
+
+    #[test]
+    fn overlays_map_through_the_letterbox_viewport() {
+        // Framebuffer 1280x720 dentro de una ventana 1024x768: letterbox.
+        let viewport = crate::scale::fit_rect((1280, 720), (1024, 768));
+        let mapped = overlay_to_target((0, 0, 1280, 720), (1280, 720), viewport);
+        // El rectángulo mapeado cubre el viewport (con el margen de un píxel).
+        assert!(mapped.0 <= viewport.x);
+        assert!(mapped.1 <= viewport.y);
+        assert!(mapped.0 + mapped.2 >= viewport.x + viewport.width as i32);
+        assert!(mapped.1 + mapped.3 >= viewport.y + viewport.height as i32);
+        // Un panel centrado sigue centrado en la ventana.
+        let center = overlay_to_target((640, 360, 0, 0), (1280, 720), viewport);
+        assert!((center.0 - 512).abs() <= 2);
+        assert!((center.1 - 384).abs() <= 2);
+    }
+}

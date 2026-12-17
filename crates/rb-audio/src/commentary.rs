@@ -19,6 +19,11 @@
 //! de relatarlas tarde. Las jugadas clave (gol, penal, roja) duran más que un
 //! comentario de contexto.
 //!
+//! Se muestra una sola línea por vez: [`Commentary::next_due`] no entrega otra
+//! mientras la anterior siga en pantalla (ver
+//! [`CommentaryLine::visible_seconds`]) y la cola descarta lo que se pisa en
+//! lugar de apilarlo.
+//!
 //! El texto suena a relator, no a lector de datos: frases cortas, exclamaciones
 //! y expresiones rioplatenses, con los nombres de los equipos y los números en
 //! palabras. Cada evento rota entre [`COMMENTARY_VARIANTS`] frases y se evita
@@ -56,6 +61,18 @@ pub const COMMENTARY_MAX_LATENESS: f32 = 5.0;
 
 /// Vida útil de una jugada clave (gol, penal, roja, momentum), en segundos.
 pub const COMMENTARY_KEY_LATENESS: f32 = 9.0;
+
+/// Caracteres por segundo que se leen en pantalla.
+pub const COMMENTARY_READING_CHARS_PER_SECOND: f32 = 14.0;
+
+/// Tiempo mínimo que una línea queda visible, en segundos.
+pub const COMMENTARY_VISIBLE_MIN: f32 = 3.2;
+
+/// Tiempo máximo que una línea queda visible, en segundos.
+pub const COMMENTARY_VISIBLE_MAX: f32 = 8.0;
+
+/// Margen entre el fin de una línea y el inicio de la siguiente.
+pub const COMMENTARY_VISIBLE_GAP: f32 = 0.25;
 
 /// Línea de relato lista para mostrar.
 #[derive(Debug, Clone, PartialEq)]
@@ -118,6 +135,16 @@ impl CommentaryLine {
         now > self.expires_at()
     }
 
+    /// Cuántos segundos se espera que la línea quede en pantalla.
+    ///
+    /// Se calcula desde el largo del texto (1,6 s más un carácter por cada 14,
+    /// acotado entre 3,2 y 8 s). El relato lo usa para no entregar otra línea
+    /// mientras ésta siga visible: dos subtítulos superpuestos no se leen.
+    pub fn visible_seconds(&self) -> f32 {
+        (1.6 + self.text.chars().count() as f32 / COMMENTARY_READING_CHARS_PER_SECOND)
+            .clamp(COMMENTARY_VISIBLE_MIN, COMMENTARY_VISIBLE_MAX)
+    }
+
     /// Minuto del reloj de partido (0 si la línea es del arranque).
     pub fn minute(&self) -> u32 {
         (self.at.max(0.0) / 60.0) as u32
@@ -150,6 +177,15 @@ pub struct Commentary {
     recent: VecDeque<String>,
     /// Líneas descartadas por llegar tarde.
     expired: u64,
+    /// Reloj hasta el que la última línea entregada sigue en pantalla.
+    visible_until: f32,
+    /// Reloj de la última línea entregada (un reloj que vuelve atrás es otro
+    /// partido y libera la pantalla).
+    shown_at: f32,
+    /// Categoría de la última línea entregada.
+    shown_category: Option<NarrativeCategory>,
+    /// Líneas descartadas por pisarse con la que está en pantalla.
+    overlapped: u64,
 }
 
 impl Commentary {
@@ -163,6 +199,10 @@ impl Commentary {
             counter: 0,
             recent: VecDeque::new(),
             expired: 0,
+            visible_until: 0.0,
+            shown_at: 0.0,
+            shown_category: None,
+            overlapped: 0,
         }
     }
 
@@ -203,6 +243,16 @@ impl Commentary {
     /// Líneas descartadas por haber vencido antes de mostrarse.
     pub fn expired(&self) -> u64 {
         self.expired
+    }
+
+    /// Líneas descartadas por pisarse con la que estaba en pantalla.
+    pub fn overlapped(&self) -> u64 {
+        self.overlapped
+    }
+
+    /// Reloj hasta el que la línea entregada sigue visible (0 = pantalla libre).
+    pub fn visible_until(&self) -> f32 {
+        self.visible_until
     }
 
     /// Encola el relato de un evento del partido.
@@ -273,11 +323,17 @@ impl Commentary {
         if self.recent.back() == Some(&line.text) {
             return None;
         }
-        self.remember(line.text.clone());
         // El origen manda para el vencimiento: nunca después del horario.
         line.origin = line.origin.max(0.0).min(line.at);
         let earliest = self.queue.back().map_or(0.0, |queued| queued.at);
         line.at = line.at.max(earliest);
+        // Una sola línea visible por vez: si la que está en pantalla todavía no
+        // terminó, otra de la misma categoría se descarta en vez de apilarse.
+        if self.shown_category == Some(line.category) && line.at <= self.visible_until {
+            self.overlapped = self.overlapped.wrapping_add(1);
+            return None;
+        }
+        self.remember(line.text.clone());
         if self.queue.len() >= COMMENTARY_QUEUE_CAPACITY {
             self.queue.pop_front();
         }
@@ -291,6 +347,17 @@ impl Commentary {
     /// mejor no relatar que relatar una jugada que ya pasó. Devuelve la próxima
     /// línea fresca; si no hay, `None`.
     pub fn next_due(&mut self, now: f32) -> Option<CommentaryLine> {
+        if now < self.shown_at {
+            // El reloj volvió atrás: otro partido, la pantalla queda libre.
+            self.visible_until = 0.0;
+            self.shown_at = 0.0;
+            self.shown_category = None;
+        }
+        // Una sola línea visible por vez: se espera a que la anterior cumpla su
+        // vida en pantalla antes de entregar la siguiente.
+        if now < self.visible_until {
+            return None;
+        }
         loop {
             let line = self.queue.front()?;
             if !line.is_due(now) {
@@ -301,6 +368,9 @@ impl Commentary {
                 self.expired = self.expired.wrapping_add(1);
                 continue;
             }
+            self.shown_at = now.max(line.at);
+            self.visible_until = self.shown_at + line.visible_seconds() + COMMENTARY_VISIBLE_GAP;
+            self.shown_category = Some(line.category);
             return Some(line);
         }
     }
@@ -332,6 +402,9 @@ impl Commentary {
     /// Vacía la cola.
     pub fn clear(&mut self) {
         self.queue.clear();
+        self.visible_until = 0.0;
+        self.shown_at = 0.0;
+        self.shown_category = None;
     }
 
     /// Recuerda una frase recién relatada (ventana acotada).
@@ -839,17 +912,85 @@ mod tests {
     }
 
     #[test]
-    fn drain_due_returns_every_expired_line() {
+    fn drain_due_delivers_one_line_at_a_time() {
         let mut commentary = Commentary::new();
         commentary.on_event(StadiumEvent::Foul, 1.0, Scoreline::DRAW);
-        commentary.on_event(StadiumEvent::Corner, 2.0, Scoreline::DRAW);
+        commentary.on_event(StadiumEvent::Corner, 5.0, Scoreline::DRAW);
         commentary.on_event(StadiumEvent::FullTime, 90.0, Scoreline::DRAW);
         let mut out = Vec::new();
-        assert_eq!(commentary.drain_due(3.0, &mut out), 2);
+        assert_eq!(commentary.drain_due(3.0, &mut out), 1);
+        assert_eq!(out.len(), 1);
+        // La segunda espera a que la primera termine en pantalla.
+        let free = commentary.visible_until();
+        assert_eq!(commentary.drain_due(free, &mut out), 1);
         assert_eq!(out.len(), 2);
         assert_eq!(commentary.len(), 1);
         commentary.clear();
         assert!(commentary.is_empty());
+        assert_eq!(commentary.visible_until(), 0.0);
+    }
+
+    #[test]
+    fn only_one_line_is_visible_at_a_time() {
+        let mut commentary = Commentary::new();
+        let first = commentary
+            .on_event(StadiumEvent::Foul, 10.0, Scoreline::DRAW)
+            .expect("el relato está prendido");
+        let second = commentary
+            .on_event(StadiumEvent::Corner, 10.0, Scoreline::DRAW)
+            .expect("el relato está prendido");
+        assert_eq!(commentary.next_due(first.at), Some(first.clone()));
+        // La segunda ya está agendada, pero la primera sigue en pantalla.
+        assert!(commentary.next_due(second.at).is_none());
+        let free = first.at + first.visible_seconds() + COMMENTARY_VISIBLE_GAP;
+        assert_eq!(commentary.next_due(free), Some(second));
+        assert!(commentary.next_due(free + 0.1).is_none());
+        assert_eq!(commentary.overlapped(), 0, "la cola vacía no descarta nada");
+    }
+
+    #[test]
+    fn same_category_is_discarded_while_visible() {
+        let line = |at: f32, text: &str, category: NarrativeCategory| CommentaryLine {
+            at,
+            origin: at,
+            event: None,
+            scoreline: Scoreline::DRAW,
+            text: text.to_string(),
+            category,
+        };
+        let mut commentary = Commentary::new();
+        let first = commentary
+            .push_line(line(10.0, "posesión", NarrativeCategory::Possession))
+            .expect("el relato está prendido");
+        assert_eq!(commentary.next_due(10.0), Some(first));
+        // Otra de la misma categoría mientras la anterior se ve: se descarta.
+        assert!(commentary
+            .push_line(line(
+                11.0,
+                "posesión otra vez",
+                NarrativeCategory::Possession
+            ))
+            .is_none());
+        assert_eq!(commentary.overlapped(), 1);
+        assert_eq!(commentary.len(), 0);
+        // Otra categoría sí se encola (y espera su turno).
+        assert!(commentary
+            .push_line(line(11.0, "pases", NarrativeCategory::Passing))
+            .is_some());
+        assert_eq!(commentary.len(), 1);
+    }
+
+    #[test]
+    fn clock_rewind_frees_the_screen_for_a_new_match() {
+        let mut commentary = Commentary::new();
+        let line = commentary
+            .on_event(StadiumEvent::Foul, 100.0, Scoreline::DRAW)
+            .expect("el relato está prendido");
+        assert_eq!(commentary.next_due(line.at), Some(line.clone()));
+        assert!(commentary.next_due(line.at + 0.1).is_none());
+        // Un reloj que vuelve atrás es otro partido: se puede volver a mostrar.
+        commentary.on_event(StadiumEvent::Corner, 1.0, Scoreline::DRAW);
+        assert!(commentary.next_due(1.5).is_some());
     }
 
     #[test]

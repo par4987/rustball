@@ -24,6 +24,7 @@ use rb_render::{
 use rb_ui::CoachSettings;
 
 use crate::match_wire::{CommentarySettings, VoiceStatus};
+use crate::kit_setup::KitPreferences;
 
 /// Nombre del archivo de configuración de pantalla dentro de `saves/`.
 pub const DISPLAY_FILE: &str = "display.json";
@@ -44,6 +45,8 @@ pub struct DisplayConfig {
     pub coach: CoachSettings,
     /// Relato en pantalla: interruptor, subtítulos y volumen.
     pub commentary: CommentarySettings,
+    /// Equipaciones y árbitro: camisetas fijadas a mano y modo del árbitro.
+    pub kits: KitPreferences,
 }
 
 impl Default for DisplayConfig {
@@ -58,6 +61,7 @@ impl Default for DisplayConfig {
             menu_animation: true,
             coach: CoachSettings::default(),
             commentary: CommentarySettings::default(),
+            kits: KitPreferences::default(),
         }
     }
 }
@@ -89,6 +93,7 @@ impl DisplayConfig {
             ("menu_animation".into(), Json::Bool(self.menu_animation)),
             ("coach".into(), self.coach.to_json()),
             ("commentary".into(), self.commentary.to_json()),
+            ("kits".into(), self.kits.to_json()),
         ])
     }
 
@@ -109,6 +114,10 @@ impl DisplayConfig {
             .get("commentary")
             .map(CommentarySettings::from_json)
             .unwrap_or_default();
+        let kits = json
+            .get("kits")
+            .map(KitPreferences::from_json)
+            .unwrap_or_default();
         if !is_valid_resolution(width, height) {
             return None;
         }
@@ -119,6 +128,7 @@ impl DisplayConfig {
             menu_animation,
             coach,
             commentary,
+            kits,
         })
     }
 
@@ -132,6 +142,7 @@ impl DisplayConfig {
             menu_animation: true,
             coach: CoachSettings::default(),
             commentary: CommentarySettings::default(),
+            kits: KitPreferences::default(),
         }
     }
 
@@ -394,6 +405,11 @@ mod tests {
                 voice: false,
                 volume: 0.4,
             },
+            kits: KitPreferences {
+                home_field: Some(rb_ui::Rgb::new(1, 2, 3)),
+                referee_mode: crate::kit_setup::RefereeMode::Manual,
+                ..KitPreferences::default()
+            },
         };
         assert_eq!(DisplayConfig::from_json(&config.to_json()), Some(config));
 
@@ -480,6 +496,7 @@ mod tests {
                 menu_animation: true,
                 coach: CoachSettings::default(),
                 commentary: CommentarySettings::default(),
+                kits: KitPreferences::default(),
             }
         );
     }

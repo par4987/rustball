@@ -78,7 +78,24 @@ impl MatchKitColors {
 
     /// Resuelve los kits de un partido entre dos equipos del mundo.
     pub fn for_match(world: &World, home: TeamId, away: TeamId) -> Self {
-        Self::from_kits(&match_kits(world, home, away))
+        Self::with_preferences(
+            world,
+            home,
+            away,
+            &crate::kit_setup::active_preferences(),
+        )
+    }
+
+    /// Igual que [`MatchKitColors::for_match`] con preferencias explícitas: lo
+    /// que el jugador fijó a mano en la pantalla de equipaciones manda sobre la
+    /// elección automática.
+    pub fn with_preferences(
+        world: &World,
+        home: TeamId,
+        away: TeamId,
+        preferences: &crate::kit_setup::KitPreferences,
+    ) -> Self {
+        crate::kit_setup::resolve_kits(world, home, away, preferences)
     }
 
     /// Camiseta de campo del lado indicado.

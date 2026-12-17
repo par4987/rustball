@@ -162,8 +162,31 @@ pub fn ordinal_to_words(n: u32) -> String {
 
 /// Fracción `[0, 1]` como porcentaje en palabras ("sesenta y ocho por ciento").
 pub fn percent_to_words(fraction: f32) -> String {
-    let percent = (fraction.clamp(0.0, 1.0) * 100.0).round() as u32;
-    format!("{} por ciento", number_to_words(percent))
+    percent_number_to_words(percent_from_fraction(fraction, 100))
+}
+
+/// Porcentaje máximo que se dice de una estadística en vivo.
+///
+/// Las estadísticas del partido (posesión, precisión de pases) son
+/// estimaciones redondeadas: afirmar "cien por ciento" suena a error del
+/// relator, así que se acota a noventa y nueve.
+pub const SPOKEN_PERCENT_MAX: u32 = 99;
+
+/// Porcentaje entero de una fracción, redondeado y acotado a `[0, max]`.
+///
+/// `max` se acota a su vez a 100. Una fracción no finita (NaN o infinito) cae
+/// a cero: el relato nunca inventa un porcentaje.
+pub fn percent_from_fraction(fraction: f32, max: u32) -> u32 {
+    if !fraction.is_finite() {
+        return 0;
+    }
+    let percent = (fraction.clamp(0.0, 1.0) * 100.0).round();
+    (percent as u32).min(max.min(100))
+}
+
+/// Porcentaje ya calculado, en palabras ("sesenta y ocho por ciento").
+pub fn percent_number_to_words(percent: u32) -> String {
+    format!("{} por ciento", number_to_words(percent.min(100)))
 }
 
 /// Marcador en palabras ("dos a uno").
@@ -297,11 +320,32 @@ mod tests {
         assert_eq!(percent_to_words(1.0), "cien por ciento");
         assert_eq!(percent_to_words(-1.0), "cero por ciento");
         assert_eq!(percent_to_words(9.0), "cien por ciento");
+        assert_eq!(percent_to_words(f32::NAN), "cero por ciento");
         assert_eq!(scoreline_to_words(Scoreline::new(2, 1)), "dos a uno");
         assert_eq!(scoreline_to_words(Scoreline::DRAW), "cero a cero");
         assert_eq!(counted(1, "una falta", "faltas"), "una falta");
         assert_eq!(counted(12, "una falta", "faltas"), "doce faltas");
         assert_eq!(counted(0, "un remate", "remates"), "cero remates");
+    }
+
+    #[test]
+    fn live_statistics_never_say_one_hundred_percent() {
+        // Una fracción exacta (o mayor) se acota: el relato no afirma certezas
+        // absolutas sobre una estadística redondeada.
+        assert_eq!(percent_from_fraction(1.0, SPOKEN_PERCENT_MAX), 99);
+        assert_eq!(percent_from_fraction(9.0, SPOKEN_PERCENT_MAX), 99);
+        assert_eq!(percent_from_fraction(0.995, SPOKEN_PERCENT_MAX), 99);
+        assert_eq!(percent_from_fraction(0.0, SPOKEN_PERCENT_MAX), 0);
+        assert_eq!(percent_from_fraction(-3.0, SPOKEN_PERCENT_MAX), 0);
+        assert_eq!(percent_from_fraction(f32::NAN, SPOKEN_PERCENT_MAX), 0);
+        assert_eq!(percent_from_fraction(f32::INFINITY, SPOKEN_PERCENT_MAX), 0);
+        // El tope pedido nunca supera 100.
+        assert_eq!(percent_from_fraction(0.5, 500), 50);
+        assert_eq!(percent_number_to_words(99), "noventa y nueve por ciento");
+        assert_eq!(percent_number_to_words(120), "cien por ciento");
+        for fraction in [0.0, 0.01, 0.5, 0.68, 0.88, 0.99, 1.0] {
+            assert!(percent_from_fraction(fraction, SPOKEN_PERCENT_MAX) <= 99);
+        }
     }
 
     #[test]

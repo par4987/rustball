@@ -450,6 +450,46 @@ pub fn draw_set_piece_hud_with_devices(
     crate::setpiece_ui::draw(fb, &view, &layout, profile);
 }
 
+/// Rectángulo del panel de pelota parada `(x, y, ancho, alto)`, si hay uno.
+///
+/// El panel se dibuja opaco encima de la escena: la capa de ventana lo usa
+/// para no dejar que las figuras 3D se pinten encima (en el camino GPU las
+/// mallas se presentan después del framebuffer 2D).
+pub fn set_piece_panel_rect(
+    engine: &MatchEngine,
+    profile: ControlProfile,
+    devices: crate::setpiece_ui::SetPieceDevices,
+    width: i32,
+    height: i32,
+) -> Option<(i32, i32, i32, i32)> {
+    let view = crate::setpiece_ui::SetPieceView::from_engine(
+        engine,
+        engine.human_team(),
+        0.0,
+        devices,
+    )?;
+    let actions: Vec<crate::setpiece_ui::SetPieceAction> = view
+        .options
+        .iter()
+        .map(|option| option.action)
+        .collect();
+    let layout = crate::setpiece_ui::layout(
+        width,
+        height,
+        view.role == crate::setpiece_ui::SetPieceRoleView::Keeper,
+        &actions,
+        view.targets.len(),
+        view.devices.lines(profile, view.role).len(),
+    );
+    let panel = layout.panel;
+    Some((
+        panel.min.x as i32,
+        panel.min.y as i32,
+        panel.width() as i32,
+        panel.height() as i32,
+    ))
+}
+
 /// Ayuda de pie del HUD durante una pelota parada (reemplaza la genérica).
 pub fn set_piece_hint(engine: &MatchEngine, profile: ControlProfile) -> Option<String> {
     use crate::setpiece_ui::{SetPieceDevices, SetPieceRoleView, SetPieceView};

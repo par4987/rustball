@@ -6,6 +6,7 @@ use rb_data::{
 };
 
 use crate::ai::AiRole;
+use crate::fitness;
 use crate::geometry;
 use crate::tactics::header_rating;
 
@@ -222,7 +223,10 @@ impl MatchPlayer {
     }
 
     pub fn acceleration(&self) -> f32 {
-        4.5 + (self.attributes.acceleration as f32 / 99.0) * 7.5
+        let base = 4.5 + (self.attributes.acceleration as f32 / 99.0) * 7.5;
+        // El cansancio no sólo baja la velocidad punta: también cuesta arrancar
+        // y frenar.
+        base * fitness::acceleration_factor(self.stamina)
     }
 
     pub fn control_radius(&self) -> f32 {
@@ -241,7 +245,13 @@ impl MatchPlayer {
             1 => 0.82,
             _ => 0.25,
         };
-        self.max_speed() * (0.55 + 0.45 * self.stamina.clamp(0.0, 1.0)) * injury_factor
+        self.max_speed() * fitness::speed_factor(self.stamina) * injury_factor
+    }
+
+    /// Urgencia de rotación por cansancio (0..1): el cansado y poco resistente
+    /// es el primero que la IA saca.
+    pub fn rotation_urgency(&self) -> f32 {
+        fitness::rotation_urgency(self.stamina, self.attributes.stamina)
     }
 
     pub fn is_injured(&self) -> bool {

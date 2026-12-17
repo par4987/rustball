@@ -10,10 +10,13 @@
 //! - 10 clubes fundadores (ids 1..10, en orden estable) en la Liga Nacional.
 //! - Segunda y Tercera División con clubes inventados y `level` propio para
 //!   que el cierre de temporada de `rb-comp` conecte ascensos y descensos.
-//! - Ligas nacionales inspiradas en Argentina (tres categorías), Brasil
-//!   (Serie A y B) y Europa (Inglaterra, España, Italia, Alemania y Francia con
-//!   primera, segunda y copa nacional cada una). Ver [`crate::league_data`]:
-//!   los clubes se generan de forma procedural y determinista.
+//! - Ligas nacionales de 20 países: Argentina (tres categorías), Brasil
+//!   (Serie A y B), Inglaterra, España, Italia, Alemania, Francia, Escocia,
+//!   Portugal, Países Bajos, Bélgica, Turquía, México, Colombia, Uruguay,
+//!   Paraguay, Perú, Ecuador, Chile y Estados Unidos, con primera y segunda
+//!   división (Argentina además una tercera) y copa nacional cada uno. Ver
+//!   [`crate::league_data`]: los clubes se generan de forma procedural y
+//!   determinista.
 //! - Copa del Interior, Supercopa, Copa de Ascenso y los torneos de
 //!   selecciones que arma [`crate::international::build_international`].
 //!
@@ -29,6 +32,8 @@
 //!   consecutivas por `level` y mueve equipos entre ellas.
 //! - Las ligas nacionales agregadas usan niveles 3 (primera), 4 (segunda) y
 //!   5 (tercera por el mismo motivo: nunca el nivel 2).
+
+use std::collections::BTreeSet;
 
 use rb_core::rng::Rng;
 
@@ -462,13 +467,33 @@ pub(crate) fn spawn_team(
         team.tactics = varied_tactics(rng, formation_name, index);
     }
 
+    // Nombres ya usados en este plantel: evita dos jugadores con el mismo
+    // nombre completo en el mismo club sin consumir RNG de más.
+    let mut squad_names: BTreeSet<String> = BTreeSet::new();
     for (slot, position) in SQUAD_POSITIONS.iter().enumerate() {
         let mut player = generate_player(rng, team_id, (*position, slot as u8 + 1), club.strength);
         if let Some((first_names, last_names)) = names {
             let first = first_names[rng.range_usize(0, first_names.len() - 1)];
             let last = last_names[rng.range_usize(0, last_names.len() - 1)];
-            player.name = format!("{first} {last}");
-            player.shirt_name = last.to_uppercase();
+            let mut name = format!("{first} {last}");
+            if squad_names.contains(&name) {
+                'unique: for suffix in last_names {
+                    for prefix in first_names {
+                        let candidate = format!("{prefix} {suffix}");
+                        if !squad_names.contains(&candidate) {
+                            name = candidate;
+                            break 'unique;
+                        }
+                    }
+                }
+            }
+            squad_names.insert(name.clone());
+            player.shirt_name = name
+                .split_whitespace()
+                .last()
+                .unwrap_or(&name)
+                .to_uppercase();
+            player.name = name;
         }
         shape_player(rng, &mut player, profile);
         world.add_player(player);
@@ -613,10 +638,11 @@ fn generate_player(rng: &mut Rng, team: TeamId, (position, number): (Position, u
 
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeSet;
+    use std::collections::{BTreeMap, BTreeSet};
 
     use super::*;
     use crate::international::national_teams;
+    use crate::lifecycle::{LifecycleConfig, PlayerLifecycle};
     use crate::stadium::{MAX_CAPACITY, MIN_CAPACITY};
 
     #[test]
@@ -663,17 +689,29 @@ mod tests {
     }
 
     #[test]
-    fn world_has_three_divisions_with_levels() {
+    fn world_has_a_connected_pyramid_and_reserves_level_two() {
         let world = build_sample_world();
-        let mut levels: Vec<u8> = world
+        let levels: BTreeSet<u8> = world
             .competitions
             .values()
-            .filter(|competition| competition.kind == CompetitionKind::League && competition.name.contains("División"))
+            .filter(|competition| competition.kind == CompetitionKind::League)
             .map(|competition| competition.level)
             .collect();
-        levels.sort_unstable();
-        assert_eq!(levels, vec![3, 4]);
-        // Cada división tiene equipos y son disjuntas.
+        // Liga Nacional de Ejemplo (1), ligas nacionales (3 y 4) y la tercera
+        // argentina (5).
+        assert_eq!(
+            levels.into_iter().collect::<Vec<_>>(),
+            vec![1, 3, 4, 5],
+            "la pirámide usa 1, 3, 4 y 5"
+        );
+        // El nivel 2 sigue libre: hay mundos de prueba que arman ahí su liga.
+        assert!(
+            world.competitions.values().all(|competition| {
+                competition.kind != CompetitionKind::League || competition.level != 2
+            }),
+            "el nivel 2 queda reservado para ligas de prueba"
+        );
+        // Cada división de ejemplo tiene equipos y son disjuntas.
         let segunda = world
             .competitions
             .values()
@@ -789,6 +827,32 @@ mod tests {
             ("2. Bundesliga de Alemania", 12, 4),
             ("Ligue 1 de Francia", 14, 3),
             ("Ligue 2 de Francia", 12, 4),
+            ("Premiership de Escocia", 18, 3),
+            ("Championship de Escocia", 16, 4),
+            ("Primeira Liga de Portugal", 18, 3),
+            ("Segunda Liga de Portugal", 16, 4),
+            ("Eredivisie de Países Bajos", 18, 3),
+            ("Eerste Divisie de Países Bajos", 16, 4),
+            ("Pro League de Bélgica", 18, 3),
+            ("Challenger League de Bélgica", 16, 4),
+            ("Süper Lig de Turquía", 18, 3),
+            ("1. Lig de Turquía", 16, 4),
+            ("Liga MX de México", 18, 3),
+            ("Liga de Ascenso de México", 16, 4),
+            ("Primera A de Colombia", 18, 3),
+            ("Primera B de Colombia", 16, 4),
+            ("Primera División de Uruguay", 18, 3),
+            ("Segunda División de Uruguay", 16, 4),
+            ("Primera División de Paraguay", 18, 3),
+            ("División Intermedia de Paraguay", 16, 4),
+            ("Primera División de Perú", 18, 3),
+            ("Segunda División de Perú", 16, 4),
+            ("Serie A de Ecuador", 18, 3),
+            ("Serie B de Ecuador", 16, 4),
+            ("Primera División de Chile", 18, 3),
+            ("Primera B de Chile", 16, 4),
+            ("MLS de Estados Unidos", 18, 3),
+            ("USL Championship de Estados Unidos", 16, 4),
         ] {
             let competition = league(name);
             assert_eq!(competition.kind, CompetitionKind::League, "{name}");
@@ -814,6 +878,19 @@ mod tests {
             "Copa de Italia",
             "Copa de Alemania",
             "Copa de Francia",
+            "Copa de Escocia",
+            "Copa de Portugal",
+            "Copa de Países Bajos",
+            "Copa de Bélgica",
+            "Copa de Turquía",
+            "Copa de México",
+            "Copa de Colombia",
+            "Copa de Uruguay",
+            "Copa de Paraguay",
+            "Copa de Perú",
+            "Copa de Ecuador",
+            "Copa de Chile",
+            "Copa de Estados Unidos",
         ] {
             let cup = world
                 .competitions
@@ -869,6 +946,27 @@ mod tests {
         assert!(
             mean_strength("Premier League de Inglaterra") > mean_strength("Brasileirão Série B")
         );
+        // Todas las pirámides: cada división promedia más que la siguiente.
+        let mut by_country: BTreeMap<&str, Vec<&crate::league_data::LeagueSeed>> = BTreeMap::new();
+        for seed in crate::league_data::LEAGUES {
+            by_country.entry(seed.country).or_default().push(seed);
+        }
+        for (country, mut seeds) in by_country {
+            seeds.sort_by_key(|seed| seed.level);
+            for pair in seeds.windows(2) {
+                if pair[0].level == pair[1].level {
+                    continue;
+                }
+                let top = mean_strength(pair[0].name);
+                let bottom = mean_strength(pair[1].name);
+                assert!(
+                    top > bottom,
+                    "{country}: {} ({top}) no supera a {} ({bottom})",
+                    pair[0].name,
+                    pair[1].name
+                );
+            }
+        }
     }
 
     #[test]
@@ -885,5 +983,161 @@ mod tests {
             .collect();
         assert!(duplicates.is_empty(), "siglas repetidas: {duplicates:?}");
         assert!(world.teams.values().all(|team| team.squad.len() == 18));
+    }
+
+    #[test]
+    fn world_has_expected_teams_players_and_competitions() {
+        use crate::league_data::{CUPS, LEAGUES};
+
+        let world = build_sample_world();
+        let expected_teams = CLUBS.len()
+            + SEGUNDA_CLUBS.len()
+            + TERCERA_CLUBS.len()
+            + SELECTIONS.len()
+            + LEAGUES.iter().map(|league| league.teams).sum::<usize>();
+        assert_eq!(world.teams.len(), expected_teams);
+        assert_eq!(
+            world.players.len(),
+            expected_teams * SQUAD_POSITIONS.len(),
+            "cada club tiene un plantel completo"
+        );
+
+        let mut leagues = 0;
+        let mut cups = 0;
+        let mut others = 0;
+        for competition in world.competitions.values() {
+            match competition.kind {
+                CompetitionKind::League => leagues += 1,
+                CompetitionKind::Cup => cups += 1,
+                _ => others += 1,
+            }
+        }
+        // Liga Nacional de Ejemplo + Segunda + Tercera + las ligas nacionales.
+        assert_eq!(leagues, 3 + LEAGUES.len());
+        // Copa del Interior + Copa de Ascenso + las copas nacionales + la
+        // Copa América (los torneos continentales de selecciones son copas).
+        assert_eq!(cups, 3 + CUPS.len());
+        // Supercopa de Ejemplo, Mundial y amistosos.
+        assert_eq!(others, 3);
+        assert_eq!(world.competitions.len(), leagues + cups + others);
+    }
+
+    #[test]
+    fn every_team_has_a_full_squad_with_a_goalkeeper() {
+        let world = build_sample_world();
+        for team in world.teams.values() {
+            assert_eq!(team.squad.len(), SQUAD_POSITIONS.len(), "{}", team.name);
+            let players: Vec<&Player> = team
+                .squad
+                .iter()
+                .filter_map(|id| world.player(*id))
+                .collect();
+            assert_eq!(
+                players.len(),
+                team.squad.len(),
+                "{} tiene jugadores inexistentes",
+                team.name
+            );
+            assert!(
+                players.iter().any(|player| player.position.is_goalkeeper()),
+                "{} no tiene arquero",
+                team.name
+            );
+            assert!(
+                players.iter().all(|player| player.team == Some(team.id)),
+                "{} tiene jugadores de otro equipo",
+                team.name
+            );
+            let numbers: BTreeSet<u8> = players.iter().map(|player| player.number).collect();
+            assert_eq!(numbers.len(), players.len(), "{} repite números", team.name);
+        }
+    }
+
+    /// Marcador determinista del smoke test de temporada: la fuerza del plantel
+    /// pesa, pero cualquier equipo puede ganar.
+    fn simulated_score(home: u8, away: u8, seed: u64) -> (u8, u8) {
+        let mut rng = Rng::new(seed ^ 0x5EED_2017);
+        let edge = home as i32 - away as i32;
+        let home_base = (2 + edge / 8).clamp(0, 5);
+        let away_base = (2 - edge / 10).clamp(0, 5);
+        let home_goals = (home_base + rng.range_u32(0, 2) as i32).clamp(0, 9) as u8;
+        let away_goals = (away_base + rng.range_u32(0, 2) as i32).clamp(0, 9) as u8;
+        (home_goals, away_goals)
+    }
+
+    /// Juega todos contra todos (tantas ruedas como el formato) y devuelve la
+    /// cantidad de partidos disputados. No usa `rb-comp` ni `rb-sim`: rb-data no
+    /// depende de ellos, así que es un smoke test propio del mundo ampliado.
+    fn simulate_round_robin(
+        strengths: &BTreeMap<TeamId, u8>,
+        teams: &[TeamId],
+        competition: CompetitionId,
+        legs: usize,
+    ) -> usize {
+        let n = teams.len();
+        assert!(n >= 2);
+        let rounds = if n % 2 == 0 { n - 1 } else { n };
+        let mut order = teams.to_vec();
+        let mut played = 0;
+        for leg in 0..legs {
+            for round in 0..rounds {
+                for pair in 0..n / 2 {
+                    let a = order[pair];
+                    let b = order[n - 1 - pair];
+                    let (home, away) = if leg % 2 == 0 { (a, b) } else { (b, a) };
+                    let seed = competition.0 as u64
+                        ^ (((leg * rounds + round) as u64) << 16)
+                        ^ pair as u64;
+                    let (home_goals, away_goals) =
+                        simulated_score(strengths[&home], strengths[&away], seed);
+                    assert!(home_goals <= 9 && away_goals <= 9);
+                    played += 1;
+                }
+                if n > 2 {
+                    order[1..].rotate_right(1);
+                }
+            }
+        }
+        played
+    }
+
+    #[test]
+    fn full_season_simulation_plays_every_competition_without_panics() {
+        let mut world = build_sample_world();
+        let strengths: BTreeMap<TeamId, u8> = world
+            .teams
+            .values()
+            .map(|team| (team.id, crate::pyramid::squad_strength(&world, team.id)))
+            .collect();
+
+        let ids: Vec<CompetitionId> = world.competitions.keys().copied().collect();
+        let mut total_matches = 0usize;
+        for id in ids {
+            let competition = world.competition(id).unwrap();
+            if competition.teams.len() < 2 {
+                continue;
+            }
+            let unique: BTreeSet<TeamId> = competition.teams.iter().copied().collect();
+            assert_eq!(
+                unique.len(),
+                competition.teams.len(),
+                "{} repite equipos",
+                competition.name
+            );
+            let legs = competition.format.legs.max(1) as usize;
+            let n = competition.teams.len();
+            let expected = n * (n - 1) / 2 * legs;
+            let played = simulate_round_robin(&strengths, &competition.teams, id, legs);
+            assert_eq!(played, expected, "{}", competition.name);
+            total_matches += played;
+        }
+        // Con 20 países el calendario completo supera los diez mil partidos.
+        assert!(total_matches > 10_000, "sólo {total_matches} partidos");
+
+        // Cerrar la temporada: desarrollo, retiros y cantera de todos los clubes.
+        let mut lifecycle = PlayerLifecycle::new(LifecycleConfig::standard());
+        let report = lifecycle.advance_season(&mut world, 2027, &BTreeMap::new(), 38, 0x2017);
+        assert!(!report.intakes.is_empty());
+        assert!(world.validate().is_empty(), "{:?}", world.validate());
     }
 }

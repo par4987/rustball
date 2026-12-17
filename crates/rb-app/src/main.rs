@@ -7,6 +7,7 @@ mod controls;
 mod display;
 mod formation_screen;
 mod hud_rules;
+mod kit_setup;
 mod match_wire;
 mod player_anim;
 mod player_layers;

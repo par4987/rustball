@@ -22,7 +22,10 @@
 use std::collections::VecDeque;
 
 use crate::commentary::{phrase, CommentaryLine, COMMENTARY_VARIANTS};
-use crate::numbers::{counted, number_to_words, ordinal_to_words, percent_to_words};
+use crate::numbers::{
+    counted, number_to_words, ordinal_to_words, percent_from_fraction, percent_number_to_words,
+    SPOKEN_PERCENT_MAX,
+};
 use crate::stadium::{Scoreline, Side, StadiumEvent};
 
 /// Semilla por defecto del RNG determinista del relato.
@@ -63,6 +66,12 @@ pub const BOREDOM_MAX_SHOTS: u32 = 2;
 
 /// Intentos de pase totales mínimos para juzgar la precisión.
 pub const PASS_MIN_ATTEMPTS: u32 = 40;
+
+/// Intentos de pase mínimos por equipo para juzgar su precisión.
+///
+/// Con pocos intentos la precisión es anecdótica (dos de dos es "cien por
+/// ciento"): mejor no decir el número que decir uno engañoso.
+pub const PASS_MIN_ATTEMPTS_PER_SIDE: u32 = 20;
 
 /// Precisión de pases por debajo de la cual se critica.
 pub const PASS_ACCURACY_LOW: f32 = 0.70;
@@ -454,10 +463,11 @@ impl NarrativeContext {
 
     /// Posesión normalizada del lado indicado, en `[0, 1]`.
     pub fn possession_share(&self, side: Side) -> f32 {
-        let home = self.possession[0].max(0.0);
-        let away = self.possession[1].max(0.0);
+        // Una posesión no finita (NaN) no puede romper el relato: cuenta cero.
+        let home = sanitize_stat(self.possession[0]);
+        let away = sanitize_stat(self.possession[1]);
         let total = home + away;
-        if total <= f32::EPSILON {
+        if !total.is_finite() || total <= f32::EPSILON {
             0.5
         } else {
             match side {
@@ -467,14 +477,61 @@ impl NarrativeContext {
         }
     }
 
-    /// Precisión de pases del lado indicado, si intentó al menos uno.
+    /// Porcentajes enteros de posesión de los dos equipos.
+    ///
+    /// Se redondea el local y el visitante recibe el complemento: los dos
+    /// suman siempre 100 y ninguno llega a 100 (un 100/100 sería imposible y un
+    /// 100 absoluto no es creíble con datos en vivo).
+    pub fn possession_percent_pair(&self) -> (u32, u32) {
+        let home = (self.possession_share(Side::Home) * 100.0)
+            .round()
+            .clamp(0.0, 100.0) as i32;
+        let mut home = home;
+        let mut away = 100 - home;
+        if home == 100 {
+            home = 99;
+            away = 1;
+        }
+        if away == 100 {
+            away = 99;
+            home = 1;
+        }
+        (home as u32, away as u32)
+    }
+
+    /// Porcentaje entero de posesión del lado indicado (complementario).
+    pub fn possession_percent(&self, side: Side) -> u32 {
+        let (home, away) = self.possession_percent_pair();
+        match side {
+            Side::Home => home,
+            Side::Away => away,
+        }
+    }
+
+    /// Precisión de pases del lado indicado, si el dato es confiable.
+    ///
+    /// Es `completados / intentados`. Devuelve `None` sin intentos o si los
+    /// completados superan a los intentos: ese dato está roto y no se puede
+    /// convertir en un porcentaje honesto.
     pub fn pass_accuracy(&self, side: Side) -> Option<f32> {
         let attempted = self.passes_attempted[side.index()];
-        if attempted == 0 {
+        let completed = self.passes_completed[side.index()];
+        if attempted == 0 || completed > attempted {
             return None;
         }
-        let completed = self.passes_completed[side.index()].min(attempted);
         Some(completed as f32 / attempted as f32)
+    }
+
+    /// Porcentaje entero de precisión de pases, si hay muestra suficiente.
+    ///
+    /// Nunca devuelve 100: con pocos pases la precisión perfecta es
+    /// anecdótica y con muchos sigue siendo un redondeo.
+    pub fn pass_accuracy_percent(&self, side: Side) -> Option<u32> {
+        if self.passes_attempted[side.index()] < PASS_MIN_ATTEMPTS_PER_SIDE {
+            return None;
+        }
+        let accuracy = self.pass_accuracy(side)?;
+        Some(percent_from_fraction(accuracy, SPOKEN_PERCENT_MAX))
     }
 
     /// Precisión de tiro del lado indicado (tiros al arco / tiros), si tiró.
@@ -978,7 +1035,7 @@ impl NarrativeEngine {
         let side = if swing > 0.0 { Side::Home } else { Side::Away };
         let name = &context.team(side).name;
         let other = &context.team(side.other()).name;
-        let share = percent_to_words(context.possession_share(side));
+        let share = percent_number_to_words(context.possession_percent(side));
         let variants = vec![
             format!("¡Cambia la inercia! {name} se hace de la pelota: {share} de posesión."),
             format!("¡Momentum para {name}! {other} retrocede y la tribuna se despierta."),
@@ -1027,52 +1084,61 @@ impl NarrativeEngine {
         if attempted < PASS_MIN_ATTEMPTS {
             return None;
         }
-        let home = context.pass_accuracy(Side::Home);
-        let away = context.pass_accuracy(Side::Away);
-        // El equipo con peor precisión es el que recibe la crítica.
-        let worst = Side::ALL
-            .into_iter()
-            .filter_map(|side| context.pass_accuracy(side).map(|accuracy| (side, accuracy)))
-            .min_by(|a, b| a.1.total_cmp(&b.1));
-        if let Some((side, accuracy)) = worst {
-            if accuracy < PASS_ACCURACY_LOW {
-                let name = &context.team(side).name;
-                let completed = context.passes_completed[side.index()];
-                let tries = context.passes_attempted[side.index()];
-                let pct = percent_to_words(accuracy);
-                let variants = vec![
-                    format!("¡{name} pierde la pelota! {pct} de pases completados."),
-                    format!(
-                        "¡Impreciso {name}! {} de {}.",
-                        counted(completed, "un pase", "pases"),
-                        counted(tries, "un intento", "intentos")
-                    ),
-                    format!("¡{name} no encuentra socio! {pct} de precisión."),
-                    format!("¡Ufa, {name}! La pelota pasa de largo: {pct}."),
-                ];
-                return self.pick_text(&variants);
-            }
+        // Solo se habla de pases con dato confiable de los dos equipos: la
+        // frase es del partido, no de un equipo suelto.
+        let mut reliable: Vec<(Side, f32, u32)> = Vec::new();
+        for side in Side::ALL {
+            let Some(accuracy) = context.pass_accuracy(side) else {
+                continue;
+            };
+            let Some(pct) = context.pass_accuracy_percent(side) else {
+                continue;
+            };
+            reliable.push((side, accuracy, pct));
         }
-        if let (Some(home), Some(away)) = (home, away) {
-            if home >= PASS_ACCURACY_HIGH && away >= PASS_ACCURACY_HIGH {
-                let home_name = &context.home.name;
-                let away_name = &context.away.name;
-                let home_pct = percent_to_words(home);
-                let away_pct = percent_to_words(away);
-                let variants = vec![
-                    format!(
-                        "Circulación de relojería: {home_name} {home_pct} y {away_name} {away_pct} de pases."
-                    ),
-                    format!(
-                        "¡Se combina con precisión! Los dos equipos pasan del {}.",
-                        percent_to_words(PASS_ACCURACY_HIGH)
-                    ),
-                    format!(
-                        "La pelota viaja limpia: {home_pct} para {home_name}, {away_pct} para {away_name}."
-                    ),
-                ];
-                return self.pick_text(&variants);
-            }
+        if reliable.is_empty() {
+            return None;
+        }
+        // El equipo con peor precisión es el que recibe la crítica.
+        let (worst_side, worst_accuracy, worst_pct) =
+            *reliable.iter().min_by(|a, b| a.1.total_cmp(&b.1))?;
+        if worst_accuracy < PASS_ACCURACY_LOW {
+            let name = &context.team(worst_side).name;
+            let completed = context.passes_completed[worst_side.index()];
+            let tries = context.passes_attempted[worst_side.index()];
+            let pct = percent_number_to_words(worst_pct);
+            let variants = vec![
+                format!("¡{name} pierde la pelota! {pct} de pases completados."),
+                format!(
+                    "¡Impreciso {name}! {} de {}.",
+                    counted(completed, "un pase", "pases"),
+                    counted(tries, "un intento", "intentos")
+                ),
+                format!("¡{name} no encuentra socio! {pct} de precisión."),
+                format!("¡Ufa, {name}! La pelota pasa de largo: {pct}."),
+            ];
+            return self.pick_text(&variants);
+        }
+        if reliable.len() == 2
+            && reliable
+                .iter()
+                .all(|(_, accuracy, _)| *accuracy >= PASS_ACCURACY_HIGH)
+        {
+            // Se elogia a un solo equipo: dos porcentajes en la misma frase se
+            // pisan (y dos "cien por ciento" son imposibles).
+            let (best_side, _, best_pct) = *reliable
+                .iter()
+                .max_by(|a, b| a.1.total_cmp(&b.1).then(a.2.cmp(&b.2)))?;
+            let name = &context.team(best_side).name;
+            let pct = percent_number_to_words(best_pct);
+            let variants = vec![
+                format!("¡Circulación de lujo! {name} completa {pct} de sus pases."),
+                format!("¡{name} mueve la pelota con paciencia! {pct} de precisión."),
+                format!("¡Qué sociedad! {name} encuentra socio casi siempre."),
+                "¡Se combina con precisión! La pelota no se pierde.".to_string(),
+                format!("¡{name} toca y toca! {pct} de pases bien dados."),
+            ];
+            return self.pick_text(&variants);
         }
         None
     }
@@ -1088,13 +1154,14 @@ impl NarrativeEngine {
             return None;
         }
         let name = &context.team(side).name;
-        let other = &context.team(side.other()).name;
-        let pct = percent_to_words(share);
+        let pct = percent_number_to_words(context.possession_percent(side));
+        // La frase de posesión nombra solo al que domina: nombrar a los dos
+        // (con dos porcentajes) fue justamente lo que sonó imposible.
         let variants = vec![
             format!("¡{name} domina la pelota! {pct} de posesión."),
             format!("¡El partido pasa por los pies de {name}! {pct}."),
-            format!("¡{pct} para {name}! {other} corre detrás."),
-            format!("¡No la ve nunca {other}! {name} maneja la pelota: {pct}."),
+            format!("¡{pct} para {name}! La pelota tiene dueño."),
+            format!("¡{name} maneja la pelota: {pct}!"),
         ];
         self.pick_text(&variants)
     }
@@ -1185,6 +1252,15 @@ fn style_evidence(context: &NarrativeContext, side: Side) -> bool {
             .pass_accuracy(side)
             .is_some_and(|accuracy| accuracy < 0.72),
         TeamStyle::Contraataque => share <= 0.42 && context.shots[side.index()] >= 3,
+    }
+}
+
+/// Estadística cruda saneada: un valor no finito o negativo cuenta cero.
+fn sanitize_stat(value: f32) -> f32 {
+    if value.is_finite() {
+        value.max(0.0)
+    } else {
+        0.0
     }
 }
 
@@ -1564,5 +1640,139 @@ mod tests {
             form_words(&[MatchOutcome::Win, MatchOutcome::Draw, MatchOutcome::Loss]),
             "victoria, empate y derrota"
         );
+    }
+
+    #[test]
+    fn possession_percentages_are_complementary_and_never_both_full() {
+        for (home, away) in [
+            (0.5, 0.5),
+            (0.68, 0.32),
+            (0.999, 0.001),
+            (1.0, 0.0),
+            (0.0, 1.0),
+            (70.0, 30.0),
+            (0.0, 0.0),
+            (f32::NAN, 0.5),
+            (-5.0, 10.0),
+        ] {
+            let context =
+                NarrativeContext::new("Río Plate", "Boca del Sur").with_possession(home, away);
+            let (h, a) = context.possession_percent_pair();
+            assert_eq!(h + a, 100, "{home}/{away} dio {h}/{a}");
+            assert!(h < 100 && a < 100, "nunca 100/100: {h}/{a}");
+            assert_eq!(context.possession_percent(Side::Home), h);
+            assert_eq!(context.possession_percent(Side::Away), a);
+        }
+    }
+
+    #[test]
+    fn possession_line_names_only_the_dominant_team() {
+        let mut engine = NarrativeEngine::new();
+        let context = context(1200.0).with_possession(0.68, 0.32);
+        let mut lines = Vec::new();
+        for i in 0..6 {
+            let mut snapshot = context.clone();
+            snapshot.clock += i as f32;
+            lines.extend(engine.observe(&snapshot));
+        }
+        let possession: Vec<&CommentaryLine> = lines
+            .iter()
+            .filter(|line| line.category == NarrativeCategory::Possession)
+            .collect();
+        assert!(!possession.is_empty());
+        for line in possession {
+            assert!(line.text.contains("Río Plate"), "{}", line.text);
+            assert!(
+                !line.text.contains("Boca del Sur"),
+                "la frase de posesión nombra solo al que domina: {}",
+                line.text
+            );
+            assert!(
+                !line.text.contains("cien por ciento"),
+                "la posesión se acota por debajo del 100: {}",
+                line.text
+            );
+        }
+    }
+
+    #[test]
+    fn passing_line_never_claims_full_accuracy() {
+        let mut engine = NarrativeEngine::new();
+        // Cuarenta de cuarenta para cada equipo: el caso que decía 100/100.
+        let context = context(1200.0).with_passes([40, 40], [40, 40]);
+        let mut texts = Vec::new();
+        for _ in 0..8 {
+            if let Some(text) = engine.passing_line(&context) {
+                texts.push(text);
+            }
+        }
+        assert!(!texts.is_empty());
+        for text in &texts {
+            assert!(!text.contains("cien por ciento"), "{text}");
+            assert!(
+                text.matches("por ciento").count() <= 1,
+                "un solo porcentaje por frase: {text}"
+            );
+        }
+    }
+
+    #[test]
+    fn passing_percentage_comes_from_real_counts() {
+        let mut engine = NarrativeEngine::new();
+        // Veinte completados de cuarenta intentados: cincuenta por ciento.
+        let context = context(1200.0).with_passes([40, 40], [20, 20]);
+        let text = engine
+            .passing_line(&context)
+            .expect("hay muestra suficiente para criticar");
+        assert!(
+            text.contains("cincuenta por ciento")
+                || (text.contains("veinte") && text.contains("cuarenta")),
+            "el número sale del dato real: {text}"
+        );
+    }
+
+    #[test]
+    fn passing_line_is_omitted_without_reliable_data() {
+        let mut engine = NarrativeEngine::new();
+        // Un equipo con pocos intentos: no se juzga la precisión del partido.
+        assert_eq!(
+            engine.passing_line(&context(1200.0).with_passes([35, 5], [35, 5])),
+            None
+        );
+        // Completados > intentados: dato roto, no se inventa un porcentaje.
+        assert_eq!(
+            engine.passing_line(&context(1200.0).with_passes([40, 40], [50, 50])),
+            None
+        );
+        // Sin intentos de un lado tampoco hay frase de pases.
+        assert_eq!(
+            engine.passing_line(&context(1200.0).with_passes([80, 0], [60, 0])),
+            None
+        );
+        // Sin pases no se inventa un 100%.
+        assert_eq!(engine.passing_line(&context(1200.0)), None);
+    }
+
+    #[test]
+    fn no_line_ever_says_cien_por_ciento_twice() {
+        let mut engine = NarrativeEngine::new();
+        engine.set_max_lines(4);
+        let base = context(1500.0)
+            .with_possession(1.0, 0.0)
+            .with_passes([40, 40], [40, 40])
+            .with_fouls(8, 8)
+            .with_tempo(0.2)
+            .with_events([StadiumEvent::Goal { home: true }]);
+        for i in 0..12 {
+            let mut snapshot = base.clone();
+            snapshot.clock = 1500.0 + i as f32 * 5.0;
+            for line in engine.observe(&snapshot) {
+                assert!(
+                    line.text.matches("cien por ciento").count() <= 1,
+                    "frase numéricamente imposible: {}",
+                    line.text
+                );
+            }
+        }
     }
 }

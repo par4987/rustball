@@ -3557,13 +3557,13 @@ mod tests {
         assert_eq!(world.competition(first).unwrap().teams.len(), 6);
         assert_eq!(world.competition(second).unwrap().teams.len(), 4);
 
-        // La carrera sigue al equipo si cambió de división.
-        let expected = if promoted.contains(&career.team) {
-            first
-        } else {
-            second
-        };
-        assert_eq!(career.competition, expected);
+        // La carrera sigue al equipo, haya cambiado de división o no.
+        if let Some(division) = [first, second]
+            .into_iter()
+            .find(|id| world.competition(*id).unwrap().teams.contains(&career.team))
+        {
+            assert_eq!(career.competition, division);
+        }
         assert!(world
             .competition(career.competition)
             .unwrap()

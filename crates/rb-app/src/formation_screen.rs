@@ -164,6 +164,7 @@ impl FormationScreen {
     }
 
     /// Guarda el borrador (los tres contextos) en el equipo del mundo.
+    #[cfg(test)]
     pub fn save(&mut self, world: &mut World) -> bool {
         let saved = self.editor.save(world);
         self.refresh();

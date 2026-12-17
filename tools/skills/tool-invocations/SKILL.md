@@ -1,39 +1,21 @@
 ---
 name: tool-invocations
-description: How to emit tool calls correctly in this runtime. Use it whenever you are about to call a tool (shell, file edits, subagents, task board), and especially after any call that failed to parse or was ignored - the usual cause is a missing wrapper or invented pseudo-syntax.
+description: Cómo emitir llamadas a herramientas en este runtime DSH. Usala antes de llamar a una herramienta (shell, edición de archivos, subagentes, tablero de tareas), y sobre todo después de una llamada que no se ejecutó o fue ignorada.
 ---
 
-# Tool invocations
+# Llamadas a herramientas
 
-El runtime lee las llamadas a herramientas del texto del mensaje. Una llamada sólo se ejecuta si la estructura es exacta: un envoltorio, una o más invocaciones adentro, y cada parámetro dentro de su invocación.
+En DSH las llamadas son un canal estructurado: el modelo invoca una herramienta por su nombre exacto con un objeto JSON de argumentos, y el harness la ejecuta. No hay envoltorio de texto ni etiquetas que escribir.
 
-## Forma canónica
+## Reglas
 
-```
-(envoltorio de apertura: etiqueta function_calls)
-  (invocación: etiqueta invoke con el atributo name="NOMBRE_DE_HERRAMIENTA")
-    (parámetro: etiqueta parameter con name="NOMBRE" y, si es texto, string="true")
-    valor
-    (cierre de parameter)
-  (cierre de invoke)
-(cierre del envoltorio: barra function_calls)
-```
-
-Reglas que importan:
-
-- El envoltorio es obligatorio. Una invocación sin envoltorio se ignora: el turno termina sin resultado de herramienta.
-- `string="true"` sólo hace falta en parámetros de texto; para números, booleanos, arrays y objetos se escribe el valor en JSON y se omite.
-- Los nombres de herramienta son exactos (`pwsh`, `read`, `write`, `edit`, `subagent`, `team_task_get`, ...). Un nombre mal escrito devuelve "unknown tool".
-- Varias llamadas independientes pueden compartir un envoltorio; las dependientes tienen que esperar el resultado anterior.
-- Dentro de los valores de parámetros, el código y la prosa van como texto común. Nunca pegues markup de llamadas a herramientas dentro del contenido de un archivo: el parser lee el mensaje completo y va a intentar ejecutarlo.
-
-## Errores frecuentes
-
-- Falta el envoltorio: el más común. Empezar siempre por la línea de apertura del envoltorio y cerrar al final.
-- Sintaxis inventada (tags pseudo XML con barras o corchetes que no son la estructura canónica): la llamada se descarta en silencio.
-- Invocación truncada (sin cierre): se descarta.
-- Markup de ejemplo dentro de un prompt o del contenido de un archivo: se ejecuta. Evitalo describiéndolo con palabras.
+- Llamá por el canal de tool calls. No escribas `<function_calls>`, `<invoke>`, `<parameter>`, `<tool_name>` ni `<edit ...>` como texto: DSH no los parsea, así que no se ejecuta nada y el turno se pierde.
+- Usá el nombre exacto de la herramienta tal como aparece en la lista, con valores reales. Nunca emitas plantillas ni placeholders (`TOOL_NAME`, `PARAMETER_NAME`, `"..."`, un campo requerido vacío), y nunca copies un ejemplo de las instrucciones como si fuera una llamada.
+- Los argumentos son un único objeto JSON que respeta el esquema: nombres y tipos declarados, todos los parámetros requeridos, nada de más. El orden de las claves es irrelevante.
+- Las llamadas independientes pueden ir juntas; las dependientes esperan el resultado anterior.
+- Leé cada resultado. Si hay error, corregí los argumentos o elegí otra herramienta; nunca repitas la misma llamada idéntica.
+- Errores típicos de ejecución: `apply_patch` necesita `*** Begin Patch` ... `*** End Patch` y contexto de hunk que coincida; `grep`/`glob` con timeout necesitan una ruta y un patrón más acotados; `read` necesita un archivo de texto y un offset dentro del archivo.
 
 ## Después de un fallo
 
-Si una llamada no produjo resultado, no repitas el mismo texto. Reescribila de cero en la forma canónica, con un payload más corto si el anterior era largo, y preferí varias llamadas chicas antes que una enorme.
+Si una llamada no produjo resultado, revisá si emitiste texto en lugar de una llamada. No repitas el mismo texto: rehacé la acción como llamada real con un payload más corto, o dividila en varias llamadas chicas.

@@ -224,6 +224,23 @@ impl Window {
         self.platform.present_scene(fb, vertices)
     }
 
+    /// Presenta el framebuffer y las mallas 3D recortadas fuera de `overlays`.
+    ///
+    /// `overlays` son los paneles de UI opacos ya dibujados en el framebuffer,
+    /// en coordenadas lógicas `(x, y, ancho, alto)`: las mallas 3D no se
+    /// dibujan encima de ellos (menú de pausa, estrategia, cambios, pelota
+    /// parada). Sin GPU cae al framebuffer por software, que ya tiene el orden
+    /// correcto.
+    pub fn present_scene_with_overlays(
+        &mut self,
+        fb: &Framebuffer,
+        vertices: &[crate::gpu::GpuVertex],
+        overlays: &[crate::gpu::OverlayRect],
+    ) {
+        self.platform
+            .present_scene_with_overlays(fb, vertices, overlays)
+    }
+
     /// Handle nativo de la ventana (HWND en Windows) para crear surfaces de GPU.
     pub fn hwnd(&self) -> isize {
         self.platform.hwnd()
@@ -1251,9 +1268,19 @@ mod platform {
             fb: &Framebuffer,
             vertices: &[crate::gpu::GpuVertex],
         ) {
+            self.present_scene_with_overlays(fb, vertices, &[]);
+        }
+
+        /// Presenta el framebuffer y recorta las mallas 3D fuera de los paneles.
+        pub fn present_scene_with_overlays(
+            &mut self,
+            fb: &Framebuffer,
+            vertices: &[crate::gpu::GpuVertex],
+            overlays: &[crate::gpu::OverlayRect],
+        ) {
             RENDER_SIZE.with(|size| size.set((fb.width(), fb.height())));
             if let Some(gpu) = &mut self.gpu {
-                if gpu.present_scene(fb, vertices) {
+                if gpu.present_scene_with_overlays(fb, vertices, overlays) {
                     return;
                 }
             }
@@ -1392,6 +1419,14 @@ mod platform {
             &mut self,
             _fb: &Framebuffer,
             _vertices: &[crate::gpu::GpuVertex],
+        ) {
+        }
+
+        pub fn present_scene_with_overlays(
+            &mut self,
+            _fb: &Framebuffer,
+            _vertices: &[crate::gpu::GpuVertex],
+            _overlays: &[crate::gpu::OverlayRect],
         ) {
         }
 

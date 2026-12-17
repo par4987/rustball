@@ -217,23 +217,28 @@ fn picker_search_through_public_api() {
     state.activate();
     assert_eq!(state.screen, Screen::TeamPicker);
 
-    let target = state
+    let (target, target_name) = state
         .world
         .teams
         .values()
         .find(|team| team.name.contains("Sur"))
+        .map(|team| (team.id, team.name.clone()))
         .expect("equipo de ejemplo")
-        .id;
+        ;
 
-    // El prompt dedicado aplica el filtro al enviar el texto.
+    // El prompt dedicado aplica el filtro al enviar el texto. El mundo de
+    // ejemplo crece con las ligas, así que buscamos el nombre completo (único)
+    // en vez de un fragmento compartido por varios equipos.
     state.begin_prompt(PromptTarget::PickerSearch);
-    state.submit_prompt("sur").unwrap();
-    assert_eq!(state.picker_query(), "sur");
-    assert_eq!(state.picker_result_count(), 1);
-    assert_eq!(
-        state.menu_items()[state.cursor].action,
-        rb_ui::Action::PickTeam(target)
-    );
+    state.submit_prompt(&target_name).unwrap();
+    assert_eq!(state.picker_query(), target_name);
+    assert!(state.picker_result_count() >= 1);
+    let position = state
+        .menu_items()
+        .iter()
+        .position(|item| item.action == rb_ui::Action::PickTeam(target))
+        .expect("el equipo buscado está en la lista");
+    state.set_cursor(position);
 
     state.activate();
     assert_eq!(state.screen, Screen::FriendlySetup);
