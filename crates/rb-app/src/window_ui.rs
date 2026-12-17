@@ -20,8 +20,8 @@ use rb_render::model3d::{corner_flag_mesh, goal_frame_mesh, goal_net_mesh, PLAYE
 use rb_render::{
     apply_edge_aa, apply_edge_aa_in, apply_post, draw_background, draw_ball_trail, draw_footer,
     draw_header, draw_hud, draw_hud_modern, draw_lines, draw_match_view, draw_match_view_at,
-    draw_match_view_at_with_referee, draw_match_view_full_without_referee, draw_menu, draw_message,
-    draw_overlay, draw_panel, draw_prompt, draw_weather, text, BallTrailStyle, Camera,
+    draw_match_view_full_without_referee, draw_menu, draw_message, draw_overlay, draw_panel,
+    draw_prompt, draw_weather, text, BallTrailStyle, Camera,
     CelebrationStyle, Color, Framebuffer, GamepadButtons, HudState, InputEvent, Key, MouseButton,
     PlayerSprite, PostStyle, RefereeLook, StadiumStyle, Theme, WeatherStyle, Window,
 };
@@ -1516,6 +1516,38 @@ pub fn snapshot(world: World, dir: &str) -> io::Result<()> {
             write_bmp(&match_fb, &format!("{dir}/{name}.bmp"))?;
         }
 
+        // Banco de suplentes: la estructura de banda no puede tapar la cancha
+        // en ninguna cámara. Se repite el cuadro con el foco sobre el banco y
+        // la altura de cámara al mínimo (el peor caso: ojo casi a ras de la
+        // estructura).
+        for mode in CameraMode::ALL {
+            let mut animator = PoseAnimator::new();
+            warm_up_animator(&mut animator, &engine, 45);
+            render_match(
+                &mut match_fb,
+                &engine,
+                &engine.teams[0].name,
+                &engine.teams[1].name,
+                home_color,
+                away_color,
+                home_gk,
+                away_gk,
+                mode,
+                6.0,
+                Vec2::new(39.5, PITCH_WIDTH * 0.5),
+                ControlProfile::default(),
+                &rb_ui::MultiplayerSetup::default(),
+                elapsed as f32 * 0.6,
+                &[],
+                &mut animator,
+                1.0 / 60.0,
+                0.0,
+                0.0,
+                None,
+            );
+            write_bmp(&match_fb, &format!("{dir}/bench_camera_{}.bmp", mode.slug()))?;
+        }
+
         // Primer plano del árbitro: mismo cuadro del partido con la cámara
         // centrada en él, para revisar de cerca la figura, el kit y la postura.
         let mut referee_animator = PoseAnimator::new();
@@ -2201,6 +2233,23 @@ pub fn snapshot(world: World, dir: &str) -> io::Result<()> {
             None,
         );
         write_bmp(&match_fb, &format!("{dir}/replay.bmp"))?;
+        // Repetición encuadrada en el árbitro: evidencia de que se dibuja con
+        // la malla 3D del partido y en su posición real de la simulación.
+        render_replay_framed(
+            &mut match_fb,
+            &replay,
+            &replay_engine.teams[0].name,
+            &replay_engine.teams[1].name,
+            home_color,
+            away_color,
+            home_gk,
+            away_gk,
+            &replay_engine,
+            8.0,
+            None,
+            Some((replay_engine.referee_position().0, 5.0)),
+        );
+        write_bmp(&match_fb, &format!("{dir}/replay_referee.bmp"))?;
         // Repetición de tarjetas: el mismo sistema con el motivo y el jugador
         // sancionado en el cartel (amarilla y roja).
         let carded = replay_engine.teams[1]
@@ -9780,8 +9829,15 @@ fn handle_set_piece_inputs(
                     Some(SetPieceHit::Power(fraction)) => {
                         controls.manual_power[slot] = Some(fraction);
                     }
-                    Some(SetPieceHit::Action(SetPieceAction::Shoot)) => shoot_now = true,
-                    Some(SetPieceHit::Action(SetPieceAction::Pass)) => pass_now = true,
+                    Some(SetPieceHit::Action(action)) => {
+                        // Un botón deshabilitado se ve, pero no responde.
+                        if view.action_enabled(action) {
+                            match action {
+                                SetPieceAction::Shoot => shoot_now = true,
+                                SetPieceAction::Pass => pass_now = true,
+                            }
+                        }
+                    }
                     Some(SetPieceHit::Target(index)) => controls.target[slot] = Some(index),
                     None => {}
                 }
@@ -11414,6 +11470,16 @@ struct ReplayFrame {
     ball_height: f32,
     ball_rotation: f32,
     players: Vec<ReplayPlayer>,
+    /// Árbitro del cuadro: la repetición lo dibuja con la misma malla 3D que el
+    /// partido en vivo, en su posición y orientación reales.
+    referee: ReplayReferee,
+}
+
+/// Árbitro guardado en un cuadro de repetición.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct ReplayReferee {
+    pos: Vec2,
+    facing: Vec2,
 }
 
 /// Jugador guardado en un frame de repetición: todo lo que hace falta para
@@ -11769,11 +11835,16 @@ fn capture_frame(engine: &MatchEngine) -> ReplayFrame {
             }
         }
     }
+    let (referee_pos, referee_facing) = engine.referee_position();
     ReplayFrame {
         ball: engine.ball.pos,
         ball_height: engine.ball.height,
         ball_rotation: engine.ball.rotation,
         players,
+        referee: ReplayReferee {
+            pos: referee_pos,
+            facing: referee_facing.normalized_or(Vec2::X),
+        },
     }
 }
 
@@ -11815,6 +11886,101 @@ fn replay_spread(players: &[ReplayPlayer], focus: Vec2) -> f32 {
     distances[index].clamp(4.0, 30.0)
 }
 
+/// Figura 3D del árbitro para un cuadro de repetición.
+///
+/// Usa la misma malla y el mismo rig que el partido en vivo: la posición y la
+/// orientación salen de la simulación guardada, y la marcha se mide con el
+/// desplazamiento entre cuadros (la repetición no corre un animador con
+/// estado, así que el trote se reconstruye de forma determinista).
+fn replay_referee_figure(
+    frame: &ReplayFrame,
+    next: Option<&ReplayFrame>,
+    mix: f32,
+    ball: Vec2,
+    shirt: Color,
+    phase: f32,
+) -> Figure3D {
+    let following = next.map(|next| next.referee);
+    let position = following
+        .map(|referee| frame.referee.pos.lerp(referee.pos, mix))
+        .unwrap_or(frame.referee.pos);
+    let facing = following
+        .map(|referee| {
+            frame
+                .referee
+                .facing
+                .lerp(referee.facing, mix)
+                .normalized_or(frame.referee.facing)
+        })
+        .unwrap_or(frame.referee.facing);
+    // Los cuadros se capturan a 60 por segundo: la distancia entre dos cuadros
+    // consecutivos es la velocidad en m/s.
+    let delta = following
+        .map(|referee| referee.pos - frame.referee.pos)
+        .unwrap_or(Vec2::ZERO);
+    let speed = if delta.is_finite() {
+        (delta.length() * 60.0).clamp(0.0, 8.0)
+    } else {
+        0.0
+    };
+    let pose = if speed < 0.6 {
+        rb_sim::PlayerPose::Idle
+    } else if speed < 3.2 {
+        rb_sim::PlayerPose::Jog
+    } else if speed < 6.2 {
+        rb_sim::PlayerPose::Run
+    } else {
+        rb_sim::PlayerPose::Sprint
+    };
+    let move_world = delta.normalized_or(facing);
+    let to_ball = ball - position;
+    let context = PoseContext {
+        speed,
+        max_speed: 7.2,
+        lateral: facing.cross(move_world).clamp(-1.0, 1.0),
+        move_dir: Vec2::new(facing.dot(move_world), facing.perp().dot(move_world)),
+        ball: Vec2::new(facing.dot(to_ball), facing.perp().dot(to_ball)),
+        ..PoseContext::default()
+    };
+    let rig = crate::player_rig::rig_from_context(pose, &context, phase, 0.0);
+    Figure3D::new(
+        position,
+        facing,
+        shirt,
+        crate::player_model::REFEREE_SKIN,
+        crate::player_model::referee_build(),
+        rig,
+    )
+}
+
+/// Figura 3D del árbitro trotando para festejos y tandas: la misma malla y el
+/// mismo rig que el partido, sin animador con estado.
+fn running_referee_figure(
+    position: Vec2,
+    facing: Vec2,
+    ball: Vec2,
+    shirt: Color,
+    phase: f32,
+) -> Figure3D {
+    let facing = facing.normalized_or(Vec2::X);
+    let to_ball = ball - position;
+    let context = PoseContext {
+        speed: 2.2,
+        max_speed: 7.2,
+        ball: Vec2::new(facing.dot(to_ball), facing.perp().dot(to_ball)),
+        ..PoseContext::default()
+    };
+    let rig = crate::player_rig::rig_from_context(rb_sim::PlayerPose::Jog, &context, phase, 0.0);
+    Figure3D::new(
+        position,
+        facing,
+        shirt,
+        crate::player_model::REFEREE_SKIN,
+        crate::player_model::referee_build(),
+        rig,
+    )
+}
+
 #[allow(clippy::too_many_arguments)]
 fn render_replay(
     fb: &mut Framebuffer,
@@ -11828,6 +11994,40 @@ fn render_replay(
     engine: &MatchEngine,
     time: f32,
     mut gpu_meshes: Option<&mut Vec<rb_render::gpu::GpuVertex>>,
+) {
+    render_replay_framed(
+        fb,
+        state,
+        home_name,
+        away_name,
+        home_color,
+        away_color,
+        home_gk,
+        away_gk,
+        engine,
+        time,
+        gpu_meshes.as_deref_mut(),
+        None,
+    );
+}
+
+/// Igual que [`render_replay`], pero con foco y radio de jugada opcionales:
+/// sirve para las capturas de QA que necesitan encuadrar algo puntual (el
+/// árbitro) dentro de la repetición.
+#[allow(clippy::too_many_arguments)]
+fn render_replay_framed(
+    fb: &mut Framebuffer,
+    state: &ReplayState,
+    home_name: &str,
+    away_name: &str,
+    home_color: Color,
+    away_color: Color,
+    home_gk: Color,
+    away_gk: Color,
+    engine: &MatchEngine,
+    time: f32,
+    mut gpu_meshes: Option<&mut Vec<rb_render::gpu::GpuVertex>>,
+    focus_override: Option<(Vec2, f32)>,
 ) {
     let Some(frame) = state.frames.get(state.index) else {
         return;
@@ -11876,21 +12076,17 @@ fn render_replay(
     // afuera cuando la jugada se dispersa.
     // El goleador pesa un poco en el encuadre, pero manda el grupo.
     let group = replay_focus(&frame.players, ball);
-    let focus = match scorer_pos {
-        Some(scorer) => group.lerp(scorer, 0.20),
-        None => group,
-    };
-    let spread = replay_spread(&frame.players, focus);
+    let focus = focus_override
+        .map(|(point, _)| point)
+        .unwrap_or_else(|| match scorer_pos {
+            Some(scorer) => group.lerp(scorer, 0.20),
+            None => group,
+        });
+    let spread = focus_override
+        .map(|(_, spread)| spread)
+        .unwrap_or_else(|| replay_spread(&frame.players, focus));
     let camera = rb_render::replay_camera_framed(focus, None, progress, spread);
-    // La figura 2D de respaldo del árbitro viste el color del motor: es la
-    // misma camiseta que la malla 3D del partido.
-    draw_match_view_at_with_referee(
-        fb,
-        &camera,
-        &StadiumStyle::default(),
-        time,
-        Some(referee_look(engine)),
-    );
+    draw_match_view_at(fb, &camera, &StadiumStyle::default(), time);
 
     // La repetición usa el mismo modelo 3D que el partido: nada de figuras 2D
     // deformes. La fase del ciclo sale del cuadro reproducido y del dorsal.
@@ -11980,10 +12176,22 @@ fn render_replay(
             PlayerSprite::new(position, player.number, color).with_facing(facing)
         })
         .collect();
+    // Árbitro: misma malla y rig 3D que el partido en vivo (no la figura 2D).
+    figures.push(replay_referee_figure(
+        frame,
+        next,
+        mix,
+        ball,
+        referee_shirt_color(engine),
+        state.index as f32 * 0.26,
+    ));
     let scene_bounds = {
         let mut scene = Scene3D::new(fb, camera, gpu_meshes.as_deref_mut())
             .with_lighting(rb_render::Lighting::for_weather(engine.weather()));
         scene.figures(&figures);
+        // Arcos, red y banderines con el mismo modelo que el partido: las
+        // escalas de la repetición coinciden con la escena en vivo.
+        add_static_pitch_meshes(&mut scene);
         scene.ball_rotated(ball, ball_height, ball_rotation);
         scene.screen_bounds()
     };
@@ -12053,13 +12261,8 @@ fn render_celebration(
     let close = rb_render::celebration_camera(celebration.scorer_pos, elapsed);
     let blend = rb_render::smoothstep(elapsed / 0.5);
     let camera = base.lerp(&close, blend);
-    draw_match_view_at_with_referee(
-        fb,
-        &camera,
-        &StadiumStyle::default(),
-        time,
-        Some(referee_look(engine)),
-    );
+    // El árbitro va en 3D como en el partido, no como figura 2D.
+    draw_match_view_at(fb, &camera, &StadiumStyle::default(), time);
 
     // Misma malla 3D que el partido: el festejo no cambia de modelo. El equipo
     // que festeja usa el rig de festejo (brazos arriba o carrera en círculo) y
@@ -12152,10 +12355,21 @@ fn render_celebration(
             index += 1;
         }
     }
+    // Árbitro con la misma malla 3D que el partido, trotando cerca de la jugada.
+    let (referee_pos, referee_facing) = engine.referee_position();
+    figures.push(running_referee_figure(
+        referee_pos,
+        referee_facing,
+        engine.ball.pos,
+        referee_shirt_color(engine),
+        elapsed * 6.0,
+    ));
     let scene_bounds = {
         let mut scene = Scene3D::new(fb, camera, gpu_meshes.as_deref_mut())
             .with_lighting(rb_render::Lighting::for_weather(engine.weather()));
         scene.figures(&figures);
+        // Arcos y banderines con el mismo modelo y escala que el partido.
+        add_static_pitch_meshes(&mut scene);
         scene.ball(engine.ball.pos, engine.ball.height);
         scene.screen_bounds()
     };
@@ -12813,13 +13027,8 @@ fn render_shootout(
         rb_render::Vec3::new(103.0, 34.0, 1.5),
         42f32.to_radians(),
     );
-    draw_match_view_at_with_referee(
-        fb,
-        &camera,
-        &StadiumStyle::default(),
-        0.0,
-        Some(referee_look(engine)),
-    );
+    // El árbitro se dibuja en 3D con la malla del partido, no como figura 2D.
+    draw_match_view_at(fb, &camera, &StadiumStyle::default(), 0.0);
 
     let shooting_team = info.team_turn;
     let shooter_kit = if shooting_team == 0 {
@@ -12901,9 +13110,20 @@ fn render_shootout(
             rig,
         ));
     }
+    // Árbitro de la tanda con la misma malla 3D que el partido.
+    let (referee_pos, referee_facing) = engine.referee_position();
+    figures.push(running_referee_figure(
+        referee_pos,
+        referee_facing,
+        engine.ball.pos,
+        referee_shirt_color(engine),
+        info.round as f32 * 1.7,
+    ));
     let scene_bounds = {
         let mut scene = Scene3D::new(fb, camera, gpu_meshes.as_deref_mut());
         scene.figures(&figures);
+        // Arcos y banderines con el mismo modelo y escala que el partido.
+        add_static_pitch_meshes(&mut scene);
         // Balón quieto en el punto del penal, con la misma esfera 3D.
         scene.ball(Vec2::new(94.6, 34.0), 0.0);
         scene.screen_bounds()
@@ -13102,6 +13322,10 @@ fn referee_shirt_color(engine: &MatchEngine) -> Color {
 
 /// Árbitro 2D de respaldo: en la posición y orientación de la simulación y con
 /// la camiseta que resolvió el motor (la misma que viste la malla 3D).
+///
+/// El partido, la repetición, el festejo y la tanda dibujan al árbitro en 3D;
+/// esto queda para las escenas 2D de presentación y las pruebas del respaldo.
+#[allow(dead_code)]
 fn referee_look(engine: &MatchEngine) -> RefereeLook {
     let (position, facing) = engine.referee_position();
     RefereeLook::new(
@@ -13195,6 +13419,33 @@ fn draw_referee_card(
     );
 }
 
+/// Arcos (marco y red) y banderines de córner en 3D.
+///
+/// Es el mismo modelo y la misma escala en el partido, el festejo y la
+/// repetición: así los elementos no humanos de la escena coinciden entre sí.
+fn add_static_pitch_meshes(scene: &mut Scene3D<'_>) {
+    let goal_frame = goal_frame_mesh();
+    let goal_net = goal_net_mesh();
+    let goal_y = PITCH_WIDTH / 2.0;
+    let yaw = std::f32::consts::FRAC_PI_2;
+    for gx in [0.0, PITCH_LENGTH] {
+        let transform =
+            rb_render::Transform3::new(rb_render::Vec3::new(gx, goal_y, 0.0), yaw, 1.0);
+        scene.mesh_untracked(&goal_frame, &transform);
+        scene.mesh_untracked(&goal_net, &transform);
+    }
+    let corner_flag = corner_flag_mesh();
+    for (cx, cy) in [
+        (0.0, 0.0),
+        (PITCH_LENGTH, 0.0),
+        (0.0, PITCH_WIDTH),
+        (PITCH_LENGTH, PITCH_WIDTH),
+    ] {
+        let transform = rb_render::Transform3::at(rb_render::Vec3::new(cx, cy, 0.0));
+        scene.mesh_untracked(&corner_flag, &transform);
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn render_match(
     fb: &mut Framebuffer,
@@ -13228,12 +13479,33 @@ fn render_match(
         -1
     };
     fb.clear(Color::rgb(18, 70, 34));
+    // Vista de la pelota parada: la comparten la cámara, la mira sobre la
+    // cancha y el panel, así el encuadre y los destinos coinciden.
+    let set_piece_view = SetPieceView::from_engine(
+        engine,
+        engine.human_team(),
+        set_piece_charge,
+        SetPieceDevices::from_setup(controls),
+    );
+    let set_piece_camera = |kind: rb_render::SetPieceKind| {
+        let attacking_dir = set_piece_view
+            .as_ref()
+            .map(|view| view.attacking_dir)
+            .unwrap_or(attack_direction as f32);
+        let goal = crate::setpiece_ui::attacking_goal(attacking_dir);
+        let targets: Vec<Vec2> = set_piece_view
+            .as_ref()
+            .map(|view| view.targets.iter().map(|target| target.world).collect())
+            .unwrap_or_default();
+        // La cámara encuadra balón, arco y destinos de la jugada.
+        Camera::set_piece_action(engine.ball.pos, kind, goal, &targets)
+    };
     // En pelota parada, encuadre dedicado (se mezcla con la cámara normal).
     let camera = match engine.set_piece_kind() {
         Some(kind) => {
             let base =
                 camera_shot.camera_with_attack(view_focus, camera_height, attack_direction);
-            let close = Camera::set_piece(engine.ball.pos, set_piece_kind(kind));
+            let close = set_piece_camera(set_piece_kind(kind));
             base.lerp(&close, 0.85)
         }
         // El penal rematado conserva el encuadre cercano mientras la pelota
@@ -13241,7 +13513,7 @@ fn render_match(
         None if engine.penalty_in_play() => {
             let base =
                 camera_shot.camera_with_attack(view_focus, camera_height, attack_direction);
-            let close = Camera::set_piece(engine.ball.pos, rb_render::SetPieceKind::Penalty);
+            let close = set_piece_camera(rb_render::SetPieceKind::Penalty);
             base.lerp(&close, 0.85)
         }
         None => camera_shot.camera_with_attack(view_focus, camera_height, attack_direction),
@@ -13346,26 +13618,7 @@ fn render_match(
             .with_lighting(rb_render::Lighting::for_weather(engine.weather()));
         scene.figures(&figures);
         // Arcos, red y banderines en 3D sobre las líneas de fondo y esquinas.
-        let goal_frame = goal_frame_mesh();
-        let goal_net = goal_net_mesh();
-        let goal_y = PITCH_WIDTH / 2.0;
-        let yaw = std::f32::consts::FRAC_PI_2;
-        for gx in [0.0, PITCH_LENGTH] {
-            let transform =
-                rb_render::Transform3::new(rb_render::Vec3::new(gx, goal_y, 0.0), yaw, 1.0);
-            scene.mesh_untracked(&goal_frame, &transform);
-            scene.mesh_untracked(&goal_net, &transform);
-        }
-        let corner_flag = corner_flag_mesh();
-        for (cx, cy) in [
-            (0.0, 0.0),
-            (PITCH_LENGTH, 0.0),
-            (0.0, PITCH_WIDTH),
-            (PITCH_LENGTH, PITCH_WIDTH),
-        ] {
-            let transform = rb_render::Transform3::at(rb_render::Vec3::new(cx, cy, 0.0));
-            scene.mesh_untracked(&corner_flag, &transform);
-        }
+        add_static_pitch_meshes(&mut scene);
         scene.ball_rotated(engine.ball.pos, engine.ball.height, engine.ball.rotation);
         scene.screen_bounds()
     };
@@ -13424,17 +13677,12 @@ fn render_match(
     // Mira de la pelota parada sobre la cancha: flecha en la dirección actual,
     // retícula en el objetivo y destinos numerados (al arquero humano no se le
     // muestra la dirección del pateador: sería regalar el remate).
-    if let Some(view) = SetPieceView::from_engine(
-        engine,
-        engine.human_team(),
-        0.0,
-        SetPieceDevices::from_setup(controls),
-    ) {
+    if let Some(view) = &set_piece_view {
         setpiece_ui::draw_pitch_overlay(
             fb,
             &camera,
             (fb.width() as u32, fb.height() as u32),
-            &view,
+            view,
         );
     }
 
@@ -18491,6 +18739,78 @@ mod tests {
     }
 
     #[test]
+    fn replay_captures_the_referee_from_the_simulation() {
+        let mut engine = engine_for_pause();
+        engine.set_time_scale(20.0);
+        for _ in 0..120 {
+            engine.step(1.0 / 60.0);
+        }
+        let (position, facing) = engine.referee_position();
+        let frame = capture_frame(&engine);
+        assert_eq!(frame.referee.pos, position);
+        assert_eq!(frame.referee.facing, facing.normalized_or(Vec2::X));
+
+        let shirt = Color::rgb(240, 210, 52);
+        let figure = replay_referee_figure(&frame, None, 0.0, engine.ball.pos, shirt, 0.5);
+        // Misma malla y mismo kit de árbitro que en el partido, en su posición.
+        assert_eq!(figure.position, position);
+        assert_eq!(figure.kit, shirt);
+        assert_eq!(figure.build, crate::player_model::referee_build());
+        // El rig es un esqueleto animado: si el árbitro se desplaza entre
+        // cuadros, la zancada cambia (no es una figura fija).
+        let mut moving = frame.clone();
+        moving.referee.pos = frame.referee.pos + Vec2::new(0.5, 0.0);
+        let running = replay_referee_figure(&frame, Some(&moving), 0.5, engine.ball.pos, shirt, 0.5);
+        assert_ne!(figure.rig.feet, running.rig.feet);
+    }
+
+    #[test]
+    fn replay_referee_figure_renders_as_a_3d_mesh() {
+        let mut engine = engine_for_pause();
+        engine.set_time_scale(20.0);
+        for _ in 0..90 {
+            engine.step(1.0 / 60.0);
+        }
+        let frame = capture_frame(&engine);
+        let referee = frame.referee.pos;
+        // Cámara de cerca puesta sobre el árbitro.
+        let camera = Camera::new(
+            rb_render::Vec3::new(referee.x, referee.y - 9.0, 4.0),
+            rb_render::Vec3::new(referee.x, referee.y, 1.0),
+            34f32.to_radians(),
+        );
+        let render = |shirt: Color| {
+            let mut fb = Framebuffer::new(320, 180);
+            fb.clear(Color::BLACK);
+            let mut scene = Scene3D::new(&mut fb, camera, None);
+            let figure =
+                replay_referee_figure(&frame, None, 0.0, engine.ball.pos, shirt, 0.7);
+            scene.figures(&[figure]);
+            drop(scene);
+            fb.pixels().to_vec()
+        };
+        let red = render(Color::rgb(220, 30, 30));
+        let blue = render(Color::rgb(30, 60, 220));
+        let changed = red
+            .iter()
+            .zip(blue.iter())
+            .filter(|(a, b)| a != b)
+            .count();
+        assert!(
+            changed > 100,
+            "el árbitro de la repetición no se dibuja como malla 3D: {changed} píxeles"
+        );
+        // Y la escena estática (arcos, red y banderines) también se dibuja.
+        let mut fb = Framebuffer::new(320, 180);
+        fb.clear(Color::BLACK);
+        let camera = Camera::broadcast(Vec2::new(PITCH_LENGTH * 0.5, PITCH_WIDTH * 0.5));
+        let mut scene = Scene3D::new(&mut fb, camera, None);
+        add_static_pitch_meshes(&mut scene);
+        drop(scene);
+        assert!(fb.pixels().iter().any(|pixel| *pixel != 0));
+    }
+
+    #[test]
     fn card_events_plan_a_single_replay_with_reason() {
         let engine = engine_for_pause();
         let team = engine.teams[0].team_id;
@@ -19961,6 +20281,72 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// Punto dentro de polígono por ray casting, para medir la silueta de la
+    /// cancha contra lo que pinta el banco.
+    fn screen_point_in_polygon(point: (f32, f32), poly: &[(f32, f32)]) -> bool {
+        let (x, y) = point;
+        let mut inside = false;
+        let mut j = poly.len().wrapping_sub(1);
+        for i in 0..poly.len() {
+            let (xi, yi) = poly[i];
+            let (xj, yj) = poly[j];
+            if ((yi > y) != (yj > y)) && (x < (xj - xi) * (y - yi) / (yj - yi) + xi) {
+                inside = !inside;
+            }
+            j = i;
+        }
+        inside
+    }
+
+    #[test]
+    fn bench_never_covers_the_pitch_in_any_camera() {
+        // Fondo centinela: todo píxel que no sea el centinela lo pintó el banco.
+        const SENTINEL: Color = Color::rgb(255, 0, 255);
+        // Techo del banco: con cámaras bajas quedaría entre el ojo y la cancha.
+        let roof = [
+            rb_render::Vec3::new(35.0, -2.6, 2.4),
+            rb_render::Vec3::new(44.0, -2.6, 2.4),
+            rb_render::Vec3::new(44.0, -5.4, 2.4),
+            rb_render::Vec3::new(35.0, -5.4, 2.4),
+        ];
+        // Cuántas combinaciones tendrían el techo encima de la cancha si no
+        // se recortara: da sentido al test (no pasa por vacío).
+        let mut would_cover = 0usize;
+        // Foco sobre cada banco y en los extremos, con todas las cámaras y con
+        // la altura de cámara al mínimo y en el valor por defecto.
+        for mode in CameraMode::ALL {
+            for x in [36.0, 39.5, 43.0, 62.0, 65.5, 69.0] {
+                for camera_height in [6.0f32, 20.0] {
+                    let focus = Vec2::new(x, PITCH_WIDTH * 0.5);
+                    let camera = match_camera(mode, focus, camera_height);
+                    let pitch =
+                        rb_render::pitch_screen_polygon(&camera, VIEWPORT).unwrap_or_default();
+                    if rb_render::polygon_covers_pitch(&camera, VIEWPORT, &pitch, &roof) {
+                        would_cover += 1;
+                    }
+                    let mut fb = Framebuffer::new(VIEWPORT.0 as usize, VIEWPORT.1 as usize);
+                    fb.clear(SENTINEL);
+                    rb_render::pitch::draw_technical_area(&mut fb, &camera);
+                    for y in 0..VIEWPORT.1 as i32 {
+                        for px in 0..VIEWPORT.0 as i32 {
+                            if fb.get_pixel(px, y) == Some(SENTINEL) {
+                                continue;
+                            }
+                            assert!(
+                                !screen_point_in_polygon((px as f32, y as f32), &pitch),
+                                "{mode:?} (altura {camera_height}) dibuja el banco encima de la cancha en ({px},{y})"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        assert!(
+            would_cover > 0,
+            "ninguna cámara baja pondría el banco sobre la cancha: el test no ejercita el recorte"
+        );
     }
 
     #[test]
@@ -21640,7 +22026,7 @@ mod tests {
 
     #[test]
     fn overlay_rects_cover_pause_full_strategy_and_finished_summary() {
-        let mut fb = Framebuffer::new(1280, 720);
+        let fb = Framebuffer::new(1280, 720);
         let mut engine = engine_for_pause();
         let controls = rb_ui::MultiplayerSetup::default();
         let profile = ControlProfile::default();

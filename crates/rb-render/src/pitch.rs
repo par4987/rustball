@@ -60,6 +60,11 @@ impl Vec3 {
         }
     }
 
+    /// Si las tres componentes son números finitos.
+    pub fn is_finite(self) -> bool {
+        self.x.is_finite() && self.y.is_finite() && self.z.is_finite()
+    }
+
     fn lerp(self, other: Vec3, t: f32) -> Vec3 {
         self + (other - self) * t
     }
@@ -310,6 +315,14 @@ impl Camera {
         } else {
             0.0
         };
+        // Los extremos son exactos: una transición terminada es la cámara
+        // destino (sin el error de redondeo de sumar y restar).
+        if t <= 0.0 {
+            return *self;
+        }
+        if t >= 1.0 {
+            return *other;
+        }
         Camera {
             eye: self.eye.lerp(other.eye, t),
             target: self.target.lerp(other.target, t),
@@ -334,20 +347,216 @@ impl Camera {
 
     /// Cámara de presentación dedicada a una jugada a pelota parada.
     ///
-    /// Se ubica cerca del foco con un encuadre propio de cada jugada
-    /// (más cerrada y baja para córners y penales, más abierta para el
-    /// festejo de gol). El foco se acota a la cancha.
+    /// Se ubica cerca del foco con un encuadre propio de cada jugada y elige el
+    /// arco que se ataca según el lado de la cancha. El foco se acota a la
+    /// cancha.
     pub fn set_piece(focus: Vec2, kind: SetPieceKind) -> Camera {
         let focus = Vec2::new(
             focus.x.clamp(0.0, PITCH_LENGTH),
             focus.y.clamp(0.0, PITCH_WIDTH),
         );
-        let (eye_offset, target_offset, fov_deg) = kind.framing(focus);
-        Camera::new(
-            Vec3::new(focus.x + eye_offset.x, focus.y + eye_offset.y, eye_offset.z),
-            Vec3::new(focus.x + target_offset.x, focus.y + target_offset.y, 0.0),
-            fov_deg.to_radians(),
-        )
+        let goal = Vec2::new(
+            if focus.x < PITCH_LENGTH * 0.5 {
+                0.0
+            } else {
+                PITCH_LENGTH
+            },
+            PITCH_WIDTH * 0.5,
+        );
+        Camera::set_piece_action(focus, kind, goal, &[])
+    }
+
+    /// Cámara de pelota parada que garantiza ver lo que importa de la jugada.
+    ///
+    /// `focus` es el balón, `goal` el arco que se ataca y `targets` los destinos
+    /// de pase/centro que el panel muestra. El ojo se ubica según la jugada
+    /// (detrás del balón, afuera de la esquina, detrás del arco propio) y el
+    /// lente se abre lo justo para que balón, arco y destinos entren en cuadro
+    /// con margen: ni se pierde la pelota ni queda el arco cortado.
+    pub fn set_piece_action(
+        focus: Vec2,
+        kind: SetPieceKind,
+        goal: Vec2,
+        targets: &[Vec2],
+    ) -> Camera {
+        let focus = Vec2::new(
+            focus.x.clamp(0.0, PITCH_LENGTH),
+            focus.y.clamp(0.0, PITCH_WIDTH),
+        );
+        let goal = Vec2::new(
+            goal.x.clamp(0.0, PITCH_LENGTH),
+            goal.y.clamp(0.0, PITCH_WIDTH),
+        );
+        let toward_goal = (goal - focus).normalized_or(Vec2::new(
+            if focus.x < PITCH_LENGTH * 0.5 {
+                1.0
+            } else {
+                -1.0
+            },
+            0.0,
+        ));
+        let offset = kind.eye_offset(focus, toward_goal);
+        let eye = Vec3::new(focus.x + offset.x, focus.y + offset.y, offset.z);
+
+        // Punto de la cancha a `distance` del balón, hacia el arco.
+        let ahead = |distance: f32| {
+            let point = focus + toward_goal * distance;
+            Vec3::new(
+                point.x.clamp(0.0, PITCH_LENGTH),
+                point.y.clamp(0.0, PITCH_WIDTH),
+                0.0,
+            )
+        };
+        let mut must_see = vec![Vec3::new(focus.x, focus.y, 0.0)];
+        match kind {
+            // Jugadas de arco: entra la boca completa (postes y travesaño).
+            SetPieceKind::FreeKick | SetPieceKind::Corner | SetPieceKind::Penalty => {
+                must_see.extend(goal_mouth_points(goal));
+            }
+            // Lateral: si el arco está a tiro entra completo; si no, el campo
+            // hacia donde se saca.
+            SetPieceKind::ThrowIn => {
+                if focus.distance(goal) < 50.0 {
+                    must_see.extend(goal_mouth_points(goal));
+                } else {
+                    must_see.push(ahead(20.0));
+                }
+            }
+            // Saque de arco: el balón, el área propia y el campo que se busca.
+            SetPieceKind::GoalKick => {
+                must_see.push(ahead(40.0));
+                must_see.push(Vec3::new(
+                    (focus.x + ahead(18.0).x) * 0.5,
+                    (focus.y + PITCH_WIDTH * 0.5) * 0.5,
+                    0.0,
+                ));
+            }
+            // Saque inicial: el círculo central y las dos mitades cercanas.
+            SetPieceKind::Kickoff => {
+                must_see.push(Vec3::new(
+                    (focus.x - 18.0).clamp(0.0, PITCH_LENGTH),
+                    focus.y,
+                    0.0,
+                ));
+                must_see.push(Vec3::new(
+                    (focus.x + 18.0).clamp(0.0, PITCH_LENGTH),
+                    focus.y,
+                    0.0,
+                ));
+            }
+            // Festejo: el grupo alrededor del balón.
+            SetPieceKind::GoalCelebration => {
+                must_see.push(ahead(14.0));
+                must_see.push(Vec3::new(
+                    (focus.x - toward_goal.x * 14.0).clamp(0.0, PITCH_LENGTH),
+                    (focus.y - toward_goal.y * 14.0).clamp(0.0, PITCH_WIDTH),
+                    0.0,
+                ));
+            }
+        }
+        // Destinos del panel: si no entran, no sirven de nada.
+        for target in targets {
+            if !target.is_finite() {
+                continue;
+            }
+            must_see.push(Vec3::new(
+                target.x.clamp(0.0, PITCH_LENGTH),
+                target.y.clamp(0.0, PITCH_WIDTH),
+                0.0,
+            ));
+        }
+        // El panel de la pelota parada ocupa el pie de la pantalla: todo lo que
+        // se apunta tiene que entrar por encima de él.
+        Camera::fitting(eye, &must_see, 16.0 / 9.0, 0.72)
+    }
+
+    /// Cámara que mira al centro de `must_see` con el menor campo de visión que
+    /// deja todos los puntos en cuadro (aspecto `aspect`, 12% de margen).
+    ///
+    /// `bottom_safe` es la fracción de la altura que puede usarse: `1.0` usa la
+    /// pantalla entera y `0.72` deja libre el pie (panel de UI). Así lo que se
+    /// apunta no queda detrás del panel.
+    ///
+    /// Los puntos detrás del plano cercano se ignoran: lo que no puede verse
+    /// no agranda el plano. El FOV queda acotado (12°..70°) para que un destino
+    /// lejano no convierta la cámara en un gran angular inútil; si ni siquiera
+    /// con 70° entran todos, el ojo se aleja del objetivo hasta que entren.
+    pub fn fitting(eye: Vec3, must_see: &[Vec3], aspect: f32, bottom_safe: f32) -> Camera {
+        let aspect = if aspect.is_finite() && aspect > 0.2 {
+            aspect
+        } else {
+            16.0 / 9.0
+        };
+        let bottom_safe = if bottom_safe.is_finite() {
+            bottom_safe.clamp(0.3, 1.0)
+        } else {
+            1.0
+        };
+        let points: Vec<Vec3> = must_see
+            .iter()
+            .copied()
+            .filter(|point| point.is_finite())
+            .collect();
+        let mut sum = Vec3::default();
+        for point in &points {
+            sum = sum + *point;
+        }
+        let target = if points.is_empty() {
+            eye + Vec3::new(0.0, 1.0, 0.0)
+        } else {
+            sum * (1.0 / points.len() as f32)
+        };
+        let margin = 1.12;
+        let max_fov = 70f32.to_radians();
+        let max_tan = (max_fov * 0.5).tan();
+        // Márgenes de pantalla: 4% arriba y a los costados; el pie queda para
+        // `bottom_safe`.
+        let top = 0.04f32;
+        let side = 0.04f32;
+        let bottom = bottom_safe;
+        let mut eye = eye;
+        let mut camera = Camera::new(eye, target, 45f32.to_radians());
+        for _ in 0..6 {
+            let basis = camera.basis();
+            let mut tan_needed: f32 = 0.0;
+            for point in &points {
+                let cam = camera.camera_space(*point, basis);
+                if cam.z <= camera.near {
+                    continue;
+                }
+                // La cámara tiene que verlo: arriba del borde superior,
+                // encima del panel y dentro de los costados.
+                let tan = (cam.y / cam.z).abs();
+                let half = if cam.y >= 0.0 {
+                    2.0 * (0.5 - top)
+                } else {
+                    2.0 * (bottom - 0.5).max(0.05)
+                };
+                tan_needed = tan_needed.max(tan / half);
+                tan_needed = tan_needed
+                    .max((cam.x / cam.z).abs() / (2.0 * (0.5 - side) * aspect));
+            }
+            if tan_needed <= 1e-4 {
+                break;
+            }
+            let fov = (2.0 * (tan_needed * margin).atan()).clamp(12f32.to_radians(), max_fov);
+            camera.fov_y = fov;
+            let required = tan_needed * margin;
+            if required <= max_tan {
+                break;
+            }
+            // No entra ni con el gran angular máximo: se aleja el ojo del
+            // objetivo (manteniendo la dirección) lo justo para que entre.
+            let separation = (eye - target).length().max(0.5);
+            if separation >= 150.0 {
+                break;
+            }
+            let factor = (required / max_tan).clamp(1.05, 2.0);
+            eye = target + (eye - target).normalized_or(Vec3::new(0.0, 1.0, 0.0))
+                * (separation * factor).min(150.0);
+            camera = Camera::new(eye, target, fov);
+        }
+        camera
     }
 
     /// Transición de la cámara de transmisión a la de set piece: `t = 0` es
@@ -419,51 +628,56 @@ impl SetPieceKind {
         }
     }
 
-    /// Encuadre de la jugada: desplazamiento del ojo (metros), desplazamiento
-    /// del objetivo y campo de visión vertical en grados.
-    fn framing(self, focus: Vec2) -> (Vec3, Vec2, f32) {
-        // Hacia dónde ataca el jugador que patea, según el lado de la cancha.
-        let toward_goal = if focus.x < PITCH_LENGTH * 0.5 {
-            -1.0
-        } else {
-            1.0
-        };
+    /// Desplazamiento del ojo de cámara respecto del balón, en metros.
+    ///
+    /// Cada jugada elige su punto de vista: detrás del balón (alejándose del
+    /// arco que se ataca) en tiros libres, laterales, saques de arco y penales;
+    /// afuera de la esquina en córners. Así la cámara nunca queda del lado
+    /// equivocado de la jugada.
+    fn eye_offset(self, focus: Vec2, toward_goal: Vec2) -> Vec3 {
+        // Desde el balón hacia atrás de la jugada (el arco queda delante).
+        let back = toward_goal * -1.0;
+        // Perpendicular a la dirección de ataque, para el ángulo de transmisión.
+        let side = Vec2::new(-toward_goal.y, toward_goal.x);
         // Hacia adentro de la cancha desde una esquina.
         let inward = Vec2::new(
-            if focus.x < PITCH_LENGTH * 0.5 {
-                1.0
-            } else {
-                -1.0
-            },
-            if focus.y < PITCH_WIDTH * 0.5 {
-                1.0
-            } else {
-                -1.0
-            },
+            if focus.x < PITCH_LENGTH * 0.5 { 1.0 } else { -1.0 },
+            if focus.y < PITCH_WIDTH * 0.5 { 1.0 } else { -1.0 },
         );
-        let goal_y = PITCH_WIDTH * 0.5;
         match self {
-            SetPieceKind::Kickoff => (Vec3::new(0.0, -18.0, 11.0), Vec2::ZERO, 40.0),
-            SetPieceKind::ThrowIn => (Vec3::new(0.0, -9.0, 6.5), Vec2::ZERO, 32.0),
-            SetPieceKind::Corner => (Vec3::new(-inward.x * 6.0, -6.0, 5.5), inward * 6.0, 34.0),
-            SetPieceKind::GoalKick => (
-                Vec3::new(0.0, -14.0, 9.0),
-                Vec2::new(-toward_goal * 12.0, 0.0),
-                36.0,
+            // Alturas moderadas: un ojo muy alto sobre un balón cercano obliga
+            // a un gran angular para que entre todo y la jugada se achica.
+            SetPieceKind::Kickoff => Vec3::new(0.0, -18.0, 8.5),
+            SetPieceKind::ThrowIn => Vec3::new(back.x * 11.0, back.y * 11.0, 4.8),
+            // Afuera de la esquina, mirando hacia adentro: el balón queda
+            // delante y el arco atacado al fondo.
+            SetPieceKind::Corner => Vec3::new(
+                back.x * 10.0 + inward.x * 1.5,
+                back.y * 10.0 + inward.y * 1.5,
+                5.2,
             ),
-            SetPieceKind::FreeKick => (
-                Vec3::new(0.0, -11.0, 7.5),
-                Vec2::new(toward_goal * 8.0, 0.0),
-                33.0,
+            SetPieceKind::GoalKick => Vec3::new(back.x * 12.0, back.y * 12.0, 5.8),
+            SetPieceKind::FreeKick => Vec3::new(back.x * 13.0, back.y * 13.0, 6.0),
+            SetPieceKind::Penalty => Vec3::new(
+                back.x * 12.0 + side.x * 5.0,
+                back.y * 12.0 + side.y * 5.0,
+                4.8,
             ),
-            SetPieceKind::Penalty => (
-                Vec3::new(-toward_goal * 8.0, -6.0, 6.0),
-                Vec2::new(toward_goal * 10.0, goal_y - focus.y),
-                30.0,
-            ),
-            SetPieceKind::GoalCelebration => (Vec3::new(0.0, -20.0, 14.0), Vec2::ZERO, 46.0),
+            SetPieceKind::GoalCelebration => Vec3::new(0.0, -20.0, 14.0),
         }
     }
+}
+
+/// Postes y travesaño de un arco (cuatro esquinas de la boca), para encuadrar.
+fn goal_mouth_points(goal: Vec2) -> [Vec3; 4] {
+    const HALF_WIDTH: f32 = 3.66;
+    const HEIGHT: f32 = 2.44;
+    [
+        Vec3::new(goal.x, goal.y - HALF_WIDTH, 0.0),
+        Vec3::new(goal.x, goal.y + HALF_WIDTH, 0.0),
+        Vec3::new(goal.x, goal.y - HALF_WIDTH, HEIGHT),
+        Vec3::new(goal.x, goal.y + HALF_WIDTH, HEIGHT),
+    ]
 }
 
 fn viewport(fb: &Framebuffer) -> (u32, u32) {
@@ -663,6 +877,148 @@ pub fn fill_world_polygon3(fb: &mut Framebuffer, camera: &Camera, points: &[Vec3
         .map(|(x, y)| (x.round() as i32, y.round() as i32))
         .collect();
     fb.fill_polygon(&poly, color);
+}
+
+// ---------------------------------------------------------------------------
+// Oclusión: qué estructuras quedan entre la cámara y la cancha
+// ---------------------------------------------------------------------------
+
+/// Silueta del campo (rectángulo del césped) proyectada a pantalla.
+///
+/// Se recorta contra el plano cercano igual que cualquier geometría: con
+/// cámaras pegadas al césped el campo puede cruzar la cámara y el polígono
+/// devuelto es la parte visible (a veces enorme). Es la referencia contra la
+/// que se decide si una estructura de banda taparía la cancha.
+pub fn pitch_screen_polygon(camera: &Camera, viewport: (u32, u32)) -> Option<Vec<(f32, f32)>> {
+    let corners = [
+        Vec3::new(0.0, 0.0, 0.0),
+        Vec3::new(PITCH_LENGTH, 0.0, 0.0),
+        Vec3::new(PITCH_LENGTH, PITCH_WIDTH, 0.0),
+        Vec3::new(0.0, PITCH_WIDTH, 0.0),
+    ];
+    camera.project_polygon(&corners, viewport)
+}
+
+/// Rango de una proyección sobre un eje (para el test de ejes separadores).
+fn projected_range(poly: &[(f32, f32)], axis: (f32, f32)) -> (f32, f32) {
+    let mut min = f32::INFINITY;
+    let mut max = f32::NEG_INFINITY;
+    for (x, y) in poly {
+        let value = x * axis.0 + y * axis.1;
+        min = min.min(value);
+        max = max.max(value);
+    }
+    (min, max)
+}
+
+/// Si dos polígonos convexos en pantalla comparten algún píxel.
+///
+/// Ejes separadores: alcanza con encontrar un eje (la normal de cada arista de
+/// ambos polígonos) en el que las proyecciones no se toquen. Los polígonos de
+/// [`Camera::project_polygon`] son convexos (un cuadrilátero recortado contra un
+/// plano sigue siéndolo), así que el test es exacto y barato.
+fn convex_polygons_overlap(a: &[(f32, f32)], b: &[(f32, f32)]) -> bool {
+    if a.len() < 3 || b.len() < 3 {
+        return false;
+    }
+    for poly in [a, b] {
+        for i in 0..poly.len() {
+            let (x0, y0) = poly[i];
+            let (x1, y1) = poly[(i + 1) % poly.len()];
+            let axis = (-(y1 - y0), x1 - x0);
+            if axis.0 == 0.0 && axis.1 == 0.0 {
+                continue;
+            }
+            let (a_min, a_max) = projected_range(a, axis);
+            let (b_min, b_max) = projected_range(b, axis);
+            if a_max < b_min || b_max < a_min {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+/// Punto dentro de un polígono (ray casting: vale para cualquier orientación).
+fn point_in_polygon(point: (f32, f32), poly: &[(f32, f32)]) -> bool {
+    if poly.len() < 3 {
+        return false;
+    }
+    let (x, y) = point;
+    let mut inside = false;
+    let mut j = poly.len() - 1;
+    for i in 0..poly.len() {
+        let (xi, yi) = poly[i];
+        let (xj, yj) = poly[j];
+        if ((yi > y) != (yj > y)) && (x < (xj - xi) * (y - yi) / (yj - yi) + xi) {
+            inside = !inside;
+        }
+        j = i;
+    }
+    inside
+}
+
+/// Si dos segmentos se cruzan en un punto interior.
+fn segments_intersect(a: (f32, f32), b: (f32, f32), c: (f32, f32), d: (f32, f32)) -> bool {
+    let cross = |p: (f32, f32), q: (f32, f32), r: (f32, f32)| {
+        (q.0 - p.0) * (r.1 - p.1) - (q.1 - p.1) * (r.0 - p.0)
+    };
+    let d1 = cross(c, d, a);
+    let d2 = cross(c, d, b);
+    let d3 = cross(a, b, c);
+    let d4 = cross(a, b, d);
+    ((d1 > 0.0 && d2 < 0.0) || (d1 < 0.0 && d2 > 0.0))
+        && ((d3 > 0.0 && d4 < 0.0) || (d3 < 0.0 && d4 > 0.0))
+}
+
+/// Si un segmento en pantalla se cruza con la silueta de la cancha.
+fn segment_overlaps_polygon(a: (f32, f32), b: (f32, f32), poly: &[(f32, f32)]) -> bool {
+    if poly.len() < 3 {
+        return false;
+    }
+    if point_in_polygon(a, poly) || point_in_polygon(b, poly) {
+        return true;
+    }
+    for i in 0..poly.len() {
+        let c = poly[i];
+        let d = poly[(i + 1) % poly.len()];
+        if segments_intersect(a, b, c, d) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Si dibujar el polígono 3D encima de la cancha la taparía.
+///
+/// Se proyectan el polígono y el campo; si sus siluetas se cruzan, el objeto
+/// queda entre la cámara y el césped (o directamente encima) y no debe
+/// dibujarse después de la cancha. Es el guard de las estructuras de banda
+/// (banco, vallas, carteles, túnel) y de cualquier objeto del estadio.
+pub fn polygon_covers_pitch(
+    camera: &Camera,
+    viewport: (u32, u32),
+    pitch: &[(f32, f32)],
+    points: &[Vec3],
+) -> bool {
+    let Some(poly) = camera.project_polygon(points, viewport) else {
+        return false;
+    };
+    convex_polygons_overlap(&poly, pitch)
+}
+
+/// Si el segmento 3D proyectado se cruza con la silueta de la cancha.
+pub fn segment_covers_pitch(
+    camera: &Camera,
+    viewport: (u32, u32),
+    pitch: &[(f32, f32)],
+    a: Vec3,
+    b: Vec3,
+) -> bool {
+    let Some((pa, pb)) = camera.project_segment3(a, b, viewport) else {
+        return false;
+    };
+    segment_overlaps_polygon(pa, pb, pitch)
 }
 
 /// Entorno de la cancha: fondo, terreno y tribunas del lado lejano.
@@ -1442,15 +1798,56 @@ const DUGOUT_PEOPLE: [Color; 3] = [
 ///
 /// `y_front` es el borde más cercano a la cancha y `y_back` el más lejano
 /// (detrás de la línea de banda).
-fn draw_dugout(fb: &mut Framebuffer, camera: &Camera, x0: f32, x1: f32, y_front: f32, y_back: f32) {
+///
+/// Cada pieza se descarta si su silueta se cruza con la de la cancha: el banco
+/// está entre la cámara de banda y el campo, así que con cámaras bajas o muy
+/// cercanas taparía media pantalla. Cuando queda detrás de la jugada se dibuja
+/// completo y el estadio conserva su aspecto.
+fn draw_dugout(
+    fb: &mut Framebuffer,
+    camera: &Camera,
+    vp: (u32, u32),
+    pitch: Option<&[(f32, f32)]>,
+    x0: f32,
+    x1: f32,
+    y_front: f32,
+    y_back: f32,
+) {
     const ROOF_Z: f32 = 2.4;
     const BENCH_Z: f32 = 0.45;
-    let vp = viewport(fb);
+
+    // Polígono del banco: se descarta si taparía la cancha.
+    let fill = |fb: &mut Framebuffer, points: &[Vec3], color: Color| {
+        if let Some(pitch) = pitch {
+            if polygon_covers_pitch(camera, vp, pitch, points) {
+                return;
+            }
+        }
+        fill_world_polygon3(fb, camera, points, color);
+    };
+    // Línea del banco (postes, cuerpo técnico): mismo criterio.
+    let line = |fb: &mut Framebuffer, a: Vec3, b: Vec3, color: Color, thickness: i32| {
+        if let Some(pitch) = pitch {
+            if segment_covers_pitch(camera, vp, pitch, a, b) {
+                return;
+            }
+        }
+        draw_world_line3(fb, camera, a, b, color, thickness);
+    };
+    // Punto del banco (cabezas): se omite si cae dentro de la cancha.
+    let point_over_pitch = |point: Vec3| {
+        pitch
+            .and_then(|pitch| {
+                camera
+                    .project_point(point, vp)
+                    .map(|p| point_in_polygon((p.x, p.y), pitch))
+            })
+            .unwrap_or(false)
+    };
 
     // Pared del fondo del refugio: da un interior cerrado detrás del banco.
-    fill_world_polygon3(
+    fill(
         fb,
-        camera,
         &[
             Vec3::new(x0, y_back, 0.0),
             Vec3::new(x1, y_back, 0.0),
@@ -1463,9 +1860,8 @@ fn draw_dugout(fb: &mut Framebuffer, camera: &Camera, x0: f32, x1: f32, y_front:
     // Banco con respaldo.
     let bench_y0 = y_back + (y_front - y_back) * 0.28;
     let bench_y1 = y_back + (y_front - y_back) * 0.72;
-    fill_world_polygon3(
+    fill(
         fb,
-        camera,
         &[
             Vec3::new(x0 + 0.4, bench_y0, BENCH_Z),
             Vec3::new(x1 - 0.4, bench_y0, BENCH_Z),
@@ -1474,9 +1870,8 @@ fn draw_dugout(fb: &mut Framebuffer, camera: &Camera, x0: f32, x1: f32, y_front:
         ],
         DUGOUT_BENCH,
     );
-    fill_world_polygon3(
+    fill(
         fb,
-        camera,
         &[
             Vec3::new(x0 + 0.4, y_back + 0.2, BENCH_Z),
             Vec3::new(x1 - 0.4, y_back + 0.2, BENCH_Z),
@@ -1491,26 +1886,27 @@ fn draw_dugout(fb: &mut Framebuffer, camera: &Camera, x0: f32, x1: f32, y_front:
         let t = (i as f32 + 0.5) / DUGOUT_PEOPLE.len() as f32;
         let x = x0 + (x1 - x0) * t;
         let y = (bench_y0 + bench_y1) * 0.5;
-        draw_world_line3(
+        line(
             fb,
-            camera,
             Vec3::new(x, y, BENCH_Z),
             Vec3::new(x, y, BENCH_Z + 0.75),
             *color,
             2,
         );
-        if let Some(p) = camera.project_point(Vec3::new(x, y, BENCH_Z + 0.95), vp) {
-            let radius = ((0.2 * p.scale) as i32).clamp(1, 4);
-            fb.fill_circle(p.x.round() as i32, p.y.round() as i32, radius, *color);
+        let head = Vec3::new(x, y, BENCH_Z + 0.95);
+        if !point_over_pitch(head) {
+            if let Some(p) = camera.project_point(head, vp) {
+                let radius = ((0.2 * p.scale) as i32).clamp(1, 4);
+                fb.fill_circle(p.x.round() as i32, p.y.round() as i32, radius, *color);
+            }
         }
     }
 
     // Postes en las esquinas del techo.
     for x in [x0, x1] {
         for y in [y_front, y_back] {
-            draw_world_line3(
+            line(
                 fb,
-                camera,
                 Vec3::new(x, y, 0.0),
                 Vec3::new(x, y, ROOF_Z),
                 DUGOUT_FRAME,
@@ -1527,19 +1923,22 @@ fn draw_dugout(fb: &mut Framebuffer, camera: &Camera, x0: f32, x1: f32, y_front:
         Vec3::new(x1, y_back, ROOF_Z),
         Vec3::new(x0, y_back, ROOF_Z),
     ];
-    fill_world_polygon3(fb, camera, &roof, DUGOUT_ROOF);
-    draw_world_line3(fb, camera, roof[0], roof[1], DUGOUT_FRAME.shade(1.1), 2);
-    draw_world_line3(fb, camera, roof[1], roof[2], DUGOUT_ROOF.shade(1.4), 1);
-    draw_world_line3(fb, camera, roof[2], roof[3], DUGOUT_ROOF.shade(0.8), 1);
-    draw_world_line3(fb, camera, roof[3], roof[0], DUGOUT_ROOF.shade(1.2), 1);
+    fill(fb, &roof, DUGOUT_ROOF);
+    line(fb, roof[0], roof[1], DUGOUT_FRAME.shade(1.1), 2);
+    line(fb, roof[1], roof[2], DUGOUT_ROOF.shade(1.4), 1);
+    line(fb, roof[2], roof[3], DUGOUT_ROOF.shade(0.8), 1);
+    line(fb, roof[3], roof[0], DUGOUT_ROOF.shade(1.2), 1);
 }
 
 /// Área técnica: dos refugios detrás de la línea de banda cercana.
 pub fn draw_technical_area(fb: &mut Framebuffer, camera: &Camera) {
+    let vp = viewport(fb);
+    // Silueta de la cancha: nada del banco puede dibujarse encima.
+    let pitch = pitch_screen_polygon(camera, vp);
     let y_front = -2.6;
     let y_back = -5.4;
-    draw_dugout(fb, camera, 35.0, 44.0, y_front, y_back);
-    draw_dugout(fb, camera, 61.0, 70.0, y_front, y_back);
+    draw_dugout(fb, camera, vp, pitch.as_deref(), 35.0, 44.0, y_front, y_back);
+    draw_dugout(fb, camera, vp, pitch.as_deref(), 61.0, 70.0, y_front, y_back);
 }
 
 /// Camiseta clásica del árbitro 2D: amarillo intenso, bien visible sobre el
@@ -2732,6 +3131,137 @@ mod tests {
         assert!(fb.pixels().contains(&REFEREE_CLASSIC_SHIRT.0));
     }
 
+    /// Pinta sólo el área técnica sobre un fondo centinela y cuenta cuántos
+    /// píxeles del banco caen dentro de la silueta de la cancha y cuántos fuera.
+    fn bench_pixels_over_pitch(camera: &Camera, vp: (u32, u32)) -> (usize, usize) {
+        const SENTINEL: Color = Color::rgb(255, 0, 255);
+        let mut fb = Framebuffer::new(vp.0 as usize, vp.1 as usize);
+        fb.clear(SENTINEL);
+        draw_technical_area(&mut fb, camera);
+        let pitch = pitch_screen_polygon(camera, vp).unwrap_or_default();
+        let mut over = 0;
+        let mut outside = 0;
+        for y in 0..vp.1 as i32 {
+            for x in 0..vp.0 as i32 {
+                if fb.get_pixel(x, y) == Some(SENTINEL) {
+                    continue;
+                }
+                if point_in_polygon((x as f32, y as f32), &pitch) {
+                    over += 1;
+                } else {
+                    outside += 1;
+                }
+            }
+        }
+        (over, outside)
+    }
+
+    #[test]
+    fn bench_never_paints_over_the_pitch_in_any_camera() {
+        let vp = vp();
+        let focus = Vec2::new(39.5, PITCH_WIDTH * 0.5);
+        // Cámaras de banda típicas (de la más baja a la aérea), una cámara
+        // metida dentro del propio banco y las de pelota parada.
+        let mut cameras = vec![
+            Camera::new(
+                Vec3::new(focus.x, -3.0, 1.5),
+                Vec3::new(focus.x, focus.y, 0.0),
+                27f32.to_radians(),
+            ),
+            Camera::new(
+                Vec3::new(focus.x, -4.0, 2.2),
+                Vec3::new(focus.x, focus.y, 0.0),
+                27f32.to_radians(),
+            ),
+            Camera::new(
+                Vec3::new(focus.x, -6.5, 2.7),
+                Vec3::new(focus.x, focus.y, 0.0),
+                24f32.to_radians(),
+            ),
+            Camera::new(
+                Vec3::new(focus.x, -9.5, 5.9),
+                Vec3::new(focus.x, focus.y, 0.0),
+                27f32.to_radians(),
+            ),
+            Camera::new(
+                Vec3::new(focus.x, -18.0, 18.9),
+                Vec3::new(focus.x, focus.y, 0.0),
+                38f32.to_radians(),
+            ),
+            Camera::broadcast(focus),
+        ];
+        for kind in SetPieceKind::ALL {
+            cameras.push(Camera::set_piece(focus, kind));
+        }
+        let mut some_visible = false;
+        for camera in cameras {
+            let (over, outside) = bench_pixels_over_pitch(&camera, vp);
+            assert_eq!(
+                over, 0,
+                "el banco tapó la cancha: {over} píxeles (cámara {camera:?})"
+            );
+            some_visible |= outside > 0;
+        }
+        assert!(some_visible, "el banco nunca se dibujó: el test no probaría nada");
+    }
+
+    #[test]
+    fn bench_keeps_its_stadium_look_when_behind_the_play() {
+        // Cámara alta mirando desde la banda opuesta: el banco queda del otro
+        // lado de la cancha y no tapa nada, así que se dibuja completo.
+        let camera = Camera::new(
+            Vec3::new(PITCH_LENGTH * 0.5, PITCH_WIDTH + 24.0, 22.0),
+            Vec3::new(PITCH_LENGTH * 0.5, PITCH_WIDTH * 0.5, 0.0),
+            40f32.to_radians(),
+        );
+        let (over, outside) = bench_pixels_over_pitch(&camera, vp());
+        assert_eq!(over, 0);
+        assert!(outside > 0, "el banco debería verse detrás de la jugada");
+    }
+
+    #[test]
+    fn pitch_polygon_and_occlusion_helpers_agree() {
+        let vp = vp();
+        let camera = Camera::new(
+            Vec3::new(39.5, -6.5, 2.7),
+            Vec3::new(39.5, PITCH_WIDTH * 0.5, 0.0),
+            24f32.to_radians(),
+        );
+        let pitch = pitch_screen_polygon(&camera, vp).expect("la cancha se ve");
+        // El techo del banco (2.4 m) está entre esa cámara y el campo.
+        let roof = [
+            Vec3::new(35.0, -2.6, 2.4),
+            Vec3::new(44.0, -2.6, 2.4),
+            Vec3::new(44.0, -5.4, 2.4),
+            Vec3::new(35.0, -5.4, 2.4),
+        ];
+        assert!(polygon_covers_pitch(&camera, vp, &pitch, &roof));
+        // Una valla lejana (del otro lado de la cancha) no la tapa.
+        let far_board = [
+            Vec3::new(35.0, PITCH_WIDTH + 3.0, 1.0),
+            Vec3::new(44.0, PITCH_WIDTH + 3.0, 1.0),
+            Vec3::new(44.0, PITCH_WIDTH + 3.0, 2.0),
+            Vec3::new(35.0, PITCH_WIDTH + 3.0, 2.0),
+        ];
+        assert!(!polygon_covers_pitch(&camera, vp, &pitch, &far_board));
+        // Un poste del banco que cruza la silueta del campo se detecta.
+        assert!(segment_covers_pitch(
+            &camera,
+            vp,
+            &pitch,
+            Vec3::new(39.5, -2.6, 0.0),
+            Vec3::new(39.5, -2.6, 2.4),
+        ));
+        // Una valla publicitaria del lado lejano no tapa la cancha.
+        assert!(!segment_covers_pitch(
+            &camera,
+            vp,
+            &pitch,
+            Vec3::new(0.0, PITCH_WIDTH + 3.0, 1.0),
+            Vec3::new(20.0, PITCH_WIDTH + 3.0, 2.0),
+        ));
+    }
+
     #[test]
     fn referee_is_a_dressed_humanoid_figure() {
         let camera = Camera::broadcast(Vec2::new(PITCH_LENGTH * 0.5, PITCH_WIDTH * 0.5));
@@ -2846,6 +3376,78 @@ mod tests {
             assert!(close.scale > broadcast.scale, "{kind:?} debería acercar");
             assert!(!kind.label().is_empty());
         }
+    }
+
+    #[test]
+    fn set_piece_cameras_keep_ball_goal_and_targets_in_frame() {
+        let vp = vp();
+        let cases = [
+            (SetPieceKind::ThrowIn, Vec2::new(85.0, 5.0)),
+            (SetPieceKind::ThrowIn, Vec2::new(20.0, 63.0)),
+            (SetPieceKind::FreeKick, Vec2::new(72.0, 26.0)),
+            (SetPieceKind::FreeKick, Vec2::new(30.0, 40.0)),
+            (SetPieceKind::Corner, Vec2::new(105.0, 0.0)),
+            (SetPieceKind::Corner, Vec2::new(0.0, 68.0)),
+            (SetPieceKind::GoalKick, Vec2::new(5.5, 34.0)),
+            (SetPieceKind::Penalty, Vec2::new(94.0, 34.0)),
+        ];
+        for (kind, focus) in cases {
+            let goal = Vec2::new(
+                if focus.x < PITCH_LENGTH * 0.5 {
+                    0.0
+                } else {
+                    PITCH_LENGTH
+                },
+                PITCH_WIDTH * 0.5,
+            );
+            // Destinos típicos: compañeros en el área.
+            let toward_field = if goal.x >= PITCH_LENGTH * 0.5 { -1.0 } else { 1.0 };
+            let targets = [
+                Vec2::new(goal.x + toward_field * 9.0, PITCH_WIDTH * 0.5 - 6.0),
+                Vec2::new(goal.x + toward_field * 9.0, PITCH_WIDTH * 0.5 + 6.0),
+            ];
+            let camera = Camera::set_piece_action(focus, kind, goal, &targets);
+            let assert_visible = |label: &str, point: Vec3| {
+                let p = camera.project_point(point, vp).unwrap_or_else(|| {
+                    panic!("{kind:?}: {label} {point:?} queda fuera de cámara")
+                });
+                assert!(
+                    p.x >= 0.0
+                        && p.x <= vp.0 as f32
+                        && p.y >= 0.0
+                        && p.y <= vp.1 as f32,
+                    "{kind:?}: {label} fuera de la pantalla: {p:?}"
+                );
+                // El panel de UI ocupa el pie: nada de lo apuntado va ahí.
+                assert!(
+                    p.y <= vp.1 as f32 * 0.72 + 1.0,
+                    "{kind:?}: {label} cae bajo el panel: y = {}",
+                    p.y
+                );
+            };
+            assert_visible("balón", Vec3::new(focus.x, focus.y, 0.0));
+            for target in targets {
+                assert_visible("destino", Vec3::new(target.x, target.y, 0.0));
+            }
+            // Arco completo en las jugadas que lo atacan de cerca.
+            if matches!(
+                kind,
+                SetPieceKind::FreeKick | SetPieceKind::Corner | SetPieceKind::Penalty
+            ) || (kind == SetPieceKind::ThrowIn && focus.distance(goal) < 50.0)
+            {
+                for point in goal_mouth_points(goal) {
+                    assert_visible("arco", point);
+                }
+            }
+        }
+        // Foco fuera de la cancha y destino no finito: se acota, no rompe.
+        let odd = Camera::set_piece_action(
+            Vec2::new(-500.0, 900.0),
+            SetPieceKind::Corner,
+            Vec2::new(0.0, 34.0),
+            &[Vec2::new(f32::NAN, 0.0)],
+        );
+        assert!(odd.fov_y.is_finite() && odd.eye.is_finite());
     }
 
     #[test]

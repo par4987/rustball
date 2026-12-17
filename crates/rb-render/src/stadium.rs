@@ -888,14 +888,18 @@ fn draw_tunnel(
         if let Some(p) = camera.project_point(Vec3::new(x, y - 0.6, 0.0), vp) {
             if p.x.is_finite() && p.y.is_finite() {
                 let r = ((0.5 * p.scale) as i32).clamp(1, 4);
-                fb.fill_circle(p.x.round() as i32, p.y.round() as i32 - r * 2, r, *kit);
-                fb.fill_rect(
-                    p.x.round() as i32 - r / 2,
-                    p.y.round() as i32 - r,
-                    r.max(1),
-                    r * 2,
-                    *kit,
-                );
+                let px = p.x.round() as i32;
+                let py = p.y.round() as i32;
+                // Recortado a la franja del estadio: la silueta no puede
+                // invadir la cancha que se dibuja después.
+                if py - r * 3 < max_y {
+                    fb.fill_circle(px, py - r * 2, r, *kit);
+                }
+                let top = (py - r).min(max_y - 1);
+                let bottom = (py + r).min(max_y);
+                if bottom > top {
+                    fb.fill_rect(px - r / 2, top, r.max(1), bottom - top, *kit);
+                }
             }
         }
     }
@@ -1370,6 +1374,66 @@ mod tests {
         draw_match_view(&mut c, &camera, &style);
         draw_match_view(&mut d, &camera, &style);
         assert_eq!(c.pixels(), d.pixels());
+    }
+
+    #[test]
+    fn stadium_structures_stay_above_the_far_touchline() {
+        const SENTINEL: Color = Color::rgb(255, 0, 255);
+        let vp = (1280u32, 720u32);
+        // Cámaras de banda de todos los niveles: baja pegada al césped, media,
+        // aérea y las de pelota parada, con el foco sobre la cancha.
+        let focus = Vec2::new(PITCH_LENGTH * 0.5, PITCH_WIDTH * 0.5);
+        let mut cameras = vec![
+            Camera::new(
+                Vec3::new(focus.x, -4.0, 2.2),
+                Vec3::new(focus.x, focus.y, 0.0),
+                27f32.to_radians(),
+            ),
+            Camera::new(
+                Vec3::new(focus.x, -9.5, 5.9),
+                Vec3::new(focus.x, focus.y, 0.0),
+                27f32.to_radians(),
+            ),
+            Camera::new(
+                Vec3::new(focus.x, -18.0, 18.9),
+                Vec3::new(focus.x, focus.y, 0.0),
+                38f32.to_radians(),
+            ),
+            Camera::broadcast(focus),
+        ];
+        for kind in crate::pitch::SetPieceKind::ALL {
+            cameras.push(Camera::set_piece(focus, kind));
+        }
+        for camera in cameras {
+            // Contrato del módulo: el estadio se dibuja estrictamente arriba
+            // de la proyección de la línea de banda lejana (el borde superior
+            // del campo). La cancha se pinta después, así que nada del estadio
+            // (tribunas, techo, túnel, carteles, torres) puede invadir el
+            // césped, y la composición lo garantiza por orden de capas.
+            let Some(far_line) = camera.project(Vec2::new(PITCH_LENGTH * 0.5, PITCH_WIDTH), vp)
+            else {
+                continue;
+            };
+            let cutoff = (far_line.y.round() as i32).clamp(0, vp.1 as i32);
+            if cutoff <= 0 {
+                continue;
+            }
+            let mut fb = Framebuffer::new(vp.0 as usize, vp.1 as usize);
+            fb.clear(SENTINEL);
+            draw_stadium_at(&mut fb, &camera, &StadiumStyle::default(), 3.0);
+            let mut painted_below = 0usize;
+            for y in cutoff..vp.1 as i32 {
+                for x in 0..vp.0 as i32 {
+                    if fb.get_pixel(x, y) != Some(SENTINEL) {
+                        painted_below += 1;
+                    }
+                }
+            }
+            assert_eq!(
+                painted_below, 0,
+                "el estadio invadió la cancha con la cámara {camera:?}"
+            );
+        }
     }
 
     #[test]
