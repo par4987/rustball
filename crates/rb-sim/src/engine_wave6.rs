@@ -759,8 +759,9 @@ mod tests {
     #[test]
     fn each_substitution_consumes_exactly_one_of_the_three_changes() {
         let mut e = engine(13);
-        assert_eq!(e.remaining_substitutions(0), 3);
-        for expected_remaining in [2u8, 1, 0] {
+        let limit = e.teams[0].max_subs;
+        assert_eq!(e.remaining_substitutions(0), limit);
+        for expected_remaining in (0..limit).rev() {
             let out = outfield(&e, 0);
             let incoming = *e.teams[0]
                 .bench_indices()
@@ -775,9 +776,9 @@ mod tests {
                 expected_remaining,
                 "un cambio consume un solo cupo"
             );
-            assert_eq!(e.teams[0].subs_used, 3 - expected_remaining);
+            assert_eq!(e.teams[0].subs_used, limit - expected_remaining);
         }
-        // El cuarto cambio se rechaza.
+        // Un cambio más se rechaza.
         let out = outfield(&e, 0);
         let incoming = e.teams[0].bench_indices()[0];
         assert!(e
@@ -787,7 +788,7 @@ mod tests {
                 e.teams[0].players[incoming].player_id
             )
             .is_err());
-        assert_eq!(e.teams[0].subs_used, 3);
+        assert_eq!(e.teams[0].subs_used, limit);
     }
 
     #[test]
@@ -811,6 +812,6 @@ mod tests {
             .substitute(0, e.teams[0].players[other].player_id, out_id)
             .is_err());
         assert_eq!(e.teams[0].subs_used, 1);
-        assert_eq!(e.remaining_substitutions(0), 2);
+        assert_eq!(e.remaining_substitutions(0), e.teams[0].max_subs - 1);
     }
 }

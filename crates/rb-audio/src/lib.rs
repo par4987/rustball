@@ -59,6 +59,7 @@ mod commentary;
 mod crowd;
 mod mixer;
 mod narrative;
+mod numbers;
 mod playlist;
 mod settings;
 mod stadium;
@@ -66,7 +67,9 @@ mod synth;
 mod voice;
 mod wav;
 
-pub use commentary::{Commentary, CommentaryLine, COMMENTARY_QUEUE_CAPACITY, COMMENTARY_VARIANTS};
+pub use commentary::{
+    Commentary, CommentaryLine, COMMENTARY_HISTORY, COMMENTARY_QUEUE_CAPACITY, COMMENTARY_VARIANTS,
+};
 pub use crowd::{
     clamp_crowd_scale, clamp_crowd_tension, crowd_scale_for_capacity, DEFAULT_CROWD_SCALE,
     REFERENCE_STADIUM_CAPACITY,
@@ -78,6 +81,9 @@ pub use narrative::{
     POSSESSION_DOMINANCE, POSSESSION_MIN_MINUTE, POSSESSION_SWING, ROUGH_CARDS, ROUGH_FOULS,
     ROUGH_FOULS_PER_MINUTE, STYLE_MIN_MINUTE,
 };
+pub use numbers::{
+    counted, number_to_words, ordinal_to_words, percent_to_words, scoreline_to_words,
+};
 pub use playlist::{
     fade_in, fade_out, Cue, Playlist, PlaylistKind, PlaylistPlayer, MAX_OVERLAPPING_CUES,
 };
@@ -87,19 +93,20 @@ pub use settings::{
 };
 pub use stadium::{Chant, ChantBook, Scoreline, Side, StadiumEvent, StandVoice};
 pub use synth::{
-    render_ambience_loop, render_chant_loop, render_crowd_loop, render_crowd_loop_for, render_foley,
-    render_menu_music, render_menu_music_track, FoleySound, MenuTrack, PitchCondition,
-    AMBIENCE_LOOP_SECONDS, CHANT_LOOP_SECONDS, CROWD_LOOP_SECONDS, MENU_MUSIC_LOOP_SECONDS,
+    render_ambience_loop, render_chant_loop, render_crowd_loop, render_crowd_loop_for,
+    render_foley, render_menu_music, render_menu_music_track, FoleySound, MenuTrack,
+    PitchCondition, AMBIENCE_LOOP_SECONDS, CHANT_LOOP_SECONDS, CROWD_LOOP_SECONDS,
+    MENU_MUSIC_LOOP_SECONDS,
 };
 #[cfg(windows)]
 pub use voice::SapiTts;
 pub use voice::{
     choose_backend, line_priority, model_sample_rate, normalize_text, parse_model_sample_rate,
-    pick_model, speed_pcm, surname, PiperTts, PrewarmStats, SilentTts, TtsPreference, TtsProvider,
-    VoiceBackend, VoiceCache, VoiceClip, VoiceEngine, VoicePrewarm, VoiceQueue, VoiceRequest,
-    FREQUENT_CALLS, PIPER_DEFAULT_SAMPLE_RATE, VOICE_CACHE_CAPACITY, VOICE_EXPIRY_GRACE,
-    VOICE_MAX_FAILURES, VOICE_PREWARM_CAPACITY, VOICE_PRIORITY_NORMAL, VOICE_PRIORITY_PREWARM,
-    VOICE_QUEUE_CAPACITY, VOICE_READY_CAPACITY, VOICE_SEGMENT_GAP_SECONDS,
+    pick_model, speed_pcm, surname, PiperTts, PrewarmStats, Prosody, SilentTts, TtsPreference,
+    TtsProvider, VoiceBackend, VoiceCache, VoiceClip, VoiceEngine, VoicePrewarm, VoiceQueue,
+    VoiceRequest, FREQUENT_CALLS, PIPER_DEFAULT_SAMPLE_RATE, VOICE_CACHE_CAPACITY,
+    VOICE_EXPIRY_GRACE, VOICE_MAX_FAILURES, VOICE_PREWARM_CAPACITY, VOICE_PRIORITY_NORMAL,
+    VOICE_PRIORITY_PREWARM, VOICE_QUEUE_CAPACITY, VOICE_READY_CAPACITY, VOICE_SEGMENT_GAP_SECONDS,
 };
 pub use wav::{decode_wav, encode_wav, pcm16le_to_f32, resample_linear, DecodedWav};
 

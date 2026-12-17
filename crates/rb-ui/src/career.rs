@@ -60,6 +60,10 @@ use rb_core::json::Json;
 use rb_core::rng::Rng;
 use rb_core::time::GameDate;
 use rb_data::{CompetitionKind, CompetitionRules, Player, PlayerId, TeamId, World};
+use rb_data::jsonable::Jsonable;
+use rb_data::lifecycle::{
+    LifecycleConfig, PlayerLifecycle, RetirementRecord, YouthIntake,
+};
 use rb_sim::quick_simulate;
 
 use crate::awards::{league_awards, SeasonAwards};
@@ -104,6 +108,17 @@ pub const CAREER_INCOME_PER_REPUTATION: u32 = 100;
 pub const CAREER_JOB_OFFER_LIMIT: usize = 3;
 /// Subdirectorio de `saves/` donde viven las carreras guardadas.
 pub const CAREER_SAVE_SUBDIR: &str = "careers";
+
+/// Configuración del ciclo de vida de los planteles en la carrera.
+///
+/// La cantera persigue el mínimo de plantel de la carrera y respeta el mismo
+/// tope de jugadores que el mercado.
+fn career_lifecycle_config() -> LifecycleConfig {
+    LifecycleConfig {
+        min_squad: CAREER_MIN_SQUAD as u8,
+        ..LifecycleConfig::standard()
+    }
+}
 
 // ---------------------------------------------------------------------------
 // Tipos públicos del modo carrera
@@ -347,6 +362,13 @@ pub struct Career {
     pub market: TransferMarket,
     /// Partidos jugados por cada jugador del plantel en la temporada.
     pub appearances: BTreeMap<PlayerId, u32>,
+    /// Desarrollo, retiros y cantera de los planteles (incluye el techo de
+    /// potencial de cada jugador).
+    pub lifecycle: PlayerLifecycle,
+    /// Última camada de juveniles del club del usuario.
+    pub last_intake: Option<YouthIntake>,
+    /// Retiros del club del usuario en la última temporada cerrada.
+    pub last_retirements: Vec<RetirementRecord>,
     season_state: Season,
     seed: u64,
 }
@@ -394,6 +416,7 @@ impl Career {
             0,
             MAX_INCOMING_OFFERS,
         );
+        let lifecycle = PlayerLifecycle::new(career_lifecycle_config());
         Ok(Self {
             team,
             competition,
@@ -416,6 +439,9 @@ impl Career {
             last_news: Vec::new(),
             market,
             appearances: BTreeMap::new(),
+            lifecycle,
+            last_intake: None,
+            last_retirements: Vec::new(),
             season_state,
             seed,
         })
@@ -972,6 +998,50 @@ impl Career {
         }
         self.status.clear_season();
         self.status.retain_players(&self.squad_players(world));
+
+        // Ciclo de vida de los planteles: edad, desarrollo, retiros y cantera.
+        // Se corre con la temporada vieja todavía cargada para conservar los
+        // partidos jugados (minutos) y las reglas de la liga.
+        let rounds = self.total_rounds().max(1);
+        // La cantera respeta el tope de plantel de la liga y el mínimo de la
+        // carrera, no los valores por defecto del módulo de ciclo de vida.
+        let squad_limit = self.max_squad(world) as u16;
+        let mut lifecycle_config = self.lifecycle.config();
+        lifecycle_config.min_squad = CAREER_MIN_SQUAD as u8;
+        lifecycle_config.max_squad = squad_limit;
+        self.lifecycle.set_config(lifecycle_config);
+        let lifecycle_seed = self
+            .seed
+            ^ (self.season as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        let lifecycle = self.lifecycle.advance_season(
+            world,
+            self.season,
+            &self.appearances,
+            rounds,
+            lifecycle_seed,
+        );
+        self.last_intake = lifecycle.intake_for(self.team).cloned();
+        self.last_retirements = lifecycle
+            .retired
+            .iter()
+            .filter(|record| record.team == Some(self.team))
+            .cloned()
+            .collect();
+        news.extend(lifecycle.news_for(self.team));
+        // Los juveniles promovidos firman su primer contrato.
+        let squad = self.squad_players(world);
+        for player in &squad {
+            if self.contracts.get(*player).is_some() {
+                continue;
+            }
+            if let Some(footballer) = world.player(*player) {
+                let wage = player_wage(footballer);
+                self.contracts
+                    .set(*player, Contract::new(CAREER_SIGNING_YEARS, wage));
+            }
+        }
+        self.contracts.retain_players(&squad);
+        self.status.retain_players(&squad);
 
         // Contrato del técnico: si vence, la dirigencia lo renueva un año.
         self.manager_years = self.manager_years.saturating_sub(1);
@@ -2125,6 +2195,60 @@ impl Career {
         self.reviews.last()
     }
 
+    // -- cantera y desarrollo ---------------------------------------------
+
+    /// Potencial (techo) registrado para un jugador.
+    pub fn potential_of(&self, player: PlayerId) -> Option<u8> {
+        self.lifecycle.potential(player)
+    }
+
+    /// Camada de juveniles del club del usuario en la última temporada.
+    pub fn last_intake(&self) -> Option<&YouthIntake> {
+        self.last_intake.as_ref()
+    }
+
+    /// Retiros del club del usuario en la última temporada.
+    pub fn last_retirements(&self) -> &[RetirementRecord] {
+        &self.last_retirements
+    }
+
+    /// Texto de la pantalla de cantera: camada, juveniles y retiros.
+    pub fn academy_lines(&self, world: &World) -> Vec<String> {
+        let mut lines = Vec::new();
+        match &self.last_intake {
+            Some(intake) => {
+                lines.push(format!(
+                    "{} · {}",
+                    crate::text::team_name(world, intake.team),
+                    intake.summary()
+                ));
+                for prospect in &intake.prospects {
+                    lines.push(format!(
+                        "· [{}] {}",
+                        prospect.tier.label(),
+                        prospect.label()
+                    ));
+                }
+            }
+            None => lines.push(
+                "No hay informes de cantera todavía: avanzá una temporada para ver la primera camada."
+                    .into(),
+            ),
+        }
+        if !self.last_retirements.is_empty() {
+            lines.push("Retiros de la última temporada:".into());
+            for record in &self.last_retirements {
+                lines.push(format!("· {}", record.label()));
+            }
+        }
+        let potentials = self.lifecycle.potentials().len();
+        lines.push(format!(
+            "Potenciales registrados: {potentials} jugadores · retiros históricos: {}",
+            self.lifecycle.retired().len()
+        ));
+        lines
+    }
+
     // -- persistencia -----------------------------------------------------
 
     /// Estado completo de la carrera en JSON legible.
@@ -2197,6 +2321,23 @@ impl Career {
                 ),
             ),
             ("market", self.market.to_json()),
+            ("lifecycle", self.lifecycle.to_json()),
+            (
+                "last_intake",
+                self.last_intake
+                    .as_ref()
+                    .map(|intake| intake.to_json())
+                    .unwrap_or(Json::Null),
+            ),
+            (
+                "last_retirements",
+                jarr(
+                    self.last_retirements
+                        .iter()
+                        .map(|record| record.to_json())
+                        .collect(),
+                ),
+            ),
             ("seed", jstr(self.seed.to_string())),
             ("season_state", self.season_state.to_json()),
         ])
@@ -2287,6 +2428,18 @@ impl Career {
             market: match j.get("market") {
                 None | Some(Json::Null) => TransferMarket::new(),
                 Some(value) => TransferMarket::from_json(value)?,
+            },
+            lifecycle: match j.get("lifecycle") {
+                None | Some(Json::Null) => PlayerLifecycle::new(career_lifecycle_config()),
+                Some(value) => PlayerLifecycle::from_json(value)?,
+            },
+            last_intake: match j.get("last_intake") {
+                None | Some(Json::Null) => None,
+                Some(value) => Some(YouthIntake::from_json(value)?),
+            },
+            last_retirements: match j.get("last_retirements") {
+                None | Some(Json::Null) => Vec::new(),
+                Some(value) => Vec::<RetirementRecord>::from_json(value)?,
             },
             seed: u64_text(j, "seed")?,
             season_state: Season::from_json(jfield(j, "season_state")?)?,
@@ -3814,7 +3967,18 @@ mod tests {
     #[test]
     fn expiring_contracts_leave_players_free() {
         let (mut world, mut career) = career_for_sample();
-        let player = career.squad_players(&world)[0];
+        // Un jugador joven: la temporada no lo retira y su contrato vence.
+        let player = career
+            .squad_players(&world)
+            .into_iter()
+            .filter(|id| {
+                world
+                    .player(*id)
+                    .map(|footballer| footballer.age + 1 < rb_data::lifecycle::RETIREMENT_AGE)
+                    .unwrap_or(false)
+            })
+            .min_by_key(|id| world.player(*id).map(|footballer| footballer.age).unwrap_or(u8::MAX))
+            .expect("el plantel tiene algún jugador joven");
         for squad_player in career.squad_players(&world) {
             career.contracts.set(squad_player, Contract::new(3, 100));
         }

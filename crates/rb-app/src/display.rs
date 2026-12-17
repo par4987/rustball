@@ -38,6 +38,8 @@ pub struct DisplayConfig {
     pub fullscreen: bool,
     pub width: u32,
     pub height: u32,
+    /// Fondo animado de fútbol en los menús.
+    pub menu_animation: bool,
     /// Entrenador dinámico del rival por modo de juego.
     pub coach: CoachSettings,
     /// Relato en pantalla: interruptor, subtítulos y volumen.
@@ -53,6 +55,7 @@ impl Default for DisplayConfig {
             fullscreen: true,
             width: 1280,
             height: 720,
+            menu_animation: true,
             coach: CoachSettings::default(),
             commentary: CommentarySettings::default(),
         }
@@ -83,6 +86,7 @@ impl DisplayConfig {
             ("fullscreen".into(), Json::Bool(self.fullscreen)),
             ("width".into(), Json::Num(self.width as f64)),
             ("height".into(), Json::Num(self.height as f64)),
+            ("menu_animation".into(), Json::Bool(self.menu_animation)),
             ("coach".into(), self.coach.to_json()),
             ("commentary".into(), self.commentary.to_json()),
         ])
@@ -96,6 +100,11 @@ impl DisplayConfig {
             .get("coach")
             .map(CoachSettings::from_json)
             .unwrap_or_default();
+        // Config vieja sin la opción: el fondo animado queda prendido.
+        let menu_animation = json
+            .get("menu_animation")
+            .and_then(Json::as_bool)
+            .unwrap_or(true);
         let commentary = json
             .get("commentary")
             .map(CommentarySettings::from_json)
@@ -107,6 +116,7 @@ impl DisplayConfig {
             fullscreen,
             width,
             height,
+            menu_animation,
             coach,
             commentary,
         })
@@ -119,6 +129,7 @@ impl DisplayConfig {
             fullscreen: settings.fullscreen,
             width: settings.resolution_width.clamp(640, 3840),
             height: settings.resolution_height.clamp(360, 2160),
+            menu_animation: true,
             coach: CoachSettings::default(),
             commentary: CommentarySettings::default(),
         }
@@ -153,6 +164,8 @@ impl DisplayConfig {
 pub enum DisplayOption {
     /// Alterna ventana / pantalla completa.
     Fullscreen,
+    /// Prende/apaga el fondo animado de fútbol del menú.
+    MenuAnimation,
     /// Resolución lógica de render.
     Resolution(u32, u32),
     /// Prende/apaga el relato del partido.
@@ -182,6 +195,7 @@ impl DisplayMenu {
     pub fn new(config: &DisplayConfig, monitor: &[(u32, u32)], native: (u32, u32)) -> Self {
         let mut options = vec![
             DisplayOption::Fullscreen,
+            DisplayOption::MenuAnimation,
             DisplayOption::CommentaryEnabled,
             DisplayOption::CommentaryVoice,
             DisplayOption::CommentarySubtitles,
@@ -234,6 +248,10 @@ impl DisplayMenu {
             Some(DisplayOption::Fullscreen) => format!(
                 "Pantalla completa: {}",
                 if config.fullscreen { "sí" } else { "no" }
+            ),
+            Some(DisplayOption::MenuAnimation) => format!(
+                "Fondo animado del menú: {}",
+                if config.menu_animation { "sí" } else { "no" }
             ),
             Some(DisplayOption::Resolution(width, height)) => {
                 let active = *width == config.width && *height == config.height;
@@ -306,6 +324,9 @@ impl DisplayMenu {
         let audio_before = audio.clone();
         match self.current() {
             Some(DisplayOption::Fullscreen) => config.fullscreen = !config.fullscreen,
+            Some(DisplayOption::MenuAnimation) => {
+                config.menu_animation = !config.menu_animation
+            }
             Some(DisplayOption::Resolution(width, height)) => {
                 config.width = width;
                 config.height = height;
@@ -361,6 +382,7 @@ mod tests {
             fullscreen: false,
             width: 1920,
             height: 1080,
+            menu_animation: false,
             coach: CoachSettings {
                 friendly: true,
                 competition: false,
@@ -405,6 +427,29 @@ mod tests {
         let parsed = DisplayConfig::from_json(&legacy).unwrap();
         assert_eq!(parsed.coach, CoachSettings::default());
         assert_eq!(parsed.commentary, CommentarySettings::default());
+        assert!(parsed.menu_animation, "una config vieja deja el fondo animado");
+    }
+
+    #[test]
+    fn menu_animation_option_persists_and_toggles() {
+        let mut config = DisplayConfig::default();
+        assert!(config.menu_animation, "el fondo animado viene prendido");
+        let mut audio = AudioConfig::default();
+        let mut menu = DisplayMenu::new(&config, &[(1920, 1080)], (1920, 1080));
+        menu.cursor = menu
+            .options
+            .iter()
+            .position(|option| *option == DisplayOption::MenuAnimation)
+            .expect("la opción está en Ajustes");
+        assert!(menu.label(menu.cursor, &config, &audio).contains("sí"));
+        assert!(menu.activate(&mut config, &mut audio));
+        assert!(!config.menu_animation);
+        assert!(menu.label(menu.cursor, &config, &audio).contains("no"));
+
+        let dir = temp_dir("menu_animation");
+        config.save(&dir).unwrap();
+        assert_eq!(DisplayConfig::load(&dir), Some(config));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -432,6 +477,7 @@ mod tests {
                 fullscreen: true,
                 width: 1600,
                 height: 900,
+                menu_animation: true,
                 coach: CoachSettings::default(),
                 commentary: CommentarySettings::default(),
             }

@@ -22,6 +22,7 @@
 use std::collections::VecDeque;
 
 use crate::commentary::{phrase, CommentaryLine, COMMENTARY_VARIANTS};
+use crate::numbers::{counted, number_to_words, ordinal_to_words, percent_to_words};
 use crate::stadium::{Scoreline, Side, StadiumEvent};
 
 /// Semilla por defecto del RNG determinista del relato.
@@ -889,8 +890,9 @@ impl NarrativeEngine {
                 return None;
             }
             let variants = vec![
-                format!("Se juega {round}: el torneo no da respiro."),
+                format!("Se juega {round}: ¡no se puede aflojar!"),
                 format!("{round}: cada punto pesa doble."),
+                format!("¡Ojo con {round}! Se viene un partido bravo."),
             ];
             return self.pick_text(&variants);
         }
@@ -904,36 +906,65 @@ impl NarrativeEngine {
         let name = &team.name;
         let mut variants: Vec<String> = Vec::new();
         let table_clause = match (team.position, team.points) {
-            (Some(position), Some(points)) => {
-                Some(format!("{name} marcha {position}° con {points} puntos"))
-            }
-            (Some(position), None) => Some(format!("{name} es {position}° en la tabla")),
-            (None, Some(points)) => Some(format!("{name} suma {points} puntos")),
+            (Some(position), Some(points)) => Some(format!(
+                "{name} marcha {} con {} puntos",
+                ordinal_to_words(position as u32),
+                number_to_words(points as u32)
+            )),
+            (Some(position), None) => Some(format!(
+                "{name} está {} en la tabla",
+                ordinal_to_words(position as u32)
+            )),
+            (None, Some(points)) => Some(format!(
+                "{name} suma {} puntos",
+                number_to_words(points as u32)
+            )),
             (None, None) => None,
         };
         if let Some(clause) = table_clause {
             if round.is_empty() {
-                variants.push(format!("{clause}."));
+                variants.push(format!("¡{clause}!"));
             } else {
                 variants.push(format!("En {round}, {clause}."));
             }
         }
+        let round_prefix = if round.is_empty() {
+            String::new()
+        } else {
+            format!("En {round}, ")
+        };
         if !team.recent_results.is_empty() {
+            let window = if team.recent_results.len() == 1 {
+                "su último partido".to_string()
+            } else {
+                format!(
+                    "sus últimos {} partidos",
+                    number_to_words(team.recent_results.len() as u32)
+                )
+            };
             variants.push(format!(
-                "{name} llega con {} en sus últimos {} partidos.",
-                team.form_label(),
-                team.recent_results.len()
+                "{round_prefix}{name} llega con {} en {window}.",
+                form_words(&team.recent_results),
             ));
         }
         if team.streak > 0 {
-            variants.push(format!(
-                "{name} viene en racha: {} victorias seguidas.",
-                team.streak
-            ));
+            let streak = if team.streak == 1 {
+                "una victoria seguida".to_string()
+            } else {
+                format!("{} victorias seguidas", number_to_words(team.streak as u32))
+            };
+            variants.push(format!("{round_prefix}{name} viene en racha: {streak}."));
         } else if team.streak < 0 {
+            let streak = if team.streak == -1 {
+                "una derrota".to_string()
+            } else {
+                format!(
+                    "{} derrotas",
+                    number_to_words(team.streak.unsigned_abs() as u32)
+                )
+            };
             variants.push(format!(
-                "{name} necesita cortar la mala: {} derrotas al hilo.",
-                team.streak.unsigned_abs()
+                "{round_prefix}{name} necesita cortar la mala: {streak} al hilo."
             ));
         }
         self.pick_text(&variants)
@@ -947,11 +978,11 @@ impl NarrativeEngine {
         let side = if swing > 0.0 { Side::Home } else { Side::Away };
         let name = &context.team(side).name;
         let other = &context.team(side.other()).name;
-        let share = percent(context.possession_share(side));
+        let share = percent_to_words(context.possession_share(side));
         let variants = vec![
-            format!("¡Cambia la inercia! {name} se hace de la pelota ({share}%)."),
-            format!("¡Momentum para {name}! {other} retrocede."),
-            format!("¡Se inclina la cancha! {name} con {share}% de posesión."),
+            format!("¡Cambia la inercia! {name} se hace de la pelota: {share} de posesión."),
+            format!("¡Momentum para {name}! {other} retrocede y la tribuna se despierta."),
+            format!("¡Se inclina la cancha! {name} con {share} de posesión."),
             format!("¡{name} muerde arriba y el partido cambia de dueño!"),
         ];
         self.pick_text(&variants)
@@ -969,19 +1000,24 @@ impl NarrativeEngine {
         }
         let home = &context.home.name;
         let away = &context.away.name;
-        let home_fouls = context.fouls[Side::Home.index()];
-        let away_fouls = context.fouls[Side::Away.index()];
+        let fouls_words = counted(fouls, "una falta", "faltas");
+        let home_fouls = counted(context.fouls[Side::Home.index()], "una falta", "faltas");
+        let away_fouls = counted(context.fouls[Side::Away.index()], "una falta", "faltas");
         let cards_clause = if cards == 0 {
             "sin tarjetas todavía".to_string()
         } else {
-            format!("{cards} tarjetas")
+            counted(cards, "una tarjeta", "tarjetas")
         };
         let minute = context.minute();
         let variants = vec![
-            format!("Partido cortado: {fouls} faltas y {cards_clause}."),
-            format!("Se juega duro: {home} {home_fouls} faltas, {away} {away_fouls}."),
-            format!("El árbitro no para de silbar: {fouls} faltas en {minute}'."),
-            format!("Cada pelota dividida es una falta: {fouls} en total."),
+            format!("Partido cortado: {fouls_words} y {cards_clause}."),
+            format!("Se juega duro: {home} {home_fouls}, {away} {away_fouls}."),
+            format!(
+                "El árbitro no para de silbar: {fouls_words} en el minuto {}.",
+                number_to_words(minute)
+            ),
+            format!("Cada pelota dividida es una falta: {fouls_words} en total."),
+            format!("¡Ojo con esto! Se reparten: {fouls_words} y {cards_clause}."),
         ];
         self.pick_text(&variants)
     }
@@ -1003,11 +1039,16 @@ impl NarrativeEngine {
                 let name = &context.team(side).name;
                 let completed = context.passes_completed[side.index()];
                 let tries = context.passes_attempted[side.index()];
-                let pct = percent(accuracy);
+                let pct = percent_to_words(accuracy);
                 let variants = vec![
-                    format!("¡{name} pierde la pelota! {pct}% de pases completados."),
-                    format!("¡Impreciso {name}! {completed} de {tries} pases."),
-                    format!("¡{name} no encuentra socio! {pct}% de precisión."),
+                    format!("¡{name} pierde la pelota! {pct} de pases completados."),
+                    format!(
+                        "¡Impreciso {name}! {} de {}.",
+                        counted(completed, "un pase", "pases"),
+                        counted(tries, "un intento", "intentos")
+                    ),
+                    format!("¡{name} no encuentra socio! {pct} de precisión."),
+                    format!("¡Ufa, {name}! La pelota pasa de largo: {pct}."),
                 ];
                 return self.pick_text(&variants);
             }
@@ -1016,20 +1057,18 @@ impl NarrativeEngine {
             if home >= PASS_ACCURACY_HIGH && away >= PASS_ACCURACY_HIGH {
                 let home_name = &context.home.name;
                 let away_name = &context.away.name;
+                let home_pct = percent_to_words(home);
+                let away_pct = percent_to_words(away);
                 let variants = vec![
                     format!(
-                        "Circulación de relojería: {home_name} {}% y {away_name} {}% de pases.",
-                        percent(home),
-                        percent(away)
+                        "Circulación de relojería: {home_name} {home_pct} y {away_name} {away_pct} de pases."
                     ),
                     format!(
-                        "Se combina con precisión: los dos equipos pasan del {}%.",
-                        percent(PASS_ACCURACY_HIGH)
+                        "¡Se combina con precisión! Los dos equipos pasan del {}.",
+                        percent_to_words(PASS_ACCURACY_HIGH)
                     ),
                     format!(
-                        "La pelota viaja limpia: {}% para {home_name}, {}% para {away_name}.",
-                        percent(home),
-                        percent(away)
+                        "La pelota viaja limpia: {home_pct} para {home_name}, {away_pct} para {away_name}."
                     ),
                 ];
                 return self.pick_text(&variants);
@@ -1050,11 +1089,12 @@ impl NarrativeEngine {
         }
         let name = &context.team(side).name;
         let other = &context.team(side.other()).name;
-        let pct = percent(share);
+        let pct = percent_to_words(share);
         let variants = vec![
-            format!("¡{name} domina la pelota! {pct}% de posesión."),
-            format!("¡El partido pasa por los pies de {name}! {pct}%."),
-            format!("¡{pct}% para {name}! {other} corre detrás."),
+            format!("¡{name} domina la pelota! {pct} de posesión."),
+            format!("¡El partido pasa por los pies de {name}! {pct}."),
+            format!("¡{pct} para {name}! {other} corre detrás."),
+            format!("¡No la ve nunca {other}! {name} maneja la pelota: {pct}."),
         ];
         self.pick_text(&variants)
     }
@@ -1074,24 +1114,28 @@ impl NarrativeEngine {
         let name = &context.team(side).name;
         let variants = match context.team(side).style {
             TeamStyle::Presion => vec![
-                format!("{name} presiona alto: no deja salir limpio al rival."),
-                format!("{name} ahoga la salida: recupera arriba y ataca rápido."),
-                format!("Presión de {name}: el rival no tiene tiempo para pensar."),
+                format!("¡{name} presiona alto! No deja salir limpio al rival."),
+                format!("¡{name} ahoga la salida! Recupera arriba y ataca rápido."),
+                format!("¡Presión de {name}! El rival no tiene tiempo para pensar."),
+                format!("¡Muerde {name}! Cada salida del rival es una carrera."),
             ],
             TeamStyle::Posesion => vec![
-                format!("{name} quiere la pelota: toca y espera el hueco."),
-                format!("{name} manda en la circulación: pide paciencia."),
-                format!("Posesión para {name}: el rival corre detrás del balón."),
+                format!("¡{name} quiere la pelota! Toca y espera el hueco."),
+                format!("¡{name} manda en la circulación! Pide paciencia."),
+                format!("¡Posesión para {name}! El rival corre detrás del balón."),
+                format!("¡La pelota es de {name}! Un toque y otro toque."),
             ],
             TeamStyle::Pelotazo => vec![
-                format!("{name} juega directo: pelotazo y pelea la segunda."),
-                format!("{name} va de largo: se saltea el medio campo."),
-                format!("Sin vueltas para {name}: pelotazo y a pelear arriba."),
+                format!("¡{name} juega directo! Pelotazo y pelea la segunda."),
+                format!("¡{name} va de largo! Se saltea el medio campo."),
+                format!("¡Sin vueltas para {name}! Pelotazo y a pelear arriba."),
+                format!("¡A la olla, {name}! La pelota viaja y la tribuna se para."),
             ],
             TeamStyle::Contraataque => vec![
-                format!("{name} se repliega y sale de contra con peligro."),
-                format!("{name} espera y castiga: contra rápida."),
-                format!("{name} cede la pelota, pero muerde en cada contra."),
+                format!("¡{name} se repliega y sale de contra con peligro!"),
+                format!("¡{name} espera y castiga! Contra rápida."),
+                format!("¡{name} cede la pelota, pero muerde en cada contra!"),
+                format!("¡Cuidado con {name}! Se defiende y sale como un rayo."),
             ],
         };
         self.pick_text(&variants)
@@ -1107,11 +1151,14 @@ impl NarrativeEngine {
             return None;
         }
         let minute = context.minute();
+        let shots_words = counted(shots, "un remate", "remates");
+        let minute_words = number_to_words(minute);
         let variants = vec![
-            format!("Juego trabado: {shots} remates en {minute} minutos."),
+            format!("Juego trabado: {shots_words} en {minute_words} minutos."),
             "Sin ocasiones: la pelota circula y no pasa nada.".to_string(),
-            format!("El partido se enfría: {:.1} ataques por minuto.", tempo),
+            "El partido se enfría: no hay ritmo ni profundidad.".to_string(),
             "Mucho medio campo y poco área: se juega sin profundidad.".to_string(),
+            format!("{shots_words} en {minute_words} minutos: ¡hace falta un gol urgente!"),
         ];
         self.pick_text(&variants)
     }
@@ -1141,9 +1188,21 @@ fn style_evidence(context: &NarrativeContext, side: Side) -> bool {
     }
 }
 
-/// Porcentaje entero a partir de una fracción.
-fn percent(fraction: f32) -> u32 {
-    (fraction.clamp(0.0, 1.0) * 100.0).round() as u32
+/// Últimos resultados en palabras ("victoria, empate y derrota").
+fn form_words(results: &[MatchOutcome]) -> String {
+    let words: Vec<&str> = results
+        .iter()
+        .map(|result| match result {
+            MatchOutcome::Win => "victoria",
+            MatchOutcome::Draw => "empate",
+            MatchOutcome::Loss => "derrota",
+        })
+        .collect();
+    match words.split_last() {
+        None => String::new(),
+        Some((last, [])) => (*last).to_string(),
+        Some((last, rest)) => format!("{} y {last}", rest.join(", ")),
+    }
 }
 
 #[cfg(test)]
@@ -1451,5 +1510,59 @@ mod tests {
         assert!(lines.len() >= 2, "{lines:?}");
         assert!(lines[0].at < lines[1].at);
         assert!(lines[0].at >= 1500.0);
+    }
+
+    #[test]
+    fn narrative_lines_never_read_raw_numbers() {
+        let mut engine = NarrativeEngine::new();
+        engine.set_max_lines(4);
+        let home = TeamNarrative::new("Río Plate")
+            .with_position(3)
+            .with_points(17)
+            .with_recent_results([MatchOutcome::Win, MatchOutcome::Draw, MatchOutcome::Loss])
+            .with_streak(2);
+        let away = TeamNarrative::new("Boca del Sur")
+            .with_position(12)
+            .with_points(8)
+            .with_recent_results([MatchOutcome::Loss, MatchOutcome::Loss])
+            .with_streak(-2);
+        let base = context(1500.0)
+            .with_scoreline(Scoreline::new(2, 1))
+            .with_possession(0.68, 0.32)
+            .with_fouls(8, 6)
+            .with_cards([3, 1], [1, 0])
+            .with_passes([60, 60], [30, 55])
+            .with_tempo(0.2)
+            .with_events([StadiumEvent::Goal { home: true }])
+            .with_home_team(home)
+            .with_away_team(away)
+            .with_tournament(TournamentNarrative::new("Semifinal"));
+        let mut texts = Vec::new();
+        for i in 0..8 {
+            let mut snapshot = base.clone();
+            snapshot.clock = 1500.0 + i as f32 * 5.0;
+            texts.extend(engine.observe(&snapshot).into_iter().map(|line| line.text));
+        }
+        assert!(!texts.is_empty());
+        for text in texts {
+            assert!(
+                !text.chars().any(|c| c.is_ascii_digit()),
+                "dato crudo en el relato: {text}"
+            );
+        }
+    }
+
+    #[test]
+    fn form_is_spelled_out_in_words() {
+        assert_eq!(form_words(&[]), "");
+        assert_eq!(form_words(&[MatchOutcome::Win]), "victoria");
+        assert_eq!(
+            form_words(&[MatchOutcome::Win, MatchOutcome::Draw]),
+            "victoria y empate"
+        );
+        assert_eq!(
+            form_words(&[MatchOutcome::Win, MatchOutcome::Draw, MatchOutcome::Loss]),
+            "victoria, empate y derrota"
+        );
     }
 }

@@ -18,10 +18,16 @@
 //! [`CommentaryLine::lifetime`]), [`Commentary::next_due`] las descarta en vez
 //! de relatarlas tarde. Las jugadas clave (gol, penal, roja) duran más que un
 //! comentario de contexto.
+//!
+//! El texto suena a relator, no a lector de datos: frases cortas, exclamaciones
+//! y expresiones rioplatenses, con los nombres de los equipos y los números en
+//! palabras. Cada evento rota entre [`COMMENTARY_VARIANTS`] frases y se evita
+//! repetir una de las últimas [`COMMENTARY_HISTORY`].
 
 use std::collections::VecDeque;
 
 use crate::narrative::NarrativeCategory;
+use crate::numbers::scoreline_to_words;
 use crate::stadium::{Scoreline, StadiumEvent};
 
 /// Capacidad máxima de la cola de relato.
@@ -31,7 +37,13 @@ use crate::stadium::{Scoreline, StadiumEvent};
 pub const COMMENTARY_QUEUE_CAPACITY: usize = 16;
 
 /// Cantidad de frases distintas que rota cada evento.
-pub const COMMENTARY_VARIANTS: usize = 3;
+pub const COMMENTARY_VARIANTS: usize = 5;
+
+/// Frases recientes que se recuerdan para no repetirlas.
+///
+/// Es más chico que [`COMMENTARY_VARIANTS`] para que una misma jugada siempre
+/// tenga una frase nueva a mano antes de dar la vuelta completa.
+pub const COMMENTARY_HISTORY: usize = COMMENTARY_VARIANTS - 1;
 
 /// Separación mínima entre dos líneas encadenadas, en segundos.
 ///
@@ -134,6 +146,8 @@ pub struct Commentary {
     queue: VecDeque<CommentaryLine>,
     /// Contador de eventos: rota las frases de forma determinista.
     counter: u64,
+    /// Últimas frases relatadas, para no repetirlas.
+    recent: VecDeque<String>,
     /// Líneas descartadas por llegar tarde.
     expired: u64,
 }
@@ -147,6 +161,7 @@ impl Commentary {
             enabled: true,
             queue: VecDeque::new(),
             counter: 0,
+            recent: VecDeque::new(),
             expired: 0,
         }
     }
@@ -208,7 +223,21 @@ impl Commentary {
         }
         let variant = (self.counter as usize) % COMMENTARY_VARIANTS;
         self.counter = self.counter.wrapping_add(1);
-        let text = phrase(event, variant, &self.home, &self.away, scoreline);
+        // Rota desde la variante que toca, salteando las frases recientes: una
+        // misma jugada no se repite al toque.
+        let text = (0..COMMENTARY_VARIANTS)
+            .map(|offset| {
+                phrase(
+                    event,
+                    (variant + offset) % COMMENTARY_VARIANTS,
+                    &self.home,
+                    &self.away,
+                    scoreline,
+                )
+            })
+            .find(|candidate| !self.recent.iter().any(|recent| recent == candidate))
+            .unwrap_or_else(|| phrase(event, variant, &self.home, &self.away, scoreline));
+        self.remember(text.clone());
         let earliest = self
             .queue
             .back()
@@ -235,11 +264,16 @@ impl Commentary {
     ///
     /// La línea nunca queda agendada antes que la anterior de la cola, así el
     /// HUD siempre muestra el relato en orden. Devuelve la línea encolada, o
-    /// `None` si el relato está apagado.
+    /// `None` si el relato está apagado o si la línea repite la última frase
+    /// (no se relata dos veces lo mismo al toque).
     pub fn push_line(&mut self, mut line: CommentaryLine) -> Option<CommentaryLine> {
         if !self.enabled {
             return None;
         }
+        if self.recent.back() == Some(&line.text) {
+            return None;
+        }
+        self.remember(line.text.clone());
         // El origen manda para el vencimiento: nunca después del horario.
         line.origin = line.origin.max(0.0).min(line.at);
         let earliest = self.queue.back().map_or(0.0, |queued| queued.at);
@@ -299,6 +333,14 @@ impl Commentary {
     pub fn clear(&mut self) {
         self.queue.clear();
     }
+
+    /// Recuerda una frase recién relatada (ventana acotada).
+    fn remember(&mut self, text: String) {
+        self.recent.push_back(text);
+        while self.recent.len() > COMMENTARY_HISTORY {
+            self.recent.pop_front();
+        }
+    }
 }
 
 impl Default for Commentary {
@@ -335,6 +377,10 @@ fn chain_gap(previous: &CommentaryLine) -> f32 {
 }
 
 /// Frase del relato para un evento y una variante.
+///
+/// Son frases cortas y exclamadas, con el tono de un relator rioplatense que
+/// reacciona en el momento. Los números se dicen en palabras y el marcador se
+/// nombra "dos a uno": nunca se leen identificadores ni cifras crudas.
 pub(crate) fn phrase(
     event: StadiumEvent,
     variant: usize,
@@ -344,71 +390,106 @@ pub(crate) fn phrase(
 ) -> String {
     let variant = variant % COMMENTARY_VARIANTS;
     match event {
-        StadiumEvent::Goal { home: true } => match variant {
-            0 => format!("¡Gol de {home}! ¡Golazo! El estadio explota: {scoreline}."),
-            1 => format!("¡La clavó {home}! ¡Qué manera de gritar este gol! {scoreline}."),
-            _ => format!("¡{home} al gol! Se mueve la red y se cae el estadio: {scoreline}."),
-        },
-        StadiumEvent::Goal { home: false } => match variant {
-            0 => format!("¡Gol de {away}! Silencio en la tribuna local: {scoreline}."),
-            1 => format!("¡{away} marca y el estadio se enfría! {scoreline}."),
-            _ => format!("¡Gol visitante! {away} no perdona: {scoreline}."),
-        },
+        StadiumEvent::Goal { home: true } => {
+            let score = scoreline_to_words(scoreline);
+            match variant {
+                0 => format!("¡Gooool de {home}! ¡Se cae el estadio! {score}."),
+                1 => format!("¡Ahí va, {home}! ¡La clavó en el ángulo! {score}."),
+                2 => format!("¡Golazo de {home}! ¡Qué jugada, por favor! {score}."),
+                3 => format!("¡{home} al fondo de la red! ¡Delirio en la tribuna! {score}."),
+                _ => format!("¡No lo puedo creer, {home}! ¡Entró! {score}."),
+            }
+        }
+        StadiumEvent::Goal { home: false } => {
+            let score = scoreline_to_words(scoreline);
+            match variant {
+                0 => format!("¡Gooool de {away}! ¡Silencio en la cancha! {score}."),
+                1 => format!("¡{away} la metió! ¡Se enfría el estadio! {score}."),
+                2 => format!("¡Ojo con {away}! ¡Golazo y a remar! {score}."),
+                3 => format!("¡{away} al fondo! ¡La hinchada local no lo puede creer! {score}."),
+                _ => format!("¡Gol visitante! ¡{away} no perdonó! {score}."),
+            }
+        }
         StadiumEvent::Shot { on_target: true } => match variant {
-            0 => "¡Remate al arco! La pelota lleva veneno.".to_string(),
-            1 => "¡Disparo peligroso! El arquero se estira al máximo.".to_string(),
-            _ => "¡Al arco! La tribuna se levanta y el arquero responde.".to_string(),
+            0 => "¡Ahí va el remate! ¡El arquero se estira!".to_string(),
+            1 => "¡Ojo con eso! ¡La pelota lleva veneno!".to_string(),
+            2 => "¡Qué jugada! ¡Remate al arco y el uno responde!".to_string(),
+            3 => "¡Al arco! ¡Se levanta la tribuna!".to_string(),
+            _ => "¡Disparo peligroso! ¡La pelota no entra de milagro!".to_string(),
         },
         StadiumEvent::Shot { on_target: false } => match variant {
-            0 => "¡Afuera! El remate se va besando el palo.".to_string(),
-            1 => "¡Uy! La pelota pasa cerca y la hinchada respira.".to_string(),
-            _ => "¡Disparo desviado! Se salva el arco.".to_string(),
+            0 => "¡Ufa! ¡Se lo perdió! ¡Afuera!".to_string(),
+            1 => "¡Ojo con eso! ¡Se fue besando el palo!".to_string(),
+            2 => "¡Ay, la pelota! ¡Pegó en la red de afuera!".to_string(),
+            3 => "¡Qué jugada, y qué final! ¡Se fue alto!".to_string(),
+            _ => "¡Se lo comió! ¡Afuera y a lamentar!".to_string(),
         },
         StadiumEvent::Save => match variant {
-            0 => "¡Atajada monumental del arquero!".to_string(),
-            1 => "¡El guante aparece y ahoga el grito de gol!".to_string(),
-            _ => "¡Qué atajada! ¡La pelota no entra!".to_string(),
+            0 => "¡Atajada monumental! ¡El uno se agranda!".to_string(),
+            1 => "¡Ahí aparece el arquero! ¡Qué mano!".to_string(),
+            2 => "¡No entra! ¡Se lo sacó de la galera!".to_string(),
+            3 => "¡Qué atajada, por favor! ¡Se salva el arco!".to_string(),
+            _ => "¡Ojo con eso! ¡El guante dijo que no!".to_string(),
         },
         StadiumEvent::Foul => match variant {
-            0 => "¡Falta! El árbitro no duda y la tribuna protesta.".to_string(),
-            1 => "¡Silbato y falta! Se juega cortado en el medio.".to_string(),
-            _ => "¡Ojo, falta! El árbitro cobra y todos miran.".to_string(),
+            0 => "¡Falta! ¡El árbitro no duda!".to_string(),
+            1 => "¡Ojo con eso! ¡Metió el pie de más!".to_string(),
+            2 => "¡Silbato y falta! ¡Se juega cortado!".to_string(),
+            3 => "¡Ufa, qué dura la entrada! ¡Cobró falta!".to_string(),
+            _ => "¡Falta clara! ¡La tribuna protesta!".to_string(),
         },
         StadiumEvent::FreeKick => match variant {
-            0 => "¡Tiro libre! La barrera se acomoda y todos respiran hondo.".to_string(),
-            1 => "¡Pelota quieta! Se viene el tiro libre con la tribuna de pie.".to_string(),
-            _ => "¡Tiro libre peligroso! El arquero acomoda la barrera.".to_string(),
+            0 => "¡Tiro libre! ¡Se acomoda la barrera!".to_string(),
+            1 => "¡Pelota quieta y todos respiran hondo!".to_string(),
+            2 => "¡Ojo con eso! ¡Tiro libre peligroso!".to_string(),
+            3 => "¡Puede ser gol! ¡Se viene el tiro libre!".to_string(),
+            _ => "¡Tiro libre y la tribuna de pie!".to_string(),
         },
         StadiumEvent::Corner => match variant {
-            0 => "¡Córner! Todos al área, se viene el cabezazo.".to_string(),
-            1 => "¡Córner! Cuidado con la segunda pelota.".to_string(),
-            _ => "La pelota sale al córner: ¡área llena y tensión!".to_string(),
+            0 => "¡Córner! ¡Todos al área!".to_string(),
+            1 => "¡Ojo con la segunda pelota! ¡Córner!".to_string(),
+            2 => "¡Se viene el cabezazo! ¡Córner!".to_string(),
+            3 => "¡La pelota al córner y el área se llena!".to_string(),
+            _ => "¡Tensión! ¡Córner y a pelear arriba!".to_string(),
         },
         StadiumEvent::Penalty => match variant {
-            0 => "¡Penal! ¡Silencio en el estadio!".to_string(),
-            1 => "¡Penal! El árbitro señala la pena máxima: tensión total.".to_string(),
-            _ => "¡Penal! La tribuna contiene el aliento.".to_string(),
+            0 => "¡Penal! ¡Silencio… y a respirar hondo!".to_string(),
+            1 => "¡Se cobra penal! ¡La tribuna contiene el aliento!".to_string(),
+            2 => "¡Ojo con eso! ¡Penal! ¡No se puede creer!".to_string(),
+            3 => "¡Pena máxima! ¡Todo el estadio de pie!".to_string(),
+            _ => "¡Penal! ¡El que patee tiene el destino en el pie!".to_string(),
         },
         StadiumEvent::Card { red: false } => match variant {
-            0 => "¡Amarilla! El árbitro toma nota.".to_string(),
-            1 => "Tarjeta amarilla: primera advertencia.".to_string(),
-            _ => "Amarilla por la falta: cuidado con la segunda.".to_string(),
+            0 => "¡Amarilla! ¡El árbitro toma nota!".to_string(),
+            1 => "¡Ojo con eso! ¡Primera advertencia!".to_string(),
+            2 => "¡Tarjeta amarilla! ¡A cuidarse con la segunda!".to_string(),
+            3 => "¡Amarilla y a pensar! ¡No se puede tirar más!".to_string(),
+            _ => "¡Ufa! ¡Amarilla por la falta!".to_string(),
         },
         StadiumEvent::Card { red: true } => match variant {
-            0 => "¡Roja directa! ¡Se va expulsado!".to_string(),
-            1 => "¡Tarjeta roja! ¡Qué momento del partido!".to_string(),
-            _ => "¡El árbitro no perdona! Roja y a la ducha.".to_string(),
+            0 => "¡Roja directa! ¡Se va a la ducha!".to_string(),
+            1 => "¡Expulsado! ¡Qué momento, por favor!".to_string(),
+            2 => "¡Ojo con eso! ¡Roja y se complica todo!".to_string(),
+            3 => "¡El árbitro no perdona! ¡Afuera!".to_string(),
+            _ => "¡Roja! ¡Se queda con uno menos!".to_string(),
         },
         StadiumEvent::AddedTime => match variant {
-            0 => "¡Tiempo añadido! El cuarto árbitro levanta el tablero.".to_string(),
-            1 => "¡Se juegan unos minutos más! La tensión se estira.".to_string(),
-            _ => "¡Añadido! Todo el mundo mira el reloj.".to_string(),
+            0 => "¡Tiempo añadido! ¡El cuarto árbitro levanta el tablero!".to_string(),
+            1 => "¡Se juegan unos minutos más! ¡La tensión se estira!".to_string(),
+            2 => "¡Añadido! ¡Todo el mundo mira el reloj!".to_string(),
+            3 => "¡Ojo con el tiempo! ¡Se juega hasta el final!".to_string(),
+            _ => "¡Minutos extra! ¡No hay que aflojar!".to_string(),
         },
-        StadiumEvent::FullTime => match variant {
-            0 => format!("¡Final del partido! {scoreline}."),
-            1 => format!("¡Termina el encuentro! {scoreline}."),
-            _ => format!("¡El árbitro pita el final! {scoreline}."),
-        },
+        StadiumEvent::FullTime => {
+            let score = scoreline_to_words(scoreline);
+            match variant {
+                0 => format!("¡Final del partido! {score}."),
+                1 => format!("¡Termina el encuentro! {score}."),
+                2 => format!("¡El árbitro pita el final! {score}."),
+                3 => format!("¡Se acabó! ¡Gran partido! {score}."),
+                _ => format!("¡Último pitazo! {score}."),
+            }
+        }
     }
 }
 
@@ -583,12 +664,85 @@ mod tests {
                 .expect("el relato está prendido");
             texts.push(line.text);
         }
-        // Las tres primeras variantes son distintas: no hay bucle monótono.
-        assert_ne!(texts[0], texts[1]);
-        assert_ne!(texts[1], texts[2]);
-        assert_ne!(texts[0], texts[2]);
+        // Todas las variantes de la ronda son distintas: no hay bucle monótono.
+        let mut round = texts[..COMMENTARY_VARIANTS].to_vec();
+        round.sort();
+        round.dedup();
+        assert_eq!(round.len(), COMMENTARY_VARIANTS);
         // Y vuelve a empezar la ronda.
-        assert_eq!(texts[0], texts[3]);
+        assert_eq!(texts[0], texts[COMMENTARY_VARIANTS]);
+    }
+
+    #[test]
+    fn consecutive_event_lines_never_repeat_the_same_phrase() {
+        let mut commentary = Commentary::with_teams("Río Plate", "Boca del Sur");
+        let mut texts = Vec::new();
+        for clock in 0..24 {
+            let line = commentary
+                .on_event(StadiumEvent::Corner, clock as f32, Scoreline::DRAW)
+                .expect("el relato está prendido");
+            texts.push(line.text);
+        }
+        for pair in texts.windows(2) {
+            assert_ne!(pair[0], pair[1], "se repitió la misma frase al toque");
+        }
+        // La primera ronda tampoco repite dentro de su ventana de memoria.
+        let mut first_round = texts[..COMMENTARY_VARIANTS].to_vec();
+        first_round.sort();
+        first_round.dedup();
+        assert_eq!(first_round.len(), COMMENTARY_VARIANTS);
+    }
+
+    #[test]
+    fn push_line_drops_an_immediate_duplicate() {
+        let mut commentary = Commentary::new();
+        let line = CommentaryLine {
+            at: 1.0,
+            origin: 1.0,
+            event: None,
+            scoreline: Scoreline::DRAW,
+            text: "la pelota circula".to_string(),
+            category: NarrativeCategory::Possession,
+        };
+        assert!(commentary.push_line(line.clone()).is_some());
+        assert!(commentary.push_line(line).is_none());
+        assert_eq!(commentary.len(), 1);
+    }
+
+    #[test]
+    fn every_event_sounds_like_a_commentator() {
+        for event in StadiumEvent::ALL {
+            for variant in 0..COMMENTARY_VARIANTS {
+                let text = phrase(
+                    event,
+                    variant,
+                    "Río Plate",
+                    "Boca del Sur",
+                    Scoreline::new(2, 1),
+                );
+                assert!(
+                    text.contains('¡') && text.contains('!'),
+                    "{event:?} variante {variant} no exclama: {text}"
+                );
+                assert!(
+                    !text.chars().any(|c| c.is_ascii_digit()),
+                    "{event:?} variante {variant} lee datos crudos: {text}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn scoreline_is_spoken_in_words() {
+        let text = phrase(
+            StadiumEvent::Goal { home: true },
+            0,
+            "Río Plate",
+            "Boca del Sur",
+            Scoreline::new(2, 1),
+        );
+        assert!(text.contains("dos a uno"), "{text}");
+        assert!(!text.contains("2-1"), "{text}");
     }
 
     #[test]

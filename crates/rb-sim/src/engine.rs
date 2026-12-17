@@ -619,13 +619,10 @@ const DROPPED_BALL_DISTANCE: f32 = 4.0;
 /// Tope de retomas de un mismo penal para no colgar la simulación.
 const MAX_PENALTY_RETAKES: u8 = 3;
 
-/// Ventana de decisión del humano en cada pelota parada, en segundos reales
-/// (el reloj comprimido no la consume). Al vencer, la IA ejecuta.
-const SET_PIECE_SECONDS_THROW_IN: f32 = 6.0;
-const SET_PIECE_SECONDS_GOAL_KICK: f32 = 7.0;
-const SET_PIECE_SECONDS_FREE_KICK: f32 = 8.0;
-const SET_PIECE_SECONDS_CORNER: f32 = 8.0;
-const SET_PIECE_SECONDS_PENALTY: f32 = 8.0;
+/// Ventana de decisión del humano en pelota parada, en segundos reales (el
+/// reloj comprimido no la consume). Al vencer, la IA ejecuta. Es configurable
+/// por partido con [`MatchEngine::configure_set_piece_decision`].
+const SET_PIECE_SECONDS_DEFAULT: f32 = 10.0;
 
 /// Ley de la ventaja en curso: se puede volver a la falta si no se concreta.
 #[derive(Debug, Clone)]
@@ -857,6 +854,10 @@ pub struct MatchEngine {
     last_passer: Option<(PlayerRef, f32)>,
     set_piece: Option<SetPieceState>,
     set_piece_timer: f32,
+    /// Ventana de decisión del humano en pelota parada (s reales). Al vencer,
+    /// la IA ejecuta. Configurable con
+    /// [`MatchEngine::configure_set_piece_decision`].
+    set_piece_seconds: f32,
     referee: Vec2,
     referee_facing: Vec2,
     /// Colores de camiseta de cada equipo (0 = local, 1 = visitante) tal como
@@ -1038,6 +1039,7 @@ impl MatchEngine {
             last_passer: None,
             set_piece: None,
             set_piece_timer: 0.0,
+            set_piece_seconds: SET_PIECE_SECONDS_DEFAULT,
             referee: geometry::CENTER + Vec2::new(0.0, 8.0),
             referee_facing: Vec2::X,
             team_colors,
@@ -2368,7 +2370,7 @@ impl MatchEngine {
             }
             MatchPhase::SetPiece { .. } => {
                 // La ventana de decisión corre en tiempo real: el reloj
-                // comprimido (time_scale) no debe comerse los 6-10 s que el
+                // comprimido (time_scale) no debe comerse los segundos que el
                 // humano tiene para elegir dirección y potencia.
                 let game_dt = dt;
                 self.clock.elapsed += game_dt;
@@ -3149,7 +3151,7 @@ impl MatchEngine {
                 team,
             } => Some((
                 team,
-                1.0 - (self.set_piece_timer / SET_PIECE_SECONDS_CORNER).clamp(0.0, 1.0),
+                1.0 - (self.set_piece_timer / self.set_piece_seconds.max(0.1)).clamp(0.0, 1.0),
             )),
             _ => None,
         }
@@ -3380,6 +3382,22 @@ impl MatchEngine {
         self.set_piece
             .as_ref()
             .map(|piece| (self.ball.pos, piece.aim, self.set_piece_timer))
+    }
+
+    /// Ventana de decisión de la pelota parada en segundos reales (por defecto
+    /// 10). Al vencer, la IA ejecuta la jugada.
+    pub fn set_piece_decision_seconds(&self) -> f32 {
+        self.set_piece_seconds
+    }
+
+    /// Ajusta la ventana de decisión de las pelotas paradas (segundos reales,
+    /// acotada a 2..30). Si hay una jugada en curso, el temporizador restante se
+    /// recorta al nuevo valor: el cambio se nota de inmediato.
+    pub fn configure_set_piece_decision(&mut self, seconds: f32) {
+        self.set_piece_seconds = seconds.clamp(2.0, 30.0);
+        if self.set_piece.is_some() {
+            self.set_piece_timer = self.set_piece_timer.min(self.set_piece_seconds);
+        }
     }
 
     pub fn set_piece_kind(&self) -> Option<RestartKind> {
@@ -3639,12 +3657,10 @@ impl MatchEngine {
             keeper_slot,
         });
         self.set_piece_timer = match kind {
-            RestartKind::ThrowIn => SET_PIECE_SECONDS_THROW_IN,
-            RestartKind::GoalKick => SET_PIECE_SECONDS_GOAL_KICK,
-            RestartKind::FreeKick => SET_PIECE_SECONDS_FREE_KICK,
-            RestartKind::Corner => SET_PIECE_SECONDS_CORNER,
-            RestartKind::Penalty => SET_PIECE_SECONDS_PENALTY,
             RestartKind::Kickoff => 3.0,
+            // Ventana de decisión configurable (por defecto 10 s): al vencer,
+            // la IA ejecuta la jugada.
+            _ => self.set_piece_seconds,
         };
         self.phase = MatchPhase::SetPiece { team, kind };
     }
@@ -3935,6 +3951,18 @@ impl MatchEngine {
             player.pos = spot;
             player.target = spot;
             player.vel = Vec2::ZERO;
+        }
+        // El arquero cubre el palo lejano desde la línea: con el balón parado no
+        // sale a achicar como en juego abierto (ARQ-01 · move free kick).
+        if let Some(gk) = self.teams[defending].goalkeeper_index() {
+            let far_post = Vec2::new(goal.x, goal.y - near_sign * geometry::GOAL_WIDTH / 2.0);
+            let mut spot = goal.lerp(far_post, 0.6);
+            spot.x += self.teams[defending].attacking_dir * 0.35;
+            let spot = geometry::clamp_to_pitch(spot);
+            let p = &mut self.teams[defending].players[gk];
+            p.pos = spot;
+            p.target = spot;
+            p.vel = Vec2::ZERO;
         }
     }
 
@@ -7728,9 +7756,13 @@ impl MatchEngine {
         }
         let ball_pos = self.ball.pos;
         let ball_height = self.ball.height;
-        // El que llega primero al balón: el más cercano que puede cabecear.
-        // (índice, equipo, distancia, habilidad aérea)
-        let mut best: Option<(usize, usize, f32, f32)> = None;
+        // Dos listas por equipo: el mejor que puede cabecear (a ≤ 1,3 m) y el
+        // mejor que disputa el balón (a ≤ 2,2 m, aunque no llegue a tocarlo).
+        // No gana el más cercano: gana el que mejor combina poderío aéreo y
+        // posición relativa al punto de caída (AER-01).
+        // (índice, equipo, candidato aéreo)
+        let mut header: [Option<(usize, usize, crate::tactics::AerialCandidate)>; 2] = [None, None];
+        let mut best: [Option<(usize, usize, crate::tactics::AerialCandidate)>; 2] = [None, None];
         for t in 0..2 {
             for (i, p) in self.teams[t].players.iter().enumerate() {
                 if !p.on_pitch || p.sent_off || p.kick_timer > 0.0 {
@@ -7754,8 +7786,8 @@ impl MatchEngine {
                 if ball_height > reach {
                     continue;
                 }
-                // Alcance horizontal: hay que estar debajo del balón.
-                if d > 1.3 {
+                // Radio de disputa: más lejos no se llega ni molestando.
+                if d > 2.2 {
                     continue;
                 }
                 let skill = crate::tactics::aerial_skill(
@@ -7765,41 +7797,59 @@ impl MatchEngine {
                     p.attributes.finishing,
                     p.attributes.ball_control,
                 );
-                if best.map(|(_, _, bd, _)| d < bd - 1e-3).unwrap_or(true) {
-                    best = Some((i, t, d, skill));
+                let arrival = d / p.effective_speed().max(1.0);
+                let candidate = crate::tactics::AerialCandidate::new(skill, d, arrival);
+                // Mejor del equipo: la habilidad manda y estar cerca suma.
+                let score = skill + (2.2 - d).max(0.0) * 6.0;
+                let better = |current: Option<(usize, usize, crate::tactics::AerialCandidate)>| {
+                    current
+                        .map(|(_, _, b)| score > b.skill + (2.2 - b.distance).max(0.0) * 6.0)
+                        .unwrap_or(true)
+                };
+                if better(best[t]) {
+                    best[t] = Some((i, t, candidate));
+                }
+                // Alcance horizontal para cabecear: hay que estar debajo.
+                if d <= 1.3 && better(header[t]) {
+                    header[t] = Some((i, t, candidate));
                 }
             }
         }
-        let Some((index, team, _, skill)) = best else {
+        let Some(mut taker) = header[0].or(header[1]) else {
             return;
         };
-        // Duelo aéreo: un rival que salta al mismo balón (aunque no llegue a
-        // cabecearlo) molesta. Pesa la habilidad de cada uno y la cercanía:
-        // perder el salto no impide conectar, pero lo hace mucho más difícil.
+        // Contienda aérea: se resuelve por diferencia de parámetro acotada,
+        // tasas distintas para balón alto o normal, ajuste por posición y
+        // margen de primer contacto. El que la gana cabecea si llega; si no
+        // llega, le complica el cabezazo al que sí.
         let mut execution_scale = 1.0;
+        if let (Some(first), Some(second)) = (best[0], best[1]) {
+            let duel = crate::tactics::AerialDuel::resolve(first.2, second.2, ball_height);
+            self.stats.aerial_duels[0] += 1;
+            self.stats.aerial_duels[1] += 1;
+            let first_wins = duel.winner(self.rng.next_f32()) == 0;
+            let (winner, loser) = if first_wins {
+                (first, second)
+            } else {
+                (second, first)
+            };
+            self.teams[loser.1].players[loser.0].jump_timer = 0.35;
+            if winner.2.distance <= 1.3 {
+                // Ganó la contienda y llega al balón: es su cabezazo.
+                taker = winner;
+            } else if winner.1 != taker.1 {
+                // Ganó el salto desde lejos: molesta al que sí llega.
+                execution_scale = 0.45;
+            }
+        }
+        let (index, team, candidate) = taker;
+        let skill = candidate.skill;
+        // Rival más cercano del otro equipo: juego peligroso o choque de cabezas.
         let rival: Option<(usize, usize)> = self
             .closest_players(1 - team, ball_pos, 1)
             .first()
             .filter(|(_, distance)| *distance <= 2.2)
             .map(|(i, _)| (1 - team, *i));
-        if let Some((other_team, other_index)) = rival {
-            let other = &self.teams[other_team].players[other_index];
-            let other_skill = crate::tactics::aerial_skill(
-                other.height_cm,
-                other.attributes.physical,
-                other.attributes.acceleration,
-                other.attributes.finishing,
-                other.attributes.ball_control,
-            );
-            let other_distance = other.pos.distance(ball_pos);
-            let share = crate::tactics::aerial_duel_share(skill, other_skill, other_distance);
-            self.stats.aerial_duels[team] += 1;
-            self.stats.aerial_duels[other_team] += 1;
-            self.teams[other_team].players[other_index].jump_timer = 0.35;
-            if !self.rng.chance(share) {
-                execution_scale = 0.45;
-            }
-        }
         // Doble toque del ejecutor de un reinicio.
         if self.register_touch(PlayerRef { team, player: index }) {
             self.commit_double_touch(team);
@@ -7833,7 +7883,7 @@ impl MatchEngine {
                 }
             }
         }
-        // Ejecución: ganar el salto no garantiza conectar bien el balón.
+        // Ejecución: ganar la contienda no garantiza conectar bien el balón.
         let execution = (0.42 + skill / 180.0).clamp(0.42, 0.92)
             * execution_scale
             * (1.0 - (ball_height - 1.8).max(0.0) * 0.15).clamp(0.5, 1.0);
@@ -12173,12 +12223,13 @@ mod tests {
     #[test]
     fn quick_substitution_respects_the_limit() {
         let mut e = engine(CompetitionRules::standard(), 37);
+        let limit = e.teams[0].max_subs;
         let mut count = 0;
         while e.quick_substitution(0).is_some() {
             count += 1;
         }
-        assert_eq!(count, 3);
-        assert_eq!(e.teams[0].subs_used, 3);
+        assert_eq!(count, limit);
+        assert_eq!(e.teams[0].subs_used, limit);
         assert!(e.quick_substitution(0).is_none());
         assert_eq!(e.remaining_substitutions(0), 0);
     }
@@ -12437,10 +12488,10 @@ mod tests {
         e.begin_restart(RestartKind::Corner, 0, Vec2::new(0.0, 0.0));
         e.execute_restart();
         let (_, _, timer) = e.set_piece_state().expect("set piece armada");
-        // La ventana de decisión es en segundos reales (6-10 s), no de juego.
+        // La ventana de decisión es en segundos reales, no de juego.
         assert!(
-            (6.0..=10.0).contains(&timer),
-            "ventana de decisión fuera de rango: {timer}"
+            (timer - e.set_piece_decision_seconds()).abs() < 1e-3,
+            "ventana de decisión inesperada: {timer}"
         );
         let steps = (timer * 60.0).ceil() as usize + 2;
         for _ in 0..steps {
@@ -12448,6 +12499,32 @@ mod tests {
         }
         assert!(e.set_piece_state().is_none());
         assert_eq!(e.phase, MatchPhase::Playing);
+    }
+
+    #[test]
+    fn set_piece_decision_window_is_ten_seconds_and_configurable() {
+        let mut e = engine(CompetitionRules::standard(), 45);
+        e.set_human_team(Some(0));
+        assert_eq!(e.set_piece_decision_seconds(), 10.0);
+        e.begin_restart(RestartKind::FreeKick, 0, Vec2::new(52.5, 34.0));
+        e.execute_restart();
+        let (_, _, timer) = e.set_piece_state().expect("set piece armada");
+        assert!((timer - 10.0).abs() < 1e-3, "10 s por defecto: {timer}");
+        // Configurable: el cambio recorta la ventana en curso.
+        e.configure_set_piece_decision(3.0);
+        let (_, _, timer) = e.set_piece_state().unwrap();
+        assert!(timer <= 3.0, "se recorta al nuevo valor: {timer}");
+        // Al vencer, la IA ejecuta sin entrada del humano.
+        for _ in 0..(3.0 * 60.0) as usize + 3 {
+            e.step(1.0 / 60.0);
+        }
+        assert!(e.set_piece_state().is_none(), "la IA ejecutó al vencer");
+        assert_eq!(e.phase, MatchPhase::Playing);
+        // El valor se acota a un rango razonable.
+        e.configure_set_piece_decision(0.1);
+        assert_eq!(e.set_piece_decision_seconds(), 2.0);
+        e.configure_set_piece_decision(99.0);
+        assert_eq!(e.set_piece_decision_seconds(), 30.0);
     }
 
     // ------------------------------------------------------------------
@@ -13196,6 +13273,31 @@ mod tests {
         assert!(
             wins > losses * 2,
             "el alto debe ganar claramente: {wins} a {losses}"
+        );
+    }
+
+    #[test]
+    fn the_better_positioned_player_wins_the_aerial_duel() {
+        let mut close_wins = 0;
+        let mut far_wins = 0;
+        let mut duels = 0;
+        for seed in 0..200u64 {
+            let mut e = aerial_scene(
+                seed,
+                Vec2::new(52.5, 34.0),
+                // Los dos con la misma habilidad: manda la posición.
+                (Vec2::new(52.45, 34.0), 182, 75),
+                Some((Vec2::new(53.7, 34.0), 182, 75)),
+            );
+            e.try_header();
+            close_wins += e.stats.aerial_won[0];
+            far_wins += e.stats.aerial_won[1];
+            duels += e.stats.aerial_duels[0];
+        }
+        assert_eq!(duels, 200, "cada escena es un duelo aéreo");
+        assert!(
+            close_wins > far_wins,
+            "el mejor parado gana más: {close_wins} vs {far_wins}"
         );
     }
 
@@ -15023,6 +15125,26 @@ mod tests {
     }
 
     #[test]
+    fn keeper_covers_the_far_post_on_a_free_kick() {
+        let mut e = engine(CompetitionRules::standard(), 103);
+        e.set_human_team(Some(0));
+        let gk = e.teams[1].goalkeeper_index().unwrap();
+        let goal = geometry::goal_center(GoalSide::Right);
+        // Tiro libre del equipo 0 sobre el arco derecho, centrado.
+        e.begin_restart(RestartKind::FreeKick, 0, Vec2::new(70.0, 34.0));
+        // La barrera cubre el palo cercano (arriba del centro) y el arquero se
+        // para en el palo lejano, no en el centro del arco.
+        assert!(
+            e.teams[1].players[gk].pos.y < goal.y,
+            "arquero al palo lejano: {:?}",
+            e.teams[1].players[gk].pos
+        );
+        e.execute_restart();
+        let target = e.keeper_target(1, gk);
+        assert!(target.y < goal.y, "sostiene la cobertura: {target:?}");
+    }
+
+    #[test]
     fn advantage_keeps_play_for_the_fouled_team() {
         let mut e = engine(CompetitionRules::standard(), 102);
         e.teams[1].tactics.tempo = 100;
@@ -15855,7 +15977,7 @@ mod tests {
         assert!(entered, "el saque de arco humano debe abrir la ventana");
         let (_, _, timer) = e.set_piece_state().unwrap();
         assert!(
-            timer > SET_PIECE_SECONDS_GOAL_KICK - 1.0,
+            timer > e.set_piece_decision_seconds() - 1.0,
             "la ventana arranca casi entera: {timer}"
         );
         // Sin entrada, la pelota no se juega: la ventana sigue abierta.

@@ -8,6 +8,7 @@ pub mod international;
 pub mod jsonable;
 mod league_data;
 pub mod formation;
+pub mod lifecycle;
 pub mod model;
 pub mod modern;
 pub mod presets;

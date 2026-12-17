@@ -17,7 +17,8 @@ use crate::color::Color;
 use crate::framebuffer::Framebuffer;
 use crate::hud_modern::{draw_radar_modern, RadarModern};
 use crate::pitch::{
-    draw_radar, format_match_minute, half_bounds_minutes, half_progress, HudState, PlayerSprite,
+    draw_radar, format_match_minute, half_bounds_minutes, half_label, half_progress, HudState,
+    PlayerSprite,
 };
 use crate::text;
 
@@ -385,8 +386,11 @@ pub fn added_time_badge(hud: &HudState) -> Option<String> {
     if hud.stoppage_seconds == 0 {
         return None;
     }
-    let (_, half_end) = half_bounds_minutes(hud.half);
-    let near_end = hud.clock_seconds + 60 >= half_end * 60;
+    let (start, half_end) = half_bounds_minutes(hud.half);
+    // `clock_seconds` es de la mitad actual: el descuento se compara contra su
+    // duración reglamentaria (45, 45, 15 y 15 minutos).
+    let regulation = half_end.saturating_sub(start) * 60;
+    let near_end = hud.clock_seconds + 60 >= regulation;
     near_end.then(|| format!("+{}", hud.stoppage_seconds.div_ceil(60)))
 }
 
@@ -421,13 +425,13 @@ impl HudWidget for ClockWidget<'_> {
         let minute = format_match_minute(hud.clock_seconds, hud.half);
         let minute_scale = layout.minute_scale;
         let minute_w = text::text_width(&minute, minute_scale);
-        // Etiqueta de la mitad a la izquierda del reloj (1T, 2T, ...).
-        let half_label = format!("{}T", hud.half.clamp(1, 4));
+        // Etiqueta de la mitad a la izquierda del reloj (1T, 2T, ET1, ET2).
+        let half_name = half_label(hud.half);
         text::draw_text_blended(
             fb,
             clock_x + unit,
             clock_y + unit * 2,
-            &half_label,
+            half_name,
             Color::rgb(150, 168, 190),
             0.9,
             layout.text_scale,
@@ -442,12 +446,13 @@ impl HudWidget for ClockWidget<'_> {
         );
 
         // Descuento anunciado: se muestra desde el último minuto de la mitad.
+        // Va fuera del panel del reloj (a su derecha) para no pisar el minuto,
+        // que en el alargue puede ser largo: `120+2'`.
         if let Some(badge) = added_time_badge(hud) {
-            let badge_w = text::text_width(&badge, layout.text_scale);
             text::draw_text_shadowed(
                 fb,
-                clock_x + clock_w - badge_w - unit,
-                clock_y + unit * 3,
+                clock_x + clock_w + unit,
+                clock_y + (clock_h - text::text_height(layout.text_scale)) / 2,
                 &badge,
                 ADDED_TIME_COLOR,
                 layout.text_scale,
@@ -788,7 +793,7 @@ mod tests {
         let mut hud = HudState::new("Boca Juniors", "River Plate");
         hud.home_score = 2;
         hud.away_score = 1;
-        hud.clock_seconds = 67 * 60;
+        hud.clock_seconds = 22 * 60;
         hud.half = 2;
         hud.controlled = Some(ControlledPlayer {
             number: 10,
@@ -994,12 +999,21 @@ mod tests {
         assert_eq!(added_time_badge(&hud), Some("+2".into()));
         hud.clock_seconds = 45 * 60 + 95;
         assert_eq!(added_time_badge(&hud), Some("+2".into()));
-        // Segundo tiempo, en el minuto 60 del reloj: nada.
+        // Segundo tiempo, a mitad de la mitad: nada (el reloj es de la mitad).
         hud.half = 2;
-        hud.clock_seconds = 60 * 60;
+        hud.clock_seconds = 30 * 60;
         assert_eq!(added_time_badge(&hud), None);
-        // Final del partido: cartel.
-        hud.clock_seconds = 90 * 60;
+        // Final del segundo tiempo: cartel.
+        hud.clock_seconds = 45 * 60;
+        assert_eq!(added_time_badge(&hud), Some("+2".into()));
+        // Alargue: cada parte dura 15 minutos y también anuncia su descuento.
+        hud.half = 3;
+        hud.clock_seconds = 10 * 60;
+        assert_eq!(added_time_badge(&hud), None);
+        hud.clock_seconds = 15 * 60;
+        assert_eq!(added_time_badge(&hud), Some("+2".into()));
+        hud.half = 4;
+        hud.clock_seconds = 15 * 60 + 10;
         assert_eq!(added_time_badge(&hud), Some("+2".into()));
         // Sin descuento no hay cartel nunca.
         hud.stoppage_seconds = 0;
@@ -1016,7 +1030,9 @@ mod tests {
             hud.clock_seconds = clock_seconds;
             let layout = HudLayout::for_framebuffer(&fb);
             ClockWidget { hud: &hud }.draw(&mut fb, &layout);
-            count_color(&fb, ADDED_TIME_COLOR, layout.clock())
+            // El indicador vive a la derecha del panel del reloj.
+            let (x, y, w, h) = layout.clock();
+            count_color(&fb, ADDED_TIME_COLOR, (x, y, w + layout.unit * 8, h))
         };
         assert_eq!(draw(20 * 60), 0);
         assert!(draw(45 * 60) > 0);

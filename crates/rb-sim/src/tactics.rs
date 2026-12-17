@@ -628,6 +628,138 @@ pub fn aerial_duel_share(mine: f32, rival: f32, rival_distance: f32) -> f32 {
     (skill * (1.0 - proximity * 0.30) + proximity * 0.10).clamp(0.08, 0.92)
 }
 
+// ---------------------------------------------------------------------------
+// AER-01 · Duelo aéreo como contienda paramétrica
+// ---------------------------------------------------------------------------
+
+/// Parámetros del modelo de duelo aéreo de PES (`pairAnime.json`), traducidos a
+/// metros y probabilidades.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct AerialDuelParams {
+    /// Diferencia de parámetro máxima que se considera.
+    pub param_diff_max: f32,
+    /// Tasa de la diferencia de parámetro con un balón alto.
+    pub rate_high_ball: f32,
+    /// Tasa con un balón normal.
+    pub rate_ball: f32,
+    /// Tasa del ajuste por posición relative al punto de caída.
+    pub rate_position: f32,
+    /// Diferencia a partir de la cual hay primer contacto: el mejor llega
+    /// antes y no hay contienda.
+    pub first_contact_margin: f32,
+    /// Alcance horizontal (m) con el que se mide la ventaja de posición.
+    pub reach: f32,
+}
+
+impl Default for AerialDuelParams {
+    fn default() -> Self {
+        Self {
+            param_diff_max: 20.0,
+            rate_high_ball: 0.125,
+            rate_ball: 0.25,
+            rate_position: 0.2,
+            first_contact_margin: 10.0,
+            reach: 3.0,
+        }
+    }
+}
+
+/// Un jugador en la contienda por un balón aéreo.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct AerialCandidate {
+    /// Poderío aéreo (0..100): salto, físico y técnica de cabeza.
+    pub skill: f32,
+    /// Distancia horizontal al punto de caída (m).
+    pub distance: f32,
+    /// Tiempo estimado de llegada al punto de caída (s).
+    pub arrival: f32,
+}
+
+impl AerialCandidate {
+    pub fn new(skill: f32, distance: f32, arrival: f32) -> Self {
+        Self {
+            skill,
+            distance,
+            arrival,
+        }
+    }
+}
+
+/// Resultado de la contienda aérea: diferencia de parámetro acotada, ventaja
+/// de posición y probabilidad de que gane el primero.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct AerialDuel {
+    /// Diferencia de parámetro acotada a ±`param_diff_max` (positiva = gana el primero).
+    pub param_diff: f32,
+    /// Ventaja de posición normalizada (-1..1) del primero.
+    pub position_edge: f32,
+    /// Probabilidad de que gane el primero.
+    pub first_win: f32,
+    /// El primero llega antes por el margen de primer contacto: sin azar.
+    pub first_contact: bool,
+}
+
+impl AerialDuel {
+    /// Resuelve la contienda con los parámetros por defecto.
+    pub fn resolve(first: AerialCandidate, second: AerialCandidate, ball_height: f32) -> Self {
+        Self::resolve_with(first, second, ball_height, &AerialDuelParams::default())
+    }
+
+    /// Resuelve la contienda: cada jugador vale por su habilidad aérea y por
+    /// su posición relative al punto de caída (distancia y tiempo de llegada).
+    ///
+    /// La diferencia de habilidad se acota a ±20 y pesa más en un balón normal
+    /// que en uno alto (en el alto la posición manda más). Si la diferencia
+    /// supera el margen de primer contacto, el mejor llega antes y gana sin
+    /// sorteo.
+    pub fn resolve_with(
+        first: AerialCandidate,
+        second: AerialCandidate,
+        ball_height: f32,
+        params: &AerialDuelParams,
+    ) -> Self {
+        let raw_diff = first.skill - second.skill;
+        let param_diff = raw_diff.clamp(-params.param_diff_max, params.param_diff_max);
+        // Posición: estar más cerca y llegar antes suma; se normaliza a -1..1.
+        let distance_edge =
+            ((second.distance - first.distance) / params.reach.max(0.1)).clamp(-1.0, 1.0);
+        let arrival_edge = ((second.arrival - first.arrival) / 0.5).clamp(-1.0, 1.0);
+        let position_edge = (distance_edge * 0.6 + arrival_edge * 0.4).clamp(-1.0, 1.0);
+        let rate = if ball_height > 1.8 {
+            params.rate_high_ball
+        } else {
+            params.rate_ball
+        };
+        // La diferencia se normaliza a su máximo para que la tasa de PES sea
+        // una fracción de probabilidad: con `diff` al tope, el balón normal
+        // pesa el doble que el alto (en el alto la posición manda más).
+        let edge = param_diff / params.param_diff_max.max(0.1);
+        let first_win =
+            (0.5 + edge * rate * 2.0 + position_edge * params.rate_position).clamp(0.02, 0.98);
+        Self {
+            param_diff,
+            position_edge,
+            first_win,
+            first_contact: raw_diff.abs() > params.first_contact_margin,
+        }
+    }
+
+    /// Índice del ganador (0 = primero, 1 = segundo) dado un sorteo en 0..1.
+    pub fn winner(&self, roll: f32) -> usize {
+        if self.first_contact {
+            if self.param_diff >= 0.0 {
+                0
+            } else {
+                1
+            }
+        } else if roll < self.first_win {
+            0
+        } else {
+            1
+        }
+    }
+}
+
 /// Qué hace un jugador cuando le llega un balón aéreo.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AerialAction {
@@ -1260,5 +1392,87 @@ mod tests {
             aerial_action(true, false, 4.0, 2.0, 70.0),
             AerialAction::AttackingHeader
         );
+    }
+
+    #[test]
+    fn aerial_duel_is_a_parametric_contest() {
+        // Iguales y en la misma posición: 50/50.
+        let equal = AerialDuel::resolve(
+            AerialCandidate::new(60.0, 0.5, 0.2),
+            AerialCandidate::new(60.0, 0.5, 0.2),
+            1.2,
+        );
+        assert_eq!(equal.param_diff, 0.0);
+        assert!((equal.first_win - 0.5).abs() < 1e-4);
+        assert_eq!(equal.position_edge, 0.0);
+
+        // La diferencia de parámetro se acota a 20 y sube la probabilidad.
+        let better = AerialDuel::resolve(
+            AerialCandidate::new(90.0, 0.5, 0.2),
+            AerialCandidate::new(30.0, 0.5, 0.2),
+            1.2,
+        );
+        assert_eq!(better.param_diff, 20.0);
+        assert!(better.first_win > 0.8, "{}", better.first_win);
+        // Un balón alto pesa menos que uno normal: misma diferencia, menos ventaja.
+        let diff = (
+            AerialCandidate::new(78.0, 0.5, 0.2),
+            AerialCandidate::new(70.0, 0.5, 0.2),
+        );
+        let high = AerialDuel::resolve(diff.0, diff.1, 2.5);
+        let normal = AerialDuel::resolve(diff.0, diff.1, 1.0);
+        assert!(high.first_win < normal.first_win);
+
+        // Posición: con habilidades iguales, el que llega antes gana más.
+        let closer = AerialDuel::resolve(
+            AerialCandidate::new(60.0, 0.2, 0.1),
+            AerialCandidate::new(60.0, 1.2, 0.5),
+            1.2,
+        );
+        assert!(closer.position_edge > 0.0);
+        assert!(closer.first_win > 0.5);
+        let farther = AerialDuel::resolve(
+            AerialCandidate::new(60.0, 1.2, 0.5),
+            AerialCandidate::new(60.0, 0.2, 0.1),
+            1.2,
+        );
+        assert!(farther.position_edge < 0.0);
+        assert!(farther.first_win < 0.5);
+
+        // Primer contacto: con una diferencia grande se decide sin sorteo.
+        let edge = AerialDuel::resolve(
+            AerialCandidate::new(95.0, 0.5, 0.2),
+            AerialCandidate::new(60.0, 0.5, 0.2),
+            1.2,
+        );
+        assert!(edge.first_contact);
+        assert_eq!(edge.winner(0.999), 0);
+        assert_eq!(edge.winner(0.0), 0);
+    }
+
+    #[test]
+    fn ten_thousand_aerial_duels_average_even_and_favor_the_better() {
+        use rb_core::rng::Rng;
+        let mut rng = Rng::new(7);
+        let mut even = 0u32;
+        let mut better = 0u32;
+        for _ in 0..10_000 {
+            // Ruido mínimo: dos jugadores equivalentes.
+            let a = AerialCandidate::new(60.0 + rng.range_f32(-1.0, 1.0), 0.5, 0.2);
+            let b = AerialCandidate::new(60.0 + rng.range_f32(-1.0, 1.0), 0.5, 0.2);
+            if AerialDuel::resolve(a, b, 1.2).winner(rng.next_f32()) == 0 {
+                even += 1;
+            }
+            // Uno claramente mejor, sin llegar al margen de primer contacto.
+            let c = AerialCandidate::new(70.0, 0.5, 0.2);
+            let d = AerialCandidate::new(64.0, 0.5, 0.2);
+            if AerialDuel::resolve(c, d, 1.2).winner(rng.next_f32()) == 0 {
+                better += 1;
+            }
+        }
+        let even_pct = even as f32 / 100.0;
+        let better_pct = better as f32 / 100.0;
+        assert!((45.0..=55.0).contains(&even_pct), "igualdad: {even_pct}%");
+        assert!(better_pct > 60.0, "el mejor gana más: {better_pct}%");
     }
 }

@@ -758,11 +758,15 @@ impl Default for CompetitionRules {
 }
 
 impl CompetitionRules {
-    /// Reglas clásicas de fútbol: 3 cambios y banco de 7.
+    /// Reglas estándar actuales: 5 cambios y banco de 12.
+    ///
+    /// Es el reglamento que usan las competiciones de clubes desde que la
+    /// IFAB habilitó los cinco cambios; las copas y los torneos siguen
+    /// armando sus propias reglas a partir de [`Self::default`].
     pub fn standard() -> Self {
         Self {
-            substitutions: 3,
-            bench_size: 7,
+            substitutions: 5,
+            bench_size: 12,
             ..Self::default()
         }
     }

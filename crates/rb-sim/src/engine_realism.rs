@@ -216,6 +216,26 @@ impl MatchEngine {
             return geometry::clamp_to_pitch(spot);
         }
 
+        // 0.5) Tiro libre defendiendo: el arquero cubre el palo lejano de la
+        // barrera y se queda en la línea. Es el estado "move free kick" de la
+        // jerarquía: durante la ejecución no sale a achicar como en juego
+        // abierto, porque el balón está parado y la barrera ya está armada.
+        if let Some(piece) = self.set_piece.as_ref() {
+            if piece.kind == crate::engine::RestartKind::FreeKick && piece.team != team {
+                let goal = geometry::goal_center(side);
+                if ball.distance(goal) <= 40.0 {
+                    let near_sign = if ball.y >= goal.y { 1.0 } else { -1.0 };
+                    let far_post =
+                        Vec2::new(goal.x, goal.y - near_sign * geometry::GOAL_WIDTH / 2.0);
+                    // Sobre la línea, dos tercios hacia el palo lejano, y medio
+                    // paso al frente para achicar apenas el ángulo.
+                    let mut spot = goal.lerp(far_post, 0.6);
+                    spot.x += dir * 0.35;
+                    return geometry::clamp_to_pitch(spot);
+                }
+            }
+        }
+
         // 1) Remate en vuelo hacia el arco: se tira a la trayectoria. La
         // posición lateral es la del cruce estimado, no la del balón actual.
         // La lectura balística integra gravedad, arrastre y Magnus sobre una
@@ -238,10 +258,34 @@ impl MatchEngine {
             if geometry::in_penalty_area(landing, side) {
                 let mine = p.pos.distance(landing);
                 let rival = self.nearest_opponent_distance(team, landing);
-                // Sale si llega antes que el rival (o casi): cortar el centro
-                // es suyo; si no llega, se queda cubriendo el arco.
-                if mine < 11.0 && mine < rival + 2.5 {
-                    return geometry::clamp_to_pitch(landing);
+                // Posición futura del balón cuando el arquero llegue: la altura
+                // a la que lo jugaría si sale ahora.
+                let meeting = mine / p.effective_speed().max(1.0);
+                let situation = crate::decisions::KeeperSituation {
+                    height: self.ball_future_height(meeting),
+                    speed: self.ball.speed(),
+                    in_box: true,
+                    hands_allowed: self.keeper_hands_allowed(team),
+                    most_near: mine < rival + 2.5,
+                    intercepted: rival < mine - 0.1,
+                    ..crate::decisions::KeeperSituation::from_ball(
+                        p.facing,
+                        landing,
+                        p.pos,
+                        self.ball.height,
+                        self.ball.speed(),
+                    )
+                };
+                // La jerarquía decide: sale a cortar, bloquea cerca o se queda
+                // cubriendo el arco. No sale de la nada: sólo si el árbol lo
+                // manda.
+                match crate::decisions::keeper_decision(&situation) {
+                    crate::decisions::KeeperDecision::Press
+                    | crate::decisions::KeeperDecision::Block
+                    | crate::decisions::KeeperDecision::BlockLate => {
+                        return geometry::clamp_to_pitch(landing);
+                    }
+                    _ => {}
                 }
             }
         }
@@ -299,6 +343,15 @@ impl MatchEngine {
         let mut pos = crate::spatial::keeper_bisector(ball, goal, near_post, far_post, depth);
         pos.y = pos.y.clamp(goal.y - 5.0, goal.y + 5.0);
         geometry::clamp_to_pitch(pos)
+    }
+
+    /// Altura estimada del balón dentro de `seconds`: vuelo vertical con la
+    /// gravedad del partido (si ya cayó, queda a ras del piso).
+    pub(super) fn ball_future_height(&self, seconds: f32) -> f32 {
+        let gravity = self.effective_physics().gravity.max(0.1);
+        (self.ball.height + self.ball.vertical_velocity * seconds
+            - 0.5 * gravity * seconds * seconds)
+            .max(0.0)
     }
 
     /// Predice dónde cruzará el arco propio un balón en vuelo y en cuánto
@@ -444,22 +497,49 @@ impl MatchEngine {
             if rival < distance - 0.1 {
                 continue;
             }
-            // Árbol del arquero: salir, despejar de puños o quedarse.
-            let choice = crate::decisions::keeper_choice(
-                self.ball.height,
-                distance,
-                rival,
-                self.keeper_backpass[t],
-            );
-            if choice == crate::decisions::KeeperChoice::Stay {
+            // Árbol del arquero: la jerarquía decide entre salir, bloquear,
+            // despejar de puños o quedarse (ARQ-01).
+            let facing = self.teams[t].players[gk].facing;
+            let situation = crate::decisions::KeeperSituation {
+                in_box: true,
+                // Ya se comprobó `keeper_hands_allowed`: acá puede usar las manos.
+                hands_allowed: true,
+                most_near: rival >= distance - 0.1,
+                intercepted: rival < distance - 0.1,
+                penalty: self.pending_penalty.is_some(),
+                ..crate::decisions::KeeperSituation::from_ball(
+                    facing,
+                    ball,
+                    gk_pos,
+                    self.ball.height,
+                    self.ball.speed(),
+                )
+            };
+            let decision = crate::decisions::keeper_decision(&situation);
+            if matches!(
+                decision,
+                crate::decisions::KeeperDecision::BasePosition
+                    | crate::decisions::KeeperDecision::MoveFreeKick
+                    | crate::decisions::KeeperDecision::SavingMove
+            ) {
+                // La estirada ante un remate la resuelve el motor de atajada.
                 continue;
             }
+            let choice = decision.legacy_choice(self.ball.height, distance);
             let reflexes = self.teams[t].players[gk].attributes.gk_reflexes as f32;
             let skill = self.difficulty_params(t).keeper;
+            // Un bloqueo es un balón que llega al cuerpo: más fácil de manos.
+            // Un bloqueo tardío ya pasó el primer eje: más difícil.
+            let catch_bias = match decision {
+                crate::decisions::KeeperDecision::Block => 1.15,
+                crate::decisions::KeeperDecision::BlockLate => 0.85,
+                _ => 1.0,
+            };
             let mut catch_p = ((0.35 + reflexes / 220.0) * skill
                 + (1.0 - self.ball.speed() / 40.0).clamp(-0.2, 0.5)
                 - (distance / reach.max(0.1)) * 0.2)
-                .clamp(0.15, 0.92);
+                .clamp(0.15, 0.92)
+                * catch_bias;
             // Un balón alto y lejos del cuerpo se despeja de puños más veces.
             if choice == crate::decisions::KeeperChoice::Punch {
                 catch_p *= 0.45;
@@ -846,6 +926,41 @@ mod tests {
         e.teams[1].players[rival].pos = e.ball.pos + Vec2::new(0.2, 0.1);
         e.ball.last_touch = Some(crate::ball::PlayerRef { team: 0, player: 3 });
         assert!(!e.keeper_claim_cross());
+    }
+
+    #[test]
+    fn keeper_comes_out_for_a_close_cross_but_not_a_far_one() {
+        let mut e = engine(15);
+        let gk = keeper(&e, 0);
+        let goal = geometry::goal_center(geometry::defending_goal(1.0));
+        // Rivales lejos de la jugada: el arquero es el más cercano.
+        for i in 0..e.teams[1].players.len() {
+            if e.teams[1].players[i].on_pitch {
+                e.teams[1].players[i].pos = Vec2::new(100.0, 34.0);
+            }
+        }
+        e.teams[0].players[gk].pos = Vec2::new(goal.x + 1.5, goal.y);
+        e.teams[0].players[gk].facing = Vec2::new(1.0, 0.0);
+        e.ball.owner = None;
+        e.ball.pos = Vec2::new(goal.x + 3.0, goal.y);
+        e.ball.velocity = Vec2::new(2.0, 0.0);
+        e.ball.height = 3.5;
+        e.ball.vertical_velocity = 0.0;
+        let landing = e.ball_landing_point();
+        let target = e.keeper_target(0, gk);
+        assert!(
+            target.distance(landing) < 1.5,
+            "sale al punto de caída: {target:?} vs {landing:?}"
+        );
+
+        // El mismo balón, lejos del área: no abandona su arco.
+        e.ball.pos = Vec2::new(goal.x + 22.0, goal.y);
+        let landing = e.ball_landing_point();
+        let target = e.keeper_target(0, gk);
+        assert!(
+            target.distance(landing) > 5.0,
+            "no sale de su zona: {target:?} vs {landing:?}"
+        );
     }
 
     #[test]

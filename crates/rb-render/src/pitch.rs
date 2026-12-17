@@ -1852,9 +1852,13 @@ pub struct HudState {
     pub away_color: Color,
     pub home_score: u8,
     pub away_score: u8,
-    /// Segundos jugados.
+    /// Segundos jugados de la mitad en curso (sin contar las anteriores).
+    ///
+    /// El reloj del partido acumula todo el encuentro, con el descuento de cada
+    /// mitad: el HUD recibe sólo lo jugado de la mitad actual para que la
+    /// etiqueta (`45+`, `90+`, `105+`, `120+`) sea coherente.
     pub clock_seconds: u32,
-    /// 1 = primer tiempo, 2 = segundo tiempo, etc.
+    /// 1 = primer tiempo, 2 = segundo tiempo, 3 y 4 = partes del alargue.
     pub half: u8,
     /// Descuento anunciado por el árbitro, en segundos (0 = sin descuento).
     pub stoppage_seconds: u32,
@@ -1912,17 +1916,32 @@ pub fn half_bounds_minutes(half: u8) -> (u32, u32) {
     }
 }
 
+/// Etiqueta corta de la mitad para el HUD.
+///
+/// Tiempo reglamentario: `1T` / `2T`. Alargue: `ET1` / `ET2` (extra time), para
+/// no confundir la 3.ª y 4.ª mitad con un tercer y cuarto tiempo inexistentes.
+pub fn half_label(half: u8) -> &'static str {
+    match half.clamp(1, 4) {
+        1 => "1T",
+        2 => "2T",
+        3 => "ET1",
+        _ => "ET2",
+    }
+}
+
 /// Minuto de juego con descuento, estilo transmisión: `67'` o `45+2'`.
 ///
-/// Pasada la base de la mitad (45, 90, 105, 120) se muestra el minuto de
-/// descuento acumulado en lugar de seguir sumando minutos.
+/// `seconds` son los segundos jugados **de la mitad actual**
+/// ([`HudState::clock_seconds`]). La base de cada mitad es 0, 45, 90 y 105; al
+/// pasar el final reglamentario (45, 90, 105, 120) se muestra el descuento
+/// acumulado en lugar de seguir sumando minutos: `45+`, `90+`, `105+`, `120+`.
 pub fn format_match_minute(seconds: u32, half: u8) -> String {
-    let (_, end) = half_bounds_minutes(half);
-    let end_seconds = end * 60;
-    if seconds <= end_seconds {
-        format!("{}'", seconds / 60)
+    let (start, end) = half_bounds_minutes(half);
+    let regulation = (end - start) * 60;
+    if seconds <= regulation {
+        format!("{}'", start + seconds / 60)
     } else {
-        let extra = seconds.saturating_sub(end_seconds).div_ceil(60);
+        let extra = (seconds - regulation).div_ceil(60);
         format!("{end}+{extra}'")
     }
 }
@@ -1931,8 +1950,7 @@ pub fn format_match_minute(seconds: u32, half: u8) -> String {
 pub fn half_progress(seconds: u32, half: u8) -> f32 {
     let (start, end) = half_bounds_minutes(half);
     let span = (end.saturating_sub(start).max(1) as f32) * 60.0;
-    let elapsed = seconds as f32 - start as f32 * 60.0;
-    (elapsed / span).clamp(0.0, 1.0)
+    (seconds as f32 / span).clamp(0.0, 1.0)
 }
 
 pub(crate) fn radar_geometry(rect: (i32, i32, i32, i32)) -> (i32, i32, i32, i32) {
@@ -2919,19 +2937,59 @@ mod tests {
 
     #[test]
     fn match_minute_formats_stoppage() {
+        // El reloj recibe segundos de la mitad actual: la base la pone la mitad.
         assert_eq!(format_match_minute(0, 1), "0'");
-        assert_eq!(format_match_minute(67 * 60, 2), "67'");
+        assert_eq!(format_match_minute(22 * 60, 2), "67'");
         assert_eq!(format_match_minute(45 * 60, 1), "45'");
         assert_eq!(format_match_minute(45 * 60 + 30, 1), "45+1'");
         assert_eq!(format_match_minute(46 * 60 + 30, 1), "45+2'");
-        assert_eq!(format_match_minute(90 * 60 + 95, 2), "90+2'");
-        assert_eq!(format_match_minute(100 * 60, 3), "100'");
-        assert_eq!(format_match_minute(107 * 60, 3), "105+2'");
+        assert_eq!(format_match_minute(45 * 60 + 95, 2), "90+2'");
+        assert_eq!(format_match_minute(10 * 60, 3), "100'");
+        assert_eq!(format_match_minute(15 * 60 + 95, 3), "105+2'");
+        assert_eq!(format_match_minute(15 * 60 + 60, 4), "120+1'");
         assert_eq!(half_bounds_minutes(2), (45, 90));
         assert_eq!(half_bounds_minutes(9), (120, 120));
-        assert!((half_progress(45 * 60, 2) - 0.0).abs() < 1e-5);
-        assert!((half_progress(67 * 60 + 30, 2) - 0.5).abs() < 1e-3);
+        assert!((half_progress(0, 2) - 0.0).abs() < 1e-5);
+        assert!((half_progress(22 * 60 + 30, 2) - 0.5).abs() < 1e-3);
         assert_eq!(half_progress(1_000_000, 2), 1.0);
+    }
+
+    #[test]
+    fn half_labels_and_clock_are_coherent_at_every_boundary() {
+        assert_eq!(half_label(1), "1T");
+        assert_eq!(half_label(2), "2T");
+        assert_eq!(half_label(3), "ET1");
+        assert_eq!(half_label(4), "ET2");
+        // Valores fuera de rango se recortan en vez de inventar una 5.ª parte.
+        assert_eq!(half_label(0), "1T");
+        assert_eq!(half_label(9), "ET2");
+        // Cada mitad arranca en su base del reloj y el descuento se marca con +.
+        for (half, base) in [(1, 0), (2, 45), (3, 90), (4, 105)] {
+            assert_eq!(
+                format_match_minute(0, half),
+                format!("{base}'"),
+                "inicio de la mitad {half}"
+            );
+            let regulation = match half {
+                1 | 2 => 45,
+                _ => 15,
+            } * 60;
+            assert_eq!(
+                format_match_minute(regulation, half),
+                format!("{}'", base + regulation / 60),
+                "fin reglamentario de la mitad {half}"
+            );
+            assert_eq!(
+                format_match_minute(regulation + 30, half),
+                format!("{}+1'", base + regulation / 60),
+                "descuento de la mitad {half}"
+            );
+            assert_eq!(
+                format_match_minute(regulation + 61, half),
+                format!("{}+2'", base + regulation / 60),
+                "segundo minuto de descuento de la mitad {half}"
+            );
+        }
     }
 
     #[test]

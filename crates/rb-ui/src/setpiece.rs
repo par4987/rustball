@@ -26,14 +26,14 @@ pub const ZONE_CENTER: f32 = 0.85;
 
 /// Segundos reales que el humano tiene para decidir en cada reinicio.
 ///
-/// Espeja las constantes del motor: la ventana corre en tiempo real y no la
-/// consume el reloj comprimido del partido.
+/// Espeja la ventana por defecto del motor: 3 s en el saque inicial y 10 s en
+/// el resto (el motor la expone configurable por partido con
+/// `set_set_piece_decision_seconds`). Corre en tiempo real y no la consume el
+/// reloj comprimido del partido.
 pub fn decision_seconds(kind: RestartKind) -> f32 {
     match kind {
         RestartKind::Kickoff => 3.0,
-        RestartKind::ThrowIn => 6.0,
-        RestartKind::GoalKick => 7.0,
-        RestartKind::FreeKick | RestartKind::Corner | RestartKind::Penalty => 8.0,
+        _ => 10.0,
     }
 }
 
@@ -193,10 +193,17 @@ impl SetPieceHud {
             .unwrap_or(1.0);
         let human_is_keeper = kind == RestartKind::Penalty
             && human_team.map(|team| taking_team != Some(team)).unwrap_or(false);
+        // La ventana la fija el motor (configurable por partido); el saque
+        // inicial conserva su ventana corta.
+        let total = if kind == RestartKind::Kickoff {
+            decision_seconds(kind)
+        } else {
+            engine.set_piece_decision_seconds()
+        };
         Some(SetPieceHud {
             kind,
             remaining,
-            total: decision_seconds(kind),
+            total,
             aim,
             power: engine.set_piece_power().unwrap_or(0.6),
             keeper_dive: engine.set_piece_keeper_dive().unwrap_or(Vec2::ZERO),
@@ -429,14 +436,16 @@ mod tests {
 
     #[test]
     fn decision_windows_match_the_engine_ranges() {
-        assert_eq!(decision_seconds(RestartKind::ThrowIn), 6.0);
-        assert_eq!(decision_seconds(RestartKind::GoalKick), 7.0);
+        // La ventana por defecto del motor es 10 s (3 s en el saque inicial).
+        assert_eq!(decision_seconds(RestartKind::Kickoff), 3.0);
         for kind in [
+            RestartKind::ThrowIn,
+            RestartKind::GoalKick,
             RestartKind::FreeKick,
             RestartKind::Corner,
             RestartKind::Penalty,
         ] {
-            assert_eq!(decision_seconds(kind), 8.0);
+            assert_eq!(decision_seconds(kind), 10.0);
         }
         // Ningún reinicio queda sin ventana ni con una irreal.
         for kind in [
@@ -447,7 +456,7 @@ mod tests {
             RestartKind::FreeKick,
             RestartKind::Penalty,
         ] {
-            assert!(decision_seconds(kind) >= 3.0 && decision_seconds(kind) <= 8.0);
+            assert!(decision_seconds(kind) >= 3.0 && decision_seconds(kind) <= 10.0);
             assert!(!kind_label(kind).is_empty());
         }
     }
@@ -566,8 +575,8 @@ mod tests {
         wait_for_penalty(&mut engine);
         let hud = SetPieceHud::from_engine(&engine, Some(0)).expect("penal en curso");
         assert_eq!(hud.kind, RestartKind::Penalty);
-        assert_eq!(hud.total, 8.0);
-        assert!(hud.remaining > 0.0 && hud.remaining <= 8.0);
+        assert_eq!(hud.total, engine.set_piece_decision_seconds());
+        assert!(hud.remaining > 0.0 && hud.remaining <= hud.total);
         assert!(!hud.human_is_keeper, "el humano patea");
         assert!(hud.title().contains("PENAL"));
         assert!((hud.timer_fraction() - 1.0).abs() < 0.2);

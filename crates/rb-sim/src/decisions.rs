@@ -76,30 +76,259 @@ pub enum KeeperChoice {
     Stay,
 }
 
+// ---------------------------------------------------------------------------
+// ARQ-01 · Jerarquía de decisión del arquero
+// ---------------------------------------------------------------------------
+
+/// Umbrales del árbol `defenceGkAuto.xml` de PES, en metros y m/s.
+///
+/// El arquero mide la posición futura del balón en los ejes de su cuerpo
+/// (paralelo, adelante, altura). Cuanto más cerca del cuerpo, más fino el
+/// gesto: bloqueo, bloqueo tardío o salida.
+mod keeper_thresholds {
+    /// Distancia máxima al punto de recepción para salir a cortar un centro.
+    pub const PRESS_DISTANCE: f32 = 7.0;
+    /// Altura mínima del balón volado para considerarlo centro. PES exige ≥ 2 m
+    /// en la posición futura; Rustball mide a la llegada del arquero, donde el
+    /// balón ya viene bajando, así que exige que siga en el aire (≥ 1 m).
+    pub const PRESS_MIN_HEIGHT: f32 = 1.0;
+    /// Altura máxima a la que llegan las manos.
+    pub const HANDS_HEIGHT: f32 = 2.6;
+    /// Ángulo máximo entre el cuerpo y el balón para reaccionar.
+    pub const MAX_BODY_ANGLE: f32 = 60.0;
+    /// Ejes del cuerpo para el bloqueo: el balón casi pegado.
+    pub const BLOCK_LATERAL: f32 = 0.6;
+    pub const BLOCK_FORWARD: f32 = 0.9;
+    pub const BLOCK_HEIGHT: f32 = 2.0;
+    /// Ejes para el bloqueo tardío: ya pasó el primer eje pero sigue cerca.
+    pub const LATE_LATERAL: f32 = 1.2;
+    pub const LATE_FORWARD: f32 = 2.5;
+    pub const LATE_HEIGHT: f32 = 2.5;
+    /// Umbrales del penal: el arco es chico y no hay que cubrir campo.
+    pub const PENALTY_LATERAL: f32 = 0.9;
+    pub const PENALTY_HEIGHT: f32 = 2.5;
+    /// Velocidad de un remate: PES usa 60 km/h ≈ 16,7 m/s como corte entre un
+    /// balón jugado y un disparo.
+    pub const SHOT_SPEED: f32 = 16.7;
+}
+
+/// Decisión del arquero en un instante: la jerarquía de estados de PES
+/// (`defenceGkAI.xml`: base position / press / block / block-late / saving move /
+/// move free kick).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KeeperDecision {
+    /// Cubrir el arco sin comprometerse.
+    BasePosition,
+    /// Salir a cortar un balón volado al área.
+    Press,
+    /// Bloqueo: el balón llega al cuerpo y se juega con las manos.
+    Block,
+    /// Bloqueo tardío: el balón pasó el primer eje pero sigue al alcance.
+    BlockLate,
+    /// Estirada: hay que ir a la trayectoria del remate.
+    SavingMove,
+    /// Tiro libre: reubicarse (barrera y palo lejano) antes del golpeo.
+    MoveFreeKick,
+}
+
+impl KeeperDecision {
+    /// Equivalente histórico del árbol de salida (`Stay`/`Punch`/`Claim`).
+    /// `ball_height` y `distance` completan el gesto: un balón alto y lejos del
+    /// cuerpo se despeja de puños en vez de intentar atraparlo.
+    pub fn legacy_choice(self, ball_height: f32, distance: f32) -> KeeperChoice {
+        match self {
+            KeeperDecision::Press | KeeperDecision::Block | KeeperDecision::BlockLate => {
+                if ball_height > 2.2 && distance > 1.1 {
+                    KeeperChoice::Punch
+                } else {
+                    KeeperChoice::Claim
+                }
+            }
+            KeeperDecision::BasePosition
+            | KeeperDecision::SavingMove
+            | KeeperDecision::MoveFreeKick => KeeperChoice::Stay,
+        }
+    }
+}
+
+/// Lo que el arquero mide para decidir: posición futura del balón en los ejes
+/// de su cuerpo, velocidad, altura y ángulo (PES `defenceGkAuto.xml`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct KeeperSituation {
+    /// Eje paralelo al cuerpo (m): positivo a la derecha del arquero.
+    pub lateral: f32,
+    /// Eje adelante del cuerpo (m): positivo delante.
+    pub forward: f32,
+    /// Altura del balón en el punto de recepción (m).
+    pub height: f32,
+    /// Velocidad del balón (m/s).
+    pub speed: f32,
+    /// Distancia al punto de recepción (m).
+    pub distance: f32,
+    /// Ángulo entre el cuerpo del arquero y el balón (grados).
+    pub body_angle: f32,
+    /// El punto de recepción cae dentro del área.
+    pub in_box: bool,
+    /// Puede usar las manos (Ley 12: no en una cesión).
+    pub hands_allowed: bool,
+    /// Es el jugador más cercano al punto de recepción.
+    pub most_near: bool,
+    /// Un rival intercepta antes que él.
+    pub intercepted: bool,
+    /// Tiro libre en ejecución.
+    pub free_kick: bool,
+    /// Penal en ejecución: umbrales reducidos.
+    pub penalty: bool,
+}
+
+impl KeeperSituation {
+    /// Situación de un balón suelto medido desde el arquero con los ejes del
+    /// cuerpo: `facing` es hacia dónde mira y `ball` el punto de recepción.
+    pub fn from_ball(
+        facing: Vec2,
+        ball: Vec2,
+        keeper: Vec2,
+        height: f32,
+        speed: f32,
+    ) -> Self {
+        let to_ball = ball - keeper;
+        let facing = facing.normalized_or(Vec2::X);
+        let forward = to_ball.dot(facing);
+        let lateral = to_ball.dot(facing.perp());
+        let distance = to_ball.length();
+        let angle = if distance > 1e-3 {
+            (forward / distance).clamp(-1.0, 1.0).acos().to_degrees()
+        } else {
+            0.0
+        };
+        Self {
+            lateral,
+            forward,
+            height,
+            speed,
+            distance,
+            body_angle: angle,
+            in_box: true,
+            hands_allowed: true,
+            most_near: true,
+            intercepted: false,
+            free_kick: false,
+            penalty: false,
+        }
+    }
+}
+
+/// Decide el estado del arquero con la jerarquía de PES.
+///
+/// Orden de prioridad:
+/// 1. sin manos (cesión, Ley 12) no hay salida ni bloqueo: posición base;
+/// 2. tiro libre: reubicarse antes del golpeo;
+/// 3. con el balón a más de 120° del cuerpo no hay reacción; entre 60° y 120°
+///    se llega con las manos (bloqueo tardío) pero no de cuerpo;
+/// 4. remate rápido: estirada;
+/// 5. salir (press) a un balón volado al área si es el más cercano, nadie lo
+///    intercepta antes, no está ya al alcance del bloqueo y está a ≤ 7 m;
+/// 6. bloqueo si el balón llega casi al cuerpo;
+/// 7. bloqueo tardío si sigue al alcance de la mano;
+/// 8. posición base.
+pub fn keeper_decision(s: &KeeperSituation) -> KeeperDecision {
+    use keeper_thresholds as th;
+    if !s.hands_allowed {
+        return KeeperDecision::BasePosition;
+    }
+    if s.free_kick {
+        return KeeperDecision::MoveFreeKick;
+    }
+    let lateral = s.lateral.abs();
+    let forward = s.forward;
+    // A espaldas del cuerpo (más de 120°) no hay reacción posible.
+    if s.body_angle > 120.0 {
+        return KeeperDecision::BasePosition;
+    }
+    // El cuerpo tiene que estar orientado al balón para el bloqueo; de costado
+    // o de espaldas se llega tarde, con las manos extendidas.
+    let facing_ball = s.body_angle <= th::MAX_BODY_ANGLE;
+    // Remate rápido al arco: primero la estirada.
+    if s.speed > th::SHOT_SPEED && s.distance <= 4.0 && s.height <= th::HANDS_HEIGHT {
+        return KeeperDecision::SavingMove;
+    }
+    // Salida a cortar un centro: el balón todavía viene en vuelo, dentro del
+    // área, el arquero llega antes que cualquier otro y no está ya encima
+    // (si el balón está al alcance del bloqueo, mandan los escalones de abajo).
+    let blockable = s.height <= th::BLOCK_HEIGHT && s.distance <= 3.0;
+    if s.in_box
+        && !s.penalty
+        && s.most_near
+        && !s.intercepted
+        && !blockable
+        && s.distance <= th::PRESS_DISTANCE
+        && s.height >= th::PRESS_MIN_HEIGHT
+        && s.height <= th::HANDS_HEIGHT
+    {
+        return KeeperDecision::Press;
+    }
+    let (late_lateral, late_height) = if s.penalty {
+        (th::PENALTY_LATERAL, th::PENALTY_HEIGHT)
+    } else {
+        (th::LATE_LATERAL, th::LATE_HEIGHT)
+    };
+    // Bloqueo: el balón entra en el volumen del cuerpo.
+    if facing_ball
+        && lateral <= th::BLOCK_LATERAL
+        && forward >= -0.2
+        && forward <= th::BLOCK_FORWARD
+        && s.height <= th::BLOCK_HEIGHT
+        && s.distance <= 1.5
+    {
+        return KeeperDecision::Block;
+    }
+    // Bloqueo tardío: pasó el eje pero sigue cerca.
+    if lateral <= late_lateral
+        && forward >= -0.5
+        && forward <= th::LATE_FORWARD
+        && s.height <= late_height
+        && s.distance <= 3.0
+    {
+        return KeeperDecision::BlockLate;
+    }
+    // Remate que no se puede bloquear con el cuerpo: estirada.
+    if s.speed > th::SHOT_SPEED && s.distance <= 5.0 && s.height <= th::HANDS_HEIGHT {
+        return KeeperDecision::SavingMove;
+    }
+    KeeperDecision::BasePosition
+}
+
 /// Decide la salida del arquero a un balón aéreo.
 ///
-/// Una cesión le prohíbe las manos (Ley 12); si el rival llega antes que él, no
-/// sale; un balón alto y lejos del cuerpo se despeja de puños en vez de
-/// intentar atraparlo.
+/// Es el árbol histórico (`Stay`/`Punch`/`Claim`), ahora resuelto por la
+/// jerarquía [`keeper_decision`]: una cesión le prohíbe las manos (Ley 12), un
+/// rival más cerca lo deja en la línea y un balón alto y lejos del cuerpo se
+/// despeja de puños.
 pub fn keeper_choice(
     ball_height: f32,
     distance_to_ball: f32,
     rival_distance: f32,
     backpass: bool,
 ) -> KeeperChoice {
-    if backpass {
+    let situation = KeeperSituation {
+        lateral: 0.0,
+        forward: distance_to_ball,
+        height: ball_height,
+        speed: 0.0,
+        distance: distance_to_ball,
+        body_angle: 0.0,
+        in_box: true,
+        hands_allowed: !backpass,
+        most_near: rival_distance >= distance_to_ball - 0.1,
+        intercepted: rival_distance < distance_to_ball - 0.1,
+        free_kick: false,
+        penalty: false,
+    };
+    // Un rival llega antes: no es su balón (comportamiento histórico).
+    if situation.intercepted {
         return KeeperChoice::Stay;
     }
-    if rival_distance < distance_to_ball - 0.1 {
-        return KeeperChoice::Stay;
-    }
-    if distance_to_ball > 3.0 {
-        return KeeperChoice::Stay;
-    }
-    if ball_height > 2.2 && distance_to_ball > 1.1 {
-        return KeeperChoice::Punch;
-    }
-    KeeperChoice::Claim
+    keeper_decision(&situation).legacy_choice(ball_height, distance_to_ball)
 }
 
 /// Con qué parte del cuerpo juega el arquero un balón que no puede tomar con
@@ -308,6 +537,180 @@ mod tests {
         assert_eq!(keeper_choice(1.8, 1.0, 4.0, false), KeeperChoice::Claim);
         // Balón alto y lejos del cuerpo: mejor puñetazo que manotear.
         assert_eq!(keeper_choice(2.6, 2.0, 5.0, false), KeeperChoice::Punch);
+    }
+
+    /// Situación base: balón delante, a la altura del cuerpo y sin rivales.
+    fn keeper_situation() -> KeeperSituation {
+        KeeperSituation {
+            lateral: 0.0,
+            forward: 1.0,
+            height: 1.2,
+            speed: 6.0,
+            distance: 1.0,
+            body_angle: 0.0,
+            in_box: true,
+            hands_allowed: true,
+            most_near: true,
+            intercepted: false,
+            free_kick: false,
+            penalty: false,
+        }
+    }
+
+    #[test]
+    fn a_ball_near_the_parallel_axis_is_blocked() {
+        // A 0,5 m del eje paralelo y lento: bloqueo, no estirada.
+        let situation = KeeperSituation {
+            lateral: 0.5,
+            forward: 0.6,
+            speed: 8.0,
+            distance: 0.9,
+            ..keeper_situation()
+        };
+        assert_eq!(keeper_decision(&situation), KeeperDecision::Block);
+        // El bloqueo se juega con las manos, no con los puños.
+        assert_eq!(
+            keeper_decision(&situation).legacy_choice(1.2, 0.9),
+            KeeperChoice::Claim
+        );
+    }
+
+    #[test]
+    fn a_ball_far_from_the_body_is_blocked_late_not_blocked() {
+        let situation = KeeperSituation {
+            lateral: 0.5,
+            forward: 2.0,
+            speed: 12.0,
+            distance: 2.2,
+            ..keeper_situation()
+        };
+        assert_eq!(keeper_decision(&situation), KeeperDecision::BlockLate);
+    }
+
+    #[test]
+    fn a_high_fly_ball_in_the_box_is_pressed() {
+        // Centro alto (2,2 m) a 5 m, el arquero llega antes que el rival.
+        let situation = KeeperSituation {
+            forward: 5.0,
+            height: 2.2,
+            distance: 5.0,
+            speed: 12.0,
+            ..keeper_situation()
+        };
+        assert_eq!(keeper_decision(&situation), KeeperDecision::Press);
+        // Un balón a 3 m de altura no es reclamable: no sale.
+        let high = KeeperSituation {
+            height: 3.0,
+            ..situation
+        };
+        assert_eq!(keeper_decision(&high), KeeperDecision::BasePosition);
+        // Un rival lo intercepta antes: tampoco sale.
+        let intercepted = KeeperSituation {
+            intercepted: true,
+            ..situation
+        };
+        assert_ne!(keeper_decision(&intercepted), KeeperDecision::Press);
+        // Fuera de los 7 m no sale.
+        let far = KeeperSituation {
+            forward: 8.0,
+            distance: 8.0,
+            ..situation
+        };
+        assert_eq!(keeper_decision(&far), KeeperDecision::BasePosition);
+    }
+
+    #[test]
+    fn a_ball_behind_the_body_returns_to_base_position() {
+        // Balón a espaldas del arquero: no puede reaccionar.
+        let situation = KeeperSituation {
+            lateral: 0.2,
+            forward: -1.5,
+            body_angle: 95.0,
+            distance: 1.5,
+            ..keeper_situation()
+        };
+        assert_eq!(keeper_decision(&situation), KeeperDecision::BasePosition);
+    }
+
+    #[test]
+    fn a_fast_shot_triggers_a_saving_move() {
+        let situation = KeeperSituation {
+            forward: 2.0,
+            height: 1.0,
+            speed: 80.0,
+            distance: 2.0,
+            ..keeper_situation()
+        };
+        assert_eq!(keeper_decision(&situation), KeeperDecision::SavingMove);
+        assert_eq!(
+            keeper_decision(&situation).legacy_choice(1.0, 2.0),
+            KeeperChoice::Stay,
+            "la estirada la ejecuta el motor de atajada, no el bloqueo"
+        );
+    }
+
+    #[test]
+    fn without_hands_there_is_no_press_or_block() {
+        // Cesión del compañero (Ley 12): sólo posición base.
+        let situation = KeeperSituation {
+            hands_allowed: false,
+            forward: 0.4,
+            distance: 0.4,
+            ..keeper_situation()
+        };
+        assert_eq!(keeper_decision(&situation), KeeperDecision::BasePosition);
+    }
+
+    #[test]
+    fn a_free_kick_moves_the_keeper_before_the_kick() {
+        let situation = KeeperSituation {
+            free_kick: true,
+            forward: 8.0,
+            distance: 8.0,
+            ..keeper_situation()
+        };
+        assert_eq!(keeper_decision(&situation), KeeperDecision::MoveFreeKick);
+    }
+
+    #[test]
+    fn the_penalty_variant_uses_a_narrower_reach() {
+        // A 1,0 m del eje lateral el penal ya queda fuera del alcance (0,9 m),
+        // mientras que en juego abierto todavía es bloqueo tardío (1,2 m).
+        let penalty = KeeperSituation {
+            lateral: 1.0,
+            forward: 1.0,
+            height: 1.5,
+            distance: 1.6,
+            penalty: true,
+            ..keeper_situation()
+        };
+        assert_eq!(keeper_decision(&penalty), KeeperDecision::BasePosition);
+        let open_play = KeeperSituation {
+            penalty: false,
+            ..penalty
+        };
+        assert_eq!(keeper_decision(&open_play), KeeperDecision::BlockLate);
+        // Un balón a 2,6 m de altura no se bloquea en un penal.
+        let high = KeeperSituation {
+            lateral: 0.2,
+            height: 2.6,
+            ..penalty
+        };
+        assert_eq!(keeper_decision(&high), KeeperDecision::BasePosition);
+    }
+
+    #[test]
+    fn the_body_axes_are_measured_from_the_facing() {
+        // Mirando a +x, un balón a +y está sobre el eje paralelo izquierdo y
+        // uno delante está en el eje adelante.
+        let ahead = KeeperSituation::from_ball(Vec2::X, Vec2::new(5.0, 0.0), Vec2::ZERO, 1.0, 4.0);
+        assert!((ahead.forward - 5.0).abs() < 1e-4);
+        assert!(ahead.lateral.abs() < 1e-4);
+        assert!(ahead.body_angle < 1.0);
+        let side = KeeperSituation::from_ball(Vec2::X, Vec2::new(0.0, 1.0), Vec2::ZERO, 1.0, 4.0);
+        assert!(side.lateral > 0.99);
+        assert!(side.forward.abs() < 1e-4);
+        assert!((side.body_angle - 90.0).abs() < 1.0);
     }
 
     #[test]

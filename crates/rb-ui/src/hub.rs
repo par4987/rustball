@@ -156,7 +156,8 @@ pub fn kind_for_screen(screen: Screen) -> CardKind {
         | Screen::CareerSquad
         | Screen::CareerContracts
         | Screen::CareerHistory
-        | Screen::CareerJobs => CardKind::Career,
+        | Screen::CareerJobs
+        | Screen::CareerAcademy => CardKind::Career,
         Screen::LegendSetup
         | Screen::LegendHub
         | Screen::LegendStats
@@ -279,6 +280,7 @@ pub fn hint_for_screen(screen: Screen) -> &'static str {
         Screen::CareerContracts => "Contratos y salarios",
         Screen::CareerHistory => "Palmarés e historial",
         Screen::CareerJobs => "Ofertas de trabajo",
+        Screen::CareerAcademy => "Cantera y desarrollo",
         Screen::LegendSetup => "Creá tu jugador",
         Screen::LegendHub => "Tu carrera como jugador",
         Screen::LegendStats => "Estadísticas de la leyenda",

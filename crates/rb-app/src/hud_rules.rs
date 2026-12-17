@@ -52,6 +52,22 @@ fn half_duration_minutes(engine: &MatchEngine, half: u8) -> f32 {
     }
 }
 
+/// Descuento anunciado de una mitad ya cerrada (evento `AddedTime`), en segundos.
+fn added_seconds_for_half(engine: &MatchEngine, half: u8) -> f32 {
+    if half == 0 {
+        return 0.0;
+    }
+    engine
+        .events()
+        .iter()
+        .filter_map(|event| match event.kind {
+            MatchEventKind::AddedTime { seconds } => Some(seconds as f32),
+            _ => None,
+        })
+        .nth(half as usize - 1)
+        .unwrap_or(0.0)
+}
+
 /// Segundos de juego del inicio de la mitad en curso.
 ///
 /// `MatchClock::elapsed` acumula todo el partido (con los descuentos de las
@@ -59,25 +75,40 @@ fn half_duration_minutes(engine: &MatchEngine, half: u8) -> f32 {
 /// ya cerradas y su descuento anunciado (evento `AddedTime`).
 fn half_start_elapsed(engine: &MatchEngine) -> f32 {
     let half = engine.clock.half.clamp(1, 4);
-    let added: Vec<f32> = engine
-        .events()
-        .iter()
-        .filter_map(|event| match event.kind {
-            MatchEventKind::AddedTime { seconds } => Some(seconds as f32),
-            _ => None,
+    (1..half)
+        .map(|previous| {
+            half_duration_minutes(engine, previous) * 60.0
+                + added_seconds_for_half(engine, previous)
         })
-        .collect();
-    let mut start = 0.0;
-    for previous in 1..half {
-        start += half_duration_minutes(engine, previous) * 60.0;
-        start += added.get(previous as usize - 1).copied().unwrap_or(0.0);
-    }
-    start
+        .sum()
 }
 
 /// Segundos jugados de la mitad en curso (descontando mitades anteriores).
 pub fn seconds_into_half(engine: &MatchEngine) -> f32 {
     (engine.clock.elapsed - half_start_elapsed(engine)).max(0.0)
+}
+
+/// Mitad y segundos que corresponden mostrar en el reloj del HUD.
+///
+/// En un descanso el reloj queda congelado al cierre de la mitad anterior: se
+/// sigue mostrando esa mitad con su descuento (`45+`, `90+`, `105+`) en vez de
+/// adelantar la mitad que todavía no empezó. Fuera de los descansos es la
+/// mitad en curso con los segundos jugados de ella.
+pub fn hud_clock(engine: &MatchEngine) -> (u8, u32) {
+    use rb_sim::MatchPhase;
+    let shown_half = match engine.phase {
+        MatchPhase::HalfTime => 1,
+        MatchPhase::ExtraTimeBreak if engine.clock.half <= 3 => 2,
+        MatchPhase::ExtraTimeBreak => 3,
+        _ => engine.clock.half.clamp(1, 4),
+    };
+    if shown_half < engine.clock.half {
+        let seconds = half_duration_minutes(engine, shown_half) * 60.0
+            + added_seconds_for_half(engine, shown_half);
+        (shown_half, seconds.max(0.0) as u32)
+    } else {
+        (shown_half, seconds_into_half(engine) as u32)
+    }
 }
 
 /// Valor para el indicador `+N` del reloj: sólo al entrar al descuento (cuando
@@ -174,17 +205,55 @@ pub fn team_cards(engine: &MatchEngine) -> [CardTally; 2] {
     })
 }
 
-/// Último evento del partido con texto en el HUD (con vida completa: el cartel
-/// se queda hasta que lo reemplaza el siguiente).
+/// Segundos que un evento de juego queda en el ticker del HUD antes de
+/// apagarse. Los descansos no usan esto: se muestran por fase.
+pub const EVENT_TICKER_LIFE: f32 = 7.0;
+
+/// Cartel que corresponde a la fase actual cuando el reloj no corre.
+///
+/// El entretiempo sólo existe entre mitades: si el partido se juega, aunque el
+/// último evento haya sido el descanso, no se muestra. El alargue tiene dos
+/// descansos distintos (fin del tiempo reglamentario y descanso entre partes),
+/// que se distinguen por la mitad del reloj.
+fn phase_event_label(engine: &MatchEngine) -> Option<&'static str> {
+    use rb_sim::MatchPhase;
+    // Textos cortos: el ticker del HUD mide ~13 caracteres por línea.
+    match engine.phase {
+        MatchPhase::HalfTime => Some("Entretiempo"),
+        MatchPhase::ExtraTimeBreak if engine.clock.half <= 3 => Some("Fin de los 90"),
+        MatchPhase::ExtraTimeBreak => Some("Descanso ET"),
+        MatchPhase::Shootout => Some("Penales"),
+        MatchPhase::Finished => Some("Final"),
+        _ => None,
+    }
+}
+
+/// Último evento del partido con texto en el HUD.
+///
+/// En los descansos manda la fase (entretiempo, fin del tiempo reglamentario,
+/// descanso del alargue) en vez del último evento jugado. Fuera de ellos el
+/// cartel envejece con el reloj: un gol de hace un minuto ya no se muestra y,
+/// sobre todo, el cartel del entretiempo no sobrevive al segundo tiempo.
 pub fn latest_event(engine: &MatchEngine) -> Option<HudEvent> {
-    engine
-        .events()
-        .iter()
-        .rev()
-        .find_map(|event| {
-            crate::window_ui::describe_event(engine, &event.kind).map(|(label, _)| label)
-        })
-        .map(|label| HudEvent::new(label, 1.0))
+    if let Some(label) = phase_event_label(engine) {
+        return Some(HudEvent::new(label, 1.0));
+    }
+    let (label, minute) = engine.events().iter().rev().find_map(|event| {
+        // Los hitos de descanso/final los dibuja la fase, no el ticker.
+        if matches!(
+            event.kind,
+            MatchEventKind::HalfTime
+                | MatchEventKind::ExtraTime
+                | MatchEventKind::FullTime
+                | MatchEventKind::AddedTime { .. }
+        ) {
+            return None;
+        }
+        crate::window_ui::describe_event(engine, &event.kind).map(|(label, _)| (label, event.minute))
+    })?;
+    let age_seconds = ((engine.clock.minute() - minute) * 60.0).max(0.0);
+    let life = 1.0 - age_seconds / EVENT_TICKER_LIFE;
+    (life > 0.0).then(|| HudEvent::new(label, life))
 }
 
 // ---------------------------------------------------------------------------
@@ -766,22 +835,135 @@ mod tests {
         // Sin eventos no hay cartel.
         assert_eq!(latest_event(&engine), None);
         // Un partido completo genera eventos con texto: el cartel toma el
-        // último que se puede describir.
+        // último que se puede describir (al final manda la fase).
         engine.set_time_scale(rb_sim::DEFAULT_TIME_SCALE);
         engine.simulate_to_end();
         let event = latest_event(&engine).expect("el partido generó eventos");
         assert!(!event.label.is_empty());
+        assert_eq!(event.label, "Final");
         assert_eq!(event.life, 1.0);
-        // El texto coincide con el del último evento describible.
-        let expected = engine
-            .events()
-            .iter()
-            .rev()
-            .find_map(|event| {
-                crate::window_ui::describe_event(&engine, &event.kind).map(|(label, _)| label)
-            })
-            .unwrap();
-        assert_eq!(event.label, expected);
+    }
+
+    #[test]
+    fn half_time_banner_only_shows_between_halves() {
+        use rb_sim::{MatchEvent, MatchPhase};
+        let mut engine = engine_for_rules();
+        // Entretiempo: la fase manda aunque el reloj ya marque la 2.ª mitad.
+        engine.clock.half = 2;
+        engine.clock.elapsed = 45.0 * 60.0 + 60.0;
+        engine.phase = MatchPhase::HalfTime;
+        engine.events.push(MatchEvent {
+            minute: 46.0,
+            kind: MatchEventKind::HalfTime,
+        });
+        let banner = latest_event(&engine).expect("cartel del entretiempo");
+        assert_eq!(banner.label, "Entretiempo");
+        // Ya en juego, 2T 52': el cartel del entretiempo no puede sobrevivir.
+        engine.phase = MatchPhase::Playing;
+        engine.clock.elapsed = 52.0 * 60.0;
+        assert_eq!(latest_event(&engine), None);
+        // Un evento reciente sí se muestra, y se apaga con el correr del reloj.
+        engine.events.push(MatchEvent {
+            minute: 52.0,
+            kind: MatchEventKind::PenaltyAwarded {
+                team: engine.teams[0].team_id,
+            },
+        });
+        let fresh = latest_event(&engine).expect("evento reciente");
+        assert!(fresh.life > 0.9, "recién ocurrido: {}", fresh.life);
+        engine.clock.elapsed = 58.0 * 60.0;
+        assert_eq!(latest_event(&engine), None, "a los 7 s el cartel se apagó");
+    }
+
+    #[test]
+    fn extra_time_breaks_announce_their_own_phase() {
+        use rb_sim::MatchPhase;
+        let mut engine = engine_for_rules();
+        // Fin del tiempo reglamentario: descanso previo a la 1.ª parte del alargue.
+        engine.clock.half = 3;
+        engine.clock.elapsed = 90.0 * 60.0 + 180.0;
+        engine.phase = MatchPhase::ExtraTimeBreak;
+        assert_eq!(latest_event(&engine).unwrap().label, "Fin de los 90");
+        // Descanso entre las dos partes del alargue.
+        engine.clock.half = 4;
+        engine.clock.elapsed = 105.0 * 60.0 + 240.0;
+        assert_eq!(latest_event(&engine).unwrap().label, "Descanso ET");
+        // Jugando el alargue no hay cartel de descanso.
+        engine.phase = MatchPhase::Playing;
+        assert_ne!(
+            latest_event(&engine).map(|event| event.label),
+            Some("Entretiempo".to_string())
+        );
+    }
+
+    #[test]
+    fn seconds_into_half_discounts_closed_halves_and_their_stoppage() {
+        use rb_sim::MatchEvent;
+        let mut engine = engine_for_rules();
+        engine.clock.half = 2;
+        // Segundo tiempo: 45 minutos de la 1.ª mitad + 2 de descuento + 5 jugados.
+        engine.events.push(MatchEvent {
+            minute: 45.0,
+            kind: MatchEventKind::AddedTime { seconds: 120 },
+        });
+        engine.clock.elapsed = 45.0 * 60.0 + 120.0 + 5.0 * 60.0;
+        assert!((seconds_into_half(&engine) - 5.0 * 60.0).abs() < 0.01);
+        assert_eq!(clock_added_time(&engine), 0, "todavía no hay descuento en 2T");
+        engine.clock.elapsed += 40.0 * 60.0;
+        let added = clock_added_time(&engine);
+        assert!(added > 0, "en el final de la mitad se anuncia el descuento");
+    }
+
+    #[test]
+    fn hud_clock_labels_every_phase() {
+        use rb_sim::{MatchEvent, MatchPhase};
+        let mut engine = engine_for_rules();
+        // Descuentos anunciados: 1T +2 y 2T +3.
+        for seconds in [120u16, 180] {
+            engine.events.push(MatchEvent {
+                minute: 0.0,
+                kind: MatchEventKind::AddedTime { seconds },
+            });
+        }
+        let label = |engine: &MatchEngine| {
+            let (half, seconds) = hud_clock(engine);
+            format!(
+                "{} {}",
+                rb_render::half_label(half),
+                rb_render::format_match_minute(seconds, half)
+            )
+        };
+        // 2T en juego: minuto 52, no un acumulado de 97.
+        engine.clock.half = 2;
+        engine.clock.elapsed = 45.0 * 60.0 + 120.0 + 7.0 * 60.0;
+        engine.phase = MatchPhase::Playing;
+        assert_eq!(label(&engine), "2T 52'");
+        // Entretiempo: el reloj queda en el cierre de la 1.ª mitad.
+        engine.clock.elapsed = 45.0 * 60.0 + 120.0;
+        engine.phase = MatchPhase::HalfTime;
+        assert_eq!(label(&engine), "1T 45+2'");
+        // Fin del tiempo reglamentario: 2.ª mitad cerrada en 90+3.
+        engine.clock.half = 3;
+        engine.clock.elapsed = 90.0 * 60.0 + 300.0;
+        engine.phase = MatchPhase::ExtraTimeBreak;
+        assert_eq!(label(&engine), "2T 90+3'");
+        // Descanso entre las partes del alargue: 1.ª parte cerrada en 105+.
+        engine.events.push(MatchEvent {
+            minute: 0.0,
+            kind: MatchEventKind::AddedTime { seconds: 60 },
+        });
+        engine.clock.half = 4;
+        engine.clock.elapsed = 105.0 * 60.0 + 360.0;
+        engine.phase = MatchPhase::ExtraTimeBreak;
+        assert_eq!(label(&engine), "ET1 105+1'");
+        // Jugando el alargue el reloj sigue sumando sobre 105 y 120.
+        engine.clock.half = 3;
+        engine.clock.elapsed = 90.0 * 60.0 + 300.0 + 10.0 * 60.0;
+        engine.phase = MatchPhase::Playing;
+        assert_eq!(label(&engine), "ET1 100'");
+        engine.clock.half = 4;
+        engine.clock.elapsed = 105.0 * 60.0 + 360.0 + 15.0 * 60.0 + 95.0;
+        assert_eq!(label(&engine), "ET2 120+2'");
     }
 
     #[test]

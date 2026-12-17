@@ -126,3 +126,57 @@ fn career_round_played_in_the_window_records_the_score() {
     assert_eq!(entry.points, if next.home == team { 3 } else { 0 });
     assert!(!state.message.as_ref().map(|m| m.error).unwrap_or(true));
 }
+
+#[test]
+fn career_academy_screen_shows_the_youth_intake_and_retirements() {
+    let mut state = AppState::sample();
+    state.navigate(Screen::CareerSetup);
+    activate_label(&mut state, "Iniciar carrera");
+
+    // Antes de cerrar la primera temporada todavía no hay informe.
+    activate_label(&mut state, "Cantera y desarrollo");
+    assert_eq!(state.screen, Screen::CareerAcademy);
+    assert!(state
+        .view()
+        .to_text()
+        .contains("No hay informes de cantera"));
+    activate_label(&mut state, "Volver");
+
+    // Al avanzar la temporada la cantera deja su camada y el registro de
+    // potenciales, y la pantalla lo muestra.
+    activate_label(&mut state, "Simular resto de la temporada");
+    activate_label(&mut state, "Nueva temporada");
+    activate_label(&mut state, "Cantera y desarrollo");
+    let text = state.view().to_text();
+    assert!(text.contains("Cantera temporada"), "{text}");
+    assert!(text.contains("promovidos"), "{text}");
+    assert!(text.contains("Potenciales registrados"), "{text}");
+    let career = state.career.as_ref().unwrap();
+    assert!(career.last_intake().is_some());
+    assert!(career
+        .last_intake()
+        .map(|intake| !intake.prospects.is_empty())
+        .unwrap_or(false));
+}
+
+#[test]
+fn career_consecutive_seasons_run_the_lifecycle_without_panics() {
+    let mut state = AppState::sample();
+    state.navigate(Screen::CareerSetup);
+    activate_label(&mut state, "Iniciar carrera");
+    let team = state.career.as_ref().unwrap().team;
+
+    for played in 0..3 {
+        activate_label(&mut state, "Simular resto de la temporada");
+        activate_label(&mut state, "Nueva temporada");
+
+        let career = state.career.as_ref().unwrap();
+        assert_eq!(career.history.len(), played + 1);
+        // La plantilla se rearma: dentro de los límites y con potenciales.
+        let squad = state.world.team(team).expect("el club sigue en el mundo").squad.clone();
+        assert!(squad.len() >= rb_ui::CAREER_MIN_SQUAD);
+        assert!(squad.len() <= career.max_squad(&state.world));
+        assert!(squad.iter().any(|player| career.potential_of(*player).is_some()));
+        assert!(state.world.validate().is_empty(), "{:?}", state.world.validate());
+    }
+}

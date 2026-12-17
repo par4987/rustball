@@ -340,8 +340,9 @@ fn watch(
         hud.away_color = away_color;
         hud.home_score = engine.teams[0].score;
         hud.away_score = engine.teams[1].score;
-        hud.clock_seconds = engine.clock.elapsed as u32;
-        hud.half = engine.clock.half;
+        let (half, clock) = super::hud_rules::hud_clock(&engine);
+        hud.half = half;
+        hud.clock_seconds = clock;
         hud.stoppage_seconds = super::hud_rules::clock_added_time(&engine);
         draw_hud(&mut fb, &hud, &sprites, Some(engine.ball.pos));
         if let Some((notice, life)) = &mut coach_notice {

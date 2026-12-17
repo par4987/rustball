@@ -74,6 +74,13 @@
 //! de partido ([`VoiceEngine::set_clock`]): si la jugada ya pasó, se descarta en
 //! vez de relatarse tarde, y lo mismo vale para los clips ya sintetizados.
 //!
+//! Encima de esa velocidad global, cada línea trae su [`Prosody`]: un gol se
+//! dice más rápido y sin pausa de entrada, el contexto se cuenta más calmo y
+//! con aire, y las jugadas de cierre bajan el ritmo. El tono se aplica al armar
+//! el clip (remuestreo + ganancia + pausas), nunca al sintetizar, así que la
+//! caché sigue guardando una sola versión por frase y el ajuste global del
+//! usuario sigue mandando (la velocidad efectiva es global × línea).
+//!
 //! # Síntesis asíncrona
 //!
 //! Sintetizar una frase nueva cuesta segundos (carga del modelo Piper
@@ -108,6 +115,7 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use crate::commentary::CommentaryLine;
+use crate::narrative::NarrativeCategory;
 use crate::settings::{DEFAULT_COMMENTARY_SPEED, MAX_COMMENTARY_SPEED, MIN_COMMENTARY_SPEED};
 use crate::stadium::StadiumEvent;
 use crate::wav::{decode_wav, pcm16le_to_f32, resample_linear};
@@ -156,8 +164,14 @@ pub const VOICE_PREWARM_CAPACITY: usize = VOICE_CACHE_CAPACITY;
 
 /// Conectores cortos de alta frecuencia que conviene tener sintetizados antes
 /// del partido: son los que más se repiten en el relato.
-pub const FREQUENT_CALLS: [&str; 6] =
-    ["¡Le pegó!", "Tiro de esquina", "Offside", "¡Gol!", "Falta", "Buen pase"];
+pub const FREQUENT_CALLS: [&str; 6] = [
+    "¡Le pegó!",
+    "Tiro de esquina",
+    "Offside",
+    "¡Gol!",
+    "Falta",
+    "Buen pase",
+];
 
 /// Frecuencia de muestreo por defecto de un modelo Piper sin config.
 pub const PIPER_DEFAULT_SAMPLE_RATE: u32 = 22_050;
@@ -466,7 +480,164 @@ impl VoiceCache {
     }
 }
 
-/// Pedido de voz: qué decir y con qué prioridad.
+/// Expresividad de una línea: cómo se dice, no qué se dice.
+///
+/// La velocidad es un multiplicador sobre la velocidad global del motor
+/// ([`VoiceEngine::set_speed`]), así el ajuste del usuario sigue mandando. El
+/// énfasis es una ganancia sobre las muestras y las pausas son silencios (en
+/// segundos) antes y después de la frase.
+///
+/// Se aplica al armar el clip, no al sintetizar: la caché guarda el PCM crudo
+/// de cada frase y cambiar el tono no la invalida.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Prosody {
+    /// Multiplicador de velocidad (1.0 = la velocidad global).
+    pub speed: f32,
+    /// Ganancia de énfasis (1.0 = sin cambio; menos de 1 suena más calmo).
+    pub gain: f32,
+    /// Silencio antes de la frase, en segundos.
+    pub lead_pause: f32,
+    /// Silencio después de la frase, en segundos.
+    pub tail_pause: f32,
+}
+
+impl Prosody {
+    /// Sin cambios: es la prosodia del texto suelto.
+    pub const NORMAL: Prosody = Prosody {
+        speed: 1.0,
+        gain: 1.0,
+        lead_pause: 0.0,
+        tail_pause: 0.0,
+    };
+
+    /// Gol: rápido, exaltado y sin pausa de entrada.
+    pub const GOAL: Prosody = Prosody {
+        speed: 1.15,
+        gain: 1.0,
+        lead_pause: 0.0,
+        tail_pause: 0.18,
+    };
+
+    /// Ocasión (remate, atajada, córner, penal): se acelera con la jugada.
+    pub const CHANCE: Prosody = Prosody {
+        speed: 1.08,
+        gain: 0.96,
+        lead_pause: 0.0,
+        tail_pause: 0.10,
+    };
+
+    /// Falta o tarjeta: pausa corta para el silbato y tono más grave.
+    pub const FOUL: Prosody = Prosody {
+        speed: 1.0,
+        gain: 0.94,
+        lead_pause: 0.02,
+        tail_pause: 0.10,
+    };
+
+    /// Cierre (añadido, final): más reposado, con aire después.
+    pub const FINAL: Prosody = Prosody {
+        speed: 0.92,
+        gain: 0.95,
+        lead_pause: 0.04,
+        tail_pause: 0.30,
+    };
+
+    /// Contexto tranquilo (posesión, pases, dureza, estilo, aburrimiento).
+    pub const CONTEXT: Prosody = Prosody {
+        speed: 0.9,
+        gain: 0.85,
+        lead_pause: 0.08,
+        tail_pause: 0.18,
+    };
+
+    /// Momentum: el partido cambia de dueño, un poco más de energía.
+    pub const MOMENTUM: Prosody = Prosody {
+        speed: 1.0,
+        gain: 0.92,
+        lead_pause: 0.03,
+        tail_pause: 0.10,
+    };
+
+    /// Torneo: dato de contexto, tono calmo.
+    pub const TOURNAMENT: Prosody = Prosody {
+        speed: 0.95,
+        gain: 0.9,
+        lead_pause: 0.05,
+        tail_pause: 0.15,
+    };
+
+    /// Prosodia de un evento puntual.
+    pub fn for_event(event: StadiumEvent) -> Self {
+        match event {
+            StadiumEvent::Goal { .. } => Prosody::GOAL,
+            StadiumEvent::Penalty
+            | StadiumEvent::Shot { .. }
+            | StadiumEvent::Save
+            | StadiumEvent::Corner => Prosody::CHANCE,
+            StadiumEvent::Foul | StadiumEvent::FreeKick | StadiumEvent::Card { .. } => {
+                Prosody::FOUL
+            }
+            StadiumEvent::AddedTime | StadiumEvent::FullTime => Prosody::FINAL,
+        }
+    }
+
+    /// Prosodia de una categoría de contexto.
+    pub fn for_category(category: NarrativeCategory) -> Self {
+        match category {
+            NarrativeCategory::Event => Prosody::NORMAL,
+            NarrativeCategory::Momentum => Prosody::MOMENTUM,
+            NarrativeCategory::Tournament => Prosody::TOURNAMENT,
+            NarrativeCategory::Roughness
+            | NarrativeCategory::Possession
+            | NarrativeCategory::Passing
+            | NarrativeCategory::Style
+            | NarrativeCategory::Boredom => Prosody::CONTEXT,
+        }
+    }
+
+    /// Prosodia de una línea: manda el evento y, si no hay, la categoría.
+    pub fn for_line(line: &CommentaryLine) -> Self {
+        match line.event {
+            Some(event) => Prosody::for_event(event),
+            None => Prosody::for_category(line.category),
+        }
+    }
+
+    /// Pausa total (entrada + salida), en segundos.
+    pub fn total_pause(&self) -> f32 {
+        self.lead_pause.max(0.0) + self.tail_pause.max(0.0)
+    }
+
+    /// Acota los campos a valores usables: un llamador externo puede armar su
+    /// propia prosodia y el motor no debe amplificar ni colgarse.
+    fn sanitized(self) -> Self {
+        let speed = if self.speed.is_finite() {
+            self.speed.clamp(0.5, 2.0)
+        } else {
+            1.0
+        };
+        let gain = if self.gain.is_finite() {
+            self.gain.clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
+        let pause = |seconds: f32| {
+            if seconds.is_finite() {
+                seconds.clamp(0.0, 1.0)
+            } else {
+                0.0
+            }
+        };
+        Self {
+            speed,
+            gain,
+            lead_pause: pause(self.lead_pause),
+            tail_pause: pause(self.tail_pause),
+        }
+    }
+}
+
+/// Pedido de voz: qué decir, con qué prioridad y con qué tono.
 #[derive(Debug, Clone, PartialEq)]
 pub struct VoiceRequest {
     /// Frase principal (cuerpo del relato).
@@ -477,6 +648,8 @@ pub struct VoiceRequest {
     pub priority: u8,
     /// Vencimiento en el reloj de partido (`None` = no vence).
     pub expires_at: Option<f32>,
+    /// Tono con el que se dice (velocidad relativa, énfasis y pausas).
+    pub prosody: Prosody,
 }
 
 impl VoiceRequest {
@@ -487,6 +660,7 @@ impl VoiceRequest {
             prefix: None,
             priority,
             expires_at: None,
+            prosody: Prosody::NORMAL,
         }
     }
 
@@ -501,6 +675,9 @@ impl VoiceRequest {
             // La voz vence un poco después que el texto: si la jugada ya pasó,
             // no se gasta tiempo en sintetizarla ni en decirla.
             expires_at: Some(line.expires_at() + VOICE_EXPIRY_GRACE),
+            // El tono lo decide el tipo de línea: un gol se grita, el contexto
+            // se cuenta tranquilo.
+            prosody: Prosody::for_line(line),
         }
     }
 
@@ -522,7 +699,13 @@ impl VoiceRequest {
         self
     }
 
-/// Texto completo que se pronuncia.
+    /// Cambia el tono con el que se dice la frase.
+    pub fn with_prosody(mut self, prosody: Prosody) -> Self {
+        self.prosody = prosody;
+        self
+    }
+
+    /// Texto completo que se pronuncia.
     pub fn spoken_text(&self) -> String {
         match &self.prefix {
             Some(prefix) => format!("{prefix} {}", self.text),
@@ -1774,11 +1957,7 @@ impl VoiceEngine {
             }
         }
         samples.extend_from_slice(&phrase);
-        Some(VoiceClip {
-            samples: speed_pcm(&samples, self.speed),
-            text: request.spoken_text(),
-            priority: request.priority,
-        })
+        Some(self.render_clip(request, &samples))
     }
 
     /// ¿Están en caché todos los segmentos del pedido (frase y prefijo)?
@@ -1826,11 +2005,43 @@ impl VoiceEngine {
             }
         }
         samples.extend_from_slice(&phrase);
-        Some(VoiceClip {
-            samples: speed_pcm(&samples, self.speed),
+        Some(self.render_clip(request, &samples))
+    }
+
+    /// Arma el clip final aplicando la prosodia del pedido.
+    ///
+    /// La velocidad efectiva es la global por la de la línea (recortada a la
+    /// escala del motor), así el ajuste del usuario sigue siendo configurable.
+    /// Después del remuestreo se aplica el énfasis y se agregan las pausas de
+    /// entrada y salida: la caché guarda la síntesis cruda y no se invalida al
+    /// cambiar el tono.
+    fn render_clip(&self, request: &VoiceRequest, samples: &[f32]) -> VoiceClip {
+        let prosody = request.prosody.sanitized();
+        let speed = if self.speed.is_finite() {
+            (self.speed * prosody.speed).clamp(MIN_COMMENTARY_SPEED, MAX_COMMENTARY_SPEED)
+        } else {
+            DEFAULT_COMMENTARY_SPEED
+        };
+        let mut shaped = speed_pcm(samples, speed);
+        if (prosody.gain - 1.0).abs() > f32::EPSILON {
+            for sample in &mut shaped {
+                *sample = (*sample * prosody.gain).clamp(-1.0, 1.0);
+            }
+        }
+        let lead = pause_samples(self.sample_rate, prosody.lead_pause);
+        let tail = pause_samples(self.sample_rate, prosody.tail_pause);
+        if lead > 0 || tail > 0 {
+            let mut with_pauses = Vec::with_capacity(lead + shaped.len() + tail);
+            with_pauses.resize(lead, 0.0);
+            with_pauses.extend_from_slice(&shaped);
+            with_pauses.resize(with_pauses.len() + tail, 0.0);
+            shaped = with_pauses;
+        }
+        VoiceClip {
+            samples: shaped,
             text: request.spoken_text(),
             priority: request.priority,
-        })
+        }
     }
 
     fn synthesize_segment(&mut self, text: &str) -> Option<Arc<Vec<f32>>> {
@@ -1847,6 +2058,11 @@ impl VoiceEngine {
         }
         Some(self.cache.insert(key, samples))
     }
+}
+
+/// Muestras de silencio para una pausa de `seconds` a `sample_rate` Hz.
+fn pause_samples(sample_rate: u32, seconds: f32) -> usize {
+    (sample_rate as f32 * seconds.max(0.0)) as usize
 }
 
 impl std::fmt::Debug for VoiceEngine {
@@ -2739,6 +2955,137 @@ mod tests {
     }
 
     #[test]
+    fn prosody_catalog_is_sane_and_distinct() {
+        let presets = [
+            Prosody::NORMAL,
+            Prosody::GOAL,
+            Prosody::CHANCE,
+            Prosody::FOUL,
+            Prosody::FINAL,
+            Prosody::CONTEXT,
+            Prosody::MOMENTUM,
+            Prosody::TOURNAMENT,
+        ];
+        for prosody in presets {
+            assert!((0.5..=2.0).contains(&prosody.speed), "{prosody:?}");
+            assert!((0.0..=1.0).contains(&prosody.gain), "{prosody:?}");
+            assert!(prosody.total_pause() >= 0.0, "{prosody:?}");
+        }
+        // El gol se grita y el contexto se cuenta tranquilo.
+        let goal = Prosody::GOAL;
+        let context = Prosody::CONTEXT;
+        let final_whistle = Prosody::FINAL;
+        assert!(goal.speed > context.speed);
+        assert!(goal.gain > context.gain);
+        assert!(goal.speed > final_whistle.speed);
+        assert!(Prosody::FINAL.total_pause() >= Prosody::GOAL.total_pause());
+    }
+
+    #[test]
+    fn prosody_follows_the_type_of_line() {
+        let goal = CommentaryLine {
+            event: Some(StadiumEvent::Goal { home: true }),
+            ..line("¡Gol!", NarrativeCategory::Event)
+        };
+        let shot = CommentaryLine {
+            event: Some(StadiumEvent::Shot { on_target: true }),
+            ..line("¡Remate!", NarrativeCategory::Event)
+        };
+        let foul = CommentaryLine {
+            event: Some(StadiumEvent::Foul),
+            ..line("¡Falta!", NarrativeCategory::Event)
+        };
+        let final_whistle = CommentaryLine {
+            event: Some(StadiumEvent::FullTime),
+            ..line("¡Final!", NarrativeCategory::Event)
+        };
+        assert_eq!(Prosody::for_line(&goal), Prosody::GOAL);
+        assert_eq!(Prosody::for_line(&shot), Prosody::CHANCE);
+        assert_eq!(Prosody::for_line(&foul), Prosody::FOUL);
+        assert_eq!(Prosody::for_line(&final_whistle), Prosody::FINAL);
+        assert_eq!(
+            Prosody::for_line(&line("posesión", NarrativeCategory::Possession)),
+            Prosody::CONTEXT
+        );
+        assert_eq!(
+            Prosody::for_line(&line("momentum", NarrativeCategory::Momentum)),
+            Prosody::MOMENTUM
+        );
+        assert_eq!(
+            Prosody::for_line(&line("torneo", NarrativeCategory::Tournament)),
+            Prosody::TOURNAMENT
+        );
+        // El pedido de voz se lleva la prosodia de la línea.
+        assert_eq!(VoiceRequest::from_line(&goal, None).prosody, Prosody::GOAL);
+        assert_eq!(
+            VoiceRequest::from_line(&line("posesión", NarrativeCategory::Possession), None).prosody,
+            Prosody::CONTEXT
+        );
+    }
+
+    #[test]
+    fn prosody_shapes_length_level_and_pauses() {
+        let raw = vec![0.5f32; 44_100];
+        let (mut engine, _log) = engine_with_fake(raw.clone());
+        engine.set_speed(1.0);
+        engine.cache.insert(normalize_text("hola"), raw);
+        let request = |prosody| VoiceRequest::new("hola", 50).with_prosody(prosody);
+        let goal = engine
+            .clip_from_cache(&request(Prosody::GOAL))
+            .expect("clip");
+        let context = engine
+            .clip_from_cache(&request(Prosody::CONTEXT))
+            .expect("clip");
+        // El gol se dice más rápido: menos muestras que el contexto calmo.
+        assert!(goal.samples.len() < context.samples.len());
+        // Sin pausa de entrada el gol arranca con la voz.
+        assert_eq!(goal.samples[0], 0.5);
+        // El contexto arranca con silencio y baja el énfasis.
+        let lead = pause_samples(44_100, Prosody::CONTEXT.lead_pause);
+        assert!(lead > 0);
+        assert!(context.samples[..lead].iter().all(|sample| *sample == 0.0));
+        assert!((context.samples[lead] - 0.425).abs() < 1e-6);
+        // El cierre termina con aire.
+        let final_whistle = engine
+            .clip_from_cache(&request(Prosody::FINAL))
+            .expect("clip");
+        assert_eq!(final_whistle.samples.last(), Some(&0.0));
+        // La prosodia no altera el texto ni la caché de frases.
+        assert_eq!(goal.text, "hola");
+        assert_eq!(engine.cache.len(), 1);
+        assert_eq!(engine.cache.peek("hola").expect("frase").len(), 44_100);
+    }
+
+    #[test]
+    fn prosody_multiplies_the_global_speed() {
+        let raw = vec![0.4f32; 44_100];
+        let (mut engine, _log) = engine_with_fake(raw.clone());
+        engine.cache.insert(normalize_text("hola"), raw);
+        let request = VoiceRequest::new("hola", 50).with_prosody(Prosody::GOAL);
+        engine.set_speed(1.0);
+        let normal = engine.clip_from_cache(&request).expect("clip");
+        engine.set_speed(2.0);
+        let fast = engine.clip_from_cache(&request).expect("clip");
+        assert!(fast.samples.len() < normal.samples.len());
+        // El ajuste global se sigue leyendo y recortando.
+        assert_eq!(engine.speed(), 2.0);
+        engine.set_speed(99.0);
+        assert_eq!(engine.speed(), MAX_COMMENTARY_SPEED);
+    }
+
+    #[test]
+    fn prosody_application_is_deterministic() {
+        let raw = vec![0.3f32; 1_000];
+        let (mut engine, _log) = engine_with_fake(raw.clone());
+        engine.cache.insert(normalize_text("hola"), raw);
+        let request = VoiceRequest::new("hola", 50).with_prosody(Prosody::CHANCE);
+        assert_eq!(
+            engine.clip_from_cache(&request),
+            engine.clip_from_cache(&request)
+        );
+    }
+
+    #[test]
     fn clip_exports_wav() {
         let clip = VoiceClip {
             samples: vec![0.0, 0.5, -0.5],
@@ -2756,12 +3103,12 @@ mod tests {
         let (mut engine, log) = engine_with_fake(vec![0.5; 10]);
         // Este test mide el armado crudo de segmentos: sin acelerar.
         engine.set_speed(1.0);
-        assert!(engine.enqueue_line(&line("buen pase", NarrativeCategory::Passing)));
+        assert!(engine.enqueue_text("buen pase", 50));
         // Cambiar el prefijo dinámico no invalida la frase.
         engine.set_prefix("Río Plate");
-        assert!(engine.enqueue_line(&line("buen pase", NarrativeCategory::Passing)));
+        assert!(engine.enqueue_text("buen pase", 50));
         engine.set_prefix("Boca del Sur");
-        assert!(engine.enqueue_line(&line("buen pase", NarrativeCategory::Passing)));
+        assert!(engine.enqueue_text("buen pase", 50));
         assert_eq!(engine.pending(), 3);
 
         let first = engine.next_clip().expect("primer clip");
@@ -3336,12 +3683,30 @@ mod tests {
         // El plan completo de un partido junta clubes, los 22 titulares y
         // conectores de alta frecuencia.
         let home = [
-            "Juan Uno", "Luis Dos", "Pedro Tres", "Ana Cuatro", "Ema Cinco", "Sofi Seis",
-            "Hugo Siete", "Iván Ocho", "Raúl Nueve", "Leo Diez", "Nico Once",
+            "Juan Uno",
+            "Luis Dos",
+            "Pedro Tres",
+            "Ana Cuatro",
+            "Ema Cinco",
+            "Sofi Seis",
+            "Hugo Siete",
+            "Iván Ocho",
+            "Raúl Nueve",
+            "Leo Diez",
+            "Nico Once",
         ];
         let away = [
-            "Juan Uno", "Luis Dos", "Pedro Tres", "Ana Cuatro", "Ema Cinco", "Sofi Seis",
-            "Hugo Siete", "Iván Ocho", "Raúl Nueve", "Leo Diez", "Tito Doce",
+            "Juan Uno",
+            "Luis Dos",
+            "Pedro Tres",
+            "Ana Cuatro",
+            "Ema Cinco",
+            "Sofi Seis",
+            "Hugo Siete",
+            "Iván Ocho",
+            "Raúl Nueve",
+            "Leo Diez",
+            "Tito Doce",
         ];
         let plan = VoicePrewarm::for_match("Río Plate", &home, "Boca del Sur", &away);
         assert!(!plan.is_empty());

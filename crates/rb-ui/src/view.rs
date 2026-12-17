@@ -548,6 +548,10 @@ fn detail_lines(state: &AppState) -> Vec<String> {
             }
             None => vec!["No hay carrera activa.".into()],
         },
+        crate::screen::Screen::CareerAcademy => match &state.career {
+            Some(career) => career.academy_lines(&state.world),
+            None => vec!["No hay carrera activa.".into()],
+        },
         crate::screen::Screen::CareerJobs => match &state.career {
             Some(career) => {
                 let mut lines = vec![
@@ -885,6 +889,25 @@ fn career_lines(state: &AppState, career: &Career) -> Vec<String> {
     }
     for news in career.last_news.iter().take(4) {
         lines.push(format!("Última fecha: {news}"));
+    }
+    if let Some(intake) = career.last_intake() {
+        lines.push(format!(
+            "Cantera {}: {} juveniles · {} promovidos (ver «Cantera y desarrollo»)",
+            intake.season,
+            intake.prospects.len(),
+            intake.promoted_count()
+        ));
+    }
+    if !career.last_retirements().is_empty() {
+        lines.push(format!(
+            "Retiros: {}",
+            career
+                .last_retirements()
+                .iter()
+                .map(|record| format!("{} ({})", record.name, record.age))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ));
     }
     if !career.job_offers.is_empty() {
         lines.push(format!(

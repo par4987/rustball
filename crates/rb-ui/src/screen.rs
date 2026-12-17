@@ -87,6 +87,7 @@ pub enum Screen {
     CareerContracts,
     CareerHistory,
     CareerJobs,
+    CareerAcademy,
     LegendSetup,
     LegendHub,
     LegendStats,
@@ -128,6 +129,7 @@ impl Screen {
             Screen::CareerContracts => "Carrera · Contratos y salarios",
             Screen::CareerHistory => "Carrera · Historial y palmarés",
             Screen::CareerJobs => "Carrera · Ofertas de trabajo",
+            Screen::CareerAcademy => "Carrera · Cantera y desarrollo",
             Screen::LegendSetup => "Ser leyenda · Crear jugador",
             Screen::LegendHub => "Ser leyenda",
             Screen::LegendStats => "Ser leyenda · Estadísticas",
@@ -166,7 +168,8 @@ impl Screen {
             | Screen::CareerSquad
             | Screen::CareerContracts
             | Screen::CareerHistory
-            | Screen::CareerJobs => Mode::Career,
+            | Screen::CareerJobs
+            | Screen::CareerAcademy => Mode::Career,
             Screen::LegendSetup
             | Screen::LegendHub
             | Screen::LegendStats
@@ -209,6 +212,7 @@ impl Screen {
             Screen::CareerContracts => "Contratos, años restantes y sueldos del plantel.",
             Screen::CareerHistory => "Títulos, campeones por temporada y récords.",
             Screen::CareerJobs => "Ofertas para cambiar de club en la pretemporada.",
+            Screen::CareerAcademy => "Juveniles de la última camada, promociones y retiros.",
             Screen::LegendSetup => "Creá tu jugador, elegí posición, edad y club inicial.",
             Screen::LegendHub => "Jugá temporadas, mirá estadísticas, mercado y retirate.",
             Screen::LegendStats => "Atributos, historial, selección y resumen de carrera.",
@@ -232,7 +236,7 @@ impl Screen {
 }
 
 /// Todas las pantallas (para tests y para el mapa de navegación de la ventana).
-pub const ALL_SCREENS: [Screen; 36] = [
+pub const ALL_SCREENS: [Screen; 37] = [
     Screen::MainMenu,
     Screen::FriendlySetup,
     Screen::ControlsSetup,
@@ -251,6 +255,7 @@ pub const ALL_SCREENS: [Screen; 36] = [
     Screen::CareerContracts,
     Screen::CareerHistory,
     Screen::CareerJobs,
+    Screen::CareerAcademy,
     Screen::LegendSetup,
     Screen::LegendHub,
     Screen::LegendStats,
@@ -1082,6 +1087,10 @@ impl AppState {
                         "Historial y palmarés",
                         Action::Navigate(Screen::CareerHistory),
                     ));
+                    items.push(item(
+                        "Cantera y desarrollo",
+                        Action::Navigate(Screen::CareerAcademy),
+                    ));
                     if !career.job_offers.is_empty() {
                         items.push(item(
                             format!("Ofertas de trabajo ({})", career.job_offers.len()),
@@ -1099,6 +1108,7 @@ impl AppState {
                 items
             }
             Screen::CareerTable => vec![item("Volver", Action::Back)],
+            Screen::CareerAcademy => vec![item("Volver", Action::Back)],
             Screen::CareerSquad => {
                 let mut items = Vec::new();
                 if let Some(career) = &self.career {

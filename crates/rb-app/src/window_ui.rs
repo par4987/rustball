@@ -80,12 +80,24 @@ use crate::setpiece_ui::{
 const EDGE_AA: f32 = 0.6;
 
 /// Opciones de lanzamiento de un partido desde los menús.
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy)]
 struct LaunchOptions {
     /// Bloquea el control a un solo jugador (estilo "Ser leyenda").
     player_lock: bool,
     /// Modo y resolución de pantalla para el panel de estado del menú.
     screen: ScreenInfo,
+    /// Fondo de fútbol animado en el menú (se apaga desde Ajustes).
+    menu_animation: bool,
+}
+
+impl Default for LaunchOptions {
+    fn default() -> Self {
+        Self {
+            player_lock: false,
+            screen: ScreenInfo::default(),
+            menu_animation: true,
+        }
+    }
 }
 
 /// Abre la ventana y corre el juego hasta que el usuario salga.
@@ -419,6 +431,7 @@ pub fn run(world: World, max_frames: Option<u32>) -> io::Result<()> {
             last_settings_display = settings_display;
             let next = DisplayConfig {
                 coach: display.coach,
+                menu_animation: display.menu_animation,
                 ..DisplayConfig::from_settings(&state.world.settings)
             };
             if next != display {
@@ -433,6 +446,7 @@ pub fn run(world: World, max_frames: Option<u32>) -> io::Result<()> {
         // reinicia cada vez que cambia la pantalla.
         let now = started.elapsed().as_secs_f32();
         launch.screen = ScreenInfo::new(display.fullscreen, display.width, display.height);
+        launch.menu_animation = display.menu_animation;
         let _ = transition.update(state.screen, now);
         let motion = rb_render::Motion::entering(now, transition.progress(now, 0.28));
         menu_hits = render_screen(&mut fb, &state, &theme, &prompt_buffer, launch, motion);
@@ -957,6 +971,38 @@ pub fn snapshot(world: World, dir: &str) -> io::Result<()> {
     );
     write_bmp(&transition_fb, &format!("{dir}/menu_transition.bmp"))?;
 
+    // Fondo de fútbol animado: un cuadro por escena, uno en plena transición
+    // entre escenas y el mismo menú con la animación apagada desde Ajustes.
+    for (name, time) in [
+        ("menu_match_counter", 6.0f32),
+        ("menu_match_free_kick", 18.0),
+        ("menu_match_penalty", 30.0),
+        ("menu_match_transition", 12.7),
+    ] {
+        let _ = render_screen(
+            &mut fb,
+            &state,
+            &theme,
+            "",
+            menu_launch,
+            rb_render::Motion::at(time),
+        );
+        write_bmp(&fb, &format!("{dir}/{name}.bmp"))?;
+    }
+    let static_launch = LaunchOptions {
+        menu_animation: false,
+        ..menu_launch
+    };
+    let _ = render_screen(
+        &mut fb,
+        &state,
+        &theme,
+        "",
+        static_launch,
+        rb_render::Motion::settled(),
+    );
+    write_bmp(&fb, &format!("{dir}/menu_static.bmp"))?;
+
     // Menú de pantalla (F10): modo y resoluciones típicas del monitor.
     let display = DisplayConfig {
         fullscreen: true,
@@ -965,7 +1011,7 @@ pub fn snapshot(world: World, dir: &str) -> io::Result<()> {
         ..DisplayConfig::default()
     };
     let native = (1920, 1080);
-    let display_menu = DisplayMenu::new(
+    let mut display_menu = DisplayMenu::new(
         &display,
         &[(1920, 1080), (1600, 900), (1366, 768), (1280, 720)],
         native,
@@ -980,6 +1026,24 @@ pub fn snapshot(world: World, dir: &str) -> io::Result<()> {
         None,
     );
     write_bmp(&fb, &format!("{dir}/display_menu.bmp"))?;
+    // Con el cursor sobre la opción del fondo animado: así se ve el ajuste
+    // que prende o apaga la escena de fútbol del menú.
+    if let Some(index) = display_menu
+        .options
+        .iter()
+        .position(|option| *option == DisplayOption::MenuAnimation)
+    {
+        display_menu.cursor = index;
+        let _ = draw_display_overlay(
+            &mut fb,
+            &theme,
+            &display_menu,
+            &display,
+            &audio_config,
+            None,
+        );
+        write_bmp(&fb, &format!("{dir}/display_menu_animation.bmp"))?;
+    }
     // El mismo cuadro 16:9 escalado a una ventana 4:3 (letterbox) y a 1080p
     // (sin barras): el aspecto se preserva y las barras quedan negras.
     let mut letterbox = Framebuffer::new(1024, 768);
@@ -1635,6 +1699,100 @@ pub fn snapshot(world: World, dir: &str) -> io::Result<()> {
             ],
         );
         write_bmp(&match_fb, &format!("{dir}/hud_rules.bmp"))?;
+
+        // Fases del partido en el HUD: 2T en juego (sin el cartel del
+        // entretiempo), entretiempo, y el alargue con sus dos descansos
+        // (fin del tiempo reglamentario y descanso entre partes) y el reloj
+        // con las bases 45 / 90 / 105 / 120.
+        let mut phase_engine = MatchEngine::new(
+            &world,
+            MatchConfig {
+                home: ids[0],
+                away: ids[1],
+                rules: CompetitionRules {
+                    extra_time: true,
+                    ..CompetitionRules::standard()
+                },
+                physics: world.physics,
+                seed: 31,
+            },
+        );
+        phase_engine.set_time_scale(20.0);
+        // Descuento anunciado de cada mitad: el reloj lo descuenta al pasar de
+        // mitad en vez de acumularlo en la siguiente.
+        for seconds in [120u16, 180, 60] {
+            phase_engine.events.push(MatchEvent {
+                minute: 0.0,
+                kind: MatchEventKind::AddedTime { seconds },
+            });
+        }
+        let mut phase_animator = PoseAnimator::new();
+        for (name, half, elapsed, phase) in [
+            (
+                "phase_second_half",
+                2u8,
+                45.0 * 60.0 + 120.0 + 7.0 * 60.0,
+                rb_sim::MatchPhase::Playing,
+            ),
+            (
+                "phase_half_time",
+                2,
+                45.0 * 60.0 + 120.0,
+                rb_sim::MatchPhase::HalfTime,
+            ),
+            (
+                "phase_extra_time_break",
+                3,
+                90.0 * 60.0 + 300.0,
+                rb_sim::MatchPhase::ExtraTimeBreak,
+            ),
+            (
+                "phase_extra_time_break_2",
+                4,
+                105.0 * 60.0 + 360.0,
+                rb_sim::MatchPhase::ExtraTimeBreak,
+            ),
+            (
+                "phase_extra_time",
+                3,
+                90.0 * 60.0 + 300.0 + 10.0 * 60.0,
+                rb_sim::MatchPhase::Playing,
+            ),
+            (
+                "phase_extra_time_2",
+                4,
+                105.0 * 60.0 + 360.0 + 15.0 * 60.0 + 95.0,
+                rb_sim::MatchPhase::Playing,
+            ),
+        ] {
+            phase_engine.clock.half = half;
+            phase_engine.clock.elapsed = elapsed;
+            phase_engine.phase = phase;
+            warm_up_animator(&mut phase_animator, &phase_engine, 45);
+            render_match(
+                &mut match_fb,
+                &phase_engine,
+                &phase_engine.teams[0].name,
+                &phase_engine.teams[1].name,
+                home_color,
+                away_color,
+                home_gk,
+                away_gk,
+                CameraMode::Broadcast,
+                world.settings.camera_height,
+                phase_engine.ball.pos,
+                ControlProfile::default(),
+                &rb_ui::MultiplayerSetup::default(),
+                0.0,
+                &[],
+                &mut phase_animator,
+                1.0 / 60.0,
+                0.0,
+                0.0,
+                None,
+            );
+            write_bmp(&match_fb, &format!("{dir}/{name}.bmp"))?;
+        }
 
         // HUD de momentos destacados y velo de transición sobre el mismo cuadro.
         let moments = [
@@ -2815,8 +2973,9 @@ fn snapshot_wave3(
     legacy.away_color = away_color;
     legacy.home_score = engine.teams[0].score;
     legacy.away_score = engine.teams[1].score;
-    legacy.clock_seconds = engine.clock.elapsed as u32;
-    legacy.half = engine.clock.half;
+    let (half, clock) = crate::hud_rules::hud_clock(engine);
+    legacy.half = half;
+    legacy.clock_seconds = clock;
     legacy.stoppage_seconds = clock_added_time(engine);
     let mut rich = legacy.clone();
     crate::hud_rules::fill_hud(&mut rich, engine);
@@ -2863,13 +3022,13 @@ fn snapshot_wave3(
         // El descuento no se anuncia a mitad de la mitad: sin cartel.
         ("hud_added_time_hidden", |hud| {
             hud.half = 2;
-            hud.clock_seconds = 60 * 60;
+            hud.clock_seconds = 30 * 60;
             hud.stoppage_seconds = 180;
         }),
         // Al final de la mitad (y del partido) el cartel aparece.
         ("hud_added_time", |hud| {
             hud.half = 2;
-            hud.clock_seconds = 90 * 60;
+            hud.clock_seconds = 45 * 60;
             hud.stoppage_seconds = 180;
         }),
         ("hud_stamina", |hud| {
@@ -3298,8 +3457,9 @@ fn snapshot_hud_modern(
     hud.away_color = away_color;
     hud.home_score = engine.teams[0].score;
     hud.away_score = engine.teams[1].score;
-    hud.clock_seconds = engine.clock.elapsed as u32;
-    hud.half = engine.clock.half;
+    let (half, clock) = crate::hud_rules::hud_clock(&engine);
+    hud.half = half;
+    hud.clock_seconds = clock;
     hud.stoppage_seconds = clock_added_time(&engine);
     hud.attack_direction = if engine.teams[0].attacking_dir > 0.0 {
         1
@@ -3924,12 +4084,25 @@ fn gradient_rect(fb: &mut Framebuffer, x: i32, y: i32, w: i32, h: i32, top: Colo
 
 /// Fondo de menú: degradado, halo de acento y una cancha tenue de marca.
 fn draw_menu_background(fb: &mut Framebuffer, theme: &Theme) {
-    draw_menu_background_motion(fb, theme, rb_render::Motion::settled());
+    vmenu::draw_stadium_backdrop(fb, theme, rb_render::Motion::settled());
 }
 
 /// Igual que [`draw_menu_background`] con animación explícita.
-fn draw_menu_background_motion(fb: &mut Framebuffer, theme: &Theme, motion: rb_render::Motion) {
-    vmenu::draw_stadium_backdrop(fb, theme, motion);
+///
+/// Con `menu_animation` (Ajustes) se dibuja la escena de fútbol en vivo:
+/// cancha en perspectiva, jugadores en movimiento y tribuna animada. Apagada,
+/// queda el fondo de estadio estático de siempre.
+fn draw_menu_background_motion(
+    fb: &mut Framebuffer,
+    theme: &Theme,
+    motion: rb_render::Motion,
+    menu_animation: bool,
+) {
+    if menu_animation {
+        rb_render::menu_match::draw_match_backdrop(fb, theme, motion);
+    } else {
+        vmenu::draw_stadium_backdrop(fb, theme, motion);
+    }
 }
 
 /// Encabezado del menú: barra de acento, título grande y chip de contexto.
@@ -4397,10 +4570,10 @@ fn render_screen(
         return render_friendly_setup(fb, state, &view, theme, prompt_buffer, launch, motion);
     }
     if state.screen == Screen::ControlsSetup {
-        return render_controls_setup(fb, state, &view, theme, motion);
+        return render_controls_setup(fb, state, &view, theme, launch, motion);
     }
     if state.screen == Screen::TeamPicker {
-        return render_team_picker_screen(fb, state, &view, theme, motion);
+        return render_team_picker_screen(fb, state, &view, theme, launch, motion);
     }
     render_generic_screen(fb, state, &view, theme, prompt_buffer, launch, motion)
 }
@@ -4415,7 +4588,7 @@ fn render_generic_screen(
     motion: rb_render::Motion,
 ) -> Vec<MenuHit> {
     let mut menu_hits: Vec<MenuHit> = Vec::new();
-    draw_menu_background_motion(fb, theme, motion);
+    draw_menu_background_motion(fb, theme, motion, launch.menu_animation);
     let width = fb.width() as i32;
     let height = fb.height() as i32;
     let context = view.mode.label().to_uppercase();
@@ -4543,7 +4716,7 @@ fn render_main_menu(
     let height = fb.height() as i32;
     let cards = rb_ui::cards_from_menu(&state.menu_items());
     let layout = MainMenuLayout::for_size(width, height, cards.len());
-    draw_menu_background_motion(fb, theme, motion);
+    draw_menu_background_motion(fb, theme, motion, launch.menu_animation);
     let display_hit = draw_main_header(fb, theme, state, view, launch.screen, &layout, motion);
     let mut hits = draw_main_cards(fb, theme, state, &cards, &layout, motion);
     if let Some(hit) = display_hit {
@@ -5690,10 +5863,11 @@ fn render_controls_setup(
     state: &AppState,
     view: &rb_ui::ScreenView,
     theme: &Theme,
+    launch: LaunchOptions,
     motion: rb_render::Motion,
 ) -> Vec<MenuHit> {
     let mut hits: Vec<MenuHit> = Vec::new();
-    draw_menu_background_motion(fb, theme, motion);
+    draw_menu_background_motion(fb, theme, motion, launch.menu_animation);
     let width = fb.width() as i32;
     let height = fb.height() as i32;
     let header_y = draw_pes_header(
@@ -5799,7 +5973,7 @@ fn render_friendly_setup(
     motion: rb_render::Motion,
 ) -> Vec<MenuHit> {
     let mut hits: Vec<MenuHit> = Vec::new();
-    draw_menu_background_motion(fb, theme, motion);
+    draw_menu_background_motion(fb, theme, motion, launch.menu_animation);
     let width = fb.width() as i32;
     let height = fb.height() as i32;
     let header_y = draw_pes_header(fb, theme, "Amistoso", &view.breadcrumb, "PRE-PARTIDO");
@@ -9811,7 +9985,15 @@ fn play_match(
                         moments.insert(0, rb_render::Moment::new(kind, description.clone()));
                         moments.truncate(4);
                     }
-                    feed.push((description, 0.0));
+                    // Los hitos de descanso los muestra el cartel de la fase:
+                    // en el feed sobrevivirían al inicio de la mitad siguiente
+                    // (el "Entretiempo" no puede verse en el segundo tiempo).
+                    if !matches!(
+                        event.kind,
+                        MatchEventKind::HalfTime | MatchEventKind::ExtraTime
+                    ) {
+                        feed.push((description, 0.0));
+                    }
                 }
                 // El relato con contexto recibe los hechos que tienen voz propia.
                 narrative_session.push_event(&engine, &event.kind);
@@ -10741,8 +10923,9 @@ fn render_replay(
     hud.away_color = away_color;
     hud.home_score = engine.teams[0].score;
     hud.away_score = engine.teams[1].score;
-    hud.clock_seconds = engine.clock.elapsed as u32;
-    hud.half = engine.clock.half;
+    let (half, clock) = crate::hud_rules::hud_clock(engine);
+    hud.half = half;
+    hud.clock_seconds = clock;
     hud.stoppage_seconds = clock_added_time(engine);
     crate::hud_rules::fill_hud(&mut hud, engine);
     draw_hud(fb, &hud, &sprites, Some(frame.ball));
@@ -11757,8 +11940,9 @@ fn render_match(
     hud.away_color = away_color;
     hud.home_score = engine.teams[0].score;
     hud.away_score = engine.teams[1].score;
-    hud.clock_seconds = engine.clock.elapsed as u32;
-    hud.half = engine.clock.half;
+    let (half, clock) = crate::hud_rules::hud_clock(engine);
+    hud.half = half;
+    hud.clock_seconds = clock;
     hud.stoppage_seconds = clock_added_time(engine);
     hud.attack_direction = if engine.teams[0].attacking_dir > 0.0 {
         1
@@ -15237,11 +15421,12 @@ fn render_team_picker_screen(
     state: &AppState,
     view: &rb_ui::ScreenView,
     theme: &Theme,
+    launch: LaunchOptions,
     motion: rb_render::Motion,
 ) -> Vec<MenuHit> {
     let mut hits: Vec<MenuHit> = Vec::new();
     let items = state.menu_items();
-    draw_menu_background_motion(fb, theme, motion);
+    draw_menu_background_motion(fb, theme, motion, launch.menu_animation);
     let width = fb.width() as i32;
     let height = fb.height() as i32;
     let header_y = draw_pes_header(
@@ -18221,6 +18406,24 @@ mod tests {
     }
 
     #[test]
+    fn menu_animation_setting_switches_the_live_backdrop() {
+        let theme = menu_theme();
+        let mut live = Framebuffer::new(1280, 720);
+        draw_menu_background_motion(&mut live, &theme, rb_render::Motion::at(6.0), true);
+        let mut off = Framebuffer::new(1280, 720);
+        draw_menu_background_motion(&mut off, &theme, rb_render::Motion::at(6.0), false);
+        assert_ne!(
+            live.pixels(),
+            off.pixels(),
+            "la opción de Ajustes cambia el fondo"
+        );
+        // Con la animación prendida el fondo evoluciona con el tiempo (escenas).
+        let mut later = Framebuffer::new(1280, 720);
+        draw_menu_background_motion(&mut later, &theme, rb_render::Motion::at(18.0), true);
+        assert_ne!(live.pixels(), later.pixels(), "el fondo en vivo no cambia");
+    }
+
+    #[test]
     fn main_menu_renders_compact_without_losing_hits() {
         let state = AppState::sample();
         let theme = menu_theme();
@@ -18665,13 +18868,27 @@ mod tests {
 
         // Primer nivel: filas de país/selecciones clickeables.
         let view = state.view();
-        let hits = render_team_picker_screen(&mut fb, &state, &view, &theme, rb_render::Motion::settled());
+        let hits = render_team_picker_screen(
+            &mut fb,
+            &state,
+            &view,
+            &theme,
+            LaunchOptions::default(),
+            rb_render::Motion::settled(),
+        );
         assert!(hits.iter().any(|hit| hit.index < state.menu_items().len()));
 
         // Con búsqueda la lista es larga: aparecen las flechas de scroll.
         state.picker_set_query("a");
         let view = state.view();
-        let hits = render_team_picker_screen(&mut fb, &state, &view, &theme, rb_render::Motion::settled());
+        let hits = render_team_picker_screen(
+            &mut fb,
+            &state,
+            &view,
+            &theme,
+            LaunchOptions::default(),
+            rb_render::Motion::settled(),
+        );
         let item_count = state.menu_items().len();
         assert!(hits
             .iter()
@@ -18899,7 +19116,10 @@ mod tests {
         let (_, aim, timer) = engine.set_piece_state().expect("sigue el penal");
         assert!(aim.y > 0.3, "apuntó arriba: {aim:?}");
         assert!((aim.length() - 1.0).abs() < 1e-4);
-        assert!(timer > 0.0 && timer < 8.0);
+        // La ventana de decisión la define el motor (configurable): el reloj
+        // del penal corre dentro de ella.
+        let window = engine.set_piece_decision_seconds();
+        assert!(timer > 0.0 && timer < window, "timer {timer} fuera de {window}");
         // Sin ejes el apuntado se conserva.
         let before = engine.set_piece_state().unwrap().1;
         run_set_piece_frame(
