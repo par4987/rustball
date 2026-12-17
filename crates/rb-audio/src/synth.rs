@@ -1773,6 +1773,259 @@ pub fn render_chant_loop(
     out
 }
 
+/// Condición del césped que tiñe el foley del partido.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub enum PitchCondition {
+    /// Césped seco: roce áspero y apagado.
+    #[default]
+    Dry,
+    /// Césped húmedo: roce más brillante y salpicado.
+    Wet,
+}
+
+impl PitchCondition {
+    /// Cantidad de condiciones.
+    pub const COUNT: usize = 2;
+
+    /// Todas las condiciones.
+    pub const ALL: [PitchCondition; PitchCondition::COUNT] =
+        [PitchCondition::Dry, PitchCondition::Wet];
+
+    /// Índice estable de la condición.
+    pub fn index(self) -> usize {
+        match self {
+            PitchCondition::Dry => 0,
+            PitchCondition::Wet => 1,
+        }
+    }
+
+    /// Texto para UI y logs.
+    pub fn label(self) -> &'static str {
+        match self {
+            PitchCondition::Dry => "Césped seco",
+            PitchCondition::Wet => "Césped húmedo",
+        }
+    }
+
+    /// Condición que corresponde al clima ambiental activo.
+    ///
+    /// Lluvia y tormenta mojan el césped; despejado y viento (nieve) lo dejan
+    /// seco. El mapeo vive acá para que la app no tenga que saberlo.
+    pub fn from_ambience(kind: Option<AmbienceKind>) -> Self {
+        match kind {
+            Some(AmbienceKind::Rain) | Some(AmbienceKind::Storm) => PitchCondition::Wet,
+            _ => PitchCondition::Dry,
+        }
+    }
+}
+
+/// Golpe de foley del partido (no musical): roce con el pasto y metal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum FoleySound {
+    /// Barrida: roce largo del botín contra el pasto.
+    SlideTackle,
+    /// Pase raso: golpe corto y rodada de la pelota.
+    GroundPass,
+    /// Pique: zancada corta con varios apoyos.
+    Sprint,
+    /// Impacto metálico resonante del balón en poste o travesaño.
+    WoodworkImpact,
+}
+
+impl FoleySound {
+    /// Cantidad de golpes de foley.
+    pub const COUNT: usize = 4;
+
+    /// Todos los golpes de foley.
+    pub const ALL: [FoleySound; FoleySound::COUNT] = [
+        FoleySound::SlideTackle,
+        FoleySound::GroundPass,
+        FoleySound::Sprint,
+        FoleySound::WoodworkImpact,
+    ];
+
+    /// Índice estable del golpe.
+    pub fn index(self) -> usize {
+        match self {
+            FoleySound::SlideTackle => 0,
+            FoleySound::GroundPass => 1,
+            FoleySound::Sprint => 2,
+            FoleySound::WoodworkImpact => 3,
+        }
+    }
+
+    /// Texto para UI y logs.
+    pub fn label(self) -> &'static str {
+        match self {
+            FoleySound::SlideTackle => "Barrida",
+            FoleySound::GroundPass => "Pase raso",
+            FoleySound::Sprint => "Pique",
+            FoleySound::WoodworkImpact => "Impacto en el poste",
+        }
+    }
+
+    /// Duración del golpe, en segundos.
+    pub fn duration_seconds(self) -> f32 {
+        match self {
+            FoleySound::SlideTackle => 0.35,
+            FoleySound::GroundPass => 0.18,
+            FoleySound::Sprint => 0.60,
+            FoleySound::WoodworkImpact => 0.80,
+        }
+    }
+}
+
+/// Pico al que se normaliza cada foley (deja margen para mezclar varios).
+const FOLEY_PEAK: f32 = 0.8;
+
+/// Genera el foley de un golpe, teñido por la condición del césped.
+///
+/// Es determinista: mismos argumentos, mismas muestras. El clima cambia los
+/// filtros del roce con el pasto (la humedad aporta agudos y salpicadura); el
+/// impacto del poste es metal y no depende del césped.
+pub fn render_foley(foley: FoleySound, pitch: PitchCondition, sample_rate: u32) -> Vec<f32> {
+    let sample_rate = sample_rate.max(1);
+    let frames = frames_for(foley.duration_seconds(), sample_rate);
+    let mut samples = match foley {
+        FoleySound::SlideTackle => foley_slide(frames, sample_rate, pitch),
+        FoleySound::GroundPass => foley_pass(frames, sample_rate, pitch),
+        FoleySound::Sprint => foley_sprint(frames, sample_rate, pitch),
+        FoleySound::WoodworkImpact => foley_woodwork(frames, sample_rate),
+    };
+    samples.resize(frames, 0.0);
+    normalize(&mut samples, FOLEY_PEAK);
+    samples
+}
+
+/// Corte del ruido de roce según el césped (húmedo = más brillante).
+fn pitch_cutoff(pitch: PitchCondition, dry_hz: f32, wet_hz: f32) -> f32 {
+    match pitch {
+        PitchCondition::Dry => dry_hz,
+        PitchCondition::Wet => wet_hz,
+    }
+}
+
+/// Barrida: roce largo del botín con el cuerpo grave del golpe.
+fn foley_slide(frames: usize, sample_rate: u32, pitch: PitchCondition) -> Vec<f32> {
+    let sr = sample_rate as f32;
+    let dur = frames as f32 / sr;
+    let wet = pitch == PitchCondition::Wet;
+    let cutoff = pitch_cutoff(pitch, 800.0, 2_800.0);
+    let mut out = Vec::with_capacity(frames);
+    let mut noise = Noise::new(0x51D3_0001);
+    let mut band = LowPass::new(cutoff, sample_rate);
+    let mut body = LowPass::new(if wet { 260.0 } else { 140.0 }, sample_rate);
+    let mut thump_phase = 0.0f32;
+    for i in 0..frames {
+        let t = i as f32 / sr;
+        let env = smooth_step(t, 0.0, 0.03) * (1.0 - smooth_step(t, dur * 0.65, dur));
+        let n = noise.next();
+        let friction = band.process(n) - body.process(n);
+        // El pasto húmedo salpica (cola aguda); el seco raspa y se apaga antes.
+        let texture = if wet {
+            friction * ((-t * 8.0).exp() * 1.5 + (-t * 40.0).exp() * 0.8)
+        } else {
+            friction * (-t * 16.0).exp()
+        };
+        thump_phase += TAU * (68.0 + 30.0 * (-t * 12.0).exp()) / sr;
+        let thump = thump_phase.sin() * (-t * 12.0).exp() * 0.6;
+        out.push((texture + thump) * env);
+    }
+    out
+}
+
+/// Pase raso: golpe corto de la pelota y rodada sobre el pasto.
+fn foley_pass(frames: usize, sample_rate: u32, pitch: PitchCondition) -> Vec<f32> {
+    let sr = sample_rate as f32;
+    let dur = frames as f32 / sr;
+    let wet = pitch == PitchCondition::Wet;
+    let cutoff = pitch_cutoff(pitch, 500.0, 1_900.0);
+    let mut out = Vec::with_capacity(frames);
+    let mut noise = Noise::new(0x9A55_0001);
+    let mut roll = LowPass::new(cutoff, sample_rate);
+    let mut body = LowPass::new(120.0, sample_rate);
+    let mut phase = 0.0f32;
+    for i in 0..frames {
+        let t = i as f32 / sr;
+        let hit = attack_decay(t, 0.004, 26.0);
+        let rolling = smooth_step(t, 0.0, 0.01) * (1.0 - smooth_step(t, dur * 0.5, dur));
+        let n = noise.next();
+        let texture = roll.process(n) - body.process(n);
+        phase += TAU * (95.0 + 60.0 * (-t * 30.0).exp()) / sr;
+        let thump = phase.sin() * (-t * 26.0).exp() * 0.8;
+        // La humedad hace que la pelota patine: más roce agudo y más largo.
+        let texture_gain = if wet { 1.3 } else { 0.8 };
+        out.push(thump * hit + texture * rolling * texture_gain);
+    }
+    out
+}
+
+/// Pique: varios apoyos cortos, cada uno con su golpe y su roce.
+fn foley_sprint(frames: usize, sample_rate: u32, pitch: PitchCondition) -> Vec<f32> {
+    let sr = sample_rate as f32;
+    let dur = frames as f32 / sr;
+    let wet = pitch == PitchCondition::Wet;
+    let cutoff = pitch_cutoff(pitch, 900.0, 2_600.0);
+    let steps = 6;
+    let step_seconds = dur / steps as f32;
+    let mut out = vec![0.0f32; frames];
+    let mut noise = Noise::new(0x5B17_0001);
+    let mut band = LowPass::new(cutoff, sample_rate);
+    let mut body = LowPass::new(180.0, sample_rate);
+    for step in 0..steps {
+        let start = step as f32 * step_seconds;
+        let strength = 0.6 + 0.4 * (step as f32 / steps as f32);
+        let mut phase = 0.0f32;
+        for (i, slot) in out.iter_mut().enumerate() {
+            let t = i as f32 / sr;
+            let dt = t - start;
+            if !(0.0..=step_seconds * 1.1).contains(&dt) {
+                continue;
+            }
+            let env = attack_decay(dt, 0.003, if wet { 26.0 } else { 38.0 });
+            let n = noise.next();
+            let texture = (band.process(n) - body.process(n)) * env * strength;
+            phase += TAU * (90.0 + 40.0 * (-dt * 30.0).exp()) / sr;
+            let thump = phase.sin() * (-dt * 30.0).exp() * 0.7 * strength;
+            *slot += texture + thump;
+        }
+    }
+    out
+}
+
+/// Impacto en poste o travesaño: modos inarmónicos de un tubo metálico.
+///
+/// No depende del césped: el clima tiñe el roce con el pasto, no el metal.
+fn foley_woodwork(frames: usize, sample_rate: u32) -> Vec<f32> {
+    let sr = sample_rate as f32;
+    let mut out = Vec::with_capacity(frames);
+    let mut noise = Noise::new(0x9051_0002);
+    let mut click = LowPass::new(5_000.0, sample_rate);
+    // Parciales inarmónicos con su decaimiento y su peso.
+    let modes = [
+        (523.0f32, 3.0f32, 1.0f32),
+        (1244.0, 4.5, 0.7),
+        (1871.0, 6.0, 0.5),
+        (2637.0, 8.0, 0.35),
+        (3311.0, 10.0, 0.25),
+    ];
+    let mut phases = [0.0f32; 5];
+    let mut thud_phase = 0.0f32;
+    for i in 0..frames {
+        let t = i as f32 / sr;
+        let transient = click.process(noise.next()) * (-t * 300.0).exp() * 0.9;
+        let mut ring = 0.0f32;
+        for (k, (freq, decay, amp)) in modes.iter().enumerate() {
+            phases[k] += TAU * freq / sr;
+            ring += phases[k].sin() * (-t * decay).exp() * amp;
+        }
+        thud_phase += TAU * (62.0 + 40.0 * (-t * 18.0).exp()) / sr;
+        let thud = thud_phase.sin() * (-t * 16.0).exp() * 0.6;
+        out.push(transient + thud + ring * 0.4);
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2046,6 +2299,120 @@ mod tests {
         assert!(
             low_energy(&storm) > low_energy(&rain),
             "la tormenta no aporta más grave que la lluvia"
+        );
+    }
+
+    #[test]
+    fn foley_catalog_is_complete() {
+        assert_eq!(FoleySound::ALL.len(), FoleySound::COUNT);
+        assert_eq!(PitchCondition::ALL.len(), PitchCondition::COUNT);
+        let mut indices: Vec<usize> = FoleySound::ALL.iter().map(|f| f.index()).collect();
+        indices.sort_unstable();
+        indices.dedup();
+        assert_eq!(indices.len(), FoleySound::COUNT);
+        let mut labels: Vec<&str> = FoleySound::ALL.iter().map(|f| f.label()).collect();
+        labels.sort_unstable();
+        labels.dedup();
+        assert_eq!(labels.len(), FoleySound::COUNT);
+        for foley in FoleySound::ALL {
+            assert!(foley.duration_seconds() > 0.0);
+        }
+        // El clima activo decide el césped.
+        assert_eq!(PitchCondition::from_ambience(None), PitchCondition::Dry);
+        assert_eq!(
+            PitchCondition::from_ambience(Some(AmbienceKind::Wind)),
+            PitchCondition::Dry
+        );
+        assert_eq!(
+            PitchCondition::from_ambience(Some(AmbienceKind::Rain)),
+            PitchCondition::Wet
+        );
+        assert_eq!(
+            PitchCondition::from_ambience(Some(AmbienceKind::Storm)),
+            PitchCondition::Wet
+        );
+        assert_ne!(
+            PitchCondition::Dry.label(),
+            PitchCondition::Wet.label(),
+            "las condiciones deben distinguirse en la UI"
+        );
+    }
+
+    #[test]
+    fn foley_is_deterministic_and_bounded() {
+        let sr = 8_000;
+        for foley in FoleySound::ALL {
+            for pitch in PitchCondition::ALL {
+                let samples = render_foley(foley, pitch, sr);
+                let expected = (foley.duration_seconds() * sr as f32) as usize;
+                assert_eq!(samples.len(), expected, "{foley:?}/{pitch:?}: largo");
+                assert!(
+                    samples.iter().all(|sample| sample.abs() <= 1.0),
+                    "{foley:?}/{pitch:?} fuera de rango"
+                );
+                let peak = samples.iter().fold(0.0f32, |m, s| m.max(s.abs()));
+                assert!(peak > 0.2, "{foley:?}/{pitch:?}: casi mudo");
+                assert_eq!(
+                    samples,
+                    render_foley(foley, pitch, sr),
+                    "{foley:?}/{pitch:?} no es determinista"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn wet_pitch_is_brighter_than_dry() {
+        let crossings = |samples: &[f32]| {
+            samples
+                .windows(2)
+                .filter(|pair| (pair[0] >= 0.0) != (pair[1] >= 0.0))
+                .count()
+        };
+        let sr = 8_000;
+        for foley in [
+            FoleySound::SlideTackle,
+            FoleySound::GroundPass,
+            FoleySound::Sprint,
+        ] {
+            let dry = render_foley(foley, PitchCondition::Dry, sr);
+            let wet = render_foley(foley, PitchCondition::Wet, sr);
+            assert_ne!(dry, wet, "{foley:?}: el clima no cambió el foley");
+            assert!(
+                crossings(&wet) > crossings(&dry),
+                "{foley:?}: el césped húmedo no suena más brillante"
+            );
+        }
+        // El metal del poste no lo tiñe el césped.
+        assert_eq!(
+            render_foley(FoleySound::WoodworkImpact, PitchCondition::Dry, sr),
+            render_foley(FoleySound::WoodworkImpact, PitchCondition::Wet, sr)
+        );
+    }
+
+    #[test]
+    fn woodwork_impact_resonates_and_is_distinct() {
+        let sr = 44_100;
+        let impact = render_foley(FoleySound::WoodworkImpact, PitchCondition::Dry, sr);
+        // El ataque es el pico; después la resonancia sigue sonando.
+        let half = impact.len() / 2;
+        let tail_peak = impact[half..].iter().fold(0.0f32, |m, s| m.max(s.abs()));
+        assert!(tail_peak > 0.01, "el impacto no resuena: cola {tail_peak}");
+        for foley in [
+            FoleySound::SlideTackle,
+            FoleySound::GroundPass,
+            FoleySound::Sprint,
+        ] {
+            assert_ne!(
+                impact,
+                render_foley(foley, PitchCondition::Dry, sr),
+                "{foley:?} suena igual que el poste"
+            );
+        }
+        // La resonancia se mantiene determinista entre llamadas.
+        assert_eq!(
+            impact,
+            render_foley(FoleySound::WoodworkImpact, PitchCondition::Dry, sr)
         );
     }
 }

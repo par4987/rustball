@@ -15,3 +15,9 @@
 # Archivos temporales de herramientas
 *.tmp
 *.log
+
+# Herramientas de reversing locales (no van al repo)
+/tools/ghidra_*/
+/tools/jdk21/
+/tools/ghidra_appdata/
+*.zip

@@ -15,6 +15,7 @@ use rb_core::math::Vec2;
 
 use crate::color::Color;
 use crate::framebuffer::Framebuffer;
+use crate::fx::contact_shadow_opacity;
 use crate::pitch::{contrast_color, PlayerSprite, SHADOW};
 use crate::text;
 
@@ -98,10 +99,30 @@ pub(crate) fn sprite_radius(projected_scale: f32, base: f32, min: f32, max: f32)
 /// apoyado y uno en el aire. La sombra se corre en la dirección opuesta a la luz
 /// del estadio, que llega desde la tribuna (arriba y al frente).
 pub(crate) fn draw_contact_shadow(fb: &mut Framebuffer, cx: i32, cy: i32, radius: i32, lift: f32) {
+    draw_contact_shadow_with(fb, cx, cy, radius, lift, 1.0);
+}
+
+/// Igual que [`draw_contact_shadow`] pero escalando la opacidad final.
+///
+/// El balón lo usa para que la sombra se aclare de forma inversa a su altura
+/// real en metros: [`contact_shadow_opacity`].
+pub(crate) fn draw_contact_shadow_with(
+    fb: &mut Framebuffer,
+    cx: i32,
+    cy: i32,
+    radius: i32,
+    lift: f32,
+    opacity: f32,
+) {
     let lift = if lift.is_finite() {
         lift.clamp(0.0, 1.0)
     } else {
         0.0
+    };
+    let opacity = if opacity.is_finite() {
+        opacity.clamp(0.0, 1.0)
+    } else {
+        1.0
     };
     let core = radius.max(1);
     let spread = 1.0 + lift * 0.6;
@@ -129,7 +150,7 @@ pub(crate) fn draw_contact_shadow(fb: &mut Framebuffer, cx: i32, cy: i32, radius
             rx,
             ry,
             SHADOW,
-            alpha * fade,
+            alpha * fade * opacity,
         );
     }
 }
@@ -275,6 +296,18 @@ fn draw_figure(
         let (sx, sy) = px(sock_top);
         fb.draw_line_thick(kx, ky, sx, sy, limb_thickness, player.skin.shade(0.95));
         fb.draw_line_thick(sx, sy, fx, fy, limb_thickness, kit.socks);
+        // Sombra de contacto bajo el botín: se apaga cuando el pie se levanta.
+        let boot_shadow = (1.0 - lift * 0.8).clamp(0.0, 1.0);
+        if boot_shadow > 0.05 {
+            fb.blend_ellipse(
+                fx,
+                fy + boot_radius,
+                boot_radius * 2 + 1,
+                boot_radius.max(1),
+                SHADOW,
+                0.20 * boot_shadow,
+            );
+        }
         fb.fill_circle(fx, fy, boot_radius, kit.boot);
         fb.fill_circle(fx, fy, (boot_radius / 2).max(1), kit.boot.shade(1.6));
     }
@@ -440,12 +473,22 @@ pub(crate) fn draw_ball(
     ground_y: i32,
     radius: i32,
     rotation: f32,
+    height: f32,
 ) {
     let radius = radius.max(1);
 
-    // Sombra de contacto: se separa y se difumina si el balón está en el aire.
+    // Sombra de contacto: se separa y se difumina si el balón está en el aire,
+    // con opacidad inversa a la altura real (metros), no a la distancia en
+    // píxeles: a 2 m de altura la sombra ya es apenas una mancha.
     let lift = ((ground_y - ball_y) as f32 / (radius.max(1) as f32 * 3.0)).clamp(0.0, 1.0);
-    draw_contact_shadow(fb, cx, ground_y, radius, lift);
+    draw_contact_shadow_with(
+        fb,
+        cx,
+        ground_y,
+        radius,
+        lift,
+        contact_shadow_opacity(height),
+    );
 
     fb.fill_circle_aa(cx, ball_y, radius, Color::WHITE);
 
@@ -771,7 +814,7 @@ mod tests {
         for radius in 2..=10 {
             for rotation in [0.0, 0.4, 1.3, 2.9] {
                 let mut fb = Framebuffer::new(41, 41);
-                draw_ball(&mut fb, 20, 20, 20, radius, rotation);
+                draw_ball(&mut fb, 20, 20, 20, radius, rotation, 0.0);
                 let radius_sq = radius * radius;
                 for y in 0..41 {
                     for x in 0..41 {

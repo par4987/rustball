@@ -15,6 +15,7 @@ use rb_core::math::Vec2;
 
 use crate::color::Color;
 use crate::framebuffer::Framebuffer;
+use crate::hud_modern::{draw_radar_modern, RadarModern};
 use crate::pitch::{
     draw_radar, format_match_minute, half_bounds_minutes, half_progress, HudState, PlayerSprite,
 };
@@ -676,6 +677,32 @@ impl HudWidget for RadarWidget<'_> {
     }
 }
 
+/// Radar moderno: formas por equipo y balón con estela.
+///
+/// Recibe las posiciones ya separadas por equipo (el HUD no sabe de equipos;
+/// el llamador que armó los sprites sí) para dibujar triángulos del local y
+/// círculos del visitante.
+pub struct ModernRadarWidget<'a> {
+    pub hud: &'a HudState,
+    pub home: &'a [Vec2],
+    pub away: &'a [Vec2],
+    pub ball: Option<Vec2>,
+    pub trail: &'a [Vec2],
+}
+
+impl HudWidget for ModernRadarWidget<'_> {
+    fn draw(&self, fb: &mut Framebuffer, layout: &HudLayout) {
+        let radar = RadarModern::new(self.home, self.away)
+            .with_attack_direction(self.hud.attack_direction)
+            .with_colors(self.hud.home_color, self.hud.away_color);
+        let radar = match self.ball {
+            Some(ball) => radar.with_ball(ball).with_trail(self.trail),
+            None => radar,
+        };
+        draw_radar_modern(fb, layout.radar(), &radar);
+    }
+}
+
 /// Composición completa del HUD de partido.
 ///
 /// El orden importa: primero los paneles del marcador y el reloj, después los
@@ -684,11 +711,32 @@ pub struct MatchHud<'a> {
     pub hud: &'a HudState,
     pub players: &'a [PlayerSprite],
     pub ball: Option<Vec2>,
+    /// Estela del balón que usa el radar moderno.
+    pub trail: &'a [Vec2],
+    /// Cuántos de `players` son del local: los primeros del arreglo.
+    pub home_count: usize,
+    /// Usar el radar moderno en lugar del clásico.
+    pub modern_radar: bool,
 }
 
 impl<'a> MatchHud<'a> {
     pub fn new(hud: &'a HudState, players: &'a [PlayerSprite], ball: Option<Vec2>) -> Self {
-        Self { hud, players, ball }
+        Self {
+            hud,
+            players,
+            ball,
+            trail: &[],
+            home_count: players.len() / 2,
+            modern_radar: false,
+        }
+    }
+
+    /// Cambia el radar clásico por el moderno (triángulos, círculos y estela).
+    pub fn with_modern_radar(mut self, trail: &'a [Vec2], home_count: usize) -> Self {
+        self.trail = trail;
+        self.home_count = home_count.min(self.players.len());
+        self.modern_radar = true;
+        self
     }
 
     pub fn draw(&self, fb: &mut Framebuffer) {
@@ -699,12 +747,26 @@ impl<'a> MatchHud<'a> {
         EventWidget { hud: self.hud }.draw(fb, &layout);
         NamePlateWidget { hud: self.hud }.draw(fb, &layout);
         StaminaWidget { hud: self.hud }.draw(fb, &layout);
-        RadarWidget {
-            hud: self.hud,
-            players: self.players,
-            ball: self.ball,
+        if self.modern_radar {
+            let (home, away) = self.players.split_at(self.home_count.min(self.players.len()));
+            let home: Vec<Vec2> = home.iter().map(|player| player.position).collect();
+            let away: Vec<Vec2> = away.iter().map(|player| player.position).collect();
+            ModernRadarWidget {
+                hud: self.hud,
+                home: &home,
+                away: &away,
+                ball: self.ball,
+                trail: self.trail,
+            }
+            .draw(fb, &layout);
+        } else {
+            RadarWidget {
+                hud: self.hud,
+                players: self.players,
+                ball: self.ball,
+            }
+            .draw(fb, &layout);
         }
-        .draw(fb, &layout);
     }
 }
 
@@ -842,6 +904,47 @@ mod tests {
             filled > (sw / 2) as usize,
             "stamina casi vacía: {filled} de {sw}"
         );
+    }
+
+    #[test]
+    fn modern_radar_draws_team_shapes_and_ball_trail() {
+        let hud = rich_hud();
+        let players: Vec<PlayerSprite> = (0..6)
+            .map(|i| {
+                PlayerSprite::new(
+                    Vec2::new(10.0 + i as f32 * 14.0, 12.0 + i as f32 * 6.0),
+                    i as u8 + 1,
+                    if i < 3 { hud.home_color } else { hud.away_color },
+                )
+            })
+            .collect();
+        let trail = [
+            Vec2::new(52.0, 34.0),
+            Vec2::new(54.0, 35.0),
+            Vec2::new(56.0, 36.0),
+        ];
+        let mut modern = fb();
+        MatchHud::new(&hud, &players, Some(Vec2::new(56.0, 36.0)))
+            .with_modern_radar(&trail, 3)
+            .draw(&mut modern);
+        let mut classic = fb();
+        MatchHud::new(&hud, &players, Some(Vec2::new(56.0, 36.0))).draw(&mut classic);
+
+        let layout = HudLayout::for_framebuffer(&modern);
+        let (x, y, w, h) = layout.radar();
+        let painted = |fb: &Framebuffer| {
+            (y..y + h)
+                .flat_map(|py| (x..x + w).map(move |px| (px, py)))
+                .filter(|(px, py)| fb.get_pixel(*px, *py) != Some(Color::BLACK))
+                .count()
+        };
+        assert!(painted(&modern) > 0, "el radar moderno no dibujó nada");
+        assert_ne!(modern.pixels(), classic.pixels());
+        // Un `home_count` mayor que la lista no rompe el recorte.
+        let mut clamped = fb();
+        MatchHud::new(&hud, &players, None)
+            .with_modern_radar(&trail, usize::MAX)
+            .draw(&mut clamped);
     }
 
     #[test]

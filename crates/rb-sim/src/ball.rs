@@ -12,6 +12,18 @@ const BOUNCE_CUTOFF: f32 = 0.5;
 /// decide con el borde del balón, no con su centro).
 pub const BALL_RADIUS: f32 = 0.11;
 
+/// Frecuencia interna de la física del balón (Hz).
+///
+/// El tick externo del partido sigue a 60 Hz: acá sólo se subdivide cada paso.
+/// A 240 Hz un remate de 45 m/s avanza 0,19 m por sub-paso, menos que el
+/// diámetro útil de un poste (balón + caño), así que no puede atravesarlo entre
+/// dos integraciones. También reduce el error del arrastre, del efecto Magnus y
+/// del rebote de pique a rodadura.
+pub const PHYSICS_SUBSTEP_HZ: f32 = 240.0;
+/// Tope de sub-pasos por tick: con un `dt` raro o acelerado no se dispara el
+/// costo de la física.
+pub const MAX_PHYSICS_SUBSTEPS: usize = 16;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PlayerRef {
     pub team: usize,
@@ -124,6 +136,23 @@ impl MatchBall {
         // Rotación visual proporcional a la distancia recorrida.
         self.rotation = (self.rotation + self.velocity.length() * dt / BALL_RADIUS)
             % std::f32::consts::TAU;
+    }
+
+    /// Avanza la física subdividiendo el paso externo a [`PHYSICS_SUBSTEP_HZ`].
+    ///
+    /// Con el tick de 60 Hz son cuatro sub-pasos de 1/240 s. El resultado es
+    /// una integración más fina del mismo modelo: el tick externo no cambia,
+    /// sólo la resolución interna.
+    pub fn step_substepped(&mut self, dt: f32, physics: &PhysicsSettings) {
+        if !dt.is_finite() || dt <= 0.0 {
+            return;
+        }
+        let wanted = (dt * PHYSICS_SUBSTEP_HZ).ceil() as usize;
+        let substeps = wanted.clamp(1, MAX_PHYSICS_SUBSTEPS);
+        let h = dt / substeps as f32;
+        for _ in 0..substeps {
+            self.step(h, physics);
+        }
     }
 
     /// Impulso vertical para que el balón alcance `apex` metros de altura.
@@ -310,5 +339,91 @@ mod tests {
             air.pos,
             ground.pos
         );
+    }
+
+    #[test]
+    fn substepping_splits_a_sixtieth_into_four_steps() {
+        // 1/60 s * 240 Hz = 4 sub-pasos exactos.
+        let wanted = ((1.0 / 60.0) * PHYSICS_SUBSTEP_HZ).ceil() as usize;
+        assert_eq!(wanted, 4);
+        let physics = physics();
+        let mut fine = MatchBall::new();
+        fine.pos = Vec2::new(50.0, 34.0);
+        fine.velocity = Vec2::new(30.0, 0.0);
+        fine.spin = 12.0;
+        fine.height = 1.5;
+        fine.vertical_velocity = 3.0;
+        let mut coarse = fine.clone();
+        for _ in 0..30 {
+            fine.step_substepped(1.0 / 60.0, &physics);
+            coarse.step(1.0 / 60.0, &physics);
+        }
+        // Misma física, distinta resolución: los dos avanzan y no se disparan.
+        assert!(fine.pos.x > 50.0 && coarse.pos.x > 50.0);
+        assert!((fine.pos.x - coarse.pos.x).abs() < 1.5, "cerca, no idéntico");
+        assert!(fine.pos.is_finite() && fine.velocity.is_finite());
+    }
+
+    #[test]
+    fn a_substep_moves_less_than_the_post_diameter_at_max_shot_speed() {
+        // Peor caso: remate de 45 m/s. El poste es un caño de 0.06 m más el
+        // radio del balón (0.11 m): 0.34 m de diámetro útil.
+        let dt = 1.0 / 60.0;
+        let substeps = ((dt * PHYSICS_SUBSTEP_HZ).ceil() as usize).clamp(1, MAX_PHYSICS_SUBSTEPS);
+        let per_substep = 45.0 * dt / substeps as f32;
+        assert!(
+            per_substep < 2.0 * (BALL_RADIUS + 0.06),
+            "sub-paso {per_substep} m contra un poste de 0.34 m"
+        );
+        // Un solo paso de 60 Hz sí podría atravesarlo.
+        assert!(45.0 * dt > 2.0 * (BALL_RADIUS + 0.06));
+    }
+
+    #[test]
+    fn substepping_is_a_no_op_for_owned_balls_and_bad_dt() {
+        let physics = physics();
+        let mut ball = MatchBall::new();
+        ball.owner = Some(PlayerRef { team: 0, player: 0 });
+        ball.pos = Vec2::new(10.0, 10.0);
+        ball.step_substepped(1.0 / 60.0, &physics);
+        assert_eq!(ball.pos, Vec2::new(10.0, 10.0));
+        let mut free = MatchBall::new();
+        free.velocity = Vec2::new(6.0, 0.0);
+        free.step_substepped(f32::NAN, &physics);
+        assert_eq!(free.pos, Vec2::ZERO);
+        free.step_substepped(-1.0, &physics);
+        assert_eq!(free.pos, Vec2::ZERO);
+    }
+
+    #[test]
+    fn substepping_conserves_the_physical_invariants() {
+        let physics = physics();
+        let mut ball = MatchBall::new();
+        ball.pos = Vec2::new(50.0, 34.0);
+        ball.velocity = Vec2::new(28.0, 6.0);
+        ball.height = 2.0;
+        ball.vertical_velocity = 4.0;
+        // Energía mecánica (sin efecto, que es una fuerza no conservativa del
+        // modelo discreto): rebotes y arrastre sólo la reducen.
+        let energy = |b: &MatchBall| {
+            0.5 * (b.velocity.length_sq() + b.vertical_velocity * b.vertical_velocity)
+                + physics.gravity * b.height
+        };
+        let mut previous = energy(&ball);
+        let mut max_height: f32 = ball.height;
+        for _ in 0..600 {
+            ball.step_substepped(1.0 / 60.0, &physics);
+            max_height = max_height.max(ball.height);
+            let now = energy(&ball);
+            assert!(
+                now <= previous + 1e-2,
+                "la energía no puede crecer: {previous} -> {now}"
+            );
+            previous = now;
+            assert!(ball.height >= 0.0, "no se hunde bajo el césped");
+            assert!(ball.pos.is_finite() && ball.velocity.is_finite());
+        }
+        // La altura máxima es la del vuelo inicial (v²/2g ≈ 0.8 m sobre 2 m).
+        assert!(max_height <= 3.5, "altura máxima razonable: {max_height}");
     }
 }

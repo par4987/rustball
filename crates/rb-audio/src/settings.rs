@@ -9,6 +9,7 @@
 //! bus.master.muted=0
 //! bus.effects.volume=1.000
 //! bus.effects.muted=0
+//! voice.speed=1.500
 //! ...
 //! ```
 //!
@@ -27,6 +28,15 @@ pub const AUDIO_SETTINGS_HEADER: &str = "rb-audio-settings 1";
 /// Volumen maestro por defecto (el mismo con el que arranca el mezclador).
 pub const DEFAULT_MASTER_VOLUME: f32 = 0.7;
 
+/// Velocidad de relato por defecto (~1,5x: la voz llega con la jugada).
+pub const DEFAULT_COMMENTARY_SPEED: f32 = 1.5;
+
+/// Velocidad mínima aceptada para el relato.
+pub const MIN_COMMENTARY_SPEED: f32 = 0.5;
+
+/// Velocidad máxima aceptada para el relato (más que esto no se entiende).
+pub const MAX_COMMENTARY_SPEED: f32 = 2.5;
+
 /// Volúmenes y mutes de todos los buses de audio.
 ///
 /// Es el estado persistible de las opciones de sonido:
@@ -36,6 +46,7 @@ pub const DEFAULT_MASTER_VOLUME: f32 = 0.7;
 pub struct AudioConfig {
     volumes: [f32; AudioBus::COUNT],
     mutes: [bool; AudioBus::COUNT],
+    commentary_speed: f32,
 }
 
 impl AudioConfig {
@@ -51,6 +62,7 @@ impl AudioConfig {
         let mut config = Self {
             volumes: [1.0; AudioBus::COUNT],
             mutes: [false; AudioBus::COUNT],
+            commentary_speed: DEFAULT_COMMENTARY_SPEED,
         };
         config.volumes[AudioBus::Master.index()] = DEFAULT_MASTER_VOLUME;
         config
@@ -74,6 +86,26 @@ impl AudioConfig {
     /// Ajusta el volumen del relato (se recorta a [0, 1]).
     pub fn set_commentary_volume(&mut self, volume: f32) {
         self.set_volume(Self::COMMENTARY_BUS, volume);
+    }
+
+    /// Velocidad del relato (1.0 = normal, 1.5 = 50% más rápido).
+    ///
+    /// Se aplica al PCM de la voz (ver [`crate::VoiceEngine::set_speed`]) y se
+    /// guarda en el mismo archivo que los volúmenes.
+    pub fn commentary_speed(&self) -> f32 {
+        self.commentary_speed
+    }
+
+    /// Ajusta la velocidad del relato.
+    ///
+    /// Se recorta a [`MIN_COMMENTARY_SPEED`]..=[`MAX_COMMENTARY_SPEED`]; un
+    /// valor no finito (NaN/infinito) vuelve al valor por defecto.
+    pub fn set_commentary_speed(&mut self, speed: f32) {
+        self.commentary_speed = if speed.is_finite() {
+            speed.clamp(MIN_COMMENTARY_SPEED, MAX_COMMENTARY_SPEED)
+        } else {
+            DEFAULT_COMMENTARY_SPEED
+        };
     }
 
     /// Ajusta el volumen de un bus (se recorta a [0, 1]).
@@ -100,6 +132,7 @@ impl AudioConfig {
     pub fn encode(&self) -> String {
         let mut out = String::from(AUDIO_SETTINGS_HEADER);
         out.push('\n');
+        out.push_str(&format!("voice.speed={:.3}\n", self.commentary_speed()));
         for bus in AudioBus::ALL {
             out.push_str(&format!(
                 "bus.{}.volume={:.3}\n",
@@ -146,6 +179,20 @@ impl AudioConfig {
             };
             let key = key.trim();
             let value = value.trim();
+            if key == "voice.speed" {
+                let speed: f32 = value
+                    .parse()
+                    .map_err(|_| format!("línea {}: velocidad inválida «{}»", number + 1, value))?;
+                if !(MIN_COMMENTARY_SPEED..=MAX_COMMENTARY_SPEED).contains(&speed) {
+                    return Err(format!(
+                        "línea {}: velocidad fuera de rango «{}»",
+                        number + 1,
+                        value
+                    ));
+                }
+                config.set_commentary_speed(speed);
+                continue;
+            }
             let mut parts = key.split('.');
             if parts.next() != Some("bus") {
                 continue; // clave desconocida: se ignora
@@ -258,6 +305,51 @@ mod tests {
         assert_eq!(config.commentary_volume(), 1.0);
         config.set_commentary_volume(-1.0);
         assert_eq!(config.commentary_volume(), 0.0);
+    }
+
+    #[test]
+    fn commentary_speed_defaults_clamps_and_round_trips() {
+        let mut config = AudioConfig::new();
+        assert_eq!(config.commentary_speed(), DEFAULT_COMMENTARY_SPEED);
+        config.set_commentary_speed(2.0);
+        assert_eq!(config.commentary_speed(), 2.0);
+        config.set_commentary_speed(99.0);
+        assert_eq!(config.commentary_speed(), MAX_COMMENTARY_SPEED);
+        config.set_commentary_speed(-1.0);
+        assert_eq!(config.commentary_speed(), MIN_COMMENTARY_SPEED);
+        // Un valor no finito no rompe la configuración: vuelve al default.
+        config.set_commentary_speed(f32::NAN);
+        assert_eq!(config.commentary_speed(), DEFAULT_COMMENTARY_SPEED);
+        config.set_commentary_speed(f32::INFINITY);
+        assert_eq!(config.commentary_speed(), DEFAULT_COMMENTARY_SPEED);
+        config.set_commentary_speed(1.5);
+        let encoded = config.encode();
+        assert!(encoded.contains("voice.speed=1.500"), "{encoded}");
+        let decoded = AudioConfig::decode(&encoded).expect("la configuración propia parsea");
+        assert_eq!(decoded, config);
+        // El resto de la configuración no se toca al cambiar la velocidad.
+        assert_eq!(decoded.volume(AudioBus::Master), DEFAULT_MASTER_VOLUME);
+    }
+
+    #[test]
+    fn decode_reads_speed_and_rejects_invalid_values() {
+        let text = format!("{AUDIO_SETTINGS_HEADER}\nvoice.speed=1.250\n");
+        let config = AudioConfig::decode(&text).expect("velocidad válida");
+        assert_eq!(config.commentary_speed(), 1.25);
+        // Un archivo viejo sin la clave queda con el default.
+        assert_eq!(
+            AudioConfig::decode(AUDIO_SETTINGS_HEADER)
+                .expect("encabezado solo")
+                .commentary_speed(),
+            DEFAULT_COMMENTARY_SPEED
+        );
+        for broken in ["abc", "0.1", "9", "NaN", ""] {
+            let text = format!("{AUDIO_SETTINGS_HEADER}\nvoice.speed={broken}\n");
+            assert!(
+                AudioConfig::decode(&text).is_err(),
+                "«{broken}» debería fallar"
+            );
+        }
     }
 
     #[test]

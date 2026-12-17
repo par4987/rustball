@@ -218,6 +218,39 @@ pub fn reception_direction(
     }
 }
 
+/// Altura del pase elegido: raso o bombeado.
+pub use crate::spatial::PassLift;
+/// Modo del primer toque: estático o orientado en carrera.
+pub use crate::spatial::TouchMode;
+
+/// Decide si un pase sale raso o bombeado mirando la sombra del carril.
+///
+/// Si el carril está en sombra (`shadow < 0.45`) pero el bloqueador está cerca
+/// del pasador (`u < 0.30`), el balón elevado lo supera en el aire: se conmuta a
+/// pase bombeado. Un pasador técnico se anima antes al bombeado; uno torpe
+/// prefiere el ras aunque el carril esté justo tapado, porque un pase elevado
+/// mal golpeado es una pérdida directa.
+pub fn pass_style(shadow: f32, blocker_u: Option<f32>, distance: f32, passing: u8) -> PassLift {
+    let technique = (passing as f32 / 99.0).clamp(0.0, 1.0);
+    let base = crate::spatial::pass_lift(shadow, blocker_u, distance);
+    let near_blocker = blocker_u.map(|u| u < 0.30).unwrap_or(false);
+    if base == PassLift::Ground
+        && near_blocker
+        && shadow < 0.45 + technique * 0.10
+        && distance <= 32.0
+    {
+        return PassLift::Lob;
+    }
+    base
+}
+
+/// Modo de primer toque según la velocidad del jugador: en carrera el toque
+/// orienta, parado amortigua. La técnica del jugador no cambia el modo, sólo la
+/// calidad del toque (ver [`crate::spatial::first_touch`]).
+pub fn first_touch_mode(speed: f32) -> TouchMode {
+    crate::spatial::touch_mode_for_speed(speed)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -314,8 +347,7 @@ mod tests {
     }
 
     #[test]
-    fn the_first_touch_improves_with_technique_and_space() {
-        let base = first_touch_keep(60, false, false, false, 5.0);
+    fn the_first_touch_improves_with_technique_and_space() {        let base = first_touch_keep(60, false, false, false, 5.0);
         assert!(first_touch_keep(90, false, false, false, 5.0) > base, "más técnica");
         assert!(first_touch_keep(60, true, false, false, 5.0) < base, "por el aire");
         assert!(first_touch_keep(60, false, true, false, 5.0) > base, "control cerrado");
@@ -328,5 +360,29 @@ mod tests {
         // Nunca es una certeza ni un imposible.
         assert!(first_touch_keep(99, false, true, true, 30.0) <= 0.95);
         assert!(first_touch_keep(1, true, false, false, 0.0) >= 0.05);
+    }
+
+    #[test]
+    fn a_shadowed_lane_with_a_near_blocker_switches_to_a_lob() {
+        // Sombra baja y bloqueador pegado al pasador: bombeado.
+        assert_eq!(pass_style(0.2, Some(0.15), 18.0, 70), PassLift::Lob);
+        // El mismo carril tapado pero con el bloqueador cerca del receptor: no.
+        assert_eq!(pass_style(0.2, Some(0.75), 18.0, 70), PassLift::Ground);
+        // Carril limpio: raso.
+        assert_eq!(pass_style(0.92, Some(0.15), 18.0, 70), PassLift::Ground);
+        // Largo: ya vuela.
+        assert_eq!(pass_style(0.92, None, 40.0, 50), PassLift::Lob);
+        // Un pasador técnico conmuta con una sombra algo mejor que uno torpe.
+        let technique = pass_style(0.51, Some(0.2), 18.0, 95);
+        let clumsy = pass_style(0.51, Some(0.2), 18.0, 10);
+        assert_eq!(technique, PassLift::Lob);
+        assert_eq!(clumsy, PassLift::Ground);
+    }
+
+    #[test]
+    fn touch_mode_follows_the_running_speed() {
+        assert_eq!(first_touch_mode(0.0), TouchMode::Static);
+        assert_eq!(first_touch_mode(1.5), TouchMode::Static);
+        assert_eq!(first_touch_mode(6.0), TouchMode::OrientedRun);
     }
 }

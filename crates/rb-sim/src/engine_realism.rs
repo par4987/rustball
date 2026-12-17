@@ -121,7 +121,14 @@ impl MatchEngine {
     /// Primer toque orientado: al controlar el balón el cuerpo se abre al
     /// espacio libre y al arco rival, no queda mirando hacia donde vino.
     /// También registra la métrica de recepción.
-    pub(super) fn on_ball_received(&mut self, team: usize, index: usize, from_pass: bool) {
+    pub(super) fn on_ball_received(
+        &mut self,
+        team: usize,
+        index: usize,
+        from_pass: bool,
+        touch: crate::spatial::FirstTouchOutcome,
+        signed_error: f32,
+    ) {
         let pos = self.teams[team].players[index].pos;
         let vel = self.teams[team].players[index].vel;
         let is_keeper = self.teams[team].players[index].is_goalkeeper();
@@ -157,9 +164,13 @@ impl MatchEngine {
             pos.y - rival.y,
         );
         let p = &mut self.teams[team].players[index];
-        p.facing = oriented;
-        // Ventana de control cerrado: el próximo toque se amortigua.
-        p.close_control_timer = p.close_control_timer.max(0.25);
+       p.close_control_timer = p.close_control_timer.max(0.25);
+        // El error del primer toque tuerce la orientación: un control malo deja
+        // el cuerpo abierto hacia donde no conviene.
+        p.facing = oriented.rotate(signed_error.clamp(-0.9, 0.9));
+        // Ventana de control cerrado: el próximo toque se amortigua, más corta
+        // si el primer toque fue malo.
+        p.close_control_timer = p.close_control_timer.max(0.25 * (1.0 - touch.error * 0.5));
     }
 
     // -----------------------------------------------------------------
@@ -207,10 +218,15 @@ impl MatchEngine {
 
         // 1) Remate en vuelo hacia el arco: se tira a la trayectoria. La
         // posición lateral es la del cruce estimado, no la del balón actual.
+        // La lectura balística integra gravedad, arrastre y Magnus sobre una
+        // copia del balón (~48 pasos): anticipa también los remates con efecto.
         if loose {
-            if let Some((cross_y, time)) = self.keeper_shot_prediction(team) {
-                if time < 1.2 {
-                    let y = cross_y.clamp(goal.y - 9.0, goal.y + 9.0);
+            let physics = self.effective_physics();
+            if let Some(read) =
+                crate::spatial::read_shot(&self.ball, p.pos, goal.x, goal.y, &physics)
+            {
+                if read.time < 1.2 && (read.on_target || (read.cross_y - goal.y).abs() < 8.0) {
+                    let y = read.cross_y.clamp(goal.y - 9.0, goal.y + 9.0);
                     return geometry::clamp_to_pitch(Vec2::new(goal.x + dir * 0.55, y));
                 }
             }
@@ -270,15 +286,17 @@ impl MatchEngine {
             }
         }
 
-        // 5) Posición base: sobre la línea balón-arco. Cuanto más lejos está
-        // el balón, más se adelanta para barrer el área. Con la línea defensiva
-        // alta acompaña: un arquero que se queda en la línea con su equipo
-        // jugando 50 m adelante regala toda la espalda.
+        // 5) Posición base: bisectriz dinámica del ángulo de tiro. Cuanto más
+        // lejos está el balón, más se adelanta para barrer el área. Con la
+        // línea defensiva alta acompaña: un arquero que se queda en la línea
+        // con su equipo jugando 50 m adelante regala toda la espalda.
         let distance = ball.distance(goal);
         let sweep = (self.coordinated_line_advance(team) * 0.15).clamp(0.0, 6.0);
         let depth = (1.2 + distance * 0.05 + sweep).clamp(0.8, 4.8 + sweep);
-        let t = (depth / distance.max(1.0)).clamp(0.02, 0.35);
-        let mut pos = goal.lerp(ball, t);
+        let near_sign = if ball.y >= goal.y { 1.0 } else { -1.0 };
+        let near_post = Vec2::new(goal.x, goal.y + near_sign * geometry::GOAL_WIDTH / 2.0);
+        let far_post = Vec2::new(goal.x, goal.y - near_sign * geometry::GOAL_WIDTH / 2.0);
+        let mut pos = crate::spatial::keeper_bisector(ball, goal, near_post, far_post, depth);
         pos.y = pos.y.clamp(goal.y - 5.0, goal.y + 5.0);
         geometry::clamp_to_pitch(pos)
     }

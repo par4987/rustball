@@ -20,6 +20,7 @@ pub mod positioning;
 pub mod quick;
 pub mod rules;
 pub mod setpiece;
+pub mod spatial;
 pub mod tactics;
 pub mod training;
 

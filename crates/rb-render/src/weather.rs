@@ -106,9 +106,68 @@ pub fn weather_wetness(weather: Weather) -> f32 {
     }
 }
 
+/// Carácter atmosférico del clima: el que decide el color de la escena.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WeatherMood {
+    /// Día despejado y cálido: luz dorada.
+    WarmClear,
+    /// Lluvia fría: ambiente azulado y especular marcado.
+    ColdRain,
+    /// Nieve: aire gris claro y frío, sin brillo.
+    ColdSnow,
+}
+
+impl WeatherMood {
+    /// Carácter que corresponde a un clima del motor.
+    pub fn for_weather(weather: Weather) -> Self {
+        match weather {
+            Weather::Clear => WeatherMood::WarmClear,
+            Weather::Rain => WeatherMood::ColdRain,
+            Weather::Snow => WeatherMood::ColdSnow,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            WeatherMood::WarmClear => "despejado cálido",
+            WeatherMood::ColdRain => "lluvia fría",
+            WeatherMood::ColdSnow => "nieve fría",
+        }
+    }
+
+    /// Tinte de la capa atmosférica y su opacidad máxima.
+    pub fn tint(self) -> (Color, f32) {
+        match self {
+            WeatherMood::WarmClear => (Color::rgb(255, 184, 96), 0.18),
+            WeatherMood::ColdRain => (Color::rgb(64, 102, 138), 0.18),
+            WeatherMood::ColdSnow => (Color::rgb(176, 196, 216), 0.08),
+        }
+    }
+
+    /// Fuerza especular que deja en el césped: la lluvia moja y brilla.
+    pub fn specular(self) -> f32 {
+        match self {
+            WeatherMood::WarmClear => 0.9,
+            WeatherMood::ColdRain => 1.8,
+            WeatherMood::ColdSnow => 0.7,
+        }
+    }
+
+    /// Calidez que deja en la paleta del césped: el sol cálido, la lluvia fría.
+    pub fn warmth(self) -> f32 {
+        match self {
+            WeatherMood::WarmClear => 1.0,
+            WeatherMood::ColdRain => -0.7,
+            WeatherMood::ColdSnow => -0.4,
+        }
+    }
+}
+
 /// Estilo de superficie sugerido para un clima (seco, mojado o nevado).
 pub fn surface_for_weather(weather: Weather) -> crate::fx::SurfaceStyle {
     crate::fx::SurfaceStyle::wet(weather_wetness(weather))
+        .with_specular(WeatherMood::for_weather(weather).specular())
+        .with_warmth(WeatherMood::for_weather(weather).warmth())
 }
 
 impl crate::raster3d::Lighting {
@@ -138,6 +197,58 @@ impl crate::raster3d::Lighting {
                 ..base
             },
         }
+    }
+}
+
+/// Aplica el carácter del clima sobre la escena ya dibujada.
+///
+/// El grueso del grado va en la paleta de origen (cielo del estadio y césped),
+/// que no cuesta ningún pase extra. Acá sólo se tiñen los bordes superior e
+/// inferior con unas pocas filas: atmósfera en el horizonte y en el terreno sin
+/// repintar la pantalla. Determinista y acotado: nunca tapa la escena.
+pub fn draw_weather_mood(fb: &mut Framebuffer, weather: Weather, time_seconds: f32) {
+    let mood = WeatherMood::for_weather(weather);
+    let (tint, alpha) = mood.tint();
+    if alpha <= 0.0 {
+        return;
+    }
+    let time = if time_seconds.is_finite() {
+        time_seconds.max(0.0)
+    } else {
+        0.0
+    };
+    // Respiración lenta del sol cálido; la lluvia y la nieve quedan estables.
+    let breathe = match mood {
+        WeatherMood::WarmClear => 0.92 + 0.08 * (time * 0.35).sin(),
+        _ => 1.0,
+    };
+    let width = fb.width() as i32;
+    let height = fb.height() as i32;
+    // Fila a fila sólo en los bordes: el cielo y el campo ya vienen teñidos.
+    let top_rows = (height / 12).clamp(2, 96);
+    for row in 0..top_rows {
+        let t = row as f32 / top_rows as f32;
+        let weight = match mood {
+            WeatherMood::WarmClear => (1.0 - t) * (1.0 - t),
+            WeatherMood::ColdRain => 0.55 + 0.45 * t,
+            WeatherMood::ColdSnow => 0.6 + 0.4 * (1.0 - t),
+        };
+        // Se apaga al final de la banda: sin corte horizontal visible.
+        let weight = weight * (1.0 - t);
+        fb.blend_rect(0, row, width, 1, tint, alpha * weight * breathe);
+    }
+    // Borde inferior: el terreno devuelve apenas el color del clima.
+    let bottom_rows = (height / 32).clamp(1, 32);
+    for row in 0..bottom_rows {
+        let t = row as f32 / bottom_rows as f32;
+        fb.blend_rect(
+            0,
+            height - 1 - row,
+            width,
+            1,
+            tint,
+            alpha * 0.45 * (1.0 - t) * breathe,
+        );
     }
 }
 
@@ -488,6 +599,70 @@ mod tests {
     }
 
     #[test]
+    fn weather_mood_is_warm_for_clear_and_cold_for_rain() {
+        assert_eq!(
+            WeatherMood::for_weather(Weather::Clear),
+            WeatherMood::WarmClear
+        );
+        assert_eq!(
+            WeatherMood::for_weather(Weather::Rain),
+            WeatherMood::ColdRain
+        );
+        let (warm, warm_alpha) = WeatherMood::WarmClear.tint();
+        let (cold, cold_alpha) = WeatherMood::ColdRain.tint();
+        assert!(warm.r() > warm.b(), "el despejado debe ser cálido");
+        assert!(cold.b() > cold.r(), "la lluvia debe ser fría");
+        assert!(warm_alpha > 0.0 && cold_alpha > 0.0);
+        // La lluvia deja el césped más especular que el despejado.
+        assert!(WeatherMood::ColdRain.specular() > WeatherMood::WarmClear.specular());
+        assert!(
+            surface_for_weather(Weather::Rain).specular()
+                > surface_for_weather(Weather::Clear).specular()
+        );
+        assert!(surface_for_weather(Weather::Snow).specular() < 1.0);
+    }
+
+    #[test]
+    fn mood_grading_is_deterministic_and_warms_or_cools() {
+        let grade = |weather: Weather, time: f32| {
+            let mut fb = Framebuffer::new(96, 54);
+            fb.clear(BG);
+            draw_weather_mood(&mut fb, weather, time);
+            fb.pixels().to_vec()
+        };
+        let clear = grade(Weather::Clear, 1.0);
+        assert_eq!(clear, grade(Weather::Clear, 1.0), "no determinista");
+        assert_ne!(clear, grade(Weather::Rain, 1.0));
+
+        // En el borde superior el despejado tira a rojo y la lluvia a azul.
+        let top = |pixels: &[u32]| Color(pixels[48]);
+        let warm = top(&clear);
+        let cold = top(&grade(Weather::Rain, 1.0));
+        assert!(
+            warm.r() as i32 - warm.b() as i32 > cold.r() as i32 - cold.b() as i32,
+            "el despejado no quedó más cálido: {warm:?} vs {cold:?}"
+        );
+
+        // El césped también cambia de temperatura con el clima.
+        let grass = Color::rgb(46, 132, 60);
+        let warm_grass = surface_for_weather(Weather::Clear).grass_color(grass);
+        let cold_grass = surface_for_weather(Weather::Rain).grass_color(grass);
+        assert!(
+            warm_grass.r() as i32 - warm_grass.b() as i32
+                > cold_grass.r() as i32 - cold_grass.b() as i32,
+            "césped cálido {warm_grass:?} vs frío {cold_grass:?}"
+        );
+
+        // Tamaños chicos y tiempos raros: seguro.
+        for (w, h) in [(1, 1), (3, 5), (320, 180)] {
+            let mut fb = Framebuffer::new(w, h);
+            for weather in Weather::ALL {
+                draw_weather_mood(&mut fb, weather, f32::NAN);
+            }
+        }
+    }
+
+    #[test]
     fn intensity_scales_amount_of_particles() {
         let low = WeatherStyle {
             intensity: 0.2,
@@ -530,5 +705,23 @@ mod tests {
             render(Weather::Rain, &calm, 0.8, 96, 54),
             render(Weather::Rain, &windy, 0.8, 96, 54)
         );
+    }
+
+    /// Costo del grado de clima, a demanda: `cargo test -p rb-render --offline
+    /// mood_cost_report -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn mood_cost_report() {
+        let mut fb = Framebuffer::new(1280, 720);
+        fb.clear(BG);
+        let frames = 200;
+        for weather in [Weather::Clear, Weather::Rain] {
+            let start = std::time::Instant::now();
+            for _ in 0..frames {
+                draw_weather_mood(&mut fb, weather, 1.0);
+            }
+            let per = start.elapsed().as_secs_f64() * 1e6 / f64::from(frames);
+            println!("grado de clima {weather:?} 1280x720: {per:.2} µs/cuadro");
+        }
     }
 }

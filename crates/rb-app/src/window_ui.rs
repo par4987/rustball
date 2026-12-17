@@ -19,11 +19,11 @@ use rb_data::{CompetitionId, CompetitionKind, CompetitionRules, PlayerId, TeamId
 use rb_render::model3d::{corner_flag_mesh, goal_frame_mesh, goal_net_mesh, PLAYER_HEIGHT};
 use rb_render::{
     apply_edge_aa, apply_edge_aa_in, apply_post, draw_background, draw_ball_trail, draw_footer,
-    draw_header, draw_hud, draw_lines, draw_match_view, draw_match_view_at,
-    draw_match_view_full_without_referee, draw_menu, draw_message, draw_overlay, draw_panel,
-    draw_prompt, draw_weather, text, BallTrailStyle, Camera, CelebrationStyle, Color, Framebuffer,
-    GamepadButtons, HudState, InputEvent, Key, MouseButton, PlayerSprite, PostStyle, StadiumStyle,
-    Theme, WeatherStyle, Window,
+    draw_header, draw_hud, draw_hud_modern, draw_lines, draw_match_view, draw_match_view_at,
+    draw_match_view_at_with_referee, draw_match_view_full_without_referee, draw_menu, draw_message,
+    draw_overlay, draw_panel, draw_prompt, draw_weather, text, BallTrailStyle, Camera,
+    CelebrationStyle, Color, Framebuffer, GamepadButtons, HudState, InputEvent, Key, MouseButton,
+    PlayerSprite, PostStyle, RefereeLook, StadiumStyle, Theme, WeatherStyle, Window,
 };
 use rb_render::menu as vmenu;
 use rb_sim::geometry::{PITCH_LENGTH, PITCH_WIDTH};
@@ -60,9 +60,10 @@ use crate::hud_rules::{
 };
 use crate::match_wire::{
     apply_commentary_audio, classify_restart, draw_kit_swatches, draw_restart_card,
-    draw_subtitles, draw_voice_badge, narrative_context, outcome_for, restart_stadium_event,
-    round_label, CommentarySettings, MatchKitColors, MatchNarrative, NarrativeSession,
-    RestartCards, RestartNotice, SubtitleFeed, TeamForm, VoiceStatus,
+    draw_subtitles, draw_voice_badge, narrative_context, outcome_for, render_color,
+    restart_stadium_event, round_label, sync_referee_kits, CommentarySettings, MatchKitColors,
+    MatchNarrative, NarrativeSession, RestartCards, RestartNotice, SubtitleFeed, TeamForm,
+    VoiceStatus,
 };
 use crate::player_anim::{apply_pose, PoseAnimator, PoseContext};
 use crate::player_rig::{celebration_rig, rig_from_context, CelebrationGait};
@@ -1178,6 +1179,9 @@ pub fn snapshot(world: World, dir: &str) -> io::Result<()> {
         engine.set_human_team(Some(0));
         engine.set_time_scale(20.0);
         engine.set_weather(Weather::Rain);
+        // Las capturas dibujan los kits que resolvió rb-ui: el árbitro se
+        // elige contra esos cuatro colores, no contra los titulares crudos.
+        sync_referee_kits(&mut engine, &kit_colors);
         let mut match_fb = Framebuffer::new(1280, 720);
         // Varios momentos del partido para QA visual.
         let mut elapsed = 0usize;
@@ -1214,6 +1218,7 @@ pub fn snapshot(world: World, dir: &str) -> io::Result<()> {
                 &[],
                 &mut animator,
                 1.0 / 60.0,
+                0.0,
                 0.0,
                 None,
             );
@@ -1261,6 +1266,7 @@ pub fn snapshot(world: World, dir: &str) -> io::Result<()> {
                 &mut animator,
                 1.0 / 60.0,
                 0.0,
+                0.0,
                 None,
             );
             write_bmp(&match_fb, &format!("{dir}/{name}.bmp"))?;
@@ -1289,6 +1295,7 @@ pub fn snapshot(world: World, dir: &str) -> io::Result<()> {
             &mut referee_animator,
             1.0 / 60.0,
             0.0,
+            0.0,
             None,
         );
         write_bmp(&match_fb, &format!("{dir}/referee.bmp"))?;
@@ -1311,16 +1318,9 @@ pub fn snapshot(world: World, dir: &str) -> io::Result<()> {
         // Primer plano del árbitro: indumentaria y postura de cerca.
         let mut closeup_animator = PoseAnimator::new();
         warm_up_referee(&mut closeup_animator, &engine, 45);
-        let referee_shirt = crate::player_model::referee_shirt_color(&[
-            home_color,
-            away_color,
-            home_gk,
-            away_gk,
-        ]);
         render_referee_closeup(
             &mut match_fb,
             &engine,
-            referee_shirt,
             &mut closeup_animator,
             1.0 / 60.0,
         );
@@ -1494,6 +1494,7 @@ pub fn snapshot(world: World, dir: &str) -> io::Result<()> {
                 &mut coach_animator,
                 1.0 / 60.0,
                 0.0,
+                0.0,
                 None,
             );
             draw_event_banner(&mut match_fb, &notice);
@@ -1547,6 +1548,7 @@ pub fn snapshot(world: World, dir: &str) -> io::Result<()> {
             &mut multi_animator,
             1.0 / 60.0,
             0.0,
+            0.0,
             None,
         );
         write_bmp(&match_fb, &format!("{dir}/multiplayer_hud.bmp"))?;
@@ -1580,6 +1582,7 @@ pub fn snapshot(world: World, dir: &str) -> io::Result<()> {
                 &[],
                 &mut motion_animator,
                 3.0 / 60.0,
+                0.0,
                 0.0,
                 None,
             );
@@ -1615,6 +1618,7 @@ pub fn snapshot(world: World, dir: &str) -> io::Result<()> {
             &[],
             &mut rules_animator,
             1.0 / 60.0,
+            0.0,
             0.0,
             None,
         );
@@ -1861,6 +1865,7 @@ pub fn snapshot(world: World, dir: &str) -> io::Result<()> {
             render_shootout(
                 &mut shootout_fb,
                 &info,
+                &shootout_engine,
                 &engine.teams[0].name,
                 &engine.teams[1].name,
                 home_color,
@@ -1945,6 +1950,7 @@ pub fn snapshot(world: World, dir: &str) -> io::Result<()> {
                 0.0,
                 &[],
                 &mut set_piece_animator,
+                0.0,
                 0.0,
                 0.0,
                 None,
@@ -2414,6 +2420,7 @@ pub fn snapshot(world: World, dir: &str) -> io::Result<()> {
                 animator,
                 1.0 / 60.0,
                 0.0,
+                0.0,
                 None,
             );
             draw_penalty_execution(&mut penalty_fb, engine);
@@ -2722,6 +2729,15 @@ pub fn snapshot(world: World, dir: &str) -> io::Result<()> {
         )?;
         // Relato en pantalla, carteles de reglamento y kits sin choque.
         snapshot_commentary(dir, &world, &engine, &mut match_fb)?;
+        // HUD híbrido moderno, cámara del último tercio y sus costos.
+        snapshot_hud_modern(
+            dir,
+            &world,
+            &engine,
+            &mut match_fb,
+            home_color,
+            away_color,
+        )?;
     }
     // Ola 5 UI: una captura por tipo de pelota parada con el panel nuevo.
     snapshot_set_piece_ui(dir, &world, &ids)?;
@@ -3211,6 +3227,245 @@ fn snapshot_wave3(
     Ok(())
 }
 
+/// Capturas y costos del HUD híbrido moderno y de la cámara con zoom de tercio.
+///
+/// Deja en `dir` el partido con clima cálido y con lluvia fría, el plano del
+/// último tercio y un `costs_hudmodern.txt` con el costo por cuadro medido de
+/// cada pieza (HUD clásico vs. moderno, cursor, modulación de franjas, grado de
+/// clima y cuadro completo).
+fn snapshot_hud_modern(
+    dir: &str,
+    world: &World,
+    reference: &MatchEngine,
+    fb: &mut Framebuffer,
+    home_color: Color,
+    away_color: Color,
+) -> io::Result<()> {
+    use std::time::Instant;
+
+    // Partido propio en juego abierto: la captura muestra la cámara de
+    // transmisión y el radar completos (el partido de referencia puede haber
+    // quedado en una pelota parada con la cámara cerrada).
+    let config = MatchConfig {
+        home: reference.teams[0].team_id,
+        away: reference.teams[1].team_id,
+        rules: CompetitionRules::standard(),
+        physics: world.physics,
+        seed: 7,
+    };
+    let mut engine = MatchEngine::new(world, config);
+    engine.set_human_team(Some(0));
+    engine.set_time_scale(20.0);
+    for _ in 0..300 {
+        engine.step(1.0 / 60.0);
+    }
+    let kits = MatchKitColors::for_match(world, engine.teams[0].team_id, engine.teams[1].team_id);
+    let ball = engine.ball.pos;
+    let camera_height = world.settings.camera_height;
+    let mut animator = PoseAnimator::new();
+    warm_up_animator(&mut animator, &engine, 45);
+
+    // Sprites en el mismo orden que el partido: primero el local.
+    let sprites: Vec<PlayerSprite> = engine
+        .teams
+        .iter()
+        .enumerate()
+        .flat_map(|(team, squad)| {
+            squad
+                .players
+                .iter()
+                .filter(|player| player.on_pitch && !player.sent_off)
+                .map(move |player| {
+                    PlayerSprite::new(
+                        player.pos,
+                        player.number,
+                        if team == 0 { home_color } else { away_color },
+                    )
+                    .with_facing(player.facing)
+                })
+        })
+        .collect();
+    let home_count = engine.teams[0]
+        .players
+        .iter()
+        .filter(|player| player.on_pitch && !player.sent_off)
+        .count();
+    let mut hud = HudState::new(
+        engine.teams[0].name.clone(),
+        engine.teams[1].name.clone(),
+    );
+    hud.home_color = home_color;
+    hud.away_color = away_color;
+    hud.home_score = engine.teams[0].score;
+    hud.away_score = engine.teams[1].score;
+    hud.clock_seconds = engine.clock.elapsed as u32;
+    hud.half = engine.clock.half;
+    hud.stoppage_seconds = clock_added_time(&engine);
+    hud.attack_direction = if engine.teams[0].attacking_dir > 0.0 {
+        1
+    } else {
+        -1
+    };
+    crate::hud_rules::fill_hud(&mut hud, &engine);
+
+    // Estela sintética de balón (más vieja primero) para el radar moderno.
+    let trail: Vec<Vec2> = (0..8)
+        .rev()
+        .map(|i| ball - Vec2::new(i as f32 * 0.9, i as f32 * 0.15))
+        .collect();
+    // Foco sobre el jugador controlado: el cursor y la barra de potencia se ven
+    // enteros en la captura (sobre el balón pueden quedar al borde).
+    let player_focus = engine
+        .human_team()
+        .and_then(|team| {
+            engine
+                .controlled_index()
+                .map(|index| engine.teams[team].players[index].pos)
+        })
+        .unwrap_or(ball);
+
+    let shot = |fb: &mut Framebuffer,
+                    engine: &MatchEngine,
+                    animator: &mut PoseAnimator,
+                    power: f32,
+                    focus: Vec2| {
+        render_match(
+            fb,
+            engine,
+            &engine.teams[0].name,
+            &engine.teams[1].name,
+            kits.home,
+            kits.away,
+            kits.home_goalkeeper,
+            kits.away_goalkeeper,
+            CameraMode::Broadcast,
+            camera_height,
+            focus,
+            ControlProfile::default(),
+            &rb_ui::MultiplayerSetup::default(),
+            3.0,
+            &trail,
+            animator,
+            1.0 / 60.0,
+            0.0,
+            power,
+            None,
+        );
+    };
+
+    // Despejado cálido y lluvia fría: el mismo cuadro con dos atmósferas.
+    engine.set_weather(Weather::Clear);
+    shot(fb, &engine, &mut animator, 0.35, player_focus);
+    write_bmp(fb, &format!("{dir}/hud_warm_clear.bmp"))?;
+    engine.set_weather(Weather::Rain);
+    shot(fb, &engine, &mut animator, 0.85, ball);
+    write_bmp(fb, &format!("{dir}/hud_cold_rain.bmp"))?;
+    // Último tercio: la cámara de transmisión se cierra apenas.
+    let saved_ball = engine.ball.pos;
+    let controlled = engine.human_team().zip(engine.controlled_index());
+    let saved_player = controlled.map(|(team, index)| engine.teams[team].players[index].pos);
+    engine.ball.pos = Vec2::new(PITCH_LENGTH * 0.88, PITCH_WIDTH * 0.5);
+    if let Some((team, index)) = controlled {
+        engine.teams[team].players[index].pos = engine.ball.pos - Vec2::new(3.0, -2.0);
+    }
+    shot(
+        fb,
+        &engine,
+        &mut animator,
+        1.0,
+        Vec2::new(PITCH_LENGTH * 0.88, PITCH_WIDTH * 0.5),
+    );
+    write_bmp(fb, &format!("{dir}/hud_final_third.bmp"))?;
+    engine.ball.pos = saved_ball;
+    if let (Some((team, index)), Some(position)) = (controlled, saved_player) {
+        engine.teams[team].players[index].pos = position;
+    }
+
+    // ---- Costo por cuadro ----
+    fn measure(iterations: u32, mut run: impl FnMut()) -> f64 {
+        for _ in 0..5 {
+            run();
+        }
+        let mut samples = Vec::with_capacity(3);
+        for _ in 0..3 {
+            let start = Instant::now();
+            for _ in 0..iterations {
+                run();
+            }
+            samples.push(start.elapsed().as_secs_f64() * 1e6 / f64::from(iterations));
+        }
+        samples.sort_by(f64::total_cmp);
+        samples[1]
+    }
+
+    let camera = match_camera(CameraMode::Broadcast, ball, camera_height);
+    let (cursor_pos, cursor_facing, cursor_number) = match engine
+        .human_team()
+        .and_then(|team| {
+            engine
+                .controlled_index()
+                .map(|index| &engine.teams[team].players[index])
+        }) {
+        Some(player) => (player.pos, player.facing, player.number),
+        None => sprites
+            .first()
+            .map(|sprite| (sprite.position, sprite.facing, sprite.number))
+            .unwrap_or((ball, Vec2::new(1.0, 0.0), 10)),
+    };
+    let marker = rb_render::CursorMarker::new(cursor_pos, home_color, "Jugador")
+        .with_facing(cursor_facing)
+        .with_number(cursor_number)
+        .with_power(0.7);
+
+    let classic_hud = measure(60, || draw_hud(fb, &hud, &sprites, Some(ball)));
+    let modern_hud = measure(60, || {
+        draw_hud_modern(fb, &hud, &sprites, Some(ball), &trail, home_count)
+    });
+    let cursor = measure(60, || {
+        rb_render::draw_player_cursor(fb, &camera, &marker)
+    });
+    let mowing = measure(60, || {
+        rb_render::draw_mowing_modulation(fb, &camera, &rb_render::MowingStyle::default());
+    });
+    let mood_clear = measure(60, || {
+        rb_render::draw_weather_mood(fb, Weather::Clear, 2.0)
+    });
+    let mood_rain = measure(60, || {
+        rb_render::draw_weather_mood(fb, Weather::Rain, 2.0)
+    });
+    let frame = measure(20, || shot(fb, &engine, &mut animator, 0.5, ball));
+
+    let percent = |before: f64, after: f64| {
+        if before > 0.0 {
+            (after - before) / before * 100.0
+        } else {
+            0.0
+        }
+    };
+    let lines = vec![
+        "Rustball · HUD híbrido moderno · costo por cuadro (μs, mediana)".to_string(),
+        format!("HUD clásico (marcador, placa, radar):        {classic_hud:8.2}"),
+        format!(
+            "HUD moderno (radar triángulos/estela):        {modern_hud:8.2}  ({:+.1}%)",
+            percent(classic_hud, modern_hud)
+        ),
+        format!("Cursor + aro + barra de potencia:             {cursor:8.2}"),
+        format!("Modulación de franjas (albedo/rugosidad):     {mowing:8.2}"),
+        format!("Grado de clima · despejado cálido:            {mood_clear:8.2}"),
+        format!("Grado de clima · lluvia fría:                 {mood_rain:8.2}"),
+        format!("Cuadro completo 1280x720 (escena + HUD):      {frame:8.2}"),
+        format!(
+            "Presupuesto HUD moderno: {:.1}% del cuadro",
+            modern_hud / frame.max(1e-9) * 100.0
+        ),
+    ];
+    std::fs::write(format!("{dir}/costs_hudmodern.txt"), lines.join("\n"))?;
+    for line in &lines {
+        println!("{line}");
+    }
+    Ok(())
+}
+
 /// Capturas de QA del relato en pantalla, los carteles de reinicio y los kits
 /// elegidos para el partido. Se dibujan sin ventana, con el mismo código que
 /// usa el partido jugable.
@@ -3274,6 +3529,7 @@ fn snapshot_commentary(
         &[],
         &mut animator,
         1.0 / 60.0,
+        0.0,
         0.0,
         None,
     );
@@ -3436,6 +3692,7 @@ fn snapshot_set_piece_ui(dir: &str, world: &World, ids: &[TeamId]) -> io::Result
             animator,
             1.0 / 60.0,
             charge,
+            0.0,
             None,
         );
         write_bmp(&fb, path)
@@ -8579,6 +8836,9 @@ fn play_match(
     let away_color = kit_colors.away;
     let home_gk = kit_colors.home_goalkeeper;
     let away_gk = kit_colors.away_goalkeeper;
+    // El árbitro se elige contra los cuatro kits que se dibujan: rb-ui ya
+    // resolvió los choques, así que el motor recibe esos colores exactos.
+    sync_referee_kits(&mut engine, &kit_colors);
 
     let theme = menu_theme();
     let mut pressed: HashSet<Key> = HashSet::new();
@@ -9652,6 +9912,7 @@ fn play_match(
             render_shootout(
                 fb,
                 &info,
+                &engine,
                 &home_name,
                 &away_name,
                 home_color,
@@ -9714,6 +9975,12 @@ fn play_match(
                 .rev()
                 .map(|frame| frame.ball)
                 .collect();
+            // Potencia que se muestra bajo el cursor: la carga de remate de la
+            // ranura 1 (teclado o gamepad) o la de la pelota parada en curso.
+            let hud_power = (shoot_hold[0] / 0.8)
+                .clamp(0.0, 1.0)
+                .max((pad_shoot_hold[0] / 0.8).clamp(0.0, 1.0))
+                .max(set_piece_controls.charge(0));
             render_match(
                 fb,
                 &engine,
@@ -9733,6 +10000,7 @@ fn play_match(
                 &mut pose_animator,
                 frame_dt,
                 set_piece_controls.charge(0),
+                hud_power,
                 if collect_gpu {
                     Some(&mut gpu_meshes)
                 } else {
@@ -10354,7 +10622,15 @@ fn render_replay(
     };
     let spread = replay_spread(&frame.players, focus);
     let camera = rb_render::replay_camera_framed(focus, None, progress, spread);
-    draw_match_view_at(fb, &camera, &StadiumStyle::default(), time);
+    // La figura 2D de respaldo del árbitro viste el color del motor: es la
+    // misma camiseta que la malla 3D del partido.
+    draw_match_view_at_with_referee(
+        fb,
+        &camera,
+        &StadiumStyle::default(),
+        time,
+        Some(referee_look(engine)),
+    );
 
     // La repetición usa el mismo modelo 3D que el partido: nada de figuras 2D
     // deformes. La fase del ciclo sale del cuadro reproducido y del dorsal.
@@ -10516,7 +10792,13 @@ fn render_celebration(
     let close = rb_render::celebration_camera(celebration.scorer_pos, elapsed);
     let blend = rb_render::smoothstep(elapsed / 0.5);
     let camera = base.lerp(&close, blend);
-    draw_match_view_at(fb, &camera, &StadiumStyle::default(), time);
+    draw_match_view_at_with_referee(
+        fb,
+        &camera,
+        &StadiumStyle::default(),
+        time,
+        Some(referee_look(engine)),
+    );
 
     // Misma malla 3D que el partido: el festejo no cambia de modelo. El equipo
     // que festeja usa el rig de festejo (brazos arriba o carrera en círculo) y
@@ -10849,6 +11131,7 @@ fn draw_match_summary(
 fn render_shootout(
     fb: &mut Framebuffer,
     info: &rb_sim::ShootoutInfo,
+    engine: &MatchEngine,
     home_name: &str,
     away_name: &str,
     home_color: Color,
@@ -10871,7 +11154,13 @@ fn render_shootout(
         rb_render::Vec3::new(103.0, 34.0, 1.5),
         42f32.to_radians(),
     );
-    draw_match_view_at(fb, &camera, &StadiumStyle::default(), 0.0);
+    draw_match_view_at_with_referee(
+        fb,
+        &camera,
+        &StadiumStyle::default(),
+        0.0,
+        Some(referee_look(engine)),
+    );
 
     let shooting_team = info.team_turn;
     let shooter_kit = if shooting_team == 0 {
@@ -11129,6 +11418,23 @@ fn warm_up_referee(animator: &mut PoseAnimator, engine: &MatchEngine, frames: u3
     animator.sample_referee(position, facing, engine.ball.pos, dt, 1.0);
 }
 
+/// Color de camiseta del árbitro resuelto por el motor, convertido al color del
+/// render: la única fuente del quinto color, para la malla 3D y la figura 2D.
+fn referee_shirt_color(engine: &MatchEngine) -> Color {
+    render_color(engine.referee_kit_color())
+}
+
+/// Árbitro 2D de respaldo: en la posición y orientación de la simulación y con
+/// la camiseta que resolvió el motor (la misma que viste la malla 3D).
+fn referee_look(engine: &MatchEngine) -> RefereeLook {
+    let (position, facing) = engine.referee_position();
+    RefereeLook::new(
+        position,
+        facing.normalized_or(Vec2::X),
+        referee_shirt_color(engine),
+    )
+}
+
 /// Cámara del primer plano del árbitro: baja, de frente a su orientación y un
 /// poco al costado, como una toma de cerca de la indumentaria.
 fn referee_closeup_camera(engine: &MatchEngine) -> Camera {
@@ -11151,7 +11457,6 @@ fn referee_closeup_camera(engine: &MatchEngine) -> Camera {
 fn render_referee_closeup(
     fb: &mut Framebuffer,
     engine: &MatchEngine,
-    shirt: Color,
     animator: &mut PoseAnimator,
     dt: f32,
 ) -> Camera {
@@ -11160,6 +11465,7 @@ fn render_referee_closeup(
     let (position, facing) = engine.referee_position();
     let facing = facing.normalized_or(Vec2::X);
     let rig = animator.sample_referee(position, facing, engine.ball.pos, dt, 1.0);
+    let shirt = referee_shirt_color(engine);
     let mesh = crate::player_model::referee_mesh(&rig, shirt, crate::player_model::PlayerDetail::High);
     let mut depth = rb_render::DepthBuffer::new(fb.width(), fb.height());
     let lighting = rb_render::Lighting::default();
@@ -11235,32 +11541,41 @@ fn render_match(
     dt: f32,
     // Potencia que se está cargando en una pelota parada (0 = la confirmada).
     set_piece_charge: f32,
+    // Potencia que está cargando la ranura humana 1 en juego abierto (0 = nada).
+    hud_power: f32,
     mut gpu_meshes: Option<&mut Vec<rb_render::gpu::GpuVertex>>,
 ) {
     let camera_shot: CameraShot = camera_mode.into();
+    let attack_direction = if engine.teams[0].attacking_dir > 0.0 {
+        1
+    } else {
+        -1
+    };
     fb.clear(Color::rgb(18, 70, 34));
     // En pelota parada, encuadre dedicado (se mezcla con la cámara normal).
     let camera = match engine.set_piece_kind() {
         Some(kind) => {
-            let base = camera_shot.camera(view_focus, camera_height);
+            let base =
+                camera_shot.camera_with_attack(view_focus, camera_height, attack_direction);
             let close = Camera::set_piece(engine.ball.pos, set_piece_kind(kind));
             base.lerp(&close, 0.85)
         }
         // El penal rematado conserva el encuadre cercano mientras la pelota
         // está en juego: el resultado se ve en escena, no sólo en el marcador.
         None if engine.penalty_in_play() => {
-            let base = camera_shot.camera(view_focus, camera_height);
+            let base =
+                camera_shot.camera_with_attack(view_focus, camera_height, attack_direction);
             let close = Camera::set_piece(engine.ball.pos, rb_render::SetPieceKind::Penalty);
             base.lerp(&close, 0.85)
         }
-        None => camera_shot.camera(view_focus, camera_height),
+        None => camera_shot.camera_with_attack(view_focus, camera_height, attack_direction),
     };
     let weather = engine.weather();
     // El árbitro 2D queda afuera: se dibuja en 3D con la malla del jugador.
     draw_match_view_full_without_referee(
         fb,
         &camera,
-        &StadiumStyle::default(),
+        &StadiumStyle::for_weather(weather),
         &rb_render::surface_for_weather(weather),
         weather,
         &WeatherStyle::default(),
@@ -11268,6 +11583,8 @@ fn render_match(
     );
 
     let mut sprites = Vec::with_capacity(22);
+    // Los sprites se arman equipo por equipo: los primeros son del local.
+    let mut home_count = 0usize;
     let mut poses = Vec::with_capacity(22);
     let mut rigs = Vec::with_capacity(22);
     let mut builds = Vec::with_capacity(22);
@@ -11296,6 +11613,9 @@ fn render_match(
                     player.is_goalkeeper(),
                 ));
             }
+        }
+        if t == 0 {
+            home_count = sprites.len();
         }
     }
     // Jugadores y árbitro en 3D: misma malla, mismo z-buffer y mismo LOD que
@@ -11332,9 +11652,9 @@ fn render_match(
         dt,
         engine.time_scale,
     );
-    let referee_shirt = crate::player_model::referee_shirt_color(&[
-        home_color, away_color, home_gk, away_gk,
-    ]);
+    // El quinto color lo resuelve el motor contra los cuatro kits en cancha
+    // (con ΔE00, no con distancia RGB): la app sólo lo convierte al render.
+    let referee_shirt = referee_shirt_color(engine);
     figures.push(Figure3D::new(
         referee_pos,
         referee_facing,
@@ -11387,9 +11707,13 @@ fn render_match(
         Color::rgb(200, 220, 230),
         1,
     );
+    // Carácter del clima sobre la escena (cálido despejado / frío lluvioso),
+    // antes de las capas de UI para no teñir el HUD.
+    rb_render::draw_weather_mood(fb, weather, time);
 
-    // Anillos de los jugadores controlados: uno por ranura humana, con su
-    // color y su etiqueta (P1..P4).
+    // Cursor de los jugadores controlados: triángulo del color del equipo con
+    // el nombre flotante, aro direccional y barra de potencia. Un cursor por
+    // ranura humana, con la etiqueta de su ranura (P1..P4).
     for slot in 0..rb_sim::MAX_HUMAN_SLOTS {
         let (Some(team), Some(index)) = (
             engine.human_team_slot(slot),
@@ -11398,23 +11722,17 @@ fn render_match(
             continue;
         };
         let player = &engine.teams[team].players[index];
-        if let Some(projected) = camera.project(player.pos, (fb.width() as u32, fb.height() as u32))
-        {
-            let radius = (1.1 * projected.scale).clamp(6.0, 32.0) as i32;
-            let (r, g, b) = rb_ui::slot_color(slot);
-            let color = Color::rgb(r, g, b);
-            fb.draw_circle(projected.x as i32, projected.y as i32, radius, color);
-            let label = format!("P{} · {}", slot + 1, player.short_name);
-            let name_w = text::text_width(&label, 1);
-            text::draw_text(
-                fb,
-                projected.x as i32 - name_w / 2,
-                projected.y as i32 - radius - 12,
-                &label,
-                color,
-                1,
-            );
-        }
+        let team_color = if team == 0 { home_color } else { away_color };
+        let label = if slot == 0 {
+            player.short_name.clone()
+        } else {
+            format!("P{} {}", slot + 1, player.short_name)
+        };
+        let marker = rb_render::CursorMarker::new(player.pos, team_color, label)
+            .with_facing(player.facing)
+            .with_number(player.number)
+            .with_power(if slot == 0 { hud_power } else { 0.0 });
+        rb_render::draw_player_cursor(fb, &camera, &marker);
     }
 
     // Mira de la pelota parada sobre la cancha: flecha en la dirección actual,
@@ -11450,7 +11768,7 @@ fn render_match(
     crate::hud_rules::fill_hud(&mut hud, engine);
     // Post-proceso de la escena, antes del HUD.
     apply_post(fb, &PostStyle::default());
-    draw_hud(fb, &hud, &sprites, Some(engine.ball.pos));
+    draw_hud_modern(fb, &hud, &sprites, Some(engine.ball.pos), trail, home_count);
     // Panel de la pelota parada: temporizador, zona elegida, potencia y teclas.
     draw_set_piece_hud_with_devices(
         fb,
@@ -13730,6 +14048,27 @@ impl CameraShot {
             _ => target,
         }
     }
+
+    /// Como [`Self::camera`] pero con el zoom dinámico del último tercio según
+    /// el sentido de ataque (`1` a la derecha, `-1` a la izquierda).
+    fn camera_with_attack(
+        &self,
+        focus: Vec2,
+        camera_height: f32,
+        attack_direction: i8,
+    ) -> Camera {
+        let target = match_camera_with_attack(self.mode, focus, camera_height, attack_direction);
+        match self.from {
+            Some(from) if self.blend < 1.0 => match_camera_with_attack(
+                from,
+                focus,
+                camera_height,
+                attack_direction,
+            )
+            .lerp(&target, self.eased()),
+            _ => target,
+        }
+    }
 }
 
 impl From<CameraMode> for CameraShot {
@@ -13821,6 +14160,23 @@ fn match_camera(mode: CameraMode, focus: Vec2, camera_height: f32) -> Camera {
         rb_render::Vec3::new(fx, fy, 0.0),
         fov.to_radians(),
     )
+}
+
+/// Como [`match_camera`] pero cerrando apenas el plano cuando la jugada entra
+/// al último tercio de ataque (zoom dinámico leve, ver
+/// [`rb_render::final_third_zoom`]).
+fn match_camera_with_attack(
+    mode: CameraMode,
+    focus: Vec2,
+    camera_height: f32,
+    attack_direction: i8,
+) -> Camera {
+    let camera = match_camera(mode, focus, camera_height);
+    if mode.is_elevated() {
+        // Las cámaras aéreas ya encuadran toda la cancha: no se tocan.
+        return camera;
+    }
+    camera.zoomed(rb_render::final_third_zoom(focus, attack_direction))
 }
 
 /// Clima determinista del partido según la semilla.
@@ -16781,6 +17137,7 @@ mod tests {
             &mut animator,
             1.0 / 60.0,
             0.0,
+            0.0,
             None,
         );
         let luma = mean_luma(&fb);
@@ -16840,49 +17197,87 @@ mod tests {
             .any(|line| line.contains("pared")));
     }
 
+    /// Dos juegos de kits que obligan a camisetas de árbitro distintas: sirven
+    /// para aislar la figura del árbitro por diferencia de cuadros.
+    fn contrasting_kit_sets() -> [MatchKitColors; 2] {
+        [
+            MatchKitColors {
+                home: Color::rgb(200, 48, 48),
+                away: Color::rgb(48, 96, 200),
+                home_goalkeeper: Color::rgb(0, 170, 0),
+                away_goalkeeper: Color::rgb(255, 136, 0),
+            },
+            MatchKitColors {
+                home: Color::rgb(242, 210, 52),
+                away: Color::rgb(40, 208, 220),
+                home_goalkeeper: Color::rgb(232, 64, 160),
+                away_goalkeeper: Color::rgb(18, 18, 22),
+            },
+        ]
+    }
+
     #[test]
-    fn referee_closeup_is_deterministic_and_wears_a_referee_kit() {
+    fn referee_closeup_is_deterministic_and_wears_the_engine_kit() {
         let world = World::sample();
         let mut engine = engine_pair(&world);
         for _ in 0..120 {
             engine.step(1.0 / 60.0);
         }
-        let shirt = crate::player_model::referee_shirt_color(&[
-            Color::rgb(200, 48, 48),
-            Color::rgb(48, 96, 200),
-            Color::rgb(0, 170, 0),
-            Color::rgb(255, 136, 0),
-        ]);
-        let render = || {
+        let kit_sets = contrasting_kit_sets();
+        sync_referee_kits(&mut engine, &kit_sets[0]);
+        let shirt = referee_shirt_color(&engine);
+        let render = |engine: &MatchEngine| {
             let mut fb = Framebuffer::new(480, 270);
             let mut animator = PoseAnimator::new();
-            warm_up_referee(&mut animator, &engine, 45);
-            let camera = render_referee_closeup(&mut fb, &engine, shirt, &mut animator, 1.0 / 60.0);
-            (fb.pixels().to_vec(), camera)
+            warm_up_referee(&mut animator, engine, 45);
+            let camera = render_referee_closeup(&mut fb, engine, &mut animator, 1.0 / 60.0);
+            (fb, camera)
         };
-        let (first, camera) = render();
-        let (second, _) = render();
+        let (first, camera) = render(&engine);
+        let (second, _) = render(&engine);
         assert_eq!(
-            first, second,
+            first.pixels(),
+            second.pixels(),
             "el primer plano del árbitro debe ser determinista"
         );
+        // La camiseta del primer plano es exactamente la que resolvió el motor.
+        assert_eq!(shirt, referee_shirt_color(&engine));
         let mut bare = Framebuffer::new(480, 270);
         rb_render::draw_pitch(&mut bare, &camera);
         assert_ne!(
-            first,
+            first.pixels(),
             bare.pixels(),
             "el árbitro debe dibujarse sobre la cancha"
         );
-        let count = |predicate: &dyn Fn(Color) -> bool| {
-            first.iter().filter(|p| predicate(Color(**p))).count()
-        };
-        // Camiseta amarilla y prendas negras: la figura está vestida de árbitro.
-        let shirt_pixels = count(&|c| c.r() > 140 && c.g() > 110 && c.b() < 110);
+        // Otra camiseta de árbitro para el mismo cuadro: lo que cambia es la
+        // indumentaria del árbitro, así se la puede contar sin adivinar tonos.
+        sync_referee_kits(&mut engine, &kit_sets[1]);
+        let other = referee_shirt_color(&engine);
+        assert!(
+            crate::match_wire::engine_rgb(shirt)
+                .delta_e2000(crate::match_wire::engine_rgb(other))
+                > 20.0,
+            "los dos kits de prueba deberían dar camisetas distintas: {shirt:?} vs {other:?}"
+        );
+        let (third, _) = render(&engine);
+        let shirt_pixels = first
+            .pixels()
+            .iter()
+            .zip(third.pixels())
+            .filter(|(a, b)| a != b)
+            .count();
         assert!(
             shirt_pixels > 20,
             "pocos píxeles de camiseta de árbitro: {shirt_pixels}"
         );
-        let dark_pixels = count(&|c| c.r() < 45 && c.g() < 45 && c.b() < 45);
+        let dark_pixels = first
+            .pixels()
+            .iter()
+            .filter(|p| {
+                let c = Color(**p);
+                c.r() < 45 && c.g() < 45 && c.b() < 45
+            })
+            .count();
         assert!(
             dark_pixels > 20,
             "pocos píxeles de short/medias negros: {dark_pixels}"
@@ -16896,60 +17291,61 @@ mod tests {
         for _ in 0..150 {
             engine.step(1.0 / 60.0);
         }
-        // La camiseta elegida para estos cuatro kits es la magenta: un color
-        // que no usa ningún equipo ni el césped, así se puede rastrear.
-        let referee_kits = [
+        let (position, _) = engine.referee_position();
+        let viewport = (1280u32, 720u32);
+        // Los mismos cuatro kits dibujados en los dos cuadros: lo único que
+        // cambia entre ellos es la camiseta del árbitro, así que la diferencia
+        // de píxeles es exactamente su figura.
+        let drawn = [
             Color::rgb(200, 48, 48),
             Color::rgb(48, 96, 200),
             Color::rgb(0, 170, 0),
             Color::rgb(255, 136, 0),
         ];
-        let shirt = crate::player_model::referee_shirt_color(&referee_kits);
-        let (position, _) = engine.referee_position();
-        let viewport = (1280u32, 720u32);
-        let mut fb = Framebuffer::new(1280, 720);
-        let mut animator = PoseAnimator::new();
-        warm_up_animator(&mut animator, &engine, 45);
-        render_match(
-            &mut fb,
-            &engine,
-            &engine.teams[0].name,
-            &engine.teams[1].name,
-            referee_kits[0],
-            referee_kits[1],
-            referee_kits[2],
-            referee_kits[3],
-            CameraMode::Close,
-            world.settings.camera_height,
-            position,
-            ControlProfile::default(),
-            &rb_ui::MultiplayerSetup::default(),
-            1.0,
-            &[],
-            &mut animator,
-            1.0 / 60.0,
-            0.0,
-            None,
-        );
+        let kit_sets = contrasting_kit_sets();
+        let render = |engine: &MatchEngine| {
+            let mut fb = Framebuffer::new(1280, 720);
+            let mut animator = PoseAnimator::new();
+            warm_up_animator(&mut animator, engine, 45);
+            render_match(
+                &mut fb,
+                engine,
+                &engine.teams[0].name,
+                &engine.teams[1].name,
+                drawn[0],
+                drawn[1],
+                drawn[2],
+                drawn[3],
+                CameraMode::Close,
+                world.settings.camera_height,
+                position,
+                ControlProfile::default(),
+                &rb_ui::MultiplayerSetup::default(),
+                1.0,
+                &[],
+                &mut animator,
+                1.0 / 60.0,
+                0.0,
+                0.0,
+                None,
+            );
+            fb
+        };
+        sync_referee_kits(&mut engine, &kit_sets[0]);
+        let first = render(&engine);
+        sync_referee_kits(&mut engine, &kit_sets[1]);
+        let second = render(&engine);
         let camera = match_camera(CameraMode::Close, position, world.settings.camera_height);
         let projected = camera
             .project(position, viewport)
             .expect("el árbitro debe caer dentro del cuadro");
-        // La camiseta se busca en una ventana alrededor de la proyección de los
-        // pies: por encima de ellos y sin contaminar con tribuna ni HUD.
+        // Centro de la figura del árbitro: los píxeles que cambian entre las dos
+        // camisetas.
         let mut sum = (0i64, 0i64);
         let mut count = 0i64;
-        for y in 0..fb.height() {
-            for x in 0..fb.width() {
-                let dx = x as f32 - projected.x;
-                let dy = y as f32 - projected.y;
-                if dx.abs() > 120.0 || !(-140.0..=30.0).contains(&dy) {
-                    continue;
-                }
-                let color = fb.get_pixel(x as i32, y as i32).unwrap();
-                let (r, g, b) = (color.r() as i32, color.g() as i32, color.b() as i32);
-                // Magenta bajo cualquier sombreado: rojo y azul dominan al verde.
-                if r > g + 35 && b > g + 35 {
+        for y in 0..first.height() {
+            for x in 0..first.width() {
+                if first.get_pixel(x as i32, y as i32) != second.get_pixel(x as i32, y as i32) {
                     sum.0 += x as i64;
                     sum.1 += y as i64;
                     count += 1;
@@ -16958,7 +17354,7 @@ mod tests {
         }
         assert!(
             count > 40,
-            "no se encontró la camiseta del árbitro ({shirt:?}): {count} píxeles"
+            "no se encontró la figura del árbitro: {count} píxeles"
         );
         let cx = sum.0 as f32 / count as f32;
         let cy = sum.1 as f32 / count as f32;
@@ -16971,6 +17367,121 @@ mod tests {
             cy < projected.y && projected.y - cy < 140.0,
             "el árbitro se dibuja en y={cy}, sus pies están en {}",
             projected.y
+        );
+    }
+
+    #[test]
+    fn the_rendered_referee_color_is_the_engine_color() {
+        // Una única fuente de verdad: el color que se pasa a la malla 3D y a la
+        // figura 2D es el que resolvió el motor, convertido al render.
+        let world = World::sample();
+        let engine = engine_pair(&world);
+        let rgb = engine.referee_kit_color();
+        let shirt = referee_shirt_color(&engine);
+        assert_eq!(shirt, Color::rgb(rgb.r, rgb.g, rgb.b));
+        let look = referee_look(&engine);
+        assert_eq!(look.shirt, shirt);
+        let (position, facing) = engine.referee_position();
+        assert_eq!(look.position, position);
+        assert!(look.facing.dot(facing.normalized_or(Vec2::X)) > 0.99);
+    }
+
+    #[test]
+    fn the_2d_referee_fallback_is_drawn_with_the_engine_color() {
+        let world = World::sample();
+        let engine = engine_pair(&world);
+        let look = referee_look(&engine);
+        let camera = match_camera(CameraMode::Close, look.position, world.settings.camera_height);
+        let draw = |referee: Option<RefereeLook>| {
+            let mut fb = Framebuffer::new(640, 360);
+            rb_render::draw_match_view_at_with_referee(
+                &mut fb,
+                &camera,
+                &StadiumStyle::default(),
+                0.0,
+                referee,
+            );
+            fb
+        };
+        let with = draw(Some(look));
+        let without = draw(None);
+        assert_ne!(
+            with.pixels(),
+            without.pixels(),
+            "la figura 2D de respaldo del árbitro no se dibujó"
+        );
+        // Los píxeles que aporta la figura incluyen la camiseta pedida tal
+        // cual: la app no tiene paleta propia.
+        let figure_pixels: Vec<u32> = with
+            .pixels()
+            .iter()
+            .zip(without.pixels())
+            .filter(|(a, b)| a != b)
+            .map(|(a, _)| *a)
+            .collect();
+        assert!(
+            figure_pixels.contains(&look.shirt.0),
+            "la camiseta {} no aparece en la figura 2D",
+            look.shirt.to_hex()
+        );
+    }
+
+    #[test]
+    fn the_referee_never_looks_like_any_of_the_four_kits_of_a_world_match() {
+        let world = World::sample();
+        let ids: Vec<TeamId> = world.teams.keys().copied().collect();
+        assert!(ids.len() >= 8, "mundo de ejemplo chico: {}", ids.len());
+        let mut worst = f32::INFINITY;
+        let mut worst_case = String::new();
+        let mut checked = 0usize;
+        // Muestra acotada de pares del mundo: cubre familias cromáticas sin
+        // crear un motor por cada par posible.
+        let sample: Vec<TeamId> = ids.iter().copied().take(8).collect();
+        for home in &sample {
+            for away in &sample {
+                if home == away {
+                    continue;
+                }
+                let kits = MatchKitColors::for_match(&world, *home, *away);
+                let mut engine = MatchEngine::new(
+                    &world,
+                    MatchConfig {
+                        home: *home,
+                        away: *away,
+                        rules: CompetitionRules::standard(),
+                        physics: world.physics,
+                        seed: 5,
+                    },
+                );
+                sync_referee_kits(&mut engine, &kits);
+                // El color que dibuja el render es el que resolvió el motor.
+                let shirt = referee_shirt_color(&engine);
+                assert_eq!(shirt, render_color(engine.referee_kit_color()));
+                let shirt_rgb = crate::match_wire::engine_rgb(shirt);
+                for kit in crate::match_wire::on_pitch_rgb(&kits) {
+                    let contrast = shirt_rgb.delta_e2000(kit);
+                    if contrast < worst {
+                        worst = contrast;
+                        worst_case = format!(
+                            "{} vs {}: árbitro {} contra {}",
+                            kits.home.to_hex(),
+                            kits.away.to_hex(),
+                            shirt.to_hex(),
+                            kit.to_hex()
+                        );
+                    }
+                    assert!(
+                        contrast >= rb_sim::kits::MIN_REFEREE_CONTRAST,
+                        "árbitro a ΔE00 {contrast} de un kit: {worst_case}"
+                    );
+                }
+                checked += 1;
+            }
+        }
+        assert!(checked >= 50, "se esperaban decenas de pares, hubo {checked}");
+        assert!(
+            worst >= rb_sim::kits::MIN_REFEREE_CONTRAST,
+            "peor contraste: {worst} ({worst_case})"
         );
     }
 
@@ -17447,6 +17958,41 @@ mod tests {
     }
 
     #[test]
+    fn final_third_closes_the_broadcast_plan_slightly() {
+        let focus = Vec2::new(52.5, 34.0);
+        let middle = match_camera_with_attack(CameraMode::Broadcast, focus, 20.0, 1);
+        let base = match_camera(CameraMode::Broadcast, focus, 20.0);
+        // Fuera del último tercio el zoom es exactamente 1: mismo plano.
+        assert!((middle.fov_y - base.fov_y).abs() < 1e-6);
+
+        let deep = match_camera_with_attack(CameraMode::Broadcast, Vec2::new(96.0, 34.0), 20.0, 1);
+        assert!(
+            deep.fov_y < middle.fov_y,
+            "en el último tercio el plano debería cerrarse: {} vs {}",
+            deep.fov_y.to_degrees(),
+            middle.fov_y.to_degrees()
+        );
+        // Leve: menos del 10% de cierre.
+        assert!(deep.fov_y > middle.fov_y * 0.90, "zoom demasiado agresivo");
+
+        // Espejado según el sentido de ataque.
+        let mirrored = match_camera_with_attack(
+            CameraMode::Broadcast,
+            Vec2::new(PITCH_LENGTH - 96.0, 34.0),
+            20.0,
+            -1,
+        );
+        assert!((mirrored.fov_y - deep.fov_y).abs() < 1e-5);
+
+        // Las cámaras elevadas ya ven toda la cancha: no se tocan.
+        for mode in CameraMode::ALL.iter().copied().filter(|mode| mode.is_elevated()) {
+            let with = match_camera_with_attack(mode, Vec2::new(100.0, 34.0), 20.0, 1);
+            let without = match_camera(mode, Vec2::new(100.0, 34.0), 20.0);
+            assert_eq!(with.fov_y, without.fov_y, "{mode:?}");
+        }
+    }
+
+    #[test]
     fn camera_rig_smooths_towards_target() {
         let start = Vec2::new(52.5, 34.0);
         let goal = Vec2::new(92.5, 34.0);
@@ -17465,6 +18011,31 @@ mod tests {
         // Un foco inicial fuera de la cancha se acota.
         let clamped = CameraRig::new(Vec2::new(-20.0, 200.0));
         assert_eq!(clamped.focus, Vec2::new(0.0, PITCH_WIDTH));
+    }
+
+    #[test]
+    fn camera_rig_damping_is_exponential_and_frame_rate_independent() {
+        // Dos pasos de 1/60 s equivalen a uno de 1/30 s: el amortiguado es
+        // exponencial y no depende de los FPS.
+        let start = Vec2::new(20.0, 20.0);
+        let goal = Vec2::new(80.0, 50.0);
+        let mut once = CameraRig::new(start);
+        once.update(goal, 1.0 / 30.0);
+        let mut twice = CameraRig::new(start);
+        twice.update(goal, 1.0 / 60.0);
+        twice.update(goal, 1.0 / 60.0);
+        assert!((once.focus.x - twice.focus.x).abs() < 1e-4);
+        assert!((once.focus.y - twice.focus.y).abs() < 1e-4);
+
+        // El avance decae con el hueco restante: el primer paso recorre más
+        // que el segundo (curva exponencial, no lineal).
+        let mut rig = CameraRig::new(start);
+        rig.update(goal, 1.0 / 60.0);
+        let first = (rig.focus - start).length();
+        let before = rig.focus;
+        rig.update(goal, 1.0 / 60.0);
+        let second = (rig.focus - before).length();
+        assert!(first > second, "{first} vs {second}");
     }
 
     #[test]

@@ -473,11 +473,35 @@ impl Framebuffer {
         let y0 = y.max(0) as usize;
         let x1 = ((x + w).max(0) as usize).min(self.width);
         let y1 = ((y + h).max(0) as usize).min(self.height);
+        if x0 >= x1 || y0 >= y1 {
+            return;
+        }
+        // Alpha en punto fijo 0..=256: una multiplicación y una suma por canal
+        // en enteros, sin llamar a `Color::lerp` por píxel. Es el blend que más
+        // se usa (clima, HUD, sombras), así que la diferencia se nota.
+        let a = (alpha * 256.0).round() as i32;
+        if a <= 0 {
+            return;
+        }
+        if a >= 256 {
+            self.fill_rect(x, y, w, h, color);
+            return;
+        }
+        let inv = 256 - a;
+        let sr = color.r() as i32;
+        let sg = color.g() as i32;
+        let sb = color.b() as i32;
         for yy in y0..y1 {
             let row = yy * self.width;
-            for xx in x0..x1 {
-                let dst = Color(self.pixels[row + xx]);
-                self.pixels[row + xx] = dst.lerp(color, alpha).0;
+            for pixel in &mut self.pixels[row + x0..row + x1] {
+                let dst = *pixel;
+                let dr = ((dst >> 16) & 0xFF) as i32;
+                let dg = ((dst >> 8) & 0xFF) as i32;
+                let db = (dst & 0xFF) as i32;
+                let r = (dr * inv + sr * a + 128) >> 8;
+                let g = (dg * inv + sg * a + 128) >> 8;
+                let b = (db * inv + sb * a + 128) >> 8;
+                *pixel = ((r as u32) << 16) | ((g as u32) << 8) | b as u32;
             }
         }
     }

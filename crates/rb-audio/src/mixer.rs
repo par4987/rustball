@@ -5,13 +5,14 @@
 //! No conoce el dispositivo: es puro estado + procesamiento de muestras.
 
 use std::collections::VecDeque;
+use std::f32::consts::TAU;
 
-use crate::crowd::crowd_shape;
+use crate::crowd::{crowd_shape, tension_shape};
 use crate::playlist::{Playlist, PlaylistKind, PlaylistPlayer};
 use crate::stadium::{Chant, ChantBook, Scoreline, StandVoice};
 use crate::synth::{
-    render_ambience_loop, render_chant_loop, render_crowd_loop_for, render_menu_music_track,
-    render_sound,
+    render_ambience_loop, render_chant_loop, render_crowd_loop_for, render_foley,
+    render_menu_music_track, render_sound, FoleySound, PitchCondition,
 };
 use crate::{AmbienceKind, AudioBus, CrowdMood, MenuTrack, Sound};
 
@@ -40,6 +41,12 @@ const CROWD_DUCK_DEPTH: f32 = 0.60;
 const AMBIENCE_DUCK_DEPTH: f32 = 0.30;
 /// Cuánto baja el canto con la tensión máxima: la tribuna tensa canta menos.
 const CHANT_TENSION_DEPTH: f32 = 0.35;
+/// Segundos que tarda la tensión pedida del público en asentarse.
+const CROWD_TENSION_RAMP_SECONDS: f32 = 0.8;
+/// Cuánto baja más el canto con la tensión pedida del público.
+const CROWD_TENSION_CHANT_DEPTH: f32 = 0.45;
+/// Corte del pasabajos con el que la tensión separa los agudos del murmullo.
+const CROWD_TENSION_TONE_HZ: f32 = 700.0;
 /// Cuánto agacha el ambiente (tribuna, canto, música, clima) mientras habla la voz.
 const VOICE_AMBIENCE_DUCK_DEPTH: f32 = 0.72;
 /// Ganancia de compensación de la voz del relato.
@@ -134,6 +141,9 @@ struct Crowd {
     targets: [f32; CrowdMood::COUNT],
     gain: f32,
     target_gain: f32,
+    /// Estado del pasabajos que separa el murmullo grave de los agudos con que
+    /// la tensión agudiza la tribuna.
+    tone: f32,
 }
 
 /// Música de menú en loop con su rampa de entrada/salida.
@@ -304,12 +314,18 @@ pub struct Mixer {
     duck: f32,
     /// Intensidad de tribuna pedida, en [0, 1].
     crowd_intensity: f32,
+    /// Tensión pedida del público, en [0, 1] (0 = solo manda el marcador).
+    crowd_tension: f32,
+    /// Tensión actual del público (rampa hacia la pedida).
+    crowd_tension_current: f32,
     /// Escala de hinchada pedida, en [0, 1]: cuánto llena el estadio.
     crowd_scale: f32,
     /// Factor actual del canto por la escala (rampa suave, evita clicks).
     chant_scale: f32,
     /// Ambiente climático pedido (aunque todavía esté en transición).
     requested_ambience: Option<AmbienceKind>,
+    /// Condición del césped que tiñe el foley.
+    pitch_condition: PitchCondition,
 }
 
 impl Mixer {
@@ -336,9 +352,12 @@ impl Mixer {
             tension: Scoreline::DRAW.tension(),
             duck: 0.0,
             crowd_intensity: 0.0,
+            crowd_tension: 0.0,
+            crowd_tension_current: 0.0,
             crowd_scale: crate::DEFAULT_CROWD_SCALE,
             chant_scale: 1.0,
             requested_ambience: None,
+            pitch_condition: PitchCondition::Dry,
         }
     }
 
@@ -445,6 +464,7 @@ impl Mixer {
                 targets,
                 gain: 0.0,
                 target_gain: 1.0,
+                tone: 0.0,
             }
         });
         crowd.target_gain = 1.0;
@@ -493,6 +513,28 @@ impl Mixer {
     /// Escala de hinchada pedida actualmente.
     pub fn crowd_scale(&self) -> f32 {
         self.crowd_scale
+    }
+
+    /// Ajusta el índice de tensión del público en [0, 1]; se recorta fuera de
+    /// rango y un NaN queda en 0.
+    ///
+    /// Modula el murmullo (más tensión = más volumen y más agudos, o sea
+    /// expectativa contenida) y baja el canto: la hinchada tensa canta menos.
+    /// Se suma a la tensión que ya aporta el marcador sin reemplazarla; en 0 la
+    /// mezcla queda exactamente como antes.
+    pub fn set_crowd_tension(&mut self, tension: f32) {
+        self.crowd_tension = crate::clamp_crowd_tension(tension);
+    }
+
+    /// Tensión pedida del público, en [0, 1].
+    pub fn crowd_tension(&self) -> f32 {
+        self.crowd_tension
+    }
+
+    /// Índice de tensión de la tribuna: el mayor entre el del marcador y el
+    /// pedido por la app.
+    pub fn tension_index(&self) -> f32 {
+        self.tension.max(self.crowd_tension_current)
     }
 
     /// Niveles objetivo de la tribuna: humor, marcador y escala de hinchada.
@@ -743,6 +785,35 @@ impl Mixer {
         self.requested_ambience
     }
 
+    /// Elige la condición del césped que tiñe el foley (seco / húmedo).
+    ///
+    /// Cambia los filtros del roce de las barridas, los pases y los piques; el
+    /// impacto del poste es metal y no cambia. Por defecto es
+    /// [`PitchCondition::Dry`], que deja la mezcla de foley intacta.
+    pub fn set_pitch_condition(&mut self, condition: PitchCondition) {
+        self.pitch_condition = condition;
+    }
+
+    /// Condición del césped activa.
+    pub fn pitch_condition(&self) -> PitchCondition {
+        self.pitch_condition
+    }
+
+    /// Dispara un golpe de foley sintetizado con la condición activa.
+    ///
+    /// Comparte el pool de one-shots con [`Mixer::play`] (si se llena, se
+    /// descarta el más viejo), así que respeta los buses de efectos y el
+    /// ducking como cualquier efecto.
+    pub fn play_foley(&mut self, foley: FoleySound) {
+        if self.voices.len() >= MAX_VOICES {
+            self.voices.remove(0);
+        }
+        self.voices.push(Voice {
+            samples: render_foley(foley, self.pitch_condition, self.sample_rate),
+            position: 0,
+        });
+    }
+
     /// ¿Queda algo sonando o por sonar?
     pub fn is_active(&self) -> bool {
         !self.voices.is_empty()
@@ -792,10 +863,13 @@ impl Mixer {
         let ambience_ramp = 1.0 / (sr * AMBIENCE_RAMP_SECONDS).max(1.0);
         let chant_ramp = 1.0 / (sr * CHANT_RAMP_SECONDS).max(1.0);
         let tension_step = 1.0 / (sr * TENSION_RAMP_SECONDS).max(1.0);
+        let tension_ramp = 1.0 / (sr * CROWD_TENSION_RAMP_SECONDS).max(1.0);
         let duck_attack = 1.0 / (sr * DUCK_ATTACK_SECONDS).max(1.0);
         let duck_release = 1.0 / (sr * DUCK_RELEASE_SECONDS).max(1.0);
         let voice_ramp = 1.0 / (sr * VOICE_RAMP_SECONDS).max(1.0);
         let voice_duck_ramp = 1.0 / (sr * VOICE_DUCK_RAMP_SECONDS).max(1.0);
+        // Coeficiente del pasabajos con el que la tensión separa agudos.
+        let tension_tone = 1.0 - (-TAU * CROWD_TENSION_TONE_HZ / sr).exp();
 
         // El marcador sesga la intensidad de la tribuna (más agitada si el
         // local pierde) y el humor del canto.
@@ -827,6 +901,14 @@ impl Mixer {
 
             // Tensión: sigue al marcador con una rampa lenta.
             ramp_toward(&mut self.tension, self.scoreline.tension(), tension_step);
+            // Tensión pedida del público: rampa propia, más rápida.
+            ramp_toward(
+                &mut self.crowd_tension_current,
+                self.crowd_tension,
+                tension_ramp,
+            );
+            let crowd_tension = self.crowd_tension_current;
+            let tension_shape = tension_shape(crowd_tension);
 
             // Ducking: con efectos de juego sonando, el ambiente se agacha.
             let duck_target = if self.voices.is_empty() { 0.0 } else { 1.0 };
@@ -889,13 +971,31 @@ impl Mixer {
                     for (samples, level) in crowd.loops.iter().zip(crowd.levels.iter()) {
                         layer += samples[crowd.position] * level;
                     }
-                    acc += layer * crowd.gain * duck_crowd * voice_ambience_duck * crowd_gain;
+                    // La tensión realza los agudos del murmullo sobre su cuerpo
+                    // grave; el estado del filtro corre siempre para que no haya
+                    // salto al empezar. En tensión 0 la salida es la de siempre.
+                    let low = crowd.tone + tension_tone * (layer - crowd.tone);
+                    crowd.tone = low;
+                    let shaped = if crowd_tension > 0.0 {
+                        low + (layer - low) * (1.0 + tension_shape.sharpness)
+                    } else {
+                        layer
+                    };
+                    acc += shaped
+                        * crowd.gain
+                        * duck_crowd
+                        * voice_ambience_duck
+                        * crowd_gain
+                        * tension_shape.gain;
                 }
                 crowd.position = (crowd.position + 1) % crowd.loops[0].len();
             }
 
             // Canto de tribuna: loop con frases que rotan por vuelta.
-            let tension_gain = 1.0 - CHANT_TENSION_DEPTH * self.tension;
+            let tension_gain = (1.0
+                - CHANT_TENSION_DEPTH * self.tension
+                - CROWD_TENSION_CHANT_DEPTH * crowd_tension)
+                .clamp(0.0, 1.0);
             ramp_toward(&mut self.chant_scale, chant_scale_target, mood_ramp);
             if let Some(chant) = &mut self.chant {
                 ramp_toward(&mut chant.gain, chant.target_gain, chant_ramp);
@@ -2135,5 +2235,183 @@ mod tests {
             voice > ducked,
             "la voz no se oyó sobre la tribuna agachada: {voice} vs {ducked}"
         );
+    }
+
+    #[test]
+    fn crowd_tension_is_clamped_and_defaults_to_zero() {
+        let mut mixer = Mixer::new(8_000);
+        assert_eq!(mixer.crowd_tension(), 0.0);
+        assert_eq!(mixer.tension_index(), mixer.tension());
+        mixer.set_crowd_tension(-2.0);
+        assert_eq!(mixer.crowd_tension(), 0.0);
+        mixer.set_crowd_tension(5.0);
+        assert_eq!(mixer.crowd_tension(), 1.0);
+        mixer.set_crowd_tension(0.4);
+        assert_eq!(mixer.crowd_tension(), 0.4);
+        mixer.set_crowd_tension(f32::NAN);
+        assert_eq!(mixer.crowd_tension(), 0.0);
+    }
+
+    #[test]
+    fn crowd_tension_raises_the_murmur_monotonically() {
+        let energy = |tension: f32| {
+            let mut mixer = Mixer::new(8_000);
+            mixer.start_crowd();
+            mixer.set_crowd_mood(CrowdMood::Attack);
+            mixer.set_crowd_tension(tension);
+            let _ = mix(&mut mixer, 8_000); // asienta entrada, humor y tensión
+            rms(&mix(&mut mixer, 8_000))
+        };
+        let low = energy(0.0);
+        let mid = energy(0.5);
+        let high = energy(1.0);
+        assert!(low > 0.0, "la tribuna quedó muda");
+        assert!(mid > low, "0.5 no subió el murmullo: {mid} vs {low}");
+        assert!(high > mid, "1.0 no subió el murmullo: {high} vs {mid}");
+    }
+
+    #[test]
+    fn crowd_tension_index_is_bounded_and_monotone() {
+        let index = |tension: f32| {
+            let mut mixer = Mixer::new(8_000);
+            mixer.set_crowd_tension(tension);
+            let _ = mix(&mut mixer, 8_000); // asienta la rampa
+            let index = mixer.tension_index();
+            assert!((0.0..=1.0).contains(&index), "índice fuera de rango: {index}");
+            index
+        };
+        let values: Vec<f32> = [0.0, 0.25, 0.5, 0.75, 1.0]
+            .iter()
+            .map(|tension| index(*tension))
+            .collect();
+        for pair in values.windows(2) {
+            assert!(pair[1] >= pair[0], "el índice bajó: {pair:?}");
+        }
+        // Por encima de la tensión del marcador (empate: 0.45) manda la pedida.
+        assert!(values[2] > values[1], "la tensión pedida no subió el índice");
+        assert_eq!(values[4], 1.0, "la tensión máxima no llegó a 1");
+    }
+
+    #[test]
+    fn crowd_tension_turns_the_chant_down() {
+        let energy = |tension: f32| {
+            let mut mixer = Mixer::new(8_000);
+            mixer.set_stand_chant(Some(Chant::Song));
+            mixer.set_crowd_tension(tension);
+            let _ = mix(&mut mixer, 8_000); // asienta el canto y la tensión
+            rms(&mix(&mut mixer, 8_000))
+        };
+        let calm = energy(0.0);
+        let tense = energy(1.0);
+        assert!(calm > 0.0, "el canto quedó mudo");
+        assert!(
+            tense < calm * 0.8,
+            "la tensión no bajó el canto: {tense} vs {calm}"
+        );
+    }
+
+    #[test]
+    fn max_crowd_tension_does_not_clip_and_still_ducks() {
+        let mut mixer = Mixer::new(44_100);
+        mixer.set_volume(1.0);
+        mixer.set_crowd_tension(1.0);
+        mixer.start_crowd();
+        mixer.set_crowd_mood(CrowdMood::Goal);
+        mixer.set_stand_chant(Some(Chant::Whistle));
+        mixer.start_menu_music();
+        mixer.set_weather_ambience(Some(AmbienceKind::Storm));
+        mixer.play_speech(voice_clip(44_100, 3.0, 0.9));
+        for _ in 0..MAX_VOICES {
+            mixer.play(Sound::Goal);
+        }
+        for _ in 0..30 {
+            for sample in mix(&mut mixer, 4096) {
+                assert!(
+                    sample.unsigned_abs() < i16::MAX as u16,
+                    "clipping con tensión máxima: {sample}"
+                );
+            }
+        }
+
+        // El ducking sigue actuando con la tensión al máximo: se mutean los
+        // efectos y se mide sólo la tribuna agachada.
+        let level = |with_effect: bool| {
+            let mut mixer = Mixer::new(8_000);
+            mixer.set_crowd_tension(1.0);
+            mixer.start_crowd();
+            mixer.set_crowd_mood(CrowdMood::Goal);
+            mixer.set_bus_muted(AudioBus::Effects, true);
+            let _ = mix(&mut mixer, 8_000);
+            if with_effect {
+                mixer.play(Sound::Goal);
+            }
+            rms(&mix(&mut mixer, 4_000))
+        };
+        let without = level(false);
+        let with = level(true);
+        assert!(without > 0.0, "la tribuna quedó muda");
+        assert!(with < without * 0.9, "el ducking no actuó: {with} vs {without}");
+    }
+
+    #[test]
+    fn default_crowd_tension_does_not_change_the_mix() {
+        let render = |tension: Option<f32>| {
+            let mut mixer = Mixer::new(8_000);
+            if let Some(tension) = tension {
+                mixer.set_crowd_tension(tension);
+            }
+            mixer.start_crowd();
+            mixer.set_crowd_mood(CrowdMood::Attack);
+            mixer.set_stand_chant(Some(Chant::Song));
+            mixer.play(Sound::Goal);
+            mix(&mut mixer, 4_096)
+        };
+        assert_eq!(
+            render(None),
+            render(Some(0.0)),
+            "el default de la tensión cambió la mezcla"
+        );
+    }
+
+    #[test]
+    fn foley_uses_the_active_pitch_condition() {
+        let render = |pitch: PitchCondition| {
+            let mut mixer = Mixer::new(8_000);
+            mixer.set_pitch_condition(pitch);
+            mixer.play_foley(FoleySound::SlideTackle);
+            assert_eq!(mixer.active_voices(), 1);
+            mix(&mut mixer, 2_800)
+        };
+        // Por defecto el césped es seco: la mezcla no cambia si se pide el default.
+        let mut default = Mixer::new(8_000);
+        assert_eq!(default.pitch_condition(), PitchCondition::Dry);
+        default.play_foley(FoleySound::GroundPass);
+        let mut explicit = Mixer::new(8_000);
+        explicit.set_pitch_condition(PitchCondition::Dry);
+        explicit.play_foley(FoleySound::GroundPass);
+        assert_eq!(mix(&mut default, 1_440), mix(&mut explicit, 1_440));
+        // Húmedo suena distinto de seco.
+        let dry = render(PitchCondition::Dry);
+        let wet = render(PitchCondition::Wet);
+        assert!(dry.iter().any(|sample| *sample != 0));
+        assert_ne!(dry, wet, "el clima no cambió el foley de la barrida");
+        // El foley se mezcla con la tribuna y no clipea.
+        let mut full = Mixer::new(44_100);
+        full.set_volume(1.0);
+        full.set_pitch_condition(PitchCondition::Wet);
+        full.start_crowd();
+        full.set_crowd_mood(CrowdMood::Goal);
+        full.set_crowd_tension(1.0);
+        for foley in FoleySound::ALL {
+            full.play_foley(foley);
+        }
+        for _ in 0..8 {
+            for sample in mix(&mut full, 4_096) {
+                assert!(
+                    sample.unsigned_abs() < i16::MAX as u16,
+                    "clipping con foley: {sample}"
+                );
+            }
+        }
     }
 }

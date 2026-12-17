@@ -4,7 +4,7 @@
 //! entradas abstractas y guardado sobre el mundo de `rb-data`.
 
 use rb_data::jsonable::Jsonable;
-use rb_data::{Formation, FormationContext, TeamId, World};
+use rb_data::{Formation, FormationContext, Position, TeamId, World};
 use rb_ui::{
     FormationEditor, FormationEditorLayout, FormationHit, FormationInput, FormationOutcome,
 };
@@ -151,4 +151,61 @@ fn invalid_overlap_blocks_save_until_fixed() {
         .iter()
         .any(|issue| issue.contains("se superponen")));
     assert!(!editor.save(&mut world));
+}
+
+#[test]
+fn change_position_through_public_api_and_roundtrip() {
+    let (mut world, team) = world_and_team();
+    let mut editor = FormationEditor::for_team(&world, team);
+    editor.select(10);
+    let before = editor.position_at(FormationContext::Kickoff, 10).unwrap();
+
+    assert!(matches!(
+        editor.input(FormationInput::NextPosition),
+        FormationOutcome::Moved {
+            context: FormationContext::Kickoff,
+            slot: 10
+        }
+    ));
+    let changed = editor.position_at(FormationContext::Kickoff, 10).unwrap();
+    assert_ne!(changed, before);
+    assert_eq!(editor.selected_position(), Some(changed));
+    assert!(editor.is_valid(), "{:?}", editor.all_issues());
+    assert!(editor.save(&mut world));
+
+    let saved = world.team(team).unwrap().tactics.formation.clone();
+    assert_eq!(saved.slots[10].position, changed);
+    let back = Formation::from_json(&saved.to_json()).unwrap();
+    assert_eq!(saved, back);
+}
+
+#[test]
+fn goalkeeper_stays_unique_when_changing_positions() {
+    let (world, team) = world_and_team();
+    let mut editor = FormationEditor::for_team(&world, team);
+    let keeper = editor
+        .slots()
+        .iter()
+        .position(|slot| slot.position.is_goalkeeper())
+        .expect("la formación tiene arquero");
+    let other = (0..editor.slots().len())
+        .find(|index| *index != keeper)
+        .expect("hay más de un puesto");
+    let other_before = editor
+        .position_at(FormationContext::Kickoff, other)
+        .unwrap();
+
+    editor.select(other);
+    editor.set_slot_position(Position::Gk);
+    let goalkeepers = editor
+        .slots()
+        .iter()
+        .filter(|slot| slot.position.is_goalkeeper())
+        .count();
+    assert_eq!(goalkeepers, 1);
+    assert_eq!(
+        editor.position_at(FormationContext::Kickoff, keeper),
+        Some(other_before),
+        "el arquero anterior toma el puesto que dejó el slot"
+    );
 }

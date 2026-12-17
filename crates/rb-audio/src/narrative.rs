@@ -73,10 +73,10 @@ pub const PASS_ACCURACY_HIGH: f32 = 0.88;
 pub const STYLE_MIN_MINUTE: u32 = 8;
 
 /// Demora del relato de contexto respecto del reloj del partido.
-const NARRATIVE_DELAY: f32 = 0.5;
+const NARRATIVE_DELAY: f32 = 0.15;
 
 /// Separación entre líneas devueltas por una misma observación.
-const NARRATIVE_GAP: f32 = 0.6;
+const NARRATIVE_GAP: f32 = 0.3;
 
 /// Categoría del relato.
 ///
@@ -156,13 +156,15 @@ impl NarrativeCategory {
     pub fn cooldown(self) -> f32 {
         match self {
             NarrativeCategory::Event => 0.0,
-            NarrativeCategory::Tournament => 240.0,
-            NarrativeCategory::Momentum => 90.0,
-            NarrativeCategory::Roughness => 120.0,
-            NarrativeCategory::Possession => 100.0,
-            NarrativeCategory::Passing => 120.0,
-            NarrativeCategory::Style => 300.0,
-            NarrativeCategory::Boredom => 150.0,
+            // Cooldowns cortos: el relato acompaña el partido sin callarse
+            // demasiado tiempo entre observaciones.
+            NarrativeCategory::Tournament => 180.0,
+            NarrativeCategory::Momentum => 60.0,
+            NarrativeCategory::Roughness => 75.0,
+            NarrativeCategory::Possession => 70.0,
+            NarrativeCategory::Passing => 80.0,
+            NarrativeCategory::Style => 180.0,
+            NarrativeCategory::Boredom => 90.0,
         }
     }
 
@@ -836,6 +838,7 @@ impl NarrativeEngine {
             let at = clock + NARRATIVE_DELAY + NARRATIVE_GAP * lines.len() as f32;
             lines.push(CommentaryLine {
                 at,
+                origin: clock,
                 event: candidate.event,
                 scoreline: context.scoreline,
                 text: candidate.text.clone(),
@@ -946,10 +949,10 @@ impl NarrativeEngine {
         let other = &context.team(side.other()).name;
         let share = percent(context.possession_share(side));
         let variants = vec![
-            format!("Cambia la inercia: {name} se hace de la pelota ({share}%)."),
-            format!("Momentum para {name}: {other} retrocede."),
-            format!("Se inclina la cancha: {name} con {share}% de posesión."),
-            format!("{name} muerde arriba y el partido cambia de dueño."),
+            format!("¡Cambia la inercia! {name} se hace de la pelota ({share}%)."),
+            format!("¡Momentum para {name}! {other} retrocede."),
+            format!("¡Se inclina la cancha! {name} con {share}% de posesión."),
+            format!("¡{name} muerde arriba y el partido cambia de dueño!"),
         ];
         self.pick_text(&variants)
     }
@@ -1002,9 +1005,9 @@ impl NarrativeEngine {
                 let tries = context.passes_attempted[side.index()];
                 let pct = percent(accuracy);
                 let variants = vec![
-                    format!("{name} pierde la pelota: {pct}% de pases completados."),
-                    format!("Impreciso {name}: {completed} de {tries} pases."),
-                    format!("{name} no encuentra socio: {pct}% de precisión."),
+                    format!("¡{name} pierde la pelota! {pct}% de pases completados."),
+                    format!("¡Impreciso {name}! {completed} de {tries} pases."),
+                    format!("¡{name} no encuentra socio! {pct}% de precisión."),
                 ];
                 return self.pick_text(&variants);
             }
@@ -1049,9 +1052,9 @@ impl NarrativeEngine {
         let other = &context.team(side.other()).name;
         let pct = percent(share);
         let variants = vec![
-            format!("{name} domina la pelota: {pct}% de posesión."),
-            format!("El partido pasa por los pies de {name}: {pct}%."),
-            format!("{pct}% para {name}: {other} corre detrás."),
+            format!("¡{name} domina la pelota! {pct}% de posesión."),
+            format!("¡El partido pasa por los pies de {name}! {pct}%."),
+            format!("¡{pct}% para {name}! {other} corre detrás."),
         ];
         self.pick_text(&variants)
     }

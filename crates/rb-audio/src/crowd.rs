@@ -40,6 +40,40 @@ pub fn crowd_scale_for_capacity(capacity: u32) -> f32 {
     (capacity as f32 / REFERENCE_STADIUM_CAPACITY as f32).clamp(0.0, 1.0)
 }
 
+/// Recorta el índice de tensión del público a [0, 1].
+///
+/// Un NaN cae a 0 (sin tensión extra): un valor inválido nunca debe envenenar
+/// la mezcla.
+pub fn clamp_crowd_tension(tension: f32) -> f32 {
+    if tension.is_nan() {
+        0.0
+    } else {
+        tension.clamp(0.0, 1.0)
+    }
+}
+
+/// Forma que el índice de tensión le da al murmullo de la tribuna.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct TensionShape {
+    /// Ganancia del murmullo (más tensión = más volumen).
+    pub gain: f32,
+    /// Realce de agudos sobre el murmullo (más tensión = más agudeza).
+    pub sharpness: f32,
+}
+
+/// Traduce el índice de tensión a la mezcla de tribuna.
+///
+/// En 0 es neutro (ganancia 1, sin realce): la mezcla queda igual que sin la
+/// API. Con más tensión la hinchada murmura más fuerte y más agudo
+/// (expectativa contenida); el canto baja por separado en el mezclador.
+pub(crate) fn tension_shape(tension: f32) -> TensionShape {
+    let t = clamp_crowd_tension(tension);
+    TensionShape {
+        gain: 1.0 + 0.35 * t,
+        sharpness: 1.5 * t,
+    }
+}
+
 /// Cómo se reparte una escala en la mezcla de tribuna y canto.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) struct CrowdShape {
@@ -144,5 +178,28 @@ mod tests {
             (crowd_scale_for_capacity(30_000) - 0.5).abs() < 1e-6,
             "la mitad de la capacidad debería ser la mitad de la escala"
         );
+    }
+
+    #[test]
+    fn tension_is_clamped_and_monotone() {
+        assert_eq!(clamp_crowd_tension(-1.0), 0.0);
+        assert_eq!(clamp_crowd_tension(2.0), 1.0);
+        assert_eq!(clamp_crowd_tension(f32::NAN), 0.0);
+        assert_eq!(clamp_crowd_tension(0.4), 0.4);
+        let neutral = tension_shape(0.0);
+        assert_eq!(neutral.gain, 1.0, "el default debe ser neutro");
+        assert_eq!(neutral.sharpness, 0.0, "el default no debe agudizar");
+        let mut previous = neutral;
+        for step in 1..=20 {
+            let shape = tension_shape(step as f32 / 20.0);
+            assert!(shape.gain > previous.gain, "la ganancia no creció");
+            assert!(shape.sharpness > previous.sharpness, "la agudeza no creció");
+            assert!((1.0..=1.35).contains(&shape.gain), "ganancia fuera de rango");
+            assert!(
+                (0.0..=1.5).contains(&shape.sharpness),
+                "agudeza fuera de rango"
+            );
+            previous = shape;
+        }
     }
 }

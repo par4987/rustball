@@ -19,7 +19,7 @@ use rb_core::weather::Weather;
 use crate::color::Color;
 use crate::framebuffer::Framebuffer;
 use crate::fx::SurfaceStyle;
-use crate::pitch::{Camera, Vec3, PITCH_LENGTH, PITCH_WIDTH};
+use crate::pitch::{Camera, RefereeLook, Vec3, PITCH_LENGTH, PITCH_WIDTH};
 use crate::text;
 use crate::weather::{draw_weather, WeatherStyle};
 
@@ -100,6 +100,46 @@ impl Default for StadiumStyle {
             upper_deck: true,
             tunnel: true,
             banners: true,
+        }
+    }
+}
+
+impl StadiumStyle {
+    /// Estilo de presentación con el cielo y la luz del clima.
+    ///
+    /// El clima se aplica en la paleta de origen (colores que se eligen al
+    /// pintar) y no como un velo a pantalla completa: el grado de color no
+    /// cuesta un pase de píxeles por cuadro.
+    pub fn for_weather(weather: Weather) -> Self {
+        let base = Self::default();
+        match weather {
+            // Tarde cálida: horizonte dorado y luces más ámbar.
+            Weather::Clear => Self {
+                sky_top: Color::rgb(24, 34, 66),
+                sky_horizon: Color::rgb(128, 104, 92),
+                light_color: Color::rgb(255, 232, 196),
+                halo_strength: 0.38,
+                ground: Color::rgb(34, 72, 34),
+                ..base
+            },
+            // Lluvia fría: cielo plomizo y luces más azules y débiles.
+            Weather::Rain => Self {
+                sky_top: Color::rgb(6, 10, 24),
+                sky_horizon: Color::rgb(34, 48, 68),
+                light_color: Color::rgb(198, 216, 240),
+                halo_strength: 0.20,
+                ground: Color::rgb(18, 46, 30),
+                ..base
+            },
+            // Nieve: aire gris claro, sin halo marcado.
+            Weather::Snow => Self {
+                sky_top: Color::rgb(22, 28, 44),
+                sky_horizon: Color::rgb(96, 106, 124),
+                light_color: Color::rgb(230, 236, 248),
+                halo_strength: 0.26,
+                ground: Color::rgb(30, 58, 38),
+                ..base
+            },
         }
     }
 }
@@ -1190,7 +1230,7 @@ pub fn draw_match_view_at_with_referee(
     camera: &Camera,
     style: &StadiumStyle,
     time_seconds: f32,
-    referee: Option<(Vec2, Vec2)>,
+    referee: Option<RefereeLook>,
 ) {
     draw_match_view_full(
         fb,
@@ -1219,7 +1259,7 @@ pub fn draw_match_view_full(
     weather: Weather,
     weather_style: &WeatherStyle,
     time_seconds: f32,
-    referee: Option<(Vec2, Vec2)>,
+    referee: Option<RefereeLook>,
 ) {
     draw_match_view_layers(
         fb,
@@ -1269,7 +1309,7 @@ fn draw_match_view_layers(
     weather: Weather,
     weather_style: &WeatherStyle,
     time_seconds: f32,
-    referee: Option<Option<(Vec2, Vec2)>>,
+    referee: Option<Option<RefereeLook>>,
 ) {
     draw_stadium_at(fb, camera, style, time_seconds);
     draw_ground(fb, camera, style);
@@ -1376,11 +1416,38 @@ mod tests {
         let mut fb = Framebuffer::new(640, 360);
         draw_match_view(&mut fb, &camera, &style);
         // El césped está presente.
-        assert!(fb.pixels().contains(&Color::rgb(46, 132, 60).0));
+        assert!(
+            fb.pixels().iter().any(|pixel| {
+                let color = Color(*pixel);
+                color.g() > color.r() && color.g() > color.b() && color.g() > 80
+            }),
+            "no se pintó césped"
+        );
         // Arriba quedó la presentación (cielo/tribuna), no el verde del campo.
         let top = fb.get_pixel(fb.width() as i32 / 2, 0).unwrap();
-        assert_ne!(top, Color::rgb(46, 132, 60));
+        let is_grass =
+            |color: Color| color.g() > color.r() && color.g() > color.b() && color.g() > 80;
+        assert!(!is_grass(top), "arriba hay césped: {top:?}");
         assert_ne!(top, Color(0));
+    }
+
+    #[test]
+    fn weather_changes_the_stadium_palette() {
+        let clear = StadiumStyle::for_weather(Weather::Clear);
+        let rain = StadiumStyle::for_weather(Weather::Rain);
+        assert_ne!(clear.sky_horizon, rain.sky_horizon);
+        assert!(
+            clear.sky_horizon.r() > clear.sky_horizon.b(),
+            "el despejado debe tener horizonte cálido"
+        );
+        assert!(
+            rain.sky_horizon.b() > rain.sky_horizon.r(),
+            "la lluvia debe enfriar el horizonte"
+        );
+        assert!(clear.halo_strength > rain.halo_strength);
+        // El resto del estilo se conserva y es determinista.
+        assert_eq!(clear.crowd_density, StadiumStyle::default().crowd_density);
+        assert_eq!(rain, StadiumStyle::for_weather(Weather::Rain));
     }
 
     #[test]

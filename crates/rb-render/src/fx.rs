@@ -92,6 +92,10 @@ const PUDDLE_SHEEN: Color = Color::rgb(150, 180, 206);
 const PUDDLE_RIM: Color = Color::rgb(196, 218, 236);
 /// Color de los destellos especulares sobre el césped mojado.
 const WET_GLINT: Color = Color::rgb(160, 192, 216);
+/// Tinte del césped soleado: amarillo cálido de tarde.
+const WARM_GRASS_TINT: Color = Color::rgb(206, 182, 104);
+/// Tinte del césped con frío: azul grisáceo de lluvia.
+const COLD_GRASS_TINT: Color = Color::rgb(74, 104, 132);
 
 /// Estilo de superficie del césped.
 ///
@@ -105,6 +109,10 @@ pub struct SurfaceStyle {
     pub puddles: u8,
     /// Semilla del patrón de charcos y destellos.
     pub seed: u32,
+    /// Fuerza del brillo especular (1 = normal; la lluvia lo sube).
+    pub specular: f32,
+    /// Calidez del césped en `-1..1`: positivo cálido (sol), negativo frío.
+    pub warmth: f32,
 }
 
 impl Default for SurfaceStyle {
@@ -113,6 +121,8 @@ impl Default for SurfaceStyle {
             wetness: 0.0,
             puddles: 9,
             seed: 0x5EED_2017,
+            specular: 1.0,
+            warmth: 0.0,
         }
     }
 }
@@ -136,14 +146,60 @@ impl SurfaceStyle {
         self
     }
 
+    /// Ajusta la fuerza del brillo especular (0 = mate, >1 = marcado).
+    pub fn with_specular(mut self, specular: f32) -> Self {
+        self.specular = if specular.is_finite() {
+            specular.clamp(0.0, 4.0)
+        } else {
+            1.0
+        };
+        self
+    }
+
+    /// Ajusta la calidez del césped (`-1` frío, `1` cálido).
+    pub fn with_warmth(mut self, warmth: f32) -> Self {
+        self.warmth = if warmth.is_finite() {
+            warmth.clamp(-1.0, 1.0)
+        } else {
+            0.0
+        };
+        self
+    }
+
     /// Humedad efectiva: acotada y tolerante a `NaN`.
     pub fn wetness(&self) -> f32 {
         unit_or(self.wetness, 0.0)
     }
 
+    /// Fuerza especular efectiva: acotada y tolerante a `NaN`.
+    pub fn specular(&self) -> f32 {
+        if self.specular.is_finite() {
+            self.specular.clamp(0.0, 4.0)
+        } else {
+            1.0
+        }
+    }
+
+    /// Calidez efectiva, acotada y tolerante a `NaN`.
+    pub fn warmth(&self) -> f32 {
+        if self.warmth.is_finite() {
+            self.warmth.clamp(-1.0, 1.0)
+        } else {
+            0.0
+        }
+    }
+
     /// Color del césped con la humedad aplicada.
     pub fn grass_color(&self, base: Color) -> Color {
-        base.lerp(WET_GRASS_TINT, self.wetness() * 0.35)
+        let wet = base.lerp(WET_GRASS_TINT, self.wetness() * 0.35);
+        let warmth = self.warmth();
+        if warmth.abs() <= 0.001 {
+            wet
+        } else if warmth > 0.0 {
+            wet.lerp(WARM_GRASS_TINT, warmth * 0.32)
+        } else {
+            wet.lerp(COLD_GRASS_TINT, -warmth * 0.32)
+        }
     }
 }
 
@@ -201,7 +257,7 @@ pub fn draw_wet_sheen(fb: &mut Framebuffer, camera: &Camera, style: &SurfaceStyl
     for puddle in puddle_layout(style) {
         draw_puddle(fb, camera, vp, puddle, wetness);
     }
-    draw_glints(fb, camera, vp, wetness, style.seed);
+    draw_glints(fb, camera, vp, wetness, style.seed, style.specular());
 }
 
 /// Reflejo de la tribuna/césped lejano: banda que se oscurece hacia el
@@ -359,7 +415,14 @@ fn draw_puddle(
 }
 
 /// Destellos largos y finos a lo largo de la cancha (reflejo especular).
-fn draw_glints(fb: &mut Framebuffer, camera: &Camera, vp: (u32, u32), wetness: f32, seed: u32) {
+fn draw_glints(
+    fb: &mut Framebuffer,
+    camera: &Camera,
+    vp: (u32, u32),
+    wetness: f32,
+    seed: u32,
+    specular: f32,
+) {
     let count = (8.0 + 20.0 * wetness) as u32;
     for i in 0..count {
         let x0 = hash_unit(seed, i, 101, 1) * PITCH_LENGTH;
@@ -372,7 +435,7 @@ fn draw_glints(fb: &mut Framebuffer, camera: &Camera, vp: (u32, u32), wetness: f
             continue;
         };
         let tint = 0.4 + 0.6 * hash_unit(seed, i, 109, 4);
-        let alpha = (0.05 + 0.10 * wetness) * tint;
+        let alpha = ((0.05 + 0.10 * wetness) * tint * specular).min(1.0);
         fb.blend_line(
             sx0.round() as i32,
             sy0.round() as i32,
@@ -491,6 +554,78 @@ pub fn draw_projected_shadow(
         contact_ry,
         SHADOW_GROUND,
         0.30 * (1.0 - 0.45 * softness),
+    );
+}
+
+/// Opacidad de la sombra de contacto según la altura del objeto (metros).
+///
+/// A ras del suelo la sombra es plena; a medida que el balón o los botines
+/// suben, la penumbra se aclara de forma inversa a la altura. Es una hipérbola
+/// (no un corte lineal) para que el cambio se sienta natural en todo el rango:
+/// 1.0 abajo, ~0.36 a un metro y ~0.18 a dos metros y medio.
+pub fn contact_shadow_opacity(height: f32) -> f32 {
+    let height = if height.is_finite() {
+        height.max(0.0)
+    } else {
+        0.0
+    };
+    1.0 / (1.0 + height * 1.8)
+}
+
+/// Sombra de contacto compacta bajo los botines o el balón.
+///
+/// Dos elipses (penumbra ancha + núcleo) pegadas al punto de apoyo, con la
+/// opacidad inversa a `height`. Cuesta cuatro blends por objeto: está pensada
+/// para dibujarse todos los cuadros con decenas de figuras.
+pub fn draw_ground_contact_shadow(
+    fb: &mut Framebuffer,
+    camera: &Camera,
+    position: Vec2,
+    radius: f32,
+    height: f32,
+) {
+    if !position.is_finite() {
+        return;
+    }
+    let vp = viewport(fb);
+    let Some(ground) = camera.project(position, vp) else {
+        return;
+    };
+    if !ground.x.is_finite() || !ground.y.is_finite() {
+        return;
+    }
+    let opacity = contact_shadow_opacity(height);
+    if opacity <= 0.02 {
+        return;
+    }
+    let cx = ground.x.round() as i32;
+    let cy = ground.y.round() as i32;
+    let scale = ground.scale.max(0.2);
+    let radius = if radius.is_finite() {
+        radius.clamp(0.02, 3.0)
+    } else {
+        0.3
+    };
+    let rx = (radius * scale).clamp(1.0, 240.0);
+    let ry = (rx * 0.42).max(1.0);
+    // Penumbra: ancha y tenue; el ancho crece con la altura (más difusa).
+    let spread = 1.0 + (1.0 - opacity) * 0.8;
+    fb.blend_ellipse(
+        cx,
+        cy,
+        ((rx * 1.8 * spread).round() as i32).max(1),
+        ((ry * 1.8 * spread).round() as i32).max(1),
+        SHADOW_GROUND,
+        0.10 * opacity,
+    );
+    // Núcleo de contacto: pegado al apoyo y más oscuro.
+    fb.blend_ellipse(
+        cx,
+        cy,
+        rx.round().max(1.0) as i32,
+        ry.round().max(1.0) as i32,
+        SHADOW_GROUND,
+        0.26 * opacity,
     );
 }
 
@@ -1017,6 +1152,79 @@ mod tests {
             f32::NAN,
             &lighting,
         );
+    }
+
+    #[test]
+    fn contact_shadow_opacity_is_inverse_to_height() {
+        assert_eq!(contact_shadow_opacity(0.0), 1.0);
+        let low = contact_shadow_opacity(0.5);
+        let high = contact_shadow_opacity(2.5);
+        assert!(low < 1.0 && high < low && high > 0.0);
+        // Valores raros: altura no finita o negativa se trata como apoyo.
+        assert_eq!(contact_shadow_opacity(f32::NAN), 1.0);
+        assert_eq!(contact_shadow_opacity(-4.0), 1.0);
+    }
+
+    #[test]
+    fn ground_contact_shadow_darkens_less_when_airborne() {
+        let camera = camera();
+        let position = Vec2::new(52.5, 34.0);
+        let clean = grass_frame(640, 360);
+        let mut grounded = grass_frame(640, 360);
+        draw_ground_contact_shadow(&mut grounded, &camera, position, 0.3, 0.0);
+        let mut airborne = grass_frame(640, 360);
+        draw_ground_contact_shadow(&mut airborne, &camera, position, 0.3, 2.0);
+        assert!(diff_count(&clean, &grounded) > 0, "no pinta nada");
+        // La sombra alta se agranda pero se aclara: el pico de oscuridad baja.
+        let peak_darkness = |fb: &Framebuffer| {
+            fb.pixels()
+                .iter()
+                .zip(clean.pixels())
+                .map(|(drawn, base)| {
+                    (Color(*base).g() as i64 - Color(*drawn).g() as i64).max(0)
+                })
+                .max()
+                .unwrap_or(0)
+        };
+        assert!(
+            peak_darkness(&grounded) > peak_darkness(&airborne),
+            "la sombra alta debería ser más tenue: {} vs {}",
+            peak_darkness(&grounded),
+            peak_darkness(&airborne)
+        );
+        // Determinista.
+        let mut again = grass_frame(640, 360);
+        draw_ground_contact_shadow(&mut again, &camera, position, 0.3, 0.0);
+        assert_eq!(grounded.pixels(), again.pixels());
+        // Chico o fuera de cámara: seguro.
+        let mut tiny = Framebuffer::new(3, 3);
+        draw_ground_contact_shadow(&mut tiny, &camera, position, f32::NAN, f32::NAN);
+        draw_ground_contact_shadow(
+            &mut tiny,
+            &camera,
+            Vec2::new(-500.0, -500.0),
+            0.3,
+            0.0,
+        );
+    }
+
+    #[test]
+    fn specular_scales_the_wet_glints() {
+        let camera = camera();
+        let wet = SurfaceStyle::wet(0.9);
+        let render = |specular: f32| {
+            let mut fb = grass_frame(640, 360);
+            draw_wet_sheen(&mut fb, &camera, &wet.with_specular(specular));
+            fb.pixels().to_vec()
+        };
+        let matte = render(0.0);
+        let normal = render(1.0);
+        let marked = render(3.0);
+        assert_ne!(matte, normal, "el especular no modula el brillo");
+        assert_ne!(normal, marked);
+        // Un valor no finito cae al brillo normal.
+        assert_eq!(render(f32::NAN), normal);
+        assert_eq!(wet.with_specular(9.0).specular(), 4.0);
     }
 
     /// Test de costo, a demanda: `cargo test -p rb-render --offline

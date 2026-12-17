@@ -32,6 +32,9 @@ use rb_data::Attributes;
 
 use crate::ai::AiRole;
 use crate::geometry;
+use crate::spatial::{
+    self, DefenderShadow, IntentHysteresis, SupportBreak, SupportBreakInput,
+};
 use crate::tactics::{MarkingScheme, PlayingStyle, TeamInstructions};
 
 // ---------------------------------------------------------------------------
@@ -655,6 +658,21 @@ pub struct AttackInput {
     pub instructions: TeamInstructions,
     pub effects: AttributeEffects,
     pub stamina: f32,
+    // -- medidas de la capa espacial (ver `crate::spatial`) --
+    /// Sombra del carril portador -> jugador (0 = tapado, 1 = limpio).
+    pub lane_shadow: f32,
+    /// Desplazamiento lateral sugerido para recuperar línea limpia.
+    pub lane_shift: Vec2,
+    /// Distancia al rival más cercano del portador (m).
+    pub carrier_pressure: f32,
+    /// Espacio libre detrás de la última línea rival en este carril (m).
+    pub space_behind_line: f32,
+    /// Hueco central-lateral disponible (m): la ruptura ataca la diagonal.
+    pub central_lateral_gap: f32,
+    /// Diferencia de control espacial a favor del equipo (-1..1).
+    pub pitch_space: f32,
+    /// Bono de complementariedad Fix & Break (0..0.6).
+    pub fix_break_bonus: f32,
 }
 
 /// Decisión de un jugador sin balón en ataque.
@@ -687,7 +705,16 @@ pub fn offside_margin(countering: bool, discipline: f32) -> f32 {
 /// por rango > ruptura al espacio > superposición > sostener amplitud. El
 /// estilo y las instrucciones del equipo cambian distancias, pesos y
 /// preferencias; los atributos cambian la calidad de cada uno.
+///
+/// Después de la cascada se aplica la capa espacial ([`refine_attack_decision`]):
+/// sombra del carril, apoyo vs ruptura y complementariedad Fix & Break.
 pub fn attack_decision(input: &AttackInput) -> AttackDecision {
+    let base = attack_decision_base(input);
+    refine_attack_decision(input, base)
+}
+
+/// Cascada clásica de ataque sin balón, sin la capa espacial.
+fn attack_decision_base(input: &AttackInput) -> AttackDecision {
     let effects = input.effects;
     let dir = if input.dir >= 0.0 { 1.0 } else { -1.0 };
     let forward = Vec2::new(dir, 0.0);
@@ -840,6 +867,205 @@ pub fn attack_decision(input: &AttackInput) -> AttackDecision {
         target: hold_onside(target),
         weight: 0.22,
         offside_margin: margin,
+    }
+}
+
+/// Aplica la capa espacial sobre la decisión clásica:
+///
+/// 1. **Sombra de cobertura**: si el carril al portador está tapado
+///    (`lane_shadow < 0.45`), el objetivo se corre lateralmente (`lane_shift`)
+///    hasta recuperar línea limpia.
+/// 2. **Apoyo vs ruptura**: cuando el motor midió el espacio detrás de la
+///    última línea, el modelo de [`spatial::support_or_break`] puede cambiar
+///    la intención: apoyo si el portador está presionado o en salida, ruptura
+///    si hay espacio a la espalda. Una diferencia chica entre ambos puntajes no
+///    cambia nada (la histéresis decide después).
+/// 3. **Fix & Break**: el bono de complementariedad suma peso al desmarque.
+/// 4. **Diagonal**: en ruptura, el hueco central-lateral corrige el objetivo.
+pub fn refine_attack_decision(input: &AttackInput, decision: AttackDecision) -> AttackDecision {
+    let mut out = decision;
+    // 1) Sombra del carril: correrse perpendicular hasta ver la línea limpia.
+    if input.lane_shadow < 0.45 && input.lane_shift.length_sq() > 1e-4 {
+        out.target += input.lane_shift;
+    }
+    // 2) Apoyo vs ruptura sólo con la medición de espacio detrás de la línea.
+    if input.space_behind_line > 0.0
+        && matches!(
+            out.intent,
+            AttackIntent::RunInBehind
+                | AttackIntent::SupportShort
+                | AttackIntent::SupportProgressive
+                | AttackIntent::ThirdMan
+                | AttackIntent::CreateSpace
+                | AttackIntent::DragMarker
+        )
+    {
+        let choice = spatial::support_or_break(&support_break_input(input));
+        let close = (choice.support_score - choice.break_score).abs() < 0.12;
+        if !close {
+            match choice.choice {
+                SupportBreak::Break if out.intent != AttackIntent::RunInBehind => {
+                    out.intent = AttackIntent::RunInBehind;
+                    // La capa espacial ajusta el objetivo clásico, no lo
+                    // reemplaza: el posicionamiento base sigue pesando.
+                    out.target = out.target.lerp(choice.target, 0.45);
+                    out.weight = choice.weight;
+                }
+                SupportBreak::Support if out.intent == AttackIntent::RunInBehind => {
+                    out.intent = AttackIntent::SupportShort;
+                    out.target = out.target.lerp(choice.target, 0.45);
+                    out.weight = choice.weight;
+                }
+                _ => {}
+            }
+        }
+    }
+    // 3) Fix & Break: el que ataca el hueco dejado por el 9 suma peso.
+    if input.fix_break_bonus > 0.0 {
+        out.weight = (out.weight + input.fix_break_bonus * 0.5).clamp(0.0, 1.0);
+    }
+    // 4) Ruptura en diagonal al intervalo central-lateral.
+    if out.intent == AttackIntent::RunInBehind && input.central_lateral_gap.abs() > 0.5 {
+        out.target.y += input.central_lateral_gap * 0.4;
+    }
+    // Disciplina de línea: el refinamiento nunca adelanta al jugador más de lo
+    // que la cascada base ya permitía. La ruptura se pide desde la posición
+    // habilitada; el motor maneja el timing del arranque por separado.
+    let dir = if input.dir >= 0.0 { 1.0 } else { -1.0 };
+    if (out.target.x - decision.target.x) * dir > 0.0 {
+        out.target.x = decision.target.x;
+    }
+    out
+}
+
+/// Traduce las medidas del motor a la entrada del modelo apoyo/ruptura.
+pub fn support_break_input(input: &AttackInput) -> SupportBreakInput {
+    let style = input.instructions.style;
+    let possession_bias = match style {
+        PlayingStyle::Possession => 0.85,
+        PlayingStyle::Balanced => 0.5,
+        PlayingStyle::Counter => 0.15,
+    };
+    let long_ball_bias = match style {
+        PlayingStyle::Possession => 0.2,
+        PlayingStyle::Balanced => 0.5,
+        PlayingStyle::Counter => 0.85,
+    };
+    SupportBreakInput {
+        pos: input.pos,
+        carrier: input.carrier,
+        carrier_pressure: input.carrier_pressure,
+        build_up: (input.ball.x - geometry::CENTER.x) * input.dir < -10.0,
+        dir: input.dir,
+        offside_line: input.offside_line,
+        space_behind_line: input.space_behind_line,
+        central_lateral_gap: input.central_lateral_gap,
+        triangle_free: input.lane_clear && input.lane_shadow > 0.45,
+        role_attacker: input.role == AiRole::Attacker,
+        possession_bias,
+        long_ball_bias,
+        run_frequency: input.effects.run_frequency,
+        stamina: input.stamina,
+    }
+}
+
+/// Desplaza lateralmente un objetivo hasta que el carril desde `carrier` deje
+/// de estar en sombra: prueba offsets perpendiculares crecientes a ambos lados
+/// y devuelve el primero que alcanza `min_openness`; si ninguno lo logra,
+/// devuelve el mejor de todos.
+pub fn shift_target_off_shadow(
+    carrier: Vec2,
+    target: Vec2,
+    defenders: &[DefenderShadow],
+    min_openness: f32,
+    pass_speed: f32,
+) -> Vec2 {
+    let open = |point: Vec2| spatial::pass_lane_openness(carrier, point, pass_speed, defenders);
+    if open(target) >= min_openness {
+        return target;
+    }
+    let segment = target - carrier;
+    if segment.length_sq() < 1e-4 {
+        return target;
+    }
+    let side = segment.normalized_or(Vec2::X).perp();
+    let mut best = target;
+    let mut best_openness = open(target);
+    for offset in [2.0f32, 4.0, 6.0, 8.0, 10.0] {
+        for sign in [1.0f32, -1.0] {
+            let candidate = target + side * (offset * sign);
+            let openness = open(candidate);
+            if openness >= min_openness {
+                return candidate;
+            }
+            if openness > best_openness {
+                best_openness = openness;
+                best = candidate;
+            }
+        }
+    }
+    best
+}
+
+/// Estado con histéresis de la intención de ataque sin balón.
+///
+/// El motor lo guarda por jugador y lo avanza cada tick: una intención se
+/// sostiene 20-30 ticks antes de cambiar, así el jugador no oscila entre
+/// apoyo y ruptura cada décima de segundo.
+#[derive(Debug, Clone, Copy)]
+pub struct AttackIntentState {
+    hysteresis: IntentHysteresis,
+    last: Option<AttackDecision>,
+}
+
+impl Default for AttackIntentState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl AttackIntentState {
+    pub fn new() -> Self {
+        Self {
+            hysteresis: IntentHysteresis::new(),
+            last: None,
+        }
+    }
+
+    /// Reinicia la intención (cambio de posesión, reanudación).
+    pub fn reset(&mut self) {
+        self.hysteresis.reset();
+        self.last = None;
+    }
+
+    /// Avanza un tick del partido.
+    pub fn tick(&mut self) {
+        self.hysteresis.tick();
+    }
+
+    /// Observa una decisión candidata y devuelve la intención vigente. Si la
+    /// histéresis todavía sostiene la anterior, devuelve la anterior completa
+    /// (con su objetivo) en vez de la candidata.
+    pub fn observe(&mut self, candidate: AttackDecision) -> AttackDecision {
+        let class = intent_class(candidate.intent);
+        let held = self.hysteresis.propose(class, candidate.weight);
+        let chosen = if held == class {
+            candidate
+        } else {
+            self.last.unwrap_or(candidate)
+        };
+        self.last = Some(chosen);
+        chosen
+    }
+}
+
+/// Clasifica una intención fina en apoyo o ruptura para la histéresis.
+pub fn intent_class(intent: AttackIntent) -> SupportBreak {
+    match intent {
+        AttackIntent::RunInBehind | AttackIntent::ThirdMan | AttackIntent::Overlap => {
+            SupportBreak::Break
+        }
+        _ => SupportBreak::Support,
     }
 }
 
@@ -1285,6 +1511,13 @@ mod tests {
             instructions: instructions(TacticalPreset::Balanced),
             effects: AttributeEffects::from_attributes(&attrs(60)),
             stamina: 0.9,
+            lane_shadow: 1.0,
+            lane_shift: Vec2::ZERO,
+            carrier_pressure: 10.0,
+            space_behind_line: 0.0,
+            central_lateral_gap: 0.0,
+            pitch_space: 0.0,
+            fix_break_bonus: 0.0,
         }
     }
 
@@ -1786,5 +2019,129 @@ mod tests {
         assert!(text.contains("intercepciones 4-2"));
         assert!(text.contains("goles 2-1"));
         assert!(metrics.total() > 0);
+    }
+
+    // -- Capa espacial ----------------------------------------------------
+
+    #[test]
+    fn a_shadowed_lane_shifts_the_target_sideways() {
+        let input = AttackInput {
+            lane_shadow: 0.2,
+            lane_shift: Vec2::new(0.0, 6.0),
+            ..base_attack()
+        };
+        let base = AttackDecision {
+            intent: AttackIntent::SupportShort,
+            target: Vec2::new(45.0, 30.0),
+            weight: 0.5,
+            offside_margin: -2.0,
+        };
+        let refined = refine_attack_decision(&input, base);
+        assert!((refined.target.y - 36.0).abs() < 1e-4, "se corre al lateral");
+        // Carril limpio: no toca el objetivo.
+        let clean = refine_attack_decision(
+            &AttackInput {
+                lane_shadow: 0.9,
+                ..input
+            },
+            base,
+        );
+        assert_eq!(clean.target, base.target);
+    }
+
+    #[test]
+    fn a_pressed_carrier_invites_support_over_a_break() {
+        let input = AttackInput {
+            carrier_pressure: 2.0,
+            space_behind_line: 12.0,
+            lane_clear: true,
+            lane_shadow: 0.8,
+            instructions: instructions(TacticalPreset::TikiTaka),
+            ..base_attack()
+        };
+        let wanted_break = AttackDecision {
+            intent: AttackIntent::RunInBehind,
+            target: Vec2::new(75.0, 34.0),
+            weight: 0.5,
+            offside_margin: -1.0,
+        };
+        let refined = refine_attack_decision(&input, wanted_break);
+        assert_eq!(refined.intent, AttackIntent::SupportShort, "apoyo bajo presión");
+    }
+
+    #[test]
+    fn space_behind_the_line_invites_a_break() {
+        let input = AttackInput {
+            carrier_pressure: 9.0,
+            space_behind_line: 20.0,
+            central_lateral_gap: -7.0,
+            lane_clear: true,
+            lane_shadow: 0.9,
+            instructions: instructions(TacticalPreset::CounterAttack),
+            ..base_attack()
+        };
+        let safe = AttackDecision {
+            intent: AttackIntent::SupportProgressive,
+            target: Vec2::new(55.0, 34.0),
+            weight: 0.4,
+            offside_margin: -1.0,
+        };
+        let refined = refine_attack_decision(&input, safe);
+        assert_eq!(refined.intent, AttackIntent::RunInBehind);
+        assert!(refined.target.y < 34.0, "diagonal al hueco central-lateral");
+    }
+
+    #[test]
+    fn fix_and_break_adds_weight_to_the_gap_runner() {
+        let input = AttackInput {
+            fix_break_bonus: 0.4,
+            ..base_attack()
+        };
+        let base = AttackDecision {
+            intent: AttackIntent::RunInBehind,
+            target: Vec2::new(60.0, 34.0),
+            weight: 0.4,
+            offside_margin: -1.0,
+        };
+        assert!(refine_attack_decision(&input, base).weight > base.weight);
+    }
+
+    #[test]
+    fn attack_intent_state_holds_the_intent_for_twenty_ticks() {
+        let run = AttackDecision {
+            intent: AttackIntent::RunInBehind,
+            target: Vec2::new(70.0, 34.0),
+            weight: 0.7,
+            offside_margin: -1.0,
+        };
+        let support = AttackDecision {
+            intent: AttackIntent::SupportShort,
+            target: Vec2::new(48.0, 34.0),
+            weight: 0.9,
+            offside_margin: -1.0,
+        };
+        let mut state = AttackIntentState::new();
+        assert_eq!(state.observe(run).intent, AttackIntent::RunInBehind);
+        for tick in 0..19 {
+            state.tick();
+            let held = state.observe(support);
+            assert_eq!(held.intent, AttackIntent::RunInBehind, "tick {tick}");
+        }
+        // Cumplidos los 20 ticks sostenidos, cambia.
+        state.tick();
+        assert_eq!(state.observe(support).intent, AttackIntent::SupportShort);
+    }
+
+    #[test]
+    fn shadow_shift_searches_a_clean_lane() {
+        let carrier = Vec2::new(0.0, 0.0);
+        let target = Vec2::new(20.0, 0.0);
+        let defender = DefenderShadow::new(Vec2::new(10.0, 1.0), Vec2::ZERO, 7.0, 0.2);
+        let shifted = shift_target_off_shadow(carrier, target, &[defender], 0.6, 15.0);
+        assert!(shifted.distance(target) > 1.0, "se corre del bloqueador");
+        let openness = spatial::pass_lane_openness(carrier, shifted, 15.0, &[defender]);
+        assert!(openness >= 0.6, "recupera línea limpia: {openness}");
+        // Sin rival, no se mueve.
+        assert_eq!(shift_target_off_shadow(carrier, target, &[], 0.6, 15.0), target);
     }
 }

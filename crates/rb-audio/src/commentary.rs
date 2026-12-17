@@ -13,6 +13,11 @@
 //!    partido en segundos.
 //! 3. [`Commentary::next_due`] una vez por frame: devuelve la próxima línea
 //!    cuyo timestamp ya pasó, para mostrarla.
+//!
+//! Las líneas tienen vida útil: si la jugada ya pasó (el reloj avanzó más que
+//! [`CommentaryLine::lifetime`]), [`Commentary::next_due`] las descarta en vez
+//! de relatarlas tarde. Las jugadas clave (gol, penal, roja) duran más que un
+//! comentario de contexto.
 
 use std::collections::VecDeque;
 
@@ -28,11 +33,29 @@ pub const COMMENTARY_QUEUE_CAPACITY: usize = 16;
 /// Cantidad de frases distintas que rota cada evento.
 pub const COMMENTARY_VARIANTS: usize = 3;
 
+/// Separación mínima entre dos líneas encadenadas, en segundos.
+///
+/// Chica a propósito: el relato se encadena sin pausas muertas, pero sin
+/// pisarse una línea con la otra.
+pub const COMMENTARY_CHAIN_GAP: f32 = 0.30;
+
+/// Vida útil de una línea después de su horario, en segundos.
+pub const COMMENTARY_MAX_LATENESS: f32 = 5.0;
+
+/// Vida útil de una jugada clave (gol, penal, roja, momentum), en segundos.
+pub const COMMENTARY_KEY_LATENESS: f32 = 9.0;
+
 /// Línea de relato lista para mostrar.
 #[derive(Debug, Clone, PartialEq)]
 pub struct CommentaryLine {
     /// Segundo del reloj de partido en el que debe mostrarse.
     pub at: f32,
+    /// Segundo del reloj en el que ocurrió la jugada.
+    ///
+    /// Puede ser anterior a `at` si la cola estaba ocupada. Es lo que decide si
+    /// la línea llegó tarde: una jugada vieja no se relata aunque recién le
+    /// toque el turno.
+    pub origin: f32,
     /// Evento que la originó (los comentarios de contexto no tienen evento).
     pub event: Option<StadiumEvent>,
     /// Marcador en el momento del evento.
@@ -47,6 +70,40 @@ impl CommentaryLine {
     /// ¿La línea ya debe mostrarse en el reloj `now`?
     pub fn is_due(&self, now: f32) -> bool {
         self.at <= now
+    }
+
+    /// Cuántos segundos después de `at` la línea sigue teniendo sentido.
+    ///
+    /// Las jugadas clave (gol, penal, roja) y las noticias de contexto que
+    /// importan (torneo, momentum) duran más: se pueden contar un rato después
+    /// sin quedar fuera de lugar. Un remate o una posesión, no.
+    pub fn lifetime(&self) -> f32 {
+        match self.event {
+            Some(StadiumEvent::Goal { .. })
+            | Some(StadiumEvent::Penalty)
+            | Some(StadiumEvent::Card { red: true }) => COMMENTARY_KEY_LATENESS,
+            Some(_) => COMMENTARY_MAX_LATENESS,
+            None => match self.category {
+                NarrativeCategory::Tournament | NarrativeCategory::Momentum => {
+                    COMMENTARY_KEY_LATENESS
+                }
+                _ => COMMENTARY_MAX_LATENESS,
+            },
+        }
+    }
+
+    /// Instante del reloj de partido en el que la línea deja de valer.
+    ///
+    /// Se cuenta desde que ocurrió la jugada ([`Self::origin`]), no desde que
+    /// le toca el turno: si la cola se atrasó, la línea se descarta en vez de
+    /// relatarse tarde.
+    pub fn expires_at(&self) -> f32 {
+        self.origin + self.lifetime()
+    }
+
+    /// ¿Llegó demasiado tarde para relatarla?
+    pub fn is_stale(&self, now: f32) -> bool {
+        now > self.expires_at()
     }
 
     /// Minuto del reloj de partido (0 si la línea es del arranque).
@@ -77,6 +134,8 @@ pub struct Commentary {
     queue: VecDeque<CommentaryLine>,
     /// Contador de eventos: rota las frases de forma determinista.
     counter: u64,
+    /// Líneas descartadas por llegar tarde.
+    expired: u64,
 }
 
 impl Commentary {
@@ -88,6 +147,7 @@ impl Commentary {
             enabled: true,
             queue: VecDeque::new(),
             counter: 0,
+            expired: 0,
         }
     }
 
@@ -125,6 +185,11 @@ impl Commentary {
         self.enabled
     }
 
+    /// Líneas descartadas por haber vencido antes de mostrarse.
+    pub fn expired(&self) -> u64 {
+        self.expired
+    }
+
     /// Encola el relato de un evento del partido.
     ///
     /// `clock` es el reloj del partido en segundos. La línea queda agendada
@@ -144,10 +209,15 @@ impl Commentary {
         let variant = (self.counter as usize) % COMMENTARY_VARIANTS;
         self.counter = self.counter.wrapping_add(1);
         let text = phrase(event, variant, &self.home, &self.away, scoreline);
-        let earliest = self.queue.back().map_or(0.0, |line| line.at);
-        let at = (clock.max(0.0) + event_delay(event)).max(earliest);
+        let earliest = self
+            .queue
+            .back()
+            .map_or(0.0, |line| line.at + chain_gap(line));
+        let clock = clock.max(0.0);
+        let at = (clock + event_delay(event)).max(earliest);
         let line = CommentaryLine {
             at,
+            origin: clock,
             event: Some(event),
             scoreline,
             text,
@@ -170,6 +240,8 @@ impl Commentary {
         if !self.enabled {
             return None;
         }
+        // El origen manda para el vencimiento: nunca después del horario.
+        line.origin = line.origin.max(0.0).min(line.at);
         let earliest = self.queue.back().map_or(0.0, |queued| queued.at);
         line.at = line.at.max(earliest);
         if self.queue.len() >= COMMENTARY_QUEUE_CAPACITY {
@@ -180,10 +252,22 @@ impl Commentary {
     }
 
     /// Próxima línea cuyo timestamp ya pasó, si hay alguna.
+    ///
+    /// Las líneas vencidas (ver [`CommentaryLine::is_stale`]) se descartan: es
+    /// mejor no relatar que relatar una jugada que ya pasó. Devuelve la próxima
+    /// línea fresca; si no hay, `None`.
     pub fn next_due(&mut self, now: f32) -> Option<CommentaryLine> {
-        match self.queue.front() {
-            Some(line) if line.is_due(now) => self.queue.pop_front(),
-            _ => None,
+        loop {
+            let line = self.queue.front()?;
+            if !line.is_due(now) {
+                return None;
+            }
+            let line = self.queue.pop_front().expect("la cola no está vacía");
+            if line.is_stale(now) {
+                self.expired = self.expired.wrapping_add(1);
+                continue;
+            }
+            return Some(line);
         }
     }
 
@@ -226,16 +310,27 @@ impl Default for Commentary {
 /// Demora entre el evento y su relato, en segundos.
 fn event_delay(event: StadiumEvent) -> f32 {
     match event {
-        StadiumEvent::Goal { .. } => 0.35,
-        StadiumEvent::Shot { .. } => 0.15,
-        StadiumEvent::Save => 0.20,
-        StadiumEvent::Foul => 0.25,
-        StadiumEvent::FreeKick => 0.25,
-        StadiumEvent::Corner => 0.20,
-        StadiumEvent::Penalty => 0.25,
-        StadiumEvent::Card { .. } => 0.30,
-        StadiumEvent::AddedTime => 0.40,
-        StadiumEvent::FullTime => 0.50,
+        // Delays cortos: la voz tiene que llegar con la jugada, no después.
+        StadiumEvent::Goal { .. } => 0.10,
+        StadiumEvent::Shot { .. } => 0.05,
+        StadiumEvent::Save => 0.06,
+        StadiumEvent::Foul => 0.08,
+        StadiumEvent::FreeKick => 0.08,
+        StadiumEvent::Corner => 0.06,
+        StadiumEvent::Penalty => 0.08,
+        StadiumEvent::Card { .. } => 0.10,
+        StadiumEvent::AddedTime => 0.15,
+        StadiumEvent::FullTime => 0.20,
+    }
+}
+
+/// Separación con la línea anterior de la cola.
+fn chain_gap(previous: &CommentaryLine) -> f32 {
+    if previous.event.is_some() {
+        COMMENTARY_CHAIN_GAP
+    } else {
+        // Las líneas de contexto ya vienen escalonadas por el motor de relato.
+        COMMENTARY_CHAIN_GAP * 0.5
     }
 }
 
@@ -250,69 +345,69 @@ pub(crate) fn phrase(
     let variant = variant % COMMENTARY_VARIANTS;
     match event {
         StadiumEvent::Goal { home: true } => match variant {
-            0 => format!("¡Gol de {home}! El estadio explota: {scoreline}."),
-            1 => format!("¡Golazo de {home}! Se mueve la red: {scoreline}."),
-            _ => format!("{home} encuentra el gol. Marcador: {scoreline}."),
+            0 => format!("¡Gol de {home}! ¡Golazo! El estadio explota: {scoreline}."),
+            1 => format!("¡La clavó {home}! ¡Qué manera de gritar este gol! {scoreline}."),
+            _ => format!("¡{home} al gol! Se mueve la red y se cae el estadio: {scoreline}."),
         },
         StadiumEvent::Goal { home: false } => match variant {
             0 => format!("¡Gol de {away}! Silencio en la tribuna local: {scoreline}."),
-            1 => format!("{away} marca y el estadio se enfría: {scoreline}."),
-            _ => format!("Gol visitante. El marcador queda {scoreline}."),
+            1 => format!("¡{away} marca y el estadio se enfría! {scoreline}."),
+            _ => format!("¡Gol visitante! {away} no perdona: {scoreline}."),
         },
         StadiumEvent::Shot { on_target: true } => match variant {
-            0 => "Remate al arco: la pelota lleva veneno.".to_string(),
-            1 => "¡Disparo peligroso! El arquero se estira.".to_string(),
-            _ => "La pelota viaja al arco y la tribuna se levanta.".to_string(),
+            0 => "¡Remate al arco! La pelota lleva veneno.".to_string(),
+            1 => "¡Disparo peligroso! El arquero se estira al máximo.".to_string(),
+            _ => "¡Al arco! La tribuna se levanta y el arquero responde.".to_string(),
         },
         StadiumEvent::Shot { on_target: false } => match variant {
-            0 => "El remate se va afuera.".to_string(),
-            1 => "¡Cerca! La pelota pasa besando el palo.".to_string(),
-            _ => "Disparo desviado: la hinchada respira.".to_string(),
+            0 => "¡Afuera! El remate se va besando el palo.".to_string(),
+            1 => "¡Uy! La pelota pasa cerca y la hinchada respira.".to_string(),
+            _ => "¡Disparo desviado! Se salva el arco.".to_string(),
         },
         StadiumEvent::Save => match variant {
-            0 => "¡Atajada del arquero!".to_string(),
-            1 => "El guante aparece y ahoga el grito de gol.".to_string(),
-            _ => "¡Qué atajada! La pelota no entra.".to_string(),
+            0 => "¡Atajada monumental del arquero!".to_string(),
+            1 => "¡El guante aparece y ahoga el grito de gol!".to_string(),
+            _ => "¡Qué atajada! ¡La pelota no entra!".to_string(),
         },
         StadiumEvent::Foul => match variant {
-            0 => "Falta: el árbitro no duda.".to_string(),
-            1 => "Silbato y protesta: falta en la mitad de la cancha.".to_string(),
-            _ => "El árbitro cobra falta y la tribuna se queja.".to_string(),
+            0 => "¡Falta! El árbitro no duda y la tribuna protesta.".to_string(),
+            1 => "¡Silbato y falta! Se juega cortado en el medio.".to_string(),
+            _ => "¡Ojo, falta! El árbitro cobra y todos miran.".to_string(),
         },
         StadiumEvent::FreeKick => match variant {
-            0 => "Tiro libre: la barrera se acomoda.".to_string(),
-            1 => "Silbato y pelota quieta: se viene el tiro libre.".to_string(),
-            _ => "Tiro libre peligroso: todos miran la pelota.".to_string(),
+            0 => "¡Tiro libre! La barrera se acomoda y todos respiran hondo.".to_string(),
+            1 => "¡Pelota quieta! Se viene el tiro libre con la tribuna de pie.".to_string(),
+            _ => "¡Tiro libre peligroso! El arquero acomoda la barrera.".to_string(),
         },
         StadiumEvent::Corner => match variant {
-            0 => "Córner: todos al área.".to_string(),
-            1 => "Se viene el córner: cuidado con el cabezazo.".to_string(),
-            _ => "La pelota sale al córner y el área se llena.".to_string(),
+            0 => "¡Córner! Todos al área, se viene el cabezazo.".to_string(),
+            1 => "¡Córner! Cuidado con la segunda pelota.".to_string(),
+            _ => "La pelota sale al córner: ¡área llena y tensión!".to_string(),
         },
         StadiumEvent::Penalty => match variant {
-            0 => "¡Penal! Silencio en el estadio.".to_string(),
-            1 => "El árbitro señala penal: momento de máxima tensión.".to_string(),
+            0 => "¡Penal! ¡Silencio en el estadio!".to_string(),
+            1 => "¡Penal! El árbitro señala la pena máxima: tensión total.".to_string(),
             _ => "¡Penal! La tribuna contiene el aliento.".to_string(),
         },
         StadiumEvent::Card { red: false } => match variant {
-            0 => "Tarjeta amarilla por la falta.".to_string(),
-            1 => "Amarilla: el árbitro toma nota.".to_string(),
-            _ => "Primera advertencia: amarilla.".to_string(),
+            0 => "¡Amarilla! El árbitro toma nota.".to_string(),
+            1 => "Tarjeta amarilla: primera advertencia.".to_string(),
+            _ => "Amarilla por la falta: cuidado con la segunda.".to_string(),
         },
         StadiumEvent::Card { red: true } => match variant {
-            0 => "¡Roja directa! Se va expulsado.".to_string(),
-            1 => "¡Tarjeta roja! Qué momento del partido.".to_string(),
-            _ => "El árbitro no perdona: roja.".to_string(),
+            0 => "¡Roja directa! ¡Se va expulsado!".to_string(),
+            1 => "¡Tarjeta roja! ¡Qué momento del partido!".to_string(),
+            _ => "¡El árbitro no perdona! Roja y a la ducha.".to_string(),
         },
         StadiumEvent::AddedTime => match variant {
-            0 => "Tiempo añadido: el cuarto árbitro levanta el tablero.".to_string(),
-            1 => "Se jugarán unos minutos más.".to_string(),
-            _ => "Añadido: la tensión se estira.".to_string(),
+            0 => "¡Tiempo añadido! El cuarto árbitro levanta el tablero.".to_string(),
+            1 => "¡Se juegan unos minutos más! La tensión se estira.".to_string(),
+            _ => "¡Añadido! Todo el mundo mira el reloj.".to_string(),
         },
         StadiumEvent::FullTime => match variant {
-            0 => format!("Final del partido: {scoreline}."),
-            1 => format!("Termina el encuentro: {scoreline}."),
-            _ => format!("El árbitro pitó el final: {scoreline}."),
+            0 => format!("¡Final del partido! {scoreline}."),
+            1 => format!("¡Termina el encuentro! {scoreline}."),
+            _ => format!("¡El árbitro pita el final! {scoreline}."),
         },
     }
 }
@@ -353,6 +448,98 @@ mod tests {
         assert!(commentary.next_due(line.at - 0.01).is_none());
         assert_eq!(commentary.next_due(line.at), Some(line.clone()));
         assert!(commentary.is_empty());
+    }
+
+    #[test]
+    fn stale_lines_are_discarded_instead_of_narrated_late() {
+        let mut commentary = Commentary::new();
+        // Contexto con vida corta, gol con vida larga, agendados casi juntos.
+        let context = commentary
+            .push_line(CommentaryLine {
+                at: 10.0,
+                origin: 10.0,
+                event: None,
+                scoreline: Scoreline::DRAW,
+                text: "posesión".to_string(),
+                category: NarrativeCategory::Possession,
+            })
+            .expect("el relato está prendido");
+        let goal = commentary
+            .on_event(
+                StadiumEvent::Goal { home: true },
+                10.0,
+                Scoreline::new(1, 0),
+            )
+            .expect("el relato está prendido");
+        assert!(goal.at > context.at);
+        // En 16.0 el contexto ya venció (10 + 5) pero el gol sigue vivo.
+        let delivered = commentary.next_due(16.0).expect("el gol se relata");
+        assert_eq!(delivered.event, Some(StadiumEvent::Goal { home: true }));
+        assert_eq!(commentary.expired(), 1);
+        assert!(commentary.is_empty());
+    }
+
+    #[test]
+    fn key_plays_live_longer_than_ordinary_ones() {
+        let mut commentary = Commentary::new();
+        let shot = commentary
+            .on_event(
+                StadiumEvent::Shot { on_target: true },
+                10.0,
+                Scoreline::DRAW,
+            )
+            .expect("el relato está prendido");
+        let goal = commentary
+            .on_event(
+                StadiumEvent::Goal { home: true },
+                10.0,
+                Scoreline::new(1, 0),
+            )
+            .expect("el relato está prendido");
+        assert!(goal.lifetime() > shot.lifetime());
+        // El remate vence primero; el gol se entrega igual.
+        assert!(shot.is_stale(shot.expires_at() + 0.1));
+        assert!(!goal.is_stale(shot.expires_at() + 0.1));
+    }
+
+    #[test]
+    fn stale_lines_do_not_block_the_next_fresh_one() {
+        let mut commentary = Commentary::new();
+        for clock in [0.0, 1.0, 2.0] {
+            commentary.on_event(StadiumEvent::Corner, clock, Scoreline::DRAW);
+        }
+        let fresh = commentary
+            .on_event(
+                StadiumEvent::Goal { home: true },
+                20.0,
+                Scoreline::new(1, 0),
+            )
+            .expect("el relato está prendido");
+        // A los 25 s los córners (vida 5) vencieron; el gol sigue fresco.
+        let delivered = commentary.next_due(25.0).expect("el gol llega");
+        assert_eq!(delivered, fresh);
+        assert_eq!(commentary.expired(), 3);
+    }
+
+    #[test]
+    fn expiry_is_counted_from_the_play_not_from_the_slot() {
+        let mut commentary = Commentary::new();
+        // Ráfaga de eventos en el mismo segundo: la cola los escalona.
+        let mut lines = Vec::new();
+        for _ in 0..6 {
+            lines.push(
+                commentary
+                    .on_event(StadiumEvent::Corner, 10.0, Scoreline::DRAW)
+                    .expect("el relato está prendido"),
+            );
+        }
+        let last = lines.last().expect("hubo líneas");
+        assert!(last.at > 11.0, "la cola los escalonó: {}", last.at);
+        assert_eq!(last.origin, 10.0);
+        // Aunque al último recién le toque el turno a los ~11,5, a los 16 ya
+        // venció: la jugada fue a los 10.
+        assert!(commentary.next_due(16.0).is_none());
+        assert_eq!(commentary.expired(), 6);
     }
 
     #[test]
@@ -486,6 +673,7 @@ mod tests {
     fn clock_label_formats_minutes_and_seconds() {
         let line = CommentaryLine {
             at: 125.0,
+            origin: 125.0,
             event: Some(StadiumEvent::Corner),
             scoreline: Scoreline::DRAW,
             text: "Córner".to_string(),
@@ -515,6 +703,7 @@ mod tests {
         let mut commentary = Commentary::new();
         let line = |at: f32| CommentaryLine {
             at,
+            origin: at,
             event: None,
             scoreline: Scoreline::DRAW,
             text: format!("contexto {at}"),

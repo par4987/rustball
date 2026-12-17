@@ -359,6 +359,29 @@ impl Camera {
     }
 }
 
+/// Zoom dinámico leve de la cámara de transmisión en el último tercio.
+///
+/// Cuando la jugada se mete en el tercio de ataque el plano se cierra apenas
+/// (hasta un 8%): la acción gana presencia sin marear ni perder el contexto
+/// del resto de la cancha. `attack_direction` es el sentido de ataque del
+/// equipo que se sigue: `1` hacia la derecha (`x` creciente) y `-1` al revés.
+/// Fuera del último tercio devuelve exactamente `1.0` (sin zoom).
+pub fn final_third_zoom(focus: Vec2, attack_direction: i8) -> f32 {
+    if !focus.is_finite() {
+        return 1.0;
+    }
+    let attack_x = if attack_direction < 0 {
+        PITCH_LENGTH - focus.x.clamp(0.0, PITCH_LENGTH)
+    } else {
+        focus.x.clamp(0.0, PITCH_LENGTH)
+    };
+    let third_start = PITCH_LENGTH * 2.0 / 3.0;
+    let span = (PITCH_LENGTH - third_start).max(1e-3);
+    let t = ((attack_x - third_start) / span).clamp(0.0, 1.0);
+    // Curva cuadrática: casi nada al entrar y el máximo junto a la línea de fondo.
+    1.0 + 0.08 * t * t
+}
+
 /// Jugada a pelota parada que se quiere presentar con una cámara dedicada.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SetPieceKind {
@@ -877,10 +900,81 @@ fn draw_pitch_wear(fb: &mut Framebuffer, camera: &Camera) {
 /// La humedad oscurece el césped y agrega reflejos, charcos deterministas y
 /// destellos; con humedad 0 el resultado es el césped seco de siempre.
 pub fn draw_pitch_field_styled(fb: &mut Framebuffer, camera: &Camera, surface: &SurfaceStyle) {
-    let vp = viewport(fb);
+    draw_pitch_field_styled_with(fb, camera, surface, &MowingStyle::default());
+}
 
-    // Franjas de corte: 20 bandas de 5.25 m a lo largo de la cancha.
-    let stripes = 20;
+/// Estilo del patrón de corte del césped.
+///
+/// Las franjas alternadas no son sólo dos colores: cada una tiene su **albedo**
+/// (cuánto aclara u oscurece el pasto) y su **rugosidad** (cuánto refleja la
+/// luz). Las franjas cortadas en un sentido quedan más lisas y brillan apenas;
+/// las del otro, más ásperas y mate. Es lo que hace legible el damero de un
+/// estadio sin agregar texturas.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MowingStyle {
+    /// Cantidad de franjas a lo largo de la cancha.
+    pub stripes: u32,
+    /// Contraste de albedo entre franjas (0..1).
+    pub albedo: f32,
+    /// Contraste de rugosidad entre franjas (0..1).
+    pub roughness: f32,
+    /// Semilla de la variación fina determinista.
+    pub seed: u32,
+}
+
+impl Default for MowingStyle {
+    fn default() -> Self {
+        Self {
+            stripes: 20,
+            albedo: 0.10,
+            roughness: 0.45,
+            seed: 0x5EED_2017,
+        }
+    }
+}
+
+/// Albedo y rugosidad de una franja de corte.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct StripeShading {
+    /// Ajuste de albedo en `-1..1`: positivo aclara, negativo oscurece.
+    pub albedo: f32,
+    /// Rugosidad en `0..1`: 0 = lisa y brillante, 1 = áspera y mate.
+    pub roughness: f32,
+}
+
+impl MowingStyle {
+    /// Cantidad efectiva de franjas (acotada y nunca cero).
+    pub fn stripe_count(&self) -> u32 {
+        self.stripes.clamp(2, 48)
+    }
+
+    /// Albedo y rugosidad de la franja `stripe` (se repite cada `stripe_count`).
+    pub fn shading(&self, stripe: u32) -> StripeShading {
+        let count = self.stripe_count();
+        let index = stripe % count;
+        let alternating = if index % 2 == 0 { 1.0f32 } else { -1.0 };
+        // Variación fina estable: la misma franja siempre da el mismo valor.
+        let noise = (mix32(self.seed ^ mix32(index)) >> 8 & 0xFF) as f32 / 255.0 - 0.5;
+        let albedo = (alternating * 0.75 + noise * 0.5) * self.albedo.clamp(0.0, 1.0);
+        let contrast = self.roughness.clamp(0.0, 1.0);
+        let roughness = (0.5 + (-alternating * 0.5 + noise * 0.12) * contrast).clamp(0.0, 1.0);
+        StripeShading { albedo, roughness }
+    }
+}
+
+/// Pinta las franjas base del césped. Devuelve cuántas franjas dibujó.
+///
+/// Los dos colores históricos se mantienen exactos (el primer plano no cambió
+/// de tono): el estilo sólo decide cuántas franjas hay.
+pub fn draw_mowing_stripes(
+    fb: &mut Framebuffer,
+    camera: &Camera,
+    surface: &SurfaceStyle,
+    style: &MowingStyle,
+) -> u32 {
+    let vp = viewport(fb);
+    let stripes = style.stripe_count();
+    let mut drawn = 0;
     for i in 0..stripes {
         let x0 = i as f32 * PITCH_LENGTH / stripes as f32;
         let x1 = (i + 1) as f32 * PITCH_LENGTH / stripes as f32;
@@ -896,15 +990,86 @@ pub fn draw_pitch_field_styled(fb: &mut Framebuffer, camera: &Camera, surface: &
             } else {
                 Color::rgb(38, 118, 52)
             };
-            fb.fill_polygon(&poly, surface.grass_color(base));
+            // Albedo de la franja aplicado al color de relleno: modular acá es
+            // gratis (se pinta una sola vez), no una pasada extra por píxel.
+            let shading = style.shading(i);
+            let mut color = surface.grass_color(base);
+            if shading.albedo.abs() > 0.004 {
+                let tint = if shading.albedo > 0.0 {
+                    Color::rgb(196, 226, 150)
+                } else {
+                    Color::rgb(8, 40, 20)
+                };
+                color = color.lerp(tint, shading.albedo.abs() * 0.35);
+            }
+            fb.fill_polygon(&poly, color);
+            drawn += 1;
         }
     }
+    drawn
+}
+
+/// Marca la rugosidad de cada franja de corte con un brillo tenue en el borde.
+///
+/// El albedo ya se aplicó en el relleno de [`draw_mowing_stripes`]; acá sólo se
+/// dibuja el filo donde una franja lisa (rugosidad baja) corta contra una áspera:
+/// una línea por límite, no un polígono entero. El costo es
+/// `O(franjas × alto de pantalla)`, despreciable frente a repintar la cancha.
+pub fn draw_mowing_modulation(
+    fb: &mut Framebuffer,
+    camera: &Camera,
+    style: &MowingStyle,
+) -> u32 {
+    let vp = viewport(fb);
+    let stripes = style.stripe_count();
+    let mut drawn = 0;
+    for i in 0..stripes {
+        let x = i as f32 * PITCH_LENGTH / stripes as f32;
+        let previous = style.shading((i + stripes - 1) % stripes);
+        let current = style.shading(i);
+        // El borde entre una franja lisa y una áspera refleja la luz del estadio.
+        let sheen = ((previous.roughness - current.roughness).abs() * 0.08).clamp(0.0, 0.08);
+        if sheen <= 0.002 {
+            continue;
+        }
+        let Some(((x0, y0), (x1, y1))) = camera.project_segment(
+            Vec2::new(x, 0.0),
+            Vec2::new(x, PITCH_WIDTH),
+            vp,
+        ) else {
+            continue;
+        };
+        fb.blend_line(
+            x0.round() as i32,
+            y0.round() as i32,
+            x1.round() as i32,
+            y1.round() as i32,
+            Color::rgb(206, 232, 214),
+            sheen,
+        );
+        drawn += 1;
+    }
+    drawn
+}
+
+/// Igual que [`draw_pitch_field_styled`] pero con el patrón de corte elegido.
+pub fn draw_pitch_field_styled_with(
+    fb: &mut Framebuffer,
+    camera: &Camera,
+    surface: &SurfaceStyle,
+    mowing: &MowingStyle,
+) {
+    let vp = viewport(fb);
+
+    // Franjas de corte con su albedo base.
+    draw_mowing_stripes(fb, camera, surface, mowing);
 
     // Profundidad, textura y brillo de superficie mojada, debajo de las marcas
     // para que las líneas blancas sigan nítidas.
     draw_pitch_depth_gradient(fb, camera);
     fx::draw_aerial_haze(fb, camera, 0.16);
     draw_grass_texture(fb, camera);
+    draw_mowing_modulation(fb, camera, mowing);
     draw_pitch_wear(fb, camera);
     fx::draw_wet_sheen(fb, camera, surface);
 
@@ -1377,16 +1542,69 @@ pub fn draw_technical_area(fb: &mut Framebuffer, camera: &Camera) {
     draw_dugout(fb, camera, 61.0, 70.0, y_front, y_back);
 }
 
-/// Camiseta del árbitro: amarillo intenso, bien visible sobre el césped y
-/// distinto de cualquier kit de equipo habitual.
-const REFEREE_TRIM: Color = Color::rgb(242, 210, 52);
+/// Camiseta clásica del árbitro 2D: amarillo intenso, bien visible sobre el
+/// césped y distinto de cualquier kit de equipo habitual.
+///
+/// Es sólo el color de presentación (menús y previas sin partido): cuando hay
+/// motor, el color sale de [`RefereeLook::shirt`], que la app llena con el que
+/// el motor resolvió contra los cuatro kits en cancha.
+pub const REFEREE_CLASSIC_SHIRT: Color = Color::rgb(242, 210, 52);
+
+/// Aspecto del árbitro 2D que se dibuja sobre la cancha: dónde está, hacia
+/// dónde mira y de qué color es su camiseta.
+///
+/// La camiseta es la misma que viste la malla 3D del árbitro: el motor del
+/// partido elige el quinto color más separado (ΔE00) de los cuatro kits en
+/// cancha y la app lo pasa a ambas figuras. Sin partido queda la clásica.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RefereeLook {
+    /// Posición en la cancha (metros).
+    pub position: Vec2,
+    /// Dirección hacia la que mira.
+    pub facing: Vec2,
+    /// Color de la camiseta.
+    pub shirt: Color,
+}
+
+impl RefereeLook {
+    /// Árbitro de presentación: en su posición fija frente a la cancha,
+    /// mirando al campo y con la camiseta clásica.
+    pub fn presentation() -> Self {
+        Self {
+            position: Vec2::new(PITCH_LENGTH * 0.5 - 5.0, PITCH_WIDTH * 0.5 + 6.0),
+            facing: Vec2::new(1.0, 0.0),
+            shirt: REFEREE_CLASSIC_SHIRT,
+        }
+    }
+
+    /// Árbitro en una posición y orientación dadas, con la camiseta indicada.
+    pub fn new(position: Vec2, facing: Vec2, shirt: Color) -> Self {
+        Self {
+            position,
+            facing,
+            shirt,
+        }
+    }
+
+}
 
 /// Dibuja al árbitro como una persona más de la cancha: misma figura humanoide
-/// que los jugadores, con camiseta amarilla contrastante, short y medias negros
-/// y sin dorsal. Se ubica en su posición real y mira hacia la jugada.
+/// que los jugadores, con camiseta contrastante, short y medias negros y sin
+/// dorsal. Se ubica en su posición real y mira hacia la jugada, con la camiseta
+/// clásica de presentación.
 pub fn draw_referee(fb: &mut Framebuffer, camera: &Camera, position: Vec2, facing: Vec2) {
+    draw_referee_look(
+        fb,
+        camera,
+        RefereeLook::new(position, facing, REFEREE_CLASSIC_SHIRT),
+    );
+}
+
+/// Igual que [`draw_referee`] pero con la camiseta y la orientación que decida
+/// el llamador: es la vía para que el árbitro 2D vista el color del motor.
+pub fn draw_referee_look(fb: &mut Framebuffer, camera: &Camera, look: RefereeLook) {
     let vp = viewport(fb);
-    let Some(p) = camera.project(position, vp) else {
+    let Some(p) = camera.project(look.position, vp) else {
         return;
     };
     if !p.x.is_finite() || !p.y.is_finite() {
@@ -1395,17 +1613,17 @@ pub fn draw_referee(fb: &mut Framebuffer, camera: &Camera, position: Vec2, facin
     let cx = p.x.round() as i32;
     let cy = p.y.round() as i32;
     let radius = sprite::sprite_radius(p.scale, 0.72, 3.0, 96.0);
-    let referee = PlayerSprite::new(position, 0, REFEREE_TRIM)
-        .with_facing(facing.normalized_or(Vec2::new(0.0, 1.0)))
+    let referee = PlayerSprite::new(look.position, 0, look.shirt)
+        .with_facing(look.facing.normalized_or(Vec2::new(0.0, 1.0)))
         .with_skin(DEFAULT_SKIN_TONE);
     sprite::draw_referee(fb, cx, cy, radius, &referee);
-    // Brazalete amarillo en el brazo: refuerza la lectura de árbitro a lo
-    // lejos, cuando la figura mide pocos píxeles.
+    // Brazalete del color de la camiseta en el brazo: refuerza la lectura de
+    // árbitro a lo lejos, cuando la figura mide pocos píxeles.
     fb.fill_circle(
         cx + radius / 2,
         cy - radius / 2,
         (radius / 4).max(1),
-        REFEREE_TRIM,
+        look.shirt,
     );
 }
 
@@ -1423,19 +1641,15 @@ pub fn draw_pitch_details_without_referee(fb: &mut Framebuffer, camera: &Camera)
 }
 
 /// Igual que [`draw_pitch_details`], pero permite ubicar al árbitro según el
-/// partido (`Some((posición, orientación))`). Con `None` queda en su posición
-/// fija de presentación.
+/// partido (`Some(look)`). Con `None` queda en su posición fija de presentación
+/// con la camiseta clásica.
 pub fn draw_pitch_details_with(
     fb: &mut Framebuffer,
     camera: &Camera,
-    referee: Option<(Vec2, Vec2)>,
+    referee: Option<RefereeLook>,
 ) {
     draw_pitch_details_without_referee(fb, camera);
-    let (position, facing) = referee.unwrap_or((
-        Vec2::new(PITCH_LENGTH * 0.5 - 5.0, PITCH_WIDTH * 0.5 + 6.0),
-        Vec2::new(1.0, 0.0),
-    ));
-    draw_referee(fb, camera, position, facing);
+    draw_referee_look(fb, camera, referee.unwrap_or_else(RefereeLook::presentation));
 }
 
 /// Tono de piel por defecto de los jugadores.
@@ -1626,7 +1840,7 @@ pub fn draw_ball(fb: &mut Framebuffer, camera: &Camera, ball: &BallSprite) {
     let cy = p.y.round() as i32;
     let radius = (0.3 * p.scale).clamp(2.0, 10.0) as i32;
     let lift = (ball.height * p.scale).clamp(0.0, 120.0) as i32;
-    sprite::draw_ball(fb, cx, cy - lift, cy, radius, ball.rotation);
+    sprite::draw_ball(fb, cx, cy - lift, cy, radius, ball.rotation, ball.height);
 }
 
 /// Estado del marcador que consume el HUD.
@@ -1721,7 +1935,7 @@ pub fn half_progress(seconds: u32, half: u8) -> f32 {
     (elapsed / span).clamp(0.0, 1.0)
 }
 
-fn radar_geometry(rect: (i32, i32, i32, i32)) -> (i32, i32, i32, i32) {
+pub(crate) fn radar_geometry(rect: (i32, i32, i32, i32)) -> (i32, i32, i32, i32) {
     let (x, y, w, h) = rect;
     let margin = ((w.min(h) as f32) * 0.05).round().max(1.0) as i32;
     let inner_w = (w - 2 * margin).max(1);
@@ -1919,12 +2133,40 @@ pub fn draw_hud(
     crate::hud::MatchHud::new(hud, players, ball).draw(fb);
 }
 
+/// Igual que [`draw_hud`] pero con el radar moderno: triángulos para el local,
+/// círculos para el visitante y balón amarillo con estela.
+///
+/// `home_count` es cuántos de `players` (los primeros) son del equipo local;
+/// `trail` son las posiciones previas del balón, de la más vieja a la más nueva.
+pub fn draw_hud_modern(
+    fb: &mut Framebuffer,
+    hud: &HudState,
+    players: &[PlayerSprite],
+    ball: Option<Vec2>,
+    trail: &[Vec2],
+    home_count: usize,
+) {
+    crate::hud::MatchHud::new(hud, players, ball)
+        .with_modern_radar(trail, home_count)
+        .draw(fb);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     fn vp() -> (u32, u32) {
         (1280, 720)
+    }
+
+    /// ¿Hay algún píxel de césped? La franja base se modula con albedo y
+    /// rugosidad, así que el color exacto ya no es un contrato: lo que importa
+    /// es que domine el verde.
+    fn has_grass_green(fb: &Framebuffer) -> bool {
+        fb.pixels().iter().any(|pixel| {
+            let color = Color(*pixel);
+            color.g() > color.r() && color.g() > color.b() && color.g() > 80
+        })
     }
 
     #[test]
@@ -1974,6 +2216,28 @@ mod tests {
         );
         assert!(camera.project(Vec2::new(0.0, 10.0), vp()).is_none());
         assert!(camera.project(Vec2::new(0.0, -10.0), vp()).is_some());
+    }
+
+    #[test]
+    fn final_third_zoom_only_closes_in_the_attacking_third() {
+        // Fuera del último tercio no hay zoom: exactamente 1.0.
+        assert_eq!(final_third_zoom(Vec2::new(10.0, 34.0), 1), 1.0);
+        assert_eq!(final_third_zoom(Vec2::new(52.5, 34.0), 1), 1.0);
+        assert_eq!(final_third_zoom(Vec2::new(95.0, 34.0), -1), 1.0);
+
+        // Dentro crece con la cercanía al arco, con tope leve.
+        let edge = final_third_zoom(Vec2::new(70.0, 34.0), 1);
+        let deep = final_third_zoom(Vec2::new(100.0, 34.0), 1);
+        assert!(edge >= 1.0 && edge < 1.01, "entrada suave: {edge}");
+        assert!(deep > edge && deep <= 1.08 + 1e-5, "tope del zoom: {deep}");
+
+        // Simétrico según el sentido de ataque.
+        let mirrored = final_third_zoom(Vec2::new(PITCH_LENGTH - 100.0, 34.0), -1);
+        assert!((mirrored - deep).abs() < 1e-5, "{mirrored} vs {deep}");
+
+        // Datos raros: sin zoom ni pánico.
+        assert_eq!(final_third_zoom(Vec2::new(f32::NAN, 0.0), 1), 1.0);
+        assert_eq!(final_third_zoom(Vec2::new(1.0e9, 0.0), 1), 1.08);
     }
 
     #[test]
@@ -2050,7 +2314,70 @@ mod tests {
         );
         let mut fb = Framebuffer::new(320, 180);
         draw_pitch_field(&mut fb, &camera);
-        assert!(fb.pixels().contains(&Color::rgb(46, 132, 60).0));
+        assert!(has_grass_green(&fb), "no se pintó césped");
+    }
+
+    #[test]
+    fn mowing_pattern_alternates_albedo_and_roughness() {
+        let style = MowingStyle::default();
+        let even = style.shading(0);
+        let odd = style.shading(1);
+        // La franja par es la clara y más lisa; la impar, oscura y áspera.
+        assert!(even.albedo > 0.0 && odd.albedo < 0.0);
+        assert!(even.roughness < odd.roughness);
+        // Determinista y periódico (el patrón se repite cada `stripe_count`).
+        assert_eq!(style.shading(0), style.shading(style.stripe_count()));
+        assert_eq!(style.shading(3), MowingStyle::default().shading(3));
+        // Acotado en todo el rango.
+        for i in 0..64 {
+            let shading = style.shading(i);
+            assert!(shading.albedo.abs() <= style.albedo + 1e-5);
+            assert!((0.0..=1.0).contains(&shading.roughness));
+        }
+        // Sin contraste configurado no hay diferencia entre franjas.
+        let flat = MowingStyle {
+            albedo: 0.0,
+            roughness: 0.0,
+            ..Default::default()
+        };
+        assert_eq!(flat.shading(0), flat.shading(1));
+        // Y el estilo se acota solo.
+        let absurd = MowingStyle {
+            stripes: 0,
+            ..Default::default()
+        };
+        assert!(absurd.stripe_count() >= 2);
+    }
+
+    #[test]
+    fn mowing_modulation_paints_deterministically() {
+        let camera = Camera::broadcast(Vec2::new(PITCH_LENGTH * 0.5, PITCH_WIDTH * 0.5));
+        let surface = SurfaceStyle::default();
+        let style = MowingStyle::default();
+        let render = || {
+            let mut fb = Framebuffer::new(640, 360);
+            draw_pitch_field_styled_with(&mut fb, &camera, &surface, &style);
+            fb.pixels().to_vec()
+        };
+        let textured = render();
+        let mut flat = Framebuffer::new(640, 360);
+        draw_pitch_field_styled_with(
+            &mut flat,
+            &camera,
+            &surface,
+            &MowingStyle {
+                albedo: 0.0,
+                roughness: 0.0,
+                ..Default::default()
+            },
+        );
+        assert_ne!(textured, flat.pixels(), "la modulación no cambió nada");
+        assert_eq!(textured, render(), "debe ser determinista");
+
+        let mut fb = Framebuffer::new(320, 180);
+        assert!(draw_mowing_modulation(&mut fb, &camera, &style) > 0);
+        let mut tiny = Framebuffer::new(1, 1);
+        draw_mowing_modulation(&mut tiny, &camera, &style);
     }
 
     #[test]
@@ -2071,6 +2398,40 @@ mod tests {
             radar_point(Vec2::new(-50.0, -50.0), rect),
             radar_point(Vec2::ZERO, rect)
         );
+    }
+
+    /// Costo del césped moderno, a demanda: `cargo test -p rb-render --offline
+    /// mowing_cost_report -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn mowing_cost_report() {
+        let camera = Camera::broadcast(Vec2::new(PITCH_LENGTH * 0.5, PITCH_WIDTH * 0.5));
+        let mut fb = Framebuffer::new(1280, 720);
+        let style = MowingStyle::default();
+        let surface = SurfaceStyle::default();
+        let frames = 120;
+        fn measure(frames: u32, mut run: impl FnMut()) -> f64 {
+            for _ in 0..5 {
+                run();
+            }
+            let start = std::time::Instant::now();
+            for _ in 0..frames {
+                run();
+            }
+            start.elapsed().as_secs_f64() * 1e6 / f64::from(frames)
+        }
+        let stripes = measure(frames, || {
+            draw_mowing_stripes(&mut fb, &camera, &surface, &style);
+        });
+        let edges = measure(frames, || {
+            draw_mowing_modulation(&mut fb, &camera, &style);
+        });
+        let field = measure(frames, || {
+            draw_pitch_field_styled_with(&mut fb, &camera, &surface, &style);
+        });
+        println!("césped 1280x720 · franjas con albedo: {stripes:.2} µs");
+        println!("césped 1280x720 · filos de rugosidad: {edges:.2} µs");
+        println!("césped 1280x720 · campo completo:     {field:.2} µs");
     }
 
     #[test]
@@ -2103,8 +2464,7 @@ mod tests {
         let line_color = Color::rgb(228, 240, 228);
         let lines = fb.pixels().iter().filter(|p| **p == line_color.0).count();
         assert!(lines > 100, "píxeles de línea: {lines}");
-        let grass = Color::rgb(46, 132, 60);
-        assert!(fb.pixels().contains(&grass.0));
+        assert!(has_grass_green(&fb), "no se pintó césped");
     }
 
     #[test]
@@ -2348,7 +2708,7 @@ mod tests {
         draw_pitch_details(&mut fb, &camera);
         assert!(fb.pixels().contains(&CORNER_FLAG_POLE_COLOR.0));
         assert!(fb.pixels().contains(&DUGOUT_BENCH.0));
-        assert!(fb.pixels().contains(&REFEREE_TRIM.0));
+        assert!(fb.pixels().contains(&REFEREE_CLASSIC_SHIRT.0));
     }
 
     #[test]
@@ -2367,7 +2727,10 @@ mod tests {
         assert_ne!(forward, render(Vec2::new(0.0, 1.0)));
         // Camiseta de árbitro y prendas oscuras: una figura vestida, no un
         // círculo negro.
-        assert!(forward.contains(&REFEREE_TRIM.0), "falta la camiseta");
+        assert!(
+            forward.contains(&REFEREE_CLASSIC_SHIRT.0),
+            "falta la camiseta"
+        );
         let dark = forward
             .iter()
             .filter(|pixel| {
@@ -2385,14 +2748,39 @@ mod tests {
         draw_pitch_details(&mut full, &camera);
         let mut without = Framebuffer::new(640, 360);
         draw_pitch_details_without_referee(&mut without, &camera);
-        assert!(full.pixels().contains(&REFEREE_TRIM.0));
+        assert!(full.pixels().contains(&REFEREE_CLASSIC_SHIRT.0));
         assert!(
-            !without.pixels().contains(&REFEREE_TRIM.0),
+            !without.pixels().contains(&REFEREE_CLASSIC_SHIRT.0),
             "el árbitro 2D debe quedar fuera cuando lo dibuja el partido en 3D"
         );
         // Banderines y banco siguen presentes.
         assert!(without.pixels().contains(&CORNER_FLAG_POLE_COLOR.0));
         assert!(without.pixels().contains(&DUGOUT_BENCH.0));
+    }
+
+    #[test]
+    fn the_referee_2d_wears_the_shirt_it_is_given() {
+        // La figura 2D de respaldo no tiene paleta propia: viste el color que
+        // le pasa el llamador (en el partido, el que resolvió el motor).
+        let camera = Camera::broadcast(Vec2::new(PITCH_LENGTH * 0.5, PITCH_WIDTH * 0.5));
+        let position = Vec2::new(PITCH_LENGTH * 0.5, PITCH_WIDTH * 0.5 - 5.0);
+        let facing = Vec2::new(1.0, 0.0);
+        for shirt in [
+            Color::rgb(18, 18, 22),    // negro
+            Color::rgb(240, 240, 244), // blanco
+            Color::rgb(40, 208, 220),  // cian
+            Color::rgb(232, 64, 160),  // magenta
+        ] {
+            let mut fb = Framebuffer::new(640, 360);
+            draw_referee_look(&mut fb, &camera, RefereeLook::new(position, facing, shirt));
+            assert!(
+                fb.pixels().contains(&shirt.0),
+                "la camiseta {} no aparece en la figura 2D",
+                shirt.to_hex()
+            );
+        }
+        // Y el árbitro de presentación conserva la clásica.
+        assert_eq!(RefereeLook::presentation().shirt, REFEREE_CLASSIC_SHIRT);
     }
 
     #[test]

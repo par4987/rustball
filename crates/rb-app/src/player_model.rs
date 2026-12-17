@@ -1397,46 +1397,8 @@ pub fn player_mesh_with_kit(
 // Árbitro: mismo cuerpo de jugador con indumentaria de árbitro
 // ---------------------------------------------------------------------------
 
-/// Paleta de camisetas de árbitro, en orden de preferencia (el amarillo
-/// clásico primero). Se elige la que más contrasta con los kits en cancha.
-/// No hay verde: el árbitro se perdería contra el césped.
-pub const REFEREE_SHIRTS: [Color; 4] = [
-    Color::rgb(242, 208, 48),
-    Color::rgb(40, 208, 220),
-    Color::rgb(232, 64, 160),
-    Color::rgb(250, 130, 40),
-];
-
 /// Tono de piel del árbitro (fijo: es el mismo en cada partido y captura).
 pub const REFEREE_SKIN: Color = Color::rgb(206, 154, 114);
-
-/// Distancia entre dos colores en RGB: alcanza para elegir el kit de árbitro
-/// que no se confunde con el de ningún equipo.
-fn color_distance(a: Color, b: Color) -> f32 {
-    let dr = a.r() as f32 - b.r() as f32;
-    let dg = a.g() as f32 - b.g() as f32;
-    let db = a.b() as f32 - b.b() as f32;
-    (dr * dr + dg * dg + db * db).sqrt()
-}
-
-/// Camiseta de árbitro que más se diferencia de todos los kits en cancha
-/// (local, visitante y arqueros). Determinista: ante un empate gana la primera
-/// de [`REFEREE_SHIRTS`].
-pub fn referee_shirt_color(kits: &[Color]) -> Color {
-    let mut best = REFEREE_SHIRTS[0];
-    let mut best_distance = f32::NEG_INFINITY;
-    for shirt in REFEREE_SHIRTS {
-        let mut distance = f32::INFINITY;
-        for kit in kits {
-            distance = distance.min(color_distance(shirt, *kit));
-        }
-        if distance > best_distance {
-            best = shirt;
-            best_distance = distance;
-        }
-    }
-    best
-}
 
 /// Contextura del árbitro: promedio, manga corta y botín negro.
 pub fn referee_build() -> PlayerBuild {
@@ -2220,6 +2182,11 @@ mod tests {
     const SKIN: Color = Color::rgb(214, 164, 124);
     const DETAILS: [PlayerDetail; 2] = [PlayerDetail::Low, PlayerDetail::High];
 
+    /// Amarillo clásico de árbitro: el color de presentación del motor.
+    fn classic_referee_shirt() -> Color {
+        crate::match_wire::render_color(rb_sim::kits::CLASSIC_REFEREE_YELLOW)
+    }
+
     const POSES: [SimPose; 10] = [
         SimPose::Idle,
         SimPose::Jog,
@@ -2777,7 +2744,7 @@ mod tests {
             },
         );
         for detail in DETAILS {
-            let shirt = REFEREE_SHIRTS[0];
+            let shirt = classic_referee_shirt();
             let mesh = referee_mesh(&rig, shirt, detail);
             assert!(!mesh.is_empty(), "{detail:?} sin malla de árbitro");
             assert!(mesh.is_valid(), "{detail:?} malla de árbitro inválida");
@@ -2810,7 +2777,7 @@ mod tests {
                 ..GaitInput::default()
             },
         );
-        let shirt = REFEREE_SHIRTS[0];
+        let shirt = classic_referee_shirt();
         let referee = referee_mesh(&rig, shirt, PlayerDetail::High);
         let numbered = player_mesh_with_kit(
             &rig,
@@ -2824,31 +2791,6 @@ mod tests {
             "el jugador con dorsal debe sumar geometría: {} vs {}",
             numbered.triangle_count(),
             referee.triangle_count()
-        );
-    }
-
-    #[test]
-    fn referee_shirt_avoids_every_team_kit() {
-        let kits = [
-            Color::rgb(200, 48, 48),
-            Color::rgb(48, 96, 200),
-            Color::rgb(0, 170, 0),
-            Color::rgb(255, 136, 0),
-        ];
-        let shirt = referee_shirt_color(&kits);
-        for kit in kits {
-            assert!(
-                color_distance(shirt, kit) > 80.0,
-                "el árbitro se confunde con el kit {kit:?}: {shirt:?}"
-            );
-        }
-        // Determinista y sin kits en cancha cae al amarillo clásico.
-        assert_eq!(shirt, referee_shirt_color(&kits));
-        assert_eq!(referee_shirt_color(&[]), REFEREE_SHIRTS[0]);
-        // Un equipo con el amarillo clásico empuja al árbitro a otro color.
-        assert_ne!(
-            referee_shirt_color(&[REFEREE_SHIRTS[0], REFEREE_SHIRTS[0]]),
-            REFEREE_SHIRTS[0]
         );
     }
 

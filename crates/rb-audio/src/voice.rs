@@ -66,6 +66,14 @@
 //! la frase: cambiar el prefijo no invalida la frase ya sintetizada, y al
 //! reproducir se concatenan prefijo + pausa breve + frase.
 //!
+//! # Velocidad y vencimiento
+//!
+//! La voz se acelera al armar el clip ([`VoiceEngine::set_speed`], 1,5x por
+//! defecto): el PCM se remuestrea, así que vale para cualquier backend y la
+//! caché de frases no se invalida. Cada pedido lleva su vencimiento en el reloj
+//! de partido ([`VoiceEngine::set_clock`]): si la jugada ya pasó, se descarta en
+//! vez de relatarse tarde, y lo mismo vale para los clips ya sintetizados.
+//!
 //! # Síntesis asíncrona
 //!
 //! Sintetizar una frase nueva cuesta segundos (carga del modelo Piper
@@ -100,6 +108,7 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use crate::commentary::CommentaryLine;
+use crate::settings::{DEFAULT_COMMENTARY_SPEED, MAX_COMMENTARY_SPEED, MIN_COMMENTARY_SPEED};
 use crate::stadium::StadiumEvent;
 use crate::wav::{decode_wav, pcm16le_to_f32, resample_linear};
 
@@ -124,8 +133,31 @@ pub const VOICE_MAX_FAILURES: u32 = 2;
 /// Silencio entre el prefijo y la frase, en segundos.
 pub const VOICE_SEGMENT_GAP_SECONDS: f32 = 0.03;
 
+/// Margen extra sobre el vencimiento de la línea antes de descartar su voz.
+///
+/// La línea vence para el HUD en `at + vida útil`; la voz necesita un poco más
+/// porque sintetizar una frase nueva tarda y no se puede interrumpir a la mitad.
+pub const VOICE_EXPIRY_GRACE: f32 = 1.5;
+
 /// Prioridad de un pedido de voz sin urgencia (texto suelto).
 pub const VOICE_PRIORITY_NORMAL: u8 = 50;
+
+/// Prioridad de los pedidos de pre-calentamiento de la caché.
+///
+/// Van por debajo de cualquier relato: durante la previa se sintetizan las
+/// frases que se van a repetir, pero una línea del partido siempre les gana.
+pub const VOICE_PRIORITY_PREWARM: u8 = 10;
+
+/// Frases de pre-calentamiento que pueden esperar turno a la vez.
+///
+/// Es la capacidad de la caché: no tiene sentido precalentar más de lo que la
+/// caché puede recordar.
+pub const VOICE_PREWARM_CAPACITY: usize = VOICE_CACHE_CAPACITY;
+
+/// Conectores cortos de alta frecuencia que conviene tener sintetizados antes
+/// del partido: son los que más se repiten en el relato.
+pub const FREQUENT_CALLS: [&str; 6] =
+    ["¡Le pegó!", "Tiro de esquina", "Offside", "¡Gol!", "Falta", "Buen pase"];
 
 /// Frecuencia de muestreo por defecto de un modelo Piper sin config.
 pub const PIPER_DEFAULT_SAMPLE_RATE: u32 = 22_050;
@@ -435,7 +467,7 @@ impl VoiceCache {
 }
 
 /// Pedido de voz: qué decir y con qué prioridad.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct VoiceRequest {
     /// Frase principal (cuerpo del relato).
     pub text: String,
@@ -443,6 +475,8 @@ pub struct VoiceRequest {
     pub prefix: Option<String>,
     /// Prioridad: más alta suena antes.
     pub priority: u8,
+    /// Vencimiento en el reloj de partido (`None` = no vence).
+    pub expires_at: Option<f32>,
 }
 
 impl VoiceRequest {
@@ -452,6 +486,7 @@ impl VoiceRequest {
             text: text.into(),
             prefix: None,
             priority,
+            expires_at: None,
         }
     }
 
@@ -463,7 +498,21 @@ impl VoiceRequest {
                 .map(str::to_string)
                 .filter(|prefix| !prefix.trim().is_empty()),
             priority: line_priority(line),
+            // La voz vence un poco después que el texto: si la jugada ya pasó,
+            // no se gasta tiempo en sintetizarla ni en decirla.
+            expires_at: Some(line.expires_at() + VOICE_EXPIRY_GRACE),
         }
+    }
+
+    /// Marca cuándo vence el pedido, en el reloj de partido.
+    pub fn with_expiry(mut self, expires_at: f32) -> Self {
+        self.expires_at = Some(expires_at);
+        self
+    }
+
+    /// ¿El pedido ya venció en el reloj `now`?
+    pub fn is_expired(&self, now: f32) -> bool {
+        self.expires_at.is_some_and(|expires_at| now > expires_at)
     }
 
     /// Agrega (o reemplaza) el prefijo dinámico.
@@ -473,12 +522,171 @@ impl VoiceRequest {
         self
     }
 
-    /// Texto completo que se pronuncia.
+/// Texto completo que se pronuncia.
     pub fn spoken_text(&self) -> String {
         match &self.prefix {
             Some(prefix) => format!("{prefix} {}", self.text),
             None => self.text.clone(),
         }
+    }
+}
+
+/// Resumen del pre-calentamiento de la caché de voz.
+///
+/// Es la forma de medir si la previa sirvió: [`PrewarmStats::hits`] cuenta las
+/// frases que ya estaban en caché al pedirlas, [`PrewarmStats::misses`] las que
+/// hubo que sintetizar y [`PrewarmStats::pending`] las que faltan.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PrewarmStats {
+    requested: u64,
+    cached: u64,
+    synthesized: u64,
+    failed: u64,
+}
+
+impl PrewarmStats {
+    /// Frases aceptadas para precalentar.
+    pub fn requested(&self) -> u64 {
+        self.requested
+    }
+
+    /// Frases que ya estaban en caché al pedirlas (aciertos).
+    pub fn cached(&self) -> u64 {
+        self.cached
+    }
+
+    /// Frases sintetizadas y guardadas en caché.
+    pub fn synthesized(&self) -> u64 {
+        self.synthesized
+    }
+
+    /// Frases que el motor no pudo sintetizar.
+    pub fn failed(&self) -> u64 {
+        self.failed
+    }
+
+    /// Aciertos de pre-calentamiento.
+    pub fn hits(&self) -> u64 {
+        self.cached
+    }
+
+    /// Fallos de pre-calentamiento: frases que hubo que sintetizar.
+    pub fn misses(&self) -> u64 {
+        self.requested.saturating_sub(self.cached)
+    }
+
+    /// Frases todavía en trámite.
+    pub fn pending(&self) -> u64 {
+        self.requested
+            .saturating_sub(self.cached + self.synthesized + self.failed)
+    }
+
+    /// ¿Terminó todo lo pedido?
+    pub fn is_idle(&self) -> bool {
+        self.pending() == 0
+    }
+}
+
+/// Lista de frases para precalentar la caché de voz durante la previa.
+///
+/// Junta lo que más se repite en el relato: apellidos de los titulares,
+/// nombres de clubes y conectores cortos. Se arma una vez antes del partido y
+/// se encola con [`VoiceEngine::prewarm`]; las frases se normalizan, se
+/// deduplican y se recortan a [`VOICE_PREWARM_CAPACITY`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct VoicePrewarm {
+    phrases: Vec<String>,
+}
+
+impl VoicePrewarm {
+    /// Plan vacío.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Agrega una frase (normalizada y sin repetir).
+    ///
+    /// Devuelve `false` si estaba repetida, si quedó vacía o si el plan ya
+    /// llegó a [`VOICE_PREWARM_CAPACITY`].
+    pub fn push(&mut self, phrase: impl Into<String>) -> bool {
+        let phrase = normalize_text(&phrase.into());
+        if phrase.is_empty()
+            || self.phrases.len() >= VOICE_PREWARM_CAPACITY
+            || self.phrases.contains(&phrase)
+        {
+            return false;
+        }
+        self.phrases.push(phrase);
+        true
+    }
+
+    /// Agrega varias frases; devuelve cuántas entraron.
+    pub fn extend(&mut self, phrases: impl IntoIterator<Item = impl Into<String>>) -> usize {
+        let mut added = 0;
+        for phrase in phrases {
+            if self.push(phrase) {
+                added += 1;
+            }
+        }
+        added
+    }
+
+    /// Agrega un nombre de club.
+    pub fn with_club(mut self, club: impl Into<String>) -> Self {
+        self.push(club);
+        self
+    }
+
+    /// Agrega los apellidos de una formación (los nombres completos se
+    /// reducen con [`surname`]).
+    pub fn with_squad(mut self, names: impl IntoIterator<Item = impl Into<String>>) -> Self {
+        for name in names {
+            let name = name.into();
+            self.push(surname(&name).to_string());
+        }
+        self
+    }
+
+    /// Agrega los conectores de alta frecuencia ([`FREQUENT_CALLS`]).
+    pub fn with_frequent_calls(mut self) -> Self {
+        self.extend(FREQUENT_CALLS);
+        self
+    }
+
+    /// Plan completo de un partido: clubes, apellidos de los 22 titulares y
+    /// conectores de alta frecuencia.
+    pub fn for_match(
+        home_club: &str,
+        home_lineup: &[&str],
+        away_club: &str,
+        away_lineup: &[&str],
+    ) -> Self {
+        Self::new()
+            .with_club(home_club)
+            .with_club(away_club)
+            .with_squad(home_lineup.iter().copied())
+            .with_squad(away_lineup.iter().copied())
+            .with_frequent_calls()
+    }
+
+    /// Frases del plan.
+    pub fn len(&self) -> usize {
+        self.phrases.len()
+    }
+
+    /// ¿El plan está vacío?
+    pub fn is_empty(&self) -> bool {
+        self.phrases.is_empty()
+    }
+
+    /// Frases del plan, en orden.
+    pub fn phrases(&self) -> &[String] {
+        &self.phrases
+    }
+
+    /// Consume el plan y devuelve sus frases.
+    pub fn into_phrases(self) -> Vec<String> {
+        self.phrases
     }
 }
 
@@ -506,6 +714,7 @@ pub struct VoiceQueue {
     pending: Vec<VoiceRequest>,
     capacity: usize,
     dropped: u64,
+    expired: u64,
 }
 
 impl VoiceQueue {
@@ -515,6 +724,7 @@ impl VoiceQueue {
             pending: Vec::new(),
             capacity: capacity.max(1),
             dropped: 0,
+            expired: 0,
         }
     }
 
@@ -536,6 +746,11 @@ impl VoiceQueue {
     /// Pedidos descartados (duplicados o por falta de lugar).
     pub fn dropped(&self) -> u64 {
         self.dropped
+    }
+
+    /// Pedidos descartados por haber vencido antes de sonar.
+    pub fn expired(&self) -> u64 {
+        self.expired
     }
 
     /// Próximo pedido sin sacarlo.
@@ -596,6 +811,19 @@ impl VoiceQueue {
         }
     }
 
+    /// Descarta los pedidos vencidos en el reloj `now`.
+    ///
+    /// Es la forma de que una jugada vieja no se relate tarde: si la voz no
+    /// llegó a decirlos, se descartan en vez de acumularse delante del próximo
+    /// gol. Devuelve cuántos descartó.
+    pub fn drop_expired(&mut self, now: f32) -> usize {
+        let before = self.pending.len();
+        self.pending.retain(|request| !request.is_expired(now));
+        let dropped = before - self.pending.len();
+        self.expired = self.expired.wrapping_add(dropped as u64);
+        dropped
+    }
+
     /// Vacía la cola.
     pub fn clear(&mut self) {
         self.pending.clear();
@@ -617,6 +845,19 @@ impl VoiceClip {
     /// Codifica el clip como WAV PCM 16-bit mono (para QA y exportación).
     pub fn to_wav(&self, sample_rate: u32) -> Vec<u8> {
         crate::wav::encode_wav(&self.samples, sample_rate)
+    }
+}
+
+/// Clip sintetizado esperando al mezclador, con su vencimiento.
+#[derive(Debug, Clone)]
+struct ReadyClip {
+    clip: VoiceClip,
+    expires_at: Option<f32>,
+}
+
+impl ReadyClip {
+    fn is_expired(&self, now: f32) -> bool {
+        self.expires_at.is_some_and(|expires_at| now > expires_at)
     }
 }
 
@@ -644,7 +885,8 @@ struct SynthResult {
 /// Pedido que el worker está sintetizando (mantiene el orden de entrega).
 struct InFlight {
     id: u64,
-    request: VoiceRequest,
+    /// Pedido a reproducir; `None` = pre-calentamiento (sólo llena la caché).
+    request: Option<VoiceRequest>,
 }
 
 /// Worker de síntesis: un hilo propio con el proveedor TTS adentro.
@@ -749,8 +991,7 @@ fn synth_worker_loop(
             Ok(job) => job,
             Err(_) => break,
         };
-        if shutdown.load(Ordering::Acquire)
-            || job.generation != generation.load(Ordering::Acquire)
+        if shutdown.load(Ordering::Acquire) || job.generation != generation.load(Ordering::Acquire)
         {
             let _ = results.send(SynthResult {
                 id: job.id,
@@ -802,6 +1043,10 @@ pub struct VoiceEngine {
     cache: VoiceCache,
     queue: VoiceQueue,
     sample_rate: u32,
+    /// Velocidad del relato (1.0 = normal): acorta el PCM al armar el clip.
+    speed: f32,
+    /// Reloj de partido, para descartar lo que ya venció.
+    clock: f32,
     /// Prefijo dinámico aplicado a las líneas que se encolan solas.
     prefix: Option<String>,
     /// Aviso legible sobre el motor elegido (detección o degradación).
@@ -812,7 +1057,7 @@ pub struct VoiceEngine {
     /// Worker de síntesis en segundo plano (`None` = síntesis en este hilo).
     worker: Option<VoiceWorker>,
     /// Clips ya sintetizados esperando al mezclador.
-    ready: VecDeque<VoiceClip>,
+    ready: VecDeque<ReadyClip>,
     /// Pedido en vuelo del worker (mantiene el orden de entrega).
     in_flight: Option<InFlight>,
     /// Identidad del próximo pedido al worker.
@@ -823,6 +1068,10 @@ pub struct VoiceEngine {
     dropped: u64,
     /// Resultados descartados (cancelados o de un partido anterior).
     discarded: u64,
+    /// Frases esperando turno para precalentar la caché.
+    prewarm: VecDeque<String>,
+    /// Contadores del pre-calentamiento.
+    prewarm_stats: PrewarmStats,
 }
 
 impl VoiceEngine {
@@ -892,6 +1141,8 @@ impl VoiceEngine {
             cache: VoiceCache::new(VOICE_CACHE_CAPACITY),
             queue: VoiceQueue::new(VOICE_QUEUE_CAPACITY),
             sample_rate: sample_rate.max(1),
+            speed: DEFAULT_COMMENTARY_SPEED,
+            clock: 0.0,
             prefix: None,
             notice: None,
             played: 0,
@@ -904,6 +1155,8 @@ impl VoiceEngine {
             submitted: 0,
             dropped: 0,
             discarded: 0,
+            prewarm: VecDeque::new(),
+            prewarm_stats: PrewarmStats::default(),
         }
     }
 
@@ -940,6 +1193,39 @@ impl VoiceEngine {
     /// Frecuencia a la que se entrega el PCM.
     pub fn sample_rate(&self) -> u32 {
         self.sample_rate
+    }
+
+    /// Velocidad del relato (1.0 = normal, 1.5 = 50% más rápido).
+    pub fn speed(&self) -> f32 {
+        self.speed
+    }
+
+    /// Ajusta la velocidad del relato.
+    ///
+    /// Se recorta a [`MIN_COMMENTARY_SPEED`]..=[`MAX_COMMENTARY_SPEED`] (misma
+    /// escala que [`crate::AudioConfig`]). El cambio se aplica al armar cada
+    /// clip, así que no invalida la caché de frases ya sintetizadas.
+    pub fn set_speed(&mut self, speed: f32) {
+        self.speed = if speed.is_finite() {
+            speed.clamp(MIN_COMMENTARY_SPEED, MAX_COMMENTARY_SPEED)
+        } else {
+            DEFAULT_COMMENTARY_SPEED
+        };
+    }
+
+    /// Reloj de partido que usa la voz para descartar lo vencido.
+    pub fn clock(&self) -> f32 {
+        self.clock
+    }
+
+    /// Actualiza el reloj de partido y descarta lo que ya venció.
+    ///
+    /// Lo llama [`crate::AudioEngine::next_commentary`] con el mismo reloj que
+    /// drena el texto: lo que no llegó a decirse a tiempo no se dice tarde.
+    pub fn set_clock(&mut self, now: f32) {
+        self.clock = now.max(0.0);
+        self.queue.drop_expired(self.clock);
+        self.ready.retain(|ready| !ready.is_expired(self.clock));
     }
 
     /// Prefijo dinámico (equipo/jugador) para las líneas encoladas solas.
@@ -1009,11 +1295,10 @@ impl VoiceEngine {
         if self.worker.is_none() {
             return;
         }
-        while let Some(result) = self
-            .worker
-            .as_ref()
-            .map(|worker| worker.results.try_recv())
-        {
+        // Lo que ya venció no se sintetiza ni se entrega: la jugada pasó.
+        self.queue.drop_expired(self.clock);
+        self.ready.retain(|ready| !ready.is_expired(self.clock));
+        while let Some(result) = self.worker.as_ref().map(|worker| worker.results.try_recv()) {
             match result {
                 Ok(result) => self.handle_result(result),
                 Err(mpsc::TryRecvError::Empty) => break,
@@ -1027,12 +1312,20 @@ impl VoiceEngine {
         }
         while self.in_flight.is_none() && self.ready.len() < VOICE_READY_CAPACITY {
             let Some(request) = self.queue.pop() else {
+                // No hay relato esperando: adelanta el pre-calentamiento.
+                self.pump_prewarm();
                 break;
             };
+            if request.is_expired(self.clock) {
+                continue;
+            }
             if self.is_fully_cached(&request) {
                 let clip = self.clip_from_cache(&request).expect("está completa");
                 self.played = self.played.wrapping_add(1);
-                self.ready.push_back(clip);
+                self.ready.push_back(ReadyClip {
+                    clip,
+                    expires_at: request.expires_at,
+                });
                 continue;
             }
             let generation = match self.worker.as_ref() {
@@ -1056,7 +1349,10 @@ impl VoiceEngine {
                 continue;
             }
             self.next_job_id = id.wrapping_add(1);
-            self.in_flight = Some(InFlight { id, request });
+            self.in_flight = Some(InFlight {
+                id,
+                request: Some(request),
+            });
             self.submitted = self.submitted.wrapping_add(1);
         }
     }
@@ -1069,6 +1365,9 @@ impl VoiceEngine {
         self.queue.clear();
         self.ready.clear();
         self.in_flight = None;
+        let pending = self.prewarm_stats.pending();
+        self.prewarm_stats.failed = self.prewarm_stats.failed.saturating_add(pending);
+        self.prewarm.clear();
         if let Some(worker) = self.worker.as_ref() {
             worker.cancel();
         }
@@ -1100,7 +1399,7 @@ impl VoiceEngine {
         let deadline = Instant::now() + timeout;
         loop {
             self.poll();
-            if let Some(clip) = self.ready.pop_front() {
+            if let Some(clip) = self.pop_ready() {
                 return Some(clip);
             }
             // No hay nada en camino: la cola ya se vació o el motor falló.
@@ -1140,7 +1439,10 @@ impl VoiceEngine {
 
     /// Clips listos esperando al mezclador.
     pub fn ready(&self) -> usize {
-        self.ready.len()
+        self.ready
+            .iter()
+            .filter(|ready| !ready.is_expired(self.clock))
+            .count()
     }
 
     /// Encola una línea del relato (con el prefijo actual).
@@ -1162,7 +1464,148 @@ impl VoiceEngine {
         if !self.enabled || !self.is_available() || request.text.trim().is_empty() {
             return false;
         }
+        self.queue.drop_expired(self.clock);
         self.queue.push(request)
+    }
+
+    /// Encola las frases de un plan para precalentar la caché durante la previa.
+    ///
+    /// Con la síntesis asíncrona andando, las frases viajan al worker con
+    /// prioridad baja ([`VOICE_PRIORITY_PREWARM`]): se sintetizan cuando no hay
+    /// relato esperando, así al empezar el partido los apellidos, los clubes y
+    /// los conectores ya están en caché. Sin worker (modo sincrónico)
+    /// sintetiza en el hilo que llama, como el resto de ese modo.
+    ///
+    /// Devuelve cuántas frases nuevas se encolaron; el avance se mide con
+    /// [`VoiceEngine::prewarm_stats`] (aciertos y fallos de caché incluidos).
+    pub fn prewarm(&mut self, plan: &VoicePrewarm) -> usize {
+        if !self.enabled || !self.is_available() {
+            return 0;
+        }
+        let mut accepted = 0;
+        for phrase in plan.phrases() {
+            let key = normalize_text(phrase);
+            if key.is_empty() {
+                continue;
+            }
+            if self.cache.contains(&key) {
+                self.prewarm_stats.requested = self.prewarm_stats.requested.saturating_add(1);
+                self.prewarm_stats.cached = self.prewarm_stats.cached.saturating_add(1);
+                continue;
+            }
+            if self
+                .prewarm
+                .iter()
+                .any(|queued| normalize_text(queued) == key)
+            {
+                continue;
+            }
+            if self.prewarm.len() >= VOICE_PREWARM_CAPACITY {
+                break;
+            }
+            self.prewarm.push_back(phrase.clone());
+            self.prewarm_stats.requested = self.prewarm_stats.requested.saturating_add(1);
+            accepted += 1;
+        }
+        if self.worker.is_none() {
+            self.drain_prewarm_sync();
+        }
+        accepted
+    }
+
+    /// Contadores del pre-calentamiento.
+    pub fn prewarm_stats(&self) -> PrewarmStats {
+        self.prewarm_stats
+    }
+
+    /// Espera (bloqueante) a que termine el pre-calentamiento o venza el plazo.
+    ///
+    /// Es para la previa y para tests/herramientas: el juego llama a
+    /// [`VoiceEngine::poll`] una vez por frame. Devuelve `true` si no queda
+    /// nada pendiente.
+    pub fn wait_for_prewarm(&mut self, timeout: Duration) -> bool {
+        if self.worker.is_none() {
+            self.drain_prewarm_sync();
+            return self.prewarm_stats.is_idle();
+        }
+        let deadline = Instant::now() + timeout;
+        loop {
+            self.poll();
+            if self.prewarm_stats.is_idle() {
+                return true;
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return false;
+            }
+            std::thread::sleep(remaining.min(Duration::from_millis(2)));
+        }
+    }
+
+    /// Sintetiza el pre-calentamiento en el hilo que llama (sin worker).
+    fn drain_prewarm_sync(&mut self) {
+        while let Some(text) = self.prewarm.pop_front() {
+            let key = normalize_text(&text);
+            if key.is_empty() {
+                continue;
+            }
+            if self.cache.contains(&key) {
+                self.prewarm_stats.cached = self.prewarm_stats.cached.saturating_add(1);
+                continue;
+            }
+            match self.provider.synthesize(&text, self.sample_rate) {
+                Some(samples) if !samples.is_empty() => {
+                    self.cache.insert(key, samples);
+                    self.prewarm_stats.synthesized =
+                        self.prewarm_stats.synthesized.saturating_add(1);
+                }
+                _ => {
+                    self.prewarm_stats.failed = self.prewarm_stats.failed.saturating_add(1);
+                }
+            }
+        }
+    }
+
+    /// Manda una frase del pre-calentamiento al worker si está libre.
+    fn pump_prewarm(&mut self) {
+        if self.in_flight.is_some() || self.ready.len() >= VOICE_READY_CAPACITY {
+            return;
+        }
+        let generation = match self.worker.as_ref() {
+            Some(worker) => worker.generation(),
+            None => return,
+        };
+        while let Some(text) = self.prewarm.pop_front() {
+            let key = normalize_text(&text);
+            if key.is_empty() {
+                continue;
+            }
+            // Pudo entrar en caché mientras esperaba (otra frase igual).
+            if self.cache.contains(&key) {
+                self.prewarm_stats.cached = self.prewarm_stats.cached.saturating_add(1);
+                continue;
+            }
+            let id = self.next_job_id;
+            let job = SynthJob {
+                id,
+                generation,
+                segments: vec![(key, text.clone())],
+            };
+            let submitted = self
+                .worker
+                .as_ref()
+                .map(|worker| worker.submit(job))
+                .unwrap_or(false);
+            if !submitted {
+                // Canal lleno: la frase vuelve a la fila y se reintenta luego.
+                self.prewarm.push_front(text);
+                return;
+            }
+            self.next_job_id = id.wrapping_add(1);
+            self.submitted = self.submitted.wrapping_add(1);
+            self.in_flight = Some(InFlight { id, request: None });
+            return;
+        }
     }
 
     /// Sintetiza el próximo pedido (si hay) y devuelve el clip listo.
@@ -1175,9 +1618,13 @@ impl VoiceEngine {
             // En asíncrono solo se entrega lo que el worker ya sintetizó: este
             // método nunca espera.
             self.poll();
-            return self.ready.pop_front();
+            return self.pop_ready();
         }
+        self.queue.drop_expired(self.clock);
         while let Some(request) = self.queue.pop() {
+            if request.is_expired(self.clock) {
+                continue;
+            }
             if let Some(clip) = self.synthesize_request(&request) {
                 self.consecutive_failures = 0;
                 self.played = self.played.wrapping_add(1);
@@ -1196,9 +1643,7 @@ impl VoiceEngine {
 
     /// Pedidos esperando turno.
     pub fn pending(&self) -> usize {
-        self.queue.len()
-            + usize::from(self.in_flight.is_some())
-            + self.ready.len()
+        self.queue.len() + usize::from(self.in_flight.is_some()) + self.ready()
     }
 
     /// Caché de frases.
@@ -1226,6 +1671,17 @@ impl VoiceEngine {
         self.cancel_pending();
     }
 
+    /// Saca el próximo clip listo que no haya vencido.
+    fn pop_ready(&mut self) -> Option<VoiceClip> {
+        while let Some(ready) = self.ready.pop_front() {
+            if ready.is_expired(self.clock) {
+                continue;
+            }
+            return Some(ready.clip);
+        }
+        None
+    }
+
     fn degrade_to_text(&mut self) {
         self.stop_worker();
         self.backend = VoiceBackend::TextOnly;
@@ -1238,6 +1694,9 @@ impl VoiceEngine {
         self.queue.clear();
         self.ready.clear();
         self.in_flight = None;
+        let pending = self.prewarm_stats.pending();
+        self.prewarm_stats.failed = self.prewarm_stats.failed.saturating_add(pending);
+        self.prewarm.clear();
         if let Some(mut worker) = self.worker.take() {
             worker.shutdown();
         }
@@ -1261,19 +1720,33 @@ impl VoiceEngine {
             }
             return;
         }
+        let mut synthesized = 0u64;
+        let mut failed = 0u64;
         for (key, samples) in result.segments {
-            if let Some(samples) = samples {
-                if !samples.is_empty() {
+            match samples {
+                Some(samples) if !samples.is_empty() => {
                     self.cache.insert(key, samples);
+                    synthesized = synthesized.saturating_add(1);
                 }
+                _ => failed = failed.saturating_add(1),
             }
         }
         let flight = self.in_flight.take().expect("el pedido en vuelo existe");
-        match self.clip_from_cache(&flight.request) {
+        let Some(request) = flight.request else {
+            // Pre-calentamiento: sólo llenó la caché, no hay clip que entregar.
+            self.prewarm_stats.synthesized =
+                self.prewarm_stats.synthesized.saturating_add(synthesized);
+            self.prewarm_stats.failed = self.prewarm_stats.failed.saturating_add(failed);
+            return;
+        };
+        match self.clip_from_cache(&request) {
             Some(clip) => {
                 self.consecutive_failures = 0;
                 self.played = self.played.wrapping_add(1);
-                self.ready.push_back(clip);
+                self.ready.push_back(ReadyClip {
+                    clip,
+                    expires_at: request.expires_at,
+                });
             }
             None => {
                 self.failed = self.failed.wrapping_add(1);
@@ -1302,7 +1775,7 @@ impl VoiceEngine {
         }
         samples.extend_from_slice(&phrase);
         Some(VoiceClip {
-            samples,
+            samples: speed_pcm(&samples, self.speed),
             text: request.spoken_text(),
             priority: request.priority,
         })
@@ -1354,7 +1827,7 @@ impl VoiceEngine {
         }
         samples.extend_from_slice(&phrase);
         Some(VoiceClip {
-            samples,
+            samples: speed_pcm(&samples, self.speed),
             text: request.spoken_text(),
             priority: request.priority,
         })
@@ -1384,6 +1857,7 @@ impl std::fmt::Debug for VoiceEngine {
             .field("provider", &self.provider.name())
             .field("pending", &self.queue.len())
             .field("cached", &self.cache.len())
+            .field("speed", &self.speed)
             .field("async", &self.worker.is_some())
             .finish()
     }
@@ -1395,6 +1869,46 @@ impl std::fmt::Debug for VoiceEngine {
 /// entrada (y el PCM sintetizado no cambia por eso).
 pub fn normalize_text(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Apellido de un nombre completo: la última palabra.
+///
+/// El relato nombra a los jugadores por apellido, así que la previa precalienta
+/// sólo esa parte: "Juan Pérez" -> "Pérez" y "Pérez" queda igual.
+pub fn surname(name: &str) -> &str {
+    let trimmed = name.trim();
+    trimmed.split_whitespace().last().unwrap_or(trimmed)
+}
+
+/// Acelera o frena el PCM sin salirse de `[-1, 1]`.
+///
+/// Remuestrea linealmente: `speed` > 1 acorta (1.5 = 50% más rápido) y
+/// `speed` < 1 alarga. Es determinista y no depende del backend TTS, así que
+/// funciona igual con Piper, SAPI o un proveedor de test; a cambio, mueve el
+/// tono junto con la velocidad (como acelerar una cinta).
+pub fn speed_pcm(samples: &[f32], speed: f32) -> Vec<f32> {
+    if samples.is_empty() {
+        return Vec::new();
+    }
+    let speed = if speed.is_finite() {
+        speed.clamp(MIN_COMMENTARY_SPEED, MAX_COMMENTARY_SPEED)
+    } else {
+        1.0
+    };
+    let out_len = ((samples.len() as f32) / speed).round().max(1.0) as usize;
+    let last = samples.len() - 1;
+    let mut out = Vec::with_capacity(out_len);
+    for index in 0..out_len {
+        let position = index as f32 * speed;
+        let base = position.floor() as usize;
+        let fraction = position - base as f32;
+        let a = samples[base.min(last)];
+        let b = samples[(base + 1).min(last)];
+        // Interpolar nunca debería salirse del rango de entrada, pero se
+        // recorta igual: un proveedor podría devolver muestras fuera de escala.
+        out.push((a + (b - a) * fraction).clamp(-1.0, 1.0));
+    }
+    out
 }
 
 /// Piper TTS: modelo neuronal local en CPU.
@@ -1935,6 +2449,7 @@ mod tests {
     fn line(text: &str, category: NarrativeCategory) -> CommentaryLine {
         CommentaryLine {
             at: 0.0,
+            origin: 0.0,
             event: None,
             scoreline: Scoreline::DRAW,
             text: text.to_string(),
@@ -2078,6 +2593,50 @@ mod tests {
     }
 
     #[test]
+    fn queue_discards_expired_requests() {
+        let mut queue = VoiceQueue::new(8);
+        queue.push(VoiceRequest::new("vieja", 90).with_expiry(10.0));
+        queue.push(VoiceRequest::new("nueva", 10).with_expiry(30.0));
+        queue.push(VoiceRequest::new("sin vencimiento", 20));
+        assert_eq!(queue.drop_expired(20.0), 1);
+        assert_eq!(queue.len(), 2);
+        assert_eq!(queue.expired(), 1);
+        // La prioridad sigue mandando entre las que quedan.
+        assert_eq!(
+            queue.pop().map(|request| request.text),
+            Some("sin vencimiento".to_string())
+        );
+        assert_eq!(queue.drop_expired(100.0), 1);
+        assert_eq!(queue.expired(), 2);
+        assert!(queue.is_empty());
+    }
+
+    #[test]
+    fn priority_protects_the_goal_and_expiry_frees_the_queue() {
+        let mut queue = VoiceQueue::new(2);
+        queue.push(VoiceRequest::new("contexto viejo", 55).with_expiry(10.0));
+        queue.push(VoiceRequest::new("remate", 100).with_expiry(10.0));
+        // Un gol entra aunque la cola esté llena: desplaza lo menos importante.
+        assert!(queue.push(VoiceRequest::new("¡Gol!", 110).with_expiry(20.0)));
+        assert_eq!(
+            queue.pop().map(|request| request.text),
+            Some("¡Gol!".to_string())
+        );
+        assert_eq!(
+            queue.pop().map(|request| request.text),
+            Some("remate".to_string())
+        );
+        // Lo vencido se libera antes de encolar lo nuevo.
+        queue.push(VoiceRequest::new("vieja", 100).with_expiry(10.0));
+        assert_eq!(queue.drop_expired(20.0), 1);
+        assert!(queue.push(VoiceRequest::new("nueva", 10)));
+        assert_eq!(
+            queue.pop().map(|request| request.text),
+            Some("nueva".to_string())
+        );
+    }
+
+    #[test]
     fn line_priority_ranks_events_above_context() {
         let context = line("posesión", NarrativeCategory::Possession);
         let event = line("remate", NarrativeCategory::Event);
@@ -2103,6 +2662,83 @@ mod tests {
     }
 
     #[test]
+    fn speed_pcm_scales_length_deterministically() {
+        let input: Vec<f32> = (0..200).map(|i| ((i as f32) * 0.37).sin()).collect();
+        assert_eq!(speed_pcm(&input, 1.0).len(), input.len());
+        assert_eq!(speed_pcm(&input, 2.0).len(), 100);
+        assert_eq!(speed_pcm(&input, 0.5).len(), 400);
+        assert_eq!(
+            speed_pcm(&input, 1.5).len(),
+            (200.0_f32 / 1.5).round() as usize
+        );
+        // Determinista: la misma entrada da exactamente la misma salida.
+        for speed in [0.5, 1.0, 1.5, 2.0] {
+            assert_eq!(
+                speed_pcm(&input, speed),
+                speed_pcm(&input, speed),
+                "{speed}"
+            );
+        }
+        assert!(speed_pcm(&[], 1.5).is_empty());
+        // Una rampa conserva forma y extremos.
+        let ramp = [0.0, 0.25, 0.5, 0.75, 1.0];
+        let fast = speed_pcm(&ramp, 2.0);
+        assert_eq!(fast.len(), 3);
+        assert!((fast[0] - 0.0).abs() < 1e-6);
+        assert!((fast[2] - 1.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn speed_pcm_never_clips() {
+        let input = [0.0, 1.0, -1.0, 1.5, -1.5, 0.25, -0.75, 0.9, -0.2, 2.0];
+        for speed in [0.5, 1.0, 1.5, 2.0, 2.5, 10.0, f32::NAN] {
+            let out = speed_pcm(&input, speed);
+            assert!(!out.is_empty(), "{speed}");
+            assert!(
+                out.iter().all(|sample| (-1.0..=1.0).contains(sample)),
+                "{speed}: {out:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn speed_is_applied_to_clips_without_invalidating_the_cache() {
+        let (mut engine, log) = engine_with_fake(vec![0.5; 100]);
+        engine.set_speed(2.0);
+        assert_eq!(engine.speed(), 2.0);
+        assert!(engine.enqueue_text("hola", 50));
+        let fast = engine.next_clip().expect("clip rápido");
+        assert_eq!(fast.samples.len(), 50);
+        assert!(fast
+            .samples
+            .iter()
+            .all(|sample| (*sample - 0.5).abs() < 1e-6));
+
+        engine.set_speed(0.5);
+        assert!(engine.enqueue_text("hola", 50));
+        assert_eq!(engine.next_clip().expect("clip lento").samples.len(), 200);
+
+        engine.set_speed(1.0);
+        assert!(engine.enqueue_text("hola", 50));
+        assert_eq!(engine.next_clip().expect("clip normal").samples.len(), 100);
+        // La velocidad no cambia la clave de caché: se sintetizó una sola vez.
+        assert_eq!(log.lock().expect("log").len(), 1);
+        assert_eq!(engine.cache().hits(), 2);
+    }
+
+    #[test]
+    fn speed_is_clamped_and_the_default_matches_the_config() {
+        let (mut engine, _log) = engine_with_fake(vec![0.1; 4]);
+        assert_eq!(engine.speed(), DEFAULT_COMMENTARY_SPEED);
+        engine.set_speed(99.0);
+        assert_eq!(engine.speed(), MAX_COMMENTARY_SPEED);
+        engine.set_speed(-1.0);
+        assert_eq!(engine.speed(), MIN_COMMENTARY_SPEED);
+        engine.set_speed(f32::NAN);
+        assert_eq!(engine.speed(), DEFAULT_COMMENTARY_SPEED);
+    }
+
+    #[test]
     fn clip_exports_wav() {
         let clip = VoiceClip {
             samples: vec![0.0, 0.5, -0.5],
@@ -2118,6 +2754,8 @@ mod tests {
     #[test]
     fn prefix_is_cached_separately_from_the_phrase() {
         let (mut engine, log) = engine_with_fake(vec![0.5; 10]);
+        // Este test mide el armado crudo de segmentos: sin acelerar.
+        engine.set_speed(1.0);
         assert!(engine.enqueue_line(&line("buen pase", NarrativeCategory::Passing)));
         // Cambiar el prefijo dinámico no invalida la frase.
         engine.set_prefix("Río Plate");
@@ -2195,6 +2833,39 @@ mod tests {
         assert!(engine.next_clip().is_none());
         engine.set_enabled(true);
         assert!(engine.enqueue_text("hola", 100));
+    }
+
+    #[test]
+    fn expired_lines_never_reach_the_clip() {
+        let (mut engine, log) = engine_with_fake(vec![0.4; 20]);
+        let stale = CommentaryLine {
+            at: 5.0,
+            origin: 5.0,
+            event: Some(StadiumEvent::Corner),
+            ..line("córner viejo", NarrativeCategory::Event)
+        };
+        assert!(engine.enqueue_line(&stale));
+        engine.set_clock(stale.expires_at() + VOICE_EXPIRY_GRACE + 1.0);
+        assert!(engine.next_clip().is_none());
+        assert!(log.lock().expect("log").is_empty(), "no se sintetizó");
+        assert_eq!(engine.queue().expired(), 1);
+    }
+
+    #[test]
+    fn a_goal_survives_while_context_expires() {
+        let (mut engine, _log) = engine_with_fake(vec![0.2; 8]);
+        engine.enqueue_line(&line("posesión", NarrativeCategory::Possession));
+        let goal = CommentaryLine {
+            at: 1.0,
+            event: Some(StadiumEvent::Goal { home: true }),
+            ..line("¡Gol!", NarrativeCategory::Event)
+        };
+        engine.enqueue_line(&goal);
+        // El contexto (vida corta) ya venció; el gol (jugada clave) no.
+        engine.set_clock(7.0);
+        let clip = engine.next_clip().expect("el gol se dice");
+        assert_eq!(clip.text, "¡Gol!");
+        assert_eq!(engine.queue().expired(), 1);
     }
 
     #[test]
@@ -2458,8 +3129,7 @@ mod tests {
             gate: gate.to_string(),
             samples: vec![0.5; 16],
         };
-        let engine =
-            VoiceEngine::with_provider(VoiceBackend::Piper, Box::new(tts), 44_100);
+        let engine = VoiceEngine::with_provider(VoiceBackend::Piper, Box::new(tts), 44_100);
         (engine, entered_rx, release_tx, log)
     }
 
@@ -2496,8 +3166,7 @@ mod tests {
     fn async_worker_delivers_clips_in_priority_order() {
         let log = Arc::new(Mutex::new(Vec::new()));
         let fake = FakeTts::new(log.clone(), vec![0.5; 8]);
-        let mut engine =
-            VoiceEngine::with_provider(VoiceBackend::Piper, Box::new(fake), 44_100);
+        let mut engine = VoiceEngine::with_provider(VoiceBackend::Piper, Box::new(fake), 44_100);
         assert!(engine.start_async());
         assert!(engine.enqueue_text("contexto", 30));
         assert!(engine.enqueue_text("gol", 110));
@@ -2576,9 +3245,7 @@ mod tests {
         );
         assert!(engine.start_async());
         assert!(engine.enqueue_text("hola", 100));
-        let clip = engine
-            .wait_for_clip(Duration::from_secs(5))
-            .expect("clip");
+        let clip = engine.wait_for_clip(Duration::from_secs(5)).expect("clip");
         assert_eq!(clip.text, "hola");
 
         engine.shutdown();
@@ -2595,8 +3262,9 @@ mod tests {
     fn async_worker_reuses_the_cache_and_the_prefix() {
         let log = Arc::new(Mutex::new(Vec::new()));
         let fake = FakeTts::new(log.clone(), vec![0.5; 10]);
-        let mut engine =
-            VoiceEngine::with_provider(VoiceBackend::Piper, Box::new(fake), 44_100);
+        let mut engine = VoiceEngine::with_provider(VoiceBackend::Piper, Box::new(fake), 44_100);
+        // Este test mide el armado crudo de segmentos: sin acelerar.
+        engine.set_speed(1.0);
         assert!(engine.start_async());
 
         engine.set_prefix("Río Plate");
@@ -2627,8 +3295,7 @@ mod tests {
     fn async_failures_degrade_to_text() {
         let log = Arc::new(Mutex::new(Vec::new()));
         let fake = FakeTts::new(log, vec![0.1; 4]).failing(["a", "b"]);
-        let mut engine =
-            VoiceEngine::with_provider(VoiceBackend::Piper, Box::new(fake), 44_100);
+        let mut engine = VoiceEngine::with_provider(VoiceBackend::Piper, Box::new(fake), 44_100);
         assert!(engine.start_async());
         assert!(engine.enqueue_text("a", 100));
         assert!(engine.enqueue_text("b", 100));
@@ -2636,5 +3303,161 @@ mod tests {
         assert_eq!(engine.failed(), VOICE_MAX_FAILURES as u64);
         assert_eq!(engine.backend(), VoiceBackend::TextOnly);
         assert!(!engine.is_async());
+    }
+
+    #[test]
+    fn surname_is_the_last_word() {
+        assert_eq!(surname("Juan Pérez"), "Pérez");
+        assert_eq!(surname("  Pérez  "), "Pérez");
+        assert_eq!(surname("Van der Sar"), "Sar");
+        assert_eq!(surname(""), "");
+    }
+
+    #[test]
+    fn prewarm_plan_dedupes_normalizes_and_caps() {
+        let mut plan = VoicePrewarm::new();
+        assert!(plan.push("  Río   Plate "));
+        assert!(!plan.push("Río Plate"), "el duplicado no debe entrar");
+        assert!(!plan.push("   "), "lo vacío no debe entrar");
+        assert_eq!(plan.phrases(), &["Río Plate".to_string()]);
+        // Los apellidos salen de los nombres completos y no se repiten.
+        let plan = plan
+            .with_squad(["Juan Pérez", "Pérez"])
+            .with_club("Boca del Sur")
+            .with_frequent_calls();
+        assert_eq!(plan.phrases().iter().filter(|p| *p == "Pérez").count(), 1);
+        assert_eq!(
+            plan.phrases()
+                .iter()
+                .filter(|p| FREQUENT_CALLS.contains(&p.as_str()))
+                .count(),
+            FREQUENT_CALLS.len()
+        );
+        // El plan completo de un partido junta clubes, los 22 titulares y
+        // conectores de alta frecuencia.
+        let home = [
+            "Juan Uno", "Luis Dos", "Pedro Tres", "Ana Cuatro", "Ema Cinco", "Sofi Seis",
+            "Hugo Siete", "Iván Ocho", "Raúl Nueve", "Leo Diez", "Nico Once",
+        ];
+        let away = [
+            "Juan Uno", "Luis Dos", "Pedro Tres", "Ana Cuatro", "Ema Cinco", "Sofi Seis",
+            "Hugo Siete", "Iván Ocho", "Raúl Nueve", "Leo Diez", "Tito Doce",
+        ];
+        let plan = VoicePrewarm::for_match("Río Plate", &home, "Boca del Sur", &away);
+        assert!(!plan.is_empty());
+        assert!(plan.len() <= VOICE_PREWARM_CAPACITY);
+        for club in ["Río Plate", "Boca del Sur"] {
+            assert!(plan.phrases().iter().any(|phrase| phrase == club));
+        }
+        for short in ["Uno", "Once", "Doce"] {
+            assert!(plan.phrases().iter().any(|phrase| phrase == short));
+        }
+        assert!(plan.phrases().iter().all(|phrase| {
+            ["Río Plate", "Boca del Sur"].contains(&phrase.as_str())
+                || FREQUENT_CALLS.contains(&phrase.as_str())
+                || !phrase.contains(' ')
+        }));
+        // El plan se recorta a la capacidad de la caché.
+        let mut full = VoicePrewarm::new();
+        for i in 0..(VOICE_PREWARM_CAPACITY + 10) {
+            full.push(format!("frase {i}"));
+        }
+        assert_eq!(full.len(), VOICE_PREWARM_CAPACITY);
+    }
+
+    #[test]
+    fn prewarm_fills_the_cache_before_the_voice_is_needed() {
+        let (mut engine, log) = engine_with_fake(vec![0.5; 16]);
+        let plan = VoicePrewarm::new()
+            .with_club("Río Plate")
+            .with_squad(["Juan Pérez", "Luis Gómez"])
+            .with_frequent_calls();
+        let expected = plan.len();
+        assert_eq!(engine.prewarm(&plan), expected);
+        // Sin worker sintetiza en el hilo que llama: queda todo cacheado.
+        let stats = engine.prewarm_stats();
+        assert_eq!(stats.requested(), expected as u64);
+        assert_eq!(stats.synthesized(), expected as u64);
+        assert_eq!(stats.hits(), 0);
+        assert_eq!(stats.misses(), expected as u64);
+        assert!(stats.is_idle());
+        assert!(engine.cache().contains("Pérez"));
+        assert!(engine.cache().contains("Río Plate"));
+
+        // Una frase precalentada se sirve desde la caché: no se sintetiza de
+        // nuevo y se cuenta como acierto.
+        let synthesized = log.lock().expect("log").len();
+        assert!(engine.enqueue_text("Pérez", 100));
+        let clip = engine.next_clip().expect("la frase precalentada suena");
+        assert_eq!(clip.text, "Pérez");
+        assert_eq!(engine.cache().hits(), 1);
+        assert_eq!(log.lock().expect("log").len(), synthesized);
+
+        // Precalentar de nuevo lo ya cacheado suma aciertos, no síntesis.
+        engine.prewarm(&plan);
+        let stats = engine.prewarm_stats();
+        assert_eq!(stats.hits(), expected as u64);
+        assert_eq!(stats.synthesized(), expected as u64);
+    }
+
+    #[test]
+    fn prewarm_uses_the_async_worker() {
+        let (mut engine, log) = engine_with_fake(vec![0.5; 16]);
+        assert!(engine.start_async());
+        let plan = VoicePrewarm::new()
+            .with_club("Río Plate")
+            .with_squad(["Juan Pérez", "Luis Gómez"])
+            .with_frequent_calls();
+        let expected = plan.len() as u64;
+        assert_eq!(engine.prewarm(&plan), expected as usize);
+        assert!(engine.wait_for_prewarm(Duration::from_secs(5)));
+        let stats = engine.prewarm_stats();
+        assert_eq!(stats.requested(), expected);
+        assert_eq!(stats.synthesized(), expected);
+        assert_eq!(stats.misses(), expected);
+        assert!(stats.is_idle());
+        assert_eq!(
+            log.lock().expect("log").len(),
+            expected as usize,
+            "el worker no sintetizó el pre-calentamiento"
+        );
+        // Al pedir la frase para el partido, la caché la tiene: no se sintetiza.
+        assert!(engine.enqueue_text("Pérez", 100));
+        let clip = engine
+            .wait_for_clip(Duration::from_secs(5))
+            .expect("clip precalentado");
+        assert_eq!(clip.text, "Pérez");
+        assert_eq!(log.lock().expect("log").len(), expected as usize);
+        engine.shutdown();
+    }
+
+    #[test]
+    fn prewarm_never_displaces_commentary() {
+        let (mut engine, log) = engine_with_fake(vec![0.25; 8]);
+        assert!(engine.start_async());
+        let plan = VoicePrewarm::new().with_club("frase previa");
+        engine.prewarm(&plan);
+        // Con relato esperando, el worker atiende el relato primero.
+        assert!(engine.enqueue_text("jugada", 100));
+        engine.poll();
+        let clip = engine
+            .wait_for_clip(Duration::from_secs(5))
+            .expect("el relato suena");
+        assert_eq!(clip.text, "jugada");
+        assert!(engine.wait_for_prewarm(Duration::from_secs(5)));
+        let log = log.lock().expect("log");
+        assert_eq!(log.first().map(String::as_str), Some("jugada"));
+        assert!(log.iter().any(|text| text == "frase previa"));
+        drop(log);
+        engine.shutdown();
+    }
+
+    #[test]
+    fn prewarm_without_voice_does_nothing() {
+        let mut engine = VoiceEngine::silent(44_100);
+        let plan = VoicePrewarm::new().with_club("Río Plate");
+        assert_eq!(engine.prewarm(&plan), 0);
+        assert_eq!(engine.prewarm_stats(), PrewarmStats::default());
+        assert!(engine.cache().is_empty());
     }
 }

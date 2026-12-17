@@ -16,6 +16,9 @@
 //!   sintetizada del relato (Piper TTS neuronal local, SAPI de Windows o
 //!   texto) con caché por frase, cola por prioridad, prefijo dinámico y
 //!   síntesis asíncrona en un hilo aparte para no congelar el juego.
+//! - [`VoicePrewarm`] y [`PrewarmStats`]: pre-calentamiento de la caché de voz
+//!   durante la previa (apellidos de los titulares, clubes y conectores de alta
+//!   frecuencia) con contadores medibles de aciertos y fallos.
 //! - [`NarrativeContext`] y [`NarrativeEngine`]: relato inteligente que comenta
 //!   el contexto del partido (posesión, pases, dureza, ritmo, momentum, torneo)
 //!   además de los hechos puntuales.
@@ -28,6 +31,12 @@
 //! - [`AudioEngine::set_crowd_scale`] y [`crowd_scale_for_capacity`]: escala de
 //!   hinchada (0..1) que modula presencia, capas y dinámica de tribuna y cantos
 //!   según cuánto llene el estadio.
+//! - [`AudioEngine::set_crowd_tension`]: índice de tensión del público (0..1)
+//!   que realza el murmullo y baja el canto, integrado al ducking y al
+//!   limitador (sin clipping).
+//! - [`FoleySound`], [`PitchCondition`] y [`render_foley`]: foley reactivo al
+//!   clima (barridas, pases rasos y piques sobre césped seco o húmedo) y el
+//!   impacto metálico resonante del balón en el poste o travesaño.
 //! - [`MenuTrack`]: pistas de música de menú que rotan sin cortar el loop.
 //! - [`Playlist`] y [`PlaylistKind`]: playlists de menú e highlight con cues y
 //!   fundidos entre pistas (crossfade sin cortes).
@@ -59,7 +68,8 @@ mod wav;
 
 pub use commentary::{Commentary, CommentaryLine, COMMENTARY_QUEUE_CAPACITY, COMMENTARY_VARIANTS};
 pub use crowd::{
-    clamp_crowd_scale, crowd_scale_for_capacity, DEFAULT_CROWD_SCALE, REFERENCE_STADIUM_CAPACITY,
+    clamp_crowd_scale, clamp_crowd_tension, crowd_scale_for_capacity, DEFAULT_CROWD_SCALE,
+    REFERENCE_STADIUM_CAPACITY,
 };
 pub use narrative::{
     MatchOutcome, NarrativeCategory, NarrativeContext, NarrativeEngine, TeamNarrative, TeamStyle,
@@ -71,21 +81,25 @@ pub use narrative::{
 pub use playlist::{
     fade_in, fade_out, Cue, Playlist, PlaylistKind, PlaylistPlayer, MAX_OVERLAPPING_CUES,
 };
-pub use settings::{AudioConfig, AUDIO_SETTINGS_HEADER, DEFAULT_MASTER_VOLUME};
+pub use settings::{
+    AudioConfig, AUDIO_SETTINGS_HEADER, DEFAULT_COMMENTARY_SPEED, DEFAULT_MASTER_VOLUME,
+    MAX_COMMENTARY_SPEED, MIN_COMMENTARY_SPEED,
+};
 pub use stadium::{Chant, ChantBook, Scoreline, Side, StadiumEvent, StandVoice};
 pub use synth::{
-    render_ambience_loop, render_chant_loop, render_crowd_loop, render_crowd_loop_for,
-    render_menu_music, render_menu_music_track, MenuTrack, AMBIENCE_LOOP_SECONDS,
-    CHANT_LOOP_SECONDS, CROWD_LOOP_SECONDS, MENU_MUSIC_LOOP_SECONDS,
+    render_ambience_loop, render_chant_loop, render_crowd_loop, render_crowd_loop_for, render_foley,
+    render_menu_music, render_menu_music_track, FoleySound, MenuTrack, PitchCondition,
+    AMBIENCE_LOOP_SECONDS, CHANT_LOOP_SECONDS, CROWD_LOOP_SECONDS, MENU_MUSIC_LOOP_SECONDS,
 };
 #[cfg(windows)]
 pub use voice::SapiTts;
 pub use voice::{
     choose_backend, line_priority, model_sample_rate, normalize_text, parse_model_sample_rate,
-    pick_model, PiperTts, SilentTts, TtsPreference, TtsProvider, VoiceBackend, VoiceCache,
-    VoiceClip, VoiceEngine, VoiceQueue, VoiceRequest, PIPER_DEFAULT_SAMPLE_RATE,
-    VOICE_CACHE_CAPACITY, VOICE_MAX_FAILURES, VOICE_PRIORITY_NORMAL, VOICE_QUEUE_CAPACITY,
-    VOICE_READY_CAPACITY, VOICE_SEGMENT_GAP_SECONDS,
+    pick_model, speed_pcm, surname, PiperTts, PrewarmStats, SilentTts, TtsPreference, TtsProvider,
+    VoiceBackend, VoiceCache, VoiceClip, VoiceEngine, VoicePrewarm, VoiceQueue, VoiceRequest,
+    FREQUENT_CALLS, PIPER_DEFAULT_SAMPLE_RATE, VOICE_CACHE_CAPACITY, VOICE_EXPIRY_GRACE,
+    VOICE_MAX_FAILURES, VOICE_PREWARM_CAPACITY, VOICE_PRIORITY_NORMAL, VOICE_PRIORITY_PREWARM,
+    VOICE_QUEUE_CAPACITY, VOICE_READY_CAPACITY, VOICE_SEGMENT_GAP_SECONDS,
 };
 pub use wav::{decode_wav, encode_wav, pcm16le_to_f32, resample_linear, DecodedWav};
 
@@ -534,6 +548,19 @@ impl AudioEngine {
         self.bus_volume(AudioBus::Voice)
     }
 
+    /// Velocidad del relato (1.0 = normal, 1.5 = 50% más rápido).
+    pub fn commentary_speed(&self) -> f32 {
+        self.voice.speed()
+    }
+
+    /// Ajusta la velocidad del relato (se recorta a la escala válida).
+    ///
+    /// Es el mismo valor que persiste [`AudioConfig::commentary_speed`]: la voz
+    /// se acelera remuestreando el PCM, así que vale para cualquier motor TTS.
+    pub fn set_commentary_speed(&mut self, speed: f32) {
+        self.voice.set_speed(speed);
+    }
+
     /// Configuración persistible de todos los buses (volumen y mute).
     ///
     /// Es el estado que conviene guardar en las opciones de sonido; ver
@@ -544,6 +571,7 @@ impl AudioEngine {
             config.set_volume(bus, self.mixer.bus_volume(bus));
             config.set_muted(bus, self.mixer.bus_muted(bus));
         }
+        config.set_commentary_speed(self.voice.speed());
         config
     }
 
@@ -553,6 +581,7 @@ impl AudioEngine {
             self.mixer.set_bus_volume(bus, config.volume(bus));
             self.mixer.set_bus_muted(bus, config.muted(bus));
         }
+        self.voice.set_speed(config.commentary_speed());
     }
 
     /// Guarda la configuración actual de buses en `path`.
@@ -616,6 +645,28 @@ impl AudioEngine {
         self.mixer.crowd_scale()
     }
 
+    /// Ajusta el índice de tensión del público en [0, 1] (se recorta fuera de
+    /// rango).
+    ///
+    /// Modula el murmullo de la tribuna (más tensión = más volumen y más
+    /// agudeza, o sea expectativa contenida) y baja el canto: la hinchada tensa
+    /// canta menos. Se suma a la tensión que ya aporta el marcador; en 0 la
+    /// mezcla queda exactamente como antes. La integración con ducking y
+    /// limitador es la misma que la del resto del ambiente, así que no clipea.
+    pub fn set_crowd_tension(&mut self, tension: f32) {
+        self.mixer.set_crowd_tension(tension);
+    }
+
+    /// Tensión pedida del público, en [0, 1].
+    pub fn crowd_tension(&self) -> f32 {
+        self.mixer.crowd_tension()
+    }
+
+    /// Índice de tensión de la tribuna (el mayor entre marcador y pedida).
+    pub fn tension_index(&self) -> f32 {
+        self.mixer.tension_index()
+    }
+
     /// Dispara una reacción de tribuna (abucheo, ovación o murmullo).
     ///
     /// Reutiliza el modelo de humor existente: fija la intensidad de
@@ -676,6 +727,8 @@ impl AudioEngine {
     /// Si la voz está prendida, la línea también se encola para decirla (ver
     /// [`AudioEngine::speak_line`]).
     pub fn next_commentary(&mut self, now: f32) -> Option<CommentaryLine> {
+        // La voz comparte el reloj del texto: lo que llegó tarde se descarta.
+        self.voice.set_clock(now);
         let line = self.commentary.next_due(now)?;
         self.voice.enqueue_line(&line);
         Some(line)
@@ -693,6 +746,20 @@ impl AudioEngine {
     /// Encola un texto suelto para la voz, con prioridad normal.
     pub fn speak_text(&mut self, text: impl Into<String>) -> bool {
         self.voice.enqueue_text(text, VOICE_PRIORITY_NORMAL)
+    }
+
+    /// Encola la previa de la voz: apellidos, clubes y conectores de alta
+    /// frecuencia quedan sintetizados en caché antes de que empiece el partido.
+    ///
+    /// Devuelve cuántas frases nuevas se encolaron. El avance se consulta con
+    /// [`AudioEngine::voice_prewarm_stats`] (aciertos y fallos de caché).
+    pub fn prewarm_voice(&mut self, plan: &VoicePrewarm) -> usize {
+        self.voice.prewarm(plan)
+    }
+
+    /// Contadores del pre-calentamiento de la voz.
+    pub fn voice_prewarm_stats(&self) -> PrewarmStats {
+        self.voice.prewarm_stats()
     }
 
     /// Motor de voz del relato.
@@ -854,11 +921,35 @@ impl AudioEngine {
     /// llama: `Clear` -> `None`, `Rain` -> `Rain`, `Snow` -> `Wind`.
     pub fn set_weather_ambience(&mut self, kind: Option<AmbienceKind>) {
         self.mixer.set_weather_ambience(kind);
+        // El clima activo también tiñe el foley: lluvia y tormenta mojan el
+        // césped; despejado y viento lo dejan seco.
+        self.mixer
+            .set_pitch_condition(PitchCondition::from_ambience(kind));
     }
 
     /// Ambiente climático pedido actualmente.
     pub fn weather_ambience(&self) -> Option<AmbienceKind> {
         self.mixer.weather_ambience()
+    }
+
+    /// Elige la condición del césped que tiñe el foley (seco / húmedo).
+    ///
+    /// Normalmente la fija el clima activo al llamar a
+    /// [`AudioEngine::set_weather_ambience`]; este setter permite forzarla (por
+    /// ejemplo, cancha mojada sin lluvia sonando).
+    pub fn set_pitch_condition(&mut self, condition: PitchCondition) {
+        self.mixer.set_pitch_condition(condition);
+    }
+
+    /// Condición del césped activa.
+    pub fn pitch_condition(&self) -> PitchCondition {
+        self.mixer.pitch_condition()
+    }
+
+    /// Dispara un golpe de foley (barrida, pase raso, pique o impacto en el
+    /// poste) sintetizado con la condición del césped activa.
+    pub fn play_foley(&mut self, foley: FoleySound) {
+        self.mixer.play_foley(foley);
     }
 
     /// Arranca la música de menú en loop (con fundido de entrada).
@@ -1442,7 +1533,7 @@ mod tests {
             .any(|line| line.category == NarrativeCategory::Roughness));
         // Las líneas quedan encoladas para el HUD, en orden.
         let mut due = Vec::new();
-        engine.commentary_mut().drain_due(f32::MAX, &mut due);
+        engine.commentary_mut().drain_due(1501.0, &mut due);
         assert_eq!(due, lines);
         // El relato toma los nombres del contexto.
         assert_eq!(engine.commentary().home(), "Río Plate");
@@ -1755,10 +1846,45 @@ mod tests {
         let mut config = AudioConfig::new();
         config.set_volume(AudioBus::Crowd, 0.35);
         config.set_muted(AudioBus::Music, true);
+        config.set_commentary_speed(2.0);
         engine.apply_config(&config);
         assert_eq!(engine.bus_volume(AudioBus::Crowd), 0.35);
         assert!(engine.bus_muted(AudioBus::Music));
+        assert_eq!(engine.commentary_speed(), 2.0);
+        assert_eq!(engine.voice().speed(), 2.0);
         assert_eq!(engine.config(), config);
+        // El atajo del motor y el de la voz son el mismo valor.
+        engine.set_commentary_speed(1.25);
+        assert_eq!(engine.voice().speed(), 1.25);
+        assert_eq!(engine.config().commentary_speed(), 1.25);
+    }
+
+    #[test]
+    fn engine_discards_stale_commentary_lines() {
+        let mut engine = AudioEngine::silent();
+        let line = engine
+            .call_event(StadiumEvent::Corner, 10.0)
+            .expect("el relato está prendido");
+        // Mucho después de la jugada: no se relata tarde.
+        assert!(engine.next_commentary(line.expires_at() + 0.1).is_none());
+        assert!(engine.commentary().is_empty());
+        assert_eq!(engine.commentary().expired(), 1);
+        // Y una jugada clave aguanta más que un remate.
+        let goal = engine
+            .call_event(StadiumEvent::Goal { home: true }, 20.0)
+            .expect("el relato está prendido");
+        assert_eq!(engine.next_commentary(goal.expires_at() - 0.1), Some(goal));
+    }
+
+    #[test]
+    fn engine_passes_the_match_clock_to_the_voice() {
+        let (mut engine, _log) = engine_with_test_tts();
+        let line = engine
+            .call_event(StadiumEvent::Goal { home: true }, 600.0)
+            .expect("el relato está prendido");
+        assert_eq!(engine.voice().clock(), 0.0);
+        assert_eq!(engine.next_commentary(line.at), Some(line.clone()));
+        assert_eq!(engine.voice().clock(), line.at);
     }
 
     #[test]
@@ -1783,5 +1909,72 @@ mod tests {
         assert_eq!(loaded.config(), saved);
         assert_eq!(loaded.bus_volume(AudioBus::Voice), 0.2);
         assert!(loaded.bus_muted(AudioBus::Chant));
+    }
+
+    #[test]
+    fn engine_exposes_crowd_tension() {
+        let mut engine = AudioEngine::silent();
+        assert_eq!(engine.crowd_tension(), 0.0);
+        assert_eq!(engine.tension_index(), engine.tension());
+        engine.set_crowd_tension(2.0);
+        assert_eq!(engine.crowd_tension(), 1.0);
+        engine.set_crowd_tension(-1.0);
+        assert_eq!(engine.crowd_tension(), 0.0);
+        engine.set_crowd_tension(0.7);
+        assert_eq!(engine.crowd_tension(), 0.7);
+        // La mezcla avanza con la tensión pedida sin romper el limitador.
+        engine.start_crowd();
+        for _ in 0..64 {
+            engine.update();
+        }
+        assert!(engine.tension_index() <= 1.0);
+    }
+
+    #[test]
+    fn engine_weather_tints_the_foley() {
+        let mut engine = AudioEngine::silent();
+        assert_eq!(engine.pitch_condition(), PitchCondition::Dry);
+        engine.play_foley(FoleySound::SlideTackle);
+        assert!(engine.is_active());
+        for _ in 0..64 {
+            engine.update();
+        }
+        // El clima activo decide el césped...
+        engine.set_weather_ambience(Some(AmbienceKind::Rain));
+        assert_eq!(engine.pitch_condition(), PitchCondition::Wet);
+        engine.set_weather_ambience(Some(AmbienceKind::Wind));
+        assert_eq!(engine.pitch_condition(), PitchCondition::Dry);
+        // ...y se puede forzar a mano.
+        engine.set_pitch_condition(PitchCondition::Wet);
+        assert_eq!(engine.pitch_condition(), PitchCondition::Wet);
+        engine.play_foley(FoleySound::WoodworkImpact);
+        assert!(engine.is_active());
+        for _ in 0..256 {
+            engine.update();
+        }
+    }
+
+    #[test]
+    fn engine_prewarms_the_voice_cache() {
+        let (mut engine, log) = engine_with_test_tts();
+        assert_eq!(engine.voice_prewarm_stats(), PrewarmStats::default());
+        let plan = VoicePrewarm::for_match(
+            "Río Plate",
+            &["Juan Pérez", "Luis Gómez"],
+            "Boca del Sur",
+            &["Iván Ocho"],
+        );
+        assert_eq!(engine.prewarm_voice(&plan), plan.len());
+        let stats = engine.voice_prewarm_stats();
+        assert_eq!(stats.requested(), plan.len() as u64);
+        assert_eq!(stats.synthesized(), plan.len() as u64);
+        assert!(stats.is_idle());
+
+        // La frase precalentada no se vuelve a sintetizar al usarla.
+        let synthesized = log.lock().expect("log").len();
+        assert!(engine.speak_text("Pérez"));
+        engine.update();
+        assert_eq!(engine.voice().played(), 1);
+        assert_eq!(log.lock().expect("log").len(), synthesized);
     }
 }

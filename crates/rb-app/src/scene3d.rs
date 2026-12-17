@@ -12,8 +12,8 @@ use rb_core::math::Vec2;
 use rb_render::gpu::GpuVertex;
 use rb_render::model3d::PLAYER_HEIGHT;
 use rb_render::{
-    draw_mesh, draw_projected_shadow, Camera, Color, DepthBuffer, Framebuffer, Lighting, Mesh3,
-    Transform3, Vec3,
+    draw_ground_contact_shadow, draw_mesh, draw_projected_shadow, Camera, Color, DepthBuffer,
+    Framebuffer, Lighting, Mesh3, Transform3, Vec3,
 };
 
 use crate::player_model::{ball_mesh_radius, player_mesh, PlayerBuild, PlayerDetail};
@@ -229,6 +229,15 @@ impl<'a> Scene3D<'a> {
             if self.visible(figure.position) {
                 let (height, radius) = figure.shadow_extent();
                 self.shadow(figure.position, height, radius);
+                // Sombra de contacto bajo los botines: corta y oscura cuando el
+                // jugador está apoyado, casi ausente cuando salta o se estira.
+                draw_ground_contact_shadow(
+                    self.fb,
+                    &self.camera,
+                    figure.position,
+                    0.30,
+                    figure.lift,
+                );
             }
         }
         for figure in figures {
@@ -295,6 +304,8 @@ impl<'a> Scene3D<'a> {
             0.12,
             &self.lighting,
         );
+        // Contacto del balón: la opacidad cae de forma inversa a su altura.
+        draw_ground_contact_shadow(self.fb, &self.camera, position, 0.12, height);
         self.mesh(&mesh, &transform);
     }
 }

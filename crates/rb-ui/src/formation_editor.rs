@@ -22,13 +22,18 @@
 //! | Flechas / stick / D-pad | Mover el puesto elegido |
 //! | Tab / Q-E | Cambiar de contexto |
 //! | [ ] o LB/RB | Puesto anterior/siguiente |
+//! | R / T | Cambiar el puesto táctico (GK, CB, …, CF) |
 //! | 1-6 o botones de preset | Aplicar preset a los tres contextos |
 //! | Enter / A | Guardar |
 //! | Esc / B | Cancelar |
 //! | Mouse | Clic en token/pestaña/preset/botón y arrastre de tokens |
+//!
+//! Al mover un token, la zona de la cancha sugiere un puesto: se muestra en el
+//! mensaje del editor pero no se aplica sola. `R` aplica el puesto siguiente y
+//! `T` el anterior.
 
 use rb_core::math::{Rect, Vec2};
-use rb_data::{Formation, FormationContext, FormationSlot, TeamId, World};
+use rb_data::{Formation, FormationContext, FormationSlot, Position, TeamId, World};
 
 use crate::lineup::formation_of;
 
@@ -92,6 +97,10 @@ pub enum FormationInput {
     NextSlot,
     /// Elige el puesto anterior.
     PrevSlot,
+    /// Cambia el puesto táctico del slot elegido al siguiente (GK → CB → … → CF).
+    NextPosition,
+    /// Cambia el puesto táctico del slot elegido al anterior.
+    PrevPosition,
     /// Cambia a la pestaña siguiente (inicio → con pelota → sin pelota).
     NextContext,
     /// Cambia a la pestaña anterior.
@@ -113,7 +122,7 @@ pub enum FormationOutcome {
     None,
     /// Se eligió un puesto.
     Selected(usize),
-    /// Se movió un puesto del contexto.
+    /// Se movió o se cambió el puesto táctico de un slot del contexto.
     Moved {
         context: FormationContext,
         slot: usize,
@@ -308,7 +317,10 @@ impl FormationEditor {
             self.message = Some("el puesto ya está en el borde de la cancha".into());
             return FormationOutcome::Blocked("el puesto ya está en el borde".into());
         }
-        self.message = None;
+        // La zona sólo sugiere: el puesto no cambia solo al mover el token.
+        let suggested = Self::suggest_position(x, y);
+        self.message = (suggested != before.position)
+            .then(|| format!("sugerencia por zona: {} (R la aplica)", suggested.short()));
         FormationOutcome::Moved {
             context,
             slot: self.selected,
@@ -325,6 +337,129 @@ impl FormationEditor {
             },
             None => FormationOutcome::Blocked("no hay puesto elegido".into()),
         }
+    }
+
+    // -----------------------------------------------------------------------
+    // Puesto táctico de un slot
+    // -----------------------------------------------------------------------
+
+    /// Puesto táctico del slot `index` de `context`.
+    pub fn position_at(&self, context: FormationContext, index: usize) -> Option<Position> {
+        self.draft
+            .context_slots(context)
+            .get(index)
+            .map(|slot| slot.position)
+    }
+
+    /// Puesto táctico del slot elegido en el contexto activo.
+    pub fn selected_position(&self) -> Option<Position> {
+        self.position_at(self.context, self.selected)
+    }
+
+    /// Anclas de cada puesto en la cancha normalizada (para sugerir por zona).
+    const POSITION_ANCHORS: [(Position, f32, f32); 13] = [
+        (Position::Gk, 0.04, 0.50),
+        (Position::Cb, 0.22, 0.50),
+        (Position::Lb, 0.22, 0.14),
+        (Position::Rb, 0.22, 0.86),
+        (Position::Dmf, 0.40, 0.50),
+        (Position::Cmf, 0.50, 0.50),
+        (Position::Lmf, 0.46, 0.14),
+        (Position::Rmf, 0.46, 0.86),
+        (Position::Amf, 0.58, 0.50),
+        (Position::Lwf, 0.72, 0.12),
+        (Position::Rwf, 0.72, 0.88),
+        (Position::Ss, 0.80, 0.50),
+        (Position::Cf, 0.92, 0.50),
+    ];
+
+    /// Puesto sugerido para una coordenada normalizada de la cancha.
+    ///
+    /// Es una heurística por zona (el ancla más cercana): sólo sugiere, nunca
+    /// cambia la formación. Coordenadas no finitas se tratan como el centro.
+    pub fn suggest_position(x: f32, y: f32) -> Position {
+        let x = if x.is_finite() {
+            x.clamp(0.0, 1.0)
+        } else {
+            0.5
+        };
+        let y = if y.is_finite() {
+            y.clamp(0.0, 1.0)
+        } else {
+            0.5
+        };
+        let mut best = (Position::Cmf, f32::INFINITY);
+        for (position, ax, ay) in Self::POSITION_ANCHORS {
+            let distance = (x - ax).powi(2) + (y - ay).powi(2);
+            if distance < best.1 {
+                best = (position, distance);
+            }
+        }
+        best.0
+    }
+
+    /// Puesto sugerido para el slot elegido según su coordenada actual.
+    pub fn suggested_position(&self) -> Option<Position> {
+        self.selected_slot()
+            .map(|slot| Self::suggest_position(slot.x, slot.y))
+    }
+
+    /// Cambia el puesto táctico del slot elegido en el contexto activo.
+    ///
+    /// Si se asigna `GK` y otro slot ya era arquero, ese arquero anterior toma
+    /// el puesto que tenía el slot editado: nunca quedan dos arqueros. El
+    /// contexto se materializa si todavía usaba la alineación base.
+    pub fn set_slot_position(&mut self, position: Position) -> FormationOutcome {
+        let context = self.context;
+        let index = self.selected;
+        let Some(previous) = self.position_at(context, index) else {
+            return FormationOutcome::Blocked("no hay puesto elegido".into());
+        };
+        if previous == position {
+            return FormationOutcome::None;
+        }
+        let mut demoted = None;
+        {
+            let slots = self.draft.context_slots_mut(context);
+            if position.is_goalkeeper() {
+                if let Some(other) = slots.iter().position(|slot| slot.position.is_goalkeeper()) {
+                    slots[other].position = previous;
+                    demoted = Some(other);
+                }
+            }
+            slots[index].position = position;
+        }
+        self.message = Some(match demoted {
+            Some(other) => format!(
+                "puesto {}: {} · el arquero anterior (#{}) pasó a {}",
+                index + 1,
+                position.short(),
+                other + 1,
+                previous.short()
+            ),
+            None => format!("puesto {}: {}", index + 1, position.short()),
+        });
+        FormationOutcome::Moved {
+            context,
+            slot: index,
+        }
+    }
+
+    /// Rota el puesto del slot elegido por [`Position::ALL`].
+    ///
+    /// `direction` negativo va hacia atrás. Devuelve el resultado del cambio.
+    pub fn cycle_position(&mut self, direction: i32) -> FormationOutcome {
+        let Some(current) = self.selected_position() else {
+            return FormationOutcome::Blocked("no hay puesto elegido".into());
+        };
+        let all = Position::ALL;
+        let index = all
+            .iter()
+            .position(|position| *position == current)
+            .unwrap_or(0) as i32;
+        let step = if direction < 0 { -1 } else { 1 };
+        let next = all[(index + step).rem_euclid(all.len() as i32) as usize];
+        self.set_slot_position(next)
     }
 
     /// Procesa una acción de teclado/gamepad.
@@ -351,6 +486,8 @@ impl FormationEditor {
                 self.select((self.selected + len - 1) % len);
                 FormationOutcome::Selected(self.selected)
             }
+            FormationInput::NextPosition => self.cycle_position(1),
+            FormationInput::PrevPosition => self.cycle_position(-1),
             FormationInput::NextContext => {
                 let context = self.cycle_context(1);
                 FormationOutcome::ContextChanged(context)
@@ -494,8 +631,12 @@ impl FormationEditor {
         } else {
             "con errores"
         };
+        let position = self
+            .selected_position()
+            .map(|position| position.short())
+            .unwrap_or("-");
         format!(
-            "{} · {} · puesto {}/{} · {validity}",
+            "{} · {} · puesto {}/{} ({position}) · {validity}",
             self.draft.name,
             self.context.label(),
             (self.selected + 1).min(self.slots().len().max(1)),
@@ -507,6 +648,7 @@ impl FormationEditor {
     pub fn help_lines(&self) -> Vec<&'static str> {
         vec![
             "Flechas/Stick: mover el puesto",
+            "R / T: cambiar el puesto (GK..CF)",
             "Tab/Q-E: cambiar de contexto",
             "[ ]/LB-RB: elegir puesto",
             "1-6: preset · Enter/A: guardar · Esc/B: cancelar",
@@ -778,6 +920,181 @@ mod tests {
     }
 
     #[test]
+    fn position_change_keeps_coordinates_and_only_edits_the_active_context() {
+        let mut editor = editor();
+        let base = editor.formation().slots.clone();
+        let before = editor.selected_slot().unwrap().clone();
+        assert_eq!(before.position, Position::Gk);
+
+        editor.set_context(FormationContext::WithBall);
+        assert_eq!(
+            editor.input(FormationInput::NextPosition),
+            FormationOutcome::Moved {
+                context: FormationContext::WithBall,
+                slot: 0
+            }
+        );
+        assert_eq!(editor.selected_position(), Some(Position::Cb));
+        let after = editor.selected_slot().unwrap().clone();
+        assert_eq!(
+            (after.x, after.y),
+            (before.x, before.y),
+            "cambiar el puesto no mueve el token"
+        );
+        assert!(editor
+            .formation()
+            .has_context_override(FormationContext::WithBall));
+        assert_eq!(editor.formation().slots, base, "la base no cambia");
+        // El contexto editado se quedó sin arquero: la validación lo marca.
+        assert!(editor
+            .issues()
+            .iter()
+            .any(|issue| issue.contains("falta el arquero")));
+    }
+
+    #[test]
+    fn position_cycle_walks_every_position_and_wraps_both_ways() {
+        let mut editor = editor();
+        editor.select(5);
+        let start = editor.selected_position().unwrap();
+        let mut seen = vec![start];
+        for _ in 0..Position::ALL.len() {
+            editor.input(FormationInput::NextPosition);
+            seen.push(editor.selected_position().unwrap());
+        }
+        assert_eq!(seen.last().copied(), Some(start), "el ciclo da la vuelta");
+        for position in Position::ALL {
+            assert!(seen.contains(&position), "falta {position:?} en {seen:?}");
+        }
+        for _ in 0..Position::ALL.len() {
+            editor.input(FormationInput::PrevPosition);
+        }
+        assert_eq!(editor.selected_position(), Some(start));
+    }
+
+    #[test]
+    fn assigning_a_goalkeeper_moves_the_role_instead_of_duplicating_it() {
+        let mut editor = editor();
+        editor.select(4);
+        assert_eq!(editor.selected_position(), Some(Position::Rb));
+        assert_eq!(
+            editor.set_slot_position(Position::Gk),
+            FormationOutcome::Moved {
+                context: FormationContext::Kickoff,
+                slot: 4
+            }
+        );
+        let goalkeepers: Vec<usize> = editor
+            .slots()
+            .iter()
+            .enumerate()
+            .filter(|(_, slot)| slot.position.is_goalkeeper())
+            .map(|(index, _)| index)
+            .collect();
+        assert_eq!(goalkeepers, vec![4]);
+        assert_eq!(
+            editor.position_at(FormationContext::Kickoff, 0),
+            Some(Position::Rb),
+            "el arquero anterior toma el puesto que dejó el slot"
+        );
+        assert!(editor.message().unwrap().contains("arquero anterior"));
+        assert!(!editor
+            .issues()
+            .iter()
+            .any(|issue| issue.contains("arqueros")));
+    }
+
+    #[test]
+    fn more_than_eleven_slots_is_reported_and_blocks_saving() {
+        let mut formation = formation();
+        formation.slots.push(FormationSlot {
+            position: Position::Cb,
+            x: 0.5,
+            y: 0.5,
+        });
+        let editor = FormationEditor::new(formation);
+        assert_eq!(editor.slots().len(), FORMATION_SLOTS + 1);
+        assert!(editor
+            .issues()
+            .iter()
+            .any(|issue| issue.contains("11 puestos")));
+        assert!(!editor.is_valid());
+        assert!(!editor.can_save());
+    }
+
+    #[test]
+    fn moving_and_changing_position_edit_the_same_slot() {
+        let mut editor = editor();
+        editor.select(4);
+        let before = editor.selected_slot().unwrap().clone();
+        assert!(matches!(
+            editor.move_selected(0.2, 0.0),
+            FormationOutcome::Moved { slot: 4, .. }
+        ));
+        let moved = editor.selected_slot().unwrap().clone();
+        assert!(moved.x > before.x);
+        assert_eq!(moved.position, before.position);
+        assert!(editor.message().unwrap().contains("sugerencia por zona"));
+
+        editor.input(FormationInput::NextPosition);
+        let after = editor.selected_slot().unwrap();
+        assert!(after.x > before.x, "cambiar el puesto no mueve el token");
+        assert_ne!(after.position, before.position);
+    }
+
+    #[test]
+    fn preset_resets_positions() {
+        let mut editor = editor();
+        editor.select(3);
+        editor.set_slot_position(Position::Cf);
+        assert_eq!(editor.selected_position(), Some(Position::Cf));
+        assert!(editor.apply_preset("3-5-2"));
+        let preset = Formation::preset("3-5-2").unwrap();
+        for context in FormationContext::ALL {
+            assert_eq!(
+                editor.formation().context_slots(context),
+                preset.slots.as_slice()
+            );
+        }
+        assert_eq!(editor.selected_position(), Some(preset.slots[3].position));
+    }
+
+    #[test]
+    fn position_suggestion_follows_the_pitch_zone() {
+        assert_eq!(FormationEditor::suggest_position(0.04, 0.5), Position::Gk);
+        assert_eq!(FormationEditor::suggest_position(0.22, 0.5), Position::Cb);
+        assert_eq!(FormationEditor::suggest_position(0.22, 0.05), Position::Lb);
+        assert_eq!(FormationEditor::suggest_position(0.22, 0.95), Position::Rb);
+        assert_eq!(FormationEditor::suggest_position(0.40, 0.5), Position::Dmf);
+        assert_eq!(FormationEditor::suggest_position(0.50, 0.5), Position::Cmf);
+        assert_eq!(FormationEditor::suggest_position(0.58, 0.5), Position::Amf);
+        assert_eq!(FormationEditor::suggest_position(0.72, 0.05), Position::Lwf);
+        assert_eq!(FormationEditor::suggest_position(0.72, 0.95), Position::Rwf);
+        assert_eq!(FormationEditor::suggest_position(0.92, 0.5), Position::Cf);
+        // Coordenadas no finitas: se tratan como el centro de la cancha.
+        assert_eq!(
+            FormationEditor::suggest_position(f32::NAN, f32::INFINITY),
+            Position::Cmf
+        );
+    }
+
+    #[test]
+    fn saved_positions_survive_reopening_the_editor() {
+        let mut world = World::sample();
+        let team = world.teams.values().next().unwrap().id;
+        let mut editor = FormationEditor::for_team(&world, team);
+        editor.select(2);
+        let expected = Position::Cf;
+        editor.set_slot_position(expected);
+        assert!(editor.save(&mut world));
+        let reopened = FormationEditor::for_team(&world, team);
+        assert_eq!(
+            reopened.position_at(FormationContext::Kickoff, 2),
+            Some(expected)
+        );
+    }
+
+    #[test]
     fn mouse_drag_moves_a_token_inside_the_pitch() {
         let mut editor = editor();
         let layout = editor_layout(&editor);
@@ -998,8 +1315,13 @@ mod tests {
         let summary = editor.summary();
         assert!(summary.contains("4-3-3"));
         assert!(summary.contains("Inicio"));
+        assert!(summary.contains("GK"), "{summary}");
         assert!(summary.contains("válida"));
-        assert_eq!(editor.help_lines().len(), 5);
+        assert_eq!(editor.help_lines().len(), 6);
+        assert!(editor
+            .help_lines()
+            .iter()
+            .any(|line| line.contains("R / T")));
         assert_eq!(editor.message(), None);
         assert_eq!(editor.context_label(FormationContext::Kickoff), "Inicio");
     }

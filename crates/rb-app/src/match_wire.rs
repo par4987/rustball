@@ -128,6 +128,34 @@ pub fn kits_are_distinct(colors: &MatchKitColors) -> bool {
         && color_distance(colors.home_goalkeeper, colors.away_goalkeeper) >= threshold
 }
 
+/// Color del render a partir de un RGB de 8 bits del motor.
+pub fn render_color(rgb: rb_sim::kits::Rgb) -> Color {
+    Color::rgb(rgb.r, rgb.g, rgb.b)
+}
+
+/// RGB de 8 bits del motor a partir de un color del render.
+pub fn engine_rgb(color: Color) -> rb_sim::kits::Rgb {
+    rb_sim::kits::Rgb::new(color.r(), color.g(), color.b())
+}
+
+/// Los cuatro kits que se dibujan, en el orden que espera el motor:
+/// `[local, visitante, arquero local, arquero visitante]`.
+pub fn on_pitch_rgb(colors: &MatchKitColors) -> [rb_sim::kits::Rgb; 4] {
+    [
+        engine_rgb(colors.home),
+        engine_rgb(colors.away),
+        engine_rgb(colors.home_goalkeeper),
+        engine_rgb(colors.away_goalkeeper),
+    ]
+}
+
+/// Sincroniza el motor con los kits que realmente se dibujan: así el color del
+/// árbitro se resuelve contra lo que se ve en cancha y no contra los colores
+/// declarados del equipo.
+pub fn sync_referee_kits(engine: &mut MatchEngine, colors: &MatchKitColors) {
+    engine.set_on_pitch_kit_colors(&on_pitch_rgb(colors));
+}
+
 // ---------------------------------------------------------------------------
 // Ajustes del relato
 // ---------------------------------------------------------------------------
