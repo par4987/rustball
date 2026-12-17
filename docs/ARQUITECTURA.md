@@ -118,6 +118,7 @@ editar y serializar (`crates/rb-data/src/lib.rs:1-4`).
 | `formation` | contextos de formación (inicio / con pelota / sin pelota), validación y utilidades de edición | `crates/rb-data/src/formation.rs:27`, `:93` |
 | `stadium` | modelo de estadio: gradas, asientos, techo, césped, instalaciones, mejoras, economía e hinchada | `crates/rb-data/src/stadium.rs:262`, `:649`, `:732` |
 | `lifecycle` | desarrollo, retiro y camada de juveniles entre temporadas | `crates/rb-data/src/lifecycle.rs:159`, `:192`, `:1015` |
+| `positions` | posiciones secundarias: afinidad entre puestos, consultas y generación determinista | `crates/rb-data/src/positions.rs` |
 | `sample` | mundo de ejemplo determinista (`World::sample`) | `crates/rb-data/src/sample.rs`; `crates/rb-data/src/world.rs:75-77` |
 | `league_data`, `pyramid`, `presets`, `international`, `modern` | datos y construcción de ligas, pirámide de competiciones, presets, selecciones y equipos modernos | declarados en `crates/rb-data/src/lib.rs:6-18` |
 | `import` | importación de planteles desde JSON/CSV provistos por el usuario | `crates/rb-data/src/import.rs:85`, `:149` |
@@ -144,6 +145,7 @@ mantiene el estado de la competición (`crates/rb-comp/src/lib.rs:1-4`).
 | `form` | forma reciente, rachas y tabla local/visitante | `crates/rb-comp/src/form.rs:39`, `:162`, `:390` |
 | `season` | `Season`, `CompetitionSeason`, `SeasonConfig`, `SeasonReport`: calendario, resultados, cierre, ascensos/descensos y cupos continentales | `crates/rb-comp/src/season.rs:150`, `:183`, `:240`, `:255`, `:723`, `:924` |
 | `custom` | `CustomCompetitionSpec`: formato definido por el usuario | `crates/rb-comp/src/custom.rs:8` |
+| `draft`, `series`, `ladder` | draft serpentina de dos mánagers, serie al mejor de X y escalera por divisiones | `crates/rb-comp/src/draft.rs`; `crates/rb-comp/src/series.rs`; `crates/rb-comp/src/ladder.rs` |
 | `result` | `MatchResult` (goles y penales) | `crates/rb-comp/src/result.rs:6` |
 
 Una `Season` se puede serializar/deserializar (`crates/rb-comp/src/season.rs:987`,
@@ -167,6 +169,7 @@ el corazón jugable (`crates/rb-sim/src/lib.rs:1-6`).
 | `offball`, `positioning`, `spatial` | IA sin balón, posicionamiento por situación y control espacial del campo | `crates/rb-sim/src/offball.rs`, `crates/rb-sim/src/positioning.rs`, `crates/rb-sim/src/spatial.rs` |
 | `rules`, `discipline` | evaluaciones puras de reglas (mano, DOGSO, juego peligroso) y criterio disciplinario (Ley 12) | `crates/rb-sim/src/rules.rs:153`, `:265`; `crates/rb-sim/src/discipline.rs:56` |
 | `setpiece`, `geometry` | ejecutores de pelota parada; geometría oficial de la cancha | `crates/rb-sim/src/setpiece.rs:19`, `:108`; `crates/rb-sim/src/geometry.rs:5-15` |
+| `playbook` | jugadas preparadas de pelota parada: biblioteca, asignación por contexto y transición de salida | `crates/rb-sim/src/playbook.rs` |
 | `fitness`, `injury` | cansancio y lesiones persistentes | `crates/rb-sim/src/fitness.rs`, `crates/rb-sim/src/injury.rs` |
 | `kits`, `transition` | colores de kits en cancha (árbitro) y transición defensiva | `crates/rb-sim/src/kits.rs`, `crates/rb-sim/src/transition.rs` |
 | `quick` | simulación rápida y estadística para temporadas (`quick_simulate`) | `crates/rb-sim/src/quick.rs:101` |
@@ -248,12 +251,12 @@ mundo, la pantalla actual y los borradores; `ScreenView` describe qué mostrar
 | `legend` | modo "Ser leyenda": carrera de un jugador creado por el usuario | `crates/rb-ui/src/legend.rs` |
 | `competition_mode`, `competition_editor` | jugar una competición completa y editarla/crear una a medida | `crates/rb-ui/src/competition_mode.rs`; `crates/rb-ui/src/competition_editor.rs` |
 | `prematch`, `gameplan`, `formation_editor`, `lineup` | previa del partido, estrategia completa, editor de formación con 3 contextos y alineaciones | `crates/rb-ui/src/prematch.rs`; `crates/rb-ui/src/gameplan.rs`; `crates/rb-ui/src/formation_editor.rs`; `crates/rb-ui/src/lineup.rs` |
-| `match_mode`, `multiplayer`, `setpiece`, `training` | simulación de partidos, multijugador local, lógica del HUD de pelota parada y entrenamiento | `crates/rb-ui/src/match_mode.rs:96`; `crates/rb-ui/src/multiplayer.rs`; `crates/rb-ui/src/setpiece.rs`; `crates/rb-ui/src/training.rs` |
+| `match_mode`, `multiplayer`, `setpiece`, `playbook`, `training` | simulación de partidos, multijugador local, lógica del HUD de pelota parada, editor de jugadas preparadas y entrenamiento | `crates/rb-ui/src/match_mode.rs:96`; `crates/rb-ui/src/multiplayer.rs`; `crates/rb-ui/src/setpiece.rs`; `crates/rb-ui/src/playbook.rs`; `crates/rb-ui/src/training.rs` |
 | `transfers`, `contracts`, `awards` | mercado y negociaciones, contratos/salarios/lesiones, premios y récords | `crates/rb-ui/src/transfers.rs`; `crates/rb-ui/src/contracts.rs`; `crates/rb-ui/src/awards.rs` |
 | `editor`, `edit_fields`, `fields` | operaciones de edición sobre `World`, catálogos de campos editables y parseo/validación de valores | `crates/rb-ui/src/editor.rs`; `crates/rb-ui/src/edit_fields.rs`; `crates/rb-ui/src/fields.rs` |
 | `picker`, `save`, `settings`, `kits`, `coach`, `text` | selectores masivos, guardado/carga, ajustes, elección de kits, entrenador rival y utilidades de texto | `crates/rb-ui/src/picker.rs`; `crates/rb-ui/src/save.rs`; `crates/rb-ui/src/settings.rs`; `crates/rb-ui/src/kits.rs`; `crates/rb-ui/src/coach.rs` |
 
-Los 28 módulos se declaran en `crates/rb-ui/src/lib.rs:7-34` y se reexportan en
+Los 29 módulos se declaran en `crates/rb-ui/src/lib.rs:7-35` y se reexportan en
 `:36-141`; el frontend sólo consume esa API pública.
 
 ### 3.8 `rb-app` — el binario
@@ -270,10 +273,11 @@ la CLI.
 | `console` | frontend de consola interactivo para los menús | `crates/rb-app/src/console.rs:11` |
 | `controls` | perfiles de control de teclado y gamepad (PES por defecto, Clásico) | `crates/rb-app/src/controls.rs` |
 | `match_wire` | conexión partido ↔ presentación: kits, carteles de reglamento, relato, subtítulos y voz | `crates/rb-app/src/match_wire.rs` |
+| `match_data`, `input_buffer` | datos del panel de pausa/entretiempo (estadísticas, fatiga, momentum) y buffer de intenciones por ranura | `crates/rb-app/src/match_data.rs`; `crates/rb-app/src/input_buffer.rs` |
 | `player_model`, `player_rig`, `player_anim`, `player_layers`, `scene3d` | malla 3D del jugador, esqueleto, animación, capas y dibujo 3D compartido entre escenas | `crates/rb-app/src/player_model.rs`; `crates/rb-app/src/player_rig.rs`; `crates/rb-app/src/player_anim.rs`; `crates/rb-app/src/player_layers.rs`; `crates/rb-app/src/scene3d.rs` |
 | `hud_rules`, `setpiece_ui`, `kit_setup`, `formation_screen`, `display`, `audio_settings` | HUD de reglamento, UI de pelota parada, editor de equipaciones, pantalla de formación, configuración de pantalla y de audio | `crates/rb-app/src/hud_rules.rs`; `crates/rb-app/src/setpiece_ui.rs`; `crates/rb-app/src/kit_setup.rs`; `crates/rb-app/src/formation_screen.rs`; `crates/rb-app/src/display.rs`; `crates/rb-app/src/audio_settings.rs` |
 
-Los 16 módulos se declaran en `crates/rb-app/src/main.rs:3-18`.
+Los 19 módulos se declaran en `crates/rb-app/src/main.rs:3-21`.
 
 ---
 

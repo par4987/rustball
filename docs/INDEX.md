@@ -9,7 +9,7 @@ Todo lo que vive en `docs/`. Las capturas y GIFs están en `media/`.
 
 ## Juego y presentación
 
-- [COMPETENCIA.md](COMPETENCIA.md) — qué presentamos en la Contextmaxxing Competition, pitch y hashtags.
+- [COMPETENCIA.md](COMPETENCIA.md) — qué presentamos en la Contextmaxxing Competition (cierre 18/12/2026), pitch y hashtags.
 - [PUBLICACION.md](PUBLICACION.md) — checklist de publicación en la competencia.
 - [REGLAS_Y_REFERENCIAS.md](REGLAS_Y_REFERENCIAS.md) — reglamento FIFA/IFAB (las 17 leyes) traducido al motor, con checklist priorizado.
 - [ESTRATEGIAS.md](ESTRATEGIAS.md) — sistemas tácticos de PES, FIFA y Football Manager, y diseño de la estrategia de Rustball.

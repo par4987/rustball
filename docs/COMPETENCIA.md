@@ -1,13 +1,17 @@
 # Rustball en la Contextmaxxing Competition
 
 Notas de preparación para la competición de Subquadratic
-(https://subq.ai/contextmax). Deadline: **martes 15 de diciembre de 2026, 23:59 PT**.
+(https://subq.ai/contextmax). Deadline: **viernes 18 de diciembre de 2026,
+23:59 PT** (extendida; en Argentina, sábado 19 a las 04:59).
 
 ## Qué presentamos
 
 **Rustball**: un juego de fútbol completo escrito en Rust, sin motor externo,
 con partido jugable (física, IA, reglas, set pieces, tanda de penales),
-competiciones, carrera, ser leyenda, entrenamiento y editor completo.
+playbook de pelota parada, competiciones (temporada, draft, series y escalera),
+carrera con cantera, desarrollo y retiro, ser leyenda, entrenamiento y editor
+completo.
+Multijugador local de 1 a 4 humanos y estadios con economía y mejoras.
 Render propio por software con ventana Win32 y migración a GPU (wgpu) opcional.
 Contenido 100% propio: equipos, jugadores, escudos y ligas generados por código.
 
@@ -87,8 +91,9 @@ El punto demostrable: decisiones que cruzan crates y archivos completos
 - [x] Repo público: https://github.com/par4987/rustball
 - [x] README con el uso de Savant (sección "Cómo se construyó").
 - [x] Sin material propietario en el repo (ver `docs/DATOS_REALES.md`).
-- [ ] Post en X con repo, demo, `#BuiltWithSavant #contest` y tag a `@subquadratic`.
-- [ ] Formulario de entrada completado (necesita también el link del post).
+- [x] Post en X con repo, demo, `#BuiltWithSavant #contest` y tag a `@subquadratic`:
+      https://x.com/pired314/status/2132921557769208013
+- [x] Formulario de entrada completado (con el link del post).
 
 ## Criterios de evaluación (cómo los cubrimos)
 

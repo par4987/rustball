@@ -10,6 +10,8 @@ sin motor externo. Equipos, jugadores, escudos y ligas se generan por código.
 - Amistoso, competición (con progreso guardado), carrera de técnico, ser leyenda,
   entrenamiento jugable y editor completo de equipos, jugadores, competiciones,
   reglas y formaciones.
+- El motor de competiciones además resuelve **draft**, **series al mejor de X** y
+  **escalera por divisiones** (`rb-comp`).
 - **Multijugador local de 1 a 4 humanos** (dos bloques de teclado y dos gamepads):
   1P vs PC, 1v1, co-op, 2v1 y 2v2, con controles asignables por jugador.
 
@@ -20,15 +22,26 @@ sin motor externo. Equipos, jugadores, escudos y ligas se generan por código.
   [REGLAS_Y_REFERENCIAS.md](docs/REGLAS_Y_REFERENCIAS.md).
 - Set pieces humanas (tiro libre, córner, penal, lateral y saque de arco),
   remates con variantes, pases apuntados y filtrados, gambeta, barrida, clima,
-  cámaras, repeticiones, intro y resumen con MVP.
-- **HUD moderno**: cursor del jugador controlado, anillo direccional con barra de
-  potencia y radar translúcido.
+  13 cámaras, repeticiones, intro y resumen con MVP.
+- **Playbook de pelota parada**: hasta cinco jugadas por equipo (córner, tiro
+  libre y lateral) con roles por jugador, asignación por tipo de jugada, zona y
+  botón, y transición que mantiene al equipo en el área mientras conserve la
+  pelota.
+- **Cambios y convocatoria configurables**: cantidad de cambios, ventanas,
+  banco, convocados por partido, ventanas extra en alargue y cambios de
+  emergencia por lesión o arquero expulsado.
+- **HUD moderno por widgets**: cursor del jugador controlado, anillo direccional
+  con barra de potencia, radar translúcido, tarjetas y panel de datos con
+  estadísticas, fatiga y momentum de cada equipo.
 - **Relato contextual con voz TTS argentina**: Piper TTS con `es_AR-daniela-high`
-  (o SAPI, o texto si no hay voz), más público y música de menú sintetizados.
+  (o SAPI, o texto si no hay voz) con síntesis asíncrona que no bloquea el hilo
+  del juego, más público y música de menú sintetizados.
 
 **Estrategia y formación**
 - **Formaciones editables con 3 contextos**: inicio, con pelota y sin pelota,
   cada uno con su alineación y validación propia.
+- **Posiciones secundarias**: cada jugador rinde en su puesto natural y en los
+  alternativos declarados, con un factor de afinidad menor.
 - **Game Plan avanzado**: instrucciones de equipo (presión, línea, amplitud,
   ritmo, estilo, marcaje, trampa de offside, agresividad, apoyo al ataque y
   fluidez), órdenes por jugador y 5 presets tácticos.
@@ -42,6 +55,8 @@ sin motor externo. Equipos, jugadores, escudos y ligas se generan por código.
 - **Estadios por equipo con economía**: gradas, asientos, techo, iluminación,
   césped e instalaciones, con mejoras por niveles, recaudación por partido,
   mantenimiento y factor de hinchada.
+- **Animación en capas**: locomoción, fintas y acciones mezcladas por parte del
+  cuerpo, sin que una capa pise las articulaciones de otra.
 
 ## Compilar y probar
 
@@ -75,7 +90,8 @@ Clásico).
   doble `A` centro raso · `Shift+D` tiro colocado · `Q+D` vaselina.
 - Gamepad (XInput, hasta 2): `A` pase · `B` centro · `X` remate · `Y` filtrado ·
   `LB` modificador · `RB` sprint · `LT` apuntado manual · `RT` tiro/freno ·
-  stick derecho filigrana o cambio dirigido.
+  stick derecho filigrana o cambio dirigido · vibración en los eventos del
+  partido.
 - Menús: `W/S` mover · `Enter` elegir · números como atajo · `B` volver ·
   `H` inicio · `M` mute · `Q` salir · también con mouse.
 
@@ -93,13 +109,13 @@ En multijugador el segundo bloque de teclado usa el numérico (`Num0` pasar,
 | crate | qué hace |
 |---|---|
 | `rb-core` | matemática 2D, RNG determinista, JSON propio, fechas y clima |
-| `rb-data` | modelo editable (equipos, jugadores, competiciones, reglas, formaciones, estadios), persistencia e importadores |
-| `rb-comp` | fixtures, tablas, llaves eliminatorias, temporada y formatos personalizados |
-| `rb-sim` | simulación de partido (física, IA, reglas, set pieces, tanda, entrenamiento) |
+| `rb-data` | modelo editable (equipos, jugadores, competiciones, reglas, formaciones, estadios), posiciones secundarias, ciclo de vida (desarrollo, retiro y cantera), persistencia e importadores |
+| `rb-comp` | fixtures, tablas, llaves eliminatorias, temporada, formatos personalizados, draft, series y escalera |
+| `rb-sim` | simulación de partido (física, IA, reglas, set pieces, playbook, tanda, entrenamiento) |
 | `rb-render` | framebuffer software, cancha y estadio, HUD, sprites, ventana Win32 y presentación GPU (wgpu) |
 | `rb-audio` | síntesis de sonidos, mezcla, ambiente de tribuna y clima, salida waveOut |
-| `rb-ui` | pantallas, modos offline, editor, carrera y Game Plan |
-| `rb-app` | binario `rustball`: bucle de juego en ventana, CLI y consola interactiva |
+| `rb-ui` | pantallas, modos offline, editor, carrera, Game Plan y playbook |
+| `rb-app` | binario `rustball`: bucle de juego en ventana, CLI, consola interactiva y animación en capas |
 
 Más detalle en [DESIGN.md](DESIGN.md) y [STATUS.md](STATUS.md). La arquitectura
 real del código (crates, dependencias y flujo de datos de un frame y de un
@@ -108,8 +124,8 @@ partido paso a paso en [docs/PARTIDO.md](docs/PARTIDO.md).
 
 ## Contenido y datos
 
-El mundo de ejemplo que genera el código tiene **262 equipos, 4716 jugadores y
-31 competiciones** (ligas y copas con divisiones y selecciones, inspiradas en la
+El mundo de ejemplo que genera el código tiene **734 equipos, 13212 jugadores y
+70 competiciones** (ligas y copas con divisiones y selecciones, inspiradas en la
 estructura de Argentina, Brasil, Inglaterra, España, Italia, Alemania y Francia),
 con nombres, escudos y colores ficticios creados por el propio proyecto. El
 mundo completo es JSON legible (`World::save` / `World::load`) y se puede editar
