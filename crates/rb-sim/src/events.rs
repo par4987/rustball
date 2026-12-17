@@ -3,6 +3,7 @@
 use rb_data::{PlayerId, TeamId};
 
 use crate::engine::RestartKind;
+use crate::playbook::{PlayEndReason, PlayKind};
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum MatchEventKind {
@@ -93,6 +94,23 @@ pub enum MatchEventKind {
     DroppedBall { team: TeamId },
     /// Doble toque del ejecutor de un reinicio.
     DoubleTouch { team: TeamId },
+    /// Se eligió una jugada preparada para un reinicio (biblioteca +
+    /// asignación por contexto y botón).
+    PlaySelected {
+        team: TeamId,
+        kind: PlayKind,
+        play: u16,
+        button: u8,
+    },
+    /// Se ejecutó el centro de una jugada preparada: empieza la fase extendida.
+    PlayExecuted { team: TeamId, play: u16 },
+    /// Terminó la fase extendida de una jugada preparada y se rearma la
+    /// formación.
+    PlayEnded {
+        team: TeamId,
+        play: u16,
+        reason: PlayEndReason,
+    },
 }
 
 /// Color de la tarjeta.

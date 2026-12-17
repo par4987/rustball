@@ -29,6 +29,10 @@ use crate::player::{
     SPRINT_SPEED_FACTOR,
 };
 use crate::positioning::{self, Situation, SituationInput};
+use crate::playbook::{
+    PlayAssignments, PlayEndReason, PlayError, PlayInfo, PlayKey, PlayKind, PlayLibrary,
+    PlayPhase, PlayRole, PlayTransition, SetPlay, MAX_PLAY_BUTTONS,
+};
 use crate::setpiece::{SetPieceAction, SetPieceOption, SetPieceSkill, SetPieceTaker};
 use crate::spatial;
 use crate::tactics::{
@@ -443,6 +447,11 @@ pub struct MatchStats {
     pub shield_fouls: [u32; 2],
     /// Lecturas balísticas del arquero (remates anticipados con su cruce).
     pub ballistic_reads: [u32; 2],
+    // -- métricas de jugadas preparadas --
+    /// Jugadas preparadas ejecutadas.
+    pub plays_executed: [u32; 2],
+    /// Segundos reales en fase extendida de jugada preparada.
+    pub play_extended_time: [f32; 2],
     // -- métricas de la IA sin balón --
     /// Desmarques, coberturas, intercepciones, offsides y goles de la IA sin
     /// balón (ver [`offball::OffBallMetrics`]).
@@ -635,6 +644,22 @@ struct SetPieceState {
     /// Ranura humana que controla al arquero en un penal (si hay humano
     /// defendiendo): sólo ella elige la estirada.
     keeper_slot: Option<usize>,
+}
+
+/// Jugada preparada en curso: la elegida para el reinicio, su reparto de roles
+/// congelado y la transición de salida.
+#[derive(Debug, Clone)]
+struct ActivePlay {
+    team: usize,
+    play: u16,
+    kind: PlayKind,
+    /// Botón con el que se eligió (1..N).
+    button: u8,
+    /// Reparto congelado al armar la jugada: jugador de la plantilla y rol.
+    assignments: Vec<(usize, PlayRole)>,
+    transition: PlayTransition,
+    /// El balón ya salió: corre la fase extendida.
+    executed: bool,
 }
 
 /// Vida máxima (en segundos reales: el vuelo del balón no se acelera) de una
@@ -1039,6 +1064,14 @@ pub struct MatchEngine {
     /// Contactos físicos entre jugadores registrados en el partido: la
     /// repetición de una tarjeta puede mostrar los cuerpos que chocaron.
     contacts: Vec<PlayerContact>,
+    /// Biblioteca de jugadas preparadas de cada equipo.
+    playbooks: [PlayLibrary; 2],
+    /// Asignación (tipo de jugada, zona del campo, botón) -> id de jugada.
+    play_assignments: [PlayAssignments; 2],
+    /// Botón de jugada elegido por cada equipo (1..N, ciclable).
+    play_button: [u8; 2],
+    /// Jugada preparada en curso (la del último reinicio ofensivo).
+    active_play: Option<ActivePlay>,
 }
 
 impl MatchEngine {
@@ -1164,6 +1197,10 @@ impl MatchEngine {
             injury_list: injury::InjuryList::new(),
             match_injuries: Vec::new(),
             contacts: Vec::new(),
+            playbooks: [PlayLibrary::new(), PlayLibrary::new()],
+            play_assignments: [PlayAssignments::new(), PlayAssignments::new()],
+            play_button: [1, 1],
+            active_play: None,
         };
         engine.rng = Rng::new(engine.config.seed);
         engine.begin_restart(RestartKind::Kickoff, 0, geometry::CENTER);
@@ -2680,6 +2717,18 @@ impl MatchEngine {
     // ---------------------------------------------------------------------
 
     fn begin_restart(&mut self, kind: RestartKind, team: usize, spot: Vec2) {
+        // Un reinicio nuevo cierra la jugada preparada anterior: la fase
+        // extendida termina acá (salida por lateral/fondo, falta, nuevo saque).
+        let played = self
+            .active_play
+            .as_ref()
+            .map(|active| active.executed)
+            .unwrap_or(false);
+        if played {
+            self.end_active_play(PlayEndReason::Restart);
+        } else {
+            self.active_play = None;
+        }
         // Una tarjeta diferida se muestra al detenerse el juego.
         self.flush_pending_card();
         // Un pase en curso no llega a destino si el juego se detiene.
@@ -2760,6 +2809,11 @@ impl MatchEngine {
         }
         if kind == RestartKind::Penalty {
             self.setup_penalty(team);
+        }
+        // Jugada preparada: se resuelve por (tipo, zona, botón) y se arma el
+        // reparto del área antes de acomodar a los jugadores.
+        if let Some(play_kind) = PlayKind::from_restart(kind) {
+            self.arm_active_play(team, play_kind, spot);
         }
         self.enforce_restart_distance(kind, team);
         // El saque de arco tiene su propia formación de salida y de presión.
@@ -3258,6 +3312,29 @@ impl MatchEngine {
     /// la jugada (`progress` 0..1): los atacantes se abren hacia el arco y los
     /// marcadores los acompañan. Devuelve `(equipo, jugador, punto)`.
     fn corner_plan(&self, attacking: usize, progress: f32) -> Vec<(usize, usize, Vec2)> {
+        // Una jugada preparada manda sobre el reparto automático mientras el
+        // córner se está ejecutando.
+        if let Some(active) = self.active_play.as_ref() {
+            if active.team == attacking && active.kind == PlayKind::Corner && !active.executed {
+                if let Some(spots) = self.play_box_spots(attacking, progress) {
+                    let mut plan = self.box_plan_from_spots(attacking, &spots);
+                    // El ejecutor acompaña desde el córner.
+                    let dir = self.teams[attacking].attacking_dir;
+                    let taker = self
+                        .set_piece
+                        .as_ref()
+                        .filter(|piece| piece.team == attacking)
+                        .map(|piece| piece.taker)
+                        .or_else(|| self.assigned_taker(attacking, RestartKind::Corner))
+                        .or_else(|| self.nearest_outfield(attacking, self.ball.pos));
+                    if let Some(taker) = taker {
+                        let spot = self.ball.pos + Vec2::new(-dir * 0.7, 0.0);
+                        plan.push((attacking, taker, geometry::clamp_to_pitch(spot)));
+                    }
+                    return plan;
+                }
+            }
+        }
         let defending = 1 - attacking;
         let dir = self.teams[attacking].attacking_dir;
         let side = geometry::attacking_goal(dir);
@@ -3793,6 +3870,492 @@ impl MatchEngine {
             .map(|(i, _)| i)
     }
 
+    // ------------------------------------------------------------------
+    // Jugadas preparadas (playbook)
+    // ------------------------------------------------------------------
+
+    /// Biblioteca de jugadas preparadas del equipo (0 = local, 1 = visitante).
+    pub fn play_library(&self, team: usize) -> &PlayLibrary {
+        &self.playbooks[team.min(1)]
+    }
+
+    /// Biblioteca editable del equipo: alta, baja y edición de jugadas.
+    pub fn play_library_mut(&mut self, team: usize) -> &mut PlayLibrary {
+        &mut self.playbooks[team.min(1)]
+    }
+
+    /// Alta de una jugada en la biblioteca del equipo.
+    pub fn add_play(&mut self, team: usize, play: SetPlay) -> Result<(), PlayError> {
+        self.playbooks[team.min(1)].add(play)
+    }
+
+    /// Baja de una jugada: también borra sus asignaciones.
+    pub fn remove_play(&mut self, team: usize, id: u16) -> Option<SetPlay> {
+        let team = team.min(1);
+        self.play_assignments[team].clear_play(id);
+        self.playbooks[team].remove(id)
+    }
+
+    /// Asignaciones (tipo, zona, botón) -> jugada del equipo.
+    pub fn play_assignments(&self, team: usize) -> &PlayAssignments {
+        &self.play_assignments[team.min(1)]
+    }
+
+    /// Asignaciones editables del equipo.
+    pub fn play_assignments_mut(&mut self, team: usize) -> &mut PlayAssignments {
+        &mut self.play_assignments[team.min(1)]
+    }
+
+    /// Asigna una jugada a una clave. Falla si la jugada no está en la
+    /// biblioteca o si el botón no es válido.
+    pub fn set_play_assignment(
+        &mut self,
+        team: usize,
+        key: PlayKey,
+        play: u16,
+    ) -> Result<(), PlayError> {
+        let team = team.min(1);
+        if self.playbooks[team].get(play).is_none() {
+            return Err(PlayError::NotFound);
+        }
+        self.play_assignments[team].set(key, play)
+    }
+
+    /// Borra la asignación de una clave y devuelve la jugada que tenía.
+    pub fn clear_play_assignment(&mut self, team: usize, key: PlayKey) -> Option<u16> {
+        self.play_assignments[team.min(1)].clear(key)
+    }
+
+    /// Jugada resuelta para (tipo, posición del balón, botón), si hay.
+    pub fn resolve_play(
+        &self,
+        team: usize,
+        kind: PlayKind,
+        spot: Vec2,
+        button: u8,
+    ) -> Option<u16> {
+        let team = team.min(1);
+        self.play_assignments[team].resolve(kind, spot, self.teams[team].attacking_dir, button)
+    }
+
+    /// Botón de jugada elegido por el equipo.
+    pub fn play_button(&self, team: usize) -> u8 {
+        self.play_button[team.min(1)]
+    }
+
+    /// Fija el botón de jugada (1..=[`MAX_PLAY_BUTTONS`]).
+    pub fn set_play_button(&mut self, team: usize, button: u8) -> bool {
+        if button == 0 || button > MAX_PLAY_BUTTONS {
+            return false;
+        }
+        self.play_button[team.min(1)] = button;
+        true
+    }
+
+    /// Contexto de la jugada en curso: tipo de reinicio y posición del balón.
+    fn play_context(&self, team: usize) -> Option<(PlayKind, Vec2)> {
+        if let Some(active) = self.active_play.as_ref() {
+            if active.team == team {
+                return Some((active.kind, self.ball.pos));
+            }
+        }
+        match self.phase {
+            MatchPhase::Restart { kind, team: t } | MatchPhase::SetPiece { kind, team: t }
+                if t == team =>
+            {
+                PlayKind::from_restart(kind).map(|kind| (kind, self.restart_spot))
+            }
+            _ => None,
+        }
+    }
+
+    /// Cicla el botón de jugada en el contexto actual y devuelve la jugada
+    /// resuelta. Si el reinicio todavía no se ejecutó, rearma la jugada con el
+    /// botón nuevo.
+    pub fn cycle_play(&mut self, team: usize, delta: isize) -> Option<u16> {
+        let team = team.min(1);
+        let (kind, spot) = self.play_context(team)?;
+        let dir = self.teams[team].attacking_dir;
+        let next =
+            self.play_assignments[team].cycle(kind, spot, dir, self.play_button[team], delta)?;
+        self.play_button[team] = next;
+        if self
+            .active_play
+            .as_ref()
+            .map(|active| !active.executed)
+            .unwrap_or(false)
+        {
+            self.arm_active_play(team, kind, spot);
+        }
+        self.resolve_play(team, kind, spot, next)
+    }
+
+    /// Cicla entre las jugadas activas de la biblioteca (sin depender del
+    /// contexto): devuelve la elegida.
+    pub fn cycle_active_play(&self, team: usize, delta: isize) -> Option<u16> {
+        let team = team.min(1);
+        let current = self.active_play.as_ref().map(|active| active.play);
+        self.playbooks[team].cycle_active(current, delta)
+    }
+
+    /// Información pública de la jugada preparada en curso.
+    pub fn active_play_info(&self) -> Option<PlayInfo> {
+        let active = self.active_play.as_ref()?;
+        let name = self.playbooks[active.team]
+            .get(active.play)
+            .map(|play| play.name.clone())
+            .unwrap_or_default();
+        Some(PlayInfo {
+            team: active.team,
+            play: active.play,
+            name,
+            kind: active.kind,
+            button: active.button,
+            phase: active.transition.phase,
+            seconds_left: active.transition.seconds_left(),
+        })
+    }
+
+    /// Fase de la jugada preparada en curso.
+    pub fn play_phase(&self) -> Option<PlayPhase> {
+        self.active_play
+            .as_ref()
+            .map(|active| active.transition.phase)
+    }
+
+    /// Segundos que le quedan a la fase extendida de la jugada en curso.
+    pub fn play_seconds_left(&self) -> Option<f32> {
+        self.active_play
+            .as_ref()
+            .map(|active| active.transition.seconds_left())
+    }
+
+    /// Elige la jugada asignada para el reinicio y congela el reparto de roles.
+    fn arm_active_play(&mut self, team: usize, kind: PlayKind, spot: Vec2) {
+        let button = self.play_button[team];
+        let Some(id) = self.resolve_play(team, kind, spot, button) else {
+            self.active_play = None;
+            return;
+        };
+        let Some(play) = self.playbooks[team].get(id).cloned() else {
+            self.active_play = None;
+            return;
+        };
+        let assignments = self.assign_play_roles(team, &play);
+        self.active_play = Some(ActivePlay {
+            team,
+            play: id,
+            kind,
+            button,
+            assignments,
+            transition: PlayTransition::ready(team, id),
+            executed: false,
+        });
+        let team_id = self.team_id(team);
+        self.event(MatchEventKind::PlaySelected {
+            team: team_id,
+            kind,
+            play: id,
+            button,
+        });
+    }
+
+    /// Reparte los roles de la jugada entre los jugadores en cancha: respeta
+    /// los asignados a mano y elige al mejor para cada rol si no.
+    fn assign_play_roles(&self, team: usize, play: &SetPlay) -> Vec<(usize, PlayRole)> {
+        let restart_kind = match play.kind {
+            PlayKind::Corner => RestartKind::Corner,
+            PlayKind::FreeKick => RestartKind::FreeKick,
+            PlayKind::ThrowIn => RestartKind::ThrowIn,
+        };
+        let taker = self
+            .set_piece
+            .as_ref()
+            .filter(|piece| piece.team == team)
+            .map(|piece| piece.taker)
+            .or_else(|| self.assigned_taker(team, restart_kind));
+        let mut used: Vec<usize> = taker.into_iter().collect();
+        let mut assignments = Vec::new();
+        for instruction in &play.instructions {
+            let explicit = instruction.player.filter(|index| {
+                !used.contains(index)
+                    && self.teams[team]
+                        .players
+                        .get(*index)
+                        .map(|p| p.on_pitch && !p.sent_off && !p.is_goalkeeper())
+                        .unwrap_or(false)
+            });
+            let candidate = explicit.or_else(|| {
+                let mut candidates: Vec<usize> = self.teams[team]
+                    .players
+                    .iter()
+                    .enumerate()
+                    .filter(|(i, p)| {
+                        p.on_pitch && !p.sent_off && !p.is_goalkeeper() && !used.contains(i)
+                    })
+                    .map(|(i, _)| i)
+                    .collect();
+                candidates.sort_by(|a, b| {
+                    let score = |index: usize| {
+                        let p = &self.teams[team].players[index];
+                        let attributes = p.attributes;
+                        match instruction.role {
+                            PlayRole::NearPost
+                            | PlayRole::FarPost
+                            | PlayRole::Block
+                            | PlayRole::Decoy => p.header_rating(),
+                            PlayRole::CheckBack | PlayRole::ShortPass => {
+                                attributes.passing as f32 * 0.5
+                                    + attributes.ball_control as f32 * 0.3
+                                    + attributes.dribbling as f32 * 0.2
+                            }
+                            PlayRole::SecondWave => {
+                                attributes.shooting as f32 * 0.6
+                                    + attributes.finishing as f32 * 0.4
+                            }
+                        }
+                    };
+                    score(*b)
+                        .partial_cmp(&score(*a))
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                        .then(a.cmp(b))
+                });
+                candidates.first().copied()
+            });
+            if let Some(index) = candidate {
+                used.push(index);
+                assignments.push((index, instruction.role));
+            }
+        }
+        assignments
+    }
+
+    /// Puntos del área de la jugada preparada en curso: (jugador, rol, punto).
+    /// `progress` 0..1 anima los movimientos; cada instrucción con `delay`
+    /// entra más tarde.
+    fn play_box_spots(
+        &self,
+        team: usize,
+        progress: f32,
+    ) -> Option<Vec<(usize, PlayRole, Vec2)>> {
+        let active = self.active_play.as_ref().filter(|active| active.team == team)?;
+        let play = self.playbooks[team].get(active.play)?;
+        let ball = geometry::clamp_to_pitch(self.ball.pos);
+        let dir = self.teams[team].attacking_dir;
+        let line_x = geometry::attacking_goal(dir).x();
+        let goal_y = geometry::CENTER.y;
+        let near = if ball.y < goal_y { -1.0 } else { 1.0 };
+        let inward = -dir;
+        let to_field = (geometry::CENTER - ball).normalized_or(Vec2::X);
+        let progress = progress.clamp(0.0, 1.0);
+        let mut spots = Vec::new();
+        for (player, role) in &active.assignments {
+            let delay = play
+                .instruction(*role)
+                .map(|instruction| instruction.delay)
+                .unwrap_or(0.0);
+            let step = ((progress - delay) / (1.0 - delay).max(0.05)).clamp(0.0, 1.0);
+            let run = Vec2::new(dir * step * 1.4, -near * step * 0.9) * 0.35;
+            let spot = match role {
+                PlayRole::Block => Vec2::new(line_x + inward * 5.2, goal_y + near * 0.6),
+                PlayRole::NearPost => Vec2::new(line_x + inward * 4.8, goal_y + near * 2.4),
+                PlayRole::FarPost => Vec2::new(line_x + inward * 7.2, goal_y - near * 3.2),
+                PlayRole::CheckBack => {
+                    Vec2::new(line_x + inward * 13.0, goal_y + near * 2.0)
+                        - Vec2::new(dir * step * 3.0, 0.0)
+                }
+                PlayRole::Decoy => Vec2::new(
+                    line_x + inward * (4.2 + step * 1.8),
+                    goal_y + near * (3.4 - step * 6.0),
+                ),
+                PlayRole::ShortPass => ball + to_field * 8.5,
+                PlayRole::SecondWave => {
+                    Vec2::new(line_x + inward * 15.5, goal_y + near * 5.0)
+                }
+            };
+            let offset = if role.is_box() { run } else { Vec2::ZERO };
+            spots.push((*player, *role, geometry::clamp_to_pitch(spot + offset)));
+        }
+        Some(spots)
+    }
+
+    /// Reparto de posiciones de un balón parado ofensivo: atacantes en sus
+    /// puntos y defensores marcando (el señuelo arrastra a su marca).
+    fn box_plan_from_spots(
+        &self,
+        team: usize,
+        spots: &[(usize, PlayRole, Vec2)],
+    ) -> Vec<(usize, usize, Vec2)> {
+        let defending = 1 - team;
+        let dir = self.teams[team].attacking_dir;
+        let mut plan: Vec<(usize, usize, Vec2)> = spots
+            .iter()
+            .filter(|(_, role, _)| role.is_box())
+            .map(|(player, _, spot)| (team, *player, *spot))
+            .collect();
+        let mut defenders: Vec<usize> = self.teams[defending]
+            .players
+            .iter()
+            .enumerate()
+            .filter(|(_, p)| p.on_pitch && !p.sent_off && !p.is_goalkeeper())
+            .map(|(i, _)| i)
+            .collect();
+        defenders.sort_by_key(|i| {
+            let p = &self.teams[defending].players[*i];
+            let priority = match p.role {
+                crate::ai::AiRole::Defender => 0,
+                crate::ai::AiRole::Midfielder => 1,
+                crate::ai::AiRole::Attacker => 2,
+                crate::ai::AiRole::Goalkeeper => 3,
+            };
+            (priority, p.formation_slot, *i)
+        });
+        for (rank, (_, role, spot)) in spots
+            .iter()
+            .filter(|(_, role, _)| role.is_box())
+            .enumerate()
+        {
+            let Some(defender) = defenders.get(rank) else {
+                break;
+            };
+            // El marcador del señuelo lo persigue de cerca: el señuelo arrastra
+            // la marca hacia donde corre.
+            let offset = match role {
+                PlayRole::Decoy => Vec2::new(dir * 0.6, 0.0),
+                _ => Vec2::new(dir * 0.95, if rank % 2 == 0 { 0.45 } else { -0.45 }),
+            };
+            plan.push((
+                defending,
+                *defender,
+                geometry::clamp_to_pitch(*spot + offset),
+            ));
+        }
+        if let Some(gk) = self.teams[defending].goalkeeper_index() {
+            plan.push((
+                defending,
+                gk,
+                Vec2::new(
+                    geometry::attacking_goal(dir).x() - dir * 0.6,
+                    geometry::CENTER.y,
+                ),
+            ));
+        }
+        plan
+    }
+
+    /// Plan de la jugada preparada para la fase extendida. Se suelta si el
+    /// rival se lleva la pelota (la defensa repliega).
+    fn play_attack_plan(&self) -> Option<Vec<(usize, usize, Vec2)>> {
+        let active = self.active_play.as_ref()?;
+        if !active.executed || !active.transition.is_extended() {
+            return None;
+        }
+        if self
+            .ball
+            .owner
+            .map(|owner| owner.team != active.team)
+            .unwrap_or(false)
+        {
+            return None;
+        }
+        let team = active.team;
+        let spots = self.play_box_spots(team, 1.0)?;
+        Some(self.box_plan_from_spots(team, &spots))
+    }
+
+    /// Destinatario del centro de la jugada preparada en curso: el jugador
+    /// preferido de la jugada o el que cumple su rol objetivo.
+    fn play_cross_target(&self, team: usize) -> Option<usize> {
+        let active = self.active_play.as_ref().filter(|active| active.team == team)?;
+        let play = self.playbooks[team].get(active.play)?;
+        let eligible = |index: usize| {
+            self.teams[team]
+                .players
+                .get(index)
+                .map(|p| p.on_pitch && !p.sent_off)
+                .unwrap_or(false)
+        };
+        play.preferred_target
+            .filter(|index| eligible(*index))
+            .or_else(|| {
+                let role = play.target_role?;
+                active
+                    .assignments
+                    .iter()
+                    .find(|(_, assigned)| *assigned == role)
+                    .map(|(index, _)| *index)
+            })
+    }
+
+    /// Timing (0..1) de la jugada preparada en curso; 0.5 si no hay jugada.
+    fn active_play_timing(&self, team: usize) -> f32 {
+        self.active_play
+            .as_ref()
+            .filter(|active| active.team == team)
+            .and_then(|active| self.playbooks[team].get(active.play))
+            .map(|play| play.timing)
+            .unwrap_or(0.5)
+    }
+
+    /// La jugada preparada ya salió: arranca su fase extendida y se registra.
+    fn mark_play_executed(&mut self) {
+        let Some(active) = self.active_play.as_mut() else {
+            return;
+        };
+        if active.executed {
+            return;
+        }
+        active.executed = true;
+        active.transition.executed();
+        let team = active.team;
+        let play = active.play;
+        self.stats.plays_executed[team] += 1;
+        let team_id = self.team_id(team);
+        self.event(MatchEventKind::PlayExecuted { team: team_id, play });
+    }
+
+    /// Cierra la jugada preparada en curso con su motivo.
+    fn end_active_play(&mut self, reason: PlayEndReason) {
+        let Some(active) = self.active_play.take() else {
+            return;
+        };
+        let team_id = self.team_id(active.team);
+        self.event(MatchEventKind::PlayEnded {
+            team: team_id,
+            play: active.play,
+            reason,
+        });
+    }
+
+    /// Avanza la transición de salida de la jugada preparada: se mantiene en el
+    /// área mientras el equipo atacante conserve la pelota en zona de ataque,
+    /// con histéresis y tope de tiempo.
+    fn update_play_transition(&mut self, dt: f32) {
+        let Some(active) = self.active_play.as_ref() else {
+            return;
+        };
+        if !active.executed {
+            return;
+        }
+        let team = active.team;
+        let mut transition = active.transition;
+        let possession = self.ball.owner.map(|owner| owner.team);
+        let reason = transition.update(
+            dt,
+            possession,
+            self.ball.pos,
+            self.teams[team].attacking_dir,
+        );
+        if let Some(reason) = reason {
+            self.end_active_play(reason);
+            return;
+        }
+        if let Some(active) = self.active_play.as_mut() {
+            active.transition = transition;
+        }
+        self.stats.play_extended_time[team] += dt;
+    }
+
     /// Prepara un tiro libre, córner o penal para que lo ejecute el humano
     /// (o, en un penal, para que el arquero humano elija su estirada).
     fn enter_set_piece(&mut self) {
@@ -4202,6 +4765,29 @@ impl MatchEngine {
             to_field: (geometry::CENTER - ball).normalized_or(Vec2::X),
             run: Vec2::ZERO,
         };
+        // Una jugada preparada manda sobre el reparto manual/automático.
+        let play_spots = self
+            .active_play
+            .as_ref()
+            .filter(|active| active.team == attacking && active.kind == PlayKind::FreeKick)
+            .and_then(|_| self.play_box_spots(attacking, 0.0));
+        if let Some(spots) = play_spots {
+            for (index, role, spot) in spots {
+                if !role.is_box() {
+                    continue;
+                }
+                let p = &mut self.teams[attacking].players[index];
+                if playable {
+                    p.pos = spot;
+                    p.vel = Vec2::ZERO;
+                }
+                p.target = spot;
+                p.sprint = true;
+            }
+            // Ley 13: el atacante deja al menos 1 m desde la barrera.
+            self.keep_attackers_off_wall(attacking, 1.0);
+            return;
+        }
         for (index, role) in self.set_piece_roles(attacking, RestartKind::FreeKick) {
             if !role.is_box() {
                 continue;
@@ -4590,27 +5176,32 @@ impl MatchEngine {
                     (geometry::PITCH_WIDTH / 2.0 + aim.y.clamp(-1.0, 1.0) * 7.0)
                         .clamp(8.0, geometry::PITCH_WIDTH - 8.0),
                 );
+                // Destinatario de la jugada preparada: el centro va a él
+                // aunque haya otro cabeceador mejor ubicado.
+                let play_target = self.play_cross_target(team);
                 // El centro busca a un compañero que ataca el área: el más
                 // cercano al punto apuntado y con mejor remate.
                 let mut best: Option<(usize, f32)> = None;
-                for (i, mate) in self.teams[team].players.iter().enumerate() {
-                    if i == taker
-                        || !mate.on_pitch
-                        || mate.sent_off
-                        || mate.is_goalkeeper()
-                        || !geometry::in_penalty_area(mate.pos, goal_side)
-                    {
-                        continue;
-                    }
-                    let score = -mate.pos.distance(aimed)
-                        + mate.attributes.finishing as f32 * 0.04
-                        + if mate.break_timer > 0.0 { 6.0 } else { 0.0 };
-                    if best.map(|(_, s)| score > s).unwrap_or(true) {
-                        best = Some((i, score));
+                if play_target.is_none() {
+                    for (i, mate) in self.teams[team].players.iter().enumerate() {
+                        if i == taker
+                            || !mate.on_pitch
+                            || mate.sent_off
+                            || mate.is_goalkeeper()
+                            || !geometry::in_penalty_area(mate.pos, goal_side)
+                        {
+                            continue;
+                        }
+                        let score = -mate.pos.distance(aimed)
+                            + mate.attributes.finishing as f32 * 0.04
+                            + if mate.break_timer > 0.0 { 6.0 } else { 0.0 };
+                        if best.map(|(_, s)| score > s).unwrap_or(true) {
+                            best = Some((i, score));
+                        }
                     }
                 }
-                let (target, receiver) = match best {
-                    Some((i, _)) => {
+                let (target, receiver) = match play_target.or(best.map(|(i, _)| i)) {
+                    Some(i) => {
                         let mate = &self.teams[team].players[i];
                         (
                             geometry::clamp_to_pitch(mate.pos + mate.vel * 0.25),
@@ -4620,7 +5211,10 @@ impl MatchEngine {
                     None => (aimed, None),
                 };
                 let distance = pos.distance(target);
-                let apex = (2.8 + distance * 0.06).clamp(3.2, 5.5);
+                // Timing de la jugada: más anticipación, centro más colgado.
+                let timing = self.active_play_timing(team);
+                let apex =
+                    ((2.8 + distance * 0.06) * (0.85 + timing * 0.30)).clamp(3.0, 5.8);
                 self.arc_kick(owner, target, apex, true, receiver);
             }
             RestartKind::FreeKick => {
@@ -4646,22 +5240,32 @@ impl MatchEngine {
                         self.free_kick_shot(owner, distance, power, aim.y);
                     }
                     _ => {
-                        let target = Vec2::new(
-                            match goal_side {
-                                GoalSide::Left => 12.0,
-                                GoalSide::Right => geometry::PITCH_LENGTH - 12.0,
-                            },
-                            (geometry::PITCH_WIDTH / 2.0 + aim.y.clamp(-1.0, 1.0) * 8.0)
-                                .clamp(8.0, geometry::PITCH_WIDTH - 8.0),
-                        );
-                        self.arc_kick(owner, target, 5.5, true, None);
+                        let play_target = self.play_cross_target(team);
+                        let target = match play_target {
+                            Some(index) => {
+                                let mate = &self.teams[team].players[index];
+                                geometry::clamp_to_pitch(mate.pos + mate.vel * 0.25)
+                            }
+                            None => Vec2::new(
+                                match goal_side {
+                                    GoalSide::Left => 12.0,
+                                    GoalSide::Right => geometry::PITCH_LENGTH - 12.0,
+                                },
+                                (geometry::PITCH_WIDTH / 2.0 + aim.y.clamp(-1.0, 1.0) * 8.0)
+                                    .clamp(8.0, geometry::PITCH_WIDTH - 8.0),
+                            ),
+                        };
+                        self.arc_kick(owner, target, 5.5, true, play_target);
                     }
                 }
             }
             RestartKind::ThrowIn => {
                 // Lateral con las manos (Ley 15): el balón sale de las manos a
                 // la altura de la cabeza y llega al campo como un lanzamiento.
-                let mut target = geometry::clamp_to_pitch(pos + aim * (12.0 + power * 18.0));
+                let mut target = match self.play_cross_target(team) {
+                    Some(index) => geometry::clamp_to_pitch(self.teams[team].players[index].pos),
+                    None => geometry::clamp_to_pitch(pos + aim * (12.0 + power * 18.0)),
+                };
                 // Tiene que entrar al campo: si el apuntado se va por la línea,
                 // se corrige hacia adentro.
                 if pos.y <= 0.5 {
@@ -4696,6 +5300,10 @@ impl MatchEngine {
                 self.arc_kick(owner, target, apex, true, receiver);
             }
             _ => {}
+        }
+        // La jugada preparada ya salió: arranca su fase extendida.
+        if PlayKind::from_restart(kind).is_some() {
+            self.mark_play_executed();
         }
         // El ejecutor queda marcado: si vuelve a tocar el balón antes que
         // cualquier otro, es doble toque (Leyes 13 a 17). Además, un tiro libre
@@ -4854,11 +5462,15 @@ impl MatchEngine {
 
         let ball_pos = self.ball.pos;
         let possession = self.ball.owner.map(|o| o.team);
+        // Transición de salida de la jugada preparada: se sostiene en el área
+        // mientras se conserve la pelota en ataque, con histéresis y tope.
+        self.update_play_transition(dt);
         // En un córner, los jugadores asignados sostienen su posición en el
         // área y se mueven con la jugada en vez de volver a la formación.
         let corner_plan = self
             .corner_progress()
-            .map(|(team, progress)| self.corner_plan(team, progress));
+            .map(|(team, progress)| self.corner_plan(team, progress))
+            .or_else(|| self.play_attack_plan());
 
         let mut chaser = [None::<usize>; 2];
         for t in 0..2 {
@@ -11505,6 +12117,20 @@ impl MatchEngine {
         let conceding = 1 - scoring;
         self.momentum[scoring] = (self.momentum[scoring] + amount).clamp(-1.0, 1.0);
         self.momentum[conceding] = (self.momentum[conceding] - amount).clamp(-1.0, 1.0);
+    }
+
+    /// Charla técnica: ajusta el momentum del equipo (acotado a -1..1). Sirve
+    /// para subirle la confianza al propio equipo o bajársela al rival.
+    pub fn apply_team_talk(&mut self, team: usize, delta: f32) {
+        if team > 1 || !delta.is_finite() {
+            return;
+        }
+        self.momentum[team] = (self.momentum[team] + delta).clamp(-1.0, 1.0);
+    }
+
+    /// Momentum actual del equipo (-1..1): confianza tras goles y charlas.
+    pub fn team_momentum(&self, team: usize) -> f32 {
+        self.momentum[team.min(1)]
     }
 
     /// El árbitro acompaña la jugada: corre por detrás y a un costado del balón,
@@ -21360,6 +21986,358 @@ mod tests {
         );
         // El promedio a tiempo no se contamina con los rearmes fuera de plazo.
         assert!(metrics.average_rearm_seconds() <= REARM_WINDOW + 0.01);
+    }
+
+    // ------------------------------------------------------------------
+    // Jugadas preparadas de pelota parada
+    // ------------------------------------------------------------------
+
+    use crate::playbook::{PlayInstruction, PlaySector, PlaySide};
+
+    /// Punto de córner del equipo 0: `left` es la banda izquierda del que
+    /// ataca según su dirección de ataque.
+    fn corner_spot(e: &MatchEngine, left: bool) -> Vec2 {
+        let dir = e.teams[0].attacking_dir;
+        let y = if (dir > 0.0) == left {
+            geometry::PITCH_WIDTH
+        } else {
+            0.0
+        };
+        Vec2::new(geometry::attacking_goal(dir).x(), y)
+    }
+
+    /// Jugada de córner de ejemplo con los roles del pedido.
+    fn sample_play(id: u16, kind: PlayKind, target: Option<usize>) -> SetPlay {
+        let mut play = SetPlay::new(id, format!("Jugada {id}"), kind)
+            .with_instructions(vec![
+                PlayInstruction::new(PlayRole::NearPost),
+                PlayInstruction::new(PlayRole::FarPost),
+                PlayInstruction::new(PlayRole::Decoy).with_delay(0.2),
+                PlayInstruction::new(PlayRole::SecondWave),
+            ])
+            .with_timing(0.7);
+        play.preferred_target = target;
+        play
+    }
+
+    fn outfield(e: &MatchEngine, team: usize) -> usize {
+        e.teams[team]
+            .on_pitch_indices()
+            .into_iter()
+            .find(|index| !e.teams[team].players[*index].is_goalkeeper())
+            .unwrap()
+    }
+
+    /// Arma y ejecuta un córner con la jugada `id` asignada al botón 1.
+    fn armed_corner_play(e: &mut MatchEngine, play: SetPlay) {
+        e.set_human_team(Some(0));
+        let id = play.id;
+        e.add_play(0, play).unwrap();
+        e.set_play_assignment(0, PlayKey::corner(PlaySide::Left, 1), id)
+            .unwrap();
+        let spot = corner_spot(e, true);
+        e.begin_restart(RestartKind::Corner, 0, spot);
+    }
+
+    #[test]
+    fn a_play_assignment_shapes_the_corner_plan() {
+        let mut e = engine(CompetitionRules::standard(), 1300);
+        let target = outfield(&e, 0);
+        armed_corner_play(&mut e, sample_play(22, PlayKind::Corner, Some(target)));
+        let info = e.active_play_info().expect("jugada armada");
+        assert_eq!(info.play, 22);
+        assert_eq!(info.button, 1);
+        assert_eq!(info.phase, PlayPhase::Ready);
+        assert_eq!(e.play_phase(), Some(PlayPhase::Ready));
+        // El reparto congelado incluye los roles de la jugada.
+        let roles: Vec<PlayRole> = e
+            .active_play
+            .as_ref()
+            .unwrap()
+            .assignments
+            .iter()
+            .map(|(_, role)| *role)
+            .collect();
+        assert!(roles.contains(&PlayRole::NearPost));
+        assert!(roles.contains(&PlayRole::FarPost));
+        assert!(roles.contains(&PlayRole::Decoy));
+        assert!(roles.contains(&PlayRole::SecondWave));
+        // Nadie cumple dos roles.
+        let mut players: Vec<usize> = e
+            .active_play
+            .as_ref()
+            .unwrap()
+            .assignments
+            .iter()
+            .map(|(player, _)| *player)
+            .collect();
+        players.sort_unstable();
+        let unique = players.len();
+        players.dedup();
+        assert_eq!(players.len(), unique);
+        // El evento de selección queda registrado para el HUD.
+        assert!(e.events().iter().any(|ev| matches!(
+            &ev.kind,
+            MatchEventKind::PlaySelected {
+                play: 22,
+                button: 1,
+                ..
+            }
+        )));
+    }
+
+    #[test]
+    fn the_preferred_target_receives_the_corner_cross() {
+        let mut e = engine(CompetitionRules::standard(), 1301);
+        let target = outfield(&e, 0);
+        armed_corner_play(&mut e, sample_play(22, PlayKind::Corner, Some(target)));
+        let spot = corner_spot(&e, true);
+        let taker = e
+            .assigned_taker(0, RestartKind::Corner)
+            .or_else(|| e.nearest_outfield(0, spot))
+            .unwrap();
+        let aim = (e.attacking_goal(0) - spot).normalized_or(Vec2::X);
+        assert!(e.take_set_piece_inner(
+            RestartKind::Corner,
+            0,
+            taker,
+            aim,
+            0.6,
+            Some(SetPieceAction::Cross),
+        ));
+        let flight = e.pass_flight.expect("el centro queda registrado");
+        assert_eq!(flight.player, target, "el centro busca al destinatario");
+        // La jugada pasó a fase extendida y quedó contada.
+        assert_eq!(e.play_phase(), Some(PlayPhase::Extended));
+        assert_eq!(e.stats.plays_executed[0], 1);
+        assert!(e.events().iter().any(|ev| matches!(
+            &ev.kind,
+            MatchEventKind::PlayExecuted { play: 22, .. }
+        )));
+    }
+
+    #[test]
+    fn a_decoy_drags_his_marker_toward_the_goal() {
+        let mut e = engine(CompetitionRules::standard(), 1302);
+        armed_corner_play(&mut e, sample_play(23, PlayKind::Corner, None));
+        let decoy = e
+            .active_play
+            .as_ref()
+            .unwrap()
+            .assignments
+            .iter()
+            .find(|(_, role)| *role == PlayRole::Decoy)
+            .map(|(player, _)| *player)
+            .unwrap();
+        let decoy_spot = |plan: &[(usize, usize, Vec2)]| {
+            plan.iter()
+                .find(|(team, player, _)| *team == 0 && *player == decoy)
+                .map(|(_, _, spot)| *spot)
+                .unwrap()
+        };
+        let marker = |plan: &[(usize, usize, Vec2)], spot: Vec2| {
+            plan.iter()
+                .filter(|(team, _, _)| *team == 1)
+                .map(|(_, _, mark)| *mark)
+                .min_by(|a, b| {
+                    a.distance(spot)
+                        .partial_cmp(&b.distance(spot))
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                })
+                .unwrap()
+        };
+        let early = e.corner_plan(0, 0.0);
+        let late = e.corner_plan(0, 1.0);
+        let early_decoy = decoy_spot(&early);
+        let late_decoy = decoy_spot(&late);
+        assert!(early_decoy.distance(late_decoy) > 3.0, "el señuelo corre");
+        let early_mark = marker(&early, early_decoy);
+        let late_mark = marker(&late, late_decoy);
+        assert!(
+            early_mark.distance(early_decoy) < 2.0,
+            "el marcador del señuelo lo sigue de cerca"
+        );
+        assert!(
+            late_mark.distance(late_decoy) < 2.0,
+            "y lo sigue cuando corre"
+        );
+        assert!(
+            early_mark.distance(late_mark) > 2.0,
+            "la marca se desplaza con el señuelo: {early_mark:?} -> {late_mark:?}"
+        );
+    }
+
+    #[test]
+    fn without_a_play_the_corner_plan_is_automatic() {
+        let mut e = engine(CompetitionRules::standard(), 1303);
+        e.set_human_team(Some(0));
+        e.begin_restart(RestartKind::Corner, 0, corner_spot(&e, true));
+        assert!(e.active_play_info().is_none(), "sin asignación no hay jugada");
+        let box_attackers = e
+            .corner_assignments(0)
+            .iter()
+            .filter(|assignment| assignment.role.is_box())
+            .count();
+        assert_eq!(box_attackers, 5, "el plan automático sigue igual");
+    }
+
+    #[test]
+    fn play_extended_phase_holds_with_hysteresis_and_rearms() {
+        let mut e = engine(CompetitionRules::standard(), 1304);
+        armed_corner_play(&mut e, sample_play(22, PlayKind::Corner, None));
+        let spot = corner_spot(&e, true);
+        let taker = e
+            .assigned_taker(0, RestartKind::Corner)
+            .or_else(|| e.nearest_outfield(0, spot))
+            .unwrap();
+        let aim = (e.attacking_goal(0) - spot).normalized_or(Vec2::X);
+        assert!(e.take_set_piece_inner(
+            RestartKind::Corner,
+            0,
+            taker,
+            aim,
+            0.6,
+            Some(SetPieceAction::Cross),
+        ));
+        let mate = outfield(&e, 0);
+        let rival = outfield(&e, 1);
+        // Un compañero toma el balón en el área: la jugada se sostiene.
+        e.ball.owner = Some(PlayerRef {
+            team: 0,
+            player: mate,
+        });
+        e.ball.pos = Vec2::new(95.0, 34.0);
+        for _ in 0..40 {
+            e.update_play_transition(1.0 / 60.0);
+        }
+        assert_eq!(e.play_phase(), Some(PlayPhase::Extended));
+        assert!(e.play_attack_plan().is_some(), "los atacantes atacan el área");
+        // Microtoque del rival (menos que la ventana de gracia): sigue.
+        e.ball.owner = Some(PlayerRef {
+            team: 1,
+            player: rival,
+        });
+        for _ in 0..20 {
+            e.update_play_transition(1.0 / 60.0);
+        }
+        assert_eq!(e.play_phase(), Some(PlayPhase::Extended));
+        // El rival tiene la pelota: la defensa ya no sostiene las marcas.
+        assert!(e.play_attack_plan().is_none(), "la defensa repliega");
+        // Pérdida sostenida: se rearma la formación.
+        for _ in 0..90 {
+            e.update_play_transition(1.0 / 60.0);
+            if e.play_phase().is_none() {
+                break;
+            }
+        }
+        assert!(e.play_phase().is_none());
+        assert!(e.events().iter().any(|ev| matches!(
+            &ev.kind,
+            MatchEventKind::PlayEnded {
+                reason: PlayEndReason::LostPossession,
+                ..
+            }
+        )));
+    }
+
+    #[test]
+    fn a_new_restart_rearms_the_play() {
+        let mut e = engine(CompetitionRules::standard(), 1305);
+        let target = outfield(&e, 0);
+        armed_corner_play(&mut e, sample_play(22, PlayKind::Corner, Some(target)));
+        let spot = corner_spot(&e, true);
+        let taker = e.nearest_outfield(0, spot).unwrap();
+        let aim = (e.attacking_goal(0) - spot).normalized_or(Vec2::X);
+        assert!(e.take_set_piece_inner(
+            RestartKind::Corner,
+            0,
+            taker,
+            aim,
+            0.6,
+            Some(SetPieceAction::Cross),
+        ));
+        assert_eq!(e.play_phase(), Some(PlayPhase::Extended));
+        // Sale por el lateral: se reanuda el reinicio y la formación normal.
+        e.begin_restart(RestartKind::ThrowIn, 1, Vec2::new(60.0, 0.0));
+        assert!(e.play_phase().is_none());
+        assert!(e.events().iter().any(|ev| matches!(
+            &ev.kind,
+            MatchEventKind::PlayEnded {
+                reason: PlayEndReason::Restart,
+                ..
+            }
+        )));
+    }
+
+    #[test]
+    fn cycling_buttons_picks_another_assigned_play() {
+        let mut e = engine(CompetitionRules::standard(), 1306);
+        e.set_human_team(Some(0));
+        e.add_play(0, sample_play(22, PlayKind::Corner, None)).unwrap();
+        e.add_play(0, sample_play(23, PlayKind::Corner, None)).unwrap();
+        e.set_play_assignment(0, PlayKey::corner(PlaySide::Left, 1), 22)
+            .unwrap();
+        e.set_play_assignment(0, PlayKey::corner(PlaySide::Left, 2), 23)
+            .unwrap();
+        e.begin_restart(RestartKind::Corner, 0, corner_spot(&e, true));
+        assert_eq!(e.active_play_info().unwrap().play, 22);
+        assert_eq!(e.cycle_play(0, 1), Some(23));
+        assert_eq!(e.play_button(0), 2);
+        assert_eq!(e.active_play_info().unwrap().play, 23);
+        assert_eq!(e.cycle_play(0, 1), Some(22), "vuelve al primero");
+    }
+
+    #[test]
+    fn a_free_kick_play_arms_and_targets_its_role() {
+        let mut e = engine(CompetitionRules::standard(), 1308);
+        e.set_human_team(Some(0));
+        e.add_play(
+            0,
+            sample_play(22, PlayKind::FreeKick, None).with_target_role(PlayRole::FarPost),
+        )
+        .unwrap();
+        let key = PlayKey {
+            kind: PlayKind::FreeKick,
+            side: PlaySide::Left,
+            sector: PlaySector::Offensive,
+            button: 1,
+        };
+        e.set_play_assignment(0, key, 22).unwrap();
+        let spot = Vec2::new(85.0, 60.0);
+        e.begin_restart(RestartKind::FreeKick, 0, spot);
+        assert_eq!(e.active_play_info().unwrap().play, 22);
+        // El destinatario por rol es el jugador asignado al segundo palo.
+        let far_post = e
+            .active_play
+            .as_ref()
+            .unwrap()
+            .assignments
+            .iter()
+            .find(|(_, role)| *role == PlayRole::FarPost)
+            .map(|(player, _)| *player)
+            .unwrap();
+        assert_eq!(e.play_cross_target(0), Some(far_post));
+        // El reparto del área lo ubica cerca del segundo palo.
+        let goal = e.attacking_goal(0);
+        let mate = &e.teams[0].players[far_post];
+        assert!(geometry::in_penalty_area(mate.pos, geometry::attacking_goal(1.0)));
+        assert!(mate.pos.distance(goal) < 25.0);
+    }
+
+    #[test]
+    fn team_talk_moves_momentum_within_bounds() {
+        let mut e = engine(CompetitionRules::standard(), 1307);
+        let before = e.team_momentum(0);
+        e.apply_team_talk(0, 0.4);
+        assert!(e.team_momentum(0) > before);
+        for _ in 0..10 {
+            e.apply_team_talk(0, 0.5);
+        }
+        assert!(e.team_momentum(0) <= 1.0);
+        e.apply_team_talk(0, -5.0);
+        assert_eq!(e.team_momentum(0), -1.0);
+        // Un equipo inválido no rompe nada.
+        e.apply_team_talk(9, 0.5);
     }
 
 }
