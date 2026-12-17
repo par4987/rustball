@@ -46,6 +46,7 @@ use rb_ui::main_menu::{
 };
 
 use crate::formation_screen::FormationScreen;
+use crate::input_buffer::{InputBuffer, IntentKind, INPUT_BUFFER_WINDOW};
 
 use crate::controls::{
     action_key_block, numpad_actions, ActionSet, ControlAction, ControlProfile, KeyContext,
@@ -1655,6 +1656,7 @@ pub fn snapshot(world: World, dir: &str) -> io::Result<()> {
                 ("pause_lineup", PauseView::Lineup, 0),
                 ("pause_tactics", PauseView::Tactics, 1),
                 ("pause_controls", PauseView::Controls, 0),
+                ("pause_data", PauseView::Data, 0),
             ] {
                 pause_menu.view = view;
                 pause_menu.cursor = cursor;
@@ -1668,6 +1670,20 @@ pub fn snapshot(world: World, dir: &str) -> io::Result<()> {
                 );
                 write_bmp(&match_fb, &format!("{dir}/{name}.bmp"))?;
             }
+            // Entretiempo: resumen de datos y charla antes de reanudar, con
+            // "Empuje" resaltado y una charla ya elegida.
+            let mut halftime_menu = PauseMenu::halftime();
+            halftime_menu.cursor = 1;
+            halftime_menu.talk = Some(crate::match_data::TeamTalk::Push);
+            draw_pause_menu(
+                &mut match_fb,
+                &engine,
+                &halftime_menu,
+                &theme,
+                ControlProfile::default(),
+                &rb_ui::MultiplayerSetup::default(),
+            );
+            write_bmp(&match_fb, &format!("{dir}/halftime.bmp"))?;
         }
 
         // Previa del partido: resumen táctico del rival, plan de cada equipo y
@@ -6740,6 +6756,10 @@ enum PauseView {
     Tactics,
     GamePlan,
     Controls,
+    /// Panel de datos del partido (estadísticas, fatiga y momento).
+    Data,
+    /// Resumen de entretiempo con la charla antes de reanudar.
+    Halftime,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -6768,6 +6788,8 @@ struct PauseMenu {
     pad_stick: (i32, i32),
     /// Jugador elegido en la alineación en partido (para intercambiar puestos).
     lineup_pick: Option<usize>,
+    /// Charla elegida en el entretiempo.
+    talk: Option<crate::match_data::TeamTalk>,
 }
 
 /// Filas del panel rápido de pausa: las cinco clásicas y las instrucciones
@@ -6815,6 +6837,7 @@ impl PauseMenu {
             save_dir: None,
             pad_stick: (0, 0),
             lineup_pick: None,
+            talk: None,
         }
     }
 
@@ -6828,7 +6851,18 @@ impl PauseMenu {
         menu
     }
 
-    fn main_items() -> [&'static str; 8] {
+    /// Panel de entretiempo: datos del partido y charla antes de reanudar.
+    ///
+    /// No necesita el Game Plan en disco: desde el entretiempo se elige la
+    /// charla o se reanuda.
+    fn halftime() -> Self {
+        let mut menu = Self::new();
+        menu.view = PauseView::Halftime;
+        menu.cursor = 0;
+        menu
+    }
+
+    fn main_items() -> [&'static str; 9] {
         [
             "Continuar",
             "Sustituciones",
@@ -6837,6 +6871,7 @@ impl PauseMenu {
             "Controles",
             "Formación",
             "Alineación",
+            "Datos",
             "Salir del partido",
         ]
     }
@@ -6859,6 +6894,10 @@ impl PauseMenu {
                 .map(|plan| plan.targets().len())
                 .unwrap_or(0),
             PauseView::Controls => 0,
+            // El panel de datos es informativo: no hay lista que recorrer.
+            PauseView::Data => 0,
+            // Tres charlas + continuar.
+            PauseView::Halftime => crate::match_data::TeamTalk::ALL.len() + 1,
         }
     }
 
@@ -6920,6 +6959,12 @@ impl PauseMenu {
                     self.view = PauseView::Lineup;
                     self.cursor = 0;
                     self.lineup_pick = None;
+                    self.message = None;
+                    PauseAction::Redraw
+                }
+                7 => {
+                    self.view = PauseView::Data;
+                    self.cursor = 0;
                     self.message = None;
                     PauseAction::Redraw
                 }
@@ -6990,6 +7035,21 @@ impl PauseMenu {
             }
             PauseView::GamePlan => PauseAction::Redraw,
             PauseView::Controls => PauseAction::Redraw,
+            PauseView::Data => PauseAction::Redraw,
+            PauseView::Halftime => {
+                // La última fila reanuda; las tres primeras son la charla.
+                let talks = crate::match_data::TeamTalk::ALL;
+                match talks.get(self.cursor).copied() {
+                    Some(talk) => {
+                        self.talk = Some(talk);
+                        // El motor todavía no expone un ajuste de momento:
+                        // se registra la charla y se avisa qué falta.
+                        self.message = Some(talk.unavailable_message());
+                        PauseAction::Redraw
+                    }
+                    None => PauseAction::Resume,
+                }
+            }
         }
     }
 
@@ -7167,8 +7227,12 @@ impl PauseMenu {
                 .position(|slot| *slot == self.team_slot)
                 .map(|index| slots[(index + 1) % slots.len()])
                 .unwrap_or(slots[0]);
-            self.view = PauseView::Main;
-            self.cursor = 0;
+            // El entretiempo conserva su panel: cambiar de equipo no debe
+            // tirar al jugador a la pausa común.
+            if self.view != PauseView::Halftime {
+                self.view = PauseView::Main;
+                self.cursor = 0;
+            }
             self.message = None;
         }
     }
@@ -7177,7 +7241,9 @@ impl PauseMenu {
     fn back(&mut self) -> bool {
         self.message = None;
         self.lineup_pick = None;
-        if self.view == PauseView::Main {
+        // El entretiempo se cierra para volver al juego: no tiene sentido
+        // caer en la pausa común estando entre tiempos.
+        if matches!(self.view, PauseView::Main | PauseView::Halftime) {
             true
         } else {
             self.view = PauseView::Main;
@@ -7535,6 +7601,177 @@ fn draw_pause_menu(
                 );
             }
         }
+        PauseView::Data => {
+            let data = crate::match_data::snapshot(engine);
+            let row_w = w - 64;
+            text::draw_text(
+                fb,
+                content_x,
+                content_y - 12,
+                &text::truncate(&data.context_line(), row_w, 1),
+                theme.dim,
+                1,
+            );
+            let mut row_y = content_y + 6;
+            for row in &data.rows {
+                summary_stat_row(
+                    fb,
+                    theme,
+                    content_x,
+                    row_y,
+                    row_w,
+                    row.label,
+                    &row.home,
+                    &row.away,
+                );
+                row_y += 24;
+            }
+            row_y += 8;
+            for (index, best) in data.best.iter().enumerate() {
+                let Some(best) = best else { continue };
+                let line = format!(
+                    "MVP {}: #{} {} · {:.1}",
+                    if index == 0 {
+                        &data.home_name
+                    } else {
+                        &data.away_name
+                    },
+                    best.number,
+                    best.name,
+                    best.rating
+                );
+                text::draw_text(
+                    fb,
+                    content_x,
+                    row_y,
+                    &text::truncate(&line, row_w, 1),
+                    theme.accent,
+                    1,
+                );
+                row_y += 16;
+            }
+        }
+        PauseView::Halftime => {
+            use crate::match_data::TeamTalk;
+            let data = crate::match_data::snapshot(engine);
+            text::draw_text(
+                fb,
+                content_x,
+                content_y,
+                &format!("ENTRETIEMPO · {}", data.score_line()),
+                theme.accent,
+                2,
+            );
+            // Columna izquierda: los mismos datos que la pestaña "Datos".
+            let column_w = (w - 64) / 2 - 16;
+            let mut row_y = content_y + 20;
+            for row in &data.rows {
+                summary_stat_row(
+                    fb,
+                    theme,
+                    content_x,
+                    row_y,
+                    column_w,
+                    row.label,
+                    &row.home,
+                    &row.away,
+                );
+                row_y += 22;
+            }
+            for (index, best) in data.best.iter().enumerate() {
+                let Some(best) = best else { continue };
+                let line = format!(
+                    "MVP {}: #{} {} · {:.1}",
+                    if index == 0 {
+                        &data.home_name
+                    } else {
+                        &data.away_name
+                    },
+                    best.number,
+                    best.name,
+                    best.rating
+                );
+                text::draw_text(
+                    fb,
+                    content_x,
+                    row_y,
+                    &text::truncate(&line, column_w, 1),
+                    theme.dim,
+                    1,
+                );
+                row_y += 14;
+            }
+            // Columna derecha: la charla.
+            let talk_x = content_x + column_w + 32;
+            text::draw_text(
+                fb,
+                talk_x,
+                content_y + 20,
+                "CHARLA DE ENTRETIEMPO",
+                theme.accent,
+                1,
+            );
+            let options: Vec<(String, &str)> = TeamTalk::ALL
+                .iter()
+                .map(|talk| (talk.label().to_string(), talk.description()))
+                .chain(std::iter::once((
+                    "Continuar".to_string(),
+                    "Reanudar el segundo tiempo.",
+                )))
+                .collect();
+            for (index, (label, description)) in options.iter().enumerate() {
+                let y = content_y + 44 + index as i32 * 36;
+                if index == menu.cursor {
+                    fb.fill_rounded_rect(
+                        talk_x - 8,
+                        y - 6,
+                        column_w + 8,
+                        32,
+                        5,
+                        theme.accent.shade(0.25),
+                    );
+                }
+                text::draw_text(
+                    fb,
+                    talk_x,
+                    y,
+                    label,
+                    if index == menu.cursor {
+                        theme.accent
+                    } else {
+                        theme.text
+                    },
+                    2,
+                );
+                text::draw_text(
+                    fb,
+                    talk_x,
+                    y + 17,
+                    &text::truncate(description, column_w, 1),
+                    theme.dim,
+                    1,
+                );
+            }
+            if let Some(talk) = menu.talk {
+                let y = content_y + 44 + options.len() as i32 * 36 + 6;
+                text::draw_text(
+                    fb,
+                    talk_x,
+                    y,
+                    &text::truncate(
+                        &format!(
+                            "Elegida: {} · pediría {:+.2} de momento",
+                            talk.label(),
+                            talk.momentum_delta()
+                        ),
+                        column_w,
+                        1,
+                    ),
+                    theme.success,
+                    1,
+                );
+            }
+        }
         PauseView::GamePlan => {}
         PauseView::Controls => {
             text::draw_text(
@@ -7607,6 +7844,10 @@ fn draw_pause_menu(
             "Perfil {} (P/Back cambia) · Esc volver",
             profile.label()
         ),
+        PauseView::Data => "Datos del partido · Esc vuelve a la pausa".to_string(),
+        PauseView::Halftime => {
+            "W/S elegir charla · Enter confirmar · Esc reanudar".to_string()
+        }
         _ => format!(
             "Perfil {} (P/Back cambia) · W/S mover · Enter elegir · Esc volver",
             profile.label()
@@ -9163,6 +9404,169 @@ fn action_input(actions: ActionSet, move_dir: Vec2, switch_dir: &mut MoveAxes) -
     }
 }
 
+/// Jugador controlado de `slot` y su equipo, si hay alguno.
+fn controlled_player(engine: &MatchEngine, slot: usize) -> Option<(usize, usize)> {
+    Some((
+        engine.human_team_slot(slot)?,
+        engine.controlled_index_slot(slot)?,
+    ))
+}
+
+/// ¿El jugador controlado está en medio de una animación?
+///
+/// Mientras dure, una acción nueva se guarda en el buffer en vez de perderse.
+fn animating(player: &MatchPlayer) -> bool {
+    player.action_cooldown > 0.0
+        || player.kick_timer > 0.0
+        || player.dive_timer > 0.0
+        || player.slide_timer > 0.0
+}
+
+/// Intención bufferizable que pide una entrada.
+///
+/// Sólo se guarda si la acción está bloqueada ahora mismo: sin animación ni
+/// cooldown la entrada se aplica en el acto como siempre. El pase, el hueco y
+/// el remate se guardan cuando el equipo tiene la pelota; el quite, cuando no
+/// la tiene y está en barrida o cooldown.
+fn bufferable_intent(engine: &MatchEngine, slot: usize, input: &PlayerInput) -> Option<IntentKind> {
+    let (team, index) = controlled_player(engine, slot)?;
+    let player = &engine.teams[team].players[index];
+    if !player.on_pitch || player.sent_off {
+        return None;
+    }
+    let owner = engine.ball.owner;
+    let has_ball = owner
+        .map(|owner| owner.team == team && owner.player == index)
+        .unwrap_or(false);
+    let team_has_ball = owner.map(|owner| owner.team == team).unwrap_or(false);
+    let busy = animating(player);
+    if input.shoot && (has_ball || team_has_ball) && busy {
+        return Some(IntentKind::Shoot);
+    }
+    if input.through && (has_ball || team_has_ball) && busy {
+        return Some(IntentKind::Through);
+    }
+    if input.pass && (has_ball || team_has_ball) && busy {
+        return Some(IntentKind::Pass);
+    }
+    if input.tackle && !has_ball && (busy || player.tackle_cooldown > 0.0) {
+        return Some(IntentKind::Tackle);
+    }
+    None
+}
+
+/// La acción bufferizada, recortada a los campos que le corresponden.
+fn intent_payload(kind: IntentKind, input: &PlayerInput) -> PlayerInput {
+    let mut payload = PlayerInput {
+        move_dir: input.move_dir,
+        manual_aim: input.manual_aim,
+        ..Default::default()
+    };
+    match kind {
+        IntentKind::Pass => {
+            payload.pass = true;
+            payload.pass_kind = input.pass_kind;
+        }
+        IntentKind::Through => payload.through = true,
+        IntentKind::Shoot => {
+            payload.shoot = true;
+            payload.shot_power = input.shot_power;
+            payload.shot_kind = input.shot_kind;
+        }
+        IntentKind::Tackle => payload.tackle = true,
+    }
+    payload
+}
+
+/// Quita de la entrada inmediata las acciones que quedaron en el buffer.
+fn strip_buffered_actions(input: &mut PlayerInput) {
+    input.pass = false;
+    input.through = false;
+    input.shoot = false;
+    input.tackle = false;
+    input.pass_kind = rb_sim::PassKind::Auto;
+}
+
+/// Manda la entrada al motor guardando en el buffer lo que todavía no puede
+/// ejecutarse.
+fn route_input(
+    engine: &mut MatchEngine,
+    buffer: &mut InputBuffer,
+    slot: usize,
+    mut input: PlayerInput,
+    now: f32,
+) {
+    if let Some(kind) = bufferable_intent(engine, slot, &input) {
+        let payload = intent_payload(kind, &input);
+        buffer.request(slot, kind, payload, now);
+        strip_buffered_actions(&mut input);
+    }
+    engine.apply_input_slot(slot, input);
+}
+
+/// ¿La intención ya se puede ejecutar?
+fn intent_available(engine: &MatchEngine, slot: usize, kind: IntentKind) -> bool {
+    let Some((team, index)) = controlled_player(engine, slot) else {
+        return false;
+    };
+    let player = &engine.teams[team].players[index];
+    if !player.on_pitch || player.sent_off {
+        return false;
+    }
+    let animating = player.action_cooldown > 0.0
+        || player.kick_timer > 0.0
+        || player.dive_timer > 0.0
+        || player.slide_timer > 0.0;
+    let owner = engine.ball.owner;
+    let has_ball = owner
+        .map(|owner| owner.team == team && owner.player == index)
+        .unwrap_or(false);
+    match kind {
+        IntentKind::Pass | IntentKind::Through | IntentKind::Shoot => !animating && has_ball,
+        IntentKind::Tackle => !animating && player.tackle_cooldown <= 0.0 && !has_ball,
+    }
+}
+
+/// Consume las intenciones pendientes que ya se pueden ejecutar.
+fn drain_input_buffer(engine: &mut MatchEngine, buffer: &mut InputBuffer, now: f32) {
+    for slot in 0..rb_sim::MAX_HUMAN_SLOTS {
+        let ready = buffer.poll(slot, now, INPUT_BUFFER_WINDOW, |kind| {
+            intent_available(engine, slot, kind)
+        });
+        if let Some(input) = ready {
+            engine.apply_input_slot(slot, input);
+        }
+    }
+}
+
+/// Dispara la vibración de un evento en todos los mandos.
+fn start_rumble(states: &mut [rb_render::RumbleState], event: rb_render::RumbleEvent) {
+    for state in states.iter_mut() {
+        state.start(event);
+    }
+}
+
+/// Avanza las vibraciones en curso y aplica los motores a cada mando.
+fn tick_rumble(
+    states: &mut [rb_render::RumbleState],
+    active: &mut [bool],
+    dt: Duration,
+) {
+    for (index, state) in states.iter_mut().enumerate() {
+        match state.tick(dt) {
+            Some((left, right)) => {
+                rb_render::set_gamepad_vibration(index, left, right);
+                active[index] = true;
+            }
+            None if active[index] => {
+                rb_render::set_gamepad_vibration(index, 0, 0);
+                active[index] = false;
+            }
+            None => {}
+        }
+    }
+}
+
 /// Estado local de las decisiones de pelota parada por ranura: apuntado,
 /// palo del arquero, carga de potencia y potencia fijada con el mouse.
 #[derive(Debug, Clone)]
@@ -9596,6 +10000,19 @@ fn play_match(
     // Poses suavizadas de los jugadores: se conservan entre fotogramas.
     let mut pose_animator = PoseAnimator::new();
     let mut last = Instant::now();
+    // Reparto de cuadros por deadline: duerme sólo lo que resta hasta el
+    // próximo cuadro (y nada si el cuadro ya se pasó), en vez de 16 ms fijos.
+    let pacer_start = Instant::now();
+    let mut pacer = crate::frame_pacer::FramePacer::at_fps(crate::frame_pacer::MATCH_FPS);
+    pacer.begin(pacer_start.elapsed());
+    // Buffer de intención: pase/tiro/quite pedidos al final de una animación o
+    // en cooldown se consumen cuando la acción vuelve a estar disponible.
+    let mut input_buffer = InputBuffer::new();
+    // Vibración del gamepad por evento: patrón en curso por mando.
+    let mut pad_rumble = [rb_render::RumbleState::default(); 2];
+    let mut pad_rumble_on = [false; 2];
+    // Barrida en curso por ranura, para vibrar sólo al empezarla.
+    let mut last_slide = [false; rb_sim::MAX_HUMAN_SLOTS];
     // Carga del remate por ranura humana con teclado.
     let mut shoot_hold = [0.0f32; rb_sim::MAX_HUMAN_SLOTS];
     // Un amague o una acción de arquero cancelan la carga del remate en curso.
@@ -9816,6 +10233,7 @@ fn play_match(
                             Key::Escape => {
                                 pause = Some(PauseMenu::in_match());
                                 shoot_hold = [0.0; rb_sim::MAX_HUMAN_SLOTS];
+                                input_buffer.clear_all();
                             }
                             Key::M => audio.set_muted(!audio.is_muted()),
                             Key::C => {
@@ -9853,6 +10271,7 @@ fn play_match(
                             }
                             pause = Some(PauseMenu::in_match());
                             shoot_hold = [0.0; rb_sim::MAX_HUMAN_SLOTS];
+                            input_buffer.clear_all();
                         }
                         Key::Enter => {
                             if engine.finished() {
@@ -10004,7 +10423,13 @@ fn play_match(
                                 let move_dir = Vec2::new(axes.x as f32, axes.y as f32);
                                 let input =
                                     action_input(actions, move_dir, &mut queued_switch_dir[slot]);
-                                engine.apply_input_slot(slot, input);
+                                route_input(
+                                    &mut engine,
+                                    &mut input_buffer,
+                                    slot,
+                                    input,
+                                    visual_time,
+                                );
                             }
                         }
                     }
@@ -10115,8 +10540,8 @@ fn play_match(
                 progress,
             );
             window.present(fb);
-            std::thread::sleep(Duration::from_millis(16));
-            intro_timer -= 0.016;
+            pacer.pace(pacer_start.elapsed());
+            intro_timer -= pacer.frame().as_secs_f32();
             if intro_timer <= 0.0 {
                 intro_active = false;
                 // Vuelta al juego desde la presentación: velo parcial.
@@ -10236,6 +10661,8 @@ fn play_match(
             } else if engine.set_piece_state().is_some() {
                 // Pelota parada humana: apuntado, palo del arquero, potencia y
                 // confirmación con teclado, mouse o gamepad.
+                // El ejecutor tiene su propio control: no hay buffer de campo.
+                input_buffer.clear_all();
                 handle_set_piece_inputs(
                     &mut engine,
                     profile,
@@ -10283,7 +10710,9 @@ fn play_match(
                                         }
                                         rb_ui::KeyboardBlock::Numpad => rb_sim::ShotKind::Normal,
                                     };
-                                    engine.apply_input_slot(
+                                    route_input(
+                                        &mut engine,
+                                        &mut input_buffer,
                                         slot,
                                         PlayerInput {
                                             shoot: true,
@@ -10293,6 +10722,7 @@ fn play_match(
                                                 && profile.key_manual_aim(&pressed),
                                             ..Default::default()
                                         },
+                                        visual_time,
                                     );
                                 }
                                 shoot_hold[slot] = 0.0;
@@ -10362,7 +10792,7 @@ fn play_match(
                         }
                         let input =
                             action_input(actions, move_dirs[slot], &mut queued_switch_dir[slot]);
-                        engine.apply_input_slot(slot, input);
+                        route_input(&mut engine, &mut input_buffer, slot, input, visual_time);
                     }
                     if profile.pad_shoot_held(now) {
                         if !pad_shoot_cancelled[index] {
@@ -10370,7 +10800,9 @@ fn play_match(
                         }
                     } else if pad_shoot_hold[index] > 0.0 {
                         if !pad_shoot_cancelled[index] {
-                            engine.apply_input_slot(
+                            route_input(
+                                &mut engine,
+                                &mut input_buffer,
                                 slot,
                                 PlayerInput {
                                     shoot: true,
@@ -10379,6 +10811,7 @@ fn play_match(
                                     manual_aim: profile.pad_manual_aim(now),
                                     ..Default::default()
                                 },
+                                visual_time,
                             );
                         }
                         pad_shoot_hold[index] = 0.0;
@@ -10398,6 +10831,7 @@ fn play_match(
                     if now.buttons.start && !previous.buttons.start && pause.is_none() {
                         pause = Some(PauseMenu::in_match());
                         shoot_hold = [0.0; rb_sim::MAX_HUMAN_SLOTS];
+                        input_buffer.clear_all();
                     }
                     pad_states[index] = now;
                 }
@@ -10419,7 +10853,21 @@ fn play_match(
                     }
                 }
             }
+            // Las intenciones guardadas se consumen al final del cuadro, cuando
+            // el estado del jugador ya refleja lo aplicado arriba.
+            drain_input_buffer(&mut engine, &mut input_buffer, visual_time);
             engine.step(dt);
+            // Barrida recién empezada por una ranura humana: vibra el mando
+            // una sola vez por barrida (mientras el temporizador siga vivo).
+            for slot in 0..rb_sim::MAX_HUMAN_SLOTS {
+                let sliding = controlled_player(&engine, slot)
+                    .map(|(team, index)| engine.teams[team].players[index].slide_timer > 0.0)
+                    .unwrap_or(false);
+                if sliding && !last_slide[slot] {
+                    start_rumble(&mut pad_rumble, rb_render::RumbleEvent::Slide);
+                }
+                last_slide[slot] = sliding;
+            }
             // Ajustes tácticos del rival: cartel breve y línea en el feed.
             for (slot, watcher) in coach_watchers.iter_mut() {
                 let Some(coach) = engine.ai_coach(*slot) else {
@@ -10460,13 +10908,24 @@ fn play_match(
                 let saved_before = last_penalty_save;
                 last_penalty_save = matches!(&event.kind, MatchEventKind::Save { .. });
                 match &event.kind {
-                    MatchEventKind::Kickoff { .. } | MatchEventKind::HalfTime => {
-                        audio.play(Sound::Whistle)
+                    MatchEventKind::Kickoff { .. } => audio.play(Sound::Whistle),
+                    MatchEventKind::HalfTime => {
+                        audio.play(Sound::Whistle);
+                        // Panel de entretiempo: datos y charla antes de reanudar.
+                        // El motor queda congelado en `HalfTime` mientras la
+                        // pausa siga abierta: su temporizador no corre y el
+                        // segundo tiempo no arranca hasta cerrar el panel.
+                        if pause.is_none() {
+                            pause = Some(PauseMenu::halftime());
+                            shoot_hold = [0.0; rb_sim::MAX_HUMAN_SLOTS];
+                            input_buffer.clear_all();
+                        }
                     }
                     MatchEventKind::FullTime => audio.play(Sound::FinalWhistle),
                     MatchEventKind::Goal { team, scorer, .. } => {
                         audio.play(Sound::Goal);
                         audio.play(Sound::GoalHorn);
+                        start_rumble(&mut pad_rumble, rb_render::RumbleEvent::Goal);
                         audio.set_crowd_mood(CrowdMood::Goal);
                         audio.react_crowd(if engine.human_team() == engine.team_index(*team) {
                             CrowdReaction::Ovation
@@ -10490,6 +10949,7 @@ fn play_match(
                     MatchEventKind::PenaltyGoal { team } => {
                         audio.play(Sound::Goal);
                         audio.play(Sound::GoalHorn);
+                        start_rumble(&mut pad_rumble, rb_render::RumbleEvent::Goal);
                         audio.set_crowd_mood(CrowdMood::Goal);
                         audio.react_crowd(if engine.human_team() == engine.team_index(*team) {
                             CrowdReaction::Ovation
@@ -10513,11 +10973,13 @@ fn play_match(
                     MatchEventKind::Save { .. } => {
                         audio.play(Sound::Save);
                         audio.set_crowd_mood(CrowdMood::Attack);
+                        start_rumble(&mut pad_rumble, rb_render::RumbleEvent::Save);
                         mood_timer = mood_timer.max(1.5);
                     }
                     MatchEventKind::PenaltyMiss { .. } => {
                         audio.play(Sound::Save);
                         audio.set_crowd_mood(CrowdMood::Attack);
+                        start_rumble(&mut pad_rumble, rb_render::RumbleEvent::Save);
                         mood_timer = mood_timer.max(1.5);
                     }
                     MatchEventKind::YellowCard { .. } => {
@@ -10533,11 +10995,13 @@ fn play_match(
                     MatchEventKind::Shot { .. } => {
                         audio.play(Sound::Kick);
                         audio.set_crowd_mood(CrowdMood::Attack);
+                        start_rumble(&mut pad_rumble, rb_render::RumbleEvent::Kick);
                         mood_timer = mood_timer.max(1.2);
                     }
                     MatchEventKind::Woodwork { .. } => {
                         audio.play(Sound::Woodwork);
                         audio.set_crowd_mood(CrowdMood::Attack);
+                        start_rumble(&mut pad_rumble, rb_render::RumbleEvent::Woodwork);
                         mood_timer = mood_timer.max(1.5);
                     }
                     MatchEventKind::PenaltyAwarded { .. } => {
@@ -10918,7 +11382,12 @@ fn play_match(
         } else {
             window.present(fb);
         }
-        std::thread::sleep(Duration::from_millis(16));
+        // Vibración del mando: avanza el patrón en curso aunque el partido
+        // esté en pausa o festejo, para que los motores no queden prendidos.
+        tick_rumble(&mut pad_rumble, &mut pad_rumble_on, Duration::from_millis(16));
+        // Cierra el cuadro durmiendo sólo el resto del período; un cuadro
+        // largo no acumula atraso ni encadena una ráfaga de catch-up.
+        pacer.pace(pacer_start.elapsed());
     };
 
     audio.stop_crowd();
@@ -18376,6 +18845,101 @@ mod tests {
         assert_eq!(menu.cursor, 0);
         assert!(!menu.back());
         assert_eq!(menu.view, PauseView::Main);
+    }
+
+    #[test]
+    fn pause_data_view_shows_the_match_data() {
+        let mut engine = engine_for_pause();
+        engine.phase = rb_sim::MatchPhase::Playing;
+        let mut menu = PauseMenu::new();
+        // "Datos" es la fila 7 del menú principal (antes de salir).
+        menu.cursor = 7;
+        assert_eq!(menu.activate(&mut engine), PauseAction::Redraw);
+        assert_eq!(menu.view, PauseView::Data);
+        // Es informativo: no hay lista navegable.
+        assert_eq!(menu.list_len(&engine), 0);
+        // Se dibuja sin ventana y se vuelve a la pausa.
+        let mut fb = Framebuffer::new(1280, 720);
+        draw_pause_menu(
+            &mut fb,
+            &engine,
+            &menu,
+            &menu_theme(),
+            ControlProfile::default(),
+            &rb_ui::MultiplayerSetup::default(),
+        );
+        assert!(!menu.back(), "Datos vuelve a la pausa, no la cierra");
+        assert_eq!(menu.view, PauseView::Main);
+    }
+
+    #[test]
+    fn buffered_action_waits_for_the_cooldown_and_then_fires() {
+        let mut engine = engine_for_pause();
+        engine.phase = rb_sim::MatchPhase::Playing;
+        engine.step(1.0 / 60.0);
+        let (team, index) = controlled_player(&engine, 0).expect("hay jugador controlado");
+        engine.ball.owner = Some(rb_sim::PlayerRef {
+            team,
+            player: index,
+        });
+        // Con el jugador en cooldown, el pase se guarda en vez de perderse.
+        engine.teams[team].players[index].action_cooldown = 0.3;
+        let mut buffer = InputBuffer::new();
+        route_input(
+            &mut engine,
+            &mut buffer,
+            0,
+            PlayerInput {
+                pass: true,
+                ..Default::default()
+            },
+            0.0,
+        );
+        assert_eq!(
+            buffer.pending(0).map(|intent| intent.kind),
+            Some(IntentKind::Pass)
+        );
+        drain_input_buffer(&mut engine, &mut buffer, 0.04);
+        assert!(buffer.pending(0).is_some(), "en cooldown no se consume");
+        // Al liberarse el cooldown, la intención se consume.
+        engine.teams[team].players[index].action_cooldown = 0.0;
+        drain_input_buffer(&mut engine, &mut buffer, 0.05);
+        assert!(buffer.pending(0).is_none(), "libre, se consume");
+    }
+
+    #[test]
+    fn halftime_panel_records_the_talk_and_resumes() {
+        let mut engine = engine_for_pause();
+        engine.phase = rb_sim::MatchPhase::HalfTime;
+        let mut menu = PauseMenu::halftime();
+        assert_eq!(menu.view, PauseView::Halftime);
+        assert_eq!(
+            menu.list_len(&engine),
+            crate::match_data::TeamTalk::ALL.len() + 1
+        );
+        // Elegir "Empuje": queda registrada y avisa qué le falta al motor.
+        menu.cursor = 1;
+        assert_eq!(menu.activate(&mut engine), PauseAction::Redraw);
+        assert_eq!(menu.talk, Some(crate::match_data::TeamTalk::Push));
+        let message = menu.message.as_deref().unwrap_or("");
+        assert!(message.contains("Empuje"), "{message}");
+        assert!(message.contains("apply_team_talk"), "{message}");
+        // El panel completo se dibuja sin ventana.
+        let mut fb = Framebuffer::new(1280, 720);
+        draw_pause_menu(
+            &mut fb,
+            &engine,
+            &menu,
+            &menu_theme(),
+            ControlProfile::default(),
+            &rb_ui::MultiplayerSetup::default(),
+        );
+        // La última fila ("Continuar") reanuda el partido.
+        menu.cursor = crate::match_data::TeamTalk::ALL.len();
+        assert_eq!(menu.activate(&mut engine), PauseAction::Resume);
+        // Esc también reanuda desde el entretiempo.
+        menu.cursor = 0;
+        assert!(menu.back());
     }
 
     #[test]

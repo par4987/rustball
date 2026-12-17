@@ -1870,6 +1870,8 @@ pub struct HudState {
     pub cards: [CardTally; 2],
     /// Último evento del partido, con su vida restante.
     pub event: Option<HudEvent>,
+    /// Momentum de cada equipo en -1..=1 (0 = 0, 1 = local a tope).
+    pub momentum: [f32; 2],
 }
 
 impl HudState {
@@ -1888,6 +1890,7 @@ impl HudState {
             controlled: None,
             cards: [CardTally::default(); 2],
             event: None,
+            momentum: [0.0; 2],
         }
     }
 }

@@ -17,6 +17,8 @@
 //! assert!(state.is_neutral());
 //! ```
 
+use std::time::Duration;
+
 /// Cantidad máxima de gamepads que se consultan a la vez.
 ///
 /// XInput soporta hasta cuatro mandos, pero Rustball expone dos (jugador local
@@ -254,6 +256,154 @@ pub fn map_raw_state(raw: RawGamepadState, deadzone: GamepadDeadzone) -> Gamepad
     }
 }
 
+// ---------------------------------------------------------------------------
+// Vibración
+// ---------------------------------------------------------------------------
+
+/// Evento del partido que hace vibrar el mando.
+///
+/// El mapeo evento -> patrón es puro y se testea sin hardware: la app sólo
+/// dispara [`RumbleState::start`] cuando ocurre el evento y aplica los motores
+/// que devuelve [`RumbleState::tick`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum RumbleEvent {
+    /// Golpeo del balón (remate).
+    Kick,
+    /// Barrida o quite deslizado.
+    Slide,
+    /// Atajada del arquero.
+    Save,
+    /// Palo o travesaño.
+    Woodwork,
+    /// Gol.
+    Goal,
+}
+
+impl RumbleEvent {
+    /// Todos los eventos, para recorrer el mapeo en tests y documentación.
+    pub const ALL: [RumbleEvent; 5] = [
+        RumbleEvent::Kick,
+        RumbleEvent::Slide,
+        RumbleEvent::Save,
+        RumbleEvent::Woodwork,
+        RumbleEvent::Goal,
+    ];
+
+    /// Patrón de vibración del evento.
+    pub fn pattern(self) -> RumblePattern {
+        match self {
+            RumbleEvent::Kick => RumblePattern::new(10_000, 6_000, 90),
+            RumbleEvent::Slide => RumblePattern::new(18_000, 12_000, 140),
+            RumbleEvent::Save => RumblePattern::new(14_000, 20_000, 120),
+            RumbleEvent::Woodwork => RumblePattern::new(26_000, 26_000, 160),
+            RumbleEvent::Goal => RumblePattern::new(22_000, 22_000, 320),
+        }
+    }
+}
+
+/// Intensidad de cada motor y duración de una vibración.
+///
+/// Las velocidades usan la escala de XInput (0..=65535); en otros sistemas el
+/// backend las ignora.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RumblePattern {
+    /// Motor izquierdo (golpe seco).
+    pub left: u16,
+    /// Motor derecho (zumbido).
+    pub right: u16,
+    pub duration: Duration,
+}
+
+impl RumblePattern {
+    /// Vibración apagada.
+    pub const OFF: RumblePattern = RumblePattern {
+        left: 0,
+        right: 0,
+        duration: Duration::ZERO,
+    };
+
+    /// Patrón con duración en milisegundos.
+    pub const fn new(left: u16, right: u16, millis: u64) -> Self {
+        Self {
+            left,
+            right,
+            duration: Duration::from_millis(millis),
+        }
+    }
+
+    /// Motores en el instante `elapsed`: sostiene la intensidad y se desvanece
+    /// en el último tramo. `None` cuando la vibración ya terminó.
+    pub fn motors_at(&self, elapsed: Duration) -> Option<(u16, u16)> {
+        if elapsed >= self.duration || self.duration.is_zero() {
+            return None;
+        }
+        let fraction = elapsed.as_secs_f32() / self.duration.as_secs_f32();
+        // Sostiene el 60% inicial y baja linealmente hasta 0.
+        let scale = if fraction <= 0.6 {
+            1.0
+        } else {
+            (1.0 - (fraction - 0.6) / 0.4).clamp(0.0, 1.0)
+        };
+        let motor = |value: u16| (value as f32 * scale).round() as u16;
+        Some((motor(self.left), motor(self.right)))
+    }
+}
+
+/// Vibración en curso de un mando, con su reloj.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RumbleState {
+    pattern: Option<RumblePattern>,
+    elapsed: Duration,
+}
+
+impl RumbleState {
+    /// Arranca la vibración de un evento (la última manda).
+    pub fn start(&mut self, event: RumbleEvent) {
+        self.pattern = Some(event.pattern());
+        self.elapsed = Duration::ZERO;
+    }
+
+    /// Avanza el reloj `dt` y devuelve los motores a aplicar, o `None` si hay
+    /// que apagarlos (no había vibración o ya terminó).
+    pub fn tick(&mut self, dt: Duration) -> Option<(u16, u16)> {
+        let pattern = self.pattern?;
+        self.elapsed += dt;
+        match pattern.motors_at(self.elapsed) {
+            Some(motors) => Some(motors),
+            None => {
+                self.pattern = None;
+                None
+            }
+        }
+    }
+
+    /// Hay una vibración en curso.
+    pub fn is_active(&self) -> bool {
+        self.pattern.is_some()
+    }
+
+    /// Patrón en curso, si lo hay.
+    pub fn pattern(&self) -> Option<RumblePattern> {
+        self.pattern
+    }
+}
+
+/// Hace vibrar el mando `index` con las velocidades dadas (0..=65535).
+///
+/// Devuelve `true` si XInput aceptó la orden (mando conectado). Fuera de
+/// Windows no hay motor que mover: devuelve `false`.
+pub fn set_gamepad_vibration(index: usize, left: u16, right: u16) -> bool {
+    #[cfg(windows)]
+    {
+        platform::set_vibration(index, left, right)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (index, left, right);
+        false
+    }
+}
+
 /// Consulta el estado de hasta [`MAX_GAMEPADS`] gamepads conectados.
 ///
 /// Cada posición es `None` si ese mando no está conectado o si XInput no está
@@ -301,6 +451,7 @@ mod platform {
 
     type Hmodule = *mut c_void;
     type XInputGetStateFn = unsafe extern "system" fn(u32, *mut XInputState) -> u32;
+    type XInputSetStateFn = unsafe extern "system" fn(u32, *mut XInputVibration) -> u32;
 
     /// Código de retorno de éxito de XInput.
     const ERROR_SUCCESS: u32 = 0;
@@ -326,6 +477,14 @@ mod platform {
         gamepad: XInputGamepad,
     }
 
+    /// `XINPUT_VIBRATION` de `xinput.h`.
+    #[repr(C)]
+    #[derive(Default)]
+    struct XInputVibration {
+        left_motor_speed: u16,
+        right_motor_speed: u16,
+    }
+
     #[link(name = "kernel32")]
     extern "system" {
         fn LoadLibraryW(file_name: *const u16) -> Hmodule;
@@ -338,8 +497,11 @@ mod platform {
     enum Backend {
         /// Todavía no se intentó cargar.
         Unloaded,
-        /// La DLL y el símbolo están disponibles.
-        Loaded(XInputGetStateFn),
+        /// La DLL está disponible: lectura y, si existe, vibración.
+        Loaded {
+            get_state: XInputGetStateFn,
+            set_state: Option<XInputSetStateFn>,
+        },
         /// No hay XInput disponible en esta máquina.
         Unavailable,
     }
@@ -352,11 +514,13 @@ mod platform {
         text.encode_utf16().chain(std::iter::once(0)).collect()
     }
 
-    /// Resuelve `XInputGetState` probando las versiones conocidas de la DLL.
-    fn load_xinput() -> Option<XInputGetStateFn> {
+    /// Resuelve `XInputGetState` y `XInputSetState` probando las versiones
+    /// conocidas de la DLL.
+    fn load_xinput() -> Option<(XInputGetStateFn, Option<XInputSetStateFn>)> {
         // xinput1_4 es la versión actual; 1_3 cubre Windows 7/8.
         const DLLS: [&str; 2] = ["xinput1_4.dll", "xinput1_3.dll"];
-        const SYMBOL: &[u8] = b"XInputGetState\0";
+        const GET_STATE: &[u8] = b"XInputGetState\0";
+        const SET_STATE: &[u8] = b"XInputSetState\0";
 
         unsafe {
             for dll in DLLS {
@@ -365,31 +529,46 @@ mod platform {
                 if module.is_null() {
                     continue;
                 }
-                let proc = GetProcAddress(module, SYMBOL.as_ptr());
-                if proc.is_null() {
+                let get_state = GetProcAddress(module, GET_STATE.as_ptr());
+                if get_state.is_null() {
                     FreeLibrary(module);
                     continue;
                 }
-                // La firma corresponde a la declaración de xinput.h.
-                return Some(std::mem::transmute::<*mut c_void, XInputGetStateFn>(proc));
+                // La vibración es opcional: sin ella el mando se lee igual.
+                let set_state = GetProcAddress(module, SET_STATE.as_ptr());
+                // Las firmas corresponden a las declaraciones de xinput.h.
+                let get_state =
+                    std::mem::transmute::<*mut c_void, XInputGetStateFn>(get_state);
+                let set_state = if set_state.is_null() {
+                    None
+                } else {
+                    Some(std::mem::transmute::<*mut c_void, XInputSetStateFn>(set_state))
+                };
+                return Some((get_state, set_state));
             }
             None
         }
     }
 
-    /// Devuelve el puntero a `XInputGetState`, cargando la DLL la primera vez.
-    fn get_state_fn() -> Option<XInputGetStateFn> {
+    /// Devuelve las funciones de XInput, cargando la DLL la primera vez.
+    fn xinput_api() -> Option<(XInputGetStateFn, Option<XInputSetStateFn>)> {
         BACKEND.with(|backend| {
             let mut current = backend.get();
             if let Backend::Unloaded = current {
                 current = match load_xinput() {
-                    Some(get_state) => Backend::Loaded(get_state),
+                    Some((get_state, set_state)) => Backend::Loaded {
+                        get_state,
+                        set_state,
+                    },
                     None => Backend::Unavailable,
                 };
                 backend.set(current);
             }
             match current {
-                Backend::Loaded(get_state) => Some(get_state),
+                Backend::Loaded {
+                    get_state,
+                    set_state,
+                } => Some((get_state, set_state)),
                 _ => None,
             }
         })
@@ -399,7 +578,7 @@ mod platform {
         if index >= MAX_GAMEPADS {
             return None;
         }
-        let get_state = get_state_fn()?;
+        let (get_state, _) = xinput_api()?;
         let mut state = XInputState::default();
         // SAFETY: `state` es válido y XInputGetState solo escribe en él.
         let result = unsafe { get_state(index as u32, &mut state) };
@@ -416,6 +595,22 @@ mod platform {
             right_thumb_x: gamepad.right_thumb_x,
             right_thumb_y: gamepad.right_thumb_y,
         })
+    }
+
+    pub fn set_vibration(index: usize, left: u16, right: u16) -> bool {
+        if index >= MAX_GAMEPADS {
+            return false;
+        }
+        let Some((_, Some(set_state))) = xinput_api() else {
+            return false;
+        };
+        let mut vibration = XInputVibration {
+            left_motor_speed: left,
+            right_motor_speed: right,
+        };
+        // SAFETY: `vibration` es válido y XInputSetState sólo lo lee.
+        let result = unsafe { set_state(index as u32, &mut vibration) };
+        result == ERROR_SUCCESS
     }
 }
 
@@ -731,5 +926,87 @@ mod tests {
     fn polling_without_windows_returns_none() {
         assert_eq!(poll_gamepads(), [None, None]);
         assert_eq!(poll_gamepad(0), None);
+    }
+
+    #[test]
+    fn every_rumble_event_has_a_bounded_pattern() {
+        for event in RumbleEvent::ALL {
+            let pattern = event.pattern();
+            assert!(!pattern.duration.is_zero(), "{event:?} sin duración");
+            assert!(
+                pattern.left > 0 || pattern.right > 0,
+                "{event:?} no vibra"
+            );
+            // Al arrancar entrega la intensidad declarada, dentro de la escala.
+            assert_eq!(
+                pattern.motors_at(Duration::ZERO),
+                Some((pattern.left, pattern.right))
+            );
+            assert!(pattern.motors_at(Duration::ZERO).unwrap().0 <= u16::MAX);
+        }
+    }
+
+    #[test]
+    fn goal_is_the_longest_and_woodwork_the_strongest() {
+        let goal = RumbleEvent::Goal.pattern();
+        assert!(RumbleEvent::ALL
+            .iter()
+            .all(|event| event.pattern().duration <= goal.duration));
+        let woodwork = RumbleEvent::Woodwork.pattern();
+        assert!(RumbleEvent::ALL.iter().all(|event| {
+            let pattern = event.pattern();
+            pattern.left <= woodwork.left && pattern.right <= woodwork.right
+        }));
+        // Las barridas y los goles se sienten más que un toque de balón.
+        assert!(RumbleEvent::Slide.pattern().duration > RumbleEvent::Kick.pattern().duration);
+    }
+
+    #[test]
+    fn patterns_fade_and_stop_at_the_duration() {
+        let pattern = RumbleEvent::Goal.pattern();
+        let half = pattern
+            .motors_at(pattern.duration / 2)
+            .expect("a mitad de camino vibra");
+        assert_eq!(half, (pattern.left, pattern.right), "sostiene la intensidad");
+        let near_end = pattern
+            .motors_at(pattern.duration - Duration::from_millis(1))
+            .expect("todavía vibra");
+        assert!(near_end.0 < half.0 && near_end.1 < half.1, "el final se desvanece");
+        assert_eq!(pattern.motors_at(pattern.duration), None);
+        assert_eq!(RumblePattern::OFF.motors_at(Duration::ZERO), None);
+    }
+
+    #[test]
+    fn rumble_state_runs_and_turns_off() {
+        let mut state = RumbleState::default();
+        assert!(!state.is_active());
+        assert_eq!(state.tick(Duration::from_millis(16)), None);
+        state.start(RumbleEvent::Kick);
+        assert!(state.is_active());
+        let motors = state
+            .tick(Duration::from_millis(16))
+            .expect("motores encendidos");
+        assert!(motors.0 > 0 || motors.1 > 0);
+        // Pasada la duración se apaga solo.
+        assert_eq!(state.tick(RumbleEvent::Kick.pattern().duration), None);
+        assert!(!state.is_active());
+        assert_eq!(state.pattern(), None);
+    }
+
+    #[test]
+    fn a_new_event_restarts_the_rumble() {
+        let mut state = RumbleState::default();
+        state.start(RumbleEvent::Kick);
+        state.tick(Duration::from_millis(80));
+        state.start(RumbleEvent::Goal);
+        assert_eq!(state.pattern(), Some(RumbleEvent::Goal.pattern()));
+        assert!(state.is_active());
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn vibration_without_windows_is_a_no_op() {
+        assert!(!set_gamepad_vibration(0, 10_000, 10_000));
+        assert!(!set_gamepad_vibration(MAX_GAMEPADS, 10_000, 10_000));
     }
 }

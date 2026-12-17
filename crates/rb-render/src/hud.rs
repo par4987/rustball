@@ -187,6 +187,18 @@ impl HudLayout {
         (cx + (cw - width) / 2, cy + ch + self.unit, width, self.unit * 5)
     }
 
+    /// Indicador de momentum debajo del ticker de evento.
+    pub fn momentum(&self) -> HudRect {
+        let (ex, ey, ew, eh) = self.event_ticker();
+        let width = (self.unit * 30).min(self.width - self.pad * 2);
+        (
+            ex + (ew - width) / 2,
+            ey + eh + self.unit / 2,
+            width,
+            (self.unit * 2).max(4),
+        )
+    }
+
     /// Placa del jugador controlado abajo al centro.
     pub fn name_plate(&self) -> HudRect {
         let width = (self.unit * 38).min(self.width - self.pad * 2);
@@ -216,12 +228,13 @@ impl HudLayout {
     }
 
     /// Regiones del HUD con nombre, para verificar que no se pisen.
-    pub fn regions(&self) -> [(&'static str, HudRect); 7] {
+    pub fn regions(&self) -> [(&'static str, HudRect); 8] {
         [
             ("scoreboard", self.scoreboard()),
             ("clock", self.clock()),
             ("cards", self.cards()),
             ("event", self.event_ticker()),
+            ("momentum", self.momentum()),
             ("name_plate", self.name_plate()),
             ("stamina", self.stamina()),
             ("radar", self.radar()),
@@ -669,6 +682,50 @@ impl HudWidget for EventWidget<'_> {
     }
 }
 
+/// Indicador de momentum: barra de dos colores con el marcador del momento.
+///
+/// El centro es el equilibrio; el relleno crece hacia el equipo que domina y
+/// el marcador blanco muestra el punto exacto. Así se lee de un vistazo quién
+/// está empujando el partido, sin números que tapen la cancha.
+pub struct MomentumWidget<'a> {
+    pub hud: &'a HudState,
+}
+
+impl HudWidget for MomentumWidget<'_> {
+    fn draw(&self, fb: &mut Framebuffer, layout: &HudLayout) {
+        let (x, y, w, h) = layout.momentum();
+        let inner_x = x + 2;
+        let inner_w = (w - 4).max(1);
+        let mid = inner_x + inner_w / 2;
+        let track_y = y + 2;
+        let track_h = (h - 4).max(1);
+        // Balance neto -1..=1: el momentum de un equipo es el opuesto del otro.
+        let net = ((self.hud.momentum[0] - self.hud.momentum[1]) * 0.5).clamp(-1.0, 1.0);
+        let net = if net.is_finite() { net } else { 0.0 };
+        // Marco y fondo.
+        fb.fill_rounded_rect(x, y, w, h, h / 2, PANEL_SHADOW);
+        fb.fill_rounded_rect(x + 1, y + 1, w - 2, h - 2, (h - 2) / 2, PANEL_BG);
+        // Riel: mitad local y mitad visitante, apagadas.
+        let left_w = inner_w / 2;
+        let right_w = inner_w - left_w;
+        fb.fill_rect(inner_x, track_y, left_w, track_h, self.hud.home_color.shade(0.4));
+        fb.fill_rect(mid, track_y, right_w, track_h, self.hud.away_color.shade(0.4));
+        // Relleno desde el centro hacia el lado que domina.
+        let span = ((inner_w as f32 / 2.0) * net.abs()).round() as i32;
+        if span > 0 {
+            if net > 0.0 {
+                fb.fill_rect(mid - span, track_y, span, track_h, self.hud.home_color);
+            } else {
+                fb.fill_rect(mid, track_y, span, track_h, self.hud.away_color);
+            }
+        }
+        // Muesca central y marcador.
+        fb.fill_rect(mid, y + 1, 1, h - 2, Color::rgb(220, 228, 232));
+        let marker_x = (mid as f32 + net * (inner_w as f32 / 2.0)).round() as i32;
+        fb.fill_rect(marker_x - 1, y, 3, h, Color::WHITE);
+    }
+}
+
 /// Radar (minimapa) orientado según el ataque del local.
 pub struct RadarWidget<'a> {
     pub hud: &'a HudState,
@@ -750,6 +807,7 @@ impl<'a> MatchHud<'a> {
         ClockWidget { hud: self.hud }.draw(fb, &layout);
         CardsWidget { hud: self.hud }.draw(fb, &layout);
         EventWidget { hud: self.hud }.draw(fb, &layout);
+        MomentumWidget { hud: self.hud }.draw(fb, &layout);
         NamePlateWidget { hud: self.hud }.draw(fb, &layout);
         StaminaWidget { hud: self.hud }.draw(fb, &layout);
         if self.modern_radar {
@@ -810,6 +868,7 @@ mod tests {
             red: true,
         };
         hud.event = Some(HudEvent::new("Gol de Boca", 1.0));
+        hud.momentum = [0.45, -0.45];
         hud
     }
 
@@ -984,6 +1043,60 @@ mod tests {
         assert_eq!(StaminaWidget::color(0.9), Color::rgb(90, 220, 120));
         assert_eq!(StaminaWidget::color(0.3), Color::rgb(250, 210, 60));
         assert_eq!(StaminaWidget::color(0.05), Color::rgb(240, 80, 60));
+    }
+
+    #[test]
+    fn momentum_indicator_follows_the_balance() {
+        // Cuenta píxeles del color exacto de cada equipo: el riel va apagado,
+        // así que sólo cuenta el relleno del momentum.
+        let draw = |home: f32, away: f32| {
+            let mut fb = fb();
+            let mut hud = HudState::new("A", "B");
+            hud.home_color = Color::rgb(200, 40, 40);
+            hud.away_color = Color::rgb(40, 80, 200);
+            hud.momentum = [home, away];
+            let layout = HudLayout::for_framebuffer(&fb);
+            MomentumWidget { hud: &hud }.draw(&mut fb, &layout);
+            let (x, y, w, h) = layout.momentum();
+            let mid = x + 2 + (w - 4) / 2;
+            let mut counts = (0usize, 0usize, 0usize, 0usize);
+            for px in x..x + w {
+                for py in y..y + h {
+                    match fb.get_pixel(px, py) {
+                        Some(color) if color == hud.home_color => {
+                            if px < mid {
+                                counts.0 += 1;
+                            } else {
+                                counts.1 += 1;
+                            }
+                        }
+                        Some(color) if color == hud.away_color => {
+                            if px >= mid {
+                                counts.2 += 1;
+                            } else {
+                                counts.3 += 1;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            counts
+        };
+        let neutral = draw(0.0, 0.0);
+        assert_eq!((neutral.0, neutral.1, neutral.2, neutral.3), (0, 0, 0, 0));
+        let home = draw(0.8, -0.8);
+        assert!(home.0 > 0, "el momentum local no se dibujó");
+        assert_eq!(home.2, 0, "el relleno local no debe invadir al visitante");
+        let away = draw(-0.8, 0.8);
+        assert!(away.2 > 0, "el momentum visitante no se dibujó");
+        assert_eq!(away.0, 0, "el relleno visitante no debe invadir al local");
+        // Más momentum, más relleno.
+        assert!(home.0 > draw(0.3, -0.3).0);
+        // Valores raros: no se sale de la barra ni rompe.
+        let clamped = draw(9.0, -9.0);
+        assert!(clamped.0 > home.0);
+        let _ = draw(f32::NAN, f32::NAN);
     }
 
     #[test]

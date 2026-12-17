@@ -163,6 +163,9 @@ pub fn fill_hud(hud: &mut HudState, engine: &MatchEngine) {
     hud.controlled = controlled_player(hud, engine);
     hud.cards = team_cards(engine);
     hud.event = latest_event(engine);
+    // Momentum de cada equipo para el indicador del HUD (el motor lo mueve
+    // con los goles y lo decae con el tiempo).
+    hud.momentum = [engine.momentum(0), engine.momentum(1)];
 }
 
 /// Jugador controlado por la ranura humana 1 (el primero si hay varias).
@@ -851,6 +854,9 @@ mod tests {
         assert!(controlled.number <= 99);
         assert!((0.0..=1.0).contains(&controlled.stamina));
         assert_eq!(controlled.color, hud.home_color);
+        // El momentum del HUD es el del motor, listo para el indicador.
+        assert_eq!(hud.momentum, [engine.momentum(0), engine.momentum(1)]);
+        assert!(hud.momentum.iter().all(|value| value.is_finite()));
     }
 
     #[test]
