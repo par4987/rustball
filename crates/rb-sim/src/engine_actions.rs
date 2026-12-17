@@ -257,12 +257,28 @@ impl MatchEngine {
             }
             _ => {}
         }
-        let receiver = if direction.length_sq() > 0.01 {
+        let aimed = direction.length_sq() > 0.01;
+        let receiver = if aimed {
             self.best_pass_option_towards(team, passer, direction, true)
         } else {
             self.best_pass_option(team, passer, true)
         };
+        // El pase asistido nunca debe traicionar la dirección apuntada: si el
+        // receptor elegido no está en esa dirección, el balón va al espacio.
+        let receiver = receiver.filter(|i| {
+            if !aimed {
+                return true;
+            }
+            let delta = self.teams[team].players[*i].pos - self.teams[team].players[passer].pos;
+            delta
+                .normalized_or(direction)
+                .dot(direction.normalized_or(Vec2::X))
+                > 0.2
+        });
         let Some(receiver) = receiver else {
+            if aimed {
+                self.manual_pass(owner, direction, kind);
+            }
             return;
         };
         let mate_pos = {
@@ -1064,18 +1080,23 @@ impl MatchEngine {
             self.advantage = None;
         }
         let goal = self.attacking_goal(team);
+        let from = self.teams[team].players[owner.player].pos;
         let power = power.clamp(0.1, 1.0);
         let (lift, speed) = self.shot_lift_and_speed(distance, power, kind);
         let aim_side = aim_dir.normalized_or(Vec2::X).y.clamp(-1.0, 1.0);
-        // El apuntado manual casi no tiene dispersión: manda la dirección.
+        // El apuntado manual casi no tiene dispersión: manda la dirección. Se
+        // proyecta la dirección elegida hasta el arco, así apuntar al palo lleva
+        // al palo, apuntar afuera lleva afuera y apuntar para atrás manda el
+        // balón para atrás.
         let spread = 0.3 + distance * 0.008;
-        let aim_y = (goal.y
-            + aim_side * (geometry::GOAL_WIDTH / 2.0 - 0.25)
-            + self.rng.range_f32(-spread, spread))
-        .clamp(goal.y - 14.0, goal.y + 14.0);
-        let aim = Vec2::new(goal.x, aim_y);
+        let aim = self.aim_point(from, aim_dir, goal);
+        let aim = Vec2::new(
+            aim.x,
+            (aim.y + self.rng.range_f32(-spread, spread)).clamp(0.0, geometry::PITCH_WIDTH),
+        );
         let spin = -aim_side * (4.0 + power * 6.0);
-        let on_target = (aim_y - goal.y).abs() <= geometry::GOAL_WIDTH / 2.0;
+        let on_target = (aim.y - goal.y).abs() <= geometry::GOAL_WIDTH / 2.0
+            && (aim.x - goal.x).abs() < 0.5;
         self.stats.shots[team] += 1;
         let gravity = self.effective_physics().gravity.max(0.1);
         if lift * lift / (2.0 * gravity) > 0.5 {

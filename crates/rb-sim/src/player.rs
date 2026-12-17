@@ -100,6 +100,9 @@ pub struct MatchPlayer {
     pub passes: u16,
     pub tackles: u16,
     pub saves: u16,
+    /// Ya jugó en este partido (titular o entró desde el banco). Un jugador que
+    /// salió no puede volver a entrar (Ley 3).
+    pub has_played: bool,
 }
 
 impl MatchPlayer {
@@ -148,6 +151,7 @@ impl MatchPlayer {
             passes: 0,
             tackles: 0,
             saves: 0,
+            has_played: false,
         }
     }
 
@@ -307,7 +311,7 @@ impl MatchTeam {
         self.players
             .iter()
             .enumerate()
-            .filter(|(_, p)| !p.on_pitch && !p.sent_off)
+            .filter(|(_, p)| !p.on_pitch && !p.sent_off && !p.has_played)
             .map(|(i, _)| i)
             .collect()
     }

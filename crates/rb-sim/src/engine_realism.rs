@@ -232,15 +232,25 @@ impl MatchEngine {
 
         // 3) Rival con el balón en el área: achica o sale en 1v1.
         if rival_owns {
-            let carrier = self.teams[owner.unwrap().team].players[owner.unwrap().player].pos;
+            let carrier_ref = owner.unwrap();
+            let carrier = self.teams[carrier_ref.team].players[carrier_ref.player].pos;
             if in_box {
                 let d_goal = carrier.distance(goal);
                 let d_keeper = p.pos.distance(carrier);
-                // 1v1 claro: el rival encara el arco y el arquero está cerca.
-                if d_goal < 9.5 && d_keeper < 7.0 {
-                    let spot = carrier
-                        + (goal - carrier).normalized_or(-Vec2::new(dir, 0.0)) * 0.7;
-                    return geometry::clamp_to_pitch(spot);
+                // Un compañero de campo más cerca que el arquero: no es un
+                // 1v1, el arquero cubre el arco y no abandona la línea.
+                let mate_closer = self.teams[team].players.iter().enumerate().any(|(i, q)| {
+                    i != index
+                        && q.on_pitch
+                        && !q.sent_off
+                        && !q.is_goalkeeper()
+                        && q.pos.distance(carrier) < d_keeper - 0.5
+                });
+                // 1v1: sale a achicar el ángulo. Sólo eso: se para sobre la
+                // línea balón-arco a una distancia que cierra el tiro, sin
+                // ir al bulto ni dejarse pasar.
+                if d_goal < 12.0 && !mate_closer {
+                    return self.one_on_one_spot(team, index, carrier);
                 }
                 // Achicar el ángulo: se para sobre la línea balón-arco, más
                 // adelante cuanto más cerca está el balón del arco.

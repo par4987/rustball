@@ -123,6 +123,10 @@ pub struct PlayerInput {
     pub pass_kind: PassKind,
     /// Acción de arquero pedida (si corresponde).
     pub keeper_action: Option<KeeperAction>,
+    /// Rota el ejecutor de la pelota parada al siguiente elegible.
+    pub taker_next: bool,
+    /// Rota el ejecutor de la pelota parada al anterior elegible.
+    pub taker_prev: bool,
 }
 
 impl Default for PlayerInput {
@@ -148,6 +152,8 @@ impl Default for PlayerInput {
             stop: false,
             pass_kind: PassKind::Auto,
             keeper_action: None,
+            taker_next: false,
+            taker_prev: false,
         }
     }
 }
@@ -183,6 +189,8 @@ impl PlayerInput {
         self.pass_kind = PassKind::Auto;
         self.keeper_action = None;
         self.shot_kind = ShotKind::Normal;
+        self.taker_next = false;
+        self.taker_prev = false;
     }
 
     /// Combina la entrada nueva con las acciones pendientes.
@@ -211,6 +219,8 @@ impl PlayerInput {
         if other.keeper_action.is_some() {
             self.keeper_action = other.keeper_action;
         }
+        self.taker_next |= other.taker_next;
+        self.taker_prev |= other.taker_prev;
         if other.shoot || other.keeper_action.is_some() {
             // El saque del arquero también se carga con potencia.
             self.shot_power = other.shot_power.clamp(0.0, 1.0);
@@ -289,6 +299,7 @@ mod tests {
             closed_control: true,
             stop: true,
             keeper_action: Some(KeeperAction::Punt),
+            taker_next: true,
             ..Default::default()
         });
         // Un merge sin modificadores no pisa los ya acumulados.
@@ -299,10 +310,12 @@ mod tests {
         assert_eq!(pending.skill_dir, Vec2::new(0.0, 1.0));
         assert_eq!(pending.pass_kind, PassKind::CrossEarly);
         assert_eq!(pending.keeper_action, Some(KeeperAction::Punt));
+        assert!(pending.taker_next && !pending.taker_prev);
         pending.clear_actions();
         assert!(!pending.one_two && !pending.fake && !pending.super_cancel);
         assert_eq!(pending.skill_dir, Vec2::ZERO);
         assert_eq!(pending.pass_kind, PassKind::Auto);
         assert_eq!(pending.keeper_action, None);
+        assert!(!pending.taker_next && !pending.taker_prev);
     }
 }

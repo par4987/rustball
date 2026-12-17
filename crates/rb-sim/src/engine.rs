@@ -27,6 +27,7 @@ use crate::player::{
     SPRINT_SPEED_FACTOR,
 };
 use crate::positioning::{self, Situation, SituationInput};
+use crate::setpiece::{SetPieceSkill, SetPieceTaker};
 use crate::tactics::{
     corner_box_runners, support_joiners, MarkingScheme, MatchPlan, PlayerDuty, PlayingStyle,
     PressingLevel, SetPieceRole, TacticalPreset, TeamInstructions, TeamOrders,
@@ -40,6 +41,10 @@ mod actions;
 // en un submódulo para compartir los campos privados del motor.
 #[path = "engine_realism.rs"]
 mod realism;
+// Ajustes de la ola 6 (árbitro, precisión de pases, barridas, apuntado, saque
+// del medio, achique del arquero): submódulo con acceso a los campos privados.
+#[path = "engine_wave6.rs"]
+mod wave6;
 
 pub const FIXED_DT: f32 = 1.0 / 60.0;
 
@@ -257,6 +262,8 @@ pub struct MatchStats {
     pub shots: [u32; 2],
     pub shots_on_target: [u32; 2],
     pub passes: [u32; 2],
+    /// Pases que llegaron a un compañero (ver [`MatchStats::pass_accuracy`]).
+    pub passes_completed: [u32; 2],
     pub tackles: [u32; 2],
     /// Intentos de quite (ganados o no): mide cuánto se disputa.
     pub tackle_attempts: [u32; 2],
@@ -394,6 +401,18 @@ pub struct MatchStats {
 }
 
 impl MatchStats {
+    /// Precisión de pase por equipo (0..100): completados sobre intentos.
+    pub fn pass_accuracy(&self) -> [f32; 2] {
+        let mut out = [0.0; 2];
+        for team in 0..2 {
+            if self.passes[team] > 0 {
+                let completed = self.passes_completed[team].min(self.passes[team]);
+                out[team] = completed as f32 / self.passes[team] as f32 * 100.0;
+            }
+        }
+        out
+    }
+
     /// Porcentaje de posesión redondeado (0..100).
     pub fn possession_percent(&self) -> [f32; 2] {
         let total = self.possession[0] + self.possession[1];
@@ -915,6 +934,8 @@ pub struct MatchEngine {
     offball_context: [offball::ContextState; 2],
     /// Temporizador del muestreo periódico de métricas sin balón (segundos).
     offball_sample: f32,
+    /// Pase en curso para medir precisión (intentos y completados).
+    pending_pass: Option<wave6::PendingPass>,
 }
 
 impl MatchEngine {
@@ -1021,6 +1042,7 @@ impl MatchEngine {
             restart_retakes: 0,
             offball_context: [offball::ContextState::new(); 2],
             offball_sample: 1.0,
+            pending_pass: None,
         };
         engine.rng = Rng::new(engine.config.seed);
         engine.begin_restart(RestartKind::Kickoff, 0, geometry::CENTER);
@@ -1720,6 +1742,9 @@ impl MatchEngine {
         {
             return Err("el saliente debe estar en cancha y el entrante en el banco".into());
         }
+        if self.teams[team].players[in_index].has_played {
+            return Err("un jugador que ya jugó no puede volver a entrar (Ley 3)".into());
+        }
         if self.teams[team].subs_used >= self.teams[team].max_subs {
             return Err("no quedan sustituciones".into());
         }
@@ -2370,14 +2395,19 @@ impl MatchEngine {
             let physics = self.effective_physics();
             self.ball.step(dt, &physics);
         }
-        // Balón a tierra si el balón golpea al árbitro en plena jugada (Ley 8).
+        // Árbitro tocado por el balón (Ley 9): el juego sigue salvo que el
+        // toque termine en gol, corte un ataque prometedor o cambie la
+        // posesión; en esos casos se reanuda con balón a tierra para el último
+        // equipo que tocó, en el punto de contacto.
         if self.ball.owner.is_none()
             && self.ball.speed() > 12.0
-            && self.ball.pos.distance(self.referee) < 0.9
+            && self.ball.pos.distance(self.referee) < wave6::REFEREE_CONTACT_RADIUS
         {
-            self.drop_ball(self.ball.pos);
-            self.check_clock();
-            return;
+            if self.handle_referee_ball_touch() {
+                self.drop_ball(self.ball.pos);
+                self.check_clock();
+                return;
+            }
         }
         // Interferencia de un adelantado sin tocar el balón (Ley 11): tapar al
         // arquero o ir al balón se cobra antes del toque.
@@ -2386,6 +2416,9 @@ impl MatchEngine {
             return;
         }
         self.update_possession();
+        // Un pase se completa si el balón llega a un compañero: se resuelve
+        // apenas cambia el dueño o el último toque.
+        self.advance_pass_attempt(dt);
         // La jugada puede habérsele venido encima al árbitro (balón rápido o
         // portador que lo encara): se corre antes de la próxima decisión.
         self.keep_referee_clear();
@@ -2419,6 +2452,8 @@ impl MatchEngine {
     fn begin_restart(&mut self, kind: RestartKind, team: usize, spot: Vec2) {
         // Una tarjeta diferida se muestra al detenerse el juego.
         self.flush_pending_card();
+        // Un pase en curso no llega a destino si el juego se detiene.
+        self.fail_pending_pass();
         self.set_piece = None;
         // Un reinicio cierra cualquier penal en curso que no se haya resuelto.
         self.pending_penalty = None;
@@ -2963,6 +2998,29 @@ impl MatchEngine {
             assigned.push((index, SetPieceRole::StayBack));
         }
 
+        // Si hay una pelota parada en curso manda el ejecutor elegido a mano:
+        // se intercambia con el rol que tenía para no desarmar la jugada (el
+        // que deja de sacar ocupa el puesto del nuevo, igual que en el motor).
+        if let Some(piece) = self.set_piece.as_ref() {
+            if piece.team == attacking && piece.kind == kind {
+                if let Some(taker_pos) = assigned
+                    .iter()
+                    .position(|(_, role)| *role == SetPieceRole::Taker)
+                {
+                    let planned = assigned[taker_pos].0;
+                    if planned != piece.taker {
+                        if let Some(other) = assigned
+                            .iter()
+                            .position(|(index, _)| *index == piece.taker)
+                        {
+                            assigned[other].0 = planned;
+                        }
+                        assigned[taker_pos].0 = piece.taker;
+                    }
+                }
+            }
+        }
+
         assigned
     }
 
@@ -3204,8 +3262,20 @@ impl MatchEngine {
                     self.retake_restart(RestartKind::Kickoff, team, false);
                     return;
                 }
-                if let Some(i) = self.pick_player(team, |p| !p.is_goalkeeper()) {
+                // Saca el jugador que quedó en el círculo central (el que
+                // acomodó `setup_kickoff`), no el mejor de la plantilla en
+                // cualquier lugar de la cancha: si no, el balón salía del
+                // medio y aparecía pegado a un jugador lejano.
+                if let Some(i) = self.nearest_outfield(team, geometry::CENTER) {
+                    let dir = self.teams[team].attacking_dir;
+                    let spot = geometry::CENTER - Vec2::new(dir * 0.6, 0.0);
+                    let taker = &mut self.teams[team].players[i];
+                    taker.pos = spot;
+                    taker.target = spot;
+                    taker.vel = Vec2::ZERO;
+                    taker.facing = Vec2::new(dir, 0.0);
                     self.give_ball_to(team, i);
+                    self.ball.pos = geometry::CENTER;
                     // El que saca es el ejecutor del reinicio: su gol en propia
                     // directo da córner (Ley 8).
                     self.restart_origin = Some((RestartKind::Kickoff, PlayerRef { team, player: i }));
@@ -3292,6 +3362,157 @@ impl MatchEngine {
             .map(|piece| piece.keeper_dive)
     }
 
+    /// Habilidad relevante de la pelota parada en curso: pase en un lateral,
+    /// remate en un tiro libre, centro en un córner, distribución en un saque
+    /// de arco o definición en un penal.
+    pub fn set_piece_skill(&self) -> Option<SetPieceSkill> {
+        self.set_piece
+            .as_ref()
+            .and_then(|piece| SetPieceSkill::for_restart(piece.kind))
+    }
+
+    /// Ejecutores elegibles de un tipo de pelota parada para `team`, ordenados
+    /// por la habilidad relevante (mejor primero; desempate estable por puesto).
+    ///
+    /// Sólo entran jugadores en cancha y no expulsados del equipo que reinicia.
+    /// El arquero sólo entra en el saque de arco: en el penal el arquero es el
+    /// que ataja y su palo se elige aparte con
+    /// [`MatchEngine::set_piece_keeper_dive`].
+    pub fn eligible_set_piece_takers(
+        &self,
+        team: usize,
+        kind: RestartKind,
+    ) -> Vec<SetPieceTaker> {
+        let Some(skill) = SetPieceSkill::for_restart(kind) else {
+            return Vec::new();
+        };
+        let team = team.min(1);
+        let mut takers: Vec<SetPieceTaker> = self.teams[team]
+            .players
+            .iter()
+            .enumerate()
+            .filter(|(_, p)| p.on_pitch && !p.sent_off)
+            .filter(|(_, p)| kind == RestartKind::GoalKick || !p.is_goalkeeper())
+            .map(|(index, p)| SetPieceTaker {
+                index,
+                player: p.player_id,
+                skill,
+                rating: skill.rating(&p.attributes, p.is_goalkeeper()),
+                is_goalkeeper: p.is_goalkeeper(),
+                is_current: false,
+            })
+            .collect();
+        takers.sort_by(|a, b| {
+            b.rating
+                .cmp(&a.rating)
+                .then(a.is_goalkeeper.cmp(&b.is_goalkeeper))
+                .then(
+                    self.teams[team].players[a.index]
+                        .formation_slot
+                        .cmp(&self.teams[team].players[b.index].formation_slot),
+                )
+                .then(a.index.cmp(&b.index))
+        });
+        takers
+    }
+
+    /// Ejecutores elegibles de la pelota parada en curso (vacío si no hay).
+    pub fn set_piece_takers(&self) -> Vec<SetPieceTaker> {
+        let Some(piece) = self.set_piece.as_ref() else {
+            return Vec::new();
+        };
+        let mut takers = self.eligible_set_piece_takers(piece.team, piece.kind);
+        for taker in &mut takers {
+            taker.is_current = taker.index == piece.taker;
+        }
+        takers
+    }
+
+    /// Ejecutor actual de la pelota parada en curso.
+    pub fn set_piece_taker(&self) -> Option<SetPieceTaker> {
+        let piece = self.set_piece.as_ref()?;
+        let skill = SetPieceSkill::for_restart(piece.kind)?;
+        let player = self.teams[piece.team].players.get(piece.taker)?;
+        Some(SetPieceTaker {
+            index: piece.taker,
+            player: player.player_id,
+            skill,
+            rating: skill.rating(&player.attributes, player.is_goalkeeper()),
+            is_goalkeeper: player.is_goalkeeper(),
+            is_current: true,
+        })
+    }
+
+    /// Ranura humana que ejecuta la pelota parada en curso (si hay).
+    pub fn set_piece_taker_slot(&self) -> Option<usize> {
+        self.set_piece.as_ref().and_then(|piece| piece.taker_slot)
+    }
+
+    /// Arquero que ataja el penal en curso: es un rol separado del pateador.
+    pub fn set_piece_keeper(&self) -> Option<PlayerId> {
+        let piece = self.set_piece.as_ref()?;
+        if piece.kind != RestartKind::Penalty {
+            return None;
+        }
+        let team = 1 - piece.team;
+        let keeper = self.teams[team].goalkeeper_index()?;
+        Some(self.teams[team].players[keeper].player_id)
+    }
+
+    /// Ranura humana que controla al arquero en el penal en curso (si hay).
+    pub fn set_piece_keeper_slot(&self) -> Option<usize> {
+        self.set_piece.as_ref().and_then(|piece| piece.keeper_slot)
+    }
+
+    /// Cambia el ejecutor de la pelota parada en curso por `index` (índice en la
+    /// plantilla del equipo). Devuelve `false` si no hay pelota parada o el
+    /// jugador no es elegible. El balón queda en el punto del reinicio, al pie
+    /// del nuevo ejecutor.
+    pub fn select_set_piece_taker(&mut self, index: usize) -> bool {
+        let Some((kind, team, current)) = self
+            .set_piece
+            .as_ref()
+            .map(|piece| (piece.kind, piece.team, piece.taker))
+        else {
+            return false;
+        };
+        if index == current {
+            return false;
+        }
+        if !self
+            .eligible_set_piece_takers(team, kind)
+            .iter()
+            .any(|taker| taker.index == index)
+        {
+            return false;
+        }
+        self.change_set_piece_taker(kind, team, current, index);
+        true
+    }
+
+    /// Rota el ejecutor de la pelota parada en curso `delta` puestos en la lista
+    /// de elegibles (1 = siguiente, -1 = anterior) y devuelve el nuevo ejecutor.
+    pub fn rotate_set_piece_taker(&mut self, delta: isize) -> Option<SetPieceTaker> {
+        let (kind, team, current) = self
+            .set_piece
+            .as_ref()
+            .map(|piece| (piece.kind, piece.team, piece.taker))?;
+        let takers = self.eligible_set_piece_takers(team, kind);
+        if takers.is_empty() {
+            return None;
+        }
+        let next = match takers.iter().position(|taker| taker.index == current) {
+            Some(position) => (position as isize + delta).rem_euclid(takers.len() as isize) as usize,
+            None if delta >= 0 => 0,
+            None => takers.len() - 1,
+        };
+        let index = takers[next].index;
+        if index != current {
+            self.change_set_piece_taker(kind, team, current, index);
+        }
+        self.set_piece_taker()
+    }
+
     fn nearest_outfield(&self, team: usize, point: Vec2) -> Option<usize> {
         self.teams[team]
             .players
@@ -3346,6 +3567,12 @@ impl MatchEngine {
         }
         self.give_ball_to(team, taker);
         self.ball.pos = spot;
+        // La ventana de decisión de una pelota parada no es retención con las
+        // manos: el contador de 8 s (Ley 12.2) arranca en cero y no corre
+        // mientras el ejecutor elige dirección y potencia. En el saque de arco
+        // el balón está en el piso, a los pies del arquero, no en sus manos.
+        self.keeper_hold = [0.0; 2];
+        self.keeper_holding_hands[team] = false;
         if throw_in {
             // Balón en las manos del que saca: el HUD y el render lo ven arriba.
             self.ball.height = THROW_IN_HOLD_HEIGHT;
@@ -3407,6 +3634,83 @@ impl MatchEngine {
         Some(slot)
     }
 
+    /// Cambia el ejecutor de la pelota parada en curso: intercambia su lugar con
+    /// el nuevo, le entrega el balón y actualiza la ranura humana que ejecuta.
+    /// En un penal sólo se mueve el pateador: el arquero que ataja conserva su
+    /// ranura y su palo elegido.
+    fn change_set_piece_taker(
+        &mut self,
+        kind: RestartKind,
+        team: usize,
+        previous: usize,
+        taker: usize,
+    ) {
+        let team = team.min(1);
+        let spot = geometry::clamp_to_pitch(self.restart_spot);
+        let dir = self.teams[team].attacking_dir;
+        let throw_in = kind == RestartKind::ThrowIn;
+        let behind = if throw_in {
+            spot
+        } else {
+            geometry::clamp_to_pitch(spot - Vec2::new(dir, 0.0).normalized_or(Vec2::X) * 0.9)
+        };
+        let taker_pos = self.teams[team].players[taker].pos;
+        let previous_gk = self.teams[team].players[previous].is_goalkeeper();
+        let taker_gk = self.teams[team].players[taker].is_goalkeeper();
+        // En el saque de arco el arquero tiene un lugar propio: si deja de
+        // ejecutar vuelve al arco, y si pasa a ejecutar va al balón.
+        if kind == RestartKind::GoalKick && previous_gk {
+            let own_goal = geometry::goal_center(self.defending_goal_side(team));
+            let goal_spot = Vec2::new(own_goal.x + dir * 2.0, own_goal.y);
+            self.place_at_restart(team, previous, goal_spot, true);
+            self.place_at_restart(team, taker, behind, true);
+        } else if kind == RestartKind::GoalKick && taker_gk {
+            let base = self.teams[team].formation_base(&self.teams[team].players[previous]);
+            self.place_at_restart(team, taker, behind, true);
+            self.place_at_restart(team, previous, base, true);
+        } else {
+            // Intercambio de lugares: el que deja de sacar ocupa el puesto que
+            // tenía el nuevo (en un córner puede ser un puesto del área).
+            self.place_at_restart(team, previous, taker_pos, true);
+            self.place_at_restart(team, taker, behind, true);
+        }
+        let goal = self.attacking_goal(team);
+        self.teams[team].players[taker].facing = if throw_in {
+            (geometry::CENTER - spot).normalized_or(Vec2::new(-dir, 0.0))
+        } else {
+            (goal - behind).normalized_or(Vec2::new(dir, 0.0))
+        };
+        // El balón pasa al nuevo ejecutor (en el lateral lo sostiene con las
+        // manos) y se queda en el punto del reinicio.
+        self.keeper_holding_hands[team] = false;
+        self.give_ball_to(team, taker);
+        self.ball.pos = spot;
+        if throw_in {
+            self.ball.height = THROW_IN_HOLD_HEIGHT;
+            self.throw_hold = Some(PlayerRef {
+                team,
+                player: taker,
+            });
+        } else {
+            self.throw_hold = None;
+        }
+        // La ranura humana que ejecuta pasa a controlar al nuevo ejecutor.
+        let slot = self.assign_set_piece_taker_slot(team, taker);
+        let previous_id = self.teams[team].players[previous].player_id;
+        let taker_id = self.teams[team].players[taker].player_id;
+        if let Some(piece) = self.set_piece.as_mut() {
+            piece.taker = taker;
+            piece.taker_slot = slot;
+        }
+        let team_id = self.team_id(team);
+        self.event(MatchEventKind::SetPieceTakerChanged {
+            team: team_id,
+            kind,
+            previous: previous_id,
+            taker: taker_id,
+        });
+    }
+
     fn handle_set_piece_input(&mut self, slot: usize) {
         let Some((kind, team, taker, taker_slot, keeper_slot, mut aim, mut dive)) =
             self.set_piece.as_ref().map(|piece| {
@@ -3428,6 +3732,16 @@ impl MatchEngine {
             return;
         };
         let input = self.pending_inputs[slot];
+        // Cambio de ejecutor pedido por la ranura que saca: rota la lista de
+        // elegibles y no ejecuta en el mismo paso.
+        if human_team == team
+            && Some(slot) == taker_slot
+            && (input.taker_next || input.taker_prev)
+        {
+            self.rotate_set_piece_taker(if input.taker_next { 1 } else { -1 });
+            self.pending_inputs[slot].clear_actions();
+            return;
+        }
         // Sólo una ranura ejecuta y sólo una elige la estirada del arquero: con
         // varios humanos en el mismo equipo no hay dos pateadores a la vez.
         if human_team == team {
@@ -4318,28 +4632,9 @@ impl MatchEngine {
         }
 
         if self.set_piece.is_none() {
-            // Barrida en curso: si pasa cerca del que lleva la pelota, la disputa.
-            if let Some(owner) = self.ball.owner {
-                let rival_pos = self.teams[owner.team].players[owner.player].pos;
-                let mut sliding: Vec<(usize, usize)> = Vec::new();
-                for t in 0..2 {
-                    if t == owner.team {
-                        continue;
-                    }
-                    for (i, p) in self.teams[t].players.iter().enumerate() {
-                        if p.on_pitch
-                            && !p.sent_off
-                            && p.slide_timer > 0.0
-                            && p.pos.distance(rival_pos) < 1.9
-                        {
-                            sliding.push((t, i));
-                        }
-                    }
-                }
-                for (t, i) in sliding {
-                    self.try_tackle_committed(t, i, owner, true);
-                }
-            }
+            // Barrida en curso: se mide contra el balón (no sólo contra el
+            // centro del portador) y puede jugar un balón suelto.
+            self.resolve_slide_contacts();
             // Presión: el rival más cercano al que lleva la pelota va al quite;
             // el segundo cubre y no roba por mera proximidad. La presión y la
             // agresividad de entradas del Game Plan escalan la intensidad, y
@@ -6837,6 +7132,8 @@ impl MatchEngine {
         }
         if is_pass {
             self.stats.passes[owner.team] += 1;
+            // Todo pase es un intento: se completa sólo si llega a un compañero.
+            self.begin_pass_attempt(owner);
             let pass_distance = from.distance(target);
             if pass_distance <= SHORT_PASS_DISTANCE {
                 self.stats.passes_short[owner.team] += 1;
@@ -7525,8 +7822,15 @@ impl MatchEngine {
         }
         let tackler_pos = self.teams[team].players[tackler].pos;
         let owner_pos = self.teams[owner.team].players[owner.player].pos;
-        let distance = tackler_pos.distance(owner_pos);
         let sliding = self.teams[team].players[tackler].slide_timer > 0.0;
+        // Una barrida llega al balón aunque el portador esté más lejos: el
+        // contacto se mide contra la pelota, no sólo contra su centro.
+        let owner_distance = tackler_pos.distance(owner_pos);
+        let distance = if sliding {
+            owner_distance.min(tackler_pos.distance(self.ball.pos))
+        } else {
+            owner_distance
+        };
         // Alcance real: no se roba a distancia. Una barrida llega más lejos.
         let reach = if sliding {
             SLIDE_REACH
@@ -7589,6 +7893,18 @@ impl MatchEngine {
             .max(0.0);
         let carrier_speed = self.teams[owner.team].players[owner.player].vel.length();
         let tackler_speed = self.teams[team].players[tackler].vel.length();
+        // Precisión de la barrida: vale si va encaminada al balón.
+        let slide_alignment = if sliding {
+            let slide_dir = self.teams[team].players[tackler]
+                .slide_dir
+                .normalized_or(Vec2::X);
+            (self.ball.pos - tackler_pos)
+                .normalized_or(slide_dir)
+                .dot(slide_dir)
+                .max(0.0)
+        } else {
+            0.0
+        };
 
         let success_p = (0.32 + (tackler_def - dribbler) / 240.0
             + if committed { 0.05 } else { 0.0 }
@@ -7596,7 +7912,7 @@ impl MatchEngine {
             + if well_timed { 0.07 } else { -0.08 }
             - if shielding { 0.10 } else { 0.0 }
             + (approach * 0.012).min(0.08)
-            + if sliding { 0.05 } else { 0.0 }
+            + if sliding { 0.05 + slide_alignment * 0.10 } else { 0.0 }
             + self.difficulty_params(team).tackle_skill * 0.8
             // La presión y la agresividad del Game Plan mejoran la entrada.
             + (self.instructions(team).pressing.factor() - 1.0) * 0.05
@@ -10209,6 +10525,7 @@ impl MatchEngine {
         if !self.teams[team].players[out].on_pitch
             || self.teams[team].players[incoming].on_pitch
             || self.teams[team].players[incoming].sent_off
+            || self.teams[team].players[incoming].has_played
         {
             return;
         }
@@ -10217,7 +10534,9 @@ impl MatchEngine {
         let out_id = self.teams[team].players[out].player_id;
         let in_id = self.teams[team].players[incoming].player_id;
         self.teams[team].players[out].on_pitch = false;
+        self.teams[team].players[out].has_played = true;
         self.teams[team].players[incoming].on_pitch = true;
+        self.teams[team].players[incoming].has_played = true;
         self.teams[team].players[incoming].pos = pos;
         self.teams[team].players[incoming].target = pos;
         self.teams[team].players[incoming].formation_slot = slot;
@@ -11818,6 +12137,341 @@ mod tests {
             e.step(1.0 / 60.0);
         }
         panic!("la set piece {kind:?} nunca se armó");
+    }
+
+    // ------------------------------------------------------------------
+    // Cambio de ejecutor en pelotas paradas
+    // ------------------------------------------------------------------
+
+    /// Punto de saque típico de cada pelota parada para el equipo 0.
+    fn set_piece_spot(kind: RestartKind) -> Vec2 {
+        match kind {
+            RestartKind::ThrowIn => Vec2::new(52.0, 0.0),
+            RestartKind::GoalKick => Vec2::new(4.0, 34.0),
+            RestartKind::Corner => Vec2::new(geometry::PITCH_LENGTH, 0.0),
+            RestartKind::FreeKick => Vec2::new(60.0, 34.0),
+            RestartKind::Penalty => geometry::penalty_spot(GoalSide::Right),
+            RestartKind::Kickoff => geometry::CENTER,
+        }
+    }
+
+    /// Arma la pelota parada `kind` para que la ejecute el humano del equipo 0.
+    fn arm_human_set_piece(e: &mut MatchEngine, kind: RestartKind) {
+        assert!(e.set_human_team(Some(0)));
+        if kind == RestartKind::Penalty {
+            e.begin_penalty(0);
+        } else {
+            e.begin_restart(kind, 0, set_piece_spot(kind));
+        }
+        e.execute_restart();
+        assert_eq!(
+            e.set_piece_kind(),
+            Some(kind),
+            "{kind:?} debe quedar en ventana de decisión"
+        );
+    }
+
+    #[test]
+    fn the_taker_can_be_changed_in_every_set_piece() {
+        for kind in [
+            RestartKind::ThrowIn,
+            RestartKind::GoalKick,
+            RestartKind::Corner,
+            RestartKind::FreeKick,
+            RestartKind::Penalty,
+        ] {
+            let mut e = engine(CompetitionRules::standard(), 400);
+            arm_human_set_piece(&mut e, kind);
+            let current = e.set_piece_taker().expect("hay ejecutor");
+            assert_eq!(e.set_piece_skill(), SetPieceSkill::for_restart(kind));
+            let other = e
+                .set_piece_takers()
+                .into_iter()
+                .find(|taker| taker.index != current.index)
+                .unwrap_or_else(|| panic!("{kind:?}: hace falta otro elegible"));
+            assert!(
+                e.select_set_piece_taker(other.index),
+                "{kind:?}: el cambio debe aceptarse"
+            );
+            let now = e.set_piece_taker().unwrap();
+            assert_eq!(now.index, other.index);
+            assert_eq!(now.player, other.player);
+            assert!(now.is_current);
+            assert_eq!(
+                e.ball.owner,
+                Some(PlayerRef {
+                    team: 0,
+                    player: other.index
+                }),
+                "{kind:?}: el balón queda con el nuevo ejecutor"
+            );
+            assert!(
+                e.teams[0].players[other.index]
+                    .pos
+                    .distance(e.ball.pos)
+                    < 1.5,
+                "{kind:?}: el nuevo ejecutor se para junto al balón"
+            );
+            assert!(
+                e.events().iter().any(|ev| matches!(
+                    &ev.kind,
+                    MatchEventKind::SetPieceTakerChanged { kind: k, taker, .. }
+                        if *k == kind && *taker == other.player
+                )),
+                "{kind:?}: debe emitirse el evento de cambio"
+            );
+            if kind == RestartKind::ThrowIn {
+                assert_eq!(
+                    e.throw_hold,
+                    Some(PlayerRef {
+                        team: 0,
+                        player: other.index
+                    }),
+                    "el lateral lo sostiene el nuevo ejecutor"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_corner_plan_follows_the_chosen_taker() {
+        let mut e = engine(CompetitionRules::standard(), 408);
+        arm_human_set_piece(&mut e, RestartKind::Corner);
+        let current = e.set_piece_taker().unwrap();
+        let other = e
+            .set_piece_takers()
+            .into_iter()
+            .find(|taker| taker.index != current.index)
+            .unwrap();
+        assert!(e.select_set_piece_taker(other.index));
+        // El reparto vivo del córner (que mueve a los jugadores) pone al nuevo
+        // como ejecutor, no al que dejó el puesto.
+        let plan = e.corner_assignments(0);
+        let takers: Vec<&SetPieceAssignment> = plan
+            .iter()
+            .filter(|assignment| assignment.role == SetPieceRole::Taker)
+            .collect();
+        assert_eq!(takers.len(), 1);
+        assert_eq!(takers[0].player, other.index);
+    }
+
+    #[test]
+    fn the_ball_leaves_from_the_new_taker() {
+        let mut e = engine(CompetitionRules::standard(), 401);
+        arm_human_set_piece(&mut e, RestartKind::FreeKick);
+        let old = e.set_piece_taker().unwrap();
+        let new = e
+            .set_piece_takers()
+            .into_iter()
+            .find(|taker| taker.index != old.index)
+            .unwrap();
+        assert!(e.select_set_piece_taker(new.index));
+        e.apply_input(PlayerInput {
+            shoot: true,
+            shot_power: 0.8,
+            ..Default::default()
+        });
+        e.apply_human(0.0);
+        assert!(e.set_piece_kind().is_none(), "el saque se ejecutó");
+        assert_eq!(
+            e.restart_taker,
+            Some(PlayerRef {
+                team: 0,
+                player: new.index
+            }),
+            "el ejecutor registrado es el nuevo"
+        );
+        assert!(e.ball.velocity.length() > 0.0, "el balón salió pateado");
+    }
+
+    #[test]
+    fn eligible_takers_follow_the_restart_rules() {
+        let e = engine(CompetitionRules::standard(), 402);
+        let on_pitch = e.teams[0].on_pitch_indices();
+        let keeper = e.teams[0].goalkeeper_index().unwrap();
+        // Córner: sólo jugadores de campo en cancha.
+        let corner = e.eligible_set_piece_takers(0, RestartKind::Corner);
+        assert_eq!(corner.len(), on_pitch.len() - 1);
+        assert!(corner.iter().all(|taker| !taker.is_goalkeeper));
+        assert!(corner.iter().all(|taker| taker.skill == SetPieceSkill::Corner));
+        // Saque de arco: el arquero es elegible.
+        let goal_kick = e.eligible_set_piece_takers(0, RestartKind::GoalKick);
+        assert!(goal_kick
+            .iter()
+            .any(|taker| taker.index == keeper && taker.is_goalkeeper));
+        // Penal: el arquero no patea (ataja).
+        let penalty = e.eligible_set_piece_takers(0, RestartKind::Penalty);
+        assert!(penalty.iter().all(|taker| !taker.is_goalkeeper));
+        // La lista va de mejor a peor habilidad y no repite jugadores.
+        for list in [&corner, &goal_kick, &penalty] {
+            assert!(list.windows(2).all(|pair| pair[0].rating >= pair[1].rating));
+            let mut indices: Vec<usize> = list.iter().map(|taker| taker.index).collect();
+            let len = indices.len();
+            indices.sort_unstable();
+            indices.dedup();
+            assert_eq!(indices.len(), len);
+        }
+        // Un expulsado deja de ser elegible.
+        let sent = on_pitch
+            .iter()
+            .copied()
+            .find(|index| *index != keeper)
+            .unwrap();
+        let mut e = e;
+        e.send_off(0, sent, CardReason::SeriousFoulPlay, true);
+        assert!(!e
+            .eligible_set_piece_takers(0, RestartKind::Corner)
+            .iter()
+            .any(|taker| taker.index == sent));
+    }
+
+    #[test]
+    fn a_penalty_has_a_shooter_and_a_keeper_that_change_apart() {
+        let mut e = engine(CompetitionRules::standard(), 403);
+        assert!(e.set_human_slot(0, 0, None));
+        assert!(e.set_human_slot(1, 1, None));
+        e.begin_penalty(0);
+        wait_for_set_piece(&mut e, RestartKind::Penalty);
+        e.step(1.0 / 60.0);
+        let keeper_slot = e.set_piece.as_ref().unwrap().keeper_slot.unwrap();
+        let keeper = e.teams[1].goalkeeper_index().unwrap();
+        assert_eq!(e.controlled_index_slot(keeper_slot), Some(keeper));
+        assert_eq!(e.set_piece_keeper_slot(), Some(keeper_slot));
+        let keeper_id = e.set_piece_keeper().expect("el penal tiene arquero");
+        assert_eq!(keeper_id, e.teams[1].players[keeper].player_id);
+        // El arquero humano elige su palo.
+        e.apply_input_slot(keeper_slot, PlayerInput::move_towards(Vec2::new(0.0, 1.0)));
+        e.apply_human(0.0);
+        let dive = e.set_piece.as_ref().unwrap().keeper_dive;
+        assert!(dive.y > 0.5);
+        // El ejecutor es un pateador, nunca el arquero.
+        let shooter = e.set_piece_taker().unwrap();
+        assert!(!shooter.is_goalkeeper);
+        let takers = e.set_piece_takers();
+        assert!(takers.iter().all(|taker| !taker.is_goalkeeper));
+        // Cambia el pateador: el arquero conserva palo y ranura.
+        let next = takers
+            .iter()
+            .find(|taker| taker.index != shooter.index)
+            .unwrap();
+        assert!(e.select_set_piece_taker(next.index));
+        let piece = e.set_piece.as_ref().unwrap();
+        assert_eq!(piece.taker, next.index);
+        assert_eq!(piece.keeper_slot, Some(keeper_slot));
+        assert_eq!(piece.keeper_dive, dive);
+        assert_eq!(e.set_piece_keeper(), Some(keeper_id), "el arquero no cambia");
+        // El remate sale del nuevo pateador.
+        e.apply_input(PlayerInput {
+            shoot: true,
+            shot_power: 0.8,
+            ..Default::default()
+        });
+        e.apply_human(0.0);
+        assert!(e.pending_penalty.is_some());
+        assert_eq!(
+            e.restart_taker,
+            Some(PlayerRef {
+                team: 0,
+                player: next.index
+            })
+        );
+    }
+
+    #[test]
+    fn a_goal_kick_can_change_between_the_keeper_and_a_field_player() {
+        let mut e = engine(CompetitionRules::standard(), 404);
+        arm_human_set_piece(&mut e, RestartKind::GoalKick);
+        let keeper = e.set_piece_taker().unwrap();
+        assert!(keeper.is_goalkeeper, "el saque de arco lo saca el arquero");
+        let field = e
+            .set_piece_takers()
+            .into_iter()
+            .find(|taker| !taker.is_goalkeeper)
+            .unwrap();
+        assert!(e.select_set_piece_taker(field.index));
+        assert_eq!(
+            e.ball.owner,
+            Some(PlayerRef {
+                team: 0,
+                player: field.index
+            })
+        );
+        // El arquero volvió al arco, no se quedó en el punto del saque.
+        let own_goal = geometry::goal_center(e.defending_goal_side(0));
+        assert!(e.teams[0].players[keeper.index].pos.distance(own_goal) < 4.0);
+        // Y puede volver a sacar.
+        assert!(e.select_set_piece_taker(keeper.index));
+        assert_eq!(
+            e.ball.owner,
+            Some(PlayerRef {
+                team: 0,
+                player: keeper.index
+            })
+        );
+    }
+
+    #[test]
+    fn rotating_the_taker_walks_the_eligible_list_and_wraps() {
+        let mut e = engine(CompetitionRules::standard(), 405);
+        arm_human_set_piece(&mut e, RestartKind::ThrowIn);
+        let len = e.set_piece_takers().len();
+        assert!(len > 2);
+        let start = e.set_piece_taker().unwrap().index;
+        let mut seen = vec![start];
+        for _ in 1..len {
+            seen.push(e.rotate_set_piece_taker(1).unwrap().index);
+        }
+        let mut unique = seen.clone();
+        unique.sort_unstable();
+        unique.dedup();
+        assert_eq!(unique.len(), len, "recorre todos sin repetir");
+        // Tras dar la vuelta vuelve al inicio y para atrás deshace el camino.
+        assert_eq!(e.rotate_set_piece_taker(1).unwrap().index, start);
+        assert_eq!(e.rotate_set_piece_taker(-1).unwrap().index, seen[len - 1]);
+    }
+
+    #[test]
+    fn the_taker_rotates_with_the_input_button() {
+        let mut e = engine(CompetitionRules::standard(), 406);
+        arm_human_set_piece(&mut e, RestartKind::Corner);
+        let before = e.set_piece_taker().unwrap();
+        e.apply_input(PlayerInput {
+            taker_next: true,
+            ..Default::default()
+        });
+        e.apply_human(0.0);
+        let after = e.set_piece_taker().unwrap();
+        assert_ne!(after.index, before.index, "el botón cambia el ejecutor");
+        assert_eq!(
+            e.set_piece_kind(),
+            Some(RestartKind::Corner),
+            "rotar no ejecuta el saque"
+        );
+        assert_eq!(after.skill, SetPieceSkill::Corner);
+    }
+
+    #[test]
+    fn ineligible_takers_are_rejected() {
+        let mut e = engine(CompetitionRules::standard(), 407);
+        arm_human_set_piece(&mut e, RestartKind::Corner);
+        let before = e.set_piece_taker().unwrap();
+        let keeper = e.teams[0].goalkeeper_index().unwrap();
+        assert!(
+            !e.select_set_piece_taker(keeper),
+            "el arquero no saca un córner"
+        );
+        let bench = e.teams[0].bench_indices()[0];
+        assert!(!e.select_set_piece_taker(bench), "un suplente no saca");
+        assert_eq!(e.set_piece_taker().unwrap().index, before.index);
+        // Elegir al mismo ejecutor no cambia nada ni emite evento.
+        let events = e.events().len();
+        assert!(!e.select_set_piece_taker(before.index));
+        assert_eq!(e.events().len(), events);
+        // Sin pelota parada en curso no hay nada que cambiar.
+        e.auto_take_set_piece();
+        assert!(e.set_piece_kind().is_none());
+        assert!(!e.select_set_piece_taker(before.index));
+        assert!(e.rotate_set_piece_taker(1).is_none());
     }
 
     #[test]

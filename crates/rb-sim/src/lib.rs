@@ -19,6 +19,7 @@ pub mod player;
 pub mod positioning;
 pub mod quick;
 pub mod rules;
+pub mod setpiece;
 pub mod tactics;
 pub mod training;
 
@@ -30,5 +31,6 @@ pub use input::*;
 pub use kits::*;
 pub use player::*;
 pub use quick::*;
+pub use setpiece::*;
 pub use tactics::*;
 pub use training::*;

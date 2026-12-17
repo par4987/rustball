@@ -2,6 +2,8 @@
 
 use rb_data::{PlayerId, TeamId};
 
+use crate::engine::RestartKind;
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum MatchEventKind {
     Kickoff { team: TeamId },
@@ -65,6 +67,16 @@ pub enum MatchEventKind {
     },
     /// Retoma del penal por invasión del área o adelantamiento del arquero.
     PenaltyRetake { team: TeamId },
+    /// Cambio manual del ejecutor de una pelota parada durante la ventana de
+    /// decisión: la app puede refrescar el HUD (nombre, habilidad) al instante.
+    SetPieceTakerChanged {
+        team: TeamId,
+        kind: RestartKind,
+        /// Ejecutor que dejó el puesto.
+        previous: PlayerId,
+        /// Ejecutor nuevo.
+        taker: PlayerId,
+    },
     /// Balón a tierra: se reanuda sin infracción.
     DroppedBall { team: TeamId },
     /// Doble toque del ejecutor de un reinicio.
