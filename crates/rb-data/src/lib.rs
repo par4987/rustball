@@ -11,6 +11,7 @@ pub mod formation;
 pub mod lifecycle;
 pub mod model;
 pub mod modern;
+pub mod positions;
 pub mod presets;
 pub mod pyramid;
 pub mod sample;
@@ -20,6 +21,7 @@ pub mod world;
 pub use import::*;
 pub use model::*;
 pub use formation::*;
+pub use positions::*;
 pub use stadium::*;
 pub use world::*;
 

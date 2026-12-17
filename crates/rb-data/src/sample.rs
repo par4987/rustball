@@ -32,6 +32,11 @@
 //!   consecutivas por `level` y mueve equipos entre ellas.
 //! - Las ligas nacionales agregadas usan niveles 3 (primera), 4 (segunda) y
 //!   5 (tercera por el mismo motivo: nunca el nivel 2).
+//! - Posiciones múltiples: los jugadores se crean con un solo puesto y una
+//!   pasada final ([`assign_sample_secondary_positions`]) reparte 0-3
+//!   secundarias coherentes. Esa pasada no usa el RNG (hash determinista del
+//!   id del jugador), así que no corre el stream y ningún otro dato del mundo
+//!   cambia.
 
 use std::collections::BTreeSet;
 
@@ -216,7 +221,21 @@ const SELECTION_PROFILE: SquadProfile = SquadProfile {
     budget_per_strength: 500,
 };
 
+/// Mundo de ejemplo completo.
+///
+/// Equivale a [`build_sample_world_raw`] más la pasada de posiciones
+/// secundarias: el contenido base se genera igual que siempre y la pasada
+/// final sólo completa `secondary_positions`.
 pub fn build_sample_world() -> World {
+    let mut world = build_sample_world_raw();
+    assign_sample_secondary_positions(&mut world);
+    world
+}
+
+/// Mundo de ejemplo tal como lo deja la generación con RNG, sin la pasada de
+/// posiciones secundarias. Sólo para tests: permite comprobar que la pasada no
+/// cambia nada más.
+fn build_sample_world_raw() -> World {
     let mut world = World::empty();
     world.meta.name = "Rustball · Mundo de Ejemplo".into();
     world.meta.season = 2026;
@@ -373,6 +392,29 @@ pub fn build_sample_world() -> World {
     crate::league_data::spawn_national_leagues(&mut world, &mut rng);
 
     world
+}
+
+/// Reparte 0-3 posiciones secundarias coherentes con el puesto de cada
+/// jugador del mundo de ejemplo.
+///
+/// **No consume el RNG del mundo**: la cantidad y la elección salen de un hash
+/// determinista de `(puesto, id del jugador)` ([`crate::positions::sample_secondary_positions`]).
+/// Se corre al final del armado, así que aunque agregue datos a los jugadores
+/// no corre el stream ni cambia ningún otro campo, id o nombre existente.
+fn assign_sample_secondary_positions(world: &mut World) {
+    let assignments: Vec<(PlayerId, Position)> = world
+        .players
+        .iter()
+        .map(|(id, player)| (*id, player.position))
+        .collect();
+    for (id, position) in assignments {
+        let mut secondaries = crate::positions::sample_secondary_positions(position, id.0 as u64);
+        // El principal manda: por si acaso, nunca se repite.
+        secondaries.retain(|secondary| *secondary != position);
+        world
+            .set_secondary_positions(id, secondaries)
+            .expect("generación dentro de los límites del modelo");
+    }
 }
 
 /// Agrega una división completa (equipos + jugadores) y devuelve sus ids.
@@ -614,12 +656,9 @@ fn generate_player(rng: &mut Rng, team: TeamId, (position, number): (Position, u
         shirt_name: last.to_uppercase(),
         number,
         position,
-        secondary_positions: match position.line() {
-            PositionLine::Defense => vec![Position::Dmf],
-            PositionLine::Midfield => vec![Position::Amf],
-            PositionLine::Attack => vec![Position::Ss],
-            PositionLine::Goalkeeper => vec![],
-        },
+        // Las posiciones múltiples se asignan al final, sin RNG: ver
+        // `assign_sample_secondary_positions`.
+        secondary_positions: Vec::new(),
         age,
         nationality: "Argentina".into(),
         foot: match rng.range_u32(0, 9) {
@@ -1139,5 +1178,68 @@ mod tests {
         let report = lifecycle.advance_season(&mut world, 2027, &BTreeMap::new(), 38, 0x2017);
         assert!(!report.intakes.is_empty());
         assert!(world.validate().is_empty(), "{:?}", world.validate());
+    }
+
+    #[test]
+    fn sample_players_have_coherent_secondary_positions() {
+        let world = build_sample_world();
+        let mut with_secondaries = 0;
+        for player in world.players.values() {
+            assert!(
+                player.secondary_positions.len() <= crate::positions::GENERATED_SECONDARY_MAX,
+                "{}: {:?}",
+                player.name,
+                player.secondary_positions
+            );
+            assert!(!player.secondary_positions.contains(&player.position));
+            let mut unique = player.secondary_positions.clone();
+            unique.sort();
+            unique.dedup();
+            assert_eq!(unique.len(), player.secondary_positions.len(), "sin repetidas");
+            for secondary in &player.secondary_positions {
+                assert!(
+                    crate::positions::coherent_positions(player.position).contains(secondary),
+                    "{} ({:?}) no debería poder jugar de {secondary:?}",
+                    player.name,
+                    player.position
+                );
+                let factor = player.compatibility(*secondary);
+                assert!(factor > 0.5 && factor < 1.0, "factor {factor}");
+            }
+            if player.position.is_goalkeeper() {
+                assert!(player.secondary_positions.is_empty());
+            }
+            if !player.secondary_positions.is_empty() {
+                with_secondaries += 1;
+            }
+        }
+        assert!(with_secondaries > 0);
+        assert!(with_secondaries < world.players.len(), "tiene que haber alguno sin secundarias");
+    }
+
+    #[test]
+    fn secondary_positions_pass_only_changes_that_field() {
+        let full = build_sample_world();
+        let mut cleared = full.clone();
+        for player in cleared.players.values_mut() {
+            player.secondary_positions.clear();
+        }
+        let raw = build_sample_world_raw();
+
+        // La pasada final no toca nada más: ids, nombres, atributos, equipos y
+        // el resto del mundo quedan idénticos al armado con RNG.
+        assert_eq!(cleared.players, raw.players);
+        assert_eq!(cleared.teams, raw.teams);
+        assert_eq!(cleared.competitions, raw.competitions);
+        assert_eq!(cleared.meta, raw.meta);
+        assert_eq!(cleared.settings, raw.settings);
+        assert_eq!(cleared.physics, raw.physics);
+        assert_eq!(cleared.next_team_id, raw.next_team_id);
+        assert_eq!(cleared.next_player_id, raw.next_player_id);
+        assert_eq!(cleared.next_competition_id, raw.next_competition_id);
+        assert_eq!(
+            cleared.players.keys().collect::<Vec<_>>(),
+            raw.players.keys().collect::<Vec<_>>()
+        );
     }
 }

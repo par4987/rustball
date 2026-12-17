@@ -301,23 +301,61 @@ pub struct Player {
     pub form: i8,
 }
 
-crate::impl_json_struct!(Player {
-    id,
-    name,
-    shirt_name,
-    number,
-    position,
-    secondary_positions,
-    age,
-    nationality,
-    foot,
-    height_cm,
-    weight_kg,
-    attributes,
-    team,
-    condition,
-    form,
-});
+impl crate::jsonable::Jsonable for Player {
+    fn to_json(&self) -> crate::jsonable::Json {
+        use crate::jsonable::Jsonable;
+        let mut fields: Vec<(String, crate::jsonable::Json)> = vec![
+            ("id".to_string(), self.id.to_json()),
+            ("name".to_string(), self.name.to_json()),
+            ("shirt_name".to_string(), self.shirt_name.to_json()),
+            ("number".to_string(), self.number.to_json()),
+            ("position".to_string(), self.position.to_json()),
+        ];
+        // Campo opcional: los guardados viejos no lo tienen y significan
+        // "sin posiciones secundarias". Si no hay ninguna no se escribe, así
+        // el JSON de un jugador sin posiciones múltiples queda igual que antes.
+        if !self.secondary_positions.is_empty() {
+            fields.push((
+                "secondary_positions".to_string(),
+                self.secondary_positions.to_json(),
+            ));
+        }
+        fields.extend([
+            ("age".to_string(), self.age.to_json()),
+            ("nationality".to_string(), self.nationality.to_json()),
+            ("foot".to_string(), self.foot.to_json()),
+            ("height_cm".to_string(), self.height_cm.to_json()),
+            ("weight_kg".to_string(), self.weight_kg.to_json()),
+            ("attributes".to_string(), self.attributes.to_json()),
+            ("team".to_string(), self.team.to_json()),
+            ("condition".to_string(), self.condition.to_json()),
+            ("form".to_string(), self.form.to_json()),
+        ]);
+        crate::jsonable::Json::Obj(fields)
+    }
+
+    fn from_json(j: &crate::jsonable::Json) -> Result<Self, String> {
+        use crate::jsonable::{field, field_or, Jsonable};
+        Ok(Self {
+            id: PlayerId::from_json(field(j, "id")?)?,
+            name: String::from_json(field(j, "name")?)?,
+            shirt_name: String::from_json(field(j, "shirt_name")?)?,
+            number: u8::from_json(field(j, "number")?)?,
+            position: Position::from_json(field(j, "position")?)?,
+            // Compatibilidad con guardados viejos: faltante = vacío.
+            secondary_positions: field_or(j, "secondary_positions", Vec::<Position>::new())?,
+            age: u8::from_json(field(j, "age")?)?,
+            nationality: String::from_json(field(j, "nationality")?)?,
+            foot: Foot::from_json(field(j, "foot")?)?,
+            height_cm: u16::from_json(field(j, "height_cm")?)?,
+            weight_kg: u8::from_json(field(j, "weight_kg")?)?,
+            attributes: Attributes::from_json(field(j, "attributes")?)?,
+            team: Option::<TeamId>::from_json(field(j, "team")?)?,
+            condition: u8::from_json(field(j, "condition")?)?,
+            form: i8::from_json(field(j, "form")?)?,
+        })
+    }
+}
 
 impl Player {
     pub fn overall(&self) -> u8 {
@@ -1112,5 +1150,53 @@ mod tests {
             assert_eq!(Position::from_index(index as u8), *position);
         }
         assert_eq!(Position::from_index(99), Position::Cf);
+    }
+
+    fn test_player() -> Player {
+        Player {
+            id: PlayerId(5),
+            name: "Nombre".into(),
+            shirt_name: "NOMBRE".into(),
+            number: 8,
+            position: Position::Cmf,
+            secondary_positions: vec![Position::Amf, Position::Dmf],
+            age: 27,
+            nationality: "AR".into(),
+            foot: Foot::Left,
+            height_cm: 178,
+            weight_kg: 72,
+            attributes: Attributes::default(),
+            team: Some(TeamId(3)),
+            condition: 95,
+            form: -1,
+        }
+    }
+
+    #[test]
+    fn player_json_roundtrip_with_secondary_positions() {
+        let player = test_player();
+        let back = Player::from_json(&player.to_json()).unwrap();
+        assert_eq!(player, back);
+        assert_eq!(back.secondary_positions, vec![Position::Amf, Position::Dmf]);
+    }
+
+    #[test]
+    fn old_player_json_without_secondary_positions_loads_as_empty() {
+        let mut json = test_player().to_json();
+        if let crate::jsonable::Json::Obj(fields) = &mut json {
+            fields.retain(|(key, _)| key != "secondary_positions");
+        }
+        let back = Player::from_json(&json).unwrap();
+        assert!(back.secondary_positions.is_empty());
+        assert_eq!(back.position, Position::Cmf);
+    }
+
+    #[test]
+    fn player_json_omits_the_field_when_there_are_no_secondary_positions() {
+        let mut player = test_player();
+        player.secondary_positions.clear();
+        let json = player.to_json();
+        assert!(json.get("secondary_positions").is_none());
+        assert_eq!(Player::from_json(&json).unwrap(), player);
     }
 }

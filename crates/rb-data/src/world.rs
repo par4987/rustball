@@ -117,6 +117,65 @@ impl World {
     }
 
     // ---------------------------------------------------------------------
+    // Posiciones múltiples
+    // ---------------------------------------------------------------------
+
+    /// Posiciones en las que puede jugar `player`: la principal primero y
+    /// después las secundarias, sin repetir. Vacío si el jugador no existe.
+    pub fn positions_of(&self, player: PlayerId) -> Vec<Position> {
+        self.player(player)
+            .map(crate::positions::positions_of)
+            .unwrap_or_default()
+    }
+
+    /// ¿Puede jugar en `position`? Es la principal o una secundaria declarada.
+    /// `false` si el jugador no existe.
+    pub fn can_play(&self, player: PlayerId, position: Position) -> bool {
+        self.player(player)
+            .is_some_and(|p| crate::positions::can_play(p, position))
+    }
+
+    /// Factor de rendimiento (`0.0..=1.0`) de `player` en `position`:
+    /// `1.0` en la principal, la afinidad entre puestos en una secundaria
+    /// (siempre menor que `1.0`) y `0.0` en un puesto no declarado o si el
+    /// jugador no existe. Ver [`crate::positions`].
+    pub fn compatibility(&self, player: PlayerId, position: Position) -> f32 {
+        self.player(player)
+            .map(|p| crate::positions::compatibility(p, position))
+            .unwrap_or(0.0)
+    }
+
+    /// Reemplaza las posiciones secundarias de un jugador.
+    ///
+    /// Normaliza la entrada: descarta la posición principal y los repetidos y
+    /// respeta el orden recibido. Falla si el jugador no existe o si se pasan
+    /// más de [`crate::positions::MAX_SECONDARY_POSITIONS`] posiciones
+    /// distintas. Una lista vacía deja al jugador con un solo puesto.
+    pub fn set_secondary_positions(
+        &mut self,
+        player: PlayerId,
+        positions: impl IntoIterator<Item = Position>,
+    ) -> Result<(), String> {
+        let p = self.players.get_mut(&player).ok_or("jugador inexistente")?;
+        let primary = p.position;
+        let mut clean: Vec<Position> = Vec::new();
+        for position in positions {
+            if position == primary || clean.contains(&position) {
+                continue;
+            }
+            if clean.len() >= crate::positions::MAX_SECONDARY_POSITIONS {
+                return Err(format!(
+                    "máximo {} posiciones secundarias",
+                    crate::positions::MAX_SECONDARY_POSITIONS
+                ));
+            }
+            clean.push(position);
+        }
+        p.secondary_positions = clean;
+        Ok(())
+    }
+
+    // ---------------------------------------------------------------------
     // Alta / baja / edición
     // ---------------------------------------------------------------------
 
@@ -627,5 +686,121 @@ mod tests {
         assert!(world.team(team).is_none());
         assert!(world.players.values().all(|p| p.team != Some(team)));
         assert!(world.competitions.values().all(|c| !c.teams.contains(&team)));
+    }
+
+    #[test]
+    fn secondary_positions_api() {
+        let mut world = World::sample();
+        let (id, primary) = world
+            .players
+            .iter()
+            .map(|(id, player)| (*id, player.position))
+            .find(|(_, position)| !position.is_goalkeeper())
+            .unwrap();
+
+        world
+            .set_secondary_positions(id, [Position::Amf, primary, Position::Amf, Position::Dmf])
+            .unwrap();
+        assert_eq!(
+            world.player(id).unwrap().secondary_positions,
+            vec![Position::Amf, Position::Dmf]
+        );
+        assert_eq!(
+            world.positions_of(id),
+            vec![primary, Position::Amf, Position::Dmf],
+            "la principal va primero y sin repetir"
+        );
+        assert!(world.can_play(id, primary));
+        assert!(world.can_play(id, Position::Amf));
+        assert_eq!(world.compatibility(id, primary), 1.0);
+        let secondary = world.compatibility(id, Position::Amf);
+        assert!(secondary > 0.5 && secondary < 1.0, "{secondary}");
+
+        let unlisted = Position::ALL
+            .iter()
+            .copied()
+            .find(|position| !world.positions_of(id).contains(position))
+            .unwrap();
+        assert!(!world.can_play(id, unlisted));
+        assert_eq!(world.compatibility(id, unlisted), 0.0);
+
+        // Una lista vacía deja un solo puesto.
+        world.set_secondary_positions(id, Vec::new()).unwrap();
+        assert_eq!(world.positions_of(id), vec![primary]);
+
+        // Como máximo MAX_SECONDARY_POSITIONS distintas.
+        let too_many: Vec<Position> = Position::ALL
+            .iter()
+            .copied()
+            .filter(|position| *position != primary)
+            .take(crate::positions::MAX_SECONDARY_POSITIONS + 1)
+            .collect();
+        assert!(world.set_secondary_positions(id, too_many).is_err());
+    }
+
+    #[test]
+    fn secondary_positions_api_with_unknown_player_is_safe() {
+        let mut world = World::sample();
+        let unknown = PlayerId(999_999);
+        assert!(world.positions_of(unknown).is_empty());
+        assert!(!world.can_play(unknown, Position::Cf));
+        assert_eq!(world.compatibility(unknown, Position::Cf), 0.0);
+        assert!(world
+            .set_secondary_positions(unknown, Vec::<Position>::new())
+            .is_err());
+    }
+
+    #[test]
+    fn world_roundtrip_keeps_secondary_positions() {
+        let world = World::sample();
+        assert!(
+            world
+                .players
+                .values()
+                .any(|p| !p.secondary_positions.is_empty()),
+            "el mundo de ejemplo debe tener posiciones múltiples"
+        );
+        let back = World::from_json(&world.to_json()).unwrap();
+        for (id, player) in &world.players {
+            assert_eq!(
+                back.player(*id).unwrap().secondary_positions,
+                player.secondary_positions,
+                "jugador {id}"
+            );
+        }
+    }
+
+    /// Quita `secondary_positions` de todos los objetos del JSON: simula un
+    /// guardado de antes de que existiera el campo.
+    fn strip_secondary_positions(json: &mut Json) {
+        match json {
+            Json::Obj(fields) => {
+                fields.retain(|(key, _)| key != "secondary_positions");
+                for (_, value) in fields.iter_mut() {
+                    strip_secondary_positions(value);
+                }
+            }
+            Json::Arr(items) => {
+                for item in items {
+                    strip_secondary_positions(item);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    #[test]
+    fn old_world_json_without_secondary_positions_loads() {
+        let world = World::sample();
+        let mut json = world.to_json();
+        strip_secondary_positions(&mut json);
+        let back = World::from_json(&json).unwrap();
+        assert_eq!(back.players.len(), world.players.len());
+        assert_eq!(back.teams.len(), world.teams.len());
+        assert!(back
+            .players
+            .values()
+            .all(|p| p.secondary_positions.is_empty()));
+        assert!(back.validate().is_empty());
     }
 }
