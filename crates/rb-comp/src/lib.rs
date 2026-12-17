@@ -4,6 +4,7 @@
 //! estado de la competición (posiciones, clasificados, llaves).
 
 pub mod custom;
+pub mod draft;
 pub mod fixtures;
 pub mod form;
 pub mod knockout;
@@ -14,6 +15,7 @@ pub mod series;
 pub mod table;
 
 pub use custom::*;
+pub use draft::*;
 pub use fixtures::*;
 pub use form::*;
 pub use knockout::*;
