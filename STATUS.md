@@ -1,81 +1,76 @@
 # Rustball · Estado del proyecto
 
 Resumen verificable del juego de fútbol en Rust con contenido propio.
-Última verificación: suite completa del workspace en verde
-(`cargo test --workspace`) y smokes de ventana (menú, partido y entrenamiento)
-con salida 0.
+Última verificación: **17/12/2026**.
+
+## Verificación
+
+| Comprobación | Resultado |
+|---|---|
+| `cargo check --workspace --offline` | OK (8 crates compilan) |
+| `cargo test --workspace --offline -- --list` | 1.960 tests listados (el conteo crece con cada ola) |
+| `cargo run -p rb-app -- demo` | `Temporada 2026 · 262 equipos · 4716 jugadores · 31 competiciones` · Validación: OK |
+
+La suite completa se corre con `cargo test --workspace --offline`.
+
+## Crates (8)
+
+| crate | contenido |
+|---|---|
+| `rb-core` | matemática 2D, RNG determinista, JSON y fechas propios, clima |
+| `rb-data` | modelo editable, persistencia, formaciones de 3 contextos, estadios, importadores, pirámide, selecciones y presets |
+| `rb-comp` | fixtures, tablas, llaves, temporada completa y formatos personalizados |
+| `rb-sim` | motor de partido: física, IA, reglas, set pieces, tanda, entrenamiento, Game Plan |
+| `rb-render` | framebuffer, cancha/estadio, sprites, HUD moderno, escudos, clima, ventana Win32, presentación GPU y gamepad |
+| `rb-audio` | síntesis, mezcla, ambiente de clima/tribuna, relato y salida waveOut |
+| `rb-ui` | pantallas, modos offline, editor, carrera, leyenda y multijugador local |
+| `rb-app` | bucle de juego en ventana, CLI y consola interactiva |
+
+## Capacidades
+
+- **Modos offline**: amistoso, competición con progreso guardado, carrera de
+  técnico, ser leyenda, entrenamiento jugable y editor completo (equipos,
+  jugadores, competiciones, reglas, formaciones).
+- **Multijugador local de 1 a 4 humanos** (`MAX_HUMAN_SLOTS = 4`): cinco modos
+  (1P vs PC, 1v1, co-op, 2v1 y 2v2) con dos bloques de teclado y dos gamepads.
+- **Formaciones con 3 contextos** (`FormationContext::ALL`): inicio, con pelota y
+  sin pelota, editables por separado y validadas.
+- **Estrategia avanzada**: Game Plan con instrucciones de equipo (10 campos),
+  órdenes por jugador (rol, deberes, funciones en pelota parada) y 5 presets.
+- **Reglas de juego (IFAB)**: offside, faltas, tarjetas, expulsiones con
+  reacomodo, penales y tanda interactiva, manos (Ley 12), DOGSO, SPA, fuerza
+  excesiva, ley de la ventaja, lesiones, alargue y descuento.
+- **Presentación**: HUD híbrido moderno (cursor, anillo de dirección con potencia
+  y radar translúcido), cámara, repeticiones, intro y resumen con MVP.
+- **Pantalla completa con resolución**: `F10` abre el menú de resoluciones del
+  monitor, `F11`/`Alt+Enter` alterna; arranca en fullscreen 720p y se guarda en
+  `saves/display.json`.
+- **Audio y voz**: sonidos y música sintetizados; relato contextual con Piper TTS
+  en español rioplatense (`es_AR-daniela-high`), SAPI o texto de fallback.
+- **Estadios con economía**: 6 tipos de mejora hasta nivel 10, capacidad
+  500–80.000, recaudación por partido, mantenimiento anual y factor de hinchada.
+- **Datos**: contenido por defecto 100% propio (`World::sample`), mundo JSON
+  editable e importadores opcionales aportados por el usuario.
+
+## Contenido del mundo de ejemplo
+
+`Temporada 2026 · 262 equipos · 4716 jugadores · 31 competiciones`, con
+validación OK, según `cargo run -p rb-app -- demo`.
+
+## Pendientes conocidos
+
+- HUD por encima de las mallas 3D y medición GPU vs software en partido completo.
+- Animaciones más ricas (más poses, transiciones y festejos en cancha).
+- IA de compañeros más profunda (triangulaciones, rupturas coordinadas).
+- Más contenido de ligas y competiciones con datos propios o abiertos.
+- Balance fino y rendimiento en release.
 
 ## Cómo ejecutar
 
 ```powershell
 cd rustball
-cargo test --workspace          # toda la suite
-cargo run -p rb-app -- play    # juego en ventana (menús, editor, partidos)
-cargo run -p rb-app -- sim 42  # partido detallado en consola
-cargo run -p rb-app -- season  # liga completa simulada
+cargo test --workspace --offline   # suite completa
+cargo run -p rb-app -- play       # juego en ventana (menús, editor, partidos)
+cargo run -p rb-app -- sim 42     # partido detallado en consola
+cargo run -p rb-app -- season     # liga completa simulada
 ```
-
-## Crates
-
-| crate | contenido |
-|---|---|
-| `rb-core` | matemática 2D, RNG determinista, JSON y fechas propios, clima |
-| `rb-data` | modelo editable, persistencia, importadores genéricos, pirámide, selecciones y presets |
-| `rb-comp` | fixtures, tablas, llaves, temporada completa y formatos personalizados |
-| `rb-sim` | motor de partido: física, IA, reglas, set pieces, tanda, entrenamiento |
-| `rb-render` | framebuffer, cancha/estadio, sprites, HUD, escudos, clima, ventana Win32, presentación GPU y gamepad |
-| `rb-audio` | síntesis, mezcla, ambiente de clima/tribuna y salida waveOut |
-| `rb-ui` | pantallas, modos offline, editor, carrera y leyenda |
-| `rb-app` | bucle de juego en ventana, CLI y consola interactiva |
-
-## Contenido
-
-- Contenido por defecto 100% propio: liga de ejemplo generada por código
-  (`rb_data::sample`) con equipos, jugadores, escudos y colores ficticios.
-- El mundo es JSON editable (`World::save` / `World::load`); los datos reales
-  sólo se cargan con importadores opcionales que aporta el usuario (fuentes y
-  licencias en `docs/DATOS_REALES.md`).
-
-## Modos offline
-
-Amistoso (1P/2P local), Competición (con progreso guardado), Carrera de técnico,
-Ser leyenda (carrera de jugador, con partidos jugables), Entrenamiento jugable
-y Editor completo (equipos, jugadores, competiciones, reglas, formaciones).
-
-## Partido
-
-- Reglas: offside, faltas, tarjetas, expulsiones con reacomodo, penales,
-  tanda interactiva, barrera, ley de la ventaja, lesiones, descuento, alargue.
-- Mecánicas: pase apuntado y filtrado, remate con potencia y variantes (normal,
-  bajo, bombeado), gambeta, barrida, set pieces (tiro libre, córner, penal,
-  lateral, saque de arco), 2P local.
-- IA: desmarques, uno-dos, cambio de banda, centros y cabezazos, cobertura,
-  línea que se adelanta, urgencia por marcador, arqueros con salida y estirada.
-- Presentación: clima con sonido, spin del balón, cámaras, animaciones
-  (zancada, remate, salto, estirada, lean), HUD con escudos/descuento/radar,
-  repeticiones, intro y resumen con MVP.
-- Controles: teclado, gamepad XInput y mouse.
-
-## Pendiente para acercarse al original
-
-- Animaciones más ricas (más poses, transiciones, festejos en cancha).
-- IA de compañeros más profunda (triangulaciones, rupturas coordinadas).
-- Más contenido de ligas y competiciones con datos propios o abiertos.
-
-## Migración GPU (wgpu)
-
-- Vendor offline de crates en `vendor_v2/` (sin schannel, vía Python/OpenSSL).
-- `wgpu 31` + `winit` + `glam` integrados en `rb-render`.
-- Pipeline GPU headless: render de triángulo y presentación del framebuffer completo (170 tests).
-- Surface de la ventana Win32 conectada al juego; verificado en GPU real: `Intel(R) Iris(R) Xe Graphics`.
-- Fallback automático al rasterizador por software si la GPU no está disponible.
-- Pendiente: mover el render de la escena al pipeline GPU.
-
-
-- Rendimiento (debug, partido de 600 frames con mallas 3D, `RUSTBALL_AUTOPLAY=1 RUSTBALL_FRAMES=600`): GPU 19.0–20.6 s vs software/DIB 16.2 s. El camino GPU todavía no gana en debug por la conversión del framebuffer a RGBA y el overhead de wgpu; falta medir en release y optimizar la subida de textura.
-- `RUSTBALL_NO_GPU=1` fuerza el camino por software (fallback y comparación de rendimiento).
-
-- Presentador GPU con recursos cacheados (pipeline, bind group, textura fuente y buffer RGBA reutilizados): 600 frames en 20.2 s vs 23.5 s originales (debug, -14%), con conversion framebuffer->RGBA por chunks.
-- Composición de escena en un solo frame (`Window::present_scene`): una adquisición de surface, dos pasadas (framebuffer 2D como textura + lote de mallas 3D con z-buffer Depth32Float) y un `present`; pipeline de mallas, textura de profundidad y vertex buffer cacheados en `GpuPresenter`. Verificado en GPU real con `window_smoke` (triángulo girando sobre la cancha, salida 0).
-- Vistas del juego enganchadas a `present_scene` (partido, tanda de penales y entrenamiento): `render_match`, `render_shootout` y `render_training` emiten vértices GPU en lugar de dibujar las mallas por software cuando la ventana tiene GPU activa; verificado con smokes de partido y entrenamiento de 200 frames en GPU real (salida 0) y 630+ tests del workspace en verde.
-- Pendiente: HUD por encima de las mallas (hoy la pasada 3D se dibuja última), medición de rendimiento GPU vs software en partido completo y más vistas (festejo/repetición usan sprites 2D).

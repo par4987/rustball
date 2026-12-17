@@ -1,133 +1,116 @@
 # Rustball
 
-Juego de fútbol en Rust, offline y con contenido propio: partido jugable,
-competiciones (liga, copa, grupos y torneos personalizados), carrera offline y
-un editor completo de equipos, jugadores, competiciones y reglas.
+Juego de fútbol en Rust para Windows, offline y con contenido propio: motor de
+partido, renderer, UI, audio y competiciones escritos desde cero en **8 crates**,
+sin motor externo. Equipos, jugadores, escudos y ligas se generan por código.
 
-> Estado: **M4 en curso**. Funcionan el modelo de datos editable, el motor de
-> competiciones y temporada, el motor de partido detallado, el renderer con
-> ventana Win32 y presentación GPU opcional, la UI completa, el audio y los modos
-> offline principales (amistoso, competición jugable, carrera multi-temporada,
-> entrenamiento y editor). Falta pulir animaciones, IA avanzada y el feel fino
-> del partido.
+## Lo que hay
 
-## Modos offline
+**Modos offline**
+- Amistoso, competición (con progreso guardado), carrera de técnico, ser leyenda,
+  entrenamiento jugable y editor completo de equipos, jugadores, competiciones,
+  reglas y formaciones.
+- **Multijugador local de 1 a 4 humanos** (dos bloques de teclado y dos gamepads):
+  1P vs PC, 1v1, co-op, 2v1 y 2v2, con controles asignables por jugador.
 
-- **Amistoso**: elegís local y visitante y jugás el partido. Con `F2` se activa
-  el modo de 2 jugadores en la misma máquina (P1: WASD + Espacio/J/K/L/Tab;
-  P2: flechas + Num0 pasar, Num1 rematar, Num2 filtrado, Num3 quitar,
-  Num5 cambiar, Num4 sprint). Con `F3` se bloquea el control a un solo jugador
-  (estilo "Ser leyenda") y la cámara pasa a seguirlo.
-- **Competición**: elegís un torneo y tu equipo; jugás tus partidos y el resto
-  se simula, con tabla, resultados y campeón. El progreso se guarda: podés salir
-  y retomar la competición donde la dejaste.
-- **Carrera**: multi-temporada sobre el motor de temporada, con mercado de
-  pases, presupuesto, objetivos de la dirigencia y ascensos/descensos.
-- **Ser leyenda**: carrera de jugador multi-temporada con club, mercado,
-  selección nacional, progresión de atributos y retiro. Los partidos de tu club
-  se pueden jugar en la ventana y el resultado vuelve a la carrera.
-- **Entrenamiento jugable**: remate, pases, gambeta, tiro libre, velocidad y
-  práctica de arquero, con puntaje, combos y tiempo límite.
-- **Editor** completo de equipos, jugadores, competiciones y reglas.
-- **Multijugador local**: de 1 a 4 humanos con hasta 2 teclados y 2 gamepads, en
-  modos 1P vs PC, 2P (1v1), co-op contra la PC, 2v1 y 2v2, con controles
-  asignables por jugador.
+**Partido**
+- Reglas de juego (IFAB): offside, faltas, tarjetas, expulsiones, penales y tanda
+  interactiva, manos, DOGSO, ley de la ventaja, lesiones, alargue y descuento.
+  Las 17 leyes están investigadas y traducidas al motor en
+  [REGLAS_Y_REFERENCIAS.md](docs/REGLAS_Y_REFERENCIAS.md).
+- Set pieces humanas (tiro libre, córner, penal, lateral y saque de arco),
+  remates con variantes, pases apuntados y filtrados, gambeta, barrida, clima,
+  cámaras, repeticiones, intro y resumen con MVP.
+- **HUD moderno**: cursor del jugador controlado, anillo direccional con barra de
+  potencia y radar translúcido.
+- **Relato contextual con voz TTS argentina**: Piper TTS con `es_AR-daniela-high`
+  (o SAPI, o texto si no hay voz), más público y música de menú sintetizados.
 
-En el partido hay set pieces humanas (tiro libre, córner, penal, saques de banda
-y de arco con apuntado y potencia), **tanda de penales interactiva** cuando tu
-equipo define desde los once metros, centros y cabezazos, spin del balón,
-variantes de remate, modos de cámara, clima (lluvia/nieve) con ambiente sonoro
-que afecta la física, pase apuntado hacia donde mirás, barridas, lesiones con
-sustitución forzada, animación de jugadores (orientación, zancada, remate,
-salto y estirada del arquero), estadio con tribuna animada, redes, banderines,
-banco y árbitro, cartel de gol, feed de eventos, repetición del gol, intro de
-equipos y resumen final con estadísticas y MVP de cada equipo.
+**Estrategia y formación**
+- **Formaciones editables con 3 contextos**: inicio, con pelota y sin pelota,
+  cada uno con su alineación y validación propia.
+- **Game Plan avanzado**: instrucciones de equipo (presión, línea, amplitud,
+  ritmo, estilo, marcaje, trampa de offside, agresividad, apoyo al ataque y
+  fluidez), órdenes por jugador y 5 presets tácticos.
 
-## Controles en el partido
-
-`WASD` mover · `Espacio` pasar · `L` pase filtrado · `J` rematar (mantener para cargar;
-`Shift+J` bajo, `Ctrl+J` bombeado) · `I` gambeta · `K` quitar · `Tab` cambiar de jugador ·
-`Shift` sprint · `C` cambiar cámara · `Esc` pausa ·
-en la pausa: menú de continuar, sustituciones y tácticas en vivo (`W/S` mover,
-`Enter` elegir, `A/D` ajustar táctica, `Esc` volver) · `M` mute · `Q` salir.
-
-En los menús: `W/S` mover · `Enter` elegir · números como atajo · `B` volver ·
-`H` inicio · `M` mute · `Q` salir · también se puede hacer click con el mouse.
-
-Con gamepad (XInput, hasta 2): en menús `dpad` navega, `A` confirma y `B` vuelve;
-en el partido el stick izquierdo mueve, `A` pasa, `B` remata (mantener),
-`X` quita, `Y` filtra, `LB` cambia de jugador y `RT` es sprint. En la pausa,
-`dpad` navega el menú, `A` confirma y `B`/`Start` vuelven.
-En la tanda de penales: `WASD` apunta y `J` carga el remate; si ataja el rival,
-`A/D` elige el palo, `W` centra y `J` hace volar al arquero.
-
-En el modo competición (ventana): elegís tu equipo, `Enter` juega tu próximo
-partido, `S` simula el resto de la competición y `Esc` sale. La tabla, tus
-últimos resultados y el próximo rival se muestran en pantalla.
-
-## Requisitos
-
-- Rust estable (probado con 1.98).
-- Windows para la ventana (Win32 por FFI; el resto es portable).
+**Cancha y pantalla**
+- Ventana Win32 con presentación por software o GPU (wgpu), con fallback
+  automático al rasterizador si no hay GPU.
+- **Pantalla completa con resolución**: menú `F10` con las resoluciones del
+  monitor, alternado con `F11`/`Alt+Enter`; arranca en fullscreen 720p y guarda
+  la preferencia en `saves/display.json`.
+- **Estadios por equipo con economía**: gradas, asientos, techo, iluminación,
+  césped e instalaciones, con mejoras por niveles, recaudación por partido,
+  mantenimiento y factor de hinchada.
 
 ## Compilar y probar
 
 ```powershell
-cargo test --workspace
-cargo run -p rb-app -- demo
-```
-
-Para jugar en ventana:
-
-```powershell
+cargo test --workspace --offline
 cargo run -p rb-app -- play
 ```
 
-Otros comandos: `sim [semilla]` (partido detallado en consola), `watch`
-(partido IA vs IA en ventana), `snapshot [dir]` (capturas BMP del menú y un
-partido para QA visual), `editor`, `career`, `season`.
+Otros comandos:
+
+```powershell
+cargo run -p rb-app -- snapshot [dir]   # capturas BMP del menú y un partido (QA visual)
+cargo run -p rb-app -- sim [semilla]    # partido detallado en consola
+cargo run -p rb-app -- season          # liga completa simulada
+cargo run -p rb-app -- demo            # el mundo de ejemplo, validado
+cargo run -p rb-app -- watch           # partido IA vs IA en ventana
+cargo run -p rb-app -- editor          # editor interactivo por consola
+cargo run -p rb-app -- career          # carrera interactiva por consola
+```
+
+## Controles
+
+Perfil **PES** activo por defecto (`P` o `Back` del gamepad cambia al perfil
+Clásico).
+
+- Teclado: `flechas` mover · `S`/`A` pase (o quite sin pelota) · `D` remate con
+  carga (o presión) · `W` pase filtrado (o salida del arquero) · `Q` cambiar /
+  modificador · `E` sprint · `Shift` tiro medido, freno y control cerrado ·
+  `Ctrl` apuntado manual / amague · `C` cámara.
+- Combinaciones: `Q+S` pared · `Q+W` pase bombeado · `Q+A` centro anticipado ·
+  doble `A` centro raso · `Shift+D` tiro colocado · `Q+D` vaselina.
+- Gamepad (XInput, hasta 2): `A` pase · `B` centro · `X` remate · `Y` filtrado ·
+  `LB` modificador · `RB` sprint · `LT` apuntado manual · `RT` tiro/freno ·
+  stick derecho filigrana o cambio dirigido.
+- Menús: `W/S` mover · `Enter` elegir · números como atajo · `B` volver ·
+  `H` inicio · `M` mute · `Q` salir · también con mouse.
+
+En multijugador el segundo bloque de teclado usa el numérico (`Num0` pasar,
+`Num1` rematar, `Num2` hueco, `Num3` quitar, `Num4` sprint, `Num5` cambiar,
+`Num6` gambeta, `Num7` pared, `Num8` amague, `Num9` freno).
+
+## Requisitos
+
+- Rust estable (probado con 1.98.1).
+- Windows para la ventana (Win32 por FFI; el resto es portable).
 
 ## Estructura
 
 | crate | qué hace |
 |---|---|
-| `rb-core` | matemática 2D, RNG determinista, JSON propio, fechas |
-| `rb-data` | modelo editable (equipos, jugadores, competiciones, reglas), persistencia, importadores |
-| `rb-comp` | fixtures, tablas, llaves eliminatorias, temporada |
-| `rb-sim` | simulación de partido (física, IA, reglas, sustituciones) |
-| `rb-render` | framebuffer software, primitivas, ventana Win32 y presentación por GPU (wgpu) |
-| `rb-audio` | síntesis de sonidos y ambiente, salida por waveOut de Win32 |
-| `rb-ui` | pantallas, modos offline, editor y carrera |
-| `rb-app` | binario `rustball` |
+| `rb-core` | matemática 2D, RNG determinista, JSON propio, fechas y clima |
+| `rb-data` | modelo editable (equipos, jugadores, competiciones, reglas, formaciones, estadios), persistencia e importadores |
+| `rb-comp` | fixtures, tablas, llaves eliminatorias, temporada y formatos personalizados |
+| `rb-sim` | simulación de partido (física, IA, reglas, set pieces, tanda, entrenamiento) |
+| `rb-render` | framebuffer software, cancha y estadio, HUD, sprites, ventana Win32 y presentación GPU (wgpu) |
+| `rb-audio` | síntesis de sonidos, mezcla, ambiente de tribuna y clima, salida waveOut |
+| `rb-ui` | pantallas, modos offline, editor, carrera y Game Plan |
+| `rb-app` | binario `rustball`: bucle de juego en ventana, CLI y consola interactiva |
 
-Más detalle en [DESIGN.md](DESIGN.md).
-
-## Gráficos y rendimiento
-
-La escena 3D del partido, la tanda y el entrenamiento se puede dibujar por
-software o enviarse al pipeline GPU (wgpu) según esté disponible, con
-composición en un solo frame (escena 2D + mallas 3D con z-buffer). Si no hay GPU,
-todo cae automáticamente al rasterizador por software. En builds de desarrollo el
-camino GPU todavía puede ser más lento que la presentación por DIB; el detalle
-está en [STATUS.md](STATUS.md).
-
-## Relato y voz
-
-El partido tiene relato con contexto (posesión, estilo de cada equipo, calidad
-de los pases, dureza, ritmo y evolución del torneo) que se muestra en pantalla y,
-si hay una voz TTS disponible, se sintetiza en español. El proyecto incluye
-soporte para Piper TTS con una voz argentina (`es_AR-daniela-high`) y cae a las
-voces del sistema o al texto si no hay ninguna. El público canta de fondo con
-variación, y hay música de menú.
+Más detalle en [DESIGN.md](DESIGN.md) y [STATUS.md](STATUS.md).
 
 ## Contenido y datos
 
-El juego arranca con un mundo de ejemplo generado por código: **262 equipos,
-4.716 jugadores y 31 competiciones** (ligas y copas inspiradas en la estructura
-de Argentina, Brasil, Inglaterra, España, Italia, Alemania y Francia, con
-divisiones y selecciones), todos con nombres, escudos y colores ficticios creados
-por el propio proyecto. El mundo completo es JSON legible (`World::save` /
-`World::load`) y se puede editar desde el juego o con herramientas externas.
+El mundo de ejemplo que genera el código tiene **262 equipos, 4716 jugadores y
+31 competiciones** (ligas y copas con divisiones y selecciones, inspiradas en la
+estructura de Argentina, Brasil, Inglaterra, España, Italia, Alemania y Francia),
+con nombres, escudos y colores ficticios creados por el propio proyecto. El
+mundo completo es JSON legible (`World::save` / `World::load`) y se puede editar
+desde el juego o con herramientas externas.
 
 Para usar datos reales de clubes y planteles, las fuentes, licencias y riesgos
 están documentados en [docs/DATOS_REALES.md](docs/DATOS_REALES.md): por defecto
@@ -135,9 +118,15 @@ sólo se empaqueta contenido propio (más Wikidata CC0 y OpenFootball cuando
 corresponda), y cualquier otro dato se carga como importador opcional que aporta
 el usuario.
 
-## Licencia
+El índice completo de documentación está en [docs/INDEX.md](docs/INDEX.md).
 
-MIT OR Apache-2.0. Ver [LICENSE-MIT](LICENSE-MIT) y [LICENSE-APACHE](LICENSE-APACHE).
+## Gráficos y rendimiento
+
+La escena 3D del partido, la tanda y el entrenamiento se puede dibujar por
+software o enviarse al pipeline GPU (wgpu) según esté disponible, con composición
+en un solo frame (escena 2D + mallas 3D con z-buffer). Si no hay GPU, todo cae
+automáticamente al rasterizador por software. El detalle de rendimiento y los
+pendientes están en [STATUS.md](STATUS.md).
 
 ## Cómo se construyó
 
@@ -146,15 +135,19 @@ como agente de código. Savant trabajó sobre el workspace completo en una sola
 sesión larga, sin chunking del código: migración del render 3D al pipeline GPU de
 wgpu (manteniendo el rasterizador por software como fallback), eliminación de las
 dependencias de datos propietarias, reescritura de gráficos y animación, motor de
-reglas completo, tácticas, relato del partido, multijugador local y editor, con
-verificación continua contra la suite de tests del workspace. También se usó para
-extraer inteligencia de una instalación local de PES 2017, documentada en
-`docs/PES_INTELIGENCIA.md` y `docs/PES_INTELIGENCIA_2.md`.
+reglas, tácticas, relato del partido, multijugador local, editor y economía de
+estadios, con verificación continua contra la suite de tests del workspace.
 
-![Partido](docs/media/match_play.png)
+## Capturas
+
+![Menú principal](docs/media/menu_main.png)
+
+![Partido jugable](docs/media/match_play.png)
 
 ![Demo animada](docs/media/demo.gif)
 
-## Créditos
+## Licencia
+
+MIT OR Apache-2.0. Ver [LICENSE-MIT](LICENSE-MIT) y [LICENSE-APACHE](LICENSE-APACHE).
 
 Hecho desde **DeepSeek Harness** con **SubQ Savant**.

@@ -1,0 +1,33 @@
+# Índice de documentos
+
+Todo lo que vive en `docs/`. Las capturas y GIFs están en `media/`.
+
+## Juego y presentación
+
+- [COMPETENCIA.md](COMPETENCIA.md) — qué presentamos en la Contextmaxxing Competition, pitch y hashtags.
+- [PUBLICACION.md](PUBLICACION.md) — checklist de publicación en la competencia.
+- [REGLAS_Y_REFERENCIAS.md](REGLAS_Y_REFERENCIAS.md) — reglamento FIFA/IFAB (las 17 leyes) traducido al motor, con checklist priorizado.
+- [ESTRATEGIAS.md](ESTRATEGIAS.md) — sistemas tácticos de PES, FIFA y Football Manager, y diseño de la estrategia de Rustball.
+
+## Datos y contenido
+
+- [DATOS_REALES.md](DATOS_REALES.md) — fuentes, licencias y riesgos de usar datos reales de clubes, ligas y planteles.
+- [IMPORTADORES.md](IMPORTADORES.md) — qué importadores de datos reales se publican y cómo usarlos con responsabilidad.
+
+## Investigación de referencia (PES 2017)
+
+- [PES_LECTURA_COMPLETA.md](PES_LECTURA_COMPLETA.md) — lectura consolidada de todo el material de PES 2017 disponible en el workspace.
+- [PES_INTELIGENCIA.md](PES_INTELIGENCIA.md) — selectores, árboles de IA y estructura de datos del juego de referencia.
+- [PES_INTELIGENCIA_2.md](PES_INTELIGENCIA_2.md) — controles, reglas y árbitro, presentación, audio y animación.
+- [PES_HABILIDADES_IA.md](PES_HABILIDADES_IA.md) — habilidades del jugador llevadas a la IA sin balón y a la estrategia de equipo.
+- [PES_POSICIONAMIENTO.md](PES_POSICIONAMIENTO.md) — posicionamiento de los jugadores por situación de juego.
+- [PES_FORMACIONES_TRANSICIONES.md](PES_FORMACIONES_TRANSICIONES.md) — formaciones múltiples por equipo y transiciones entre contextos.
+- [PES_GESTION_PLANTEL.md](PES_GESTION_PLANTEL.md) — resistencia, lesiones, transferencias y contratos, para inspirar el modo carrera.
+- [PES_MENU_RESEARCH.md](PES_MENU_RESEARCH.md) — estructura de menús y flujos, sin assets ni textos de Konami.
+- [PES_BRECHA_OLA4.md](PES_BRECHA_OLA4.md) — brechas de la ola 4: mecánicas no cubiertas, priorizadas y con cómo verificarlas.
+- [PES_BRECHA_OLA5.md](PES_BRECHA_OLA5.md) — brechas de la ola 5: arquero, juego aéreo, línea defensiva/offside y pelota parada.
+- [REFERENCIAS_VISUALES.md](REFERENCIAS_VISUALES.md) — capturas de referencia contra las de Rustball: aspecto y animación de los jugadores.
+
+## Media
+
+`media/` guarda las capturas del juego y los GIFs de demostración que usa el README.
