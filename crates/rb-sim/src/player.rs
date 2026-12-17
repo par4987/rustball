@@ -60,6 +60,10 @@ pub struct MatchPlayer {
     /// Espera de reacción de la IA: hasta que llega a 0 no re-evalúa su objetivo.
     pub decision_timer: f32,
     pub yellow_cards: u8,
+    /// Faltas leves acumuladas desde la última tarjeta (persistencia, Ley 12).
+    /// A la tercera del mismo jugador el árbitro amonesta; la tarjeta lo
+    /// devuelve a cero.
+    pub fouls_since_card: u8,
     pub minutes_played: f32,
     pub touches: u32,
     /// Sprint activo (control humano o persecución de IA).
@@ -129,6 +133,7 @@ impl MatchPlayer {
             tackle_cooldown: 0.0,
             decision_timer: 0.0,
             yellow_cards: 0,
+            fouls_since_card: 0,
             minutes_played: 0.0,
             touches: 0,
             sprint: false,

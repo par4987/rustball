@@ -413,8 +413,10 @@ pub fn high_foot_dangerous(ball_height: f32, opponent_distance: f32, roll: f32) 
 
 /// Score mínimo de ataque prometedor para la amarilla por SPA. Es más bajo
 /// que el de ocasión manifiesta de gol: no hace falta un mano a mano, alcanza
-/// con un ataque en marcha con espacio y pocos defensores por delante.
-pub const SPA_THRESHOLD: f32 = 0.18;
+/// con un ataque en marcha con espacio y pocos defensores por delante. No
+/// cualquier falta ofensiva es SPA: una jugada sin espacio ni dirección clara
+/// de gol se sanciona como falta común.
+pub const SPA_THRESHOLD: f32 = 0.40;
 
 /// Observaciones del ataque en el instante de la falta: es lo que distingue
 /// una falta táctica que corta un ataque prometedor (amarilla, Ley 12.3) de
@@ -495,6 +497,44 @@ pub fn tackle_is_excessive_force(
         return true;
     }
     sliding && tackler_speed > 7.5
+}
+
+/// Velocidad (m/s) a la que una entrada de pie a fondo se considera temeraria:
+/// el jugador llega sin margen para frenar ni jugar el balón.
+pub const RECKLESS_TACKLE_SPEED: f32 = 7.0;
+
+/// Velocidad (m/s) mínima para que una entrada por detrás sea temeraria: por
+/// detrás lento es una falta común; lanzado, es peligroso.
+pub const RECKLESS_FROM_BEHIND_SPEED: f32 = 6.0;
+
+/// Velocidad (m/s) mínima para que una barrida sea temeraria. Una plancha
+/// lanzada es peligrosa; una barrida lenta que engancha, es falta común.
+pub const RECKLESS_SLIDING_SPEED: f32 = 4.0;
+
+/// Entrada temeraria (amarilla, Ley 12.3): el infractor no tuvo cuidado por la
+/// seguridad del rival. La plancha y llegar por detrás ya son temerarias
+/// si se llega a velocidad; una falta de pie a velocidad de impacto alta
+/// (choque real, no un roce en carrera) también.
+///
+/// `speed` es la velocidad efectiva de la entrada: en la barrida, la del
+/// barridero; de pie, la velocidad relativa contra el rival (un empujón en
+/// carrera a la misma velocidad no es un choque).
+pub fn tackle_is_reckless(
+    sliding: bool,
+    from_behind: bool,
+    committed: bool,
+    speed: f32,
+) -> bool {
+    if !committed {
+        return false;
+    }
+    if sliding && speed >= RECKLESS_SLIDING_SPEED {
+        return true;
+    }
+    if from_behind && speed >= RECKLESS_FROM_BEHIND_SPEED {
+        return true;
+    }
+    speed >= RECKLESS_TACKLE_SPEED
 }
 
 // ---------------------------------------------------------------------------
@@ -801,13 +841,24 @@ mod tests {
         let counter = PromisingAttack {
             has_control: true,
             toward_goal: true,
-            in_attacking_half: false,
-            space_ahead: 12.0,
-            defenders_ahead: 3,
+            in_attacking_half: true,
+            space_ahead: 18.0,
+            defenders_ahead: 2,
             carrier_speed: 7.0,
             dogso: false,
         };
         assert!(counter.is_spa(), "contra con espacio: {}", counter.score());
+        // Una falta sin espacio ni dirección de gol no es SPA: es falta común.
+        let crowded = PromisingAttack {
+            space_ahead: 2.0,
+            defenders_ahead: 6,
+            ..counter
+        };
+        assert!(
+            !crowded.is_spa(),
+            "sin espacio no es ataque prometedor: {}",
+            crowded.score()
+        );
         // La misma falta en un balón sin dirección de ataque no es SPA.
         let harmless = PromisingAttack {
             toward_goal: false,
@@ -870,6 +921,22 @@ mod tests {
         assert!(!tackle_is_excessive_force(false, true, true, 9.0));
         // Un roce sin intención nunca es roja.
         assert!(!tackle_is_excessive_force(true, true, false, 9.0));
+    }
+
+    #[test]
+    fn a_fast_or_sliding_challenge_is_reckless_but_a_slow_one_is_not() {
+        // Plancha lanzada: temeraria.
+        assert!(tackle_is_reckless(true, false, true, 6.0));
+        // Barrida lenta que engancha: falta común, no tarjeta.
+        assert!(!tackle_is_reckless(true, false, true, 2.0));
+        // Choque frontal a gran velocidad: temerario.
+        assert!(tackle_is_reckless(false, false, true, 8.0));
+        // Empujón en carrera a poca velocidad de impacto: falta común.
+        assert!(!tackle_is_reckless(false, false, true, 2.5));
+        // Entrada por detrás lanzada: temeraria.
+        assert!(tackle_is_reckless(false, true, true, 6.5));
+        // Un roce sin intención nunca es temerario.
+        assert!(!tackle_is_reckless(true, true, false, 9.0));
     }
 
     // -- Carga contra el arquero con el balón en las manos --------------------

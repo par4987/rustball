@@ -9,6 +9,7 @@ pub mod ai;
 pub mod ball;
 pub mod coach;
 pub mod decisions;
+pub mod discipline;
 pub mod engine;
 pub mod events;
 pub mod fitness;
@@ -29,6 +30,7 @@ pub mod transition;
 
 pub use ball::*;
 pub use coach::*;
+pub use discipline::*;
 pub use engine::*;
 pub use events::*;
 pub use fitness::*;

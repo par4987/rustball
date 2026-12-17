@@ -281,6 +281,10 @@ pub struct MatchStats {
     /// Duelos 1v1 perdidos: el portador conservó el balón (o se cobró falta).
     pub duels_lost: [u32; 2],
     pub fouls: [u32; 2],
+    /// Faltas leves que no dieron tarjeta inmediata: alimentan la persistencia.
+    pub light_fouls: [u32; 2],
+    /// Amarillas por persistencia (reiteración de faltas leves).
+    pub persistence_yellows: [u32; 2],
     pub corners: [u32; 2],
     pub offsides: [u32; 2],
     /// Recuperaciones de balón (cambios de posesión ganados).
@@ -672,6 +676,10 @@ struct FoulContext {
     excessive_force: bool,
     /// Protestó la decisión (disidencia).
     dissent: bool,
+    /// Entrada temeraria (plancha, por detrás o a velocidad): amarilla.
+    reckless: bool,
+    /// Acumulación de faltas leves: amarilla por persistencia.
+    persistent: bool,
 }
 
 /// Tarjeta decidida durante una ventaja: se muestra al reanudarse el juego.
@@ -899,6 +907,9 @@ pub struct MatchEngine {
     indirect_untouched: bool,
     /// Tarjeta decidida durante una ventaja: se muestra al reanudarse.
     pending_card: Option<PendingCard>,
+    /// Faltas leves de cada equipo en el período: base de la amarilla por
+    /// persistencia. Se resetea al amonestar y al cambiar de período.
+    team_fouls_since_card: [u8; 2],
     /// Última infracción del mismo equipo (puede anular un gol cercano).
     last_infraction: Option<Infraction>,
     /// Ejecutor del último reinicio: no puede tocar dos veces el balón.
@@ -1080,6 +1091,7 @@ impl MatchEngine {
             free_kick_indirect: false,
             indirect_untouched: false,
             pending_card: None,
+            team_fouls_since_card: [0; 2],
             last_infraction: None,
             restart_taker: None,
             penalty_retakes: 0,
@@ -1160,6 +1172,50 @@ impl MatchEngine {
     /// completa de una expulsión (amarilla, segunda amarilla, roja) queda acá.
     pub fn card_log(&self) -> &[CardRecord] {
         &self.card_log
+    }
+
+    /// Estado disciplinario de un equipo para el HUD: tarjetas mostradas y
+    /// faltas acumuladas hacia la próxima amarilla por persistencia.
+    pub fn team_discipline(&self, team: usize) -> crate::discipline::TeamDiscipline {
+        let team = team.min(1);
+        crate::discipline::TeamDiscipline {
+            yellow_cards: self.stats.yellow_cards[team].min(u8::MAX as u32) as u8,
+            red_cards: self.stats.red_cards[team].min(u8::MAX as u32) as u8,
+            fouls_since_card: self.team_fouls_since_card[team],
+        }
+    }
+
+    /// Estado disciplinario de un jugador (índice interno del equipo) para su
+    /// indicador en el HUD: amarillas acumuladas y faltas hacia la próxima.
+    pub fn player_discipline(
+        &self,
+        team: usize,
+        index: usize,
+    ) -> Option<crate::discipline::PlayerDiscipline> {
+        let team = team.min(1);
+        let player = self.teams[team].players.get(index)?;
+        Some(crate::discipline::PlayerDiscipline {
+            team: self.team_id(team),
+            player: player.player_id,
+            number: player.number,
+            yellow_cards: player.yellow_cards,
+            sent_off: player.sent_off,
+            fouls_since_card: player.fouls_since_card,
+        })
+    }
+
+    /// Estado disciplinario de todos los jugadores (cancha, banco y
+    /// expulsados) para dibujar el indicador de cada uno.
+    pub fn discipline_board(&self) -> Vec<crate::discipline::PlayerDiscipline> {
+        let mut board = Vec::new();
+        for team in 0..2 {
+            for index in 0..self.teams[team].players.len() {
+                if let Some(entry) = self.player_discipline(team, index) {
+                    board.push(entry);
+                }
+            }
+        }
+        board
     }
 
     pub fn stats(&self) -> &MatchStats {
@@ -8761,10 +8817,25 @@ impl MatchEngine {
             .unwrap_or(false);
         let sliding = self.teams[team].players[player].slide_timer > 0.0;
         let tackler_speed = self.teams[team].players[player].vel.length();
+        // Velocidad de impacto: de pie se mide contra el rival (un empujón en
+        // carrera a la misma velocidad no es un choque); en la barrida manda la
+        // velocidad propia de la plancha.
+        let tackler_vel = self.teams[team].players[player].vel;
+        let closing_speed = match self.ball.owner {
+            Some(owner) if owner.team != team => {
+                (tackler_vel - self.teams[owner.team].players[owner.player].vel).length()
+            }
+            _ => tackler_speed,
+        };
+        let challenge_speed = if sliding {
+            tackler_speed.max(closing_speed)
+        } else {
+            closing_speed
+        };
         // Ataque prometedor (SPA): la falta corta una jugada con espacio hacia
         // el arco, sin llegar a ser una ocasión manifiesta de gol (DOGSO).
         let promising = self.promising_attack_context(team);
-        let context = FoulContext {
+        let mut context = FoulContext {
             sliding,
             from_behind,
             committed: true,
@@ -8778,9 +8849,34 @@ impl MatchEngine {
                 tackler_speed,
             ),
             dissent: false,
+            reckless: crate::rules::tackle_is_reckless(
+                sliding,
+                from_behind,
+                true,
+                challenge_speed,
+            ),
+            persistent: false,
         };
         let roll = self.rng.next_f32();
-        let decision = MatchEngine::card_for(context, roll);
+        let mut decision = MatchEngine::card_for(context, roll);
+        // Persistencia (Ley 12): una falta leve aislada no da tarjeta, pero se
+        // acumula. A la tercera del mismo jugador o la cuarta del equipo en el
+        // período, el árbitro amonesta.
+        if decision == CardDecision::None {
+            self.stats.light_fouls[team] += 1;
+            let player_fouls = self.teams[team].players[player]
+                .fouls_since_card
+                .saturating_add(1);
+            self.teams[team].players[player].fouls_since_card = player_fouls;
+            let team_fouls = self.team_fouls_since_card[team].saturating_add(1);
+            self.team_fouls_since_card[team] = team_fouls;
+            let persistence = crate::discipline::persistence_card(player_fouls, team_fouls);
+            if persistence.is_card() {
+                context.persistent = true;
+                decision = MatchEngine::card_for(context, roll);
+                self.stats.persistence_yellows[team] += 1;
+            }
+        }
         // Protestar la decisión con el árbitro cerca puede costar otra amarilla.
         let dissent_roll = self.rng.next_f32();
         let dissent = decision != CardDecision::None
@@ -8899,6 +8995,10 @@ impl MatchEngine {
     }
 
     /// Decide la tarjeta de una falta según la Ley 12.
+    ///
+    /// Criterio: la falta aislada sin gravedad no se amonesta. Hay tarjeta por
+    /// juego brusco grave (roja), DOGSO, SPA, disidencia, plancha o entrada
+    /// temeraria y, como último recurso, por persistencia de faltas leves.
     fn card_for(ctx: FoulContext, roll: f32) -> CardDecision {
         if ctx.excessive_force {
             // Juego brusco grave: fuerza excesiva, roja directa también en el
@@ -8932,13 +9032,12 @@ impl MatchEngine {
                 CardDecision::Yellow
             };
         }
-        if ctx.sliding && ctx.committed && roll < 0.50 {
+        if ctx.reckless && ctx.committed {
+            // Entrada temeraria (plancha, por detrás o a velocidad): amarilla.
             return CardDecision::Yellow;
         }
-        if ctx.committed && roll < 0.20 {
-            return CardDecision::Yellow;
-        }
-        if roll < 0.03 {
+        if ctx.persistent {
+            // Reiteración de faltas leves: amarilla por persistencia.
             return CardDecision::Yellow;
         }
         CardDecision::None
@@ -9024,6 +9123,10 @@ impl MatchEngine {
         match decision {
             CardDecision::None => {}
             CardDecision::Yellow => {
+                // Amonestar descarga la persistencia: el jugador y su equipo
+                // vuelven a empezar el conteo.
+                self.teams[team].players[player].fouls_since_card = 0;
+                self.team_fouls_since_card[team] = 0;
                 // La tarjeta detiene el juego: el cartel se ve antes de reanudar.
                 self.stats.card_stoppages[team] += 1;
                 self.scene_hold = self.scene_hold.max(CARD_SCENE_SECONDS);
@@ -9055,6 +9158,8 @@ impl MatchEngine {
                 }
             }
             CardDecision::Red => {
+                self.teams[team].players[player].fouls_since_card = 0;
+                self.team_fouls_since_card[team] = 0;
                 self.stats.card_stoppages[team] += 1;
                 self.scene_hold = self.scene_hold.max(CARD_SCENE_SECONDS);
                 if matches!(
@@ -11346,6 +11451,7 @@ impl MatchEngine {
 
         match half {
             1 => {
+                self.reset_discipline_period();
                 self.clock.half = 2;
                 self.phase = MatchPhase::HalfTime;
                 self.half_time_timer = 1.2;
@@ -11362,6 +11468,7 @@ impl MatchEngine {
                 }
             }
             2 => {
+                self.reset_discipline_period();
                 let tied = self.teams[0].score == self.teams[1].score;
                 // El alargue sólo se juega si la competición lo tiene configurado;
                 // si no, un empate en copa va directo a los penales.
@@ -11380,6 +11487,7 @@ impl MatchEngine {
                 }
             }
             3 => {
+                self.reset_discipline_period();
                 self.clock.half = 4;
                 self.phase = MatchPhase::ExtraTimeBreak;
                 self.extra_break_timer = 1.2;
@@ -11394,6 +11502,17 @@ impl MatchEngine {
                 } else {
                     self.finish_match();
                 }
+            }
+        }
+    }
+
+    /// Nuevo período (mitad o descanso del alargue): la persistencia de faltas
+    /// vuelve a cero. Las amarillas del partido no se borran.
+    fn reset_discipline_period(&mut self) {
+        self.team_fouls_since_card = [0; 2];
+        for team in self.teams.iter_mut() {
+            for player in team.players.iter_mut() {
+                player.fouls_since_card = 0;
             }
         }
     }
@@ -17098,6 +17217,137 @@ mod tests {
             ),
             CardDecision::None
         );
+    }
+
+    /// Falta leve reproducible: sin balón en juego (sin DOGSO/SPA), de pie y
+    /// sin velocidad, así el árbitro sólo puede decidir por persistencia.
+    fn light_foul(e: &mut MatchEngine, team: usize, player: usize) {
+        e.ball.owner = None;
+        e.ball.pos = geometry::CENTER;
+        e.teams[team].players[player].vel = Vec2::ZERO;
+        e.teams[team].players[player].slide_timer = 0.0;
+        e.commit_foul(team, player);
+    }
+
+    #[test]
+    fn a_light_foul_is_not_a_card() {
+        let mut e = engine(CompetitionRules::standard(), 401);
+        light_foul(&mut e, 0, 5);
+        assert!(
+            e.card_log().is_empty(),
+            "una falta leve aislada no se amonesta: {:?}",
+            e.card_log()
+        );
+        assert_eq!(e.stats.yellow_cards[0], 0);
+        assert_eq!(e.teams[0].players[5].fouls_since_card, 1);
+        assert_eq!(e.stats.light_fouls[0], 1);
+    }
+
+    #[test]
+    fn three_light_fouls_by_the_same_player_are_a_yellow_for_persistence() {
+        let mut e = engine(CompetitionRules::standard(), 402);
+        let player = 5;
+        light_foul(&mut e, 0, player);
+        light_foul(&mut e, 0, player);
+        assert_eq!(e.stats.yellow_cards[0], 0, "dos faltas todavía no alcanzan");
+        light_foul(&mut e, 0, player);
+        let log = e.card_log();
+        assert_eq!(log.len(), 1, "{log:?}");
+        assert_eq!(log[0].card, CardKind::Yellow);
+        assert_eq!(log[0].reason, CardReason::Foul);
+        assert_eq!(e.stats.persistence_yellows[0], 1);
+        // La tarjeta descarga el conteo del jugador y del equipo.
+        assert_eq!(e.teams[0].players[player].fouls_since_card, 0);
+        assert_eq!(e.team_discipline(0).fouls_since_card, 0);
+    }
+
+    #[test]
+    fn four_light_fouls_by_the_team_are_a_yellow_for_persistence() {
+        let mut e = engine(CompetitionRules::standard(), 403);
+        for player in 1..=3 {
+            light_foul(&mut e, 0, player);
+        }
+        assert_eq!(e.stats.yellow_cards[0], 0);
+        assert_eq!(e.team_discipline(0).fouls_since_card, 3);
+        light_foul(&mut e, 0, 4);
+        assert_eq!(e.stats.yellow_cards[0], 1);
+        assert_eq!(e.stats.persistence_yellows[0], 1);
+        assert_eq!(e.team_discipline(0).fouls_since_card, 0);
+    }
+
+    #[test]
+    fn a_sliding_tackle_is_at_least_a_yellow() {
+        let mut e = engine(CompetitionRules::standard(), 404);
+        e.ball.owner = None;
+        e.ball.pos = geometry::CENTER;
+        e.teams[0].players[5].slide_timer = 0.4;
+        e.teams[0].players[5].vel = Vec2::new(5.0, 0.0);
+        e.commit_foul(0, 5);
+        let card = e.card_log().last().expect("la plancha se amonesta");
+        assert_eq!(card.card, CardKind::Yellow);
+    }
+
+    #[test]
+    fn a_persistence_yellow_then_another_one_sends_the_player_off() {
+        let mut e = engine(CompetitionRules::standard(), 405);
+        let player = 5;
+        for _ in 0..3 {
+            light_foul(&mut e, 0, player);
+        }
+        assert_eq!(e.teams[0].players[player].yellow_cards, 1);
+        for _ in 0..3 {
+            light_foul(&mut e, 0, player);
+        }
+        assert_eq!(e.teams[0].players[player].yellow_cards, 2);
+        assert!(e.teams[0].players[player].sent_off);
+        assert_eq!(e.stats.red_cards[0], 1);
+        let last_yellow = e
+            .card_log()
+            .iter()
+            .filter(|card| card.card == CardKind::Yellow)
+            .last()
+            .expect("hubo dos amarillas");
+        assert!(last_yellow.second_yellow, "la segunda es doble amarilla");
+    }
+
+    #[test]
+    fn the_persistence_count_resets_at_half_time() {
+        let mut e = engine(CompetitionRules::standard(), 406);
+        for player in 1..=3 {
+            light_foul(&mut e, 0, player);
+        }
+        assert_eq!(e.team_discipline(0).fouls_since_card, 3);
+        e.phase = MatchPhase::Playing;
+        e.clock.elapsed = e.half_end(1) + e.added_time() + 1.0;
+        e.check_clock();
+        assert_eq!(e.clock.half, 2);
+        assert_eq!(e.team_discipline(0).fouls_since_card, 0);
+        assert!(e.teams[0].players.iter().all(|p| p.fouls_since_card == 0));
+    }
+
+    #[test]
+    fn the_disciplinary_state_is_exposed_to_the_hud() {
+        let mut e = engine(CompetitionRules::standard(), 407);
+        let player = 5;
+        light_foul(&mut e, 0, player);
+        light_foul(&mut e, 0, player);
+        let entry = e.player_discipline(0, player).expect("el jugador existe");
+        assert_eq!(entry.number, e.teams[0].players[player].number);
+        assert_eq!(entry.yellow_cards, 0);
+        assert_eq!(entry.fouls_since_card, 2);
+        assert_eq!(entry.indicator(), "");
+        assert!(!entry.on_a_yellow());
+        light_foul(&mut e, 0, player);
+        let entry = e.player_discipline(0, player).unwrap();
+        assert_eq!(entry.yellow_cards, 1);
+        assert_eq!(entry.indicator(), "A");
+        assert!(entry.on_a_yellow());
+        let board = e.discipline_board();
+        assert_eq!(
+            board.len(),
+            e.teams[0].players.len() + e.teams[1].players.len()
+        );
+        assert!(e.player_discipline(0, 99_999).is_none());
     }
 
     /// Escena de contraataque: el equipo 1 lleva el balón hacia el arco del 0,
