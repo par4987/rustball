@@ -23,6 +23,7 @@ use crate::geometry::{self, GoalSide};
 use crate::injury;
 use crate::input::{KeeperAction, KeeperActionOption, PlayerInput, ShotKind};
 use crate::kits::{self, Rgb};
+use crate::modifiers::{MatchModifiers, WinCondition};
 use crate::offball::{self, AttributeEffects, FormationContext};
 use crate::player::{
     build_match_team, MatchPlayer, MatchTeam, BURST_SPEED_FACTOR, DIVE_SPEED_FACTOR,
@@ -57,6 +58,15 @@ mod wave6;
 // campos privados del motor.
 #[path = "engine_contact.rs"]
 mod contact_engine;
+// Escenarios de práctica: estado inicial a medida, objetivos con estrellas y
+// código para compartirlos. Submódulo para inicializar el estado interno del
+// motor sin abrir los campos privados al resto del crate.
+#[path = "scenario.rs"]
+mod scenario;
+
+pub use scenario::{
+    evaluate_scenario, ScenarioCodeError, ScenarioGoal, ScenarioOutcome, ScenarioSpec,
+};
 
 pub const FIXED_DT: f32 = 1.0 / 60.0;
 
@@ -167,6 +177,7 @@ impl MatchConfig {
             config: self,
             plan: Some(plan),
             orders: None,
+            modifiers: MatchModifiers::standard(),
         }
     }
 
@@ -177,6 +188,18 @@ impl MatchConfig {
             config: self,
             plan: None,
             orders: Some([home, away]),
+            modifiers: MatchModifiers::standard(),
+        }
+    }
+
+    /// Agrega modificadores de reglas o de balón (ver [`MatchModifiers`]).
+    /// Sin modificadores el partido se juega con las reglas estándar.
+    pub fn with_modifiers(self, modifiers: MatchModifiers) -> MatchSetup {
+        MatchSetup {
+            config: self,
+            plan: None,
+            orders: None,
+            modifiers,
         }
     }
 }
@@ -189,6 +212,8 @@ pub struct MatchSetup {
     pub plan: Option<MatchPlan>,
     /// Órdenes por jugador de cada equipo (0 = local, 1 = visitante).
     pub orders: Option<[TeamOrders; 2]>,
+    /// Interruptores de reglas y preset de balón del partido.
+    pub modifiers: MatchModifiers,
 }
 
 impl MatchSetup {
@@ -198,12 +223,19 @@ impl MatchSetup {
             config,
             plan: None,
             orders: None,
+            modifiers: MatchModifiers::standard(),
         }
     }
 
     /// Agrega órdenes por jugador al plan.
     pub fn with_orders(mut self, home: TeamOrders, away: TeamOrders) -> Self {
         self.orders = Some([home, away]);
+        self
+    }
+
+    /// Reemplaza los modificadores de reglas del partido.
+    pub fn with_modifiers(mut self, modifiers: MatchModifiers) -> Self {
+        self.modifiers = modifiers;
         self
     }
 
@@ -896,6 +928,10 @@ struct DefensiveRecovery {
 
 pub struct MatchEngine {
     pub config: MatchConfig,
+    /// Interruptores de reglas y preset de balón del partido (ver
+    /// [`MatchModifiers`]). Se leen en los puntos donde el motor aplica cada
+    /// regla; los valores por defecto no cambian el comportamiento clásico.
+    modifiers: MatchModifiers,
     /// Instrucciones tácticas base de cada equipo (Game Plan).
     pub instructions: [TeamInstructions; 2],
     /// Órdenes por jugador de cada equipo (instrucciones individuales y
@@ -1111,6 +1147,7 @@ impl MatchEngine {
 
         let mut engine = Self {
             config,
+            modifiers: MatchModifiers::standard(),
             instructions,
             orders: [TeamOrders::new(), TeamOrders::new()],
             coaches: [None, None],
@@ -1214,8 +1251,10 @@ impl MatchEngine {
             config,
             plan,
             orders,
+            modifiers,
         } = setup;
         let mut engine = Self::new(world, config);
+        engine.set_modifiers(modifiers);
         if let Some(plan) = plan {
             engine.set_instructions(0, plan.home);
             engine.set_instructions(1, plan.away);
@@ -1752,7 +1791,9 @@ impl MatchEngine {
 
     /// Parámetros físicos del partido ajustados por el clima.
     fn effective_physics(&self) -> PhysicsSettings {
-        let mut physics = self.config.physics;
+        // El preset de balón se aplica sobre la física del mundo; el clima
+        // ajusta después el rozamiento. Sin preset no cambia nada.
+        let mut physics = self.modifiers.apply_ball_preset(self.config.physics);
         physics.ball_friction =
             (physics.ball_friction * self.weather.ball_friction_factor()).clamp(0.01, 3.0);
         physics
@@ -1760,6 +1801,22 @@ impl MatchEngine {
 
     pub fn difficulty(&self) -> Difficulty {
         self.difficulty
+    }
+
+    /// Modificadores de reglas y de balón del partido.
+    pub fn modifiers(&self) -> &MatchModifiers {
+        &self.modifiers
+    }
+
+    /// Reemplaza los modificadores del partido. Se puede llamar antes o
+    /// durante el juego: cada regla se consulta en el momento de aplicarse.
+    pub fn set_modifiers(&mut self, modifiers: MatchModifiers) {
+        self.modifiers = modifiers;
+    }
+
+    /// Condición de finalización vigente.
+    pub fn win_condition(&self) -> WinCondition {
+        self.modifiers.win_condition
     }
 
     /// Habilidad efectiva de la IA de un equipo (0..1). El equipo humano
@@ -9621,6 +9678,11 @@ impl MatchEngine {
     }
 
     fn commit_foul(&mut self, team: usize, player: usize) {
+        // Sin faltas no hay cobro, tarjeta ni reinicio: el contacto sigue
+        // separando cuerpos pero no se sanciona.
+        if !self.modifiers.fouls_enabled {
+            return;
+        }
         self.stats.fouls[team] += 1;
         let player_id = self.player_id(team, player);
         self.event(MatchEventKind::Foul {
@@ -9813,6 +9875,9 @@ impl MatchEngine {
         keeper: usize,
         sliding: bool,
     ) {
+        if !self.modifiers.fouls_enabled {
+            return;
+        }
         self.stats.fouls[team] += 1;
         self.stats.keeper_challenges[team] += 1;
         let challenger_id = self.player_id(team, challenger);
@@ -9988,6 +10053,11 @@ impl MatchEngine {
         decision: CardDecision,
         reason: CardReason,
     ) {
+        // Con las tarjetas apagadas no se amonesta ni se expulsa: la falta se
+        // cobra igual (tiro libre o penal) pero sin sanción disciplinaria.
+        if !self.modifiers.cards_enabled {
+            return;
+        }
         match decision {
             CardDecision::None => {}
             CardDecision::Yellow => {
@@ -11012,6 +11082,9 @@ impl MatchEngine {
     }
 
     fn is_offside_position(&self, team: usize, player: usize) -> bool {
+        if self.modifiers.offside_disabled() {
+            return false;
+        }
         let p = &self.teams[team].players[player];
         let dir = self.teams[team].attacking_dir;
         // Solo en campo rival.
@@ -11062,6 +11135,10 @@ impl MatchEngine {
     /// del que juega el balón que están en posición adelantada. El offside se
     /// juzga con esta foto, no con dónde están cuando llega el balón.
     fn record_offside_snapshot(&mut self, kicker: PlayerRef) {
+        if self.modifiers.offside_disabled() {
+            self.offside_pending = None;
+            return;
+        }
         if self.offside_exempt_kick {
             self.offside_pending = None;
             return;
@@ -11143,6 +11220,9 @@ impl MatchEngine {
     /// atacante suelta el balón. Si coordina, deja adelantado al receptor; si
     /// no, queda rota y el atacante encara solo.
     fn attempt_offside_trap(&mut self, attacking_team: usize) {
+        if self.modifiers.offside_disabled() {
+            return;
+        }
         let trap_team = 1 - attacking_team;
         let plan = self.instructions(trap_team);
         if !plan.offside_trap || self.trap_broken[trap_team] > 0.0 {
@@ -11203,6 +11283,10 @@ impl MatchEngine {
     /// lejos de la jugada no interfiere, aunque esté en la línea imaginaria
     /// entre el balón y el arco.
     fn check_offside_interference(&mut self) -> bool {
+        if self.modifiers.offside_disabled() {
+            self.offside_pending = None;
+            return false;
+        }
         let Some(pending) = self.offside_pending.clone() else {
             return false;
         };
@@ -11289,6 +11373,9 @@ impl MatchEngine {
     }
 
     fn call_offside(&mut self, team: usize, player: usize) {
+        if self.modifiers.offside_disabled() {
+            return;
+        }
         self.stats.offsides[team] += 1;
         // Si el rival estaba tendiendo la trampa, este offside es suyo.
         if self.instructions(1 - team).offside_trap {
@@ -11742,14 +11829,21 @@ impl MatchEngine {
                 Some(t) => 1 - t.team,
                 None => self.rng.range_u32(0, 1) as usize,
             };
-            self.event(MatchEventKind::ThrowIn {
-                team: self.team_id(team),
-            });
             let spot = Vec2::new(
                 pos.x.clamp(1.0, geometry::PITCH_LENGTH - 1.0),
                 if pos.y < 0.0 { 0.0 } else { geometry::PITCH_WIDTH },
             );
-            self.begin_restart(RestartKind::ThrowIn, team, spot);
+            if self.modifiers.throw_ins_enabled {
+                self.event(MatchEventKind::ThrowIn {
+                    team: self.team_id(team),
+                });
+                self.begin_restart(RestartKind::ThrowIn, team, spot);
+            } else {
+                // Sin laterales con las manos: la reposición de banda se hace a
+                // pie ("kick-in") desde la línea, para el equipo que habría
+                // sacado. No cuenta como lateral ejecutado.
+                self.begin_free_kick(team, spot, false);
+            }
             return true;
         }
 
@@ -12012,6 +12106,12 @@ impl MatchEngine {
             scorer: scorer_id,
             own_goal,
         });
+        // Condición de finalización especial: "primero a N" o gol de oro en el
+        // alargue cierran el partido con este mismo gol (no hay saque de centro).
+        if self.win_condition_decided() {
+            self.finish_match();
+            return;
+        }
         self.add_stoppage(12.0);
         // La celebración se ve: el saque de centro arranca con una pausa.
         self.scene_hold = self.scene_hold.max(1.6);
@@ -12295,6 +12395,12 @@ impl MatchEngine {
     // ---------------------------------------------------------------------
 
     fn check_clock(&mut self) {
+        // Una condición de finalización especial ("primero a N", gol de oro en
+        // el alargue) cierra el partido apenas se cumple, sin esperar al reloj.
+        if self.win_condition_decided() {
+            self.finish_match();
+            return;
+        }
         if matches!(
             self.phase,
             MatchPhase::Finished
@@ -12357,8 +12463,10 @@ impl MatchEngine {
                 self.reset_discipline_period();
                 let tied = self.teams[0].score == self.teams[1].score;
                 // El alargue sólo se juega si la competición lo tiene configurado;
-                // si no, un empate en copa va directo a los penales.
-                if tied && self.config.rules.extra_time {
+                // si no, un empate en copa va directo a los penales. Un partido a
+                // gol de oro juega el alargue igual: sin gol no se define.
+                let golden = self.modifiers.win_condition == WinCondition::GoldenGoal;
+                if tied && (self.config.rules.extra_time || golden) {
                     self.clock.half = 3;
                     self.phase = MatchPhase::ExtraTimeBreak;
                     self.extra_break_timer = 1.2;
@@ -12390,6 +12498,14 @@ impl MatchEngine {
                 }
             }
         }
+    }
+
+    /// ¿El marcador actual ya decidió el partido según la condición de
+    /// finalización? (ver [`WinCondition::decides`]).
+    fn win_condition_decided(&self) -> bool {
+        self.modifiers
+            .win_condition
+            .decides([self.teams[0].score, self.teams[1].score], self.clock.half)
     }
 
     /// Nuevo período (mitad o descanso del alargue): la persistencia de faltas
