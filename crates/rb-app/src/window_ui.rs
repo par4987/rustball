@@ -416,6 +416,11 @@ pub fn run(world: World, max_frames: Option<u32>) -> io::Result<()> {
 
         // Gamepad en menús: dpad para moverse, A confirmar, B volver.
         let pads = window.poll_gamepads();
+        // Sólo se ofrecen los mandos realmente conectados: sin pad, la
+        // configuración de controles muestra teclados y un aviso.
+        state
+            .multiplayer
+            .set_gamepads_available([pads[0].is_some(), pads[1].is_some()]);
         if let Some(pad) = pads[0] {
             let previous = pad_buttons[0];
             let buttons = pad.buttons;
@@ -1209,6 +1214,19 @@ pub fn snapshot(world: World, dir: &str) -> io::Result<()> {
         rb_render::Motion::settled(),
     );
     write_bmp(&fb, &format!("{dir}/controls_multiplayer.bmp"))?;
+    // Sin mando detectado no se ofrece gamepad: el modo 2v2 baja a 1v1 y la
+    // pantalla avisa que sólo hay teclados.
+    state.multiplayer.set_gamepads_available([false, false]);
+    let _ = render_screen(
+        &mut fb,
+        &state,
+        &theme,
+        "",
+        LaunchOptions::default(),
+        rb_render::Motion::settled(),
+    );
+    write_bmp(&fb, &format!("{dir}/controls_no_gamepad.bmp"))?;
+    state.multiplayer = rb_ui::MultiplayerSetup::default();
     state.back();
 
     // Selector de equipos dentro del flujo del juego.
@@ -1256,6 +1274,7 @@ pub fn snapshot(world: World, dir: &str) -> io::Result<()> {
             &world,
             team,
             &formation,
+            rb_data::FormationContext::Kickoff,
             &lineup,
             LineupFocus::Pitch,
             0,
@@ -1264,8 +1283,36 @@ pub fn snapshot(world: World, dir: &str) -> io::Result<()> {
             None,
             kit,
             &theme,
+            None,
         );
         write_bmp(&fb, &format!("{dir}/lineup.bmp"))?;
+        // El once inicial unificado en modo formación: pestañas de contexto,
+        // puesto elegido y ficha del jugador debajo de la cancha.
+        for (name, context, slot) in [
+            ("lineup_formation", rb_data::FormationContext::WithBall, 6usize),
+            ("lineup_formation_defense", rb_data::FormationContext::WithoutBall, 4),
+        ] {
+            let mut display = formation.clone();
+            let context_slots = display.context_slots(context).to_vec();
+            display.slots = context_slots;
+            let _ = render_lineup_editor(
+                &mut fb,
+                &world,
+                team,
+                &display,
+                context,
+                &lineup,
+                LineupFocus::Formation,
+                slot,
+                0,
+                None,
+                None,
+                kit,
+                &theme,
+                None,
+            );
+            write_bmp(&fb, &format!("{dir}/{name}.bmp"))?;
+        }
     }
 
     // Pantallas del editor para QA visual.
@@ -6154,6 +6201,35 @@ fn render_controls_setup(
         y += 24;
         text::draw_text(fb, 64, y, &line, theme.dim, 1);
     }
+    // Mandos detectados: sin pad conectado no se ofrecen en las ranuras.
+    y += 28;
+    let pads: Vec<String> = (0..rb_ui::MAX_GAMEPADS)
+        .filter(|index| state.multiplayer.gamepad_available(*index))
+        .map(|index| format!("PAD {} conectado", index + 1))
+        .collect();
+    if pads.is_empty() {
+        text::draw_text(
+            fb,
+            64,
+            y,
+            "SIN GAMEPAD · conectá un mando para habilitarlo",
+            theme.error,
+            1,
+        );
+        y += 20;
+        text::draw_text(fb, 64, y, "Se ofrecen teclado 1 y teclado 2.", theme.dim, 1);
+    } else {
+        text::draw_text(fb, 64, y, &pads.join(" · "), theme.success, 1);
+        y += 20;
+        text::draw_text(
+            fb,
+            64,
+            y,
+            "A confirmar · B volver · cruceta mover · stick en el partido",
+            theme.dim,
+            1,
+        );
+    }
 
     // Columna derecha: el menú navegable (modo, ranuras y volver).
     let menu_x = 40 + cards_w + 24;
@@ -6222,20 +6298,15 @@ fn render_friendly_setup(
     ] {
         let x = 40 + column * (card_w + gap);
         let team_prefix = format!("{prefix}:");
-        let formation_prefix = format!("Formación {}", prefix.to_lowercase());
-        let lineup_prefix = format!("Alineación {}", prefix.to_lowercase());
-        // Foco del equipo: el cursor está en su tarjeta o en un botón suyo.
-        let selected = [
-            team_prefix.as_str(),
-            formation_prefix.as_str(),
-            lineup_prefix.as_str(),
-        ]
-        .iter()
-        .any(|prefix| {
-            menu_index_of(&items, prefix)
-                .map(|index| index == state.cursor)
-                .unwrap_or(false)
-        });
+        let eleven_prefix = format!("Once inicial {}", prefix.to_lowercase());
+        // Foco del equipo: el cursor está en su tarjeta o en su botón.
+        let selected = [team_prefix.as_str(), eleven_prefix.as_str()]
+            .iter()
+            .any(|prefix| {
+                menu_index_of(&items, prefix)
+                    .map(|index| index == state.cursor)
+                    .unwrap_or(false)
+            });
         let Some(team) = team else {
             continue;
         };
@@ -6261,34 +6332,26 @@ fn render_friendly_setup(
             });
         }
 
-        // Formación y alineación de ESTE equipo, justo debajo de su tarjeta.
+        // Editor único del once inicial de ESTE equipo, justo debajo de su tarjeta:
+        // formación (3 contextos) + alineación + banco + capitán.
         let button_y = card_y + card_h + 8;
         let button_h = 28;
-        let half_w = (card_w - 8) / 2;
-        for (prefix, column) in [
-            (formation_prefix.as_str(), 0),
-            (lineup_prefix.as_str(), 1),
-        ] {
-            let Some(index) = menu_index_of(&items, prefix) else {
-                continue;
-            };
-            let label = if prefix.starts_with("Formación") {
-                let name = state
-                    .world
-                    .team(team)
-                    .map(|team| team.tactics.formation.name.clone())
-                    .unwrap_or_else(|| "-".into());
-                format!("FORMACIÓN · {name}")
-            } else {
-                format!("ALINEACIÓN · XI {}", state.lineup(team).overall(&state.world))
-            };
-            let bx = x + column * (half_w + 8);
+        if let Some(index) = menu_index_of(&items, &eleven_prefix) {
+            let formation_name = state
+                .world
+                .team(team)
+                .map(|team| team.tactics.formation.name.clone())
+                .unwrap_or_else(|| "-".into());
+            let label = format!(
+                "ONCE INICIAL · {formation_name} · XI {}",
+                state.lineup(team).overall(&state.world)
+            );
             draw_button(
                 fb,
                 theme,
-                bx,
+                x,
                 button_y,
-                half_w,
+                card_w,
                 button_h,
                 &label,
                 state.cursor == index,
@@ -6296,7 +6359,7 @@ fn render_friendly_setup(
             );
             hits.push(MenuHit {
                 index,
-                rect: (bx, button_y, half_w, button_h),
+                rect: (x, button_y, card_w, button_h),
             });
         }
     }
@@ -7286,11 +7349,13 @@ fn draw_pause_menu(
                 theme.dim,
                 1,
             );
+            let mut cards = Vec::new();
             let items: Vec<String> = engine.teams[team]
                 .players
                 .iter()
                 .filter(|p| p.on_pitch && !p.sent_off)
                 .map(|p| {
+                    cards.push(p.yellow_cards > 0);
                     let injury = match p.injury {
                         0 => "",
                         1 => " [LES]",
@@ -7318,6 +7383,17 @@ fn draw_pause_menu(
                 12,
                 2,
             );
+            draw_menu_card_marks(
+                fb,
+                content_x,
+                w - 64,
+                content_y,
+                line_height,
+                items.len(),
+                menu.cursor,
+                12,
+                &cards,
+            );
         }
         PauseView::SubsIn { .. } => {
             text::draw_text(
@@ -7328,11 +7404,13 @@ fn draw_pause_menu(
                 theme.dim,
                 1,
             );
+            let mut cards = Vec::new();
             let items: Vec<String> = engine.teams[team]
                 .bench_indices()
                 .into_iter()
                 .map(|index| {
                     let p = &engine.teams[team].players[index];
+                    cards.push(p.yellow_cards > 0);
                     format!(
                         "#{:>2} {:<14} OVR {:>2}",
                         p.number,
@@ -7353,6 +7431,17 @@ fn draw_pause_menu(
                 12,
                 2,
             );
+            draw_menu_card_marks(
+                fb,
+                content_x,
+                w - 64,
+                content_y,
+                line_height,
+                items.len(),
+                menu.cursor,
+                12,
+                &cards,
+            );
         }
         PauseView::Lineup => {
             text::draw_text(
@@ -7364,15 +7453,17 @@ fn draw_pause_menu(
                 1,
             );
             let ordered = on_pitch_ordered(engine, team);
+            let mut cards = Vec::new();
             let items: Vec<String> = ordered
                 .iter()
                 .enumerate()
                 .map(|(index, player_index)| {
                     let player = &engine.teams[team].players[*player_index];
+                    cards.push(player.yellow_cards > 0);
                     format!(
                         "{}#{:>2} {:<14} {:<3} OVR {:>2}  ENERGÍA {:>3}%",
                         if menu.lineup_pick == Some(index) {
-                            "▶ "
+                            "* "
                         } else {
                             "  "
                         },
@@ -7395,6 +7486,17 @@ fn draw_pause_menu(
                 menu.cursor,
                 12,
                 1,
+            );
+            draw_menu_card_marks(
+                fb,
+                content_x,
+                w - 64,
+                content_y,
+                line_height,
+                items.len(),
+                menu.cursor,
+                12,
+                &cards,
             );
         }
         PauseView::Tactics => {
@@ -7554,6 +7656,13 @@ fn match_overlay_rects(
         fb.height() as i32,
     ) {
         rects.push(panel);
+    }
+    // Cartel de "PENAL EN JUEGO": también es UI opaca sobre la escena.
+    if engine.penalty_in_play() {
+        let label = "PENAL EN JUEGO";
+        let width = text::text_width(label, 2);
+        let x = (fb.width() as i32 - width) / 2;
+        rects.push((x - 16, 92, width + 32, 30));
     }
     rects
 }
@@ -11834,16 +11943,17 @@ fn draw_summary_general(
             stats.fouls[0].to_string(),
             stats.fouls[1].to_string(),
         ),
+        // Amarillas y rojas en dos líneas: la tarjeta combinada no se leía de
+        // un vistazo y el usuario pidió verlas separadas.
         (
-            "Tarjetas",
-            format!(
-                "{} amarillas · {} rojas",
-                stats.yellow_cards[0], stats.red_cards[0]
-            ),
-            format!(
-                "{} amarillas · {} rojas",
-                stats.yellow_cards[1], stats.red_cards[1]
-            ),
+            "Amarillas",
+            stats.yellow_cards[0].to_string(),
+            stats.yellow_cards[1].to_string(),
+        ),
+        (
+            "Rojas",
+            stats.red_cards[0].to_string(),
+            stats.red_cards[1].to_string(),
         ),
         (
             "Cambios",
@@ -11892,6 +12002,20 @@ fn draw_summary_general(
     }
 }
 
+/// ¿La valoración entra al resumen del partido?
+///
+/// El motor ya descarta a los suplentes que no ingresaron. Además, un jugador
+/// que sumó menos de 10 minutos sólo se muestra si fue determinante (gol,
+/// asistencia, atajadas o una nota alta): un cambio de dos minutos sin aporte
+/// no merece una fila.
+fn summary_rating_relevant(rating: &rb_sim::PlayerRating) -> bool {
+    rating.minutes >= 10.0
+        || rating.goals > 0
+        || rating.assists > 0
+        || rating.saves > 0
+        || rating.rating >= 7.5
+}
+
 /// Pestaña Valoraciones: todos los jugadores que jugaron, uno al lado del otro.
 fn draw_summary_ratings(
     fb: &mut Framebuffer,
@@ -11917,6 +12041,7 @@ fn draw_summary_ratings(
         let mut list: Vec<_> = ratings
             .iter()
             .filter(|rating| rating.team == engine.teams[team].team_id)
+            .filter(|rating| summary_rating_relevant(rating))
             .collect();
         list.sort_by(|a, b| {
             b.rating
@@ -11930,10 +12055,11 @@ fn draw_summary_ratings(
                 break;
             }
             let line = format!(
-                "#{:>2} {} {:>4.1}  {}G {}A",
+                "#{:>2} {} {:>4.1} {:>3.0}' {}G {}A",
                 rating.number,
                 summary_name_column(&rating.name, 16),
                 rating.rating,
+                rating.minutes,
                 rating.goals,
                 rating.assists
             );
@@ -12812,9 +12938,19 @@ fn render_match(
         let marker = rb_render::CursorMarker::new(player.pos, team_color, label)
             .with_facing(player.facing)
             .with_number(player.number)
+            // La placa avisa si el jugador está amonestado: una segunda
+            // amarilla lo expulsa.
+            .with_card(if player.sent_off {
+                2
+            } else {
+                player.yellow_cards.min(2)
+            })
             .with_power(if slot == 0 { hud_power } else { 0.0 });
         rb_render::draw_player_cursor(fb, &camera, &marker);
     }
+    // Amonestados: una tarjeta sobre la cabeza de cada jugador con amarilla,
+    // para que el riesgo de expulsión se lea en la cancha y no sólo en el HUD.
+    draw_booking_marks(fb, &camera, engine);
 
     // Mira de la pelota parada sobre la cancha: flecha en la dirección actual,
     // retícula en el objetivo y destinos numerados (al arquero humano no se le
@@ -12896,6 +13032,38 @@ fn render_match(
     let hint = match_hud_hint(engine, profile, controls);
     let bottom = fb.height() as i32 - 19;
     text::draw_text(fb, 16, bottom, &hint, Color::rgb(230, 240, 235), 1);
+}
+
+/// Tarjeta sobre la cabeza de cada jugador amonestado que está en cancha.
+///
+/// El tamaño sale de la escala proyectada (LOD): se lee en el plano general y
+/// no tapa la figura en un primer plano. Un jugador expulsado no se dibuja
+/// porque ya no está en cancha.
+fn draw_booking_marks(fb: &mut Framebuffer, camera: &Camera, engine: &MatchEngine) {
+    let viewport = (fb.width() as u32, fb.height() as u32);
+    for team in &engine.teams {
+        for player in &team.players {
+            if !player.on_pitch || player.sent_off || player.yellow_cards == 0 {
+                continue;
+            }
+            // A la altura de la cabeza, apenas corrido para no tapar el dorsal.
+            let Some(head) = camera.project_point(
+                rb_render::Vec3::new(player.pos.x, player.pos.y, 2.35),
+                viewport,
+            ) else {
+                continue;
+            };
+            if !head.x.is_finite() || !head.y.is_finite() {
+                continue;
+            }
+            let width = ((head.scale * 0.22).round() as i32).clamp(5, 13);
+            let height = (width * 3 / 2).max(7);
+            let x = head.x.round() as i32 - width / 2;
+            let y = head.y.round() as i32 - height - 2;
+            fb.fill_rounded_rect(x, y, width, height, 1, Color::rgb(250, 210, 56));
+            fb.draw_rect(x, y, width, height, Color::rgb(16, 16, 16));
+        }
+    }
 }
 
 /// Línea corta de ayuda del HUD del partido.
@@ -13690,6 +13858,8 @@ fn draw_formation_pitch(fb: &mut Framebuffer, x: i32, y: i32, w: i32, h: i32) {
 enum LineupFocus {
     Pitch,
     List,
+    /// Edición de la formación (mover puestos, contextos y presets).
+    Formation,
 }
 
 /// Zona interactiva del editor de alineación.
@@ -13703,6 +13873,8 @@ enum LineupTarget {
     ScrollList(isize),
     /// Chip de formación predefinida.
     Preset(usize),
+    /// Pestaña de contexto de la formación (inicio/con pelota/sin pelota).
+    Context(rb_data::FormationContext),
     Auto,
     Captain,
     Save,
@@ -13777,6 +13949,17 @@ fn lineup_slot_xy(
     }
 }
 
+/// Coordenadas normalizadas de formación `(x, y)` desde un punto de la cancha.
+///
+/// La cancha vertical dibuja `x` hacia arriba (arco rival arriba) e `y` hacia
+/// la derecha, así que la conversión invierte la vertical de la pantalla.
+fn pitch_fraction(pitch: (i32, i32, i32, i32), x: i32, y: i32) -> (f32, f32) {
+    let (px, py, pw, ph) = pitch;
+    let nx = ((py + ph - y) as f32 / ph.max(1) as f32).clamp(0.0, 1.0);
+    let ny = ((x - px) as f32 / pw.max(1) as f32).clamp(0.0, 1.0);
+    (nx, ny)
+}
+
 /// Puesto más cercano en la dirección `(dx, dy)` sobre la cancha.
 fn step_pitch_slot(formation: &rb_data::Formation, current: usize, dx: isize, dy: isize) -> usize {
     let count = formation.slots.len().min(11);
@@ -13822,6 +14005,8 @@ fn lineup_current(
     match focus {
         LineupFocus::Pitch => lineup.starters.get(pitch).copied(),
         LineupFocus::List => lineup.bench.get(list).copied(),
+        // En modo formación el puesto elegido sigue siendo un titular.
+        LineupFocus::Formation => lineup.starters.get(pitch).copied(),
     }
 }
 
@@ -13864,7 +14049,11 @@ fn lineup_editor(
     theme: &Theme,
     audio: &mut AudioEngine,
 ) -> io::Result<bool> {
-    let mut formation = rb_ui::formation_of(world, team_id);
+    // Un solo editor del once inicial: formación (tres contextos, presets y
+    // puestos) y alineación (titulares, banco y capitán) en la misma pantalla.
+    let mut formation_editor = rb_ui::FormationEditor::new(rb_ui::formation_of(world, team_id));
+    // Se recalcula del editor al inicio de cada cuadro (contexto activo).
+    let mut formation;
     let mut lineup = lineups.get_or_auto(world, team_id);
     let mut focus = LineupFocus::Pitch;
     let mut pitch_cursor = 0usize;
@@ -13872,14 +14061,22 @@ fn lineup_editor(
     let mut picked: Option<PlayerId> = None;
     let mut hover: Option<LineupTarget> = None;
     let mut pad_buttons = GamepadButtons::NONE;
+    // Arrastre de un puesto con el mouse en el modo formación.
+    let mut dragging_slot = false;
     let kit = kit_color(world, team_id, false);
 
     loop {
-        let hits = render_lineup_editor(
+        formation = formation_editor.formation().clone();
+        // La cancha muestra el contexto activo (inicio/con pelota/sin pelota),
+        // igual que el editor de formación del partido.
+        let context_slots = formation.context_slots(formation_editor.context()).to_vec();
+        formation.slots = context_slots;
+        let LineupEditorLayout { hits, pitch } = render_lineup_editor(
             fb,
             world,
             team_id,
             &formation,
+            formation_editor.context(),
             &lineup,
             focus,
             pitch_cursor,
@@ -13888,6 +14085,7 @@ fn lineup_editor(
             hover,
             kit,
             theme,
+            formation_editor.issues().first().cloned(),
         );
         window.present(fb);
 
@@ -13903,8 +14101,15 @@ fn lineup_editor(
                 }
                 InputEvent::Resize { .. } => {}
                 InputEvent::MouseMove { x, y } => {
-                    hover = lineup_hit_test(&hits, x, y);
+                    if dragging_slot {
+                        // Arrastre libre del puesto elegido dentro de la cancha.
+                        let (nx, ny) = pitch_fraction(pitch, x, y);
+                        formation_editor.place_selected(nx, ny);
+                    } else {
+                        hover = lineup_hit_test(&hits, x, y);
+                    }
                 }
+                InputEvent::MouseUp { .. } => dragging_slot = false,
                 InputEvent::MouseDown {
                     button: rb_render::MouseButton::Left,
                     x,
@@ -13916,9 +14121,14 @@ fn lineup_editor(
                     hover = Some(target);
                     match target {
                         LineupTarget::Pitch(index) => {
-                            focus = LineupFocus::Pitch;
-                            pitch_cursor = index;
-                            if let Some(id) = lineup.starters.get(index).copied() {
+                            if focus == LineupFocus::Formation {
+                                pitch_cursor = index;
+                                formation_editor.select(index);
+                                dragging_slot = true;
+                                audio.play(Sound::UiMove);
+                            } else if let Some(id) = lineup.starters.get(index).copied() {
+                                focus = LineupFocus::Pitch;
+                                pitch_cursor = index;
                                 if lineup_pick_or_swap(
                                     &mut lineup,
                                     world,
@@ -13931,6 +14141,9 @@ fn lineup_editor(
                                 } else {
                                     audio.play(Sound::UiMove);
                                 }
+                            } else {
+                                focus = LineupFocus::Pitch;
+                                pitch_cursor = index;
                             }
                         }
                         LineupTarget::List(index) => {
@@ -13956,14 +14169,18 @@ fn lineup_editor(
                             audio.play(Sound::UiMove);
                         }
                         LineupTarget::Preset(index) => {
-                            if let Some(preset) = rb_data::Formation::preset_names()
-                                .get(index)
-                                .and_then(|name| rb_data::Formation::preset(name))
-                            {
-                                formation = preset;
+                            if let Some(name) = rb_data::Formation::preset_names().get(index) {
+                                formation_editor.apply_preset(name);
+                                formation = formation_editor.formation().clone();
                                 lineup.reassign_to_formation(world, &formation);
+                                focus = LineupFocus::Formation;
                                 audio.play(Sound::UiSelect);
                             }
+                        }
+                        LineupTarget::Context(context) => {
+                            formation_editor.set_context(context);
+                            focus = LineupFocus::Formation;
+                            audio.play(Sound::UiMove);
                         }
                         LineupTarget::Auto => {
                             lineup = rb_ui::Lineup::auto(world, team_id, &formation);
@@ -13987,8 +14204,13 @@ fn lineup_editor(
                     Key::Tab => {
                         focus = match focus {
                             LineupFocus::Pitch => LineupFocus::List,
-                            LineupFocus::List => LineupFocus::Pitch,
+                            LineupFocus::List => LineupFocus::Formation,
+                            LineupFocus::Formation => LineupFocus::Pitch,
                         };
+                        if focus == LineupFocus::Formation {
+                            formation_editor
+                                .select(pitch_cursor.min(formation.slots.len().saturating_sub(1)));
+                        }
                         audio.play(Sound::UiMove);
                     }
                     Key::Up | Key::W => match focus {
@@ -13998,6 +14220,10 @@ fn lineup_editor(
                         }
                         LineupFocus::List => {
                             list_cursor = scroll_index(list_cursor, list_len, -1);
+                            audio.play(Sound::UiMove);
+                        }
+                        LineupFocus::Formation => {
+                            formation_editor.move_selected(0.0, 0.02);
                             audio.play(Sound::UiMove);
                         }
                     },
@@ -14010,33 +14236,61 @@ fn lineup_editor(
                             list_cursor = scroll_index(list_cursor, list_len, 1);
                             audio.play(Sound::UiMove);
                         }
+                        LineupFocus::Formation => {
+                            formation_editor.move_selected(0.0, -0.02);
+                            audio.play(Sound::UiMove);
+                        }
                     },
                     Key::Left | Key::A => {
-                        if focus == LineupFocus::Pitch {
-                            pitch_cursor = step_pitch_slot(&formation, pitch_cursor, -1, 0);
-                            audio.play(Sound::UiMove);
+                        match focus {
+                            LineupFocus::Pitch => {
+                                pitch_cursor = step_pitch_slot(&formation, pitch_cursor, -1, 0);
+                                audio.play(Sound::UiMove);
+                            }
+                            LineupFocus::Formation => {
+                                formation_editor.move_selected(-0.02, 0.0);
+                                audio.play(Sound::UiMove);
+                            }
+                            LineupFocus::List => {}
                         }
                     }
                     Key::Right | Key::D => {
-                        if focus == LineupFocus::Pitch {
-                            pitch_cursor = step_pitch_slot(&formation, pitch_cursor, 1, 0);
-                            audio.play(Sound::UiMove);
+                        match focus {
+                            LineupFocus::Pitch => {
+                                pitch_cursor = step_pitch_slot(&formation, pitch_cursor, 1, 0);
+                                audio.play(Sound::UiMove);
+                            }
+                            LineupFocus::Formation => {
+                                formation_editor.move_selected(0.02, 0.0);
+                                audio.play(Sound::UiMove);
+                            }
+                            LineupFocus::List => {}
                         }
                     }
                     Key::Space | Key::X => {
-                        if let Some(id) = lineup_current(&lineup, focus, pitch_cursor, list_cursor)
-                        {
-                            if lineup_pick_or_swap(
-                                &mut lineup,
-                                world,
-                                team_id,
-                                &formation,
-                                &mut picked,
-                                id,
-                            ) {
-                                audio.play(Sound::UiSelect);
-                            } else {
+                        match focus {
+                            LineupFocus::Formation => {
+                                // En formación, el botón rota el puesto del slot.
+                                formation_editor.cycle_position(1);
                                 audio.play(Sound::UiMove);
+                            }
+                            _ => {
+                                if let Some(id) =
+                                    lineup_current(&lineup, focus, pitch_cursor, list_cursor)
+                                {
+                                    if lineup_pick_or_swap(
+                                        &mut lineup,
+                                        world,
+                                        team_id,
+                                        &formation,
+                                        &mut picked,
+                                        id,
+                                    ) {
+                                        audio.play(Sound::UiSelect);
+                                    } else {
+                                        audio.play(Sound::UiMove);
+                                    }
+                                }
                             }
                         }
                     }
@@ -14049,9 +14303,25 @@ fn lineup_editor(
                         }
                     }
                     Key::Z => {
-                        lineup = rb_ui::Lineup::auto(world, team_id, &formation);
-                        picked = None;
-                        audio.play(Sound::UiSelect);
+                        if focus == LineupFocus::Formation {
+                            formation_editor.select(pitch_cursor.saturating_sub(1));
+                            pitch_cursor = pitch_cursor.saturating_sub(1);
+                            audio.play(Sound::UiMove);
+                        } else {
+                            lineup = rb_ui::Lineup::auto(world, team_id, &formation);
+                            picked = None;
+                            audio.play(Sound::UiSelect);
+                        }
+                    }
+                    // En formación: Q/E cambian de contexto y P rota el puesto.
+                    Key::Q | Key::E if focus == LineupFocus::Formation => {
+                        formation_editor
+                            .cycle_context(if key == Key::Q { -1 } else { 1 });
+                        audio.play(Sound::UiMove);
+                    }
+                    Key::P if focus == LineupFocus::Formation => {
+                        formation_editor.cycle_position(1);
+                        audio.play(Sound::UiMove);
                     }
                     Key::Enter => save = true,
                     Key::Escape | Key::Backspace | Key::B => cancel = true,
@@ -14064,11 +14334,9 @@ fn lineup_editor(
                             Key::Num5 => 4,
                             _ => 5,
                         };
-                        if let Some(preset) = rb_data::Formation::preset_names()
-                            .get(index)
-                            .and_then(|name| rb_data::Formation::preset(name))
-                        {
-                            formation = preset;
+                        if let Some(name) = rb_data::Formation::preset_names().get(index) {
+                            formation_editor.apply_preset(name);
+                            formation = formation_editor.formation().clone();
                             lineup.reassign_to_formation(world, &formation);
                             audio.play(Sound::UiSelect);
                         }
@@ -14090,6 +14358,9 @@ fn lineup_editor(
                         pitch_cursor = step_pitch_slot(&formation, pitch_cursor, 0, 1)
                     }
                     LineupFocus::List => list_cursor = scroll_index(list_cursor, list_len, -1),
+                    LineupFocus::Formation => {
+                        formation_editor.move_selected(0.0, 0.02);
+                    }
                 }
             }
             if edge(buttons.dpad_down, pad_buttons.dpad_down) {
@@ -14098,37 +14369,61 @@ fn lineup_editor(
                         pitch_cursor = step_pitch_slot(&formation, pitch_cursor, 0, -1)
                     }
                     LineupFocus::List => list_cursor = scroll_index(list_cursor, list_len, 1),
+                    LineupFocus::Formation => {
+                        formation_editor.move_selected(0.0, -0.02);
+                    }
                 }
             }
-            if edge(buttons.dpad_left, pad_buttons.dpad_left) && focus == LineupFocus::Pitch {
-                pitch_cursor = step_pitch_slot(&formation, pitch_cursor, -1, 0);
+            if edge(buttons.dpad_left, pad_buttons.dpad_left) {
+                match focus {
+                    LineupFocus::Pitch => {
+                        pitch_cursor = step_pitch_slot(&formation, pitch_cursor, -1, 0)
+                    }
+                    LineupFocus::Formation => {
+                        formation_editor.move_selected(-0.02, 0.0);
+                    }
+                    LineupFocus::List => {}
+                }
             }
-            if edge(buttons.dpad_right, pad_buttons.dpad_right) && focus == LineupFocus::Pitch {
-                pitch_cursor = step_pitch_slot(&formation, pitch_cursor, 1, 0);
+            if edge(buttons.dpad_right, pad_buttons.dpad_right) {
+                match focus {
+                    LineupFocus::Pitch => {
+                        pitch_cursor = step_pitch_slot(&formation, pitch_cursor, 1, 0)
+                    }
+                    LineupFocus::Formation => {
+                        formation_editor.move_selected(0.02, 0.0);
+                    }
+                    LineupFocus::List => {}
+                }
             }
             if edge(buttons.left_shoulder, pad_buttons.left_shoulder)
                 || edge(buttons.right_shoulder, pad_buttons.right_shoulder)
             {
                 focus = match focus {
                     LineupFocus::Pitch => LineupFocus::List,
-                    LineupFocus::List => LineupFocus::Pitch,
+                    LineupFocus::List => LineupFocus::Formation,
+                    LineupFocus::Formation => LineupFocus::Pitch,
                 };
             }
             if edge(buttons.a, pad_buttons.a) {
-                if let Some(id) = lineup_current(&lineup, focus, pitch_cursor, list_cursor) {
-                    let _ = lineup_pick_or_swap(
-                        &mut lineup,
-                        world,
-                        team_id,
-                        &formation,
-                        &mut picked,
-                        id,
-                    );
+                if focus == LineupFocus::Formation {
+                    formation_editor.cycle_position(1);
+                } else if let Some(id) =
+                    lineup_current(&lineup, focus, pitch_cursor, list_cursor)
+                {
+                    let _ =
+                        lineup_pick_or_swap(&mut lineup, world, team_id, &formation, &mut picked, id);
                 }
             }
             if edge(buttons.x, pad_buttons.x) {
-                lineup = rb_ui::Lineup::auto(world, team_id, &formation);
-                picked = None;
+                if focus == LineupFocus::Formation {
+                    let next = (pitch_cursor + 1).min(formation.slots.len().saturating_sub(1));
+                    pitch_cursor = next;
+                    formation_editor.select(next);
+                } else {
+                    lineup = rb_ui::Lineup::auto(world, team_id, &formation);
+                    picked = None;
+                }
             }
             if edge(buttons.y, pad_buttons.y) {
                 if let Some(id) = lineup_current(&lineup, focus, pitch_cursor, list_cursor) {
@@ -14145,14 +14440,19 @@ fn lineup_editor(
             list_len = lineup.bench.len();
         }
 
-        if save {
+        if save && formation_editor.can_save() {
+            // La formación editada (tres contextos) se guarda en el equipo y
+            // la alineación se repara contra la formación final.
+            formation_editor.save_to(world, team_id);
+            formation = formation_editor.formation().clone();
             lineup.fix(world, team_id, &formation);
             lineups.set(team_id, lineup);
-            if let Some(team) = world.team_mut(team_id) {
-                team.tactics.formation = formation;
-            }
             audio.play(Sound::UiSelect);
             return Ok(true);
+        }
+        if save {
+            // Formación inválida: el motivo queda en pantalla y no se sale.
+            audio.play(Sound::UiMove);
         }
         if cancel {
             return Ok(false);
@@ -14170,13 +14470,23 @@ fn scroll_index(cursor: usize, len: usize, delta: isize) -> usize {
     (cursor as isize + delta).clamp(0, len as isize - 1) as usize
 }
 
-/// Dibuja el editor de alineación y devuelve las zonas interactivas.
+/// Zonas interactivas y cancha del editor del once inicial.
+#[derive(Debug, Clone, Default)]
+struct LineupEditorLayout {
+    hits: Vec<LineupHitBox>,
+    /// Rectángulo de la cancha `(x, y, ancho, alto)`: el arrastre de puestos
+    /// convierte el mouse a coordenadas normalizadas con esto.
+    pitch: (i32, i32, i32, i32),
+}
+
+/// Dibuja el editor del once inicial y devuelve las zonas interactivas.
 #[allow(clippy::too_many_arguments)]
 fn render_lineup_editor(
     fb: &mut Framebuffer,
     world: &World,
     team_id: TeamId,
     formation: &rb_data::Formation,
+    context: rb_data::FormationContext,
     lineup: &rb_ui::Lineup,
     focus: LineupFocus,
     pitch_cursor: usize,
@@ -14185,7 +14495,8 @@ fn render_lineup_editor(
     hover: Option<LineupTarget>,
     kit: Color,
     theme: &Theme,
-) -> Vec<LineupHitBox> {
+    issue: Option<String>,
+) -> LineupEditorLayout {
     let mut hits: Vec<LineupHitBox> = Vec::new();
     draw_menu_background(fb, theme);
     let width = fb.width() as i32;
@@ -14195,8 +14506,8 @@ fn render_lineup_editor(
     let header_y = draw_pes_header(
         fb,
         theme,
-        "Alineación",
-        &format!("{team_name} · Estrategia"),
+        "Once inicial",
+        &format!("{team_name} · formación y alineación"),
         &formation.name,
     );
 
@@ -14222,7 +14533,9 @@ fn render_lineup_editor(
         let py = py.clamp(pitch_y + 30, pitch_y + pitch_h - 36);
         let id = lineup.starters.get(index).copied();
         let player = id.and_then(|id| world.player(id));
-        let selected = focus == LineupFocus::Pitch && pitch_cursor == index;
+        // El puesto elegido se resalta tanto en modo alineación como formación.
+        let selected = matches!(focus, LineupFocus::Pitch | LineupFocus::Formation)
+            && pitch_cursor == index;
         let hovered = hover == Some(LineupTarget::Pitch(index));
         let is_picked = picked.is_some() && picked == id;
         let is_captain = lineup.captain.is_some() && lineup.captain == id;
@@ -14363,7 +14676,39 @@ fn render_lineup_editor(
         );
     }
 
-    let list_top = panel_y + 96;
+    // Pestañas de contexto de la formación: el mismo once dibujado para el
+    // inicio, con pelota y sin pelota (los tres contextos de PES).
+    let tab_y = panel_y + 92;
+    let tab_gap = 8;
+    let tab_w = (panel_w - 32 - tab_gap * 2) / 3;
+    for (index, ctx) in rb_data::FormationContext::ALL.iter().enumerate() {
+        let tx = panel_x + 16 + index as i32 * (tab_w + tab_gap);
+        let active = *ctx == context;
+        let hovered = hover == Some(LineupTarget::Context(*ctx));
+        let fill = if active {
+            GOLD
+        } else if hovered {
+            theme.accent.shade(0.40)
+        } else {
+            theme.panel_border
+        };
+        fb.fill_rounded_rect(tx, tab_y, tab_w, 24, 5, fill);
+        let label = ctx.label();
+        text::draw_text(
+            fb,
+            tx + (tab_w - text::text_width(label, 1)) / 2,
+            tab_y + 8,
+            label,
+            if active { Color::BLACK } else { theme.text },
+            1,
+        );
+        hits.push(LineupHitBox {
+            target: LineupTarget::Context(*ctx),
+            rect: (tx, tab_y, tab_w, 24),
+        });
+    }
+
+    let list_top = panel_y + 130;
     let list_bottom = panel_y + panel_h - 116;
     let row_h = 30;
     let visible = (((list_bottom - list_top) / row_h).max(1)) as usize;
@@ -14419,16 +14764,18 @@ fn render_lineup_editor(
             theme.text,
             1,
         );
+        // Posiciones múltiples: la natural y las secundarias (`CMF/AMF`).
+        let positions = rb_ui::positions_label(player);
         text::draw_text(
             fb,
             list_x + 42,
             row_y + 11,
-            player.position.short(),
+            &text::truncate(&positions, 12, 1),
             theme.accent,
             1,
         );
-        let name = text::truncate(&player.name, list_w - 150, 1);
-        text::draw_text(fb, list_x + 78, row_y + 11, &name, theme.text, 1);
+        let name = text::truncate(&player.name, list_w - 175, 1);
+        text::draw_text(fb, list_x + 122, row_y + 11, &name, theme.text, 1);
         let ov = format!("{}", player.overall());
         text::draw_text(
             fb,
@@ -14562,11 +14909,76 @@ fn render_lineup_editor(
         None => "SPACE/clic: elegir e intercambiar · C: capitán · Z: auto".to_string(),
     };
     text::draw_text(fb, 40, actions_y + 42, &picked_text, theme.dim, 1);
+    // Ficha del jugador bajo el cursor: posiciones, físico, estado y encaje en
+    // su puesto actual. Es el detalle que faltaba para decidir cambios.
+    if let Some(player) = lineup_current(lineup, focus, pitch_cursor, list_cursor)
+        .and_then(|id| world.player(id))
+    {
+        let slot = formation
+            .slots
+            .get(match focus {
+                LineupFocus::Pitch => pitch_cursor,
+                LineupFocus::List => lineup
+                    .starters
+                    .iter()
+                    .position(|id| Some(*id) == Some(player.id))
+                    .unwrap_or(pitch_cursor),
+                LineupFocus::Formation => pitch_cursor,
+            })
+            .cloned();
+        let fit = slot
+            .as_ref()
+            .map(|slot| format!(" · en {} OVR {}", slot.position.short(), rb_ui::position_fit(player, slot.position)))
+            .unwrap_or_default();
+        let detail = format!(
+            "#{} {} · {} años · {} · pie {} · {}cm/{}kg · {} · OVR {} · condición {}% · forma {:+}{}",
+            player.number,
+            player.shirt_name,
+            player.age,
+            player.nationality,
+            rb_ui::foot_options()[rb_ui::foot_index(player.foot)],
+            player.height_cm,
+            player.weight_kg,
+            rb_ui::positions_label(player),
+            player.overall(),
+            player.condition,
+            player.form,
+            fit
+        );
+        text::draw_text(
+            fb,
+            40,
+            actions_y + 60,
+            &text::truncate(&detail, width - 80, 1),
+            theme.text,
+            1,
+        );
+    }
 
-    draw_hint_bar(
-        fb,
-        theme,
-        &[
+    // Problema de la formación en curso (puestos superpuestos, etc.).
+    if let Some(issue) = &issue {
+        text::draw_text(
+            fb,
+            40,
+            actions_y + 76,
+            &text::truncate(issue, width - 80, 1),
+            theme.error,
+            1,
+        );
+    }
+
+    let hints: &[(&str, &str)] = match focus {
+        LineupFocus::Formation => &[
+            ("WASD", "MOVER PUESTO"),
+            ("Z/X", "ELEGIR"),
+            ("Q/E", "CONTEXTO"),
+            ("1-6", "PRESET"),
+            ("P", "POSICIÓN"),
+            ("TAB", "SECCIÓN"),
+            ("ENTER", "GUARDAR"),
+            ("ESC", "CANCELAR"),
+        ],
+        LineupFocus::Pitch | LineupFocus::List => &[
             ("WASD", "MOVER"),
             ("SPACE", "CAMBIAR"),
             ("C", "CAPITÁN"),
@@ -14575,8 +14987,12 @@ fn render_lineup_editor(
             ("ENTER", "GUARDAR"),
             ("ESC", "CANCELAR"),
         ],
-    );
-    hits
+    };
+    draw_hint_bar(fb, theme, hints);
+    LineupEditorLayout {
+        hits,
+        pitch: (pitch_x, pitch_y, pitch_w, pitch_h),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -15930,6 +16346,42 @@ fn menu_window_start(items: usize, cursor: usize, max_visible: usize) -> usize {
         0
     } else {
         cursor.saturating_sub(visible / 2).min(items - visible)
+    }
+}
+
+/// Marca con una tarjeta amarilla las filas amonestadas de un menú ya dibujado.
+///
+/// Usa el mismo scroll que [`draw_menu`] y pinta la tarjeta en el margen
+/// izquierdo (antes del texto), así no tapa el nombre ni la energía del jugador.
+#[allow(clippy::too_many_arguments)]
+fn draw_menu_card_marks(
+    fb: &mut Framebuffer,
+    x: i32,
+    width: i32,
+    y: i32,
+    line_height: i32,
+    total: usize,
+    cursor: usize,
+    max_visible: usize,
+    cards: &[bool],
+) {
+    if total == 0 || cards.is_empty() {
+        return;
+    }
+    let visible = max_visible.clamp(1, total);
+    let start = menu_window_start(total, cursor, visible);
+    let card_h = (line_height - 12).clamp(6, 12);
+    for row in 0..visible {
+        let index = start + row;
+        if !cards.get(index).copied().unwrap_or(false) {
+            continue;
+        }
+        let row_y = y + row as i32 * line_height;
+        // Al costado derecho de la fila: el izquierdo lo ocupa la barra de
+        // selección del menú.
+        let card_x = x + width - 6;
+        fb.fill_rounded_rect(card_x, row_y + 2, 5, card_h, 1, Color::rgb(250, 210, 56));
+        fb.draw_rect(card_x, row_y + 2, 5, card_h, Color::rgb(20, 20, 20));
     }
 }
 
@@ -19684,11 +20136,12 @@ mod tests {
         let mut fb = Framebuffer::new(1280, 720);
         let theme = menu_theme();
         let kit = kit_color(&world, team, false);
-        let hits = render_lineup_editor(
+        let layout = render_lineup_editor(
             &mut fb,
             &world,
             team,
             &formation,
+            rb_data::FormationContext::Kickoff,
             &lineup,
             LineupFocus::Pitch,
             0,
@@ -19697,7 +20150,9 @@ mod tests {
             None,
             kit,
             &theme,
+            None,
         );
+        let hits = &layout.hits;
         assert!(hits
             .iter()
             .any(|hit| matches!(hit.target, LineupTarget::Pitch(_))));
@@ -19706,15 +20161,25 @@ mod tests {
             .any(|hit| matches!(hit.target, LineupTarget::List(_))));
         assert!(hits.iter().any(|hit| hit.target == LineupTarget::Auto));
         assert!(hits.iter().any(|hit| hit.target == LineupTarget::Save));
+        // Las tres pestañas de contexto de la formación están en pantalla.
+        assert_eq!(
+            hits.iter()
+                .filter(|hit| matches!(hit.target, LineupTarget::Context(_)))
+                .count(),
+            rb_data::FormationContext::ALL.len()
+        );
         let pitch = hits
             .iter()
             .find(|hit| hit.target == LineupTarget::Pitch(0))
             .unwrap();
         let (x, y, w, h) = pitch.rect;
         assert_eq!(
-            lineup_hit_test(&hits, x + w / 2, y + h / 2),
+            lineup_hit_test(hits, x + w / 2, y + h / 2),
             Some(LineupTarget::Pitch(0))
         );
+        // La cancha informada sirve para convertir el mouse a coordenadas.
+        let (px, py, pw, ph) = layout.pitch;
+        assert!(px >= 0 && py >= 0 && pw > 0 && ph > 0);
     }
 
     #[test]
@@ -20475,23 +20940,16 @@ mod tests {
         };
         let home_card = rect_of("Local:");
         let away_card = rect_of("Visitante:");
-        let home_formation = rect_of("Formación local");
-        let home_lineup = rect_of("Alineación local");
-        let away_formation = rect_of("Formación visitante");
-        let away_lineup = rect_of("Alineación visitante");
+        let home_eleven = rect_of("Once inicial local");
+        let away_eleven = rect_of("Once inicial visitante");
         let mode = rect_of("Modo de partido");
         let controls = rect_of("Controles");
 
         // Local a la izquierda, visitante a la derecha.
         assert!(home_card.0 < away_card.0);
-        // Formación y alineación de cada equipo van debajo de SU tarjeta y
+        // El editor del once inicial de cada equipo va debajo de SU tarjeta y
         // dentro de su columna.
-        for (button, card) in [
-            (home_formation, home_card),
-            (home_lineup, home_card),
-            (away_formation, away_card),
-            (away_lineup, away_card),
-        ] {
+        for (button, card) in [(home_eleven, home_card), (away_eleven, away_card)] {
             assert!(
                 button.1 >= card.1 + card.3,
                 "el botón {button:?} no está debajo de la tarjeta {card:?}"
@@ -20502,7 +20960,7 @@ mod tests {
             );
         }
         // El bloque general queda separado, debajo de los botones de equipos.
-        assert!(mode.1 > home_formation.1 + home_formation.3);
+        assert!(mode.1 > home_eleven.1 + home_eleven.3);
         assert_eq!(mode.1, controls.1);
         for hit in &hits {
             let (x, y, w, h) = hit.rect;
@@ -20667,5 +21125,88 @@ mod tests {
         assert_eq!(manual.home, Color::rgb(1, 2, 3));
         crate::kit_setup::set_active_preferences(KitPreferences::default());
         assert_eq!(MatchKitColors::for_match(&world, home, away), auto);
+    }
+
+    #[test]
+    fn booked_menu_rows_show_a_card_mark() {
+        let yellow = Color::rgb(250, 210, 56);
+        let mut fb = Framebuffer::new(640, 360);
+        draw_menu_card_marks(&mut fb, 100, 200, 100, 30, 3, 0, 12, &[false, true, false]);
+        assert!(fb.pixels().iter().any(|pixel| *pixel == yellow.0));
+        // Sin amonestados no se dibuja nada.
+        let mut empty = Framebuffer::new(640, 360);
+        draw_menu_card_marks(&mut empty, 100, 200, 100, 30, 3, 0, 12, &[false; 3]);
+        assert!(empty.pixels().iter().all(|pixel| *pixel == 0));
+        // Lista vacía: tampoco dibuja.
+        draw_menu_card_marks(&mut empty, 100, 200, 100, 30, 0, 0, 12, &[]);
+    }
+
+    #[test]
+    fn booking_marks_follow_the_booked_players() {
+        let yellow = Color::rgb(250, 210, 56);
+        let mut engine = engine_for_pause();
+        let camera = Camera::broadcast(engine.teams[0].players[0].pos);
+        let mut fb = Framebuffer::new(640, 360);
+        draw_booking_marks(&mut fb, &camera, &engine);
+        assert!(!fb.pixels().iter().any(|pixel| *pixel == yellow.0));
+        let anchor = engine.teams[0].players[0].pos;
+        if let Some(player) = engine.teams[0]
+            .players
+            .iter_mut()
+            .find(|player| player.on_pitch && !player.sent_off)
+        {
+            player.yellow_cards = 1;
+            player.pos = anchor;
+        }
+        draw_booking_marks(&mut fb, &camera, &engine);
+        assert!(fb.pixels().iter().any(|pixel| *pixel == yellow.0));
+    }
+
+    #[test]
+    fn summary_ratings_hide_short_cameos_unless_decisive() {
+        let rating = |minutes: f32, goals: u8, assists: u8, saves: u16, rating: f32| {
+            rb_sim::PlayerRating {
+                team: TeamId(0),
+                player: PlayerId(0),
+                name: "X".into(),
+                number: 7,
+                position: rb_data::Position::Cf,
+                goals,
+                assists,
+                saves,
+                tackles: 0,
+                passes: 0,
+                minutes,
+                rating,
+            }
+        };
+        // Titular o cambio con minutos: entra.
+        assert!(summary_rating_relevant(&rating(90.0, 0, 0, 0, 6.0)));
+        assert!(summary_rating_relevant(&rating(10.0, 0, 0, 0, 6.0)));
+        // Cambio de pocos minutos sin aporte: no entra.
+        assert!(!summary_rating_relevant(&rating(4.0, 0, 0, 0, 6.0)));
+        // Salvo que haya sido determinante.
+        assert!(summary_rating_relevant(&rating(4.0, 1, 0, 0, 6.0)));
+        assert!(summary_rating_relevant(&rating(4.0, 0, 1, 0, 6.0)));
+        assert!(summary_rating_relevant(&rating(4.0, 0, 0, 3, 6.0)));
+        assert!(summary_rating_relevant(&rating(4.0, 0, 0, 0, 8.0)));
+    }
+
+    #[test]
+    fn pitch_fraction_maps_the_vertical_pitch() {
+        let pitch = (40, 100, 640, 400);
+        assert_eq!(pitch_fraction(pitch, 360, 300), (0.5, 0.5));
+        // Arriba en pantalla = ataque (x 1); abajo = arco propio (x 0).
+        let (top, _) = pitch_fraction(pitch, 360, 100);
+        let (bottom, _) = pitch_fraction(pitch, 360, 500);
+        assert!((top - 1.0).abs() < 1e-6, "{top}");
+        assert!(bottom.abs() < 1e-6, "{bottom}");
+        // Bordes laterales.
+        let (_, left) = pitch_fraction(pitch, 40, 300);
+        let (_, right) = pitch_fraction(pitch, 680, 300);
+        assert!(left.abs() < 1e-6);
+        assert!((right - 1.0).abs() < 1e-6);
+        // Fuera de la cancha se acota al rango.
+        assert_eq!(pitch_fraction(pitch, -500, 900), (0.0, 0.0));
     }
 }

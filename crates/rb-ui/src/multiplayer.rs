@@ -243,6 +243,9 @@ impl MatchMode {
 pub struct MultiplayerSetup {
     mode: MatchMode,
     devices: [Option<SlotDevice>; MAX_HUMAN_SLOTS],
+    /// Mandos conectados en esta sesión. Un pad ausente no se ofrece: la
+    /// ventana actualiza esto con lo que detecta al entrar a los controles.
+    gamepads: [bool; MAX_GAMEPADS],
 }
 
 impl Default for MultiplayerSetup {
@@ -258,7 +261,13 @@ impl MultiplayerSetup {
         for seat in mode.seats() {
             devices[seat.slot] = Some(SlotDevice::ALL[seat.slot.min(SlotDevice::ALL.len() - 1)]);
         }
-        Self { mode, devices }
+        Self {
+            mode,
+            devices,
+            // Sin información de hardware se ofrecen todos: la app avisa los
+            // que realmente detecta.
+            gamepads: [true; MAX_GAMEPADS],
+        }
     }
 
     pub fn mode(&self) -> MatchMode {
@@ -268,6 +277,9 @@ impl MultiplayerSetup {
     /// Cambia el modo conservando los dispositivos ya asignados (las ranuras
     /// nuevas reciben el primer dispositivo libre).
     pub fn set_mode(&mut self, mode: MatchMode) {
+        // Un modo que pide más humanos que dispositivos disponibles no se
+        // puede jugar: se baja al más grande que entre.
+        let mode = self.largest_mode_fitting(mode);
         if self.mode == mode {
             return;
         }
@@ -285,6 +297,87 @@ impl MultiplayerSetup {
 
     pub fn device(&self, slot: usize) -> Option<SlotDevice> {
         self.devices.get(slot).copied().flatten()
+    }
+
+    /// Marca qué mandos están conectados. Si un mando dejó de estar
+    /// disponible y había ranuras asignadas, se pasan a teclado y el modo baja
+    /// al mayor que se pueda jugar con los dispositivos presentes.
+    pub fn set_gamepads_available(&mut self, available: [bool; MAX_GAMEPADS]) {
+        if self.gamepads == available {
+            return;
+        }
+        self.gamepads = available;
+        // Un modo de 2v2 no se puede jugar sin dos mandos: se baja al modo
+        // más grande que entre en los dispositivos conectados.
+        self.mode = self.largest_mode_fitting(self.mode);
+        // Ranuras del modo sin mando ausente ni dispositivo repetido.
+        let mut used: Vec<SlotDevice> = Vec::new();
+        for seat in self.mode.seats() {
+            let current = self.devices[seat.slot]
+                .filter(|device| self.device_available(*device))
+                .filter(|device| !used.contains(device));
+            let assigned = current.or_else(|| {
+                self.available_devices()
+                    .into_iter()
+                    .find(|device| !used.contains(device))
+            });
+            if let Some(device) = assigned {
+                used.push(device);
+                self.devices[seat.slot] = Some(device);
+            }
+        }
+    }
+
+    /// ¿El mando `index` está conectado?
+    pub fn gamepad_available(&self, index: usize) -> bool {
+        self.gamepads.get(index).copied().unwrap_or(false)
+    }
+
+    /// ¿Hay algún mando conectado?
+    pub fn any_gamepad(&self) -> bool {
+        self.gamepads.iter().any(|available| *available)
+    }
+
+    /// Dispositivos que se pueden ofrecer ahora mismo.
+    pub fn available_devices(&self) -> Vec<SlotDevice> {
+        SlotDevice::ALL
+            .iter()
+            .copied()
+            .filter(|device| self.device_available(*device))
+            .collect()
+    }
+
+    fn device_available(&self, device: SlotDevice) -> bool {
+        match device {
+            SlotDevice::Gamepad(index) => self.gamepad_available(index),
+            SlotDevice::Keyboard(_) => true,
+        }
+    }
+
+    /// El modo pedido o, si no entran sus humanos, el más grande que entre en
+    /// los dispositivos disponibles (sin pads como mucho hay dos teclados).
+    fn largest_mode_fitting(&self, mode: MatchMode) -> MatchMode {
+        let capacity = self.available_devices().len();
+        if mode.human_count() <= capacity {
+            return mode;
+        }
+        // Se prefiere el modo con más humanos que entre y, a igual cantidad,
+        // el que use más equipos (1v1 antes que co-op).
+        MatchMode::ALL
+            .iter()
+            .copied()
+            .filter(|candidate| candidate.human_count() <= capacity)
+            .max_by_key(|candidate| {
+                let mut teams: Vec<usize> = candidate
+                    .seats()
+                    .iter()
+                    .map(|seat| seat.team)
+                    .collect();
+                teams.sort_unstable();
+                teams.dedup();
+                (candidate.human_count(), teams.len())
+            })
+            .unwrap_or(MatchMode::OneVsCpu)
     }
 
     /// Asigna un dispositivo a una ranura. Si otro slot lo tenía, se
@@ -311,7 +404,7 @@ impl MultiplayerSetup {
         for _ in 0..SlotDevice::ALL.len() {
             let taken = (0..MAX_HUMAN_SLOTS)
                 .any(|s| s != slot && self.devices[s] == Some(candidate));
-            if !taken {
+            if !taken && self.device_available(candidate) {
                 self.devices[slot] = Some(candidate);
                 return Some(candidate);
             }
@@ -325,7 +418,9 @@ impl MultiplayerSetup {
         SlotDevice::ALL
             .iter()
             .copied()
-            .find(|device| !self.devices.contains(&Some(*device)))
+            .find(|device| {
+                self.device_available(*device) && !self.devices.contains(&Some(*device))
+            })
     }
 
     /// Ranuras activas del modo con su equipo y dispositivo, en orden.
@@ -336,7 +431,13 @@ impl MultiplayerSetup {
             .copied()
             .map(|seat| {
                 let device = self.devices[seat.slot]
-                    .or_else(|| SlotDevice::ALL.get(seat.slot).copied())
+                    .filter(|device| self.device_available(*device))
+                    .or_else(|| {
+                        self.available_devices()
+                            .into_iter()
+                            .find(|device| !self.devices.contains(&Some(*device)))
+                    })
+                    .or_else(|| self.available_devices().into_iter().next())
                     .unwrap_or_default();
                 (seat, device)
             })
@@ -586,5 +687,70 @@ mod tests {
     fn seat_team_labels_match_sides() {
         assert_eq!(Seat::new(0, 0).team_label(), "LOCAL");
         assert_eq!(Seat::new(2, 1).team_label(), "VISITANTE");
+    }
+
+    #[test]
+    fn without_gamepads_only_keyboards_are_offered() {
+        let mut setup = MultiplayerSetup::new(MatchMode::TwoVsTwo);
+        setup.set_gamepads_available([false, false]);
+        assert!(!setup.any_gamepad());
+        assert_eq!(
+            setup.available_devices(),
+            vec![
+                SlotDevice::Keyboard(KeyboardBlock::Main),
+                SlotDevice::Keyboard(KeyboardBlock::Numpad),
+            ]
+        );
+        // Rotar nunca ofrece un mando ausente y las ranuras quedan con teclado.
+        for _ in 0..8 {
+            if let Some(device) = setup.cycle_device(0) {
+                assert!(!matches!(device, SlotDevice::Gamepad(_)));
+            }
+        }
+        for (_, device) in setup.active_slots() {
+            assert!(device.is_keyboard(), "{device:?} no debería ofrecerse");
+        }
+        // Asignados a mano tampoco sobreviven a la detección.
+        setup.set_device(0, SlotDevice::Gamepad(0));
+        setup.set_gamepads_available([true, false]);
+        setup.set_gamepads_available([false, false]);
+        assert!(setup.device(0).map(|d| d.is_keyboard()).unwrap_or(false));
+    }
+
+    #[test]
+    fn detected_gamepads_are_offered_again() {
+        let mut setup = MultiplayerSetup::new(MatchMode::TwoPlayers);
+        setup.set_gamepads_available([false, false]);
+        let before = setup.available_devices().len();
+        setup.set_gamepads_available([true, true]);
+        assert_eq!(setup.available_devices().len(), before + 2);
+        assert!(setup.any_gamepad());
+        assert!(setup.gamepad_available(1));
+        assert!(!setup.gamepad_available(2));
+        // Con pad disponible la rotación puede asignarlo.
+        let mut seen_pad = false;
+        for _ in 0..6 {
+            if let Some(SlotDevice::Gamepad(_)) = setup.cycle_device(1) {
+                seen_pad = true;
+            }
+        }
+        assert!(seen_pad);
+    }
+
+    #[test]
+    fn modes_that_need_missing_gamepads_are_not_offered() {
+        let mut setup = MultiplayerSetup::new(MatchMode::OneVsCpu);
+        setup.set_gamepads_available([false, false]);
+        // 2v2 pide cuatro dispositivos y sin pads sólo hay dos teclados.
+        setup.set_mode(MatchMode::TwoVsTwo);
+        assert!(setup.mode().human_count() <= 2, "{:?}", setup.mode());
+        assert_eq!(setup.mode(), MatchMode::TwoPlayers);
+        for (_, device) in setup.active_slots() {
+            assert!(device.is_keyboard(), "{device:?}");
+        }
+        // Con dos pads el 2v2 vuelve a estar disponible.
+        setup.set_gamepads_available([true, true]);
+        setup.set_mode(MatchMode::TwoVsTwo);
+        assert_eq!(setup.mode(), MatchMode::TwoVsTwo);
     }
 }

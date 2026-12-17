@@ -90,8 +90,8 @@ pub use main_menu::{
     Device, HintGroup, MainMenuLayout, ScreenInfo, StatusLine, StatusTone,
 };
 pub use lineup::{
-    formation_of, player_by_number, squad_players, Lineup, LineupBook, LINEUP_FILE,
-    LINEUP_SUBDIR, STARTERS,
+    formation_of, player_by_number, position_fit, positions_label, squad_players, Lineup,
+    LineupBook, LINEUP_FILE, LINEUP_SUBDIR, STARTERS,
 };
 pub use match_mode::{
     shootout, simulate_match, simulate_match_with_penalties, team_strength, MatchReport,

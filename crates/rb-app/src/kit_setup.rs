@@ -269,7 +269,87 @@ fn rgb_of(color: Color) -> Rgb {
 
 /// Nombre corto de un color para la pantalla.
 fn color_label(color: Rgb) -> String {
-    color.to_hex()
+    format!("{} {}", color_name(color), color.to_hex())
+}
+
+/// Equipaciones arbitrales extra además de las del motor.
+///
+/// La paleta del motor trae los tonos base; acá se suman los colores clásicos
+/// de árbitro (azul, gris, granate, rosa…) para que haya más para elegir. El
+/// contraste se sigue midiendo con la función del motor.
+pub const EXTRA_REFEREE_KITS: [(&str, Rgb); 10] = [
+    ("Azul marino", Rgb::new(28, 56, 132)),
+    ("Azul", Rgb::new(0, 122, 204)),
+    ("Gris", Rgb::new(120, 124, 132)),
+    ("Granate", Rgb::new(128, 24, 52)),
+    ("Rosa", Rgb::new(236, 128, 172)),
+    ("Verde azulado", Rgb::new(16, 128, 112)),
+    ("Marrón", Rgb::new(122, 82, 44)),
+    ("Mostaza", Rgb::new(196, 164, 24)),
+    ("Lila", Rgb::new(176, 152, 224)),
+    ("Crema", Rgb::new(236, 226, 196)),
+];
+
+/// Nombres de las equipaciones del motor, en su orden.
+const ENGINE_REFEREE_NAMES: [&str; 8] = [
+    "Amarillo clásico",
+    "Negro",
+    "Blanco",
+    "Cian",
+    "Magenta",
+    "Naranja",
+    "Violeta",
+    "Rojo",
+];
+
+/// Paleta completa de equipaciones arbitrales con su nombre: primero las del
+/// motor y después las extra, sin repetir colores.
+pub fn referee_palette() -> Vec<(&'static str, Rgb)> {
+    let mut out: Vec<(&'static str, Rgb)> = Vec::new();
+    for (index, color) in rb_sim::kits::REFEREE_KITS.iter().enumerate() {
+        let rgb = Rgb::new(color.r, color.g, color.b);
+        if !out.iter().any(|(_, existing)| *existing == rgb) {
+            out.push((ENGINE_REFEREE_NAMES.get(index).copied().unwrap_or("Árbitro"), rgb));
+        }
+    }
+    for (name, color) in EXTRA_REFEREE_KITS {
+        if !out.iter().any(|(_, existing)| *existing == color) {
+            out.push((name, color));
+        }
+    }
+    out
+}
+
+/// Nombre aproximado de un color por cercanía a una tabla de tonos básicos.
+pub fn color_name(color: Rgb) -> &'static str {
+    const NAMES: [(&str, Rgb); 17] = [
+        ("Negro", Rgb::new(16, 16, 20)),
+        ("Gris", Rgb::new(128, 128, 132)),
+        ("Blanco", Rgb::new(244, 244, 246)),
+        ("Rojo", Rgb::new(208, 32, 40)),
+        ("Granate", Rgb::new(128, 24, 52)),
+        ("Naranja", Rgb::new(246, 132, 36)),
+        ("Amarillo", Rgb::new(242, 208, 48)),
+        ("Mostaza", Rgb::new(196, 164, 24)),
+        ("Verde", Rgb::new(46, 140, 60)),
+        ("Verde azulado", Rgb::new(16, 128, 112)),
+        ("Cian", Rgb::new(40, 200, 216)),
+        ("Celeste", Rgb::new(110, 176, 228)),
+        ("Azul", Rgb::new(30, 80, 196)),
+        ("Azul marino", Rgb::new(24, 40, 96)),
+        ("Violeta", Rgb::new(120, 64, 216)),
+        ("Rosa", Rgb::new(236, 128, 172)),
+        ("Marrón", Rgb::new(122, 82, 44)),
+    ];
+    NAMES
+        .iter()
+        .min_by(|a, b| {
+            color_distance(color, a.1)
+                .partial_cmp(&color_distance(color, b.1))
+                .unwrap_or(std::cmp::Ordering::Equal)
+        })
+        .map(|(name, _)| *name)
+        .unwrap_or("Color")
 }
 
 // ---------------------------------------------------------------------------
@@ -414,14 +494,13 @@ impl KitSetupState {
                 self.preferences.referee_mode = self.preferences.referee_mode.toggled()
             }
             KitRow::RefereeColor => {
-                let palette = rb_sim::kits::REFEREE_KITS;
+                let palette = referee_palette();
                 let current = palette
                     .iter()
-                    .position(|color| Rgb::new(color.r, color.g, color.b) == self.preferences.referee_color)
+                    .position(|(_, color)| *color == self.preferences.referee_color)
                     .unwrap_or(0) as i32;
                 let next = (current + delta).rem_euclid(palette.len() as i32) as usize;
-                let color = palette[next];
-                self.preferences.referee_color = Rgb::new(color.r, color.g, color.b);
+                self.preferences.referee_color = palette[next].1;
             }
             KitRow::Reset => {
                 self.preferences = KitPreferences::default();
@@ -533,6 +612,56 @@ pub fn hit_row(hits: &[KitHit], x: i32, y: i32) -> Option<KitRow> {
         .map(|hit| hit.row)
 }
 
+/// Camiseta simple (torso y mangas) del color dado.
+fn draw_jersey(
+    fb: &mut Framebuffer,
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    color: Color,
+    outline: Color,
+) {
+    let sleeve = (w / 5).max(3);
+    let arm_h = (h / 3).max(3);
+    let arm_y = y + (h - arm_h) / 3;
+    fb.fill_rounded_rect(x, arm_y, sleeve, arm_h, 2, color.shade(0.82));
+    fb.fill_rounded_rect(x + w - sleeve, arm_y, sleeve, arm_h, 2, color.shade(0.82));
+    fb.fill_rounded_rect(x + sleeve / 2, y, w - sleeve, h, 4, color);
+    fb.draw_rect(x + sleeve / 2, y, w - sleeve, h, outline);
+    // Cuello.
+    fb.fill_rect(x + w / 2 - 4, y, 8, 4, outline);
+}
+
+/// Opciones de color de una fila para la tira de muestras (vacía si la fila no
+/// elige color).
+fn row_palette(state: &KitSetupState, world: &World, row: KitRow) -> Vec<(&'static str, Rgb)> {
+    let candidates = match row {
+        KitRow::HomeField => field_candidates(world, state.home),
+        KitRow::HomeGoalkeeper => goalkeeper_candidates(world, state.home),
+        KitRow::AwayField => field_candidates(world, state.away),
+        KitRow::AwayGoalkeeper => goalkeeper_candidates(world, state.away),
+        KitRow::RefereeColor => return referee_palette(),
+        _ => Vec::new(),
+    };
+    candidates
+        .into_iter()
+        .map(|color| (color_name(color), color))
+        .collect()
+}
+
+/// Color elegido a mano de una fila (`None` = automático).
+fn row_choice(state: &KitSetupState, row: KitRow) -> Option<Rgb> {
+    match row {
+        KitRow::HomeField => state.preferences.home_field,
+        KitRow::HomeGoalkeeper => state.preferences.home_goalkeeper,
+        KitRow::AwayField => state.preferences.away_field,
+        KitRow::AwayGoalkeeper => state.preferences.away_goalkeeper,
+        KitRow::RefereeColor => Some(state.preferences.referee_color),
+        _ => None,
+    }
+}
+
 /// Dibuja la pantalla de equipaciones y devuelve las filas clickeables.
 ///
 /// Todo el contenido se recorta al panel: en ventanas chicas las filas se
@@ -562,7 +691,7 @@ pub fn draw(
     let inner_x = x + 28;
     let inner_w = panel_w - 56;
     let preview_y = y + 70;
-    let preview_h = 108;
+    let preview_h = 96;
     let preview_w = (inner_w - 20) / 2;
     for (index, (name, field, keeper)) in [
         (team_names.0, colors.home, colors.home_goalkeeper),
@@ -575,35 +704,118 @@ pub fn draw(
         fb.fill_rounded_rect(px, preview_y, preview_w, preview_h, 8, theme.panel);
         fb.draw_rect(px, preview_y, preview_w, preview_h, theme.panel_border);
         let name = text::truncate(name, preview_w - 24, 1);
-        text::draw_text(fb, px + 12, preview_y + 10, &name, theme.text, 1);
-        // Camiseta de campo: franja grande con el color y su hex.
-        fb.fill_rounded_rect(px + 12, preview_y + 28, preview_w / 2 - 20, 46, 6, field);
-        fb.draw_rect(px + 12, preview_y + 28, preview_w / 2 - 20, 46, theme.panel_border);
+        text::draw_text(fb, px + 12, preview_y + 8, &name, theme.text, 1);
+        // Vista previa: camiseta de campo y de arquero con su nombre de color.
+        let jersey_w = (preview_w / 2 - 26).max(24);
+        let jersey_h = 44;
+        let field_x = px + 14;
+        draw_jersey(
+            fb,
+            field_x,
+            preview_y + 24,
+            jersey_w,
+            jersey_h,
+            field,
+            theme.panel_border,
+        );
+        let gk_x = px + preview_w / 2 + 6;
+        draw_jersey(
+            fb,
+            gk_x,
+            preview_y + 24,
+            jersey_w,
+            jersey_h,
+            keeper,
+            theme.panel_border,
+        );
         text::draw_text(
             fb,
-            px + 12,
-            preview_y + 80,
-            &format!("CAMPO {}", color_label(rgb_of(field))),
+            field_x,
+            preview_y + 74,
+            &text::truncate(
+                &format!("CAMPO · {}", color_name(rgb_of(field))),
+                jersey_w + 8,
+                1,
+            ),
             theme.dim,
             1,
         );
-        let gk_x = px + preview_w / 2 + 8;
-        fb.fill_rounded_rect(gk_x, preview_y + 28, preview_w / 2 - 20, 46, 6, keeper);
-        fb.draw_rect(gk_x, preview_y + 28, preview_w / 2 - 20, 46, theme.panel_border);
         text::draw_text(
             fb,
             gk_x,
-            preview_y + 80,
-            &format!("ARQ {}", color_label(rgb_of(keeper))),
+            preview_y + 74,
+            &text::truncate(
+                &format!("ARQ · {}", color_name(rgb_of(keeper))),
+                jersey_w + 8,
+                1,
+            ),
             theme.dim,
             1,
         );
     }
 
+    // Tira de muestras de la fila elegida: se entiende qué color se está
+    // eligiendo, cuál está puesto y cuántas opciones hay.
+    let current_row = state.current();
+    let palette = row_palette(state, world, current_row);
+    let strip_y = preview_y + preview_h + 10;
+    if !palette.is_empty() {
+        let choice = row_choice(state, current_row);
+        let selected = choice
+            .and_then(|color| palette.iter().position(|(_, candidate)| *candidate == color));
+        let title = match (selected, choice) {
+            (Some(index), Some(color)) => format!(
+                "{} · {}/{} · {}",
+                current_row.label(),
+                index + 1,
+                palette.len(),
+                color_label(color)
+            ),
+            (_, Some(color)) => format!(
+                "{} · {} · {} opciones",
+                current_row.label(),
+                color_label(color),
+                palette.len()
+            ),
+            _ => format!(
+                "{} · automático · {} opciones",
+                current_row.label(),
+                palette.len()
+            ),
+        };
+        text::draw_text(
+            fb,
+            inner_x,
+            strip_y,
+            &text::truncate(&title, inner_w, 1),
+            theme.accent,
+            1,
+        );
+        let swatch_w = 22;
+        let swatch_gap = 4;
+        let max_swatches = ((inner_w + swatch_gap) / (swatch_w + swatch_gap)).max(1) as usize;
+        let start = selected
+            .map(|index| {
+                index
+                    .saturating_sub(max_swatches / 2)
+                    .min(palette.len().saturating_sub(max_swatches))
+            })
+            .unwrap_or(0);
+        for (offset, (_, color)) in palette.iter().skip(start).take(max_swatches).enumerate() {
+            let sx = inner_x + offset as i32 * (swatch_w + swatch_gap);
+            let sy = strip_y + 14;
+            fb.fill_rounded_rect(sx, sy, swatch_w, 12, 3, render_rgb(*color));
+            if selected == Some(start + offset) {
+                fb.draw_rect(sx - 1, sy - 1, swatch_w + 2, 14, theme.text);
+            }
+        }
+    }
+
     // Filas editables.
     let rows = state.rows();
-    let row_y = preview_y + preview_h + 16;
-    let row_h = 28;
+    let row_y = strip_y + 34;
+    let available = (y + panel_h - 92) - row_y;
+    let row_h = (available / rows.len().max(1) as i32).clamp(18, 28);
     let mut hits = Vec::with_capacity(rows.len());
     for (index, row) in rows.iter().enumerate() {
         let ry = row_y + index as i32 * row_h;
@@ -712,7 +924,7 @@ pub fn draw(
     let threshold = (rb_sim::kits::MIN_REFEREE_CONTRAST / 80.0 * bar_w as f32) as i32;
     fb.fill_rect(inner_x + threshold, bar_y - 2, 1, 12, theme.text);
 
-    let hint = "W/S fila · A/D cambia · Enter aplica · F4/Esc cierra";
+    let hint = "W/S fila · A/D recorre opciones · se guarda solo · F4/Esc cierra";
     text::draw_text(
         fb,
         x + (panel_w - text::text_width(hint, 1)) / 2,
@@ -830,6 +1042,81 @@ mod tests {
         assert!(rb_sim::kits::REFEREE_KITS
             .iter()
             .any(|color| Rgb::new(color.r, color.g, color.b) == after));
+    }
+
+    #[test]
+    fn referee_palette_extends_the_engine_one_without_repeats() {
+        let palette = referee_palette();
+        assert!(palette.len() > rb_sim::kits::REFEREE_KITS.len());
+        // Sin colores repetidos y con nombre para cada uno.
+        for (index, (name, color)) in palette.iter().enumerate() {
+            assert!(!name.is_empty());
+            assert!(
+                !palette[index + 1..].iter().any(|(_, other)| other == color),
+                "color repetido {color:?}"
+            );
+        }
+        // Arranca con el amarillo clásico del motor y suma los extra.
+        let classic = rb_sim::kits::REFEREE_KITS[0];
+        assert_eq!(palette[0].1, Rgb::new(classic.r, classic.g, classic.b));
+        assert!(palette
+            .iter()
+            .any(|(name, _)| *name == EXTRA_REFEREE_KITS[0].0));
+    }
+
+    #[test]
+    fn cycling_the_referee_reaches_the_extra_kits() {
+        let (world, home, away) = teams();
+        let mut state = KitSetupState::new(KitPreferences::default(), home, away);
+        state.set_cursor(KitRow::RefereeMode);
+        state.cycle(&world, 1);
+        state.set_cursor(KitRow::RefereeColor);
+        let mut reached_extra = false;
+        for _ in 0..referee_palette().len() {
+            state.cycle(&world, 1);
+            let color = state.preferences.referee_color;
+            if !rb_sim::kits::REFEREE_KITS
+                .iter()
+                .any(|candidate| Rgb::new(candidate.r, candidate.g, candidate.b) == color)
+            {
+                reached_extra = true;
+                break;
+            }
+        }
+        assert!(reached_extra, "la paleta ampliada no se alcanza");
+    }
+
+    #[test]
+    fn colors_have_human_names() {
+        assert_eq!(color_name(Rgb::RED), "Rojo");
+        assert_eq!(color_name(Rgb::new(8, 8, 10)), "Negro");
+        assert_eq!(color_name(Rgb::new(250, 250, 250)), "Blanco");
+        assert_eq!(color_name(Rgb::GREEN), "Verde");
+        // La etiqueta junta nombre y hex.
+        let label = color_label(Rgb::RED);
+        assert!(label.starts_with("Rojo"));
+        assert!(label.contains('#'));
+    }
+
+    #[test]
+    fn palette_rows_show_the_candidates_of_each_color_row() {
+        let (world, home, away) = teams();
+        let state = KitSetupState::new(KitPreferences::default(), home, away);
+        let field = row_palette(&state, &world, KitRow::HomeField);
+        assert!(!field.is_empty());
+        let primary = Rgb::from_hex(&world.team(home).unwrap().colors.primary).unwrap();
+        assert!(field.iter().any(|(_, color)| *color == primary));
+        assert_eq!(
+            row_palette(&state, &world, KitRow::RefereeColor),
+            referee_palette()
+        );
+        // Filas que no eligen color no tienen muestras.
+        assert!(row_palette(&state, &world, KitRow::Priority).is_empty());
+        assert_eq!(row_choice(&state, KitRow::HomeField), None);
+        assert_eq!(
+            row_choice(&state, KitRow::RefereeColor),
+            Some(state.preferences.referee_color)
+        );
     }
 
     #[test]

@@ -16,6 +16,47 @@ use std::path::{Path, PathBuf};
 use rb_core::json::Json;
 use rb_data::{Formation, PlayerId, TeamId, World};
 
+/// Encaje de un jugador en un puesto de la formación.
+///
+/// Es el overall calculado para ese puesto más los bonuses de posición: la
+/// posición natural suma más que una secundaria (posiciones múltiples) y el
+/// arquero en el arco pesa aparte. Se usa en el armado automático, en la
+/// reparación de la alineación y en la reasignación a una formación nueva.
+pub fn position_fit(player: &rb_data::Player, slot: rb_data::Position) -> i32 {
+    let mut score = player.overall_at(slot) as i32;
+    if player.position == slot {
+        score += 6;
+    } else if player.secondary_positions.contains(&slot) {
+        // Puesto alternativo: no es su posición natural pero lo juega.
+        score += 3;
+    }
+    if slot.is_goalkeeper() {
+        if player.position.is_goalkeeper() {
+            score += 25;
+        } else if player
+            .secondary_positions
+            .iter()
+            .any(|position| position.is_goalkeeper())
+        {
+            score += 12;
+        }
+    }
+    score
+}
+
+/// Posiciones de un jugador para mostrar: la natural y después las
+/// secundarias, separadas por `/` (`CMF/AMF/DMF`).
+pub fn positions_label(player: &rb_data::Player) -> String {
+    let mut out = player.position.short().to_string();
+    for position in &player.secondary_positions {
+        if *position != player.position {
+            out.push('/');
+            out.push_str(position.short());
+        }
+    }
+    out
+}
+
 /// Cantidad de titulares de un once.
 pub const STARTERS: usize = 11;
 /// Archivo donde se guardan las alineaciones dentro del directorio de partidas.
@@ -60,13 +101,7 @@ impl Lineup {
                 let Some(player) = world.player(*id) else {
                     continue;
                 };
-                let mut score = player.overall_at(slot.position) as i32;
-                if player.position == slot.position {
-                    score += 6;
-                }
-                if slot.position.is_goalkeeper() && player.position.is_goalkeeper() {
-                    score += 25;
-                }
+                let score = position_fit(player, slot.position);
                 if best.map(|(_, s)| score > s).unwrap_or(true) {
                     best = Some((index, score));
                 }
@@ -148,13 +183,7 @@ impl Lineup {
                 };
                 let mut score = player.overall() as i32;
                 if let Some(slot) = slot {
-                    score = player.overall_at(slot.position) as i32;
-                    if player.position == slot.position {
-                        score += 6;
-                    }
-                    if slot.position.is_goalkeeper() && player.position.is_goalkeeper() {
-                        score += 25;
-                    }
+                    score = position_fit(player, slot.position);
                 }
                 if best.map(|(_, s)| score > s).unwrap_or(true) {
                     best = Some((id, score));
@@ -274,13 +303,7 @@ impl Lineup {
                 let Some(player) = world.player(*id) else {
                     continue;
                 };
-                let mut score = player.overall_at(slot.position) as i32;
-                if player.position == slot.position {
-                    score += 6;
-                }
-                if slot.position.is_goalkeeper() && player.position.is_goalkeeper() {
-                    score += 25;
-                }
+                let score = position_fit(player, slot.position);
                 if best.map(|(_, s)| score > s).unwrap_or(true) {
                     best = Some((index, score));
                 }
@@ -551,6 +574,29 @@ mod tests {
             assert!(!lineup.bench.contains(id));
         }
         assert!(lineup.overall(&world) > 0);
+    }
+
+    #[test]
+    fn secondary_positions_count_as_a_fit_and_are_labelled() {
+        let (world, team) = sample();
+        let id = world.team(team).unwrap().squad[0];
+        let mut player = world.player(id).unwrap().clone();
+        player.position = rb_data::Position::Cmf;
+        player.secondary_positions = vec![rb_data::Position::Amf, rb_data::Position::Dmf];
+        assert_eq!(positions_label(&player), "CMF/AMF/DMF");
+        let natural = position_fit(&player, rb_data::Position::Cmf);
+        let secondary = position_fit(&player, rb_data::Position::Amf);
+        let foreign = position_fit(&player, rb_data::Position::Cf);
+        assert!(natural > secondary, "{natural} vs {secondary}");
+        assert!(secondary > foreign, "{secondary} vs {foreign}");
+        // El arquero en el arco sigue pesando más que cualquier jugador de campo.
+        let mut keeper = player.clone();
+        keeper.position = rb_data::Position::Gk;
+        keeper.secondary_positions.clear();
+        assert!(
+            position_fit(&keeper, rb_data::Position::Gk)
+                > position_fit(&player, rb_data::Position::Gk)
+        );
     }
 
     #[test]

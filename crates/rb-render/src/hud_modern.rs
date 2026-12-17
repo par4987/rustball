@@ -49,6 +49,9 @@ pub struct CursorMarker {
     pub number: u8,
     /// Potencia cargada 0..1; con 0 no se dibuja la barra.
     pub power: f32,
+    /// Tarjetas del jugador: 0 sin tarjeta, 1 amarilla (riesgo de expulsión),
+    /// 2 roja (o doble amarilla). Se dibuja al lado de la placa del nombre.
+    pub card: u8,
 }
 
 impl CursorMarker {
@@ -60,6 +63,7 @@ impl CursorMarker {
             label: label.into(),
             number: 0,
             power: 0.0,
+            card: 0,
         }
     }
 
@@ -80,6 +84,13 @@ impl CursorMarker {
         } else {
             0.0
         };
+        self
+    }
+
+    /// Tarjetas del jugador: 0 ninguna, 1 amarilla, 2 roja. Cualquier otro
+    /// valor se satura en roja.
+    pub fn with_card(mut self, card: u8) -> Self {
+        self.card = card.min(2);
         self
     }
 }
@@ -261,7 +272,9 @@ fn draw_name_plate(fb: &mut Framebuffer, cx: i32, base_y: i32, marker: &CursorMa
     let pad = unit.max(3);
     let text_w = text::text_width(&label, scale);
     let text_h = text::text_height(scale);
-    let plate_w = text_w + pad * 3;
+    // Tarjeta al costado derecho de la placa: amarilla = riesgo de expulsión.
+    let card_w = if marker.card > 0 { (pad * 2).max(6) } else { 0 };
+    let plate_w = text_w + pad * 3 + card_w;
     let plate_h = text_h + pad;
     let x = (cx - plate_w / 2).clamp(0, (fb.width() as i32 - plate_w).max(0));
     let y = (base_y - plate_h - unit / 2).max(0);
@@ -277,6 +290,18 @@ fn draw_name_plate(fb: &mut Framebuffer, cx: i32, base_y: i32, marker: &CursorMa
         Color::WHITE,
         scale,
     );
+    if card_w > 0 {
+        let card_h = (plate_h - pad).max(4);
+        let card_x = x + plate_w - card_w - pad / 2;
+        let card_y = y + (plate_h - card_h) / 2;
+        let color = if marker.card >= 2 {
+            Color::rgb(226, 58, 48)
+        } else {
+            Color::rgb(250, 210, 56)
+        };
+        fb.fill_rounded_rect(card_x, card_y, card_w, card_h, 2, color);
+        fb.draw_rect(card_x, card_y, card_w, card_h, OUTLINE);
+    }
 }
 
 /// Barra de potencia debajo del jugador.
@@ -558,6 +583,25 @@ mod tests {
         // La barra pasa de verde a rojo con la carga.
         assert!(power_color(0.1).g() > power_color(0.9).g());
         assert!(power_color(0.1).r() < power_color(0.9).r());
+    }
+
+    #[test]
+    fn booked_cursor_shows_the_card_badge() {
+        let render = |card: u8| {
+            let mut fb = Framebuffer::new(W, H);
+            draw_player_cursor(&mut fb, &camera(), &marker().with_card(card));
+            fb.pixels().to_vec()
+        };
+        let clean = render(0);
+        let yellow = render(1);
+        let red = render(2);
+        assert_ne!(clean, yellow, "la amarilla tiene que cambiar el dibujo");
+        assert_ne!(yellow, red, "la roja se distingue de la amarilla");
+        let mut fb = Framebuffer::new(W, H);
+        draw_player_cursor(&mut fb, &camera(), &marker().with_card(1));
+        assert!(count_color(&fb, Color::rgb(250, 210, 56)) > 0);
+        // El builder satura en roja.
+        assert_eq!(marker().with_card(9).card, 2);
     }
 
     #[test]

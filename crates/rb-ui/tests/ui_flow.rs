@@ -110,19 +110,12 @@ fn choose_teams_edit_formations_then_play() {
     let away = state.friendly_away.expect("visitante elegido");
     assert_ne!(home, away);
 
-    // Formación de ambos equipos antes de jugar.
-    for (label, formation) in [
-        ("Formación local", "4-4-2"),
-        ("Formación visitante", "3-5-2"),
-    ] {
-        let index = state
-            .menu_items()
-            .iter()
-            .position(|item| item.label.starts_with(label))
-            .unwrap_or_else(|| panic!("falta {label}"));
-        state.set_cursor(index);
-        state.activate();
-        assert!(state.pending_prompt.is_some(), "{label} abre el editor");
+    // Formación de ambos equipos antes de jugar (el prompt del editor).
+    for (team, formation) in [(home, "4-4-2"), (away, "3-5-2")] {
+        state.begin_prompt(rb_ui::PromptTarget::Team(
+            team,
+            rb_ui::TeamField::Formation,
+        ));
         state.submit_prompt(formation).unwrap();
     }
     assert_eq!(state.world.team(home).unwrap().tactics.formation.name, "4-4-2");

@@ -3,7 +3,7 @@
 //! Cada enum sabe su etiqueta, qué tipo de valor pide, cómo mostrarlo y cómo
 //! aplicarlo sobre [`World`]. La máquina de pantallas solo arma los menús.
 
-use rb_data::{Formation, PlayerId, TeamId, World};
+use rb_data::{Formation, PlayerId, Position, TeamId, World};
 
 use crate::editor::{
     competition_kind_options, competition_kinds, foot_from_index, foot_index, foot_options,
@@ -248,6 +248,7 @@ pub enum PlayerField {
     ShirtName,
     Number,
     Position,
+    SecondaryPositions,
     Age,
     Nationality,
     Foot,
@@ -257,11 +258,12 @@ pub enum PlayerField {
     Form,
 }
 
-pub const PLAYER_FIELDS: [PlayerField; 11] = [
+pub const PLAYER_FIELDS: [PlayerField; 12] = [
     PlayerField::Name,
     PlayerField::ShirtName,
     PlayerField::Number,
     PlayerField::Position,
+    PlayerField::SecondaryPositions,
     PlayerField::Age,
     PlayerField::Nationality,
     PlayerField::Foot,
@@ -278,6 +280,7 @@ impl PlayerField {
             PlayerField::ShirtName => "Nombre de camiseta",
             PlayerField::Number => "Dorsal",
             PlayerField::Position => "Posición",
+            PlayerField::SecondaryPositions => "Posiciones secundarias",
             PlayerField::Age => "Edad",
             PlayerField::Nationality => "Nacionalidad",
             PlayerField::Foot => "Pie hábil",
@@ -295,6 +298,7 @@ impl PlayerField {
             }
             PlayerField::Number => ValueKind::Integer { min: 1, max: 99 },
             PlayerField::Position => ValueKind::Choice(position_options()),
+            PlayerField::SecondaryPositions => ValueKind::Text,
             PlayerField::Age => ValueKind::Integer { min: 15, max: 50 },
             PlayerField::Foot => ValueKind::Choice(foot_options()),
             PlayerField::Height => ValueKind::Integer { min: 140, max: 220 },
@@ -313,6 +317,17 @@ impl PlayerField {
             PlayerField::ShirtName => p.shirt_name.clone(),
             PlayerField::Number => p.number.to_string(),
             PlayerField::Position => p.position.short().to_string(),
+            PlayerField::SecondaryPositions => {
+                if p.secondary_positions.is_empty() {
+                    "-".into()
+                } else {
+                    p.secondary_positions
+                        .iter()
+                        .map(|position| position.short())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                }
+            }
             PlayerField::Age => p.age.to_string(),
             PlayerField::Nationality => p.nationality.clone(),
             PlayerField::Foot => foot_options()[foot_index(p.foot)].clone(),
@@ -342,6 +357,22 @@ impl PlayerField {
                 let index = parse_choice(raw, &position_options())?;
                 p.position = POSITIONS[index];
                 Ok(format!("posición: {}", p.position.short()))
+            }
+            PlayerField::SecondaryPositions => {
+                let positions = parse_secondary_positions(raw, p.position)?;
+                p.secondary_positions = positions;
+                Ok(format!(
+                    "posiciones secundarias: {}",
+                    if p.secondary_positions.is_empty() {
+                        "ninguna".into()
+                    } else {
+                        p.secondary_positions
+                            .iter()
+                            .map(|position| position.short())
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    }
+                ))
             }
             PlayerField::Age => {
                 p.age = parse_integer(raw, 15, 50, "edad")? as u8;
@@ -374,6 +405,41 @@ impl PlayerField {
             }
         }
     }
+}
+
+/// Lee posiciones secundarias separadas por coma, barra o espacio (`CMF, AMF`).
+///
+/// Acepta los códigos cortos del editor (`GK`, `CB`, `CMF`…) sin importar
+/// mayúsculas. Descarta la posición principal y los repetidos; `-` o vacío
+/// deja al jugador sin posiciones múltiples.
+fn parse_secondary_positions(
+    raw: &str,
+    primary: Position,
+) -> Result<Vec<Position>, String> {
+    let raw = raw.trim();
+    if raw.is_empty() || raw == "-" {
+        return Ok(Vec::new());
+    }
+    let mut out: Vec<Position> = Vec::new();
+    for token in raw.split(|c: char| c == ',' || c == '/' || c == ';' || c.is_whitespace()) {
+        let token = token.trim();
+        if token.is_empty() {
+            continue;
+        }
+        let upper = token.to_uppercase();
+        let position = Position::ALL
+            .iter()
+            .copied()
+            .find(|position| position.short() == upper)
+            .ok_or_else(|| format!("posición desconocida: {token}"))?;
+        if position != primary && !out.contains(&position) {
+            out.push(position);
+        }
+    }
+    if out.len() > 4 {
+        return Err("máximo 4 posiciones secundarias".into());
+    }
+    Ok(out)
 }
 
 /// Atributo individual de un jugador (1..99).
@@ -780,6 +846,50 @@ mod tests {
         assert!(PlayerField::Position
             .apply(&mut world, player, "XX")
             .is_err());
+    }
+
+    #[test]
+    fn secondary_positions_are_edited_as_a_list() {
+        let mut world = World::sample();
+        let player = *world.players.keys().next().unwrap();
+        PlayerField::Position
+            .apply(&mut world, player, "CMF")
+            .unwrap();
+        PlayerField::SecondaryPositions
+            .apply(&mut world, player, "AMF, dmf ; amf")
+            .unwrap();
+        assert_eq!(
+            world.player(player).unwrap().secondary_positions,
+            vec![rb_data::Position::Amf, rb_data::Position::Dmf]
+        );
+        // La principal no se repite como secundaria.
+        PlayerField::SecondaryPositions
+            .apply(&mut world, player, "CMF, CF")
+            .unwrap();
+        assert_eq!(
+            world.player(player).unwrap().secondary_positions,
+            vec![rb_data::Position::Cf]
+        );
+        assert_eq!(
+            PlayerField::SecondaryPositions.current(&world, player),
+            "CF"
+        );
+        // `-` limpia la lista y una posición inválida se rechaza.
+        PlayerField::SecondaryPositions
+            .apply(&mut world, player, "-")
+            .unwrap();
+        assert!(world
+            .player(player)
+            .unwrap()
+            .secondary_positions
+            .is_empty());
+        assert!(PlayerField::SecondaryPositions
+            .apply(&mut world, player, "XX")
+            .is_err());
+        assert_eq!(
+            PlayerField::SecondaryPositions.current(&world, player),
+            "-"
+        );
     }
 
     #[test]

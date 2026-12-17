@@ -827,11 +827,11 @@ impl AppState {
                         Action::Navigate(Screen::ControlsSetup),
                     ),
                 ];
-                // La formación se edita acá, antes de jugar: la ventana abre el
-                // editor visual y la consola pide el preset por texto.
+                // Un solo editor del once inicial por equipo: formación (tres
+                // contextos), alineación, banco y capitán en la misma pantalla.
                 for (label, team) in [
-                    ("Formación local", self.friendly_home),
-                    ("Formación visitante", self.friendly_away),
+                    ("Once inicial local", self.friendly_home),
+                    ("Once inicial visitante", self.friendly_away),
                 ] {
                     if let Some(team) = team {
                         let formation = self
@@ -839,22 +839,12 @@ impl AppState {
                             .team(team)
                             .map(|t| t.tactics.formation.name.clone())
                             .unwrap_or_else(|| "-".into());
-                        items.push(item(
-                            format!("{label}: {formation}"),
-                            Action::Prompt(PromptTarget::Team(team, TeamField::Formation)),
-                        ));
-                    }
-                }
-                // Alineación: once titular, banco y capitán. La ventana la
-                // gestiona en una cancha con mouse; la consola acepta texto.
-                for (label, team) in [
-                    ("Alineación local", self.friendly_home),
-                    ("Alineación visitante", self.friendly_away),
-                ] {
-                    if let Some(team) = team {
                         let lineup = self.lineups.get_or_auto(&self.world, team);
                         items.push(item(
-                            format!("{label}: {}", lineup.summary(&self.world)),
+                            format!(
+                                "{label}: {formation} · {}",
+                                lineup.summary(&self.world)
+                            ),
                             Action::Prompt(PromptTarget::Lineup(team)),
                         ));
                     }
@@ -4009,19 +3999,10 @@ mod tests {
         let home = state.friendly_home.expect("local elegido");
         let away = state.friendly_away.expect("visitante elegido");
 
-        for (label, team, formation) in [
-            ("Formación local", home, "4-4-2"),
-            ("Formación visitante", away, "3-5-2"),
-        ] {
-            let index = state
-                .menu_items()
-                .iter()
-                .position(|item| item.label.starts_with(label))
-                .unwrap_or_else(|| panic!("falta el ítem {label}"));
-            state.set_cursor(index);
-            state.activate();
-            let prompt = state.pending_prompt.clone().expect("prompt de formación");
-            assert_eq!(prompt.target, PromptTarget::Team(team, TeamField::Formation));
+        // La formación se edita desde el editor del equipo (en la ventana, el
+        // once inicial la incluye); acá se prueba el prompt de formación.
+        for (team, formation) in [(home, "4-4-2"), (away, "3-5-2")] {
+            state.begin_prompt(PromptTarget::Team(team, TeamField::Formation));
             state.submit_prompt(formation).unwrap();
             assert_eq!(
                 state.world.team(team).unwrap().tactics.formation.name,
@@ -4045,8 +4026,8 @@ mod tests {
         let index = state
             .menu_items()
             .iter()
-            .position(|item| item.label.starts_with("Alineación local"))
-            .expect("ítem de alineación");
+            .position(|item| item.label.starts_with("Once inicial local"))
+            .expect("ítem del once inicial");
         state.set_cursor(index);
         state.activate();
         let prompt = state.pending_prompt.clone().expect("prompt de alineación");
