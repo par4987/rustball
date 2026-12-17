@@ -2,6 +2,8 @@
 
 use rb_core::math::Vec2;
 
+use crate::setpiece::SetPieceAction;
+
 /// Tipo de remate.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum ShotKind {
@@ -127,6 +129,10 @@ pub struct PlayerInput {
     pub taker_next: bool,
     /// Rota el ejecutor de la pelota parada al anterior elegible.
     pub taker_prev: bool,
+    /// Acción elegida en una pelota parada (remate al arco, centro o pase).
+    /// Si es `None` valen los botones clásicos: `shoot` ejecuta la acción
+    /// principal y `pass` el pase.
+    pub set_piece_action: Option<SetPieceAction>,
 }
 
 impl Default for PlayerInput {
@@ -154,6 +160,7 @@ impl Default for PlayerInput {
             keeper_action: None,
             taker_next: false,
             taker_prev: false,
+            set_piece_action: None,
         }
     }
 }
@@ -191,6 +198,7 @@ impl PlayerInput {
         self.shot_kind = ShotKind::Normal;
         self.taker_next = false;
         self.taker_prev = false;
+        self.set_piece_action = None;
     }
 
     /// Combina la entrada nueva con las acciones pendientes.
@@ -221,7 +229,10 @@ impl PlayerInput {
         }
         self.taker_next |= other.taker_next;
         self.taker_prev |= other.taker_prev;
-        if other.shoot || other.keeper_action.is_some() {
+        if other.set_piece_action.is_some() {
+            self.set_piece_action = other.set_piece_action;
+        }
+        if other.shoot || other.keeper_action.is_some() || other.set_piece_action.is_some() {
             // El saque del arquero también se carga con potencia.
             self.shot_power = other.shot_power.clamp(0.0, 1.0);
             self.shot_kind = other.shot_kind;

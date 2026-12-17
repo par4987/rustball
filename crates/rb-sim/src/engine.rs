@@ -15,6 +15,7 @@ use rb_data::{
 use crate::ai::DifficultyParams;
 use crate::ball::{MatchBall, PlayerRef, BALL_RADIUS};
 use crate::coach::{AiCoach, CoachContext, CoachDecision, CoachPlayer, CoachSnapshot};
+use crate::contact::{ContactKind, PlayerContact};
 use crate::events::{
     CardKind, CardReason, GoalDisallowedReason, MatchEvent, MatchEventKind,
 };
@@ -28,7 +29,7 @@ use crate::player::{
     SPRINT_SPEED_FACTOR,
 };
 use crate::positioning::{self, Situation, SituationInput};
-use crate::setpiece::{SetPieceSkill, SetPieceTaker};
+use crate::setpiece::{SetPieceAction, SetPieceOption, SetPieceSkill, SetPieceTaker};
 use crate::spatial;
 use crate::tactics::{
     corner_box_runners, support_joiners, MarkingScheme, MatchPlan, PlayerDuty, PlayingStyle,
@@ -47,6 +48,11 @@ mod realism;
 // del medio, achique del arquero): submódulo con acceso a los campos privados.
 #[path = "engine_wave6.rs"]
 mod wave6;
+// Contactos entre jugadores: barridas que se ejecutan y tocan, separación de
+// cuerpos y faltas derivadas del contacto real. Submódulo para compartir los
+// campos privados del motor.
+#[path = "engine_contact.rs"]
+mod contact_engine;
 
 pub const FIXED_DT: f32 = 1.0 / 60.0;
 
@@ -277,12 +283,24 @@ pub struct MatchStats {
     pub possession: [f32; 2],
     pub shots: [u32; 2],
     pub shots_on_target: [u32; 2],
+    /// Remates directos de tiro libre.
+    pub free_kick_shots: [u32; 2],
     pub passes: [u32; 2],
     /// Pases que llegaron a un compañero (ver [`MatchStats::pass_accuracy`]).
     pub passes_completed: [u32; 2],
     pub tackles: [u32; 2],
     /// Intentos de quite (ganados o no): mide cuánto se disputa.
     pub tackle_attempts: [u32; 2],
+    /// Barridas ejecutadas: el jugador se tiró al piso y se deslizó.
+    pub slide_attempts: [u32; 2],
+    /// Barridas que llegaron a tocar el cuerpo de un rival.
+    pub slide_contacts: [u32; 2],
+    /// Contactos físicos registrados entre jugadores (de pie o en barrida).
+    pub contacts: [u32; 2],
+    /// Faltas cobradas con contacto real registrado.
+    pub contact_fouls: [u32; 2],
+    /// Juego peligroso sin contacto: tiro libre indirecto, sin tarjeta.
+    pub dangerous_plays: [u32; 2],
     /// Duelos 1v1: un defensor encaró al portador a distancia de quite.
     pub duels: [u32; 2],
     /// Duelos 1v1 ganados por el defensor (recuperó o despejó el balón).
@@ -1018,6 +1036,9 @@ pub struct MatchEngine {
     injury_list: injury::InjuryList,
     /// Lesiones nuevas de este partido, en orden de producción.
     match_injuries: Vec<injury::InjuryRecord>,
+    /// Contactos físicos entre jugadores registrados en el partido: la
+    /// repetición de una tarjeta puede mostrar los cuerpos que chocaron.
+    contacts: Vec<PlayerContact>,
 }
 
 impl MatchEngine {
@@ -1142,6 +1163,7 @@ impl MatchEngine {
             match_kind: injury::MatchKind::Competitive,
             injury_list: injury::InjuryList::new(),
             match_injuries: Vec::new(),
+            contacts: Vec::new(),
         };
         engine.rng = Rng::new(engine.config.seed);
         engine.begin_restart(RestartKind::Kickoff, 0, geometry::CENTER);
@@ -2392,8 +2414,7 @@ impl MatchEngine {
             // barrida es el último recurso.
             let close = opponent.is_some() && distance < TACKLE_REACH;
             if !close && self.teams[team].players[controlled].slide_timer <= 0.0 {
-                self.teams[team].players[controlled].slide_timer = 0.6;
-                self.teams[team].players[controlled].slide_dir = direction;
+                self.start_slide(team, controlled, direction, 0.6);
             }
             if let Some(opponent) = opponent {
                 let sliding = self.teams[team].players[controlled].slide_timer > 0.0;
@@ -3596,6 +3617,25 @@ impl MatchEngine {
             .and_then(|piece| SetPieceSkill::for_restart(piece.kind))
     }
 
+    /// Opciones disponibles en la pelota parada en curso, con su tecla
+    /// sugerida y cuál se destaca: la app arma el panel desde acá en vez de una
+    /// lista fija.
+    pub fn set_piece_options(&self) -> Vec<SetPieceOption> {
+        let Some(piece) = self.set_piece.as_ref() else {
+            return Vec::new();
+        };
+        let distance = self.ball.pos.distance(self.attacking_goal(piece.team));
+        crate::setpiece::options_for_restart(piece.kind, distance, self.free_kick_indirect)
+    }
+
+    /// Distancia del balón al arco que ataca el equipo que ejecuta la pelota
+    /// parada en curso (para el panel y la mira).
+    pub fn set_piece_distance_to_goal(&self) -> Option<f32> {
+        self.set_piece
+            .as_ref()
+            .map(|piece| self.ball.pos.distance(self.attacking_goal(piece.team)))
+    }
+
     /// Ejecutores elegibles de un tipo de pelota parada para `team`, ordenados
     /// por la habilidad relevante (mejor primero; desempate estable por puesto).
     ///
@@ -3980,8 +4020,13 @@ impl MatchEngine {
                 piece.aim = aim;
                 piece.power = power;
             }
-            if input.shoot || input.pass {
-                let taken = self.take_set_piece(kind, team, taker, aim, power, input.pass);
+            if input.shoot || input.pass || input.set_piece_action.is_some() {
+                let taken = match input.set_piece_action {
+                    Some(action) => {
+                        self.take_set_piece_action(kind, team, taker, aim, power, action)
+                    }
+                    None => self.take_set_piece(kind, team, taker, aim, power, input.pass),
+                };
                 self.set_piece = None;
                 if taken {
                     self.phase = MatchPhase::Playing;
@@ -4428,6 +4473,9 @@ impl MatchEngine {
         })
     }
 
+    /// Ejecuta la pelota parada con los botones clásicos: `is_pass` elige el
+    /// pase y el resto deja la acción principal (remate cerca del arco, centro
+    /// lejos).
     fn take_set_piece(
         &mut self,
         kind: RestartKind,
@@ -4437,6 +4485,44 @@ impl MatchEngine {
         power: f32,
         is_pass: bool,
     ) -> bool {
+        let action = if is_pass {
+            Some(SetPieceAction::Pass)
+        } else {
+            None
+        };
+        self.take_set_piece_inner(kind, team, taker, aim, power, action)
+    }
+
+    /// Ejecuta la pelota parada con una acción elegida de la lista de opciones
+    /// ([`MatchEngine::set_piece_options`]): el remate directo al arco está
+    /// disponible a cualquier distancia.
+    fn take_set_piece_action(
+        &mut self,
+        kind: RestartKind,
+        team: usize,
+        taker: usize,
+        aim: Vec2,
+        power: f32,
+        action: SetPieceAction,
+    ) -> bool {
+        self.take_set_piece_inner(kind, team, taker, aim, power, Some(action))
+    }
+
+    fn take_set_piece_inner(
+        &mut self,
+        kind: RestartKind,
+        team: usize,
+        taker: usize,
+        aim: Vec2,
+        power: f32,
+        action: Option<SetPieceAction>,
+    ) -> bool {
+        // El pase corto (y el saque corto del arquero) comparten el camino de
+        // pase; el resto de las acciones juega la pelota al frente.
+        let is_pass = matches!(
+            action,
+            Some(SetPieceAction::Pass) | Some(SetPieceAction::ShortKick)
+        );
         // Reglas de procedimiento del saque: si se rearma, no se ejecuta.
         if !matches!(kind, RestartKind::Penalty | RestartKind::Kickoff)
             && self.restart_procedure(kind, team, taker)
@@ -4539,26 +4625,37 @@ impl MatchEngine {
             }
             RestartKind::FreeKick => {
                 let distance = pos.distance(goal);
-                let receiver = if is_pass {
-                    self.best_pass_option(team, taker, true)
+                // Sin acción explícita se conserva el criterio de siempre:
+                // remate cerca del arco y centro lejos.
+                let action = action.unwrap_or(if distance < 32.0 {
+                    SetPieceAction::Shot
                 } else {
-                    None
-                };
-                if let Some(receiver) = receiver {
-                    let mate_pos = self.teams[team].players[receiver].pos;
-                    self.pass_to(owner, mate_pos, Some(receiver), true);
-                } else if distance < 32.0 {
-                    self.shoot_aimed(owner, distance, power, aim.y.clamp(-1.0, 1.0));
-                } else {
-                    let target = Vec2::new(
-                        match goal_side {
-                            GoalSide::Left => 12.0,
-                            GoalSide::Right => geometry::PITCH_LENGTH - 12.0,
-                        },
-                        (geometry::PITCH_WIDTH / 2.0 + aim.y.clamp(-1.0, 1.0) * 8.0)
-                            .clamp(8.0, geometry::PITCH_WIDTH - 8.0),
-                    );
-                    self.arc_kick(owner, target, 5.5, true, None);
+                    SetPieceAction::Cross
+                });
+                match action {
+                    SetPieceAction::Pass => {
+                        if let Some(receiver) = self.best_pass_option(team, taker, true) {
+                            let mate_pos = self.teams[team].players[receiver].pos;
+                            self.pass_to(owner, mate_pos, Some(receiver), true);
+                        }
+                    }
+                    SetPieceAction::Shot => {
+                        // Remate directo al arco: está siempre, también en un
+                        // indirecto (donde el gol directo no vale pero la
+                        // acción se ejecuta y se indica).
+                        self.free_kick_shot(owner, distance, power, aim.y);
+                    }
+                    _ => {
+                        let target = Vec2::new(
+                            match goal_side {
+                                GoalSide::Left => 12.0,
+                                GoalSide::Right => geometry::PITCH_LENGTH - 12.0,
+                            },
+                            (geometry::PITCH_WIDTH / 2.0 + aim.y.clamp(-1.0, 1.0) * 8.0)
+                                .clamp(8.0, geometry::PITCH_WIDTH - 8.0),
+                        );
+                        self.arc_kick(owner, target, 5.5, true, None);
+                    }
                 }
             }
             RestartKind::ThrowIn => {
@@ -4940,8 +5037,7 @@ impl MatchEngine {
                         if ready && self.rng.chance(slide_rate * dt) {
                             let direction = (rival_pos - self.teams[t].players[index].pos)
                                 .normalized_or(Vec2::X);
-                            self.teams[t].players[index].slide_timer = 0.55;
-                            self.teams[t].players[index].slide_dir = direction;
+                            self.start_slide(t, index, direction, 0.55);
                             self.teams[t].players[index].tackle_cooldown = 0.8;
                         }
                     }
@@ -8057,6 +8153,32 @@ impl MatchEngine {
         self.ball.spin = spin;
     }
 
+    /// Remate directo de tiro libre: mira al arco y la pegada del ejecutor
+    /// decide la precisión (dispersión) y la comba.
+    ///
+    /// Es la acción que el panel ofrece siempre en un tiro libre, a cualquier
+    /// distancia. En un tiro libre indirecto se ejecuta igual: el gol directo
+    /// no vale hasta que otro jugador toque el balón (Ley 13).
+    fn free_kick_shot(&mut self, owner: PlayerRef, distance: f32, power: f32, aim_offset: f32) {
+        let team = owner.team;
+        let attributes = self.teams[team].players[owner.player].attributes;
+        let rating = SetPieceSkill::Shot.rating(&attributes, false);
+        let power = power.clamp(0.1, 1.0);
+        let aim_offset = aim_offset.clamp(-1.0, 1.0);
+        // La habilidad achica el error de puntería y agranda la comba.
+        let spread_scale = crate::setpiece::free_kick_spread_scale(rating);
+        self.shoot_aimed_kind(
+            owner,
+            distance,
+            power,
+            aim_offset,
+            ShotKind::Normal,
+            spread_scale,
+        );
+        self.ball.spin += crate::setpiece::free_kick_curve(rating, aim_offset, power);
+        self.stats.free_kick_shots[team] += 1;
+    }
+
     /// Calidad del ángulo de remate al arco (0..1).
     fn shot_angle_quality(&self, team: usize, pos: Vec2) -> f32 {
         let goal = self.attacking_goal(team);
@@ -8611,6 +8733,32 @@ impl MatchEngine {
             self.teams[team].players[tackler].tackle_cooldown = 0.35;
             return;
         }
+        // Contacto corporal real: los cuerpos se tocan. Una barrida extiende
+        // las piernas y llega más lejos que una carga de pie.
+        let body_contact = owner_distance
+            <= if sliding {
+                crate::contact::SLIDE_CONTACT
+            } else {
+                crate::contact::STANDING_CONTACT
+            };
+        if body_contact {
+            self.register_player_contact(
+                team,
+                tackler,
+                owner.team,
+                owner.player,
+                if sliding {
+                    ContactKind::Sliding
+                } else {
+                    ContactKind::Standing
+                },
+            );
+        }
+        // Toque del balón (sin tocar el cuerpo): una barrida puede jugar la
+        // pelota antes de enganchar al rival.
+        let ball_contact = sliding
+            && tackler_pos.distance(self.ball.pos) <= SLIDE_REACH
+            && self.ball.height < 1.0;
         // Cargar contra el arquero que tiene el balón en las manos no es un
         // quite: es falta del rival (Ley 12). Se cobra falta, tarjeta según
         // gravedad y el arquero conserva la pelota; un gol posterior del
@@ -8743,37 +8891,41 @@ impl MatchEngine {
             if shielding {
                 self.stats.shield_holds[owner.team] += 1;
             }
-            // Sólo hay falta si el intento fue malo y hubo contacto real.
-            let mut foul_p = 0.08;
-            if !well_timed {
-                foul_p += 0.14;
-            }
-            if sliding {
-                foul_p += 0.10;
-            }
-            if committed {
-                foul_p *= 1.5;
-            }
-            if shielding {
-                if shield.from_behind && shield.foul_risk > 0.12 {
-                    // Carga por la espalda sin tocar el balón: falta.
-                    foul_p += shield.foul_risk;
-                } else {
-                    foul_p *= 0.7;
+            // Sólo hay falta si hubo contacto real: la intención sola no se
+            // sanciona. Una plancha que pasa cerca sin tocar es juego
+            // peligroso (indirecto, sin tarjeta).
+            if body_contact {
+                let mut foul_p = if sliding { 0.85 } else { 0.12 };
+                if !well_timed {
+                    foul_p += if sliding { 0.15 } else { 0.10 };
                 }
-            }
-            if owner_in_box {
-                foul_p *= 0.45;
-            }
-            foul_p += ((tackler_speed - carrier_speed).max(0.0) * 0.006).min(0.05);
-            if self.rng.chance(foul_p.clamp(0.0, 0.3)) {
-                if shielding && shield.from_behind {
-                    self.stats.shield_fouls[team] += 1;
+                if shielding {
+                    if shield.from_behind && shield.foul_risk > 0.12 {
+                        // Carga por la espalda sin tocar el balón: falta.
+                        foul_p += shield.foul_risk;
+                    } else {
+                        foul_p *= 0.7;
+                    }
                 }
-                self.commit_foul(team, tackler);
-            } else if MatchEngine::dangerous_play(sliding, distance, self.rng.next_f32()) {
+                if owner_in_box {
+                    foul_p *= 0.45;
+                }
+                foul_p += ((tackler_speed - carrier_speed).max(0.0) * 0.01).min(0.08);
+                if self.rng.chance(foul_p.clamp(0.0, 1.0)) {
+                    if shielding && shield.from_behind {
+                        self.stats.shield_fouls[team] += 1;
+                    }
+                    self.commit_foul(team, tackler);
+                    self.stats.contact_fouls[team] += 1;
+                    self.mark_contact_foul(team, tackler, owner.team, owner.player);
+                }
+            } else if sliding
+                && !ball_contact
+                && MatchEngine::dangerous_play(sliding, owner_distance, self.rng.next_f32())
+            {
                 // Barrida sin contacto pero con los tapones arriba: juego
                 // peligroso, tiro libre indirecto (Ley 12).
+                self.stats.dangerous_plays[team] += 1;
                 self.begin_free_kick(1 - team, owner_pos, true);
             }
         }
@@ -15565,6 +15717,220 @@ mod tests {
         assert_eq!(e.teams[0].players[ci].slide_dir, Vec2::X);
     }
 
+    // ------------------------------------------------------------------
+    // Barridas con contacto real y faltas justificadas (Ley 12)
+    // ------------------------------------------------------------------
+
+    /// Escena de barrida: el equipo 0 barre al portador del equipo 1.
+    /// Devuelve `(motor, índice del que barre, índice del portador)`.
+    fn slide_contact_scene(seed: u64, from_behind: bool) -> (MatchEngine, usize, usize) {
+        let mut e = engine(CompetitionRules::standard(), seed);
+        e.phase = MatchPhase::Playing;
+        let slider = outfield_index(&e, 0);
+        let carrier = outfield_index(&e, 1);
+        // Nadie más cerca: los únicos cuerpos de la jugada son los dos.
+        for t in 0..2 {
+            for (i, p) in e.teams[t].players.iter_mut().enumerate() {
+                if (t == 0 && i == slider) || (t == 1 && i == carrier) {
+                    continue;
+                }
+                p.pos = Vec2::new(80.0 + i as f32, 4.0 + t as f32);
+                p.vel = Vec2::ZERO;
+            }
+        }
+        // El portador corre hacia el arco que defiende el equipo 0.
+        let dir = e.teams[1].attacking_dir;
+        e.teams[1].players[carrier].pos = geometry::CENTER;
+        e.teams[1].players[carrier].vel = Vec2::new(dir * 4.0, 0.0);
+        e.teams[1].players[carrier].facing = Vec2::new(dir, 0.0);
+        e.teams[1].players[carrier].attributes.dribbling = 99;
+        e.teams[1].players[carrier].attributes.ball_control = 99;
+        // El que barre es débil: el quite falla y hay que juzgar la falta.
+        let offset = if from_behind { -1.15 } else { 1.15 };
+        e.teams[0].players[slider].pos = geometry::CENTER + Vec2::new(dir * offset, 0.0);
+        e.teams[0].players[slider].vel = Vec2::new(dir * 9.0, 0.0);
+        e.teams[0].players[slider].attributes.tackling = 5;
+        e.teams[0].players[slider].attributes.defending = 5;
+        let slide_dir = (e.teams[1].players[carrier].pos - e.teams[0].players[slider].pos)
+            .normalized_or(Vec2::X);
+        e.start_slide(0, slider, slide_dir, 0.5);
+        e.ball.owner = Some(PlayerRef {
+            team: 1,
+            player: carrier,
+        });
+        e.ball.pos = e.teams[1].players[carrier].pos;
+        (e, slider, carrier)
+    }
+
+    #[test]
+    fn a_slide_that_reaches_the_rival_records_contact_and_a_foul() {
+        let mut found = false;
+        for seed in 0..20u64 {
+            let (mut e, slider, carrier) = slide_contact_scene(seed, true);
+            e.resolve_slide_body_contacts();
+            if e.stats.contact_fouls[0] == 0 {
+                continue;
+            }
+            found = true;
+            // Métricas: barrida ejecutada, contacto y falta por contacto.
+            assert_eq!(e.stats.slide_attempts[0], 1);
+            assert!(e.stats.slide_contacts[0] >= 1);
+            assert!(e.stats.contacts[0] >= 1);
+            assert!(e.stats.fouls[0] >= 1);
+            let contact = e.last_contact().expect("hay contacto registrado");
+            assert!(contact.foul, "el contacto quedó marcado como falta");
+            assert_eq!(contact.kind, crate::contact::ContactKind::Sliding);
+            assert_eq!(contact.team, e.team_id(0));
+            assert_eq!(contact.player, e.teams[0].players[slider].player_id);
+            assert_eq!(contact.victim, e.teams[1].players[carrier].player_id);
+            assert!(contact.intensity > 0.0);
+            // El evento de contacto queda expuesto para la repetición.
+            assert!(e.events().iter().any(|ev| matches!(
+                ev.kind,
+                MatchEventKind::PlayerContact { sliding: true, .. }
+            )));
+            assert!(e
+                .contacts_near(contact.minute, 0.5)
+                .iter()
+                .any(|c| c.player == contact.player && c.victim == contact.victim));
+            // Desde atrás y a toda velocidad: plancha temeraria, roja directa.
+            assert!(
+                e.card_log().iter().any(|c| c.card == CardKind::Red),
+                "la plancha por detrás debe ser roja: {:?}",
+                e.card_log()
+            );
+            break;
+        }
+        assert!(found, "ninguna barrida alcanzó y cobró falta en 20 semillas");
+    }
+
+    #[test]
+    fn a_slide_contact_separates_the_bodies_instead_of_passing_through() {
+        let (mut e, slider, carrier) = slide_contact_scene(11, false);
+        // Rival sin balón justo delante de la barrida.
+        e.ball.owner = None;
+        e.ball.pos = Vec2::new(5.0, 5.0);
+        e.teams[1].players[carrier].pos = Vec2::new(90.0, 10.0);
+        let rival = e.teams[1]
+            .on_pitch_indices()
+            .into_iter()
+            .find(|i| *i != carrier && !e.teams[1].players[*i].is_goalkeeper())
+            .expect("hay otro rival");
+        e.teams[1].players[rival].pos = e.teams[0].players[slider].pos + Vec2::new(0.4, 0.0);
+        let before = e.teams[0].players[slider]
+            .pos
+            .distance(e.teams[1].players[rival].pos);
+        assert!(before < crate::contact::SLIDE_CONTACT);
+        e.resolve_slide_body_contacts();
+        let after = e.teams[0].players[slider]
+            .pos
+            .distance(e.teams[1].players[rival].pos);
+        assert!(
+            after >= crate::contact::SLIDE_CONTACT - 0.01,
+            "los cuerpos se atravesaron: {after}"
+        );
+        assert_eq!(e.stats.contacts[0], 1);
+        assert_eq!(e.stats.slide_contacts[0], 1);
+        assert_eq!(e.stats.fouls[0], 0, "sin balón no hay falta");
+        assert!(e.last_contact().is_some());
+    }
+
+    #[test]
+    fn a_slide_that_does_not_reach_calls_no_foul() {
+        let (mut e, slider, carrier) = slide_contact_scene(9, true);
+        // El portador se escapa: queda lejos del alcance del cuerpo.
+        e.teams[1].players[carrier].pos =
+            e.teams[0].players[slider].pos + Vec2::new(6.0, 0.0);
+        e.ball.pos = e.teams[1].players[carrier].pos;
+        let contacts = e.contacts().len();
+        let fouls = e.stats.fouls[0];
+        e.resolve_slide_body_contacts();
+        assert_eq!(e.contacts().len(), contacts, "no hubo contacto");
+        assert_eq!(e.stats.fouls[0], fouls, "sin contacto no hay falta");
+        assert_eq!(e.stats.dangerous_plays[0], 0);
+    }
+
+    #[test]
+    fn a_standing_tackle_without_contact_never_calls_a_foul() {
+        let mut e = engine(CompetitionRules::standard(), 94);
+        e.phase = MatchPhase::Playing;
+        let carrier = outfield_index(&e, 0);
+        let tackler = outfield_index(&e, 1);
+        e.teams[0].players[carrier].pos = geometry::CENTER;
+        // Dentro del alcance del quite (1.9 m) pero fuera del contacto (1.22 m).
+        e.teams[1].players[tackler].pos = geometry::CENTER + Vec2::new(1.5, 0.0);
+        for _ in 0..100 {
+            e.teams[1].players[tackler].tackle_cooldown = 0.0;
+            e.ball.owner = Some(PlayerRef {
+                team: 0,
+                player: carrier,
+            });
+            e.ball.pos = geometry::CENTER;
+            e.try_tackle_committed(
+                1,
+                tackler,
+                PlayerRef {
+                    team: 0,
+                    player: carrier,
+                },
+                true,
+            );
+        }
+        assert_eq!(
+            e.stats.fouls[1], 0,
+            "sin contacto no se cobra falta: el árbitro no adivina"
+        );
+        assert_eq!(e.stats.contact_fouls[1], 0);
+    }
+
+    #[test]
+    fn a_slide_stays_on_the_ground_while_it_runs() {
+        let mut e = engine(CompetitionRules::standard(), 95);
+        e.phase = MatchPhase::Playing;
+        let index = outfield_index(&e, 0);
+        // Sin rivales ni compañeros cerca: se mide la barrida sola.
+        for t in 0..2 {
+            for (i, p) in e.teams[t].players.iter_mut().enumerate() {
+                if t == 0 && i == index {
+                    continue;
+                }
+                p.pos = Vec2::new(5.0 + i as f32, 5.0 + t as f32);
+                p.target = p.pos;
+                p.vel = Vec2::ZERO;
+            }
+        }
+        e.teams[0].players[index].pos = Vec2::new(40.0, 34.0);
+        let start = e.teams[0].players[index].pos;
+        e.start_slide(0, index, Vec2::X, 0.6);
+        // Un segundo llamado no reinicia ni duplica la métrica.
+        e.start_slide(0, index, Vec2::Y, 0.6);
+        assert_eq!(e.stats.slide_attempts[0], 1);
+        assert_eq!(
+            e.teams[0].players[index].pose(),
+            crate::player::PlayerPose::Slide
+        );
+        let dt = 1.0 / 60.0;
+        let mut steps = 0;
+        while e.teams[0].players[index].slide_timer > 0.0 && steps < 60 {
+            e.teams[0].players[index].slide_timer =
+                (e.teams[0].players[index].slide_timer - dt).max(0.0);
+            e.move_players(dt, dt);
+            steps += 1;
+        }
+        let end = e.teams[0].players[index].pos;
+        assert!(steps >= 30, "la barrida dura lo que debe: {steps} pasos");
+        assert!(
+            end.x - start.x > 2.0,
+            "se desplaza en el piso: {:.2} m",
+            end.x - start.x
+        );
+        assert_eq!(e.teams[0].players[index].slide_timer, 0.0);
+        assert_ne!(
+            e.teams[0].players[index].pose(),
+            crate::player::PlayerPose::Slide
+        );
+    }
+
     #[test]
     fn goalkeeper_rushes_out_for_a_loose_ball() {
         let mut e = engine(CompetitionRules::standard(), 93);
@@ -17163,6 +17529,141 @@ mod tests {
             wall >= 3,
             "la barrera debe armarse también para la IA: {wall}"
         );
+    }
+
+    // ------------------------------------------------------------------
+    // Tiro libre: remate directo al arco como opción
+    // ------------------------------------------------------------------
+
+    /// Tiro libre humano a `distance` metros del arco rival.
+    fn human_free_kick(distance: f32, seed: u64) -> MatchEngine {
+        let mut e = engine(CompetitionRules::standard(), seed);
+        e.set_human_team(Some(0));
+        let goal = e.attacking_goal(0);
+        let dir = e.teams[0].attacking_dir;
+        e.begin_restart(
+            RestartKind::FreeKick,
+            0,
+            Vec2::new(goal.x - distance * dir, goal.y),
+        );
+        e.execute_restart();
+        e
+    }
+
+    #[test]
+    fn set_piece_options_expose_the_direct_shot_at_37_metres() {
+        let e = human_free_kick(37.0, 700);
+        let distance = e.set_piece_distance_to_goal().expect("hay tiro libre");
+        assert!((distance - 37.0).abs() < 1.0, "distancia {distance}");
+        let options = e.set_piece_options();
+        assert!(
+            options
+                .iter()
+                .any(|o| o.action == SetPieceAction::Shot && o.available && o.aims_at_goal),
+            "el remate al arco debe estar siempre: {options:?}"
+        );
+    }
+
+    #[test]
+    fn a_free_kick_shot_action_fires_a_shot_at_any_distance() {
+        let mut e = human_free_kick(37.0, 701);
+        let shots = e.stats.shots[0];
+        e.apply_input(PlayerInput {
+            set_piece_action: Some(SetPieceAction::Shot),
+            shot_power: 0.8,
+            ..Default::default()
+        });
+        e.apply_human(0.0);
+        assert!(e.set_piece_state().is_none(), "la jugada se ejecutó");
+        assert!(e.stats.shots[0] > shots, "el remate al arco cuenta como tiro");
+        assert_eq!(e.stats.free_kick_shots[0], 1);
+        assert!(e
+            .events()
+            .iter()
+            .any(|ev| matches!(ev.kind, MatchEventKind::Shot { .. })));
+        // Sale hacia el arco: la componente x va en el sentido de ataque.
+        assert!(e.ball.velocity.x * e.teams[0].attacking_dir > 0.0);
+    }
+
+    #[test]
+    fn free_kick_cross_and_pass_actions_keep_their_own_play() {
+        // Centro: balón aéreo al área, no cuenta como remate.
+        let mut cross = human_free_kick(37.0, 704);
+        cross.apply_input(PlayerInput {
+            set_piece_action: Some(SetPieceAction::Cross),
+            ..Default::default()
+        });
+        cross.apply_human(0.0);
+        assert_eq!(cross.stats.shots[0], 0, "el centro no es remate");
+        assert!(cross.ball.vertical_velocity > 0.0, "el centro va aéreo");
+        // Pase: lo juega un compañero del mismo equipo.
+        let mut pass = human_free_kick(37.0, 704);
+        pass.apply_input(PlayerInput {
+            set_piece_action: Some(SetPieceAction::Pass),
+            ..Default::default()
+        });
+        pass.apply_human(0.0);
+        assert_eq!(pass.stats.shots[0], 0, "el pase no es remate");
+        assert_eq!(pass.ball.last_touch.map(|t| t.team), Some(0));
+    }
+
+    #[test]
+    fn an_indirect_free_kick_shot_exists_but_cannot_score_directly() {
+        let mut e = engine(CompetitionRules::standard(), 702);
+        e.set_human_team(Some(0));
+        let goal = e.attacking_goal(0);
+        let dir = e.teams[0].attacking_dir;
+        e.begin_free_kick(0, Vec2::new(goal.x - 18.0 * dir, goal.y), true);
+        e.execute_restart();
+        let options = e.set_piece_options();
+        assert!(options
+            .iter()
+            .any(|o| o.action == SetPieceAction::Shot && o.requires_touch));
+        e.apply_input(PlayerInput {
+            set_piece_action: Some(SetPieceAction::Shot),
+            shot_power: 0.9,
+            ..Default::default()
+        });
+        e.apply_human(0.0);
+        assert!(e.set_piece_state().is_none(), "la acción existe y se ejecuta");
+        assert!(e.indirect_untouched, "el remate fue el primer toque");
+        // El balón entra al arco: no vale gol.
+        e.ball.owner = None;
+        e.ball.last_touch = e.restart_taker;
+        e.ball.pos = Vec2::new(goal.x + 0.3 * dir, goal.y);
+        e.ball.height = 0.5;
+        assert!(e.check_ball_rules());
+        assert_eq!(e.teams[0].score, 0, "el indirecto no puede ser gol directo");
+        assert!(e.events().iter().any(|ev| matches!(
+            ev.kind,
+            MatchEventKind::GoalDisallowed {
+                reason: GoalDisallowedReason::IndirectFreeKick,
+                ..
+            }
+        )));
+    }
+
+    #[test]
+    fn free_kick_precision_depends_on_the_taker_skill() {
+        // Misma semilla y misma escena: sólo cambia la pegada del ejecutor.
+        let shot_lateral_error = |skill: u8| {
+            let mut e = human_free_kick(25.0, 703);
+            let taker = e.set_piece_taker().expect("hay ejecutor").index;
+            e.teams[0].players[taker].attributes.shooting = skill;
+            e.teams[0].players[taker].attributes.finishing = skill;
+            e.teams[0].players[taker].attributes.vision = skill;
+            e.apply_input(PlayerInput {
+                set_piece_action: Some(SetPieceAction::Shot),
+                shot_power: 0.8,
+                ..Default::default()
+            });
+            e.apply_human(0.0);
+            e.ball.velocity.y.abs()
+        };
+        let low = shot_lateral_error(20);
+        let high = shot_lateral_error(95);
+        assert!(low > 0.0, "el remate flojo reparte: {low}");
+        assert!(high < low, "el especialista es más preciso: {high} vs {low}");
     }
 
     #[test]

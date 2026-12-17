@@ -91,6 +91,9 @@ pub struct MatchPlayer {
     pub slide_timer: f32,
     /// Dirección de la barrida.
     pub slide_dir: Vec2,
+    /// La barrida en curso ya registró su contacto con un rival: un choque
+    /// sostenido no se cuenta ni se cobra dos veces.
+    pub slide_contact_done: bool,
     /// Fase del ciclo de toques al llevar la pelota (radianes): evita que el
     /// balón vaya pegado al pie como si fuera un imán.
     pub dribble_phase: f32,
@@ -148,6 +151,7 @@ impl MatchPlayer {
             injury: 0,
             slide_timer: 0.0,
             slide_dir: Vec2::ZERO,
+            slide_contact_done: false,
             dribble_phase: 0.0,
             shielding: false,
             close_control_timer: 0.0,

@@ -190,6 +190,9 @@ impl MatchEngine {
     /// Resuelve el contacto de las barridas en curso contra el balón (con o
     /// sin dueño) en vez de mirar sólo el centro del portador.
     pub(super) fn resolve_slide_contacts(&mut self) {
+        // Primero el choque con los cuerpos: una barrida que alcanza a un rival
+        // lo toca de verdad y, si lleva el balón, se resuelve como quite.
+        self.resolve_slide_body_contacts();
         let mut sliders: Vec<(usize, usize)> = Vec::new();
         for t in 0..2 {
             for (i, p) in self.teams[t].players.iter().enumerate() {

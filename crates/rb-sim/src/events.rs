@@ -46,6 +46,18 @@ pub enum MatchEventKind {
     /// Palo o travesaño.
     Woodwork { team: TeamId },
     Foul { team: TeamId, player: PlayerId },
+    /// Contacto físico entre dos jugadores (carga, barrida o estirada): la
+    /// repetición lo usa para mostrar el choque que explica una tarjeta.
+    PlayerContact {
+        team: TeamId,
+        player: PlayerId,
+        victim_team: TeamId,
+        victim: PlayerId,
+        /// 0..1 según la velocidad relativa del impacto.
+        intensity: f32,
+        /// El contacto fue en barrida.
+        sliding: bool,
+    },
     /// Lesión: `severe` indica que el jugador debe salir.
     Injury {
         team: TeamId,
