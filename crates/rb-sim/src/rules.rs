@@ -416,7 +416,7 @@ pub fn high_foot_dangerous(ball_height: f32, opponent_distance: f32, roll: f32) 
 /// con un ataque en marcha con espacio y pocos defensores por delante. No
 /// cualquier falta ofensiva es SPA: una jugada sin espacio ni dirección clara
 /// de gol se sanciona como falta común.
-pub const SPA_THRESHOLD: f32 = 0.40;
+pub const SPA_THRESHOLD: f32 = 0.45;
 
 /// Observaciones del ataque en el instante de la falta: es lo que distingue
 /// una falta táctica que corta un ataque prometedor (amarilla, Ley 12.3) de
@@ -501,15 +501,15 @@ pub fn tackle_is_excessive_force(
 
 /// Velocidad (m/s) a la que una entrada de pie a fondo se considera temeraria:
 /// el jugador llega sin margen para frenar ni jugar el balón.
-pub const RECKLESS_TACKLE_SPEED: f32 = 7.0;
+pub const RECKLESS_TACKLE_SPEED: f32 = 9.5;
 
 /// Velocidad (m/s) mínima para que una entrada por detrás sea temeraria: por
 /// detrás lento es una falta común; lanzado, es peligroso.
-pub const RECKLESS_FROM_BEHIND_SPEED: f32 = 6.0;
+pub const RECKLESS_FROM_BEHIND_SPEED: f32 = 8.0;
 
 /// Velocidad (m/s) mínima para que una barrida sea temeraria. Una plancha
 /// lanzada es peligrosa; una barrida lenta que engancha, es falta común.
-pub const RECKLESS_SLIDING_SPEED: f32 = 4.0;
+pub const RECKLESS_SLIDING_SPEED: f32 = 4.5;
 
 /// Entrada temeraria (amarilla, Ley 12.3): el infractor no tuvo cuidado por la
 /// seguridad del rival. La plancha y llegar por detrás ya son temerarias
@@ -930,11 +930,15 @@ mod tests {
         // Barrida lenta que engancha: falta común, no tarjeta.
         assert!(!tackle_is_reckless(true, false, true, 2.0));
         // Choque frontal a gran velocidad: temerario.
-        assert!(tackle_is_reckless(false, false, true, 8.0));
+        assert!(tackle_is_reckless(false, false, true, 9.5));
         // Empujón en carrera a poca velocidad de impacto: falta común.
         assert!(!tackle_is_reckless(false, false, true, 2.5));
+        // Choque frontal rápido pero no descontrolado: falta común.
+        assert!(!tackle_is_reckless(false, false, true, 8.0));
         // Entrada por detrás lanzada: temeraria.
-        assert!(tackle_is_reckless(false, true, true, 6.5));
+        assert!(tackle_is_reckless(false, true, true, 8.5));
+        // Por detrás pero lento: falta común, sin tarjeta.
+        assert!(!tackle_is_reckless(false, true, true, 7.5));
         // Un roce sin intención nunca es temerario.
         assert!(!tackle_is_reckless(true, true, false, 9.0));
     }

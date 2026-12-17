@@ -77,6 +77,17 @@ impl MatchKind {
     }
 }
 
+/// Factor de riesgo de lesión por fatiga y resistencia.
+///
+/// Un jugador fundido se lesiona más (el músculo no tiene margen para frenar,
+/// girar o estirarse) y el de resistencia baja aguanta peor el mismo cansancio.
+/// Fresco el factor es 1: no cambia el riesgo. Acotado para no romper el partido.
+pub fn fatigue_injury_factor(stamina: f32, endurance: u8) -> f32 {
+    let fatigue = (1.0 - stamina.clamp(0.0, 1.0)).powi(2);
+    let susceptibility = 0.55 + (1.0 - crate::fitness::endurance01(endurance)) * 0.9;
+    1.0 + fatigue * susceptibility
+}
+
 /// Una lesión en curso de un jugador.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct InjuryRecord {
@@ -358,6 +369,21 @@ mod tests {
         let competitive = MatchKind::Competitive.injury_risk_factor();
         assert!(friendly < competitive * 0.25);
         assert_eq!(MatchKind::default(), MatchKind::Competitive);
+    }
+
+    #[test]
+    fn a_tired_player_is_more_injury_prone_and_endurance_helps() {
+        // Fresco no cambia el riesgo.
+        assert_eq!(fatigue_injury_factor(1.0, 50), 1.0);
+        // Fundido el riesgo sube.
+        let tired = fatigue_injury_factor(0.1, 50);
+        assert!(tired > 1.3, "cansado: {tired}");
+        // Misma fatiga: el de resistencia baja se lesiona más que el resistente.
+        let weak = fatigue_injury_factor(0.1, 20);
+        let durable = fatigue_injury_factor(0.1, 90);
+        assert!(weak > durable * 1.2, "{weak} vs {durable}");
+        // Acotado: no dispara el riesgo.
+        assert!(fatigue_injury_factor(0.0, 1) < 3.0);
     }
 
     #[test]

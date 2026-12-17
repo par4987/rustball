@@ -116,6 +116,15 @@ const CARD_SCENE_SECONDS: f32 = 2.0;
 /// cubren la vuelta de un lateral o un volante que se había sumado al ataque.
 const REARM_WINDOW: f32 = 8.0;
 
+/// Tope duro (s reales) del seguimiento del rearme: vencida la ventana se sigue
+/// insistiendo hasta acá para no dejar el bloque abierto sin registrar. Pasado
+/// el tope la transición se abandona y queda como fallida.
+const REARM_HARD_WINDOW: f32 = 20.0;
+
+/// Energía mínima para sumarse a la contra-presión: el que está fundido no
+/// tiene piernas para salir a recuperar, así que cubre y repliega.
+const COUNTER_PRESS_MIN_STAMINA: f32 = 0.30;
+
 #[derive(Debug, Clone)]
 pub struct MatchConfig {
     pub home: TeamId,
@@ -830,10 +839,16 @@ struct DefensiveRecovery {
     active: bool,
     /// Segundos reales restantes de la ventana de rearme.
     timer: f32,
+    /// Segundos reales restantes del tope duro: agotada la ventana se sigue
+    /// hasta este tope para no dejar el bloque abierto sin registrar.
+    hard_timer: f32,
     /// Instante real de la pérdida.
     started: f32,
     /// Se decidió contra-presionar en esta transición.
     counter_press: bool,
+    /// Ya venció la ventana y se sigue persiguiendo el rearme (se registra
+    /// como rearme tardío, no como éxito a tiempo).
+    late: bool,
 }
 
 pub struct MatchEngine {
@@ -4977,21 +4992,32 @@ impl MatchEngine {
         self.transition[team] = 2.5;
         self.transition[loser] = if counter_press { 2.5 } else { 0.0 };
         self.stats.recoveries[team] += 1;
-        // Métricas del rearme defensivo: cuántos quedaron fuera de puesto al
-        // perder y cuánto tarda el bloque en ordenarse.
+        // Métricas del rearme defensivo: cuántos quedaron fuera de puesto y
+        // cuántos adelantados respecto del balón al perder, y cuánto tarda el
+        // bloque en ordenarse.
         let out_of_position = self.out_of_position_players(loser);
+        let ahead_of_ball = self.players_ahead_of_ball(loser);
         let metrics = &mut self.stats.defensive_transitions[loser];
         metrics.losses += 1;
         metrics.out_of_position_at_loss += out_of_position;
         metrics.max_out_of_position = metrics.max_out_of_position.max(out_of_position);
+        metrics.ahead_of_ball_at_loss += ahead_of_ball;
+        metrics.max_ahead_of_ball = metrics.max_ahead_of_ball.max(ahead_of_ball);
         if counter_press {
             metrics.counter_presses += 1;
+        }
+        // Si había un rearme en curso del mismo equipo, la nueva pérdida lo
+        // cierra sin éxito: el bloque no llegó a armarse en esa transición.
+        if self.transition_defence[loser].active {
+            self.close_unfinished_recovery(loser);
         }
         self.transition_defence[loser] = DefensiveRecovery {
             active: true,
             timer: REARM_WINDOW,
+            hard_timer: REARM_HARD_WINDOW,
             started: self.real_time,
             counter_press,
+            late: false,
         };
         // Contra-presión: si el que perdió el balón tiene gente cerca y su
         // plan lo permite, va a recuperarlo en vez de replegarse.
@@ -5054,7 +5080,9 @@ impl MatchEngine {
     // ---------------------------------------------------------------------
 
     /// Lleva el seguimiento del rearme del bloque: cierra la transición cuando
-    /// el equipo volvió a su forma o cuando venció la ventana.
+    /// el equipo volvió a su forma, cuando venció el tope duro o cuando se
+    /// abandona. Vencida la ventana no se deja de seguir: el rearme que llega
+    /// tarde se registra como tardío en vez de darse por bueno.
     fn update_defensive_recovery(&mut self, dt: f32) {
         for team in 0..2 {
             let recovery = self.transition_defence[team];
@@ -5064,23 +5092,50 @@ impl MatchEngine {
             if self.block_rearmed(team) {
                 let elapsed = (self.real_time - recovery.started).max(0.0);
                 let metrics = &mut self.stats.defensive_transitions[team];
-                metrics.rearmed += 1;
-                metrics.rearm_seconds += elapsed;
+                if recovery.late {
+                    metrics.late_rearms += 1;
+                    metrics.late_rearm_seconds += elapsed;
+                } else {
+                    metrics.rearmed += 1;
+                    metrics.rearm_seconds += elapsed;
+                }
                 self.transition_defence[team].active = false;
-            } else if recovery.timer <= dt {
-                // Venció la ventana sin rearmar: se registra el tiempo completo
-                // y el rearme fallido, para que la métrica no esconda el
-                // problema de que el equipo quedó abierto.
-                let elapsed = (self.real_time - recovery.started).max(0.0);
-                let metrics = &mut self.stats.defensive_transitions[team];
-                metrics.rearmed += 1;
-                metrics.rearm_seconds += elapsed;
-                metrics.failed_rearms += 1;
+            } else if recovery.hard_timer <= dt {
+                // Ni en el tope se armó el bloque: se abandona y queda la
+                // métrica del problema, en vez de contarlo como rearme.
+                self.stats.defensive_transitions[team].abandoned_rearms += 1;
                 self.transition_defence[team].active = false;
             } else {
-                self.transition_defence[team].timer = recovery.timer - dt;
+                let mut next = recovery;
+                next.hard_timer = (recovery.hard_timer - dt).max(0.0);
+                if recovery.timer <= dt {
+                    if !recovery.late {
+                        self.stats.defensive_transitions[team].failed_rearms += 1;
+                        next.late = true;
+                    }
+                    next.timer = 0.0;
+                } else {
+                    next.timer = recovery.timer - dt;
+                }
+                self.transition_defence[team] = next;
             }
         }
+    }
+
+    /// Cierra un rearme en curso que no llegó a completarse (por ejemplo porque
+    /// el equipo volvió a perder el balón antes de rearmar).
+    fn close_unfinished_recovery(&mut self, team: usize) {
+        let recovery = self.transition_defence[team];
+        if !recovery.active {
+            return;
+        }
+        let metrics = &mut self.stats.defensive_transitions[team];
+        if recovery.late {
+            metrics.abandoned_rearms += 1;
+        } else {
+            metrics.failed_rearms += 1;
+        }
+        self.transition_defence[team].active = false;
     }
 
     /// Puesto defensivo de un jugador: su base de formación coordinada con la
@@ -5109,6 +5164,19 @@ impl MatchEngine {
                     crate::transition::REARM_TOLERANCE,
                 ) > 0.0
             })
+            .count() as u32
+    }
+
+    /// Jugadores de campo adelantados respecto del balón (más de 2 m hacia el
+    /// arco rival): son los que se sumaron al ataque y tienen que volver.
+    fn players_ahead_of_ball(&self, team: usize) -> u32 {
+        let dir = self.teams[team].attacking_dir;
+        let ball_advance = self.ball.pos.x * dir;
+        self.teams[team]
+            .on_pitch_indices()
+            .into_iter()
+            .filter(|index| !self.teams[team].players[*index].is_goalkeeper())
+            .filter(|index| self.teams[team].players[*index].pos.x * dir > ball_advance + 2.0)
             .count() as u32
     }
 
@@ -5146,6 +5214,10 @@ impl MatchEngine {
             return false;
         }
         if self.teams[team].players[index].is_goalkeeper() {
+            return false;
+        }
+        // Sin piernas no se contra-presiona: el cansado cubre y repliega.
+        if self.teams[team].players[index].stamina < COUNTER_PRESS_MIN_STAMINA {
             return false;
         }
         let limit =
@@ -7712,7 +7784,7 @@ impl MatchEngine {
             * 0.10
             * self.difficulty_params(team).pass_error
             * self.weather.pass_error_factor()
-            * crate::fitness::error_factor(self.teams[team].players[owner.player].stamina);
+            * self.teams[team].players[owner.player].error_factor();
         let dir = (target - from)
             .normalized_or(Vec2::X)
             .rotate(self.rng.range_f32(-error, error));
@@ -7773,10 +7845,9 @@ impl MatchEngine {
         let dir = (target - from).normalized_or(Vec2::X);
         // Error de puntería según el atributo de pase.
         let passing = self.teams[owner.team].players[owner.player].attributes.passing as f32;
-        // El cansancio agranda el error: el pase del fatigado se va más largo.
-        let fatigue = crate::fitness::error_factor(
-            self.teams[owner.team].players[owner.player].stamina,
-        );
+        // El cansancio (y la lesión) agrandan el error: el pase del fatigado se
+        // va más largo.
+        let fatigue = self.teams[owner.team].players[owner.player].error_factor();
         let error = (1.0 - passing / 99.0)
             * 0.18
             * (1.2 - self.ai_skill(owner.team) * 0.5)
@@ -7957,7 +8028,7 @@ impl MatchEngine {
             * (1.15 - self.ai_skill(team) * 0.3)
             * self.difficulty_params(team).shot_error
             * (1.0 - self.momentum(team) * 0.12)
-            * crate::fitness::error_factor(self.teams[team].players[owner.player].stamina)
+            * self.teams[team].players[owner.player].error_factor()
             * spread_scale.clamp(0.1, 2.0);
         let aim_y = (goal.y
             + aim_offset.clamp(-1.0, 1.0) * (geometry::GOAL_WIDTH / 2.0 - 0.25) * aim_scale
@@ -8247,13 +8318,16 @@ impl MatchEngine {
                 }
             }
             // Choque de cabezas: lesión sin falta y balón a tierra.
-            if self.rng.chance(0.001 * self.match_kind.injury_risk_factor()) {
-                let injured_team = if self.rng.chance(0.5) { team } else { other_team };
-                let injured = if injured_team == team { index } else { other_index };
-                if self.injure_player(injured_team, injured, false) {
-                    self.drop_ball(ball_pos);
-                    return;
-                }
+            let clash_risk = 0.001 * self.match_kind.injury_risk_factor();
+            let injured_team = if self.rng.chance(0.5) { team } else { other_team };
+            let injured = if injured_team == team { index } else { other_index };
+            let risk = {
+                let p = &self.teams[injured_team].players[injured];
+                clash_risk * injury::fatigue_injury_factor(p.stamina, p.attributes.stamina)
+            };
+            if self.rng.chance(risk) && self.injure_player(injured_team, injured, false) {
+                self.drop_ball(ball_pos);
+                return;
             }
         }
         // Ejecución: ganar la contienda no garantiza conectar bien el balón.
@@ -8790,13 +8864,19 @@ impl MatchEngine {
             player: player_id,
         });
 
-        // Lesión del rival que recibió la falta (no del que la cometió).
+        // Lesión del rival que recibió la falta (no del que la cometió). El
+        // riesgo crece con el cansancio del agredido y con su poca resistencia.
         if let Some(victim) = self.ball.owner {
             if victim.team != team {
+                let risk = {
+                    let p = &self.teams[victim.team].players[victim.player];
+                    0.015
+                        * self.match_kind.injury_risk_factor()
+                        * injury::fatigue_injury_factor(p.stamina, p.attributes.stamina)
+                };
                 let roll = self.rng.next_f32();
-                let chance = 0.015 * self.match_kind.injury_risk_factor();
-                if roll < chance {
-                    let severe = roll < chance * 0.35;
+                if roll < risk {
+                    let severe = roll < risk * 0.35;
                     self.injure_player(victim.team, victim.player, severe);
                 }
             }
@@ -8874,8 +8954,22 @@ impl MatchEngine {
             if persistence.is_card() {
                 context.persistent = true;
                 decision = MatchEngine::card_for(context, roll);
-                self.stats.persistence_yellows[team] += 1;
             }
+        }
+        // Segunda amarilla con criterio: al jugador que ya está amonestado no
+        // se lo expulsa por una falta menor (temeraria común o persistencia).
+        // El árbitro guarda la segunda amarilla para una infracción clara
+        // (SPA, DOGSO, disidencia, plancha por detrás o juego brusco): así una
+        // expulsión significa algo y no cae por acumulación de roces.
+        if decision == CardDecision::Yellow
+            && self.teams[team].players[player].yellow_cards > 0
+            && MatchEngine::soft_second_yellow(&context)
+        {
+            decision = CardDecision::None;
+        }
+        // La métrica de persistencia cuenta tarjetas mostradas, no intenciones.
+        if context.persistent && decision != CardDecision::None {
+            self.stats.persistence_yellows[team] += 1;
         }
         // Protestar la decisión con el árbitro cerca puede costar otra amarilla.
         let dissent_roll = self.rng.next_f32();
@@ -9041,6 +9135,16 @@ impl MatchEngine {
             return CardDecision::Yellow;
         }
         CardDecision::None
+    }
+
+    /// ¿La amarilla es "blanda" (no justifica una segunda amarilla y expulsión)?
+    ///
+    /// Son las faltas menores: entrada temeraria común, ataque prometedor
+    /// cortado o reiteración de faltas leves. Una infracción clara (DOGSO,
+    /// disidencia, plancha por detrás o fuerza excesiva) sí puede ser segunda
+    /// amarilla.
+    fn soft_second_yellow(ctx: &FoulContext) -> bool {
+        !ctx.dogso && !ctx.dissent && !ctx.excessive_force && !(ctx.sliding && ctx.from_behind)
     }
 
     /// Motivo visible de la tarjeta decidida para una falta.
@@ -9442,9 +9546,13 @@ impl MatchEngine {
         let in_own_box = geometry::in_penalty_area(spot, self.defending_goal_side(team));
         // DOGSO por mano: roja siempre, salvo el arquero dentro de su área
         // (Ley 12: el arquero está exento de la roja por mano en su área).
+        let already_booked = self.teams[team].players[player].yellow_cards > 0;
         if denies_goal && !(is_keeper && in_own_box) {
             self.show_card(team, player, CardDecision::Red, CardReason::Handball);
-        } else {
+        } else if !already_booked {
+            // Mano ordinaria: amarilla. Si el jugador ya está amonestado no se
+            // lo expulsa por una mano que no negó un gol: la segunda amarilla
+            // queda para una infracción más grave.
             self.show_card(team, player, CardDecision::Yellow, CardReason::Handball);
         }
         self.last_infraction = Some(Infraction {
@@ -10438,7 +10546,7 @@ impl MatchEngine {
     /// Disidencia: protestar una decisión con el árbitro cerca puede costar
     /// amarilla. Devuelve true si el jugador merece la tarjeta.
     fn dissent_card(distance_to_referee: f32, roll: f32) -> bool {
-        distance_to_referee < 8.0 && roll < 0.10
+        distance_to_referee < 6.0 && roll < 0.07
     }
 
     fn check_dissent(&mut self, team: usize) {
@@ -17288,26 +17396,26 @@ mod tests {
     }
 
     #[test]
-    fn a_persistence_yellow_then_another_one_sends_the_player_off() {
+    fn persistence_alone_does_not_expel_a_booked_player() {
         let mut e = engine(CompetitionRules::standard(), 405);
         let player = 5;
         for _ in 0..3 {
             light_foul(&mut e, 0, player);
         }
         assert_eq!(e.teams[0].players[player].yellow_cards, 1);
-        for _ in 0..3 {
+        // Otra tanda de faltas leves: al que ya tiene amarilla no se lo expulsa
+        // por reiteración menor (la segunda amarilla queda para una infracción
+        // clara), así que sigue en cancha.
+        for _ in 0..6 {
             light_foul(&mut e, 0, player);
         }
-        assert_eq!(e.teams[0].players[player].yellow_cards, 2);
-        assert!(e.teams[0].players[player].sent_off);
-        assert_eq!(e.stats.red_cards[0], 1);
-        let last_yellow = e
-            .card_log()
-            .iter()
-            .filter(|card| card.card == CardKind::Yellow)
-            .last()
-            .expect("hubo dos amarillas");
-        assert!(last_yellow.second_yellow, "la segunda es doble amarilla");
+        assert_eq!(e.teams[0].players[player].yellow_cards, 1);
+        assert!(!e.teams[0].players[player].sent_off);
+        assert_eq!(e.stats.red_cards[0], 0);
+        assert_eq!(
+            e.stats.persistence_yellows[0], 1,
+            "la métrica cuenta la amarilla mostrada, no la intención"
+        );
     }
 
     #[test]
@@ -17388,6 +17496,23 @@ mod tests {
         let card = e.card_log.last().expect("debía haber tarjeta");
         assert_eq!(card.card, CardKind::Yellow);
         assert_eq!(card.reason, CardReason::Spa);
+    }
+
+    #[test]
+    fn a_spa_after_a_yellow_does_not_expel() {
+        let mut e = counter_scene(311);
+        let fouler = 0;
+        e.teams[0].players[fouler].yellow_cards = 1;
+        assert!(
+            e.promising_attack_context(0).is_spa(),
+            "la falta corta un ataque prometedor"
+        );
+        e.commit_foul(0, fouler);
+        assert_eq!(
+            e.teams[0].players[fouler].yellow_cards, 1,
+            "no se expulsa por una segunda amarilla blanda"
+        );
+        assert!(!e.teams[0].players[fouler].sent_off);
     }
 
     #[test]
@@ -20410,6 +20535,63 @@ mod tests {
     }
 
     #[test]
+    fn an_injured_player_has_more_error_and_a_tired_one_more_injury_risk() {
+        let world = World::sample();
+        let data = world.players.values().next().unwrap();
+        let mut player = MatchPlayer::from_data(data, 0);
+        player.stamina = 0.8;
+        let healthy = player.error_factor();
+        player.injury = 1;
+        let minor = player.error_factor();
+        player.injury = 2;
+        let serious = player.error_factor();
+        assert!(minor > healthy, "el tocado reparte peor: {minor} vs {healthy}");
+        assert!(serious > minor, "el grave peor todavía: {serious} vs {minor}");
+        // El riesgo de lesión sube con el cansancio y baja con la resistencia.
+        assert!(
+            crate::injury::fatigue_injury_factor(0.15, 50)
+                > crate::injury::fatigue_injury_factor(0.9, 50)
+        );
+        assert!(
+            crate::injury::fatigue_injury_factor(0.15, 20)
+                > crate::injury::fatigue_injury_factor(0.15, 90)
+        );
+    }
+
+    #[test]
+    fn a_low_endurance_player_loses_stamina_faster_than_a_durable_one() {
+        let mut e = engine(CompetitionRules::standard(), 421);
+        e.phase = MatchPhase::Playing;
+        let pair: Vec<usize> = e.teams[0]
+            .on_pitch_indices()
+            .into_iter()
+            .filter(|i| !e.teams[0].players[*i].is_goalkeeper())
+            .take(2)
+            .collect();
+        assert_eq!(pair.len(), 2);
+        // Mismo esfuerzo (mismo blanco, mismo sprint), distinta resistencia.
+        for (k, index) in pair.iter().enumerate() {
+            let p = &mut e.teams[0].players[*index];
+            p.stamina = 1.0;
+            p.attributes.stamina = if k == 0 { 20 } else { 95 };
+            p.pos = Vec2::new(30.0, 20.0 + k as f32 * 8.0);
+            p.vel = Vec2::ZERO;
+            p.target = Vec2::new(95.0, 20.0 + k as f32 * 8.0);
+            p.sprint = true;
+        }
+        for _ in 0..400 {
+            e.move_players(1.0 / 60.0, 0.15);
+        }
+        let low = e.teams[0].players[pair[0]].stamina;
+        let high = e.teams[0].players[pair[1]].stamina;
+        assert!(
+            low < high,
+            "el de menor resistencia se cansa más: {low} vs {high}"
+        );
+        assert!(high - low > 0.02, "diferencia notable: {low} vs {high}");
+    }
+
+    #[test]
     fn the_ai_rotates_a_tired_player() {
         let mut e = engine(CompetitionRules::standard(), 411);
         e.phase = MatchPhase::Playing;
@@ -20592,6 +20774,10 @@ mod tests {
             at_loss.max_out_of_position >= 2,
             "había jugadores adelantados al perder: {at_loss:?}"
         );
+        assert!(
+            at_loss.max_ahead_of_ball >= 2,
+            "se registran los que se sumaron al ataque: {at_loss:?}"
+        );
         let mut guard = 0;
         while e.transition_defence[0].active && guard < 4000 {
             e.step(1.0 / 60.0);
@@ -20613,6 +20799,66 @@ mod tests {
             metrics.average_rearm_seconds()
         );
         assert!(e.block_rearmed(0), "nadie queda colgado");
+    }
+
+    #[test]
+    fn an_exhausted_player_does_not_counter_press() {
+        let mut e = loss_scene(37, PressingLevel::High);
+        let fresh_pressers = (0..e.teams[0].players.len())
+            .filter(|i| e.is_counter_presser(0, *i))
+            .count();
+        assert!(fresh_pressers > 0, "con piernas hay contra-presión");
+        // Fundidos: no tienen piernas para salir a recuperar; cubren y vuelven.
+        for p in e.teams[0].players.iter_mut() {
+            if p.on_pitch {
+                p.stamina = 0.15;
+            }
+        }
+        let tired_pressers = (0..e.teams[0].players.len())
+            .filter(|i| e.is_counter_presser(0, *i))
+            .count();
+        assert_eq!(tired_pressers, 0, "el cansancio no contra-presa");
+    }
+
+    #[test]
+    fn a_rearm_after_the_window_is_recorded_as_late_not_as_on_time() {
+        let mut e = loss_scene(37, PressingLevel::Low);
+        // Un jugador queda muy lejos de su puesto: el bloque no puede armarse
+        // dentro de la ventana de 8 s y el seguimiento debe continuar.
+        let straggler = e.teams[0]
+            .on_pitch_indices()
+            .into_iter()
+            .find(|i| !e.teams[0].players[*i].is_goalkeeper())
+            .unwrap();
+        let slot = e.defensive_slot(0, straggler);
+        e.teams[0].players[straggler].pos =
+            geometry::clamp_to_pitch(slot + Vec2::new(0.0, 45.0));
+        assert!(!e.block_rearmed(0), "el bloque está abierto a propósito");
+        // La ventana vence en el próximo paso: el rearme todavía no llegó.
+        e.transition_defence[0].timer = 0.001;
+        e.transition_defence[0].late = false;
+        e.step(1.0 / 60.0);
+        let metrics = e.stats.defensive_transitions[0];
+        assert_eq!(
+            metrics.failed_rearms, 1,
+            "el rearme fuera de ventana no puede contarse como éxito a tiempo: {metrics:?}"
+        );
+        assert!(
+            e.transition_defence[0].active && e.transition_defence[0].late,
+            "se sigue persiguiendo el rearme hasta el tope"
+        );
+        let mut guard = 0;
+        while e.transition_defence[0].active && guard < 8000 {
+            e.step(1.0 / 60.0);
+            guard += 1;
+        }
+        let metrics = e.stats.defensive_transitions[0];
+        assert!(
+            metrics.late_rearms + metrics.abandoned_rearms >= 1,
+            "el desenlace tardío queda registrado: {metrics:?}"
+        );
+        // El promedio a tiempo no se contamina con los rearmes fuera de plazo.
+        assert!(metrics.average_rearm_seconds() <= REARM_WINDOW + 0.01);
     }
 
 }

@@ -259,6 +259,20 @@ impl MatchPlayer {
         fitness::rotation_urgency(self.stamina, self.attributes.stamina)
     }
 
+    /// Factor de error de pase/remate: cansancio más lesión.
+    ///
+    /// El cansancio agranda el error (ver [`fitness::error_factor`]) y el
+    /// lesionado reparte peor todavía: el que juega tocado pierde precisión y
+    /// el grave casi no puede golpear el balón.
+    pub fn error_factor(&self) -> f32 {
+        let injury = match self.injury {
+            0 => 1.0,
+            1 => 1.18,
+            _ => 1.5,
+        };
+        fitness::error_factor(self.stamina) * injury
+    }
+
     pub fn is_injured(&self) -> bool {
         self.injury > 0
     }

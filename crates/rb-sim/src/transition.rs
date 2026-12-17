@@ -74,12 +74,24 @@ pub struct TransitionMetrics {
     pub out_of_position_at_loss: u32,
     /// Peor caso de jugadores fuera de posición al momento de perder.
     pub max_out_of_position: u32,
-    /// Veces que el bloque quedó rearmado.
+    /// Suma de jugadores adelantados respecto del balón al momento de perder
+    /// (los que se habían sumado al ataque y deben volver).
+    pub ahead_of_ball_at_loss: u32,
+    /// Peor caso de jugadores adelantados respecto del balón al perder.
+    pub max_ahead_of_ball: u32,
+    /// Veces que el bloque quedó rearmado dentro de la ventana.
     pub rearmed: u32,
-    /// Rearmes que no se completaron dentro de la ventana.
+    /// Rearmes que no se completaron dentro de la ventana (se siguió
+    /// persiguiendo el rearme después).
     pub failed_rearms: u32,
-    /// Suma de segundos reales hasta el rearme.
+    /// Rearmes que se completaron después de vencida la ventana.
+    pub late_rearms: u32,
+    /// Rearmes abandonados: ni siquiera en el tope el bloque se armó.
+    pub abandoned_rearms: u32,
+    /// Suma de segundos reales hasta el rearme dentro de la ventana.
     pub rearm_seconds: f32,
+    /// Suma de segundos reales hasta el rearme tardío.
+    pub late_rearm_seconds: f32,
     /// Transiciones en que se eligió contra-presionar.
     pub counter_presses: u32,
     /// Goles recibidos mientras la transición defensiva estaba abierta.
@@ -96,7 +108,16 @@ impl TransitionMetrics {
         }
     }
 
-    /// Tiempo medio de rearme del bloque (segundos reales).
+    /// Jugadores adelantados respecto del balón promedio al perder.
+    pub fn average_ahead_of_ball(&self) -> f32 {
+        if self.losses == 0 {
+            0.0
+        } else {
+            self.ahead_of_ball_at_loss as f32 / self.losses as f32
+        }
+    }
+
+    /// Tiempo medio de rearme del bloque dentro de la ventana (segundos reales).
     pub fn average_rearm_seconds(&self) -> f32 {
         if self.rearmed == 0 {
             0.0
@@ -105,14 +126,39 @@ impl TransitionMetrics {
         }
     }
 
+    /// Tiempo medio de los rearmes que se completaron tarde.
+    pub fn average_late_rearm_seconds(&self) -> f32 {
+        if self.late_rearms == 0 {
+            0.0
+        } else {
+            self.late_rearm_seconds / self.late_rearms as f32
+        }
+    }
+
+    /// Proporción de transiciones que terminaron con el bloque armado (a
+    /// tiempo o tarde) sobre las que se resolvieron.
+    pub fn rearm_success_rate(&self) -> f32 {
+        let resolved = self.rearmed + self.late_rearms + self.abandoned_rearms;
+        if resolved == 0 {
+            1.0
+        } else {
+            (self.rearmed + self.late_rearms) as f32 / resolved as f32
+        }
+    }
+
     /// Suma otro acumulado (varios partidos en un reporte).
     pub fn accumulate(&mut self, other: &TransitionMetrics) {
         self.losses += other.losses;
         self.out_of_position_at_loss += other.out_of_position_at_loss;
         self.max_out_of_position = self.max_out_of_position.max(other.max_out_of_position);
+        self.ahead_of_ball_at_loss += other.ahead_of_ball_at_loss;
+        self.max_ahead_of_ball = self.max_ahead_of_ball.max(other.max_ahead_of_ball);
         self.rearmed += other.rearmed;
         self.failed_rearms += other.failed_rearms;
+        self.late_rearms += other.late_rearms;
+        self.abandoned_rearms += other.abandoned_rearms;
         self.rearm_seconds += other.rearm_seconds;
+        self.late_rearm_seconds += other.late_rearm_seconds;
         self.counter_presses += other.counter_presses;
         self.counter_goals_conceded += other.counter_goals_conceded;
     }
@@ -151,30 +197,67 @@ mod tests {
             losses: 2,
             out_of_position_at_loss: 6,
             max_out_of_position: 4,
+            ahead_of_ball_at_loss: 4,
+            max_ahead_of_ball: 3,
             rearmed: 2,
             failed_rearms: 0,
             rearm_seconds: 5.0,
             counter_presses: 1,
             counter_goals_conceded: 0,
+            ..TransitionMetrics::default()
         };
         assert_eq!(a.average_out_of_position(), 3.0);
+        assert_eq!(a.average_ahead_of_ball(), 2.0);
         assert_eq!(a.average_rearm_seconds(), 2.5);
         let b = TransitionMetrics {
             losses: 1,
             out_of_position_at_loss: 4,
             max_out_of_position: 5,
+            ahead_of_ball_at_loss: 2,
+            max_ahead_of_ball: 2,
             rearmed: 1,
             failed_rearms: 1,
+            late_rearms: 1,
+            abandoned_rearms: 0,
             rearm_seconds: 4.0,
+            late_rearm_seconds: 6.0,
             counter_presses: 1,
             counter_goals_conceded: 1,
         };
         a.accumulate(&b);
         assert_eq!(a.losses, 3);
         assert_eq!(a.max_out_of_position, 5);
+        assert_eq!(a.max_ahead_of_ball, 3);
         assert_eq!(a.failed_rearms, 1);
+        assert_eq!(a.late_rearms, 1);
         assert_eq!(a.counter_goals_conceded, 1);
         assert!((a.average_rearm_seconds() - 3.0).abs() < 1e-6);
+        assert!((a.average_late_rearm_seconds() - 6.0).abs() < 1e-6);
+        // Un rearme fallido no cuenta como rearme exitoso.
+        assert_eq!(a.rearmed, 3);
+    }
+
+    #[test]
+    fn a_failed_rearm_is_not_a_success() {
+        let metrics = TransitionMetrics {
+            rearmed: 2,
+            failed_rearms: 1,
+            late_rearms: 1,
+            abandoned_rearms: 0,
+            rearm_seconds: 4.0,
+            late_rearm_seconds: 6.0,
+            ..TransitionMetrics::default()
+        };
+        // El promedio a tiempo usa sólo los rearmes dentro de la ventana.
+        assert!((metrics.average_rearm_seconds() - 2.0).abs() < 1e-6);
+        assert!((metrics.rearm_success_rate() - 1.0).abs() < 1e-6);
+        let all_failed = TransitionMetrics {
+            failed_rearms: 1,
+            abandoned_rearms: 1,
+            ..TransitionMetrics::default()
+        };
+        assert_eq!(all_failed.average_rearm_seconds(), 0.0);
+        assert_eq!(all_failed.rearm_success_rate(), 0.0);
     }
 
     #[test]
