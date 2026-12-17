@@ -137,9 +137,7 @@ impl PresetSpec {
                 ));
             }
         }
-        if self.rules.substitutions > self.rules.bench_size {
-            problems.push("las sustituciones superan el tamaño del banco".into());
-        }
+        problems.extend(self.rules.validate());
         problems
     }
 
@@ -300,6 +298,8 @@ fn continental_cup_rules() -> CompetitionRules {
     CompetitionRules {
         substitutions: 5,
         bench_size: 12,
+        substitution_windows: 3,
+        extra_time_sub_windows: 1,
         away_goals: true,
         ..CompetitionRules::cup()
     }
@@ -310,6 +310,8 @@ fn single_match_rules() -> CompetitionRules {
     CompetitionRules {
         substitutions: 5,
         bench_size: 12,
+        substitution_windows: 3,
+        extra_time_sub_windows: 1,
         away_goals: false,
         ..CompetitionRules::cup()
     }

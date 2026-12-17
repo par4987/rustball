@@ -342,28 +342,163 @@ impl World {
     }
 
     /// Cambia la cantidad máxima de sustituciones de una competición.
+    ///
+    /// Si había más ventanas que cambios, las ventanas se recortan para
+    /// mantener la coherencia.
     pub fn set_substitutions(&mut self, id: CompetitionId, substitutions: u8) -> Result<(), String> {
+        if !(1..=11).contains(&substitutions) {
+            return Err("las sustituciones van de 1 a 11".into());
+        }
         let competition = self
             .competitions
             .get_mut(&id)
             .ok_or("competición inexistente")?;
-        if substitutions > 12 {
-            return Err("máximo razonable: 12 sustituciones".into());
+        if substitutions > competition.rules.bench_size {
+            return Err(format!(
+                "{} sustituciones con solo {} en el banco",
+                substitutions, competition.rules.bench_size
+            ));
         }
-        competition.rules.substitutions = substitutions;
+        let rules = &mut competition.rules;
+        rules.substitutions = substitutions;
+        rules.substitution_windows = rules.substitution_windows.clamp(1, substitutions);
         Ok(())
     }
 
+    /// Cambia la cantidad de jugadores en el banco (5..=20).
+    ///
+    /// No puede superar los convocados ya fijados.
     pub fn set_bench_size(&mut self, id: CompetitionId, bench: u8) -> Result<(), String> {
+        if !(5..=20).contains(&bench) {
+            return Err("el banco va de 5 a 20 jugadores".into());
+        }
         let competition = self
             .competitions
             .get_mut(&id)
             .ok_or("competición inexistente")?;
-        if bench > 20 {
-            return Err("máximo razonable: 20 jugadores en el banco".into());
+        if bench < competition.rules.substitutions {
+            return Err(format!(
+                "el banco ({bench}) no puede ser menor que las sustituciones ({})",
+                competition.rules.substitutions
+            ));
+        }
+        if competition.rules.max_matchday_squad > 0
+            && competition.rules.max_matchday_squad < MIN_SQUAD_SIZE + bench as u16
+        {
+            return Err(format!(
+                "{} convocados no alcanzan para 11 titulares + {} en el banco",
+                competition.rules.max_matchday_squad, bench
+            ));
         }
         competition.rules.bench_size = bench;
         Ok(())
+    }
+
+    /// Cambia la cantidad de ventanas de cambio (1..=sustituciones).
+    pub fn set_substitution_windows(
+        &mut self,
+        id: CompetitionId,
+        windows: u8,
+    ) -> Result<(), String> {
+        let competition = self
+            .competitions
+            .get_mut(&id)
+            .ok_or("competición inexistente")?;
+        if windows == 0 {
+            return Err("se necesita al menos una ventana".into());
+        }
+        if windows > competition.rules.substitutions {
+            return Err(format!(
+                "{} ventanas para {} sustituciones",
+                windows, competition.rules.substitutions
+            ));
+        }
+        competition.rules.substitution_windows = windows;
+        Ok(())
+    }
+
+    /// Cambia las ventanas extra cuando hay alargue (0..=2).
+    pub fn set_extra_time_sub_windows(
+        &mut self,
+        id: CompetitionId,
+        windows: u8,
+    ) -> Result<(), String> {
+        if windows > 2 {
+            return Err("máximo 2 ventanas extra en el alargue".into());
+        }
+        self.competitions
+            .get_mut(&id)
+            .ok_or("competición inexistente")?
+            .rules
+            .extra_time_sub_windows = windows;
+        Ok(())
+    }
+
+    /// Define si el entretiempo no consume ventana.
+    pub fn set_half_time_window(&mut self, id: CompetitionId, free: bool) -> Result<(), String> {
+        self.competitions
+            .get_mut(&id)
+            .ok_or("competición inexistente")?
+            .rules
+            .half_time_window = free;
+        Ok(())
+    }
+
+    /// Define si los cambios de emergencia (lesión o arquero expulsado) no
+    /// consumen ventana.
+    pub fn set_emergency_substitutions(
+        &mut self,
+        id: CompetitionId,
+        enabled: bool,
+    ) -> Result<(), String> {
+        self.competitions
+            .get_mut(&id)
+            .ok_or("competición inexistente")?
+            .rules
+            .emergency_substitutions = enabled;
+        Ok(())
+    }
+
+    /// Cambia los convocados por partido. `0` vuelve al automático
+    /// (11 titulares + banco).
+    pub fn set_matchday_squad(&mut self, id: CompetitionId, squad: u16) -> Result<(), String> {
+        let competition = self
+            .competitions
+            .get_mut(&id)
+            .ok_or("competición inexistente")?;
+        if squad == 0 {
+            competition.rules.max_matchday_squad = 0;
+            return Ok(());
+        }
+        if squad < MIN_SQUAD_SIZE + competition.rules.bench_size as u16 {
+            return Err(format!(
+                "{} convocados no alcanzan para 11 titulares + {} en el banco",
+                squad, competition.rules.bench_size
+            ));
+        }
+        if squad > competition.rules.max_squad {
+            return Err(format!(
+                "{} convocados para un plantel máximo de {}",
+                squad, competition.rules.max_squad
+            ));
+        }
+        competition.rules.max_matchday_squad = squad;
+        Ok(())
+    }
+
+    /// Cambia el plantel máximo de una competición.
+    ///
+    /// El valor se acota al rango [`MIN_SQUAD_SIZE`]..=[`MAX_SQUAD_LIMIT`] y se
+    /// devuelve el que quedó guardado. El tope es ampliable subiendo
+    /// [`MAX_SQUAD_LIMIT`].
+    pub fn set_max_squad(&mut self, id: CompetitionId, max_squad: u16) -> Result<u16, String> {
+        let competition = self
+            .competitions
+            .get_mut(&id)
+            .ok_or("competición inexistente")?;
+        let clamped = max_squad.clamp(MIN_SQUAD_SIZE, MAX_SQUAD_LIMIT);
+        competition.rules.max_squad = clamped;
+        Ok(clamped)
     }
 
     pub fn add_team_to_competition(
@@ -466,11 +601,8 @@ impl World {
                     problems.push(format!("competición {id}: equipo {team} duplicado"));
                 }
             }
-            if competition.rules.substitutions > competition.rules.bench_size {
-                problems.push(format!(
-                    "competición {id}: {} sustituciones con solo {} en el banco",
-                    competition.rules.substitutions, competition.rules.bench_size
-                ));
+            for problem in competition.rules.validate() {
+                problems.push(format!("competición {id}: {problem}"));
             }
         }
 
@@ -802,5 +934,139 @@ mod tests {
             .values()
             .all(|p| p.secondary_positions.is_empty()));
         assert!(back.validate().is_empty());
+    }
+
+    /// Agrega una competición vacía con las reglas por defecto y devuelve su id.
+    fn add_empty_competition(world: &mut World) -> CompetitionId {
+        let id = world.alloc_competition_id();
+        world.add_competition(Competition::empty(id));
+        id
+    }
+
+    #[test]
+    fn substitution_windows_setters_are_validated() {
+        let mut world = World::empty();
+        let id = add_empty_competition(&mut world);
+        assert_eq!(
+            world.competition(id).unwrap().rules.substitution_windows,
+            DEFAULT_SUBSTITUTION_WINDOWS
+        );
+
+        assert!(world.set_substitution_windows(id, 0).is_err());
+        assert!(world
+            .set_substitution_windows(id, DEFAULT_SUBSTITUTION_WINDOWS + 3)
+            .is_err());
+        world.set_substitution_windows(id, 4).unwrap();
+        assert_eq!(world.competition(id).unwrap().rules.substitution_windows, 4);
+
+        // Bajar los cambios recorta las ventanas.
+        world.set_substitutions(id, 2).unwrap();
+        assert_eq!(world.competition(id).unwrap().rules.substitution_windows, 2);
+        assert!(world.set_substitutions(id, 0).is_err());
+        assert!(world.set_substitutions(id, 12).is_err());
+    }
+
+    #[test]
+    fn matchday_squad_follows_bench_and_validates() {
+        let mut world = World::empty();
+        let id = add_empty_competition(&mut world);
+        assert_eq!(
+            world.competition(id).unwrap().rules.matchday_squad(),
+            MIN_SQUAD_SIZE + 12
+        );
+
+        assert!(world.set_matchday_squad(id, 18).is_err());
+        world.set_matchday_squad(id, 23).unwrap();
+        assert_eq!(
+            world.competition(id).unwrap().rules.max_matchday_squad,
+            23
+        );
+
+        world.set_matchday_squad(id, 0).unwrap();
+        world.set_bench_size(id, 9).unwrap();
+        assert_eq!(world.competition(id).unwrap().rules.matchday_squad(), 20);
+        assert!(world.set_bench_size(id, 4).is_err());
+        assert!(world.set_bench_size(id, 21).is_err());
+    }
+
+    #[test]
+    fn max_squad_clamps_and_grows_past_the_pes_limit() {
+        let mut world = World::empty();
+        let id = add_empty_competition(&mut world);
+        assert_eq!(world.competition(id).unwrap().rules.max_squad, 40);
+
+        assert_eq!(world.set_max_squad(id, 48).unwrap(), 48);
+        assert_eq!(world.competition(id).unwrap().rules.max_squad, 48);
+        assert_eq!(world.set_max_squad(id, 5).unwrap(), MIN_SQUAD_SIZE);
+        assert_eq!(world.set_max_squad(id, 500).unwrap(), MAX_SQUAD_LIMIT);
+    }
+
+    #[test]
+    fn rules_setters_for_extra_time_and_emergencies() {
+        let mut world = World::empty();
+        let id = add_empty_competition(&mut world);
+
+        world.set_extra_time_sub_windows(id, 2).unwrap();
+        assert!(world.set_extra_time_sub_windows(id, 3).is_err());
+        world.set_half_time_window(id, false).unwrap();
+        world.set_emergency_substitutions(id, false).unwrap();
+
+        let rules = &world.competition(id).unwrap().rules;
+        assert_eq!(rules.extra_time_sub_windows, 2);
+        assert!(!rules.half_time_window);
+        assert!(!rules.emergency_substitutions);
+        assert_eq!(rules.remaining_substitution_windows(3, true), 2);
+        assert_eq!(rules.remaining_substitution_windows(3, false), 0);
+    }
+
+    /// Quita recursivamente las claves indicadas: simula un guardado viejo.
+    fn strip_fields(json: &mut Json, keys: &[&str]) {
+        match json {
+            Json::Obj(fields) => {
+                fields.retain(|(key, _)| !keys.contains(&key.as_str()));
+                for (_, value) in fields.iter_mut() {
+                    strip_fields(value, keys);
+                }
+            }
+            Json::Arr(items) => {
+                for item in items {
+                    strip_fields(item, keys);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    #[test]
+    fn old_world_json_without_window_fields_loads() {
+        let world = World::sample();
+        let mut json = world.to_json();
+        strip_fields(
+            &mut json,
+            &[
+                "substitution_windows",
+                "extra_time_sub_windows",
+                "half_time_window",
+                "emergency_substitutions",
+                "max_matchday_squad",
+            ],
+        );
+        let back = World::from_json(&json).unwrap();
+        assert_eq!(back.competitions.len(), world.competitions.len());
+        for (id, competition) in &back.competitions {
+            assert_eq!(
+                competition.rules.substitution_windows,
+                DEFAULT_SUBSTITUTION_WINDOWS,
+                "competición {id}"
+            );
+            assert_eq!(competition.rules.max_matchday_squad, 0);
+            assert!(competition.rules.half_time_window);
+            assert!(competition.rules.emergency_substitutions);
+            assert_eq!(
+                competition.rules.matchday_squad(),
+                MIN_SQUAD_SIZE + competition.rules.bench_size as u16
+            );
+        }
+        assert!(back.validate().is_empty(), "{:?}", back.validate());
     }
 }

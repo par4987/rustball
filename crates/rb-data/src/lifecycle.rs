@@ -43,8 +43,8 @@ pub const YOUTH_PER_CLUB: u8 = 2;
 pub const MAX_YOUTH: u8 = 4;
 /// Mínimo de jugadores que la cantera intenta dejar en cada club.
 pub const MIN_SQUAD: u8 = 11;
-/// Tamaño máximo de plantel que respeta la cantera.
-pub const MAX_SQUAD: u16 = 32;
+/// Tamaño máximo de plantel que respeta la cantera (el tope de PES era 32).
+pub const MAX_SQUAD: u16 = crate::model::DEFAULT_MAX_SQUAD;
 /// Registro de retiros que guarda la carrera.
 pub const ARCHIVE_LIMIT: u16 = 200;
 

@@ -740,13 +740,81 @@ impl CompetitionKind {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Reglas de partido
+// ---------------------------------------------------------------------------
+
+/// Mínimo de jugadores para armar un plantel o convocar: los once titulares.
+pub const MIN_SQUAD_SIZE: u16 = 11;
+/// Jugadores mínimos en cancha para que el partido empiece o continúe.
+///
+/// Ley 3 de IFAB: si un equipo queda con menos de 7 jugadores el partido se
+/// abandona (con 11 en cancha, la quinta expulsión lo termina).
+pub const MIN_PLAYERS_ON_PITCH: u8 = 7;
+/// Tope blando de plantel. No es rígido: subir esta constante lo amplía.
+pub const MAX_SQUAD_LIMIT: u16 = 60;
+/// Plantel máximo por defecto (el viejo tope de PES era 32).
+pub const DEFAULT_MAX_SQUAD: u16 = 40;
+/// Ventanas de cambio por defecto: 5 cambios en 3 ventanas.
+pub const DEFAULT_SUBSTITUTION_WINDOWS: u8 = 3;
+/// Ventanas extra por defecto cuando el partido tiene alargue.
+pub const DEFAULT_EXTRA_TIME_SUB_WINDOWS: u8 = 1;
+
+/// Motivo de una sustitución: define si consume ventana.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SubstitutionReason {
+    /// Cambio táctico.
+    Tactical,
+    /// Lesión.
+    Injury,
+    /// Arquero expulsado.
+    GoalkeeperSentOff,
+}
+
+impl SubstitutionReason {
+    pub fn label(self) -> &'static str {
+        match self {
+            SubstitutionReason::Tactical => "Táctico",
+            SubstitutionReason::Injury => "Lesión",
+            SubstitutionReason::GoalkeeperSentOff => "Arquero expulsado",
+        }
+    }
+
+    /// ¿Es un cambio de emergencia (lesión o arquero expulsado)?
+    pub fn is_emergency(self) -> bool {
+        matches!(
+            self,
+            SubstitutionReason::Injury | SubstitutionReason::GoalkeeperSentOff
+        )
+    }
+}
+
 /// Reglas de un partido dentro de una competición.
+///
+/// Los cambios se cuentan dos veces: por cantidad (`substitutions`) y por
+/// ventanas (`substitution_windows`), que son las interrupciones en las que se
+/// pueden hacer cambios. En el alargue se suma `extra_time_sub_windows` y el
+/// entretiempo puede no consumir ventana (`half_time_window`). Los cambios de
+/// emergencia por lesión o arquero expulsado tampoco consumen ventana si
+/// `emergency_substitutions` está activo.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CompetitionRules {
     /// Cantidad máxima de sustituciones por partido.
     pub substitutions: u8,
     /// Jugadores en el banco.
     pub bench_size: u8,
+    /// Ventanas de cambio: los cambios hechos en la misma interrupción
+    /// comparten ventana (lo habitual es 5 cambios en 3 ventanas).
+    pub substitution_windows: u8,
+    /// Ventanas adicionales cuando el partido tiene alargue.
+    pub extra_time_sub_windows: u8,
+    /// El entretiempo no consume ventana: los cambios del descanso son gratis.
+    pub half_time_window: bool,
+    /// Los cambios de emergencia (lesión o arquero expulsado) no consumen
+    /// ventana.
+    pub emergency_substitutions: bool,
+    /// Convocados por partido. `0` = 11 titulares + [`Self::bench_size`].
+    pub max_matchday_squad: u16,
     pub extra_time: bool,
     pub penalties: bool,
     pub away_goals: bool,
@@ -757,30 +825,102 @@ pub struct CompetitionRules {
     pub points_win: u8,
     pub points_draw: u8,
     pub points_loss: u8,
-    /// Tamaño máximo de plantel.
+    /// Tamaño máximo de plantel, acotado a [`MIN_SQUAD_SIZE`]..=[`MAX_SQUAD_LIMIT`].
     pub max_squad: u16,
 }
 
-crate::impl_json_struct!(CompetitionRules {
-    substitutions,
-    bench_size,
-    extra_time,
-    penalties,
-    away_goals,
-    match_minutes,
-    yellow_card_suspension,
-    red_card_suspension_matches,
-    points_win,
-    points_draw,
-    points_loss,
-    max_squad,
-});
+impl crate::jsonable::Jsonable for CompetitionRules {
+    fn to_json(&self) -> crate::jsonable::Json {
+        crate::jsonable::Json::Obj(vec![
+            ("substitutions".into(), self.substitutions.to_json()),
+            ("bench_size".into(), self.bench_size.to_json()),
+            (
+                "substitution_windows".into(),
+                self.substitution_windows.to_json(),
+            ),
+            (
+                "extra_time_sub_windows".into(),
+                self.extra_time_sub_windows.to_json(),
+            ),
+            ("half_time_window".into(), self.half_time_window.to_json()),
+            (
+                "emergency_substitutions".into(),
+                self.emergency_substitutions.to_json(),
+            ),
+            (
+                "max_matchday_squad".into(),
+                self.max_matchday_squad.to_json(),
+            ),
+            ("extra_time".into(), self.extra_time.to_json()),
+            ("penalties".into(), self.penalties.to_json()),
+            ("away_goals".into(), self.away_goals.to_json()),
+            ("match_minutes".into(), self.match_minutes.to_json()),
+            (
+                "yellow_card_suspension".into(),
+                self.yellow_card_suspension.to_json(),
+            ),
+            (
+                "red_card_suspension_matches".into(),
+                self.red_card_suspension_matches.to_json(),
+            ),
+            ("points_win".into(), self.points_win.to_json()),
+            ("points_draw".into(), self.points_draw.to_json()),
+            ("points_loss".into(), self.points_loss.to_json()),
+            ("max_squad".into(), self.max_squad.to_json()),
+        ])
+    }
+
+    fn from_json(j: &crate::jsonable::Json) -> Result<Self, String> {
+        use crate::jsonable::{field, field_or};
+        let defaults = Self::default();
+        Ok(Self {
+            substitutions: u8::from_json(field(j, "substitutions")?)?,
+            bench_size: u8::from_json(field(j, "bench_size")?)?,
+            // Campos nuevos: un guardado viejo no los tiene y usa el default.
+            substitution_windows: field_or(
+                j,
+                "substitution_windows",
+                defaults.substitution_windows,
+            )?,
+            extra_time_sub_windows: field_or(
+                j,
+                "extra_time_sub_windows",
+                defaults.extra_time_sub_windows,
+            )?,
+            half_time_window: field_or(j, "half_time_window", defaults.half_time_window)?,
+            emergency_substitutions: field_or(
+                j,
+                "emergency_substitutions",
+                defaults.emergency_substitutions,
+            )?,
+            max_matchday_squad: field_or(j, "max_matchday_squad", defaults.max_matchday_squad)?,
+            extra_time: bool::from_json(field(j, "extra_time")?)?,
+            penalties: bool::from_json(field(j, "penalties")?)?,
+            away_goals: bool::from_json(field(j, "away_goals")?)?,
+            match_minutes: u8::from_json(field(j, "match_minutes")?)?,
+            yellow_card_suspension: bool::from_json(field(j, "yellow_card_suspension")?)?,
+            red_card_suspension_matches: u8::from_json(field(
+                j,
+                "red_card_suspension_matches",
+            )?)?,
+            points_win: u8::from_json(field(j, "points_win")?)?,
+            points_draw: u8::from_json(field(j, "points_draw")?)?,
+            points_loss: u8::from_json(field(j, "points_loss")?)?,
+            max_squad: field_or(j, "max_squad", defaults.max_squad)?,
+        })
+    }
+}
 
 impl Default for CompetitionRules {
     fn default() -> Self {
         Self {
-            substitutions: 3,
-            bench_size: 7,
+            substitutions: 5,
+            bench_size: 12,
+            substitution_windows: DEFAULT_SUBSTITUTION_WINDOWS,
+            extra_time_sub_windows: DEFAULT_EXTRA_TIME_SUB_WINDOWS,
+            half_time_window: true,
+            emergency_substitutions: true,
+            max_matchday_squad: 0,
             extra_time: false,
             penalties: false,
             away_goals: true,
@@ -790,41 +930,176 @@ impl Default for CompetitionRules {
             points_win: 3,
             points_draw: 1,
             points_loss: 0,
-            max_squad: 32,
+            max_squad: DEFAULT_MAX_SQUAD,
         }
     }
 }
 
 impl CompetitionRules {
-    /// Reglas estándar actuales: 5 cambios y banco de 12.
-    ///
-    /// Es el reglamento que usan las competiciones de clubes desde que la
-    /// IFAB habilitó los cinco cambios; las copas y los torneos siguen
-    /// armando sus propias reglas a partir de [`Self::default`].
+    /// Reglas estándar de clubes: 5 cambios en 3 ventanas y banco de 12.
     pub fn standard() -> Self {
-        Self {
-            substitutions: 5,
-            bench_size: 12,
-            ..Self::default()
-        }
+        Self::default()
     }
 
     /// Reglas modernas (5 cambios en 3 ventanas).
     pub fn modern() -> Self {
+        Self::default()
+    }
+
+    /// Liga: 5 cambios en 3 ventanas, sin alargue ni penales.
+    pub fn league() -> Self {
+        Self::default()
+    }
+
+    /// Amistoso: reglas propias y editables. Sin alargue, penales ni gol de
+    /// visitante; 5 cambios en 3 ventanas y banco de 12.
+    pub fn friendly() -> Self {
         Self {
-            substitutions: 5,
-            bench_size: 12,
+            away_goals: false,
             ..Self::default()
         }
     }
 
-    /// Copa: agrega alargue y penales.
+    /// Copa: agrega alargue (con su ventana extra) y penales.
     pub fn cup() -> Self {
         Self {
             extra_time: true,
             penalties: true,
             ..Self::default()
         }
+    }
+
+    /// Convocados del partido: `max_matchday_squad` o 11 + banco.
+    pub fn matchday_squad(&self) -> u16 {
+        if self.max_matchday_squad == 0 {
+            MIN_SQUAD_SIZE + self.bench_size as u16
+        } else {
+            self.max_matchday_squad
+        }
+    }
+
+    /// Suplentes que realmente entran: el banco, acotado por los convocados.
+    pub fn effective_bench(&self) -> u8 {
+        self.matchday_squad()
+            .saturating_sub(MIN_SQUAD_SIZE)
+            .min(self.bench_size as u16) as u8
+    }
+
+    /// Ventanas totales del partido: las reglamentarias más las del alargue.
+    pub fn total_substitution_windows(&self, extra_time: bool) -> u8 {
+        let extra = if extra_time {
+            self.extra_time_sub_windows
+        } else {
+            0
+        };
+        self.substitution_windows.saturating_add(extra)
+    }
+
+    /// Ventanas que quedan después de usar `used`.
+    pub fn remaining_substitution_windows(&self, used: u8, extra_time: bool) -> u8 {
+        self.total_substitution_windows(extra_time)
+            .saturating_sub(used)
+    }
+
+    /// Cambios que quedan: el máximo menos los ya hechos.
+    pub fn remaining_substitutions(&self, used: u8) -> u8 {
+        self.substitutions.saturating_sub(used)
+    }
+
+    /// ¿Este cambio consume una ventana?
+    ///
+    /// El cambio táctico siempre consume (salvo en el entretiempo si
+    /// [`Self::half_time_window`] está activo); los de emergencia sólo
+    /// consumen si [`Self::emergency_substitutions`] está desactivado.
+    pub fn consumes_substitution_window(
+        &self,
+        reason: SubstitutionReason,
+        at_half_time: bool,
+    ) -> bool {
+        if at_half_time && self.half_time_window {
+            return false;
+        }
+        match reason {
+            SubstitutionReason::Tactical => true,
+            SubstitutionReason::Injury | SubstitutionReason::GoalkeeperSentOff => {
+                !self.emergency_substitutions
+            }
+        }
+    }
+
+    /// Ley 3 de IFAB: ¿puede continuar el partido con `players_on_pitch`?
+    pub fn can_continue_with(players_on_pitch: u8) -> bool {
+        players_on_pitch >= MIN_PLAYERS_ON_PITCH
+    }
+
+    /// Plantel máximo acotado al rango permitido.
+    pub fn clamped_max_squad(&self) -> u16 {
+        self.max_squad.clamp(MIN_SQUAD_SIZE, MAX_SQUAD_LIMIT)
+    }
+
+    /// Problemas de coherencia de las reglas (vacío = todo bien).
+    pub fn validate(&self) -> Vec<String> {
+        let mut problems = Vec::new();
+        if !(1..=11).contains(&self.substitutions) {
+            problems.push(format!(
+                "{} sustituciones: el rango permitido es 1..=11",
+                self.substitutions
+            ));
+        }
+        if !(5..=20).contains(&self.bench_size) {
+            problems.push(format!(
+                "{} jugadores en el banco: el rango permitido es 5..=20",
+                self.bench_size
+            ));
+        }
+        if self.substitutions > self.bench_size {
+            problems.push(format!(
+                "{} sustituciones con solo {} en el banco",
+                self.substitutions, self.bench_size
+            ));
+        }
+        if self.substitutions == 0 {
+            if self.substitution_windows != 0 {
+                problems.push("sin sustituciones no debería haber ventanas".into());
+            }
+        } else if self.substitution_windows == 0 {
+            problems.push("las sustituciones necesitan al menos una ventana".into());
+        } else if self.substitution_windows > self.substitutions {
+            problems.push(format!(
+                "{} ventanas para {} sustituciones: no puede haber más ventanas que cambios",
+                self.substitution_windows, self.substitutions
+            ));
+        }
+        if self.extra_time_sub_windows > 2 {
+            problems.push(format!(
+                "{} ventanas extra en el alargue: el máximo es 2 (una por mitad)",
+                self.extra_time_sub_windows
+            ));
+        }
+        if !(MIN_SQUAD_SIZE..=MAX_SQUAD_LIMIT).contains(&self.max_squad) {
+            problems.push(format!(
+                "plantel máximo {}: el rango permitido es {}..={}",
+                self.max_squad, MIN_SQUAD_SIZE, MAX_SQUAD_LIMIT
+            ));
+        }
+        if self.matchday_squad() < MIN_SQUAD_SIZE {
+            problems.push("los convocados no llegan a 11 titulares".into());
+        }
+        if self.max_matchday_squad > 0 {
+            if self.max_matchday_squad > self.max_squad {
+                problems.push(format!(
+                    "{} convocados para un plantel máximo de {}",
+                    self.max_matchday_squad, self.max_squad
+                ));
+            }
+            if self.max_matchday_squad < MIN_SQUAD_SIZE + self.bench_size as u16 {
+                problems.push(format!(
+                    "{} convocados no alcanzan para 11 titulares + {} en el banco",
+                    self.max_matchday_squad, self.bench_size
+                ));
+            }
+        }
+        problems
     }
 }
 
@@ -1198,5 +1473,158 @@ mod tests {
         let json = player.to_json();
         assert!(json.get("secondary_positions").is_none());
         assert_eq!(Player::from_json(&json).unwrap(), player);
+    }
+
+    #[test]
+    fn rules_defaults_cover_windows_and_squad() {
+        let rules = CompetitionRules::default();
+        assert_eq!(rules.substitutions, 5);
+        assert_eq!(rules.bench_size, 12);
+        assert_eq!(rules.substitution_windows, 3);
+        assert_eq!(rules.extra_time_sub_windows, 1);
+        assert!(rules.half_time_window);
+        assert!(rules.emergency_substitutions);
+        assert_eq!(rules.max_matchday_squad, 0);
+        assert_eq!(rules.matchday_squad(), 11 + 12);
+        assert_eq!(rules.max_squad, DEFAULT_MAX_SQUAD);
+        assert!(rules.validate().is_empty(), "{:?}", rules.validate());
+    }
+
+    #[test]
+    fn rules_roundtrip_keeps_windows_and_squad() {
+        let rules = CompetitionRules {
+            substitutions: 5,
+            bench_size: 9,
+            substitution_windows: 4,
+            extra_time_sub_windows: 2,
+            half_time_window: false,
+            emergency_substitutions: false,
+            max_matchday_squad: 20,
+            max_squad: 45,
+            ..CompetitionRules::league()
+        };
+        let back = CompetitionRules::from_json(&rules.to_json()).unwrap();
+        assert_eq!(rules, back);
+    }
+
+    #[test]
+    fn old_rules_json_without_new_fields_uses_defaults() {
+        let rules = CompetitionRules::standard();
+        let mut json = rules.to_json();
+        if let crate::jsonable::Json::Obj(fields) = &mut json {
+            fields.retain(|(key, _)| {
+                !matches!(
+                    key.as_str(),
+                    "substitution_windows"
+                        | "extra_time_sub_windows"
+                        | "half_time_window"
+                        | "emergency_substitutions"
+                        | "max_matchday_squad"
+                        | "max_squad"
+                )
+            });
+        }
+        let back = CompetitionRules::from_json(&json).unwrap();
+        assert_eq!(back, rules);
+        assert_eq!(back.substitution_windows, 3);
+        assert_eq!(back.max_matchday_squad, 0);
+        assert_eq!(back.max_squad, DEFAULT_MAX_SQUAD);
+    }
+
+    #[test]
+    fn rules_validate_checks_windows_against_substitutions() {
+        let mut rules = CompetitionRules::default();
+        rules.substitution_windows = 0;
+        assert!(!rules.validate().is_empty());
+
+        rules.substitution_windows = 6; // más ventanas que cambios
+        assert!(!rules.validate().is_empty());
+
+        rules.substitutions = 6;
+        assert!(rules.validate().is_empty(), "{:?}", rules.validate());
+    }
+
+    #[test]
+    fn matchday_squad_is_starters_plus_bench() {
+        let mut rules = CompetitionRules::default();
+        assert_eq!(rules.matchday_squad(), 23);
+        assert_eq!(rules.effective_bench(), 12);
+
+        rules.max_matchday_squad = 20;
+        assert_eq!(rules.matchday_squad(), 20);
+        assert_eq!(rules.effective_bench(), 9);
+
+        rules.max_matchday_squad = 0;
+        rules.bench_size = 7;
+        assert_eq!(rules.matchday_squad(), 18);
+    }
+
+    #[test]
+    fn extra_time_adds_a_window() {
+        let rules = CompetitionRules::default();
+        assert_eq!(rules.total_substitution_windows(false), 3);
+        assert_eq!(rules.total_substitution_windows(true), 4);
+        assert_eq!(rules.remaining_substitution_windows(2, false), 1);
+        assert_eq!(rules.remaining_substitution_windows(2, true), 2);
+        assert_eq!(rules.remaining_substitution_windows(9, true), 0);
+        assert_eq!(rules.remaining_substitutions(3), 2);
+        assert_eq!(rules.remaining_substitutions(9), 0);
+    }
+
+    #[test]
+    fn half_time_and_emergency_substitutions_do_not_consume_windows() {
+        let mut rules = CompetitionRules::default();
+        assert!(!rules.consumes_substitution_window(SubstitutionReason::Tactical, true));
+        assert!(rules.consumes_substitution_window(SubstitutionReason::Tactical, false));
+        assert!(!rules.consumes_substitution_window(SubstitutionReason::Injury, false));
+        assert!(!rules.consumes_substitution_window(SubstitutionReason::GoalkeeperSentOff, false));
+
+        rules.half_time_window = false;
+        rules.emergency_substitutions = false;
+        assert!(rules.consumes_substitution_window(SubstitutionReason::Tactical, true));
+        assert!(rules.consumes_substitution_window(SubstitutionReason::Injury, false));
+        assert!(rules.consumes_substitution_window(SubstitutionReason::GoalkeeperSentOff, false));
+        assert!(SubstitutionReason::Injury.is_emergency());
+        assert!(!SubstitutionReason::Tactical.is_emergency());
+    }
+
+    #[test]
+    fn friendly_preset_has_its_own_editable_rules() {
+        let mut rules = CompetitionRules::friendly();
+        assert_eq!(rules.substitutions, 5);
+        assert_eq!(rules.substitution_windows, 3);
+        assert_eq!(rules.matchday_squad(), 11 + rules.bench_size as u16);
+        assert!(!rules.extra_time && !rules.penalties && !rules.away_goals);
+        assert!(rules.validate().is_empty(), "{:?}", rules.validate());
+
+        // El amistoso se edita como cualquier otra competición.
+        rules.substitutions = 7;
+        rules.substitution_windows = 4;
+        rules.bench_size = 9;
+        rules.extra_time = true;
+        assert!(rules.validate().is_empty(), "{:?}", rules.validate());
+        assert_eq!(rules.matchday_squad(), 20);
+        assert_eq!(rules.total_substitution_windows(true), 5);
+    }
+
+    #[test]
+    fn max_squad_is_not_rigid_at_32() {
+        let mut rules = CompetitionRules::default();
+        assert!(rules.max_squad > 32);
+
+        rules.max_squad = 60;
+        assert_eq!(rules.clamped_max_squad(), 60);
+        rules.max_squad = 500;
+        assert_eq!(rules.clamped_max_squad(), MAX_SQUAD_LIMIT);
+        rules.max_squad = 0;
+        assert_eq!(rules.clamped_max_squad(), MIN_SQUAD_SIZE);
+    }
+
+    #[test]
+    fn minimum_players_on_pitch_follows_law_3() {
+        assert_eq!(MIN_PLAYERS_ON_PITCH, 7);
+        assert!(!CompetitionRules::can_continue_with(6));
+        assert!(CompetitionRules::can_continue_with(7));
+        assert!(CompetitionRules::can_continue_with(11));
     }
 }

@@ -392,14 +392,16 @@ pub struct InternationalReport {
 
 /// Reglas de un partido internacional.
 ///
-/// Siempre 3 cambios y banco de 12. El alargue y los penales solo tienen
-/// sentido en competiciones eliminatorias (no en amistosos).
+/// 5 cambios en 3 ventanas y banco de 12. El alargue y los penales solo tienen
+/// sentido en competiciones eliminatorias (no en amistosos) y suman una
+/// ventana extra de cambios.
 pub fn international_rules(knockout: bool) -> CompetitionRules {
     CompetitionRules {
-        substitutions: 3,
+        substitutions: 5,
         bench_size: 12,
         extra_time: knockout,
         penalties: knockout,
+        extra_time_sub_windows: if knockout { 1 } else { 0 },
         // Los torneos internacionales se juegan en cancha neutral sin gol de visitante.
         away_goals: false,
         match_minutes: 90,
@@ -566,7 +568,8 @@ pub fn build_international(world: &mut World) -> InternationalReport {
         competition.kind = CompetitionKind::Friendly;
         competition.country = "Internacional".into();
         competition.teams = all_teams.clone();
-        competition.rules = international_rules(false);
+        // El amistoso tiene sus propias reglas, editables desde el editor.
+        competition.rules = CompetitionRules::friendly();
         competition.format = CompetitionFormat {
             legs: 1,
             group_count: 0,
@@ -779,8 +782,9 @@ mod tests {
         assert_eq!(world_cup.format.group_count, 5); // 21 / 4 = 5
         assert_eq!(world_cup.format.qualify_per_group, 2);
         assert!(world_cup.format.third_place_match);
-        assert_eq!(world_cup.rules.substitutions, 3);
+        assert_eq!(world_cup.rules.substitutions, 5);
         assert_eq!(world_cup.rules.bench_size, 12);
+        assert_eq!(world_cup.rules.substitution_windows, 3);
         assert!(world_cup.rules.extra_time && world_cup.rules.penalties);
 
         // Continentales: todas las confederaciones con 4+ selecciones.
@@ -908,8 +912,11 @@ mod tests {
     fn international_rules_are_distinct_from_club_rules() {
         let cup = international_rules(true);
         let friendly = international_rules(false);
-        assert_eq!((cup.substitutions, cup.bench_size), (3, 12));
+        assert_eq!((cup.substitutions, cup.bench_size), (5, 12));
+        assert_eq!(cup.substitution_windows, 3);
+        assert_eq!(cup.total_substitution_windows(true), 4);
         assert!(cup.extra_time && cup.penalties);
+        assert_eq!(friendly.total_substitution_windows(false), 3);
         assert!(!friendly.extra_time && !friendly.penalties);
         assert!(!cup.away_goals);
         assert_eq!(
