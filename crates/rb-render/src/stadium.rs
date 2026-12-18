@@ -67,6 +67,12 @@ pub struct StadiumStyle {
     pub tunnel: bool,
     /// Si se cuelgan banderas en el frente de la tribuna.
     pub banners: bool,
+    /// Si se dibujan tribunas de fondo detrás de cada arco.
+    pub end_stands: bool,
+    /// Cantidad de gradas (anillos) de cada tribuna de fondo.
+    pub end_tiers: u8,
+    /// Altura que sube cada grada de fondo, en metros.
+    pub end_tier_rise: f32,
 }
 
 impl Default for StadiumStyle {
@@ -101,6 +107,9 @@ impl Default for StadiumStyle {
             upper_deck: true,
             tunnel: true,
             banners: true,
+            end_stands: true,
+            end_tiers: 4,
+            end_tier_rise: 2.0,
         }
     }
 }
@@ -210,6 +219,41 @@ fn project_quad_px(
     let mut out = [(0, 0); 4];
     for (slot, point) in out.iter_mut().zip(quad) {
         *slot = project_px(camera, point, vp, max_y)?;
+    }
+    Some(out)
+}
+
+/// Proyecta una cara 3D recortándola contra el plano cercano y el horizonte.
+///
+/// A diferencia de [`project_quad_px`], un vértice detrás de la cámara no
+/// descarta toda la cara: [`Camera::project_polygon`] la recorta y devuelve la
+/// parte visible. Es lo que hace falta para las tribunas de fondo, que con
+/// cámaras de pelota parada quedan a un lado y otro del ojo. La coordenada
+/// vertical se acota a `max_y` (el corte del estadio) igual que el resto de la
+/// presentación.
+fn project_face_px(
+    camera: &Camera,
+    points: &[Vec3],
+    vp: (u32, u32),
+    max_y: i32,
+) -> Option<Vec<(i32, i32)>> {
+    if max_y < 0 || points.len() < 3 {
+        return None;
+    }
+    let poly = camera.project_polygon(points, vp)?;
+    if poly.len() < 3 {
+        return None;
+    }
+    let upper = max_y.clamp(-COORD_LIMIT, COORD_LIMIT);
+    let mut out = Vec::with_capacity(poly.len());
+    for (x, y) in poly {
+        if !x.is_finite() || !y.is_finite() {
+            return None;
+        }
+        out.push((
+            (x.round() as i32).clamp(-COORD_LIMIT, COORD_LIMIT),
+            (y.round() as i32).clamp(-COORD_LIMIT, upper),
+        ));
     }
     Some(out)
 }
@@ -501,6 +545,16 @@ const STAND_BASE_Y: f32 = PITCH_WIDTH + 3.0;
 const STAND_X0: f32 = -30.0;
 const STAND_X1: f32 = PITCH_LENGTH + 30.0;
 
+/// Distancia de la primera fila de la tribuna de fondo detrás de la línea de
+/// fondo (misma separación que la tribuna lateral respecto de la banda).
+const END_STAND_BASE_X: f32 = 3.0;
+/// Profundidad de cada grada de fondo en metros.
+const END_TIER_DEPTH: f32 = 4.6;
+/// Extremos de la tribuna de fondo a lo largo del eje `y`: llega hasta donde
+/// llega la tribuna lateral, así las esquinas se cierran.
+const END_STAND_Y0: f32 = -30.0;
+const END_STAND_Y1: f32 = PITCH_WIDTH + 30.0;
+
 fn draw_stands(
     fb: &mut Framebuffer,
     camera: &Camera,
@@ -590,13 +644,55 @@ fn draw_crowd(
     z1: f32,
     time_seconds: f32,
 ) {
+    draw_crowd_face(
+        fb,
+        camera,
+        vp,
+        cutoff,
+        style,
+        tier,
+        Vec3::new(STAND_X0, y0, z0),
+        Vec3::new(STAND_X1, y0, z0),
+        Vec3::new(0.0, y1 - y0, z1 - z0),
+        STAND_X0,
+        time_seconds,
+    );
+}
+
+/// Público sobre una cara de tribuna cualquiera.
+///
+/// La cara se describe con la recta de la fila delantera (`along_start` a
+/// `along_end`) y el vector `depth` que va de la fila delantera a la trasera.
+/// Así la tribuna lateral (a lo largo de `x`) y las de fondo (a lo largo de
+/// `y`) comparten el mismo patrón de público, la misma animación y el mismo
+/// costo por asiento. `section_anchor` es la coordenada de mundo del extremo
+/// `along_start`: mantiene los sectores (color dominante y tifo) alineados con
+/// las escaleras igual que antes.
+#[allow(clippy::too_many_arguments)]
+fn draw_crowd_face(
+    fb: &mut Framebuffer,
+    camera: &Camera,
+    vp: (u32, u32),
+    cutoff: i32,
+    style: &StadiumStyle,
+    tier: u32,
+    along_start: Vec3,
+    along_end: Vec3,
+    depth: Vec3,
+    section_anchor: f32,
+    time_seconds: f32,
+) {
     let density = style.crowd_density.clamp(0.0, 1.0);
     if density <= 0.0 {
         return;
     }
     // El público cubre toda la tribuna (no sólo el tramo del campo): así las
     // bandejas laterales no quedan vacías cuando la cámara se abre.
-    let stand_span = STAND_X1 - STAND_X0;
+    let span = along_end - along_start;
+    let stand_span = span.length();
+    if !(stand_span > 0.0) {
+        return;
+    }
     // Asientos cada 1.05 m y nueve filas por grada: la tribuna se lee llena a
     // distancia de transmisión sin llegar a ser una textura de un píxel.
     let seats = (stand_span / 1.05).round().max(1.0) as u32;
@@ -639,15 +735,31 @@ fn draw_crowd(
 
     for row in 0..rows {
         let t = (row as f32 + 0.5) / rows as f32;
-        let y = y0 + (y1 - y0) * t;
-        let z = z0 + (z1 - z0) * t;
+        let row_offset = depth * t;
+        let row_start = along_start + row_offset;
+        let row_end = along_end + row_offset;
         // Perspectiva aérea: las filas del fondo reciben menos luz.
-        let depth = 1.0 - 0.30 * t;
+        let depth_shade = 1.0 - 0.30 * t;
+        // Recorte barato por fila: si los dos extremos caen por debajo del
+        // horizonte, ningún asiento de la fila puede verse y se evita
+        // proyectarlos uno por uno. Sólo se descarta cuando ambos extremos
+        // proyectan (si uno queda detrás del plano cercano, la fila puede
+        // asomar por el borde y se dibuja igual).
+        let cam_start = camera.world_to_camera_with(row_start, &frame);
+        let cam_end = camera.world_to_camera_with(row_end, &frame);
+        if let (Some(a), Some(b)) = (
+            camera.project_camera_space_with_focal(cam_start, vp, focal),
+            camera.project_camera_space_with_focal(cam_end, vp, focal),
+        ) {
+            if a.y >= cutoff as f32 && b.y >= cutoff as f32 {
+                continue;
+            }
+        }
         // Respaldos de butaca: una línea oscura por fila asienta al público y
         // un filo claro marca el borde del asiento.
         if let (Some(a), Some(b)) = (
-            project_px(camera, Vec3::new(STAND_X0, y, z), vp, cutoff - 1),
-            project_px(camera, Vec3::new(STAND_X1, y, z), vp, cutoff - 1),
+            project_px(camera, row_start, vp, cutoff - 1),
+            project_px(camera, row_end, vp, cutoff - 1),
         ) {
             fb.blend_line(a.0, a.1, b.0, b.1, Color::rgb(4, 6, 10), 0.18);
         }
@@ -655,13 +767,18 @@ fn draw_crowd(
         // base con el índice del asiento (una sola mezcla por asiento).
         let row_seed = tier.wrapping_mul(131).wrapping_add(row);
         let row_base = mix32(style.seed ^ mix32(row_seed));
+        // La fila es una recta en el mundo: en espacio de cámara también, así
+        // que el punto de cada asiento se obtiene sumando un paso fijo. Se
+        // ahorra la transformación completa por asiento (miles por cuadro).
+        let cam_step = (cam_end - cam_start) * (1.0 / seats as f32);
         for seat in 0..seats {
-            let x = STAND_X0 + (seat as f32 + 0.5) * stand_span / seats as f32;
+            let along = (seat as f32 + 0.5) / seats as f32;
+            let along_world = section_anchor + along * stand_span;
             // Pasillos: coinciden con las escaleras dibujadas sobre la grada.
-            if (x - (STAND_X0 + 6.0)).rem_euclid(12.0) < 1.0 {
+            if (along * stand_span - 6.0).rem_euclid(12.0) < 1.0 {
                 continue;
             }
-            let section = ((x / 14.0).floor().max(0.0) as usize).min(section_count - 1);
+            let section = ((along_world / 14.0).floor().max(0.0) as usize).min(section_count - 1);
             let h = mix32(row_base ^ seat.wrapping_mul(0x9E37_79B9));
             // Ocupación: de los bits altos del hash del asiento.
             let occupied = (h >> 8 & 0xFF) as f32 / 255.0;
@@ -671,7 +788,7 @@ fn draw_crowd(
             if !mosaic && occupied > section_density[section] {
                 continue;
             }
-            let camera_point = camera.world_to_camera_with(Vec3::new(x, y, z), &frame);
+            let camera_point = cam_start + cam_step * (seat as f32 + 0.5);
             let Some(p) = camera.project_camera_space_with_focal(camera_point, vp, focal) else {
                 continue;
             };
@@ -680,7 +797,7 @@ fn draw_crowd(
             }
             let px = p.x.round() as i32;
             let py = p.y.round() as i32;
-            if py < 0 || py >= cutoff {
+            if py < 0 || py >= cutoff || px < -8 || px >= vp.0 as i32 + 8 {
                 continue;
             }
             // Ola triangular (sin trigonometría por asiento) que recorre la
@@ -696,7 +813,7 @@ fn draw_crowd(
                 ((h >> 16) as usize) % palette
             };
             let color = style.crowd_colors[color_index]
-                .shade((0.70 + 0.42 * wave) * depth * section_tint[section])
+                .shade((0.70 + 0.42 * wave) * depth_shade * section_tint[section])
                 // La muchedumbre iluminada por reflectores no es tan saturada
                 // como la paleta pura: se mezcla con la tribuna.
                 .lerp(style.stand_front, 0.34);
@@ -745,6 +862,195 @@ fn draw_crowd(
                 }
             }
         }
+    }
+}
+
+/// Tribuna de fondo detrás de un arco.
+///
+/// Se arma como la lateral pero perpendicular a la cancha: la cara de cada
+/// grada corre a lo largo de `y` y los anillos suben hacia afuera en `x`.
+/// `side` vale `-1` para el arco izquierdo (`x < 0`) y `+1` para el derecho
+/// (`x > PITCH_LENGTH`). Todo se recorta a la franja de presentación, así que
+/// nunca invade la cancha.
+fn draw_end_stand(
+    fb: &mut Framebuffer,
+    camera: &Camera,
+    vp: (u32, u32),
+    cutoff: i32,
+    style: &StadiumStyle,
+    time_seconds: f32,
+    side: f32,
+) {
+    if !style.end_stands {
+        return;
+    }
+    let tiers = style.end_tiers.max(1) as usize;
+    let rise = if style.end_tier_rise.is_finite() {
+        style.end_tier_rise.clamp(0.6, 6.0)
+    } else {
+        2.0
+    };
+    let outward = if side < 0.0 { -1.0 } else { 1.0 };
+    let front_x = if side < 0.0 {
+        -END_STAND_BASE_X
+    } else {
+        PITCH_LENGTH + END_STAND_BASE_X
+    };
+    let max_y = cutoff - 1;
+    // Semilla propia por tribuna: el público de cada fondo no es un calco del
+    // de la otra ni del de la lateral.
+    let seed_tier = if side < 0.0 { 200u32 } else { 300u32 };
+    for tier in (0..tiers).rev() {
+        let x0 = front_x + outward * tier as f32 * END_TIER_DEPTH;
+        let x1 = x0 + outward * END_TIER_DEPTH;
+        let z0 = STAND_BASE_Z + tier as f32 * rise;
+        let z1 = z0 + rise;
+        let frac = if tiers > 1 {
+            tier as f32 / (tiers - 1) as f32
+        } else {
+            0.0
+        };
+        let color = style.stand_front.lerp(style.stand_back, frac);
+        let quad = [
+            Vec3::new(x0, END_STAND_Y0, z0),
+            Vec3::new(x0, END_STAND_Y1, z0),
+            Vec3::new(x1, END_STAND_Y1, z1),
+            Vec3::new(x1, END_STAND_Y0, z1),
+        ];
+        if let Some(poly) = project_face_px(camera, &quad, vp, max_y) {
+            fb.fill_polygon(&poly, color);
+            // Filo delantero de la grada y baranda iluminada.
+            if let (Some(a), Some(b)) = (
+                project_px(camera, quad[0], vp, max_y),
+                project_px(camera, quad[1], vp, max_y),
+            ) {
+                fb.draw_line_aa(
+                    a.0 as f32,
+                    a.1 as f32,
+                    b.0 as f32,
+                    b.1 as f32,
+                    color.shade(1.35),
+                );
+                fb.blend_line(a.0, a.1, b.0, b.1, color.shade(1.6), 0.35);
+                // Postes de la baranda, cortos y espaciados.
+                let mut y = END_STAND_Y0 + 4.0;
+                while y < END_STAND_Y1 {
+                    if let Some(base) = project_px(camera, Vec3::new(x0, y, z0), vp, max_y) {
+                        fb.blend_line(base.0, base.1, base.0, base.1 - 3, color.shade(1.5), 0.35);
+                    }
+                    y += 8.0;
+                }
+            }
+            // Escaleras: suben de grada en grada cada 12 m.
+            let mut y = END_STAND_Y0 + 6.0;
+            while y < END_STAND_Y1 {
+                if let (Some(a), Some(b)) = (
+                    project_px(camera, Vec3::new(x0, y, z0), vp, max_y),
+                    project_px(camera, Vec3::new(x1, y, z1), vp, max_y),
+                ) {
+                    fb.blend_line(a.0, a.1, b.0, b.1, Color::BLACK, 0.22);
+                }
+                y += 12.0;
+            }
+        }
+        draw_crowd_face(
+            fb,
+            camera,
+            vp,
+            cutoff,
+            style,
+            seed_tier + tier as u32,
+            Vec3::new(x0, END_STAND_Y0, z0),
+            Vec3::new(x0, END_STAND_Y1, z0),
+            Vec3::new(x1 - x0, 0.0, z1 - z0),
+            END_STAND_Y0,
+            time_seconds,
+        );
+        // Techo del anillo superior, dibujado justo después para que la sombra
+        // caiga sobre su público pero los anillos de adelante lo tapen.
+        if tier + 1 == tiers {
+            draw_end_roof(fb, camera, vp, max_y, x0, x1, z1, outward);
+        }
+    }
+}
+
+/// Techo en voladizo de la tribuna de fondo, con celosía, columnas y la sombra
+/// que proyecta sobre el último anillo.
+fn draw_end_roof(
+    fb: &mut Framebuffer,
+    camera: &Camera,
+    vp: (u32, u32),
+    max_y: i32,
+    tier_front_x: f32,
+    tier_back_x: f32,
+    top_z: f32,
+    outward: f32,
+) {
+    let front_x = tier_front_x - outward * 2.0;
+    let front_z = top_z + 3.0;
+    let back_x = tier_back_x + outward * 3.5;
+    let back_z = top_z + 4.4;
+    let roof = [
+        Vec3::new(front_x, END_STAND_Y0, front_z),
+        Vec3::new(front_x, END_STAND_Y1, front_z),
+        Vec3::new(back_x, END_STAND_Y1, back_z),
+        Vec3::new(back_x, END_STAND_Y0, back_z),
+    ];
+    if let Some(poly) = project_face_px(camera, &roof, vp, max_y) {
+        fb.fill_polygon(&poly, Color::rgb(16, 18, 26));
+        // Alero iluminado por los reflectores.
+        if let (Some(a), Some(b)) = (
+            project_px(camera, roof[0], vp, max_y),
+            project_px(camera, roof[1], vp, max_y),
+        ) {
+            fb.draw_line_aa(
+                a.0 as f32,
+                a.1 as f32,
+                b.0 as f32,
+                b.1 as f32,
+                Color::rgb(96, 106, 128),
+            );
+            // Fascia del alero: franja clara justo debajo del filo.
+            fb.blend_line(a.0, a.1 + 1, b.0, b.1 + 1, Color::rgb(70, 78, 96), 0.55);
+            fb.blend_line(a.0, a.1 + 2, b.0, b.1 + 2, Color::rgb(44, 50, 62), 0.45);
+        }
+        // Celosía del voladizo.
+        let mut y = END_STAND_Y0 + 6.0;
+        while y < END_STAND_Y1 {
+            if let (Some(a), Some(b)) = (
+                project_px(camera, Vec3::new(front_x, y, front_z), vp, max_y),
+                project_px(
+                    camera,
+                    Vec3::new(front_x + outward * 7.0, y + 8.0, back_z),
+                    vp,
+                    max_y,
+                ),
+            ) {
+                fb.blend_line(a.0, a.1, b.0, b.1, Color::rgb(58, 64, 78), 0.38);
+            }
+            y += 12.0;
+        }
+        // Columnas de sostén del alero.
+        let mut y = END_STAND_Y0 + 12.0;
+        while y < END_STAND_Y1 {
+            if let (Some(top), Some(base)) = (
+                project_px(camera, Vec3::new(front_x, y, front_z), vp, max_y),
+                project_px(camera, Vec3::new(tier_front_x, y, top_z), vp, max_y),
+            ) {
+                fb.blend_line(top.0, top.1, base.0, base.1, Color::rgb(4, 5, 8), 0.45);
+            }
+            y += 24.0;
+        }
+    }
+    // Sombra dura del alero sobre la grada alta.
+    let shadow = [
+        Vec3::new(front_x, END_STAND_Y0, front_z),
+        Vec3::new(front_x, END_STAND_Y1, front_z),
+        Vec3::new(tier_front_x, END_STAND_Y1, top_z),
+        Vec3::new(tier_front_x, END_STAND_Y0, top_z),
+    ];
+    if let Some(poly) = project_face_px(camera, &shadow, vp, max_y) {
+        fb.blend_polygon(&poly, Color::rgb(2, 4, 8), 0.18);
     }
 }
 
@@ -1554,6 +1860,62 @@ fn draw_floodlights(
 // API pública
 // ---------------------------------------------------------------------------
 
+/// Grupo de tribuna a dibujar; se ordena por profundidad antes de pintarse.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum StandGroup {
+    Main,
+    EndLeft,
+    EndRight,
+}
+
+/// Dibuja la tribuna lateral y las dos de fondo de lejos a cerca.
+///
+/// El orden es el de la composición 3D: primero la estructura más lejana y al
+/// final la más cercana, que tapa a las demás. La cancha se dibuja después de
+/// todo el estadio, así que lo que cae por debajo del horizonte lo tapa el
+/// césped; por eso cada capa se recorta a la franja de presentación.
+fn draw_stand_groups(
+    fb: &mut Framebuffer,
+    camera: &Camera,
+    vp: (u32, u32),
+    cutoff: i32,
+    style: &StadiumStyle,
+    time_seconds: f32,
+) {
+    let mut groups = [StandGroup::Main, StandGroup::EndLeft, StandGroup::EndRight];
+    let center = |group: StandGroup| match group {
+        StandGroup::Main => Vec3::new(PITCH_LENGTH * 0.5, STAND_BASE_Y + 12.0, 8.0),
+        StandGroup::EndLeft => Vec3::new(-END_STAND_BASE_X - 8.0, PITCH_WIDTH * 0.5, 8.0),
+        StandGroup::EndRight => Vec3::new(
+            PITCH_LENGTH + END_STAND_BASE_X + 8.0,
+            PITCH_WIDTH * 0.5,
+            8.0,
+        ),
+    };
+    groups.sort_by(|a, b| {
+        let da = (center(*a) - camera.eye).length();
+        let db = (center(*b) - camera.eye).length();
+        db.partial_cmp(&da).unwrap_or(std::cmp::Ordering::Equal)
+    });
+    for group in groups {
+        match group {
+            StandGroup::Main => {
+                draw_upper_deck(fb, camera, vp, cutoff, style, time_seconds);
+                draw_stands(fb, camera, vp, cutoff, style, time_seconds);
+                draw_roof_shadow(fb, camera, vp, cutoff, style);
+                draw_tunnel(fb, camera, vp, cutoff, style);
+                draw_banners(fb, camera, vp, cutoff, style);
+            }
+            StandGroup::EndLeft => {
+                draw_end_stand(fb, camera, vp, cutoff, style, time_seconds, -1.0);
+            }
+            StandGroup::EndRight => {
+                draw_end_stand(fb, camera, vp, cutoff, style, time_seconds, 1.0);
+            }
+        }
+    }
+}
+
 /// Dibuja la presentación del estadio en la franja superior de la pantalla.
 ///
 /// No limpia el framebuffer ni pinta la cancha: la cancha se dibuja después
@@ -1592,11 +1954,7 @@ pub fn draw_stadium_at(
     draw_sky_stars(fb, horizon, style);
     draw_sky_moon(fb, horizon, style);
     draw_stand_backdrop(fb, horizon, cutoff, style);
-    draw_upper_deck(fb, camera, vp, cutoff, style, time);
-    draw_stands(fb, camera, vp, cutoff, style, time);
-    draw_roof_shadow(fb, camera, vp, cutoff, style);
-    draw_tunnel(fb, camera, vp, cutoff, style);
-    draw_banners(fb, camera, vp, cutoff, style);
+    draw_stand_groups(fb, camera, vp, cutoff, style, time);
     draw_ad_boards(fb, camera, vp, cutoff, style, time);
     draw_floodlights(fb, camera, vp, cutoff, style);
     // Guardar la franja cuesta una copia de ~1 MB: sólo se hace cuando la
@@ -2391,5 +2749,182 @@ mod tests {
             elapsed.as_millis() < 750,
             "el estadio se volvió demasiado caro: {elapsed:?}"
         );
+    }
+
+    /// Cámaras de banda que miran hacia cada arco: las tribunas de fondo
+    /// tienen que verse detrás de la línea de fondo.
+    fn end_stand_cameras() -> [Camera; 2] {
+        [
+            Camera::new(
+                Vec3::new(30.0, -10.0, 7.0),
+                Vec3::new(0.0, PITCH_WIDTH * 0.55, 1.0),
+                48f32.to_radians(),
+            ),
+            Camera::new(
+                Vec3::new(PITCH_LENGTH - 30.0, -10.0, 7.0),
+                Vec3::new(PITCH_LENGTH, PITCH_WIDTH * 0.55, 1.0),
+                48f32.to_radians(),
+            ),
+        ]
+    }
+
+    #[test]
+    fn end_stands_draw_behind_both_goals() {
+        let style = StadiumStyle::default();
+        assert!(style.end_stands, "el estilo por defecto incluye los fondos");
+        let no_ends = StadiumStyle {
+            end_stands: false,
+            ..style
+        };
+        for camera in end_stand_cameras() {
+            let vp = (640u32, 360u32);
+            let (_, cutoff) = presentation_band(&camera, vp).expect("cámara de banda válida");
+            let render = |style: &StadiumStyle| {
+                let mut fb = Framebuffer::new(vp.0 as usize, vp.1 as usize);
+                draw_stadium_at(&mut fb, &camera, style, 2.0);
+                fb
+            };
+            let with = render(&style);
+            let without = render(&no_ends);
+            // Captura determinista: mismo cuadro, mismos píxeles.
+            assert_eq!(with.pixels(), render(&style).pixels());
+            let changed = with
+                .pixels()
+                .iter()
+                .zip(without.pixels())
+                .filter(|(a, b)| a != b)
+                .count();
+            assert!(
+                changed > 1500,
+                "la tribuna de fondo no se ve detrás del arco: {changed} px"
+            );
+            assert!(
+                changed < with.pixels().len() / 2,
+                "la tribuna de fondo tapa el cuadro: {changed} px"
+            );
+            // No invade la cancha: el recorte de horizonte se respeta y todo lo
+            // que agrega queda por encima del corte.
+            for y in cutoff as usize..vp.1 as usize {
+                for x in 0..vp.0 as usize {
+                    assert_eq!(
+                        with.get_pixel(x as i32, y as i32),
+                        without.get_pixel(x as i32, y as i32),
+                        "la tribuna de fondo invadió la cancha en ({x}, {y})"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn end_stand_crowd_stays_inside_the_structure() {
+        let vp = (640u32, 360u32);
+        let camera = Camera::new(
+            Vec3::new(20.0, -20.0, 10.0),
+            Vec3::new(-5.0, 40.0, 12.0),
+            55f32.to_radians(),
+        );
+        let (_, cutoff) = presentation_band(&camera, vp).expect("cámara de banda válida");
+        let render = |density: f32| {
+            let mut fb = Framebuffer::new(vp.0 as usize, vp.1 as usize);
+            fb.clear(SENTINEL);
+            draw_end_stand(
+                &mut fb,
+                &camera,
+                vp,
+                cutoff,
+                &StadiumStyle {
+                    crowd_density: density,
+                    ..Default::default()
+                },
+                2.0,
+                -1.0,
+            );
+            fb
+        };
+        let empty = render(0.0);
+        let full = render(0.85);
+        // Envolvente de la estructura sin público.
+        let (mut min_x, mut min_y, mut max_x, mut max_y) = (i32::MAX, i32::MAX, i32::MIN, i32::MIN);
+        for y in 0..vp.1 as i32 {
+            for x in 0..vp.0 as i32 {
+                if empty.get_pixel(x, y) != Some(SENTINEL) {
+                    min_x = min_x.min(x);
+                    min_y = min_y.min(y);
+                    max_x = max_x.max(x);
+                    max_y = max_y.max(y);
+                }
+            }
+        }
+        assert!(max_x >= min_x, "la tribuna de fondo no se dibujó");
+        let crowd_pixels = |fb: &Framebuffer| {
+            let mut count = 0;
+            for y in 0..vp.1 as i32 {
+                for x in 0..vp.0 as i32 {
+                    if fb.get_pixel(x, y) != empty.get_pixel(x, y) {
+                        count += 1;
+                        assert!(y < cutoff, "público fuera de la franja en ({x}, {y})");
+                        assert!(
+                            x >= min_x - 2 && x <= max_x + 2 && y >= min_y - 2 && y <= max_y + 2,
+                            "público fuera de la estructura en ({x}, {y})"
+                        );
+                    }
+                }
+            }
+            count
+        };
+        let full_crowd = crowd_pixels(&full);
+        assert!(
+            full_crowd > 200,
+            "no se dibujó público en la tribuna de fondo: {full_crowd} px"
+        );
+        // Más densidad, más público.
+        let sparse_crowd = crowd_pixels(&render(0.30));
+        assert!(sparse_crowd > 0, "la densidad baja no pintó público");
+        assert!(
+            full_crowd > sparse_crowd,
+            "más densidad debe pintar más público: {sparse_crowd} vs {full_crowd}"
+        );
+    }
+
+    #[test]
+    fn end_stands_are_configurable() {
+        let camera = end_stand_cameras()[0];
+        let render = |style: &StadiumStyle| {
+            let mut fb = Framebuffer::new(480, 270);
+            draw_stadium_at(&mut fb, &camera, style, 2.0);
+            fb.pixels().to_vec()
+        };
+        let base = StadiumStyle::default();
+        let full = render(&base);
+        for (label, style) in [
+            (
+                "end_stands",
+                StadiumStyle {
+                    end_stands: false,
+                    ..base
+                },
+            ),
+            (
+                "end_tiers",
+                StadiumStyle {
+                    end_tiers: 2,
+                    ..base
+                },
+            ),
+            (
+                "end_tier_rise",
+                StadiumStyle {
+                    end_tier_rise: 3.5,
+                    ..base
+                },
+            ),
+        ] {
+            assert_ne!(
+                render(&style),
+                full,
+                "el parámetro {label} no cambia el cuadro"
+            );
+        }
     }
 }

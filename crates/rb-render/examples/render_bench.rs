@@ -83,11 +83,22 @@ fn main() {
     // cámara, estilo y tick de animación no cambian, así que la línea de arriba
     // mide el acierto de la caché y no el dibujo. Acá el tiempo avanza en cada
     // llamada para forzar el trazado completo de cielo, tribunas y torres.
+    // Se mide con y sin tribunas de fondo para ver el costo de las de fondo.
     let mut frame = 0u32;
     bench("estadio (sin caché)", iterations, || {
         let time = frame as f32 / 18.0 + 0.5;
         frame = frame.wrapping_add(1);
         draw_stadium_at(&mut fb, &camera, &stadium, time);
+    });
+    let no_ends = StadiumStyle {
+        end_stands: false,
+        ..stadium
+    };
+    let mut frame = 0u32;
+    bench("estadio (sin fondo)", iterations, || {
+        let time = frame as f32 / 18.0 + 0.5;
+        frame = frame.wrapping_add(1);
+        draw_stadium_at(&mut fb, &camera, &no_ends, time);
     });
     bench("cancha", iterations, || {
         rb_render::pitch::draw_pitch_field_styled(
