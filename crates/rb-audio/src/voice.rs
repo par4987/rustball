@@ -178,6 +178,8 @@ pub const FREQUENT_CALLS: [&str; 6] = [
 pub const PIPER_DEFAULT_SAMPLE_RATE: u32 = 22_050;
 
 /// Milisegundos que se espera a un motor TTS externo antes de matarlo.
+/// Hoy solo lo usa el puente a SAPI (Windows).
+#[cfg(windows)]
 const TTS_TIMEOUT_MS: u64 = 5_000;
 
 /// Motor de síntesis de voz elegido.
