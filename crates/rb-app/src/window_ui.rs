@@ -225,6 +225,14 @@ pub fn run(world: World, max_frames: Option<u32>) -> io::Result<()> {
         }
         let mut overlay_apply = false;
         for event in window.poll_events() {
+            // Shift se sigue aunque haya un overlay abierto: si se soltaba con
+            // el menú de pantalla o el de equipaciones abierto, quedaba
+            // "pegado" y el siguiente texto salía en mayúsculas.
+            match event {
+                InputEvent::KeyDown(Key::Shift) => shift = true,
+                InputEvent::KeyUp(Key::Shift) => shift = false,
+                _ => {}
+            }
             // La pantalla de equipaciones se come los eventos mientras está abierta.
             if let Some(overlay) = &mut kits_overlay {
                 match event {
@@ -244,7 +252,17 @@ pub fn run(world: World, max_frames: Option<u32>) -> io::Result<()> {
                     | InputEvent::KeyDown(Key::Space) => overlay.cycle(&state.world, 1),
                     InputEvent::KeyDown(Key::Escape)
                     | InputEvent::KeyDown(Key::Backspace)
-                    | InputEvent::KeyDown(Key::F4) => kits_overlay = None,
+                    | InputEvent::KeyDown(Key::F4) => {
+                        // Se persiste antes de cerrar: el bloque posterior al
+                        // bucle ya no vería el overlay y la última edición se
+                        // perdería.
+                        if overlay.preferences != display.kits {
+                            display.kits = overlay.preferences;
+                            let _ = display.save(&state.save_dir);
+                            crate::kit_setup::set_active_preferences(display.kits);
+                        }
+                        kits_overlay = None;
+                    }
                     InputEvent::MouseMove { x, y } => {
                         if let Some(row) = crate::kit_setup::hit_row(&kit_hits, x, y) {
                             overlay.set_cursor(row);
@@ -304,8 +322,6 @@ pub fn run(world: World, max_frames: Option<u32>) -> io::Result<()> {
                 // La ventana escala la imagen: el framebuffer lógico no cambia
                 // de tamaño al maximizar ni al entrar a pantalla completa.
                 InputEvent::Resize { .. } => {}
-                InputEvent::KeyDown(Key::Shift) => shift = true,
-                InputEvent::KeyUp(Key::Shift) => shift = false,
                 // F10: menú de pantalla (modo y resolución). F11/Alt+Enter los
                 // maneja la ventana para que funcionen en cualquier pantalla.
                 InputEvent::KeyDown(Key::F10) => {
@@ -522,10 +538,15 @@ pub fn run(world: World, max_frames: Option<u32>) -> io::Result<()> {
         let settings_display = settings_display_key(&state.world.settings);
         if settings_display != last_settings_display {
             last_settings_display = settings_display;
+            // Solo se toman los campos de pantalla: reconstruir con
+            // `DisplayConfig::from_settings` reseteaba relato, equipaciones y
+            // asistencia (y el fondo animado) elegidos en F10.
+            let settings = &state.world.settings;
             let next = DisplayConfig {
-                coach: display.coach,
-                menu_animation: display.menu_animation,
-                ..DisplayConfig::from_settings(&state.world.settings)
+                fullscreen: settings.fullscreen,
+                width: settings.resolution_width.clamp(640, 3840),
+                height: settings.resolution_height.clamp(360, 2160),
+                ..display
             };
             if next != display {
                 display = next;
@@ -11870,14 +11891,17 @@ fn play_match(
     let mut mouse_click: Option<MouseButton> = None;
     let mut mouse_left_down = false;
 
+    // Si se abandona el partido (salir, cerrar ventana) se entrega el
+    // marcador que había: `result()` solo existe al terminar, y el
+    // `unwrap_or_default()` anterior registraba un 0-0 inexistente.
     let final_score = 'match_loop: loop {
         frames += 1;
         if smoke_frames.map(|max| frames > max).unwrap_or(false) {
-            break 'match_loop engine.result().unwrap_or_default();
+            break 'match_loop engine.result().unwrap_or_else(|| engine.score());
         }
         for event in window.poll_events() {
             match event {
-                InputEvent::Close => break 'match_loop engine.result().unwrap_or_default(),
+                InputEvent::Close => break 'match_loop engine.result().unwrap_or_else(|| engine.score()),
                 InputEvent::Resize { .. } => {}
                 InputEvent::KeyDown(key) => {
                     // Las repeticiones de tecla de Windows no cuentan como toque nuevo.
@@ -11890,7 +11914,7 @@ fn play_match(
                                 // Vuelta al juego: velo parcial, sin pantalla negra.
                                 transition.trigger_soft(0.45);
                             }
-                            Key::Q => break 'match_loop engine.result().unwrap_or_default(),
+                            Key::Q => break 'match_loop engine.result().unwrap_or_else(|| engine.score()),
                             _ => {}
                         }
                         continue;
@@ -11938,7 +11962,7 @@ fn play_match(
                             Key::Enter | Key::Space => Some(PlanInput::Confirm),
                             Key::Escape | Key::Backspace | Key::B => Some(PlanInput::Back),
                             Key::Tab => Some(PlanInput::Tab),
-                            Key::Q => break 'match_loop engine.result().unwrap_or_default(),
+                            Key::Q => break 'match_loop engine.result().unwrap_or_else(|| engine.score()),
                             _ => None,
                         };
                         if let Some(input) = plan_input {
@@ -12029,7 +12053,7 @@ fn play_match(
                                 }
                             }
                             PauseAction::Quit => {
-                                break 'match_loop engine.result().unwrap_or_default()
+                                break 'match_loop engine.result().unwrap_or_else(|| engine.score())
                             }
                             PauseAction::Redraw => {}
                         }
@@ -12077,7 +12101,7 @@ fn play_match(
                         }
                         Key::Escape => {
                             if engine.finished() {
-                                break 'match_loop engine.result().unwrap_or_default();
+                                break 'match_loop engine.result().unwrap_or_else(|| engine.score());
                             }
                             pause = Some(PauseMenu::in_match());
                             shoot_hold = [0.0; rb_sim::MAX_HUMAN_SLOTS];
@@ -12085,7 +12109,7 @@ fn play_match(
                         }
                         Key::Enter => {
                             if engine.finished() {
-                                break 'match_loop engine.result().unwrap_or_default();
+                                break 'match_loop engine.result().unwrap_or_else(|| engine.score());
                             }
                         }
                         Key::M => audio.set_muted(!audio.is_muted()),
@@ -12306,7 +12330,7 @@ fn play_match(
             }
         }
         if !window.is_open() {
-            break 'match_loop engine.result().unwrap_or_default();
+            break 'match_loop engine.result().unwrap_or_else(|| engine.score());
         }
 
         // El gamepad también navega el menú de pausa.
@@ -12333,8 +12357,16 @@ fn play_match(
                             .unwrap_or(0);
                         match_formation_editor(window, fb, &mut engine, team, &theme, &mut *audio)?;
                     }
-                    PauseAction::Quit => break 'match_loop engine.result().unwrap_or_default(),
+                    PauseAction::Quit => break 'match_loop engine.result().unwrap_or_else(|| engine.score()),
                     PauseAction::Redraw => {}
+                }
+            }
+            // Durante la pausa sólo navega el pad 0, pero el estado de los demás
+            // se mantiene al día: si no, al reanudar un botón mantenido en la
+            // pausa se disparaba como flanco nuevo.
+            for index in 1..pads.len() {
+                if let Some(pad) = pads[index].as_ref() {
+                    pad_states[index] = PadState::from_gamepad(pad);
                 }
             }
         }
