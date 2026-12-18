@@ -1,0 +1,187 @@
+{
+  "id": "extendido",
+  "version": 1,
+  "descripcion": "Relatos para eventos que el motor ya produce pero que hoy no llegan al relator, o que requieren un dato extra (autor, jugador, cambio). Para usarlos hay que ampliar el mapeo de MatchEventKind a relato y, en los que usan {player}, {scorer}, {player_in} o {player_out}, resolver el nombre del jugador desde el motor.",
+  "grupos": {
+    "kickoff": {
+      "evento_sugerido": "MatchEventKind::Kickoff",
+      "requiere": ["home", "away"],
+      "variantes": [
+        "¡Arranca el partido! {home} y {away} ponen la pelota en juego.",
+        "¡Se largó! Rodó la pelota en el estadio.",
+        "¡Empieza el fútbol! {home} recibe a {away}.",
+        "¡Primer pitazo! Arranca el encuentro entre {home} y {away}.",
+        "¡Y se juega! {home} y {away} ya se disputan los tres puntos.",
+        "¡Comienza la historia! {home} y {away} buscan hacerse del partido.",
+        "¡Manos a la obra! Arranca el partido con {home} ante {away}.",
+        "¡Todo listo! La pelota rueda para {home} y {away}.",
+        "¡Se viene el fútbol! {home} y {away} abren la tarde.",
+        "¡Silbato inicial! Comienza el partido entre {home} y {away}."
+      ]
+    },
+    "halftime": {
+      "evento_sugerido": "MatchEventKind::HalfTime",
+      "requiere": ["home", "away", "score"],
+      "variantes": [
+        "¡Se termina la primera etapa! {home} y {away} se van al descanso con el {score}.",
+        "¡Final de la primera parte! El marcador parcial es {score}.",
+        "¡Al descanso! {home} y {away} buscan acomodar las ideas: {score}.",
+        "¡Pitazo al entretiempo! El primer tiempo cierra {score}.",
+        "¡Primer tiempo terminado! {score} entre {home} y {away}.",
+        "¡A tomar aire! Se cierra la etapa inicial con el {score}.",
+        "¡Se va al descanso! {home} y {away} dejan un primer tiempo que se cierra {score}.",
+        "¡Primera mitad concluida! El partido va al descanso {score}.",
+        "¡Se terminó la etapa inicial! Los equipos se van con el {score} en el marcador.",
+        "¡Entretiempo! Un respiro para pensar y ajustar: {score}."
+      ]
+    },
+    "woodwork": {
+      "evento_sugerido": "MatchEventKind::Woodwork",
+      "requiere": ["team"],
+      "variantes": [
+        "¡Al palo! {team} se quedó con las ganas.",
+        "¡Pegó en el travesaño! La pelota se negó a entrar.",
+        "¡El palo dijo que no! {team} no puede creerlo.",
+        "¡Cerca del gol! {team} encontró la madera y el estadio suspiró.",
+        "¡Travesaño y afuera! {team} sigue sin poder abrir el arco.",
+        "¡Se salvó el rival! {team} estrelló la pelota en el poste.",
+        "¡Rebote en el palo! {team} se queda a centímetros del grito.",
+        "¡La madera le negó el festejo a {team}!"
+      ]
+    },
+    "penalty_missed": {
+      "evento_sugerido": "MatchEventKind::PenaltyMiss",
+      "requiere": ["team"],
+      "variantes": [
+        "¡Afuera! {team} desaprovechó el penal.",
+        "¡Lo tiró por encima del travesaño! {team} pierde la gran oportunidad.",
+        "¡Atajó el arquero! {team} se queda con las ganas.",
+        "¡Al palo y afuera! {team} no puede creerlo.",
+        "¡Se lo perdió {team}! El penal se fue por un costado.",
+        "¡No fue gol! {team} deja pasar la chance de oro.",
+        "¡Qué fallo! {team} no pudo convertir desde los doce pasos.",
+        "¡Se le escapó la oportunidad! {team} no acertó en el penal."
+      ]
+    },
+    "substitution": {
+      "evento_sugerido": "MatchEventKind::Substitution",
+      "requiere": ["team", "player_in", "player_out"],
+      "variantes": [
+        "Cambio en {team}: sale {player_out} y entra {player_in}.",
+        "¡A mover el banco! {team} hace entrar a {player_in} por {player_out}.",
+        "{team} refresca el equipo: afuera {player_out}, adentro {player_in}.",
+        "¡Cuidado con {player_in}! {team} le da minutos en lugar de {player_out}.",
+        "Nueva pieza en la cancha: {player_in} reemplaza a {player_out} en {team}.",
+        "¡Cambio táctico! {team} manda a la cancha a {player_in} y saca a {player_out}.",
+        "Se mueve el banco de {team}: {player_in} por {player_out}.",
+        "¡Entra {player_in}! {team} busca otra energía y deja afuera a {player_out}.",
+        "¡Se termina la tarde para {player_out}! {team} le da la oportunidad a {player_in}.",
+        "Movimiento en {team}: sale {player_out}, entra {player_in} y el equipo busca cambiar la historia."
+      ]
+    },
+    "injury": {
+      "evento_sugerido": "MatchEventKind::Injury",
+      "requiere": ["team", "player"],
+      "variantes": [
+        "¡Atención en {team}! {player} pide atención médica.",
+        "¡Momento delicado! {player} de {team} se queda en el piso.",
+        "¡Salta la alarma en {team}! {player} se lleva la mano a la zona dolorida.",
+        "¡Preocupación para {team}! {player} necesita asistencia.",
+        "¡Se enciende la luz roja en {team}! {player} no puede seguir cómodo.",
+        "¡Duro golpe para {team}! {player} se queda con molestias.",
+        "¡Ojo con {player}! El cuerpo médico de {team} entra a la cancha.",
+        "¡Se viene la asistencia médica! {player} de {team} pide atención."
+      ]
+    },
+    "disallowed_goal": {
+      "evento_sugerido": "MatchEventKind::GoalDisallowed",
+      "requiere": ["team"],
+      "variantes": [
+        "¡Gol anulado para {team}! El árbitro lo cobró antes.",
+        "¡No vale! {team} festejó, pero el árbitro lo anuló.",
+        "¡Se lo sacaron de encima! {team} se queda con las ganas.",
+        "¡Gol anulado por infracción previa! {team} protesta.",
+        "¡La jugada no termina en gol! {team} vio la bandera y la protesta.",
+        "¡Se cae el grito de gol de {team}! El árbitro anuló la jugada.",
+        "¡Anulado! {team} no puede creer que el gol no cuente.",
+        "¡Todo vuelve atrás! Gol anulado para {team} y a rearmar la jugada."
+      ]
+    },
+    "gol_con_autor_local": {
+      "evento_sugerido": "MatchEventKind::Goal con scorer resuelto a nombre (equipo local)",
+      "requiere": ["scorer", "home", "score"],
+      "variantes": [
+        "¡Gol de {scorer} para {home}! Se cae el estadio, {score}.",
+        "¡Gooool de {scorer}! {home} se pone en ventaja, {score}.",
+        "¡Golazo de {scorer}! Apareció en el momento justo y la clavó, {score}.",
+        "¡{scorer} la mandó a guardar! El estadio de {home} es una fiesta, {score}.",
+        "¡Qué definición la de {scorer}! {home} celebra, {score}.",
+        "¡Se vistió de goleador {scorer}! El grito se desata en las tribunas, {score}.",
+        "¡La clavó {scorer}! {home} mueve el marcador: {score}.",
+        "¡Gol de {home}! {scorer} apareció donde estaba faltando, {score}.",
+        "¡{scorer} no perdonó! {home} lo celebra a lo grande, {score}.",
+        "¡Gol de antología de {scorer}! {home} se pone de pie, {score}."
+      ]
+    },
+    "gol_con_autor_visitante": {
+      "evento_sugerido": "MatchEventKind::Goal con scorer resuelto a nombre (equipo visitante)",
+      "requiere": ["scorer", "away", "score"],
+      "variantes": [
+        "¡Gol de {scorer} para {away}! Silencio en el estadio, {score}.",
+        "¡Gooool de {scorer}! {away} golpea en el momento justo, {score}.",
+        "¡Golazo de {scorer}! La visita lo festeja con el alma, {score}.",
+        "¡{scorer} la mandó a guardar! {away} se lleva el silencio del estadio, {score}.",
+        "¡Qué definición la de {scorer}! {away} mueve el marcador: {score}.",
+        "¡Se vistió de goleador {scorer}! {away} se suma al festejo, {score}.",
+        "¡La clavó {scorer}! {away} da el golpe, {score}.",
+        "¡Gol de {away}! {scorer} apareció en el momento exacto, {score}.",
+        "¡{scorer} no perdonó! {away} lo grita con todo, {score}.",
+        "¡Gol de antología de {scorer}! {away} silencia el estadio, {score}."
+      ]
+    },
+    "amarilla_con_jugador": {
+      "evento_sugerido": "MatchEventKind::YellowCard con nombre de jugador",
+      "requiere": ["team", "player"],
+      "variantes": [
+        "¡Amarilla para {player}! El árbitro lo amonesta.",
+        "¡{player} se gana la amarilla! Ahora deberá cuidarse.",
+        "¡Primera advertencia para {player}! El árbitro lo anota.",
+        "¡Tarjeta amarilla para {player}! El partido se calienta.",
+        "¡{player} queda advertido! La amarilla ya está en el libro.",
+        "¡Se la mostró a {player}! El árbitro no deja pasar más.",
+        "¡Amarilla para {player} y a tener cuidado con la segunda!",
+        "¡Ojo, {player}! El árbitro te acaba de amonestar.",
+        "¡Tarjeta para {player}! La falta no pasó desapercibida.",
+        "¡Amarilla para {player}! {team} deberá jugar con precaución."
+      ]
+    },
+    "roja_con_jugador": {
+      "evento_sugerido": "MatchEventKind::RedCard con nombre de jugador",
+      "requiere": ["team", "player"],
+      "variantes": [
+        "¡Roja para {player}! Se va expulsado y {team} queda con uno menos.",
+        "¡Afuera, {player}! El árbitro no dudó y mostró la roja.",
+        "¡Expulsado {player}! {team} tendrá que recomponerse.",
+        "¡La roja ya está afuera para {player}! El partido cambia de golpe.",
+        "¡Se termina el partido de {player}! {team} pierde un hombre.",
+        "¡El árbitro expulsa a {player}! Llueven las protestas.",
+        "¡Roja directa para {player}! {team} aguantará con diez.",
+        "¡Chau, {player}! La roja le pone fin a su partido."
+      ]
+    },
+    "gol_en_contra": {
+      "evento_sugerido": "MatchEventKind::Goal con own_goal: true",
+      "requiere": ["team", "rival", "score"],
+      "variantes": [
+        "¡Gol en contra! {team} se mete la pelota en su propio arco y {rival} lo agradece, {score}.",
+        "¡Duro golpe para {team}! Un desvío desafortunado le da el gol a {rival}, {score}.",
+        "¡Se metió solita la pelota! {team} paga caro la mala suerte, {score}.",
+        "¡En contra y contra el arco de {team}! {rival} lo festeja, {score}.",
+        "¡Qué mala fortuna para {team}! El gol llega del otro lado, {score}.",
+        "¡Error cruel! {team} desvía la pelota a su propio arco y {rival} celebra, {score}.",
+        "¡Gol en propia puerta! {team} no lo puede creer y {rival} toma vuelo, {score}.",
+        "¡Regalo envenenado! {team} deja la pelota en su arco y {rival} lo aprovecha, {score}."
+      ]
+    }
+  }
+}

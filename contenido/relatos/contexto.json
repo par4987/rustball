@@ -1,0 +1,319 @@
+{
+  "id": "contexto",
+  "version": 1,
+  "descripcion": "Relato de contexto para las categorías de NarrativeCategory. Las plantillas usan placeholders ya formateados por la integración: números y porcentajes en palabras, nunca cifras crudas.",
+  "contrato_placeholders": {
+    "name": "nombre del equipo protagonista (tal cual figura en el partido)",
+    "rival": "nombre del otro equipo",
+    "home": "nombre del equipo local",
+    "away": "nombre del equipo visitante",
+    "pct": "porcentaje en palabras, por ejemplo \"sesenta y dos por ciento\" (percent_number_to_words)",
+    "completed": "pases completados en palabras, por ejemplo \"doscientos pases\" o \"un pase\" (counted)",
+    "attempts": "pases intentados en palabras, por ejemplo \"doscientos cuarenta intentos\" (counted)",
+    "fouls": "total de faltas en palabras, por ejemplo \"catorce faltas\" (counted)",
+    "cards": "total de tarjetas en palabras, por ejemplo \"tres tarjetas\" o \"cero tarjetas\" (counted)",
+    "home_fouls": "faltas del local en palabras (counted)",
+    "away_fouls": "faltas del visitante en palabras (counted)",
+    "minute": "minuto en palabras, por ejemplo \"veintitrés\" (number_to_words)",
+    "shots": "total de remates en palabras, por ejemplo \"dos remates\" (counted)",
+    "round": "nombre de la ronda o fecha, por ejemplo \"la fecha cinco\" o \"los octavos de final\"",
+    "round_prefix": "cadena vacía o \"En <round>, \" cuando hay ronda (incluye la coma y el espacio)",
+    "table_clause": "cláusula ya conjugada, por ejemplo \"marcha tercero con diez puntos\", \"suma diez puntos\" o \"está tercero en la tabla\"",
+    "form": "últimos resultados con artículos, por ejemplo \"una victoria, un empate y una derrota\"",
+    "streak_clause": "cláusula verbal ya formateada, por ejemplo \"viene de tres victorias seguidas\" o \"carga con tres derrotas al hilo\""
+  },
+  "categorias": {
+    "momentum": {
+      "categoria_actual": "NarrativeCategory::Momentum",
+      "requiere": ["name", "rival", "pct"],
+      "variantes": [
+        "¡Cambia la inercia! {name} se hace de la pelota con {pct} de posesión.",
+        "¡Momentum para {name}! {rival} retrocede y la tribuna se despierta.",
+        "¡Se inclina la cancha! {name} maneja el {pct} de la posesión.",
+        "¡{name} muerde arriba y el partido cambia de dueño!",
+        "¡Atención, {rival}! {name} toma el control con {pct} de la pelota.",
+        "¡La pelota ahora tiene dueño! {name} la mueve con {pct} de posesión.",
+        "¡Cumple un rato {name}! Acorrala a {rival} y no le permite salir.",
+        "¡Se le vino el mundo encima a {rival}! {name} empuja con {pct} de posesión.",
+        "¡El viento sopla a favor de {name}! El partido se tiñe de su juego.",
+        "¡Reaccionó {name}! Con {pct} de la pelota, ahora el partido tiene otro color.",
+        "¡Todo pasa por {name}! {rival} corre detrás del balón.",
+        "¡Gira el partido! {name} dominó los últimos minutos y la tribuna lo siente.",
+        "¡Se cambió el guion! {name} se adueñó del {pct} de la posesión.",
+        "¡Con {pct} de la pelota, {name} le puso ritmo al partido!"
+      ]
+    },
+    "possession": {
+      "categoria_actual": "NarrativeCategory::Possession",
+      "requiere": ["name", "pct"],
+      "variantes": [
+        "¡{name} domina la pelota con {pct} de posesión!",
+        "¡El partido pasa por los pies de {name}! {pct} de la pelota.",
+        "¡{pct} para {name}! El balón tiene dueño.",
+        "¡{name} maneja el ritmo del partido con {pct} de posesión!",
+        "¡Posesión total para {name}! El rival corre detrás de la pelota.",
+        "¡Toques y más toques! {name} acumula {pct} de posesión.",
+        "¡No suelta la pelota {name}! El {pct} del juego pasa por sus pies.",
+        "¡Monopolio de {name}! Con {pct} de posesión, el rival mira y espera.",
+        "¡Placidez para {name}! El {pct} de la posesión le pertenece.",
+        "¡{name} se adueñó de la pelota! {pct} de posesión y un rival desesperado.",
+        "¡Tiene la pelota {name} y no la presta! {pct} de posesión.",
+        "¡El dueño del balón es {name}! Ya suma {pct} de posesión.",
+        "¡Circula y circula {name}! Con {pct} de posesión, el reloj corre a su favor.",
+        "¡Qué manejo tiene {name}! {pct} de la posesión y el estadio se impacienta."
+      ]
+    },
+    "passing_low": {
+      "categoria_actual": "NarrativeCategory::Passing (peor precision por debajo de PASS_ACCURACY_LOW)",
+      "requiere": ["name", "pct", "completed", "attempts"],
+      "variantes": [
+        "¡{name} pierde la pelota! {pct} de pases completados.",
+        "¡Qué imprecisión la de {name}! {completed} de {attempts}.",
+        "¡{name} no encuentra socio! {pct} de precisión.",
+        "¡Ufa con {name}! La pelota se pierde: {pct} de pases buenos.",
+        "¡Muchas imprecisiones en {name}! Solo {completed} de {attempts}.",
+        "¡La pelota no llega a destino en {name}! {pct} de pases acertados.",
+        "¡Se complica {name} con la pelota! {pct} de precisión.",
+        "¡Desperdicia {name}! {completed} de {attempts} y el rival se agranda.",
+        "¡Errático el paso de {name}! {pct} de pases completados.",
+        "¡Cada pase es una aventura en {name}! Apenas {pct} de acierto.",
+        "¡{name} regala la pelota! {completed} de {attempts} en el partido.",
+        "¡Le cuesta tener la pelota a {name}! {pct} de precisión en el pase."
+      ]
+    },
+    "passing_high": {
+      "categoria_actual": "NarrativeCategory::Passing (ambos equipos por encima de PASS_ACCURACY_HIGH)",
+      "requiere": ["name", "pct"],
+      "variantes": [
+        "¡Circulación de lujo! {name} completa el {pct} de sus pases.",
+        "¡{name} mueve la pelota con paciencia! {pct} de precisión.",
+        "¡Qué sociedad! {name} encuentra socio casi siempre.",
+        "¡Se combina con precisión! La pelota no se pierde.",
+        "¡{name} toca y toca! {pct} de pases bien dados.",
+        "¡Precisión milimétrica de {name}! {pct} de los pases llegan a destino.",
+        "¡Un relojito {name}! El {pct} de sus pases encuentra compañero.",
+        "¡Circula {name} con criterio! {pct} de efectividad en el pase.",
+        "¡La pelota viaja limpia en {name}! {pct} de precisión.",
+        "¡Paciencia y toque corto! {name} acierta el {pct} de sus pases.",
+        "¡Qué claridad tiene {name} para salir jugando! {pct} de pases completos.",
+        "¡Se entienden de memoria en {name}! {pct} de precisión en el pase."
+      ]
+    },
+    "style_presion": {
+      "categoria_actual": "NarrativeCategory::Style con TeamStyle::Presion",
+      "requiere": ["name", "rival"],
+      "variantes": [
+        "¡{name} presiona arriba! No deja salir limpio a {rival}.",
+        "¡{name} ahoga la salida! Recupera arriba y ataca rápido.",
+        "¡Presión de {name}! El rival no tiene tiempo para pensar.",
+        "¡Muerde {name}! Cada salida de {rival} es una carrera.",
+        "¡Van a buscarla arriba! {name} no da respiro.",
+        "¡Presión alta y convicción! {name} achica los espacios.",
+        "¡Cómo presiona {name}! {rival} la tiene que levantar sin mirar.",
+        "¡Ahogado {rival}! {name} le encima la presión.",
+        "¡Intensidad pura de {name}! Roba y ataca en dos toques.",
+        "¡No hay salida fácil para {rival}! {name} ocupa todos los caminos."
+      ]
+    },
+    "style_posesion": {
+      "categoria_actual": "NarrativeCategory::Style con TeamStyle::Posesion",
+      "requiere": ["name", "rival"],
+      "variantes": [
+        "¡{name} quiere la pelota! Toca y espera el hueco.",
+        "¡{name} manda en la circulación! Pide paciencia.",
+        "¡Posesión para {name}! {rival} corre detrás del balón.",
+        "¡La pelota es de {name}! Un toque y otro toque.",
+        "¡{name} hace mover la pelota de punta a punta!",
+        "¡Paciencia, dice {name}! El balón gira de un lado al otro.",
+        "¡{name} apuesta al toque y a la asociación!",
+        "¡El plan de {name} está claro: tener la pelota y hacer correr a {rival}!",
+        "¡Circulación y espera en {name}! El hueco va a aparecer.",
+        "¡Esquema de posesión para {name}! El rival persigue sombras."
+      ]
+    },
+    "style_pelotazo": {
+      "categoria_actual": "NarrativeCategory::Style con TeamStyle::Pelotazo",
+      "requiere": ["name", "rival"],
+      "variantes": [
+        "¡{name} juega directo! Pelotazo y pelea la segunda.",
+        "¡{name} va de largo! Se saltea el medio campo.",
+        "¡Sin vueltas para {name}! Pelotazo y a pelear arriba.",
+        "¡A la olla, {name}! La pelota viaja y la tribuna se para.",
+        "¡Juego directo en {name}! El balón vuela y {rival} tiene que lidiar con la segunda jugada.",
+        "¡Se saltea líneas {name}! Pelotazo y a buscar el error del rival.",
+        "¡Largo y derecho! {name} confía en la segunda pelota.",
+        "¡Bomba de aire! {name} la manda a pelear arriba.",
+        "¡Qué directo es {name}! Se juega en dos toques y a la olla.",
+        "¡Pelotazo y presión! {name} busca quedarse con el rebote."
+      ]
+    },
+    "style_contraataque": {
+      "categoria_actual": "NarrativeCategory::Style con TeamStyle::Contraataque",
+      "requiere": ["name", "rival"],
+      "variantes": [
+        "¡{name} se repliega y sale de contra con peligro!",
+        "¡{name} espera y castiga! Contra rápida.",
+        "¡{name} cede la pelota, pero muerde en cada contra!",
+        "¡Cuidado con {name}! Se defiende y sale como un rayo.",
+        "¡{name} es puro contragolpe! Roba y el campo se le abre.",
+        "¡Aguanta {name} y dispara la contra! {rival} ya lo sabe.",
+        "¡Salida veloz de {name}! En tres pases está de nuevo en el área.",
+        "¡Contra letal la de {name}! El rival se quedó mal parado.",
+        "¡{name} se siente cómodo cediendo la pelota y lastimando de contra!",
+        "¡Un resorte {name}! Se estira y ataca en segundos."
+      ]
+    },
+    "tournament_round": {
+      "categoria_actual": "NarrativeCategory::Tournament sin datos de forma ni tabla",
+      "requiere": ["round"],
+      "variantes": [
+        "Se juega {round}: ¡no se puede aflojar!",
+        "Es {round}: cada punto pesa doble.",
+        "¡Atención con {round}! Se viene un partido bravo.",
+        "En {round} se juega con el corazón.",
+        "En {round} hay una chance de oro para sumar.",
+        "¡Llegó la hora de {round}! El estadio respira fútbol.",
+        "En {round}, nadie quiere dejar puntos en el camino.",
+        "Ya se juega {round} y las cuentas de la tabla empiezan a moverse."
+      ]
+    },
+    "tournament_table": {
+      "categoria_actual": "NarrativeCategory::Tournament con posicion o puntos",
+      "requiere": ["round_prefix", "name", "table_clause"],
+      "variantes": [
+        "{round_prefix}{name} {table_clause} y quiere seguir de largo.",
+        "{round_prefix}{name} {table_clause}: hay que ratificarlo en la cancha.",
+        "{round_prefix}{name} {table_clause} y la tabla lo mira de cerca.",
+        "{round_prefix}{name} {table_clause} y se ilusiona con dar el salto.",
+        "{round_prefix}{name} {table_clause}; cada punto vale oro.",
+        "{round_prefix}{name} {table_clause} y no quiere sorpresas.",
+        "{round_prefix}{name} {table_clause} y sabe que hoy no puede fallar.",
+        "{round_prefix}{name} {table_clause} con la tabla como testigo.",
+        "{round_prefix}{name} {table_clause} y sueña con escalar posiciones.",
+        "{round_prefix}{name} {table_clause}; la tabla manda y el equipo lo sabe."
+      ]
+    },
+    "tournament_form": {
+      "categoria_actual": "NarrativeCategory::Tournament con ultimos resultados",
+      "requiere": ["round_prefix", "name", "form"],
+      "variantes": [
+        "{round_prefix}{name} llega con {form} en sus últimas presentaciones.",
+        "{round_prefix}{name} viene de {form}.",
+        "{round_prefix}{name} llega tras {form}.",
+        "{round_prefix}{name} trae a cuestas {form}.",
+        "{round_prefix}{name} acumula {form} en los últimos partidos.",
+        "{round_prefix}{name} muestra en el retrovisor {form}.",
+        "{round_prefix}{name} llega con este combo reciente: {form}.",
+        "{round_prefix}{name} se presenta con {form} sobre el lomo.",
+        "{round_prefix}{name} sabe que su último tramo dice: {form}.",
+        "{round_prefix}{name} tiene en su historial reciente {form}."
+      ]
+    },
+    "tournament_streak": {
+      "categoria_actual": "NarrativeCategory::Tournament con racha",
+      "requiere": ["round_prefix", "name", "streak_clause"],
+      "variantes": [
+        "{round_prefix}{name} {streak_clause} y quiere estirar el momento.",
+        "{round_prefix}{name} {streak_clause}: la confianza está a full.",
+        "{round_prefix}{name} {streak_clause} y no se quiere bajar de la racha.",
+        "{round_prefix}{name} {streak_clause}; hoy busca seguir por el mismo camino.",
+        "{round_prefix}{name} {streak_clause} y el ánimo se nota en la cancha.",
+        "{round_prefix}{name} {streak_clause}: la tabla y la tribuna lo saben.",
+        "{round_prefix}{name} {streak_clause} y necesita cortar o ratificar.",
+        "{round_prefix}{name} {streak_clause}; el presente manda."
+      ]
+    },
+    "roughness": {
+      "categoria_actual": "NarrativeCategory::Roughness",
+      "requiere": ["home", "away", "fouls", "cards", "home_fouls", "away_fouls", "minute"],
+      "variantes": [
+        "Partido cortado: {fouls} y {cards}.",
+        "Se juega duro: {home} suma {home_fouls} y {away} lleva {away_fouls}.",
+        "El árbitro no para de silbar: {fouls} en el minuto {minute}.",
+        "Cada pelota dividida es una falta: {fouls} en total.",
+        "¡Ojo con esto! Se reparten {fouls} y {cards}.",
+        "Las faltas se acumulan: {fouls} con {cards} hasta acá.",
+        "Se juega con el cuchillo entre los dientes: {fouls} en lo que va del partido.",
+        "Mucho roce: {fouls} y {cards} hasta acá.",
+        "El árbitro tiene trabajo: {home_fouls} de {home} y {away_fouls} de {away}.",
+        "Partido áspero: {fouls}, con {home_fouls} para {home} y {away_fouls} para {away}.",
+        "No se guardan nada: {fouls} y {cards} en el registro.",
+        "El partido se juega fuerte: {fouls} y {cards}.",
+        "Hay más piernas que pelota: {fouls} en el partido.",
+        "Fricción pura: {home} suma {home_fouls} y {away} lleva {away_fouls}."
+      ]
+    },
+    "boredom": {
+      "categoria_actual": "NarrativeCategory::Boredom",
+      "requiere": ["shots", "minute"],
+      "variantes": [
+        "Juego trabado: {shots} en {minute} minutos.",
+        "Sin ocasiones: la pelota circula y no pasa nada.",
+        "El partido se enfría: no hay ritmo ni profundidad.",
+        "Mucho medio campo y poco área: se juega sin profundidad.",
+        "{shots} en {minute} minutos: ¡hace falta un gol urgente!",
+        "El arquero casi no toca la pelota: {shots} y poco más.",
+        "Se juega a un ritmo bajo: {shots} en {minute} minutos.",
+        "La pelota va y viene sin lastimar: {shots} hasta ahora.",
+        "Poco para contar: {shots} en {minute} minutos de juego.",
+        "El partido pide a gritos un gol: {shots} en {minute} minutos.",
+        "Sin chispa: la pelota circula lejos del área.",
+        "Se extrañan las ocasiones: {shots} en {minute} minutos."
+      ]
+    },
+    "cierre_local": {
+      "categoria_actual": "Cierre con victoria del local (amplia el FullTime actual)",
+      "requiere": ["home", "away", "score"],
+      "variantes": [
+        "¡Se terminó! {home} se queda con el triunfo por {score}.",
+        "¡Fiesta en casa! {home} le ganó a {away} por {score}.",
+        "¡Tres puntos de oro para {home}! El marcador final es {score}.",
+        "¡{home} celebró! {away} no tuvo respuesta y el partido terminó {score}.",
+        "¡Ganó {home}! Se impuso ante {away} por {score}.",
+        "¡Se abrazan en {home}! El {score} ante {away} vale mucho.",
+        "¡Terminó el partido y {home} tiene motivos para sonreír! {away} se vuelve con las manos vacías.",
+        "¡Triunfo trabajado de {home}! {away} lo intentó hasta el final, pero el marcador quedó {score}.",
+        "¡Se queda con todo {home}! El {score} refleja el esfuerzo.",
+        "¡Noche redonda para {home}! {away} no pudo igualar y el partido terminó {score}.",
+        "¡{home} manda a guardar el triunfo! El marcador final, {score} ante {away}.",
+        "¡Final feliz para {home}! El estadio lo despide con aplausos tras el {score}."
+      ]
+    },
+    "cierre_visitante": {
+      "categoria_actual": "Cierre con victoria del visitante (amplia el FullTime actual)",
+      "requiere": ["home", "away", "score"],
+      "variantes": [
+        "¡Se terminó! {away} se queda con el triunfo por {score}.",
+        "¡Fiesta visitante! {away} le ganó a {home} por {score}.",
+        "¡Tres puntos de oro para {away}! El marcador final es {score}.",
+        "¡{away} celebró en cancha ajena! {home} no tuvo respuesta y el partido terminó {score}.",
+        "¡Ganó {away}! Se impuso ante {home} por {score}.",
+        "¡Se abrazan en {away}! El {score} ante {home} vale mucho.",
+        "¡Terminó el partido y {away} tiene motivos para sonreír! {home} se vuelve con las manos vacías.",
+        "¡Triunfo trabajado de {away}! {home} lo intentó hasta el final, pero el marcador quedó {score}.",
+        "¡Se queda con todo {away}! El {score} refleja el esfuerzo.",
+        "¡Noche redonda para {away}! {home} no pudo igualar y el partido terminó {score}.",
+        "¡{away} manda a guardar el triunfo! El marcador final, {score} ante {home}.",
+        "¡Silencio local y fiesta visitante! {away} se impuso por {score}."
+      ]
+    },
+    "cierre_empate": {
+      "categoria_actual": "Cierre con empate (amplia el FullTime actual)",
+      "requiere": ["home", "away", "score"],
+      "variantes": [
+        "¡Se terminó! {home} y {away} repartieron puntos en el {score}.",
+        "¡Empate! {home} y {away} no pudieron sacarse diferencias: {score}.",
+        "¡Igualdad en el marcador! {home} y {away} cerraron el {score}.",
+        "¡Se reparten la cosecha! {home} y {away} empataron en {score}.",
+        "¡Nadie pudo romper la paridad! El partido entre {home} y {away} terminó {score}.",
+        "¡Final con reparto! {home} y {away} se fueron con un punto cada uno: {score}.",
+        "¡Empate con sabor a poco para {home} y {away}! El marcador quedó {score}.",
+        "¡No hubo dueño único! {home} y {away} terminaron igualados en {score}.",
+        "¡Se cerró el partido con paridad! {home} y {away}, {score}.",
+        "¡Tablas en el estadio! {home} y {away} firmaron el {score}.",
+        "¡Un punto para cada uno! {home} y {away} empataron por {score}.",
+        "¡Final sin ganador! {home} y {away} se quedaron con el {score}."
+      ]
+    }
+  }
+}
