@@ -12,3 +12,8 @@ wgpu.workspace = true
 winit.workspace = true
 glam.workspace = true
 pollster = "0.4"
+
+# La presentación por software con softbuffer es del backend no-Windows
+# (Linux X11/Wayland); en Windows la hace GDI.
+[target.'cfg(not(windows))'.dependencies]
+softbuffer.workspace = true

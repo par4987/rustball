@@ -1395,93 +1395,642 @@ mod platform {
 
 #[cfg(not(windows))]
 mod platform {
-    //! Fallback compilable para plataformas sin Win32.
+    //! Backend de ventana para Linux (y demás plataformas sin Win32).
+    //!
+    //! La ventana y los eventos los maneja `winit` (X11 y Wayland) y la
+    //! presentación por software usa `softbuffer` (shm de X11/Wayland), que es
+    //! el equivalente del DIB + `BitBlt` de Windows. El bucle del juego es
+    //! síncrono: [`PlatformWindow::poll_events`] drena los eventos pendientes
+    //! con `pump_app_events` (disponible en X11 y Wayland) sin bloquear.
+    //!
+    //! El camino GPU usa la surface de `wgpu` creada sobre los handles nativos
+    //! que expone winit, igual que en Windows sobre el HWND.
 
     use std::io;
+    use std::num::NonZeroU32;
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use winit::application::ApplicationHandler;
+    use winit::dpi::PhysicalSize;
+    use winit::event::{ElementState, MouseButton as WinitMouseButton, WindowEvent};
+    use winit::event_loop::{ActiveEventLoop, EventLoop, OwnedDisplayHandle};
+    use winit::keyboard::{KeyCode, ModifiersState, PhysicalKey};
+    use winit::monitor::Fullscreen;
+    use winit::raw_window_handle::{HasDisplayHandle, HasWindowHandle};
+    use winit::window::{Window as WinitWindow, WindowAttributes, WindowId};
 
     use crate::framebuffer::Framebuffer;
+    use crate::gpu::{GpuPostParams, GpuPresenter};
+    use crate::scale::scale_into;
 
-    use super::InputEvent;
+    use super::{InputEvent, Key, MouseButton};
 
-    /// Stub de ventana: no hay backend nativo fuera de Windows.
-    pub struct PlatformWindow;
+    /// Surface de presentación por software sobre la ventana de winit.
+    type SoftSurface = softbuffer::Surface<OwnedDisplayHandle, Arc<dyn WinitWindow>>;
+
+    /// Implementación de ventana para plataformas sin Win32.
+    pub struct PlatformWindow {
+        event_loop: EventLoop,
+        app: App,
+    }
+
+    /// Estado de la ventana que winit actualiza desde sus callbacks.
+    ///
+    /// Es el equivalente del `wnd_proc` de Windows: traduce eventos a
+    /// [`InputEvent`] y guarda lo que consulta la API pública.
+    struct App {
+        width: u32,
+        height: u32,
+        title: String,
+        window: Option<Arc<dyn WinitWindow>>,
+        context: Option<softbuffer::Context<OwnedDisplayHandle>>,
+        surface: Option<SoftSurface>,
+        /// Tamaño con el que se redimensionó la surface por software.
+        surface_size: (u32, u32),
+        /// Framebuffer temporal al tamaño de la ventana para escalar.
+        scratch: Option<Framebuffer>,
+        gpu: Option<GpuPresenter>,
+        post: GpuPostParams,
+        events: Vec<InputEvent>,
+        closed: bool,
+        fullscreen: bool,
+        mouse: (i32, i32),
+        modifiers: ModifiersState,
+        /// Tamaño lógico del último framebuffer: base del mapeo del mouse.
+        render_size: (usize, usize),
+        monitor_modes: Vec<(u32, u32)>,
+        desktop_size: (u32, u32),
+    }
 
     impl PlatformWindow {
-        pub fn open(_width: u32, _height: u32, _title: &str) -> io::Result<PlatformWindow> {
-            Err(io::Error::new(
-                io::ErrorKind::Unsupported,
-                "la ventana nativa solo está implementada para Windows",
-            ))
+        pub fn open(width: u32, height: u32, title: &str) -> io::Result<PlatformWindow> {
+            let event_loop = EventLoop::new().map_err(|error| {
+                io::Error::other(format!("no se pudo iniciar el bucle de eventos: {error}"))
+            })?;
+            let context = softbuffer::Context::new(event_loop.owned_display_handle())
+                .map_err(|error| io::Error::other(format!("softbuffer: {error}")))?;
+            let app = App {
+                width: width.max(1),
+                height: height.max(1),
+                title: title.to_string(),
+                window: None,
+                context: Some(context),
+                surface: None,
+                surface_size: (0, 0),
+                scratch: None,
+                gpu: None,
+                post: GpuPostParams::NEUTRAL,
+                events: Vec::new(),
+                closed: false,
+                fullscreen: false,
+                mouse: (0, 0),
+                modifiers: ModifiersState::empty(),
+                render_size: (0, 0),
+                monitor_modes: Vec::new(),
+                desktop_size: (0, 0),
+            };
+            let mut platform = PlatformWindow { event_loop, app };
+            // Primer pump: crea la ventana y la surface (can_create_surfaces).
+            platform.pump();
+            if platform.app.window.is_none() {
+                return Err(io::Error::other("no se pudo crear la ventana con winit"));
+            }
+            Ok(platform)
+        }
+
+        /// Procesa los eventos pendientes sin bloquear.
+        fn pump(&mut self) {
+            if let Some(pump) = self.event_loop.pump_events_ext() {
+                let _ = pump.pump_app_events(Some(Duration::ZERO), &mut self.app);
+            }
         }
 
         pub fn poll_events(&mut self) -> Vec<InputEvent> {
-            Vec::new()
+            self.pump();
+            let events = std::mem::take(&mut self.app.events);
+            // La surface de la GPU sigue el tamaño real del área de cliente.
+            if events
+                .iter()
+                .any(|event| matches!(event, InputEvent::Resize { .. }))
+            {
+                let (width, height) = self.size();
+                if let Some(gpu) = &mut self.app.gpu {
+                    gpu.resize_if_needed(width as u32, height as u32);
+                }
+            }
+            events
         }
 
-        pub fn present(&mut self, _fb: &Framebuffer) {}
-
-        /// Sin GPU en esta plataforma.
-        pub fn gpu_active(&self) -> bool {
-            false
-        }
-
-        /// Sin GPU en esta plataforma: no hay nada que activar.
-        pub fn enable_gpu(&mut self) {}
-
-        /// Sin GPU no hay post en shader: el camino de software lo hace.
-        pub fn set_post(&mut self, _params: crate::gpu::GpuPostParams) {}
-
-        pub fn present_scene(&mut self, _fb: &Framebuffer, _vertices: &[crate::gpu::GpuVertex]) {}
-
-        pub fn present_scene_with_overlays(
-            &mut self,
-            _fb: &Framebuffer,
-            _vertices: &[crate::gpu::GpuVertex],
-            _overlays: &[crate::gpu::OverlayRect],
-        ) {
-        }
-
-        /// Sin ventana nativa en esta plataforma.
+        /// Handle nativo de la ventana (XID en X11; 0 en Wayland).
         pub fn hwnd(&self) -> isize {
-            0
+            let Some(window) = &self.app.window else {
+                return 0;
+            };
+            match window.window_handle().map(|handle| handle.as_raw()) {
+                Ok(winit::raw_window_handle::RawWindowHandle::Xlib(handle)) => {
+                    handle.window as isize
+                }
+                Ok(winit::raw_window_handle::RawWindowHandle::Xcb(handle)) => {
+                    handle.window.get() as isize
+                }
+                _ => 0,
+            }
+        }
+
+        /// Activa la presentación por GPU si está disponible.
+        pub fn enable_gpu(&mut self) {
+            if self.app.gpu.is_some() {
+                return;
+            }
+            let Some(window) = &self.app.window else {
+                return;
+            };
+            let (Ok(window_handle), Ok(display_handle)) =
+                (window.window_handle(), window.display_handle())
+            else {
+                return;
+            };
+            let size = window.surface_size();
+            self.app.gpu = GpuPresenter::new_for_raw_handles(
+                display_handle.as_raw(),
+                window_handle.as_raw(),
+                size.width.max(1),
+                size.height.max(1),
+            );
+            if let Some(presenter) = &self.app.gpu {
+                eprintln!("GPU activa: {}", presenter.adapter_name());
+            }
+        }
+
+        pub fn gpu_active(&self) -> bool {
+            self.app.gpu.is_some()
+        }
+
+        pub fn set_post(&mut self, params: GpuPostParams) {
+            self.app.post = params;
+            if let Some(gpu) = &mut self.app.gpu {
+                gpu.set_post(params);
+            }
         }
 
         pub fn is_open(&self) -> bool {
-            false
+            self.app.window.is_some() && !self.app.closed
         }
 
         pub fn size(&self) -> (usize, usize) {
-            (0, 0)
+            match &self.app.window {
+                Some(window) => {
+                    let size = window.surface_size();
+                    (size.width as usize, size.height as usize)
+                }
+                None => (0, 0),
+            }
         }
 
-        /// Sin framebuffer presentado no hay tamaño lógico.
         pub fn render_size(&self) -> (usize, usize) {
-            (0, 0)
+            self.app.render_size
         }
 
-        pub fn set_fullscreen(&mut self, _fullscreen: bool) {}
+        pub fn set_fullscreen(&mut self, fullscreen: bool) {
+            self.app.set_fullscreen(fullscreen);
+        }
 
         pub fn is_fullscreen(&self) -> bool {
-            false
+            self.app.fullscreen
         }
 
         pub fn toggle_fullscreen(&mut self) -> bool {
-            false
+            self.set_fullscreen(!self.app.fullscreen);
+            self.app.fullscreen
         }
 
         pub fn available_resolutions(&self) -> Vec<(u32, u32)> {
-            Vec::new()
+            self.app.monitor_modes.clone()
         }
 
         pub fn desktop_size(&self) -> (u32, u32) {
-            (0, 0)
+            self.app.desktop_size
         }
 
-        pub fn set_client_size(&mut self, _width: u32, _height: u32) {}
+        pub fn set_client_size(&mut self, width: u32, height: u32) {
+            if self.app.fullscreen {
+                return;
+            }
+            if let Some(window) = &self.app.window {
+                let _ = window.request_surface_size(
+                    PhysicalSize::new(width.max(1), height.max(1)).into(),
+                );
+            }
+        }
 
-        pub fn set_title(&mut self, _title: &str) {}
+        pub fn set_title(&mut self, title: &str) {
+            if let Some(window) = &self.app.window {
+                window.set_title(title);
+            }
+        }
 
-        pub fn close(&mut self) {}
+        pub fn close(&mut self) {
+            self.app.closed = true;
+        }
+
+        pub fn present(&mut self, fb: &Framebuffer) {
+            self.app.render_size = (fb.width(), fb.height());
+            if let Some(gpu) = &mut self.app.gpu {
+                gpu.set_post(self.app.post);
+                if gpu.present(fb) {
+                    return;
+                }
+            }
+            self.app.present_software(fb);
+        }
+
+        pub fn present_scene(&mut self, fb: &Framebuffer, vertices: &[crate::gpu::GpuVertex]) {
+            self.present_scene_with_overlays(fb, vertices, &[]);
+        }
+
+        pub fn present_scene_with_overlays(
+            &mut self,
+            fb: &Framebuffer,
+            vertices: &[crate::gpu::GpuVertex],
+            overlays: &[crate::gpu::OverlayRect],
+        ) {
+            self.app.render_size = (fb.width(), fb.height());
+            if let Some(gpu) = &mut self.app.gpu {
+                gpu.set_post(self.app.post);
+                if gpu.present_scene_with_overlays(fb, vertices, overlays) {
+                    return;
+                }
+            }
+            self.app.present_software(fb);
+        }
+    }
+
+    impl App {
+        /// Presenta el framebuffer por software: lo escala a la ventana con
+        /// aspecto preservado y lo manda a la surface de softbuffer.
+        fn present_software(&mut self, fb: &Framebuffer) {
+            let Some(window) = self.window.clone() else {
+                return;
+            };
+            let size = window.surface_size();
+            let (Some(width), Some(height)) =
+                (NonZeroU32::new(size.width), NonZeroU32::new(size.height))
+            else {
+                return;
+            };
+            let Some(surface) = &mut self.surface else {
+                return;
+            };
+            if self.surface_size != (width.get(), height.get()) {
+                if surface.resize(width, height).is_err() {
+                    return;
+                }
+                self.surface_size = (width.get(), height.get());
+                self.scratch = None;
+            }
+            let scratch = self.scratch.get_or_insert_with(|| {
+                Framebuffer::new(width.get() as usize, height.get() as usize)
+            });
+            if scratch.width() != width.get() as usize || scratch.height() != height.get() as usize
+            {
+                *scratch = Framebuffer::new(width.get() as usize, height.get() as usize);
+            }
+            scale_into(scratch, fb);
+            let Ok(mut buffer) = surface.buffer_mut() else {
+                return;
+            };
+            buffer.copy_from_slice(scratch.pixels());
+            window.pre_present_notify();
+            let _ = buffer.present();
+        }
+
+        /// Traduce coordenadas de la ventana a coordenadas del framebuffer
+        /// lógico (el framebuffer puede estar escalado con barras).
+        fn map_mouse(&self, x: i32, y: i32) -> (i32, i32) {
+            let (render_w, render_h) = self.render_size;
+            let Some(window) = &self.window else {
+                return (x, y);
+            };
+            let size = window.surface_size();
+            if render_w == 0 || render_h == 0 || size.width == 0 || size.height == 0 {
+                return (x, y);
+            }
+            crate::scale::map_point(
+                x,
+                y,
+                (render_w as u32, render_h as u32),
+                (size.width, size.height),
+            )
+        }
+
+        /// Alterna pantalla completa (F11 / Alt+Enter).
+        fn toggle_fullscreen(&mut self) {
+            self.set_fullscreen(!self.fullscreen);
+        }
+
+        /// Entra o sale de pantalla completa cubriendo el monitor actual.
+        fn set_fullscreen(&mut self, fullscreen: bool) {
+            if fullscreen == self.fullscreen {
+                return;
+            }
+            let Some(window) = &self.window else {
+                return;
+            };
+            if fullscreen {
+                window.set_fullscreen(Some(Fullscreen::Borderless(None)));
+            } else {
+                window.set_fullscreen(None);
+            }
+            self.fullscreen = fullscreen;
+        }
+    }
+
+    impl ApplicationHandler for App {
+        fn can_create_surfaces(&mut self, event_loop: &dyn ActiveEventLoop) {
+            if self.window.is_some() {
+                return;
+            }
+            let attributes = WindowAttributes::default()
+                .with_title(self.title.clone())
+                .with_surface_size(PhysicalSize::new(self.width, self.height));
+            let window = match event_loop.create_window(attributes) {
+                Ok(window) => window,
+                Err(error) => {
+                    eprintln!("rb-render: no se pudo crear la ventana: {error}");
+                    self.closed = true;
+                    return;
+                }
+            };
+            let window: Arc<dyn WinitWindow> = Arc::from(window);
+            if let Some(context) = &self.context {
+                match softbuffer::Surface::new(context, Arc::clone(&window)) {
+                    Ok(surface) => self.surface = Some(surface),
+                    Err(error) => {
+                        eprintln!("rb-render: sin presentación por software: {error}");
+                    }
+                }
+            }
+            // Resoluciones del monitor principal y tamaño del escritorio:
+            // se consultan una vez y la API pública los devuelve copiados.
+            if let Some(monitor) = event_loop.primary_monitor() {
+                if let Some(mode) = monitor.current_video_mode() {
+                    let size = mode.size();
+                    self.desktop_size = (size.width, size.height);
+                }
+                self.monitor_modes = monitor
+                    .video_modes()
+                    .map(|mode| {
+                        let size = mode.size();
+                        (size.width, size.height)
+                    })
+                    .collect();
+            }
+            let size = window.surface_size();
+            if size.width > 0 && size.height > 0 {
+                self.events.push(InputEvent::Resize {
+                    width: size.width as usize,
+                    height: size.height as usize,
+                });
+            }
+            self.window = Some(window);
+        }
+
+        fn window_event(
+            &mut self,
+            _event_loop: &dyn ActiveEventLoop,
+            _window_id: WindowId,
+            event: WindowEvent,
+        ) {
+            match event {
+                WindowEvent::CloseRequested => self.events.push(InputEvent::Close),
+                WindowEvent::Destroyed => {
+                    self.closed = true;
+                    self.window = None;
+                    self.surface = None;
+                }
+                WindowEvent::SurfaceResized(size) => {
+                    if size.width > 0 && size.height > 0 {
+                        self.events.push(InputEvent::Resize {
+                            width: size.width as usize,
+                            height: size.height as usize,
+                        });
+                    }
+                }
+                WindowEvent::KeyboardInput {
+                    event,
+                    is_synthetic,
+                    ..
+                } => {
+                    if is_synthetic {
+                        return;
+                    }
+                    let PhysicalKey::Code(code) = event.physical_key else {
+                        return;
+                    };
+                    if event.state == ElementState::Pressed && !event.repeat {
+                        // F11 y Alt+Enter alternan pantalla completa y no llegan
+                        // al juego, igual que en el wnd_proc de Windows.
+                        if code == KeyCode::F11
+                            || (code == KeyCode::Enter && self.modifiers.alt_key())
+                        {
+                            self.toggle_fullscreen();
+                            return;
+                        }
+                    }
+                    let key = key_from_code(code);
+                    match event.state {
+                        ElementState::Pressed => self.events.push(InputEvent::KeyDown(key)),
+                        ElementState::Released => self.events.push(InputEvent::KeyUp(key)),
+                    }
+                }
+                WindowEvent::ModifiersChanged(modifiers) => {
+                    self.modifiers = modifiers.state();
+                }
+                WindowEvent::PointerMoved { position, .. } => {
+                    self.mouse = (position.x as i32, position.y as i32);
+                    let (x, y) = self.map_mouse(self.mouse.0, self.mouse.1);
+                    self.events.push(InputEvent::MouseMove { x, y });
+                }
+                WindowEvent::PointerButton {
+                    state,
+                    button,
+                    position,
+                    ..
+                } => {
+                    self.mouse = (position.x as i32, position.y as i32);
+                    let Some(button) = button.mouse_button() else {
+                        return;
+                    };
+                    let button = match button {
+                        WinitMouseButton::Left => MouseButton::Left,
+                        WinitMouseButton::Right => MouseButton::Right,
+                        WinitMouseButton::Middle => MouseButton::Middle,
+                        _ => return,
+                    };
+                    let (x, y) = self.map_mouse(self.mouse.0, self.mouse.1);
+                    self.events.push(match state {
+                        ElementState::Pressed => InputEvent::MouseDown { button, x, y },
+                        ElementState::Released => InputEvent::MouseUp { button, x, y },
+                    });
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// Traduce una tecla física de winit a [`Key`].
+    ///
+    /// Letras y números siguen el mismo criterio que `Key::from_vk` en Win32.
+    /// La puntuación se mapea a los códigos `VK_OEM_*` que usa `rb-app` para
+    /// la entrada de texto, así el comportamiento es el mismo en ambas
+    /// plataformas (el `KeyCode` es la posición física de la tecla, igual que
+    /// el código virtual de Win32 para esas teclas).
+    fn key_from_code(code: KeyCode) -> Key {
+        match code {
+            KeyCode::KeyA => Key::A,
+            KeyCode::KeyB => Key::B,
+            KeyCode::KeyC => Key::C,
+            KeyCode::KeyD => Key::D,
+            KeyCode::KeyE => Key::E,
+            KeyCode::KeyF => Key::F,
+            KeyCode::KeyG => Key::G,
+            KeyCode::KeyH => Key::H,
+            KeyCode::KeyI => Key::I,
+            KeyCode::KeyJ => Key::J,
+            KeyCode::KeyK => Key::K,
+            KeyCode::KeyL => Key::L,
+            KeyCode::KeyM => Key::M,
+            KeyCode::KeyN => Key::N,
+            KeyCode::KeyO => Key::O,
+            KeyCode::KeyP => Key::P,
+            KeyCode::KeyQ => Key::Q,
+            KeyCode::KeyR => Key::R,
+            KeyCode::KeyS => Key::S,
+            KeyCode::KeyT => Key::T,
+            KeyCode::KeyU => Key::U,
+            KeyCode::KeyV => Key::V,
+            KeyCode::KeyW => Key::W,
+            KeyCode::KeyX => Key::X,
+            KeyCode::KeyY => Key::Y,
+            KeyCode::KeyZ => Key::Z,
+            // Fila superior de números: es la que usa el juego como atajos y
+            // como bloque numérico del segundo jugador (igual que Win32, donde
+            // el teclado numérico llega como VK_NUMPAD* y cae en Other).
+            KeyCode::Digit0 => Key::Num0,
+            KeyCode::Digit1 => Key::Num1,
+            KeyCode::Digit2 => Key::Num2,
+            KeyCode::Digit3 => Key::Num3,
+            KeyCode::Digit4 => Key::Num4,
+            KeyCode::Digit5 => Key::Num5,
+            KeyCode::Digit6 => Key::Num6,
+            KeyCode::Digit7 => Key::Num7,
+            KeyCode::Digit8 => Key::Num8,
+            KeyCode::Digit9 => Key::Num9,
+            KeyCode::Numpad0 => Key::Other(0x60),
+            KeyCode::Numpad1 => Key::Other(0x61),
+            KeyCode::Numpad2 => Key::Other(0x62),
+            KeyCode::Numpad3 => Key::Other(0x63),
+            KeyCode::Numpad4 => Key::Other(0x64),
+            KeyCode::Numpad5 => Key::Other(0x65),
+            KeyCode::Numpad6 => Key::Other(0x66),
+            KeyCode::Numpad7 => Key::Other(0x67),
+            KeyCode::Numpad8 => Key::Other(0x68),
+            KeyCode::Numpad9 => Key::Other(0x69),
+            KeyCode::ArrowLeft => Key::Left,
+            KeyCode::ArrowRight => Key::Right,
+            KeyCode::ArrowUp => Key::Up,
+            KeyCode::ArrowDown => Key::Down,
+            KeyCode::Escape => Key::Escape,
+            KeyCode::Enter | KeyCode::NumpadEnter => Key::Enter,
+            KeyCode::Space => Key::Space,
+            KeyCode::Tab => Key::Tab,
+            KeyCode::Backspace => Key::Backspace,
+            KeyCode::ShiftLeft | KeyCode::ShiftRight => Key::Shift,
+            KeyCode::ControlLeft | KeyCode::ControlRight => Key::Ctrl,
+            KeyCode::AltLeft | KeyCode::AltRight => Key::Alt,
+            KeyCode::F1 => Key::F1,
+            KeyCode::F2 => Key::F2,
+            KeyCode::F3 => Key::F3,
+            KeyCode::F4 => Key::F4,
+            KeyCode::F5 => Key::F5,
+            KeyCode::F6 => Key::F6,
+            KeyCode::F7 => Key::F7,
+            KeyCode::F8 => Key::F8,
+            KeyCode::F9 => Key::F9,
+            KeyCode::F10 => Key::F10,
+            KeyCode::F11 => Key::F11,
+            KeyCode::F12 => Key::F12,
+            // Puntuación: mismos códigos VK_OEM_* que recibe `rb-app` en Win32.
+            KeyCode::BracketLeft => Key::Other(0xDB),
+            KeyCode::BracketRight => Key::Other(0xDD),
+            KeyCode::Minus => Key::Other(0xBD),
+            KeyCode::Equal => Key::Other(0xBB),
+            KeyCode::Semicolon => Key::Other(0xBA),
+            KeyCode::Quote => Key::Other(0xDE),
+            KeyCode::Comma => Key::Other(0xBC),
+            KeyCode::Period => Key::Other(0xBE),
+            KeyCode::Slash => Key::Other(0xBF),
+            KeyCode::Backslash => Key::Other(0xDC),
+            KeyCode::Backquote => Key::Other(0xC0),
+            KeyCode::MetaLeft => Key::Other(0x5B),
+            KeyCode::MetaRight => Key::Other(0x5C),
+            KeyCode::ContextMenu => Key::Other(0x5D),
+            KeyCode::CapsLock => Key::Other(0x14),
+            KeyCode::PageUp => Key::Other(0x21),
+            KeyCode::PageDown => Key::Other(0x22),
+            KeyCode::End => Key::Other(0x23),
+            KeyCode::Home => Key::Other(0x24),
+            KeyCode::Insert => Key::Other(0x2D),
+            KeyCode::Delete => Key::Other(0x2E),
+            KeyCode::Pause => Key::Other(0x13),
+            KeyCode::PrintScreen => Key::Other(0x2C),
+            KeyCode::NumpadAdd => Key::Other(0x6B),
+            KeyCode::NumpadSubtract => Key::Other(0x6D),
+            KeyCode::NumpadMultiply => Key::Other(0x6A),
+            KeyCode::NumpadDivide => Key::Other(0x6F),
+            KeyCode::NumpadDecimal => Key::Other(0x6E),
+            _ => Key::Other(0),
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn letters_and_digits_match_the_win32_vk_mapping() {
+            assert_eq!(key_from_code(KeyCode::KeyW), Key::W);
+            assert_eq!(key_from_code(KeyCode::Digit3), Key::Num3);
+            assert_eq!(key_from_code(KeyCode::ArrowUp), Key::Up);
+            assert_eq!(key_from_code(KeyCode::F11), Key::F11);
+            assert_eq!(key_from_code(KeyCode::Escape), Key::Escape);
+        }
+
+        #[test]
+        fn punctuation_keeps_the_vk_oem_codes_used_by_the_app() {
+            // `rb-app` distingue estos códigos para escribir texto.
+            assert_eq!(key_from_code(KeyCode::BracketLeft), Key::Other(0xDB));
+            assert_eq!(key_from_code(KeyCode::BracketRight), Key::Other(0xDD));
+            assert_eq!(key_from_code(KeyCode::Minus), Key::Other(0xBD));
+            assert_eq!(key_from_code(KeyCode::Equal), Key::Other(0xBB));
+            assert_eq!(key_from_code(KeyCode::Semicolon), Key::Other(0xBA));
+            assert_eq!(key_from_code(KeyCode::Quote), Key::Other(0xDE));
+            assert_eq!(key_from_code(KeyCode::Comma), Key::Other(0xBC));
+            assert_eq!(key_from_code(KeyCode::Period), Key::Other(0xBE));
+        }
+
+        #[test]
+        fn numpad_is_other_like_win32() {
+            // En Win32 el teclado numérico llega como VK_NUMPAD*: `Other`.
+            assert_eq!(key_from_code(KeyCode::Numpad5), Key::Other(0x65));
+            assert_eq!(key_from_code(KeyCode::NumpadEnter), Key::Enter);
+        }
+
+        #[test]
+        fn unmapped_keys_do_not_collide_with_app_shortcuts() {
+            assert_eq!(key_from_code(KeyCode::Fn), Key::Other(0));
+        }
     }
 }
 
