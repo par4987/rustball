@@ -1425,6 +1425,9 @@ mod platform {
             false
         }
 
+        /// Sin GPU en esta plataforma: no hay nada que activar.
+        pub fn enable_gpu(&mut self) {}
+
         /// Sin GPU no hay post en shader: el camino de software lo hace.
         pub fn set_post(&mut self, _params: crate::gpu::GpuPostParams) {}
 
