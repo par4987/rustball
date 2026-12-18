@@ -20,7 +20,7 @@ use rb_render::model3d::{player_mesh, PlayerPose};
 use rb_render::pitch::{Camera, PITCH_LENGTH, PITCH_WIDTH};
 use rb_render::post::{apply_edge_aa, apply_edge_aa_in, apply_post, PostStyle};
 use rb_render::raster3d::{draw_mesh, DepthBuffer, Lighting, Transform3};
-use rb_render::stadium::{draw_match_view_full, StadiumStyle};
+use rb_render::stadium::{draw_match_view_full, draw_stadium_at, StadiumStyle};
 use rb_render::weather::{surface_for_weather, WeatherStyle};
 
 fn bench<F: FnMut()>(label: &str, iterations: usize, mut work: F) {
@@ -46,9 +46,7 @@ fn main() {
     let stadium = StadiumStyle::default();
     let weather_style = WeatherStyle::default();
 
-    println!(
-        "render_bench: 1280x720, {iterations} iteraciones por capa, perfil dev"
-    );
+    println!("render_bench: 1280x720, {iterations} iteraciones por capa, perfil dev");
 
     // Vista completa seca (sin lluvia) y mojada (con charcos), que son los dos
     // casos que usa el partido.
@@ -80,6 +78,16 @@ fn main() {
     // Desglose: estadio, cancha, detalles y HUD por separado.
     bench("estadio", iterations, || {
         rb_render::stadium::draw_stadium_at(&mut fb, &camera, &stadium, 3.2);
+    });
+    // Estadio sin caché: `draw_stadium_at` reutiliza la franja dibujada cuando
+    // cámara, estilo y tick de animación no cambian, así que la línea de arriba
+    // mide el acierto de la caché y no el dibujo. Acá el tiempo avanza en cada
+    // llamada para forzar el trazado completo de cielo, tribunas y torres.
+    let mut frame = 0u32;
+    bench("estadio (sin caché)", iterations, || {
+        let time = frame as f32 / 18.0 + 0.5;
+        frame = frame.wrapping_add(1);
+        draw_stadium_at(&mut fb, &camera, &stadium, time);
     });
     bench("cancha", iterations, || {
         rb_render::pitch::draw_pitch_field_styled(

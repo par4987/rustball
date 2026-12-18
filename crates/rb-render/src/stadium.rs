@@ -254,6 +254,26 @@ fn draw_sky(fb: &mut Framebuffer, horizon: i32, style: &StadiumStyle) {
         // la cuantización a 8 bits deja bandas visibles.
         fb.fill_row_gradient_dithered(y, style.sky_top, style.sky_horizon, curve);
     }
+    // Brillo de horizonte: segunda capa cálida sobre el último tercio del
+    // cielo. El degradado de dos colores solo no alcanza a separar el azul
+    // profundo del resplandor de la ciudad/reflectores; esta banda lo hace
+    // sin un tercer color en la fórmula ni un pase extra por píxel.
+    let glow_band = ((horizon as f32) * 0.30).round() as i32;
+    if glow_band > 1 {
+        let glow = style.sky_horizon.lerp(Color::rgb(184, 156, 148), 0.38);
+        for i in 0..glow_band {
+            let t = i as f32 / glow_band as f32;
+            fb.blend_row_dithered(horizon - glow_band + i, glow, 0.12 * t * t);
+        }
+    }
+    // Velo violeta en la mitad alta: separa el cenit del resto del degradado.
+    let veil_band = (horizon / 2).max(1);
+    let veil = style.sky_top.lerp(Color::rgb(34, 28, 62), 0.45);
+    for i in 0..veil_band {
+        let t = i as f32 / veil_band as f32;
+        let alpha = 0.07 * (1.0 - t).powf(1.5);
+        fb.blend_row_dithered(i, veil, alpha);
+    }
     // Halo de reflectores/humo sobre el borde de la tribuna: corto y suave,
     // para que no se lea como una franja azul dura.
     let band = ((horizon as f32) * 0.12).round() as i32;
@@ -283,8 +303,8 @@ fn draw_sky(fb: &mut Framebuffer, horizon: i32, style: &StadiumStyle) {
 /// Sólo se dibujan por encima del horizonte (nunca sobre la tribuna ni la
 /// cancha) y son un puñado de píxeles: dan profundidad al cielo sin costar caro.
 fn draw_sky_stars(fb: &mut Framebuffer, horizon: i32, style: &StadiumStyle) {
-    const CELL_W: i32 = 7;
-    const CELL_H: i32 = 5;
+    const CELL_W: i32 = 6;
+    const CELL_H: i32 = 4;
     if horizon <= CELL_H {
         return;
     }
@@ -294,17 +314,42 @@ fn draw_sky_stars(fb: &mut Framebuffer, horizon: i32, style: &StadiumStyle) {
     for row in 0..rows {
         for col in 0..cols {
             let hash = hash_unit(style.seed, col, row, 91);
-            if hash < 0.86 {
-                continue;
-            }
-            let bright = ((hash - 0.86) / 0.14).clamp(0.0, 1.0);
-            let x = col as i32 * CELL_W + (hash_unit(style.seed, col, row, 93) * CELL_W as f32) as i32;
-            let y = row as i32 * CELL_H + (hash_unit(style.seed, col, row, 97) * CELL_H as f32) as i32;
+            let x =
+                col as i32 * CELL_W + (hash_unit(style.seed, col, row, 93) * CELL_W as f32) as i32;
+            let y =
+                row as i32 * CELL_H + (hash_unit(style.seed, col, row, 97) * CELL_H as f32) as i32;
             if y >= horizon - 1 {
                 continue;
             }
-            let color = Color::rgb(188, 202, 228).lerp(Color::WHITE, bright);
-            fb.blend_pixel(x, y, color, 0.22 + bright * 0.45);
+            // Vía Láctea: una franja diagonal donde las estrellas se juntan.
+            // Sale de la posición, no de otro hash: es una cuenta barata.
+            let band_center = horizon as f32 * 0.46 + (x - w / 2) as f32 * 0.22;
+            let band =
+                (1.0 - (y as f32 - band_center).abs() / (horizon as f32 * 0.18)).clamp(0.0, 1.0);
+            let threshold = 0.86 - 0.075 * band;
+            if hash < threshold {
+                continue;
+            }
+            let bright = ((hash - threshold) / (1.0 - threshold)).clamp(0.0, 1.0);
+            let tint = hash_unit(style.seed, col, row, 101);
+            let color = if tint < 0.22 {
+                Color::rgb(206, 218, 255)
+            } else if tint > 0.84 {
+                Color::rgb(255, 228, 198)
+            } else {
+                Color::rgb(188, 202, 228)
+            }
+            .lerp(Color::WHITE, bright * 0.6);
+            let fade = 1.0 - (y as f32 / horizon as f32) * 0.45;
+            let alpha = (0.20 + bright * 0.50) * fade;
+            fb.blend_pixel(x, y, color, alpha);
+            // Estrellas de primera magnitud: destello en cruz de cuatro píxeles.
+            if hash > 0.992 {
+                fb.blend_pixel(x - 1, y, color, alpha * 0.35);
+                fb.blend_pixel(x + 1, y, color, alpha * 0.35);
+                fb.blend_pixel(x, y - 1, color, alpha * 0.30);
+                fb.blend_pixel(x, y + 1, color, alpha * 0.30);
+            }
         }
     }
 }
@@ -379,7 +424,7 @@ fn draw_sky_moon(fb: &mut Framebuffer, horizon: i32, style: &StadiumStyle) {
         return;
     }
     // Halo: discos cada vez más grandes y tenues.
-    for (factor, alpha) in [(4.0f32, 0.02f32), (2.6, 0.035), (1.7, 0.05)] {
+    for (factor, alpha) in [(6.0f32, 0.012f32), (4.0, 0.02), (2.6, 0.035), (1.7, 0.05)] {
         fb.blend_ellipse(
             x,
             y,
@@ -397,6 +442,37 @@ fn draw_sky_moon(fb: &mut Framebuffer, horizon: i32, style: &StadiumStyle) {
         let cr = (r / 3).max(1);
         fb.blend_ellipse(cx, cy, cr, cr, Color::rgb(196, 202, 214), 0.35);
     }
+    // Fase: un disco de sombra corrido deja un cuarto creciente. La posición
+    // sale de la semilla, así la luna siempre tiene la misma fase.
+    let phase = hash_unit(style.seed, 9, 5, 45);
+    let shadow_dx = ((r as f32) * (0.25 + 0.75 * phase)) as i32;
+    let shadow_dy = ((r as f32) * 0.25) as i32;
+    fb.blend_ellipse(
+        x + shadow_dx,
+        y + shadow_dy,
+        r,
+        r,
+        Color::rgb(16, 22, 40),
+        0.78,
+    );
+    // Filo iluminado del lado del sol, para que la fase se lea redonda.
+    fb.blend_ellipse(
+        x - shadow_dx / 2,
+        y - shadow_dy / 2,
+        (r as f32 * 0.35) as i32,
+        (r as f32 * 0.35) as i32,
+        Color::rgb(250, 252, 255),
+        0.18,
+    );
+    // Velo de nubes cruzando la luna: la integra con el cielo.
+    fb.blend_ellipse(
+        x,
+        y + r / 2,
+        r * 3,
+        (r as f32 * 0.55) as i32,
+        Color::rgb(90, 104, 136),
+        0.10,
+    );
 }
 
 fn draw_stand_backdrop(fb: &mut Framebuffer, horizon: i32, cutoff: i32, style: &StadiumStyle) {
@@ -464,7 +540,14 @@ fn draw_stands(
                 color.shade(1.35),
             );
             // Baranda iluminada sobre el borde delantero.
-            fb.blend_line(poly[0].0, poly[0].1, poly[1].0, poly[1].1, color.shade(1.6), 0.35);
+            fb.blend_line(
+                poly[0].0,
+                poly[0].1,
+                poly[1].0,
+                poly[1].1,
+                color.shade(1.6),
+                0.35,
+            );
             // Escaleras: líneas oscuras que suben de grada en grada.
             let mut x = STAND_X0 + 6.0;
             while x < STAND_X1 {
@@ -514,10 +597,10 @@ fn draw_crowd(
     // El público cubre toda la tribuna (no sólo el tramo del campo): así las
     // bandejas laterales no quedan vacías cuando la cámara se abre.
     let stand_span = STAND_X1 - STAND_X0;
-    // Asientos cada 1.15 m y ocho filas por grada: a distancia de transmisión
-    // la tribuna se lee llena y no como puntos sueltos.
-    let seats = (stand_span / 1.15).round().max(1.0) as u32;
-    let rows = 8u32;
+    // Asientos cada 1.05 m y nueve filas por grada: la tribuna se lee llena a
+    // distancia de transmisión sin llegar a ser una textura de un píxel.
+    let seats = (stand_span / 1.05).round().max(1.0) as u32;
+    let rows = 9u32;
     let palette = style.crowd_colors.len();
     // La animación sale del tiempo y de hashes estables, sin RNG con estado:
     // el mismo tiempo siempre produce el mismo cuadro. El color cambia por
@@ -528,33 +611,68 @@ fn draw_crowd(
         0.0
     };
     let tick = (time * 2.0).floor() as u32;
+    // Base y distancia focal de la cámara una sola vez: proyectar miles de
+    // asientos con `project_point` recalcularía los productos vectoriales en
+    // cada uno y eso pesa más que el propio dibujo del público.
+    let Some(focal) = camera.focal_length(vp) else {
+        return;
+    };
+    let frame = camera.frame();
+
+    // Por sector (bloques de ~14 m): color dominante, densidad, tinte y si
+    // arma un mosaico de tifo. Se resuelve una vez por grada en vez de repetir
+    // las mezclas por cada asiento.
+    const SECTIONS_MAX: usize = 32;
+    let section_count = (((stand_span / 14.0).ceil() as usize) + 1).clamp(1, SECTIONS_MAX);
+    let mut dominant = [0usize; SECTIONS_MAX];
+    let mut section_density = [0f32; SECTIONS_MAX];
+    let mut tifo = [false; SECTIONS_MAX];
+    let mut section_tint = [0f32; SECTIONS_MAX];
+    for section in 0..section_count {
+        let s = section as u32;
+        dominant[section] = hash_index(style.seed, s, tier, 5, palette);
+        section_density[section] =
+            (density * (0.72 + 0.5 * hash_unit(style.seed, s, tier, 13))).min(1.0);
+        tifo[section] = hash_unit(style.seed, s, tier, 19) > 0.80;
+        section_tint[section] = 0.90 + 0.18 * hash_unit(style.seed, s, tier, 23);
+    }
+
     for row in 0..rows {
         let t = (row as f32 + 0.5) / rows as f32;
         let y = y0 + (y1 - y0) * t;
         let z = z0 + (z1 - z0) * t;
         // Perspectiva aérea: las filas del fondo reciben menos luz.
         let depth = 1.0 - 0.30 * t;
-        // Respaldos de butaca: una línea oscura por fila asienta al público.
+        // Respaldos de butaca: una línea oscura por fila asienta al público y
+        // un filo claro marca el borde del asiento.
         if let (Some(a), Some(b)) = (
             project_px(camera, Vec3::new(STAND_X0, y, z), vp, cutoff - 1),
             project_px(camera, Vec3::new(STAND_X1, y, z), vp, cutoff - 1),
         ) {
             fb.blend_line(a.0, a.1, b.0, b.1, Color::rgb(4, 6, 10), 0.18);
         }
+        // Base estable por fila: el hash de cada asiento sale de mezclar esta
+        // base con el índice del asiento (una sola mezcla por asiento).
+        let row_seed = tier.wrapping_mul(131).wrapping_add(row);
+        let row_base = mix32(style.seed ^ mix32(row_seed));
         for seat in 0..seats {
-            // Densidad por sector: hay tribunas llenas y otras más flojas.
-            let section = x_section(seat, seats, stand_span) as u32;
-            let section_density =
-                (density * (0.72 + 0.5 * hash_unit(style.seed, section, tier, 13))).min(1.0);
-            if hash_unit(style.seed, tier * 131 + row, seat, 17) > section_density {
-                continue;
-            }
             let x = STAND_X0 + (seat as f32 + 0.5) * stand_span / seats as f32;
             // Pasillos: coinciden con las escaleras dibujadas sobre la grada.
             if (x - (STAND_X0 + 6.0)).rem_euclid(12.0) < 1.0 {
                 continue;
             }
-            let Some(p) = camera.project_point(Vec3::new(x, y, z), vp) else {
+            let section = ((x / 14.0).floor().max(0.0) as usize).min(section_count - 1);
+            let h = mix32(row_base ^ seat.wrapping_mul(0x9E37_79B9));
+            // Ocupación: de los bits altos del hash del asiento.
+            let occupied = (h >> 8 & 0xFF) as f32 / 255.0;
+            // Mosaico de tifo: las primeras filas van completas y del color
+            // dominante, como un cartón levantado por la hinchada.
+            let mosaic = tifo[section] && row < 3;
+            if !mosaic && occupied > section_density[section] {
+                continue;
+            }
+            let camera_point = camera.world_to_camera_with(Vec3::new(x, y, z), &frame);
+            let Some(p) = camera.project_camera_space_with_focal(camera_point, vp, focal) else {
                 continue;
             };
             if !p.x.is_finite() || !p.y.is_finite() {
@@ -565,25 +683,20 @@ fn draw_crowd(
             if py < 0 || py >= cutoff {
                 continue;
             }
-            // Ola que recorre la tribuna y parpadeo de colores por tick.
-            let wave = ((seat as f32 * 0.55 - time * 1.6).sin() + 1.0) * 0.5;
-            // El público se agrupa por secciones: cada bloque tiene un color
-            // dominante del equipo local y algunos simpatizantes distintos.
-            let dominant = hash_index(style.seed, section, tier, 5, palette);
-            let random = hash_index(
-                style.seed,
-                tier,
-                seat,
-                row.wrapping_add(3).wrapping_add(tick.wrapping_mul(7)),
-                palette,
-            );
-            let color_index = if hash_unit(style.seed, section, seat, 9) < 0.72 {
-                dominant
+            // Ola triangular (sin trigonometría por asiento) que recorre la
+            // tribuna; el brillo de cada persona sigue la misma fase.
+            let phase = (seat as f32 * 0.55 - time * 1.6) * 0.318_309_9;
+            let tri = phase.rem_euclid(2.0);
+            let wave = if tri > 1.0 { 2.0 - tri } else { tri };
+            // Agrupación por sectores: cada bloque tiene un color dominante y
+            // algunos simpatizantes distintos.
+            let color_index = if mosaic || (h & 7) < 5 {
+                dominant[section]
             } else {
-                random
+                ((h >> 16) as usize) % palette
             };
             let color = style.crowd_colors[color_index]
-                .shade((0.70 + 0.42 * wave) * depth)
+                .shade((0.70 + 0.42 * wave) * depth * section_tint[section])
                 // La muchedumbre iluminada por reflectores no es tan saturada
                 // como la paleta pura: se mezcla con la tribuna.
                 .lerp(style.stand_front, 0.34);
@@ -598,44 +711,41 @@ fn draw_crowd(
                 } else {
                     color.shade(1.18)
                 };
-                fb.put_pixel(px, py - 1, head);
-                fb.put_pixel(px + 1, py - 1, head.shade(0.9));
-                if p.scale > 9.0 {
+                let bob = i32::from(wave > 0.86);
+                fb.put_pixel(px, py - 1 - bob, head);
+                fb.put_pixel(px + 1, py - 1 - bob, head.shade(0.9));
+                if p.scale > 8.0 {
                     fb.put_pixel(px - 1, py, body.shade(0.85));
-                    fb.put_pixel(px, py - 2, head.shade(1.1));
-                    // Banderitas y bufandas: manchas de color que rompen la
-                    // textura uniforme del público.
-                    let flag_hash = hash_unit(style.seed, tier, seat, row.wrapping_add(77));
-                    if flag_hash > 0.968 {
-                        let flag = style.crowd_colors
-                            [hash_index(style.seed, seat, row, 8, palette)]
-                        .shade(1.2 + 0.2 * wave);
-                        // La bandera ondea: el ancho y el alto cambian con el tiempo.
-                        let wave_px = ((time * 3.0 + seat as f32).sin() * 1.5) as i32;
-                        fb.fill_rect(px - 1, py - 5 - wave_px.abs(), 3, 3, flag);
-                        fb.put_pixel(px + 1, py - 3, flag.shade(0.8));
+                    fb.put_pixel(px, py - 2 - bob, head.shade(1.1));
+                    // Banderitas y bufandas: emergen en ~1 de cada 256
+                    // asientos, repartidas por toda la tribuna.
+                    if (h >> 9) & 0xFF == 0 {
+                        let flag = style.crowd_colors[(h as usize >> 4) % palette]
+                            .shade(1.15 + 0.25 * wave);
+                        let sway = ((time * 3.0 + seat as f32).sin() * 1.5) as i32;
+                        let pole = py - 4 - sway.abs();
+                        fb.put_pixel(px + 2, pole, Color::rgb(210, 214, 220));
+                        fb.fill_rect(px + 1, pole, 3, 2, flag);
+                        fb.put_pixel(px + 1, pole + 1, flag.shade(0.8));
                     }
-                    // Destellos de cámara: un píxel blanco que aparece y
-                    // desaparece por tick, como los flashes del público.
-                    if hash_unit(
-                        style.seed,
-                        seat,
-                        row,
-                        tick.wrapping_mul(31).wrapping_add(7),
-                    ) > 0.996
-                    {
-                        fb.put_pixel(px, py - 1, Color::WHITE);
+                    // Destellos de cámara: hash por tick, así aparecen y se
+                    // apagan de un cuadro a otro repartidos por la tribuna.
+                    if (h & 0x3F) == 0 {
+                        let flash = mix32(row_base ^ tick.wrapping_mul(0x9E37_79B9) ^ seat);
+                        if flash & 0xFF > 132 {
+                            let color = if flash & 1 == 0 {
+                                Color::rgb(255, 246, 214)
+                            } else {
+                                Color::WHITE
+                            };
+                            fb.put_pixel(px, py - 1 - bob, color);
+                            fb.put_pixel(px + 1, py - 1 - bob, color.shade(0.9));
+                        }
                     }
                 }
             }
         }
     }
-}
-
-/// Índice de sector estable para un asiento (los sectores agrupan ~14 m).
-fn x_section(seat: u32, seats: u32, span: f32) -> usize {
-    let x = STAND_X0 + (seat as f32 + 0.5) * span / seats as f32;
-    (x / 14.0).floor().max(0.0) as usize
 }
 
 // ---------------------------------------------------------------------------
@@ -679,14 +789,31 @@ fn draw_roof_shadow(
     let x0 = left.0.min(right.0);
     let width = (right.0 - left.0).abs().max(1);
     let band = ((fb.height() as f32) * 0.06).round() as i32;
-    for i in 0..band {
-        let t = i as f32 / band.max(1) as f32;
-        let alpha = (1.0 - t).powf(1.6) * 0.30;
+    // Sombra dura pegada al alero...
+    let hard = ((band as f32 * 0.45) as i32).max(1);
+    for i in 0..hard {
+        let t = i as f32 / hard as f32;
+        fb.blend_rect(
+            x0,
+            base_y + i,
+            width,
+            1,
+            Color::rgb(2, 4, 8),
+            (1.0 - t).powf(1.2) * 0.34,
+        );
+    }
+    // ...y penumbra larga que se desvanece sobre la platea.
+    let soft = band * 2;
+    for i in 0..soft {
+        let t = i as f32 / soft as f32;
+        let alpha = (1.0 - t).powf(2.2) * 0.11;
         if alpha < 0.004 {
             continue;
         }
         fb.blend_rect(x0, base_y + i, width, 1, Color::rgb(2, 4, 8), alpha);
     }
+    // Filo del alero iluminado por los reflectores.
+    fb.blend_rect(x0, base_y - 1, width, 1, Color::rgb(126, 136, 158), 0.32);
 }
 
 /// Segundo anillo de tribuna: pasillo, platea alta con público y techo.
@@ -767,10 +894,22 @@ fn draw_upper_deck(
     while column_x < STAND_X1 {
         if let (Some(top), Some(base)) = (
             project_px(camera, Vec3::new(column_x, roof_y, roof_z), vp, max_y),
-            project_px(camera, Vec3::new(column_x, y_start - 2.5, z_start - 1.2), vp, max_y),
+            project_px(
+                camera,
+                Vec3::new(column_x, y_start - 2.5, z_start - 1.2),
+                vp,
+                max_y,
+            ),
         ) {
             fb.blend_line(top.0, top.1, base.0, base.1, Color::rgb(4, 5, 8), 0.45);
-            fb.blend_line(top.0 + 1, top.1, base.0 + 1, base.1, Color::rgb(70, 78, 96), 0.20);
+            fb.blend_line(
+                top.0 + 1,
+                top.1,
+                base.0 + 1,
+                base.1,
+                Color::rgb(70, 78, 96),
+                0.20,
+            );
         }
         column_x += 24.0;
     }
@@ -802,6 +941,49 @@ fn draw_upper_deck(
             poly[1].1 as f32,
             Color::rgb(96, 106, 128),
         );
+        // Celosía bajo el techo: diagonales entre la costilla delantera y la
+        // trasera. Le da estructura al voladizo, que si no es una franja lisa.
+        let mut truss_x = STAND_X0 + 6.0;
+        while truss_x < STAND_X1 {
+            let (Some(front), Some(back)) = (
+                project_px(camera, Vec3::new(truss_x, roof_y, roof_z), vp, max_y),
+                project_px(
+                    camera,
+                    Vec3::new(truss_x + 8.0, roof_y + 6.0, roof_z + 1.8),
+                    vp,
+                    max_y,
+                ),
+            ) else {
+                truss_x += 16.0;
+                continue;
+            };
+            fb.blend_line(
+                front.0,
+                front.1,
+                back.0,
+                back.1,
+                Color::rgb(58, 64, 78),
+                0.38,
+            );
+            fb.blend_line(
+                front.0,
+                front.1,
+                back.0 - 8,
+                back.1,
+                Color::rgb(30, 34, 44),
+                0.30,
+            );
+            truss_x += 16.0;
+        }
+        // Luces de pasillo en el borde del techo: puntos cálidos espaciados.
+        let mut lamp_x = STAND_X0 + 4.0;
+        while lamp_x < STAND_X1 {
+            if let Some(p) = project_px(camera, Vec3::new(lamp_x, roof_y, roof_z), vp, max_y) {
+                fb.blend_pixel(p.0, p.1 - 1, Color::rgb(255, 226, 170), 0.55);
+                fb.blend_pixel(p.0, p.1, Color::rgb(255, 210, 140), 0.30);
+            }
+            lamp_x += 12.0;
+        }
     }
 }
 
@@ -872,6 +1054,48 @@ fn draw_tunnel(
             Color::rgb(60, 78, 64),
             0.45,
         );
+        // Escalones que suben desde el césped a la boca del túnel.
+        for step in 0..3 {
+            let y = bottom - 2 - step * ((height as f32 * 0.06) as i32).max(1);
+            fb.blend_rect(
+                left + width / 6,
+                y,
+                (width * 2 / 3).max(1),
+                1,
+                Color::rgb(48, 52, 60),
+                0.55 - step as f32 * 0.12,
+            );
+        }
+        // Baranda a media altura con sus postes.
+        let rail_y = top + height / 2;
+        fb.blend_line(
+            left + 2,
+            rail_y,
+            right - 2,
+            rail_y,
+            Color::rgb(120, 128, 140),
+            0.35,
+        );
+        for post in 1..5 {
+            let px = left + width * post / 5;
+            fb.blend_line(
+                px,
+                rail_y - 2,
+                px,
+                rail_y + 2,
+                Color::rgb(120, 128, 140),
+                0.30,
+            );
+        }
+        // Luz del techo del túnel, apenas visible desde la tribuna.
+        fb.blend_rect(
+            left + width / 3,
+            top + 1,
+            (width / 3).max(1),
+            2,
+            Color::rgb(212, 220, 230),
+            0.30,
+        );
     }
     // Cartel iluminado sobre la boca.
     let sign = [
@@ -882,13 +1106,33 @@ fn draw_tunnel(
     ];
     if let Some(poly) = project_quad_px(camera, sign, vp, max_y) {
         fb.fill_polygon(&poly, Color::rgb(36, 148, 96));
+        let min_x = poly.iter().map(|p| p.0).min().unwrap_or(0);
+        let max_x = poly.iter().map(|p| p.0).max().unwrap_or(0);
+        let min_y = poly.iter().map(|p| p.1).min().unwrap_or(0);
+        let max_y_px = poly.iter().map(|p| p.1).max().unwrap_or(0);
+        let label = "RUSTBALL";
+        let text_w = text::text_width(label, 1);
+        let text_h = text::text_height(1);
+        if max_x - min_x > text_w + 4 && max_y_px - min_y > text_h && min_y > 0 {
+            text::draw_text(
+                fb,
+                (min_x + max_x) / 2 - text_w / 2,
+                (min_y + max_y_px) / 2 - text_h / 2,
+                label,
+                Color::rgb(236, 250, 240),
+                1,
+            );
+        }
     }
-    // Dos siluetas de jugadores saliendo del túnel.
-    for (i, kit) in [Color::rgb(200, 48, 48), Color::rgb(48, 96, 200)]
-        .iter()
-        .enumerate()
-    {
-        let x = cx - 1.6 + i as f32 * 3.2;
+    // Siluetas de jugadores saliendo del túnel, a distintas alturas.
+    let kilos = [
+        Color::rgb(200, 48, 48),
+        Color::rgb(48, 96, 200),
+        Color::rgb(226, 210, 96),
+        Color::rgb(200, 48, 48),
+    ];
+    for (i, kit) in kilos.iter().enumerate() {
+        let x = cx - 2.4 + i as f32 * 1.6;
         if let Some(p) = camera.project_point(Vec3::new(x, y - 0.6, 0.0), vp) {
             if p.x.is_finite() && p.y.is_finite() {
                 let r = ((0.5 * p.scale) as i32).clamp(1, 4);
@@ -979,6 +1223,7 @@ fn draw_ad_boards(
     vp: (u32, u32),
     cutoff: i32,
     style: &StadiumStyle,
+    time: f32,
 ) {
     if !style.ad_boards {
         return;
@@ -1006,6 +1251,29 @@ fn draw_ad_boards(
         };
         let color = style.ad_colors[i as usize % palette];
         fb.fill_polygon(&poly, color);
+        // Sombra al pie del cartel: la cara inferior queda en penumbra.
+        let foot = [
+            (poly[0].0, poly[0].1),
+            (poly[1].0, poly[1].1),
+            (
+                poly[1].0 + (poly[2].0 - poly[1].0) / 4,
+                poly[1].1 + (poly[2].1 - poly[1].1) / 4,
+            ),
+            (
+                poly[0].0 + (poly[3].0 - poly[0].0) / 4,
+                poly[0].1 + (poly[3].1 - poly[0].1) / 4,
+            ),
+        ];
+        fb.blend_polygon(&foot, Color::BLACK, 0.18);
+        // Franja LED superior: el filo del cartel encendido.
+        fb.blend_line(
+            poly[2].0,
+            poly[2].1,
+            poly[3].0,
+            poly[3].1,
+            color.shade(2.0),
+            0.55,
+        );
         // Espesor del cartel: cara superior en perspectiva y sombra al pie.
         let top_quad = [
             Vec3::new(x0, board_y, board_h),
@@ -1016,9 +1284,41 @@ fn draw_ad_boards(
         if let Some(top) = project_quad_px(camera, top_quad, vp, max_y) {
             fb.fill_polygon(&top, color.shade(1.55));
         }
+        // Patas de sostén: dos por cartel, cortas y oscuras.
+        for leg_x in [x0 + 0.6, x1 - 0.6] {
+            if let (Some(a), Some(b)) = (
+                project_px(camera, Vec3::new(leg_x, board_y, 0.0), vp, max_y),
+                project_px(camera, Vec3::new(leg_x, board_y, -0.45), vp, max_y),
+            ) {
+                fb.blend_line(a.0, a.1, b.0, b.1, Color::rgb(10, 12, 16), 0.55);
+            }
+        }
         // Borde superior iluminado.
         fb.draw_line(poly[2].0, poly[2].1, poly[3].0, poly[3].1, color.shade(1.6));
-        fb.blend_line(poly[0].0, poly[0].1, poly[1].0, poly[1].1, Color::BLACK, 0.35);
+        fb.blend_line(
+            poly[0].0,
+            poly[0].1,
+            poly[1].0,
+            poly[1].1,
+            Color::BLACK,
+            0.35,
+        );
+        // Barrido LED: una franja clara que recorre el cartel. El tiempo ya
+        // viene cuantizado a la grilla de animación, así el patrón es estable.
+        let sweep = ((time * 0.9 + i as f32 * 0.37) % 1.0).clamp(0.0, 1.0);
+        let sweep_x = x0 + (x1 - x0) * sweep;
+        if let (Some(a), Some(b)) = (
+            project_px(camera, Vec3::new(sweep_x, board_y, 0.08), vp, max_y),
+            project_px(
+                camera,
+                Vec3::new(sweep_x, board_y, board_h - 0.08),
+                vp,
+                max_y,
+            ),
+        ) {
+            fb.blend_line(a.0, a.1, b.0, b.1, Color::WHITE, 0.16);
+            fb.blend_line(a.0 - 1, a.1, b.0 - 1, b.1, color.shade(1.7), 0.12);
+        }
         draw_ad_label(fb, &poly, i, color);
     }
 }
@@ -1059,7 +1359,9 @@ fn draw_glow(fb: &mut Framebuffer, cx: i32, cy: i32, radius: i32, color: Color, 
             if d2 > r2 {
                 continue;
             }
-            let falloff = 1.0 - (d2 / r2).sqrt();
+            // Caída cuadrática sin raíz: el halo se ve igual de suave y se
+            // ahorra una `sqrt` por píxel (miles por torre y por cuadro).
+            let falloff = 1.0 - d2 / r2;
             let alpha = (strength * falloff * falloff).clamp(0.0, 1.0);
             if alpha > 0.01 {
                 fb.blend_pixel(cx + dx, cy + dy, color, alpha);
@@ -1083,6 +1385,7 @@ fn draw_floodlights(
     let tower_h = 26.0;
     let thickness = ((fb.height() as i32) / 240).clamp(1, 4);
     let max_y = cutoff - 1;
+    let lerp_i = |a: i32, b: i32, t: f32| a + ((b - a) as f32 * t) as i32;
     for i in 0..count {
         let x = PITCH_LENGTH * (i as f32 + 0.5) / count as f32;
         let Some(base) = project_px(camera, Vec3::new(x, tower_y, 0.0), vp, max_y) else {
@@ -1091,60 +1394,159 @@ fn draw_floodlights(
         let Some(top) = project_px(camera, Vec3::new(x, tower_y, tower_h), vp, max_y) else {
             continue;
         };
-        // Palo de la torre.
+        // Mástil de la torre: cara en sombra y filo iluminado para que tenga
+        // volumen en vez de ser un palo plano.
         fb.draw_line_thick(
             base.0,
             base.1,
             top.0,
             top.1,
             thickness,
-            Color::rgb(58, 64, 78),
+            Color::rgb(38, 44, 56),
+        );
+        if thickness > 1 {
+            fb.draw_line_thick(
+                base.0 + thickness,
+                base.1,
+                top.0 + thickness,
+                top.1,
+                (thickness / 2).max(1),
+                Color::rgb(92, 100, 118),
+            );
+        }
+        // Celosía: refuerzos cruzados entre los dos parantes del mástil.
+        let braces = 8;
+        let half = (thickness + 1).max(2);
+        for k in 0..braces {
+            let t0 = k as f32 / braces as f32;
+            let t1 = (k + 1) as f32 / braces as f32;
+            let (y0, y1) = (lerp_i(base.1, top.1, t0), lerp_i(base.1, top.1, t1));
+            let (x0, x1) = (lerp_i(base.0, top.0, t0), lerp_i(base.0, top.0, t1));
+            if k % 2 == 0 {
+                fb.blend_line(x0 - half, y0, x1 + half, y1, Color::rgb(74, 82, 98), 0.40);
+            } else {
+                fb.blend_line(x0 + half, y0, x1 - half, y1, Color::rgb(74, 82, 98), 0.40);
+            }
+        }
+        // Base ensanchada: dos patas cortas sobre el césped.
+        fb.draw_line_thick(
+            base.0 - half,
+            base.1,
+            base.0,
+            base.1 - thickness,
+            thickness,
+            Color::rgb(50, 56, 70),
+        );
+        fb.draw_line_thick(
+            base.0 + half,
+            base.1,
+            base.0,
+            base.1 - thickness,
+            thickness,
+            Color::rgb(50, 56, 70),
         );
 
-        let panel_w = ((fb.height() as f32) * 0.055).round().clamp(6.0, 34.0) as i32;
+        let panel_w = ((fb.height() as f32) * 0.062).round().clamp(8.0, 40.0) as i32;
         let panel_h = (panel_w / 2).max(3);
-        // Halo detrás del panel: bloom contenido (núcleo brillante y un halo
-        // corto) para que las torres no se coman el cielo.
+        let core = (panel_w / 2).max(3);
+        // Halo detrás del panel: bloom contenido en tres capas (derrame ancho
         if style.halo_strength > 0.0 {
+            let halo = style.halo_strength.clamp(0.0, 1.0);
             draw_glow(
                 fb,
                 top.0,
                 top.1,
-                (panel_w * 3 / 2).max(5),
-                style.light_color,
-                style.halo_strength * 1.1,
+                (core as f32 * 2.2) as i32,
+                style.light_color.lerp(Color::rgb(140, 172, 255), 0.38),
+                halo * 0.32,
             );
             draw_glow(
                 fb,
                 top.0,
                 top.1,
-                (panel_w / 2).max(2),
+                (core as f32 * 1.4) as i32,
                 style.light_color,
-                (style.halo_strength * 1.8).min(1.0),
+                (halo * 0.85).min(1.0),
             );
+            draw_glow(
+                fb,
+                top.0,
+                top.1,
+                (core as f32 * 0.6).max(2.0) as i32,
+                Color::WHITE.lerp(style.light_color, 0.30),
+                (halo * 1.6).min(1.0),
+            );
+            // Destello horizontal: el reflejo del panel en el aire, corto.
+            let streak = panel_w * 2;
+            fb.blend_line(
+                top.0 - streak,
+                top.1,
+                top.0 + streak,
+                top.1,
+                style.light_color,
+                halo * 0.09,
+            );
+            // Rayos hacia la cancha: tres líneas divergentes muy tenues. Dan
+            // volumen sin el costo de rellenar el cono entero.
+            let bottom = (top.1 + (fb.height() as f32 * 0.30) as i32).min(max_y);
+            if bottom > top.1 {
+                for ray in -1..=1 {
+                    fb.blend_line(
+                        top.0 + ray * panel_w / 2,
+                        top.1 + panel_h / 2,
+                        top.0 + ray * panel_w * 2,
+                        bottom,
+                        style.light_color,
+                        halo * 0.045,
+                    );
+                }
+            }
             // Derrame tenue de luz sobre la tribuna de abajo.
             fb.blend_ellipse(
                 top.0,
                 top.1 + panel_w,
-                panel_w,
-                (panel_w as f32 * 1.6) as i32,
+                panel_w * 3 / 2,
+                (panel_w as f32 * 1.2) as i32,
                 style.light_color,
-                style.halo_strength * 0.06,
+                halo * 0.04,
             );
         }
-        // Panel con grilla de luces.
+        // Panel: marco oscuro, cara metálica y grilla de lámparas con núcleo
+        // cálido. El tamaño se mantiene chico para no comerse el cielo.
         let px = top.0 - panel_w / 2;
         let py = top.1 - panel_h / 2;
-        fb.fill_rect(px, py, panel_w, panel_h, Color::rgb(16, 18, 24));
-        let cols = (panel_w / 3).clamp(2, 8);
-        let rows = 3;
+        fb.fill_rect(
+            px - 1,
+            py - 1,
+            panel_w + 2,
+            panel_h + 2,
+            Color::rgb(8, 10, 14),
+        );
+        fb.fill_rect(px, py, panel_w, panel_h, Color::rgb(30, 34, 42));
+        let cols = (panel_w / 3).clamp(3, 10);
+        let rows = 4;
         for row in 0..rows {
             for col in 0..cols {
                 let lx = px + 1 + col * (panel_w - 2).max(1) / cols;
                 let ly = py + 1 + row * (panel_h - 2).max(1) / rows;
-                fb.fill_rect(lx, ly, (panel_w / 18).max(1), 1, style.light_color);
+                let warm = (col + row) % 3 == 0;
+                let lamp = if warm {
+                    style.light_color.lerp(Color::rgb(255, 238, 202), 0.55)
+                } else {
+                    style.light_color
+                };
+                fb.fill_rect(lx, ly, (panel_w / 16).max(1), 1, lamp);
             }
         }
+        // Filo inferior del panel encendido: separa la torre de la tribuna.
+        fb.blend_line(
+            px,
+            py + panel_h,
+            px + panel_w,
+            py + panel_h,
+            style.light_color,
+            0.45,
+        );
     }
 }
 
@@ -1195,7 +1597,7 @@ pub fn draw_stadium_at(
     draw_roof_shadow(fb, camera, vp, cutoff, style);
     draw_tunnel(fb, camera, vp, cutoff, style);
     draw_banners(fb, camera, vp, cutoff, style);
-    draw_ad_boards(fb, camera, vp, cutoff, style);
+    draw_ad_boards(fb, camera, vp, cutoff, style, time);
     draw_floodlights(fb, camera, vp, cutoff, style);
     // Guardar la franja cuesta una copia de ~1 MB: sólo se hace cuando la
     // escena se repite (cámara y estilo quietos). Con la cámara en movimiento
@@ -1285,13 +1687,7 @@ fn blit_cached_band(
 }
 
 /// Guarda la franja recién dibujada, reutilizando la memoria de la anterior.
-fn store_band(
-    fb: &Framebuffer,
-    camera: &Camera,
-    style: &StadiumStyle,
-    tick: u32,
-    cutoff: i32,
-) {
+fn store_band(fb: &Framebuffer, camera: &Camera, style: &StadiumStyle, tick: u32, cutoff: i32) {
     STADIUM_BAND.with(|slot| {
         let mut slot = slot.borrow_mut();
         let band = slot.get_or_insert_with(|| StadiumBand {
@@ -1684,9 +2080,11 @@ mod tests {
         assert_ne!(render(0.0), render(3.5));
         assert_ne!(render(1.0), render(9.25));
 
-        // Sin público el tiempo no cambia nada: la animación es sólo tribuna.
+        // Sin público (y con los carteles LED apagados, que también barren con
+        // el tiempo) la animación es sólo tribuna: el tiempo no cambia nada.
         let empty = StadiumStyle {
             crowd_density: 0.0,
+            ad_boards: false,
             ..Default::default()
         };
         let render_empty = |t: f32| {
@@ -1867,6 +2265,131 @@ mod tests {
         assert!(
             different > 0 && different < full.pixels().len() / 4,
             "demasiado cambió al quitar al árbitro: {different}"
+        );
+    }
+
+    #[test]
+    fn stadium_frame_is_not_empty_and_has_variety() {
+        let camera = test_camera();
+        let style = StadiumStyle::default();
+        let mut fb = Framebuffer::new(640, 360);
+        fb.clear(SENTINEL);
+        draw_stadium_at(&mut fb, &camera, &style, 3.0);
+
+        let painted = fb
+            .pixels()
+            .iter()
+            .filter(|pixel| **pixel != SENTINEL.0)
+            .count();
+        assert!(
+            painted > (640 * 360) / 8,
+            "la franja del estadio quedó casi vacía: {painted} px"
+        );
+
+        let mut colors = std::collections::HashSet::new();
+        for pixel in fb.pixels() {
+            colors.insert(*pixel);
+        }
+        assert!(
+            colors.len() > 256,
+            "poca variedad de color en el estadio: {}",
+            colors.len()
+        );
+
+        // Torres de luz: tiene que haber algún píxel casi blanco en la franja.
+        assert!(
+            fb.pixels().iter().any(|pixel| {
+                let color = Color(*pixel);
+                color.r() > 200 && color.g() > 200 && color.b() > 210
+            }),
+            "no se ven las torres de luz"
+        );
+    }
+
+    #[test]
+    fn crowd_density_paints_more_public() {
+        // Cámara cerca de la tribuna: los asientos quedan separados y la
+        // densidad se mide como píxeles pintados, sin que unos tapen a otros.
+        let camera = Camera::new(
+            Vec3::new(PITCH_LENGTH * 0.5, 30.0, 1.5),
+            Vec3::new(PITCH_LENGTH * 0.5, 90.0, 14.0),
+            50f32.to_radians(),
+        );
+        let painted = |density: f32| {
+            let mut fb = Framebuffer::new(960, 540);
+            draw_crowd(
+                &mut fb,
+                &camera,
+                (960, 540),
+                540,
+                &StadiumStyle {
+                    crowd_density: density,
+                    ..Default::default()
+                },
+                0,
+                STAND_BASE_Y + 1.0,
+                STAND_BASE_Y + 1.0 + TIER_DEPTH,
+                STAND_BASE_Z,
+                STAND_BASE_Z + TIER_RISE,
+                2.0,
+            );
+            fb.pixels().iter().filter(|pixel| **pixel != 0).count()
+        };
+        let empty = painted(0.0);
+        let low = painted(0.35);
+        let high = painted(0.90);
+        assert_eq!(empty, 0, "sin densidad no se pinta público");
+        assert!(low > 0, "el público debe pintar");
+        assert!(
+            high > low,
+            "más densidad debe pintar más público: {low} vs {high}"
+        );
+    }
+
+    #[test]
+    fn floodlight_bloom_is_contained() {
+        let camera = test_camera();
+        let mut lit = Framebuffer::new(640, 360);
+        let mut dark = Framebuffer::new(640, 360);
+        draw_stadium_at(&mut lit, &camera, &StadiumStyle::default(), 1.0);
+        draw_stadium_at(
+            &mut dark,
+            &camera,
+            &StadiumStyle {
+                floodlights: false,
+                ..Default::default()
+            },
+            1.0,
+        );
+        let changed = lit
+            .pixels()
+            .iter()
+            .zip(dark.pixels())
+            .filter(|(a, b)| a != b)
+            .count();
+        assert!(changed > 0, "las torres de luz deben pintar");
+        assert!(
+            changed < lit.pixels().len() / 6,
+            "el bloom no puede invadir el cuadro: {changed} px"
+        );
+    }
+
+    #[test]
+    fn stadium_cost_stays_bounded() {
+        let camera = test_camera();
+        let style = StadiumStyle::default();
+        let mut fb = Framebuffer::new(1280, 720);
+        let start = std::time::Instant::now();
+        // Tres cuadros con tiempo distinto: sin caché, el trazado completo.
+        for frame in 0..3 {
+            draw_stadium_at(&mut fb, &camera, &style, frame as f32 * 0.7 + 0.5);
+        }
+        let elapsed = start.elapsed();
+        // Presupuesto deliberadamente holgado: detecta un cambio de orden de
+        // magnitud, no la variación de una máquina cargada.
+        assert!(
+            elapsed.as_millis() < 750,
+            "el estadio se volvió demasiado caro: {elapsed:?}"
         );
     }
 }

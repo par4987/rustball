@@ -29,6 +29,10 @@ const BOOT: Color = Color::rgb(20, 20, 22);
 const BALL_PATCH: Color = Color::rgb(52, 52, 58);
 /// Brillo del balón (la luz no gira con el balón).
 const BALL_HIGHLIGHT: Color = Color::rgb(246, 246, 246);
+/// Costura entre paneles del balón.
+const BALL_SEAM: Color = Color::rgb(118, 118, 126);
+/// Cara del balón en penumbra (el casco opuesto a la luz).
+const BALL_SHADE: Color = Color::rgb(156, 156, 164);
 
 /// Vértices de un pentágono regular sobre la circunferencia unitaria,
 /// empezando en el ángulo 0. Se rotan con una sola multiplicación por parche.
@@ -180,14 +184,7 @@ pub(crate) fn draw_referee(
     radius: i32,
     referee: &PlayerSprite,
 ) {
-    draw_figure(
-        fb,
-        cx,
-        cy,
-        radius,
-        referee,
-        FigureKit::referee(referee.kit),
-    );
+    draw_figure(fb, cx, cy, radius, referee, FigureKit::referee(referee.kit));
 }
 
 /// Prendas de la figura: cada una con su color y si lleva dorsal.
@@ -290,7 +287,14 @@ fn draw_figure(
         let (kx, ky) = px(knee);
         // Muslo: short encima, piel debajo.
         fb.draw_line_thick(hx, hy, kx, ky, limb_thickness, player.skin.shade(0.88));
-        fb.draw_line_thick(hx, hy, (hx + kx) / 2, (hy + ky) / 2, limb_thickness, kit.shorts);
+        fb.draw_line_thick(
+            hx,
+            hy,
+            (hx + kx) / 2,
+            (hy + ky) / 2,
+            limb_thickness,
+            kit.shorts,
+        );
         // Canilla, media del kit con banda clara y botín.
         let sock_top = knee + (foot - knee) * 0.35;
         let (sx, sy) = px(sock_top);
@@ -330,15 +334,15 @@ fn draw_figure(
 
     // Detalles del kit: short, hombreras, cuello y franja lateral.
     let (hip_x, hip_y) = px(hip + up * (r * 0.05));
-    fb.fill_circle(
-        hip_x,
-        hip_y,
-        ((r * 0.36).round() as i32).max(1),
-        kit.shorts,
-    );
+    fb.fill_circle(hip_x, hip_y, ((r * 0.36).round() as i32).max(1), kit.shorts);
     for sign in [-1.0f32, 1.0] {
         let (sx, sy) = px(top + side * (shoulders * 0.78 * sign));
-        fb.fill_circle(sx, sy, ((r * 0.18).round() as i32).max(1), kit.shirt.shade(1.12));
+        fb.fill_circle(
+            sx,
+            sy,
+            ((r * 0.18).round() as i32).max(1),
+            kit.shirt.shade(1.12),
+        );
     }
     let collar = px(top);
     fb.draw_line(
@@ -390,10 +394,9 @@ fn draw_figure(
     let head_center = shoulder + up * (r * 0.40) + side * (lean * 0.3);
     let (head_x, head_y) = px(head_center);
     if head_radius >= 3 {
-        let hair_center = px(
-            head_center + up * (head_radius as f32 * 0.20)
-                - facing * (head_radius as f32 * 0.35),
-        );
+        let hair_center =
+            px(head_center + up * (head_radius as f32 * 0.20)
+                - facing * (head_radius as f32 * 0.35));
         fb.fill_circle(hair_center.0, hair_center.1, head_radius, HAIR);
     }
     fb.fill_circle(head_x, head_y, head_radius, player.skin);
@@ -461,6 +464,36 @@ fn fill_clipped_circle(
     }
 }
 
+/// Igual que [`fill_clipped_circle`] pero mezclando: se usa para el sombreado
+/// esférico del balón, que debe quedar dentro de su silueta.
+fn blend_clipped_circle(
+    fb: &mut Framebuffer,
+    cx: i32,
+    cy: i32,
+    radius: i32,
+    clip: (i32, i32, i32),
+    color: Color,
+    alpha: f32,
+) {
+    let (clip_x, clip_y, clip_radius) = clip;
+    let radius_sq = radius * radius;
+    let clip_sq = clip_radius * clip_radius;
+    for dy in -radius..=radius {
+        for dx in -radius..=radius {
+            if dx * dx + dy * dy > radius_sq {
+                continue;
+            }
+            let x = cx + dx;
+            let y = cy + dy;
+            let ox = x - clip_x;
+            let oy = y - clip_y;
+            if ox * ox + oy * oy <= clip_sq {
+                fb.blend_pixel(x, y, color, alpha);
+            }
+        }
+    }
+}
+
 /// Dibuja el balón con su sombra en el césped y su patrón de parches girando.
 ///
 /// `ball_y` es la altura en pantalla del centro del balón (ya descontado el
@@ -498,16 +531,48 @@ pub(crate) fn draw_ball(
     let (sin_r, cos_r) = rotation.sin_cos();
     let orbit = r * 0.54;
     let patch_radius = ((r * 0.24).round() as i32).max(1);
-    // A radios chicos cinco parches taparían todo el blanco: se deja uno solo,
-    // que igual gira y mantiene el balón legible como tal.
-    let patch_count = if radius >= 5 { PENTAGON.len() } else { 1 };
-    for corner in PENTAGON.iter().take(patch_count) {
+
+    // Sombreado esférico (LOD alto): dos cascos de penumbra del lado opuesto a
+    // la luz. A radios chicos no se dibuja: serían un píxel gris sobre dos.
+    if radius >= 7 {
+        blend_clipped_circle(
+            fb,
+            cx + radius / 2,
+            ball_y + radius / 2,
+            radius + 1,
+            (cx, ball_y, radius),
+            BALL_SHADE,
+            0.16,
+        );
+        blend_clipped_circle(
+            fb,
+            cx + radius / 3,
+            ball_y + radius / 3,
+            radius,
+            (cx, ball_y, radius),
+            BALL_SHADE,
+            0.10,
+        );
+    }
+
+    // LOD de parches: a radios chicos cinco manchas taparían todo el blanco; de
+    // lejos alcanza con una o dos. A partir de 5 se ve el pentágono completo.
+    let patch_count = if radius >= 5 {
+        PENTAGON.len()
+    } else if radius >= 3 {
+        2
+    } else {
+        1
+    };
+    let mut centers = [(0i32, 0i32); 5];
+    for (index, corner) in PENTAGON.iter().take(patch_count).enumerate() {
         let rotated = Vec2::new(
             corner.x * cos_r - corner.y * sin_r,
             corner.x * sin_r + corner.y * cos_r,
         );
         let patch_x = cx + (rotated.x * orbit).round() as i32;
         let patch_y = ball_y + (rotated.y * orbit).round() as i32;
+        centers[index] = (patch_x, patch_y);
         fill_clipped_circle(
             fb,
             patch_x,
@@ -518,14 +583,49 @@ pub(crate) fn draw_ball(
         );
     }
 
+    // Detalle fino (LOD máximo): costuras entre paneles y paneles secundarios
+    // más claros en los huecos. Sólo se paga en primeros planos.
+    if radius >= 8 {
+        for i in 0..patch_count {
+            let next = (i + 1) % patch_count;
+            fb.blend_line_aa(
+                centers[i].0 as f32,
+                centers[i].1 as f32,
+                centers[next].0 as f32,
+                centers[next].1 as f32,
+                BALL_SEAM,
+                0.35,
+            );
+        }
+        for i in 0..patch_count {
+            let corner = PENTAGON[i];
+            let next = PENTAGON[(i + 1) % PENTAGON.len()];
+            let mid =
+                Vec2::new(corner.x + next.x, corner.y + next.y).normalized_or(Vec2::new(0.0, 1.0));
+            let rotated = Vec2::new(mid.x * cos_r - mid.y * sin_r, mid.x * sin_r + mid.y * cos_r);
+            let panel_x = cx + (rotated.x * orbit * 1.12).round() as i32;
+            let panel_y = ball_y + (rotated.y * orbit * 1.12).round() as i32;
+            fill_clipped_circle(
+                fb,
+                panel_x,
+                panel_y,
+                (patch_radius * 3 / 5).max(1),
+                (cx, ball_y, radius),
+                BALL_PATCH.shade(1.55),
+            );
+        }
+    }
+
     // Brillo fijo y contorno: la luz no gira con el balón.
-    if radius >= 3 {
+    if radius >= 4 {
         fb.fill_circle_aa(
             cx - radius / 3,
             ball_y - radius / 3,
             (radius / 4).max(1),
             BALL_HIGHLIGHT,
         );
+    }
+    if radius >= 2 {
         fb.draw_circle_aa(cx, ball_y, radius, OUTLINE);
     }
 }
@@ -830,5 +930,31 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn ball_detail_grows_with_radius_lod() {
+        let colors = |fb: &Framebuffer| {
+            let mut set = std::collections::HashSet::new();
+            for pixel in fb.pixels() {
+                set.insert(*pixel);
+            }
+            set.len()
+        };
+        let mut small = Framebuffer::new(41, 41);
+        let mut large = Framebuffer::new(41, 41);
+        draw_ball(&mut small, 20, 20, 20, 3, 0.8, 0.0);
+        draw_ball(&mut large, 20, 20, 20, 9, 0.8, 0.0);
+        assert!(
+            colors(&large) > colors(&small),
+            "el LOD grande debe tener más detalle que el chico"
+        );
+        // El mismo LOD es determinista y la rotación sigue cambiando paneles.
+        let mut again = Framebuffer::new(41, 41);
+        draw_ball(&mut again, 20, 20, 20, 9, 0.8, 0.0);
+        assert_eq!(large.pixels(), again.pixels());
+        let mut turned = Framebuffer::new(41, 41);
+        draw_ball(&mut turned, 20, 20, 20, 9, 1.9, 0.0);
+        assert_ne!(large.pixels(), turned.pixels());
     }
 }

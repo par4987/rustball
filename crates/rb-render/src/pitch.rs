@@ -166,11 +166,7 @@ impl Camera {
     /// puntos: evita recalcular los productos vectoriales por cada vértice.
     pub fn frame(&self) -> CameraFrame {
         let (right, up, forward) = self.basis();
-        CameraFrame {
-            right,
-            up,
-            forward,
-        }
+        CameraFrame { right, up, forward }
     }
 
     fn camera_space(&self, point: Vec3, basis: (Vec3, Vec3, Vec3)) -> Vec3 {
@@ -581,8 +577,7 @@ impl Camera {
                     2.0 * (bottom - 0.5).max(0.05)
                 };
                 tan_needed = tan_needed.max(tan / half);
-                tan_needed = tan_needed
-                    .max((cam.x / cam.z).abs() / (2.0 * (0.5 - side) * aspect));
+                tan_needed = tan_needed.max((cam.x / cam.z).abs() / (2.0 * (0.5 - side) * aspect));
             }
             if tan_needed <= 1e-4 {
                 break;
@@ -600,8 +595,9 @@ impl Camera {
                 break;
             }
             let factor = (required / max_tan).clamp(1.05, 2.0);
-            eye = target + (eye - target).normalized_or(Vec3::new(0.0, 1.0, 0.0))
-                * (separation * factor).min(150.0);
+            eye = target
+                + (eye - target).normalized_or(Vec3::new(0.0, 1.0, 0.0))
+                    * (separation * factor).min(150.0);
             camera = Camera::new(eye, target, fov);
         }
         camera
@@ -689,8 +685,16 @@ impl SetPieceKind {
         let side = Vec2::new(-toward_goal.y, toward_goal.x);
         // Hacia adentro de la cancha desde una esquina.
         let inward = Vec2::new(
-            if focus.x < PITCH_LENGTH * 0.5 { 1.0 } else { -1.0 },
-            if focus.y < PITCH_WIDTH * 0.5 { 1.0 } else { -1.0 },
+            if focus.x < PITCH_LENGTH * 0.5 {
+                1.0
+            } else {
+                -1.0
+            },
+            if focus.y < PITCH_WIDTH * 0.5 {
+                1.0
+            } else {
+                -1.0
+            },
         );
         match self {
             // Alturas moderadas: un ojo muy alto sobre un balón cercano obliga
@@ -1288,27 +1292,88 @@ fn draw_grass_texture(fb: &mut Framebuffer, camera: &Camera) {
 /// Cada zona es una elipse del mundo que se proyecta y se rellena por anillos
 /// concéntricos de baja opacidad: el borde se desvanece en vez de cortar en
 /// seco. Son pocas y chicas, así el costo es marginal.
-fn draw_pitch_wear(fb: &mut Framebuffer, camera: &Camera) {
+fn draw_pitch_wear(fb: &mut Framebuffer, camera: &Camera, wetness: f32) {
     // (centro x, centro y, radio largo, radio corto, intensidad, color)
     let goal_y = PITCH_WIDTH * 0.5;
-    let zones: [(f32, f32, f32, f32, f32, Color); 6] = [
+    let dry = Color::rgb(122, 116, 74);
+    let mud = Color::rgb(96, 84, 58);
+    let zones: [(f32, f32, f32, f32, f32, Color); 16] = [
         // Boca de cada arco y área chica: el arquero y los delanteros la pisan.
-        (4.0, goal_y, 9.0, 12.0, 0.20, Color::rgb(122, 116, 74)),
-        (PITCH_LENGTH - 4.0, goal_y, 9.0, 12.0, 0.20, Color::rgb(122, 116, 74)),
+        (4.0, goal_y, 9.0, 12.0, 0.20, dry),
+        (PITCH_LENGTH - 4.0, goal_y, 9.0, 12.0, 0.20, dry),
+        // Área chica, donde se mueve el arquero.
+        (5.5, goal_y, 4.5, 5.5, 0.14, mud),
+        (PITCH_LENGTH - 5.5, goal_y, 4.5, 5.5, 0.14, mud),
         // Punto penal de cada lado.
         (11.0, goal_y, 5.5, 4.5, 0.12, Color::rgb(132, 128, 86)),
-        (PITCH_LENGTH - 11.0, goal_y, 5.5, 4.5, 0.12, Color::rgb(132, 128, 86)),
+        (
+            PITCH_LENGTH - 11.0,
+            goal_y,
+            5.5,
+            4.5,
+            0.12,
+            Color::rgb(132, 128, 86),
+        ),
+        // Frente del área grande: el ida y vuelta de los mediocampistas.
+        (16.5, goal_y, 9.0, 16.0, 0.09, Color::rgb(104, 118, 70)),
+        (
+            PITCH_LENGTH - 16.5,
+            goal_y,
+            9.0,
+            16.0,
+            0.09,
+            Color::rgb(104, 118, 70),
+        ),
         // Círculo central.
-        (PITCH_LENGTH * 0.5, PITCH_WIDTH * 0.5, 11.0, 8.0, 0.11, Color::rgb(104, 122, 70)),
+        (
+            PITCH_LENGTH * 0.5,
+            PITCH_WIDTH * 0.5,
+            11.0,
+            8.0,
+            0.11,
+            Color::rgb(104, 122, 70),
+        ),
+        // Punto central: se patea y se defiende el círculo.
+        (PITCH_LENGTH * 0.5, PITCH_WIDTH * 0.5, 3.2, 2.6, 0.10, mud),
         // Corredor de la línea de banda cercana (donde corre el árbitro).
-        (PITCH_LENGTH * 0.5, 1.5, 30.0, 2.4, 0.08, Color::rgb(96, 116, 72)),
+        (
+            PITCH_LENGTH * 0.5,
+            1.5,
+            30.0,
+            2.4,
+            0.08,
+            Color::rgb(96, 116, 72),
+        ),
+        // Y el de la banda lejana, menos pisado.
+        (
+            PITCH_LENGTH * 0.5,
+            PITCH_WIDTH - 1.5,
+            30.0,
+            2.2,
+            0.06,
+            Color::rgb(96, 116, 72),
+        ),
+        // Cuatro córners: el área de saque de esquina se pela.
+        (0.8, 0.8, 2.6, 2.0, 0.10, dry),
+        (PITCH_LENGTH - 0.8, 0.8, 2.6, 2.0, 0.10, dry),
+        (0.8, PITCH_WIDTH - 0.8, 2.6, 2.0, 0.09, dry),
+        (PITCH_LENGTH - 0.8, PITCH_WIDTH - 0.8, 2.6, 2.0, 0.09, dry),
     ];
+    let wet = if wetness.is_finite() {
+        wetness.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
     let vp = viewport(fb);
     const STEPS: usize = 20;
     // Dos anillos por zona: un borde tenue y un núcleo más marcado. Con más
     // anillos el degradado es más suave pero el relleno cuesta píxeles.
     const RINGS: usize = 2;
     for (cx, cy, rx, ry, strength, color) in zones {
+        // Con la cancha mojada el desgaste se lee como barro: más oscuro y un
+        // poco más marcado, sobre todo en las zonas de más tránsito.
+        let color = color.lerp(Color::rgb(64, 56, 40), wet * 0.45);
+        let strength = strength * (1.0 + wet * 0.25);
         for ring in 0..RINGS {
             // De afuera hacia adentro: cada anillo más chico y más opaco.
             let scale = 1.0 - ring as f32 * 0.32;
@@ -1318,8 +1383,8 @@ fn draw_pitch_wear(fb: &mut Framebuffer, camera: &Camera) {
             for i in 0..STEPS {
                 let angle = TAU * i as f32 / STEPS as f32;
                 // Contorno irregular y estable: dos armónicos suaves.
-                let wobble = 1.0 + 0.12 * (angle * 3.0 + cx).sin()
-                    + 0.06 * (angle * 5.0 - cy).sin();
+                let wobble =
+                    1.0 + 0.12 * (angle * 3.0 + cx).sin() + 0.06 * (angle * 5.0 - cy).sin();
                 let world = Vec2::new(
                     cx + angle.cos() * rx * scale * wobble,
                     cy + angle.sin() * ry * scale * wobble,
@@ -1421,6 +1486,14 @@ pub fn draw_mowing_stripes(
     let vp = viewport(fb);
     let stripes = style.stripe_count();
     let mut drawn = 0;
+    // Color base de cada franja (antes de la humedad y el albedo del corte).
+    let stripe_base = |index: u32| {
+        if index % 2 == 0 {
+            Color::rgb(46, 132, 60)
+        } else {
+            Color::rgb(38, 118, 52)
+        }
+    };
     for i in 0..stripes {
         let x0 = i as f32 * PITCH_LENGTH / stripes as f32;
         let x1 = (i + 1) as f32 * PITCH_LENGTH / stripes as f32;
@@ -1431,11 +1504,7 @@ pub fn draw_mowing_stripes(
             Vec2::new(x0, PITCH_WIDTH),
         ];
         if let Some(poly) = project_quad(camera, &quad, vp) {
-            let base = if i % 2 == 0 {
-                Color::rgb(46, 132, 60)
-            } else {
-                Color::rgb(38, 118, 52)
-            };
+            let base = stripe_base(i);
             // Albedo de la franja aplicado al color de relleno: modular acá es
             // gratis (se pinta una sola vez), no una pasada extra por píxel.
             let shading = style.shading(i);
@@ -1452,7 +1521,66 @@ pub fn draw_mowing_stripes(
             drawn += 1;
         }
     }
+    // Transición suave: el borde entre franjas es un escalón de color duro.
+    // Se mezcla una banda angosta con el promedio de las dos franjas y se
+    // remata con una línea AA tenue; el degradado resultante evita el banding
+    // sin repintar la cancha entera.
+    for i in 1..stripes {
+        let x = i as f32 * PITCH_LENGTH / stripes as f32;
+        let half = 0.20;
+        let quad = [
+            Vec2::new(x - half, 0.0),
+            Vec2::new(x + half, 0.0),
+            Vec2::new(x + half, PITCH_WIDTH),
+            Vec2::new(x - half, PITCH_WIDTH),
+        ];
+        let Some(poly) = project_quad(camera, &quad, vp) else {
+            continue;
+        };
+        let mid = surface
+            .grass_color(stripe_base(i - 1))
+            .lerp(surface.grass_color(stripe_base(i)), 0.5);
+        fb.blend_polygon(&poly, mid, 0.55);
+        if let Some(((x0, y0), (x1, y1))) =
+            camera.project_segment(Vec2::new(x, 0.0), Vec2::new(x, PITCH_WIDTH), vp)
+        {
+            fb.blend_line_aa(x0, y0, x1, y1, mid.shade(1.08), 0.35);
+        }
+    }
     drawn
+}
+
+/// Reflejos verticales del estadio sobre el césped mojado.
+///
+/// Son vetas largas y finas que bajan desde la tribuna lejana hacia el
+/// espectador, en el color frío de las luces. Se mezclan muy por debajo de las
+/// marcas: con la cancha seca no se dibuja nada y con lluvia apenas se insinúan.
+fn draw_wet_light_streaks(fb: &mut Framebuffer, camera: &Camera, wetness: f32) {
+    let wet = if wetness.is_finite() {
+        wetness.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    if wet <= 0.2 {
+        return;
+    }
+    let vp = viewport(fb);
+    let streaks = 9u32;
+    for i in 0..streaks {
+        let jitter = (mix32(i ^ 0x51ED) >> 8 & 0xFF) as f32 / 255.0 - 0.5;
+        let x = PITCH_LENGTH * (i as f32 + 0.5) / streaks as f32 + jitter * 4.0;
+        let far = Vec2::new(x, PITCH_WIDTH * 0.94);
+        let near = Vec2::new(x + jitter * 2.0, PITCH_WIDTH * 0.22);
+        let Some(((x0, y0), (x1, y1))) = camera.project_segment(far, near, vp) else {
+            continue;
+        };
+        let tint = (mix32(i.wrapping_mul(7)) >> 8 & 0xFF) as f32 / 255.0;
+        let alpha = wet * (0.030 + 0.035 * tint);
+        let color = Color::rgb(168, 196, 214);
+        fb.blend_line_aa(x0, y0, x1, y1, color, alpha);
+        fb.blend_line_aa(x0 - 1.0, y0, x1 - 1.0, y1, color.shade(0.82), alpha * 0.55);
+        fb.blend_line_aa(x0 + 1.0, y0, x1 + 1.0, y1, color.shade(0.82), alpha * 0.55);
+    }
 }
 
 /// Marca la rugosidad de cada franja de corte con un brillo tenue en el borde.
@@ -1461,11 +1589,7 @@ pub fn draw_mowing_stripes(
 /// dibuja el filo donde una franja lisa (rugosidad baja) corta contra una áspera:
 /// una línea por límite, no un polígono entero. El costo es
 /// `O(franjas × alto de pantalla)`, despreciable frente a repintar la cancha.
-pub fn draw_mowing_modulation(
-    fb: &mut Framebuffer,
-    camera: &Camera,
-    style: &MowingStyle,
-) -> u32 {
+pub fn draw_mowing_modulation(fb: &mut Framebuffer, camera: &Camera, style: &MowingStyle) -> u32 {
     let vp = viewport(fb);
     let stripes = style.stripe_count();
     let mut drawn = 0;
@@ -1478,11 +1602,9 @@ pub fn draw_mowing_modulation(
         if sheen <= 0.002 {
             continue;
         }
-        let Some(((x0, y0), (x1, y1))) = camera.project_segment(
-            Vec2::new(x, 0.0),
-            Vec2::new(x, PITCH_WIDTH),
-            vp,
-        ) else {
+        let Some(((x0, y0), (x1, y1))) =
+            camera.project_segment(Vec2::new(x, 0.0), Vec2::new(x, PITCH_WIDTH), vp)
+        else {
             continue;
         };
         fb.blend_line(
@@ -1516,8 +1638,9 @@ pub fn draw_pitch_field_styled_with(
     fx::draw_aerial_haze(fb, camera, 0.16);
     draw_grass_texture(fb, camera);
     draw_mowing_modulation(fb, camera, mowing);
-    draw_pitch_wear(fb, camera);
+    draw_pitch_wear(fb, camera, surface.wetness());
     fx::draw_wet_sheen(fb, camera, surface);
+    draw_wet_light_streaks(fb, camera, surface.wetness());
 
     // Marcas: núcleo nítido con borde suavizado. A 720p el núcleo es de 1 px,
     // así la cancha se lee fina y no como una red de cintas blancas.
@@ -1578,8 +1701,8 @@ pub fn goal_net_segments(line_x: f32, inward: f32) -> Vec<(Vec3, Vec3)> {
 
     // Fondo: parrilla vertical y horizontal. La malla se hunde apenas en el
     // centro (la red cuelga entre los postes) para que no se vea como un vidrio.
-    const BACK_COLS: usize = 18;
-    const BACK_ROWS: usize = 9;
+    const BACK_COLS: usize = 24;
+    const BACK_ROWS: usize = 12;
     let sag = |t: usize, total: usize| -> f32 {
         let x = t as f32 / total as f32;
         (x * PI).sin() * 0.05
@@ -1603,7 +1726,7 @@ pub fn goal_net_segments(line_x: f32, inward: f32) -> Vec<(Vec3, Vec3)> {
     }
 
     // Laterales: la malla baja desde los postes hasta el fondo.
-    const SIDE_STEPS: usize = 9;
+    const SIDE_STEPS: usize = 12;
     for y_side in [y0, y1] {
         for i in 0..=SIDE_STEPS {
             let t = i as f32 / SIDE_STEPS as f32;
@@ -1621,7 +1744,7 @@ pub fn goal_net_segments(line_x: f32, inward: f32) -> Vec<(Vec3, Vec3)> {
     }
 
     // Techo en pendiente desde el travesaño hasta el fondo.
-    const TOP_COLS: usize = 18;
+    const TOP_COLS: usize = 24;
     for i in 0..=TOP_COLS {
         let y = y0 + (y1 - y0) * i as f32 / TOP_COLS as f32;
         lines.push((
@@ -1629,7 +1752,7 @@ pub fn goal_net_segments(line_x: f32, inward: f32) -> Vec<(Vec3, Vec3)> {
             Vec3::new(back_x, y, back_top),
         ));
     }
-    const TOP_ROWS: usize = 7;
+    const TOP_ROWS: usize = 9;
     for i in 0..=TOP_ROWS {
         let t = i as f32 / TOP_ROWS as f32;
         let x = line_x + (back_x - line_x) * t;
@@ -1715,13 +1838,22 @@ pub fn goal_net_segments_reacting(
         return segments;
     }
     let depth = GOAL_NET_DEPTH.max(1e-3);
+    let center_y = (goal_y0() + goal_y1()) * 0.5;
     for (a, b) in segments.iter_mut() {
         for point in [a, b] {
             // 0 en la línea de gol, 1 en el fondo de la red.
             let t = ((line_x - point.x) / (inward * depth)).clamp(0.0, 1.0);
             let bulge = t * t;
-            point.x -= inward * displacement * bulge;
+            // Ondulación que viaja por la malla: el golpe no empuja la red
+            // entera a la vez, la membrana ondula y se apaga.
+            let ripple = (t * 3.0 - reaction.age * 7.0).sin() * 0.22;
+            point.x -= inward * displacement * bulge * (1.0 + ripple);
             point.z += displacement.abs() * 0.18 * bulge * (t * PI).sin();
+            // Apertura lateral: las cuerdas laterales se separan del centro,
+            // como cuando el balón entra y la red se abre en abanico.
+            let lateral = displacement.abs() * 0.10 * bulge * (t * PI).sin();
+            let side = if point.y >= center_y { 1.0 } else { -1.0 };
+            point.y += side * lateral;
         }
     }
     segments
@@ -1767,20 +1899,86 @@ pub fn draw_goal_reacting(
     } else {
         GOAL_NET_COLOR.shade(1.18)
     };
-    for (a, b) in goal_net_segments_reacting(line_x, inward, reaction) {
-        draw_world_line3(fb, camera, a, b, net_color, 1);
+    for (index, (a, b)) in goal_net_segments_reacting(line_x, inward, reaction)
+        .into_iter()
+        .enumerate()
+    {
+        // Perspectiva: la malla del fondo se apaga y la del frente conserva el
+        // color base. Alternar el tono de las cuerdas ayuda a leer la trama.
+        let depth_t = ((line_x - (a.x + b.x) * 0.5) / (inward * GOAL_NET_DEPTH)).clamp(0.0, 1.0);
+        let thread = if depth_t < 0.5 {
+            net_color
+        } else if index % 2 == 0 {
+            net_color.shade(0.88 - 0.16 * (depth_t - 0.5))
+        } else {
+            net_color.shade(0.80 - 0.12 * (depth_t - 0.5))
+        };
+        draw_world_line3(fb, camera, a, b, thread, 1);
     }
 
     // Postes y travesaño, por delante de la malla. El grosor crece con la
     // escala proyectada para que un primer plano no se vea como alambre.
-    let post_thickness = goal_post_thickness(camera, viewport(fb), line_x).max(thickness);
-    let left_bottom = Vec3::new(line_x, y0, 0.0);
-    let left_top = Vec3::new(line_x, y0, GOAL_POST_HEIGHT);
-    let right_bottom = Vec3::new(line_x, y1, 0.0);
-    let right_top = Vec3::new(line_x, y1, GOAL_POST_HEIGHT);
-    draw_world_line3(fb, camera, left_bottom, left_top, color, post_thickness);
-    draw_world_line3(fb, camera, right_bottom, right_top, color, post_thickness);
-    draw_world_line3(fb, camera, left_top, right_top, color, post_thickness);
+    let vp = viewport(fb);
+    let post_thickness = goal_post_thickness(camera, vp, line_x).max(thickness);
+    let center_y = (y0 + y1) * 0.5;
+    let outline = Color::rgb(12, 14, 16);
+    let highlight = color.shade(1.30);
+
+    // Marco trasero de la red: dos parantes finos en las esquinas del fondo.
+    for y_side in [y0, y1] {
+        draw_world_line3(
+            fb,
+            camera,
+            Vec3::new(back_x, y_side, 0.0),
+            Vec3::new(back_x, y_side, GOAL_NET_BACK_HEIGHT),
+            GOAL_NET_COLOR.shade(0.8),
+            1,
+        );
+    }
+
+    // Parantes: contorno oscuro, caño claro y filo iluminado del lado de
+    // adentro. La base lleva una sombra chata para que el poste se apoye.
+    for y_side in [y0, y1] {
+        let bottom = Vec3::new(line_x, y_side, 0.0);
+        let top = Vec3::new(line_x, y_side, GOAL_POST_HEIGHT);
+        draw_world_line3(fb, camera, bottom, top, outline, post_thickness + 2);
+        draw_world_line3(fb, camera, bottom, top, color, post_thickness);
+        let inward_y = if y_side < center_y { 0.10 } else { -0.10 };
+        draw_world_line3(
+            fb,
+            camera,
+            Vec3::new(bottom.x, bottom.y + inward_y, 0.12),
+            Vec3::new(top.x, top.y + inward_y, GOAL_POST_HEIGHT - 0.12),
+            highlight,
+            1,
+        );
+        if let Some(p) = camera.project(Vec2::new(bottom.x, bottom.y), vp) {
+            let px = p.x.round() as i32;
+            let py = p.y.round() as i32;
+            fb.blend_ellipse(
+                px,
+                py,
+                ((0.22 * p.scale).round() as i32).max(1),
+                ((0.08 * p.scale).round() as i32).max(1),
+                Color::rgb(18, 36, 22),
+                0.45,
+            );
+        }
+    }
+
+    // Travesaño con el mismo tratamiento (el filo va arriba).
+    let bar_a = Vec3::new(line_x, y0, GOAL_POST_HEIGHT);
+    let bar_b = Vec3::new(line_x, y1, GOAL_POST_HEIGHT);
+    draw_world_line3(fb, camera, bar_a, bar_b, outline, post_thickness + 2);
+    draw_world_line3(fb, camera, bar_a, bar_b, color, post_thickness);
+    draw_world_line3(
+        fb,
+        camera,
+        Vec3::new(bar_a.x, bar_a.y, bar_a.z - 0.07),
+        Vec3::new(bar_b.x, bar_b.y, bar_b.z - 0.07),
+        highlight,
+        1,
+    );
 }
 
 fn draw_goal(
@@ -1878,10 +2076,12 @@ pub fn draw_corner_flags(fb: &mut Framebuffer, camera: &Camera) {
 const DUGOUT_ROOF: Color = Color::rgb(44, 48, 58);
 const DUGOUT_FRAME: Color = Color::rgb(148, 156, 168);
 const DUGOUT_BENCH: Color = Color::rgb(96, 76, 52);
-const DUGOUT_PEOPLE: [Color; 3] = [
+const DUGOUT_PEOPLE: [Color; 5] = [
     Color::rgb(176, 60, 60),
     Color::rgb(60, 100, 180),
     Color::rgb(210, 210, 210),
+    Color::rgb(60, 64, 72),
+    Color::rgb(64, 148, 96),
 ];
 
 /// Un refugio del banco: techo sobre postes y banco con cuerpo técnico.
@@ -1970,20 +2170,54 @@ fn draw_dugout(
         ],
         DUGOUT_BENCH.shade(0.7),
     );
+    // Divisiones de butaca: el banco se lee como asientos separados.
+    let seats = 8;
+    for seat in 1..seats {
+        let x = x0 + (x1 - x0) * seat as f32 / seats as f32;
+        line(
+            fb,
+            Vec3::new(x, bench_y0 + 0.08, BENCH_Z),
+            Vec3::new(x, bench_y1 - 0.08, BENCH_Z + 0.34),
+            DUGOUT_BENCH.shade(0.5),
+            1,
+        );
+    }
+    // Hielera y botellas junto al banco.
+    fill(
+        fb,
+        &[
+            Vec3::new(x1 - 2.2, bench_y0, 0.0),
+            Vec3::new(x1 - 1.2, bench_y0, 0.0),
+            Vec3::new(x1 - 1.2, bench_y0, 0.55),
+            Vec3::new(x1 - 2.2, bench_y0, 0.55),
+        ],
+        Color::rgb(190, 196, 204),
+    );
+    for bottle in 0..3 {
+        line(
+            fb,
+            Vec3::new(x1 - 2.0 + bottle as f32 * 0.28, bench_y0 + 0.1, 0.55),
+            Vec3::new(x1 - 2.0 + bottle as f32 * 0.28, bench_y0 + 0.1, 0.82),
+            Color::rgb(80, 170, 210),
+            1,
+        );
+    }
 
-    // Cuerpo técnico sentado: torso y cabeza.
+    // Cuerpo técnico: torso y cabeza, con un entrenador de pie en el medio.
     for (i, color) in DUGOUT_PEOPLE.iter().enumerate() {
         let t = (i as f32 + 0.5) / DUGOUT_PEOPLE.len() as f32;
         let x = x0 + (x1 - x0) * t;
         let y = (bench_y0 + bench_y1) * 0.5;
+        let standing = i == 2;
+        let torso = if standing { 1.15 } else { 0.75 };
         line(
             fb,
             Vec3::new(x, y, BENCH_Z),
-            Vec3::new(x, y, BENCH_Z + 0.75),
+            Vec3::new(x, y, BENCH_Z + torso),
             *color,
             2,
         );
-        let head = Vec3::new(x, y, BENCH_Z + 0.95);
+        let head = Vec3::new(x, y, BENCH_Z + torso + 0.20);
         if !point_over_pitch(head) {
             if let Some(p) = camera.project_point(head, vp) {
                 let radius = ((0.2 * p.scale) as i32).clamp(1, 4);
@@ -2018,6 +2252,39 @@ fn draw_dugout(
     line(fb, roof[1], roof[2], DUGOUT_ROOF.shade(1.4), 1);
     line(fb, roof[2], roof[3], DUGOUT_ROOF.shade(0.8), 1);
     line(fb, roof[3], roof[0], DUGOUT_ROOF.shade(1.2), 1);
+    // Cartel de patrocinador en el frente del techo.
+    fill(
+        fb,
+        &[
+            Vec3::new(x0 + 1.0, y_front, ROOF_Z + 0.02),
+            Vec3::new(x1 - 1.0, y_front, ROOF_Z + 0.02),
+            Vec3::new(x1 - 1.0, y_front, ROOF_Z + 0.34),
+            Vec3::new(x0 + 1.0, y_front, ROOF_Z + 0.34),
+        ],
+        Color::rgb(28, 120, 84),
+    );
+    // Celosía bajo el techo: diagonales entre el borde delantero y el fondo.
+    let trusses = 6;
+    for truss in 0..=trusses {
+        let x = x0 + (x1 - x0) * truss as f32 / trusses as f32;
+        line(
+            fb,
+            Vec3::new(x, y_front, ROOF_Z),
+            Vec3::new(x + 1.5, y_back, ROOF_Z - 0.25),
+            DUGOUT_ROOF.shade(0.7),
+            1,
+        );
+        if truss < trusses {
+            let next = x0 + (x1 - x0) * (truss + 1) as f32 / trusses as f32;
+            line(
+                fb,
+                Vec3::new(x, y_front, ROOF_Z - 0.1),
+                Vec3::new(next, y_back, ROOF_Z - 0.1),
+                DUGOUT_ROOF.shade(0.85),
+                1,
+            );
+        }
+    }
 }
 
 /// Área técnica: dos refugios detrás de la línea de banda cercana.
@@ -2027,8 +2294,26 @@ pub fn draw_technical_area(fb: &mut Framebuffer, camera: &Camera) {
     let pitch = pitch_screen_polygon(camera, vp);
     let y_front = -2.6;
     let y_back = -5.4;
-    draw_dugout(fb, camera, vp, pitch.as_deref(), 35.0, 44.0, y_front, y_back);
-    draw_dugout(fb, camera, vp, pitch.as_deref(), 61.0, 70.0, y_front, y_back);
+    draw_dugout(
+        fb,
+        camera,
+        vp,
+        pitch.as_deref(),
+        35.0,
+        44.0,
+        y_front,
+        y_back,
+    );
+    draw_dugout(
+        fb,
+        camera,
+        vp,
+        pitch.as_deref(),
+        61.0,
+        70.0,
+        y_front,
+        y_back,
+    );
 }
 
 /// Camiseta clásica del árbitro 2D: amarillo intenso, bien visible sobre el
@@ -2074,7 +2359,6 @@ impl RefereeLook {
             shirt,
         }
     }
-
 }
 
 /// Dibuja al árbitro como una persona más de la cancha: misma figura humanoide
@@ -2138,7 +2422,11 @@ pub fn draw_pitch_details_with(
     referee: Option<RefereeLook>,
 ) {
     draw_pitch_details_without_referee(fb, camera);
-    draw_referee_look(fb, camera, referee.unwrap_or_else(RefereeLook::presentation));
+    draw_referee_look(
+        fb,
+        camera,
+        referee.unwrap_or_else(RefereeLook::presentation),
+    );
 }
 
 /// Tono de piel por defecto de los jugadores.
@@ -3146,29 +3434,39 @@ mod tests {
     fn goal_nets_are_drawn_inside_the_goal_boxes() {
         let vp = (640u32, 360u32);
         let camera = Camera::broadcast(Vec2::new(PITCH_LENGTH * 0.5, PITCH_WIDTH * 0.5));
-        let mut fb = Framebuffer::new(vp.0 as usize, vp.1 as usize);
-        draw_pitch_field(&mut fb, &camera);
-
-        let left = goal_bbox(&camera, vp, 0.0, 1.0);
-        let right = goal_bbox(&camera, vp, PITCH_LENGTH, -1.0);
         let margin = 2.0;
         let inside = |b: (f32, f32, f32, f32), x: f32, y: f32| {
             x >= b.0 - margin && x <= b.2 + margin && y >= b.1 - margin && y <= b.3 + margin
         };
-
-        let mut net_pixels = 0;
-        for y in 0..fb.height() as i32 {
-            for x in 0..fb.width() as i32 {
-                if fb.get_pixel(x, y) == Some(GOAL_NET_COLOR) {
-                    net_pixels += 1;
-                    assert!(
-                        inside(left, x as f32, y as f32) || inside(right, x as f32, y as f32),
-                        "píxel de red fuera de la zona de los arcos: ({x}, {y})"
-                    );
+        // Se dibuja sólo el arco (red, postes y travesaño) sobre fondo negro:
+        // así el test mide geometría y no un color exacto, que cambia con el
+        // sombreado por perspectiva de la malla.
+        for (line_x, inward) in [(0.0f32, 1.0f32), (PITCH_LENGTH, -1.0)] {
+            let mut fb = Framebuffer::new(vp.0 as usize, vp.1 as usize);
+            draw_goal_reacting(
+                &mut fb,
+                &camera,
+                line_x,
+                inward,
+                Color::WHITE,
+                1,
+                NetReaction::REST,
+            );
+            let bbox = goal_bbox(&camera, vp, line_x, inward);
+            let mut net_pixels = 0;
+            for y in 0..fb.height() as i32 {
+                for x in 0..fb.width() as i32 {
+                    if fb.get_pixel(x, y) != Some(Color(0)) {
+                        net_pixels += 1;
+                        assert!(
+                            inside(bbox, x as f32, y as f32),
+                            "píxel de arco fuera de su caja: ({x}, {y})"
+                        );
+                    }
                 }
             }
+            assert!(net_pixels > 100, "píxeles de arco: {net_pixels}");
         }
-        assert!(net_pixels > 100, "píxeles de red: {net_pixels}");
     }
 
     #[test]
@@ -3292,7 +3590,10 @@ mod tests {
             );
             some_visible |= outside > 0;
         }
-        assert!(some_visible, "el banco nunca se dibujó: el test no probaría nada");
+        assert!(
+            some_visible,
+            "el banco nunca se dibujó: el test no probaría nada"
+        );
     }
 
     #[test]
@@ -3491,21 +3792,22 @@ mod tests {
                 PITCH_WIDTH * 0.5,
             );
             // Destinos típicos: compañeros en el área.
-            let toward_field = if goal.x >= PITCH_LENGTH * 0.5 { -1.0 } else { 1.0 };
+            let toward_field = if goal.x >= PITCH_LENGTH * 0.5 {
+                -1.0
+            } else {
+                1.0
+            };
             let targets = [
                 Vec2::new(goal.x + toward_field * 9.0, PITCH_WIDTH * 0.5 - 6.0),
                 Vec2::new(goal.x + toward_field * 9.0, PITCH_WIDTH * 0.5 + 6.0),
             ];
             let camera = Camera::set_piece_action(focus, kind, goal, &targets);
             let assert_visible = |label: &str, point: Vec3| {
-                let p = camera.project_point(point, vp).unwrap_or_else(|| {
-                    panic!("{kind:?}: {label} {point:?} queda fuera de cámara")
-                });
+                let p = camera
+                    .project_point(point, vp)
+                    .unwrap_or_else(|| panic!("{kind:?}: {label} {point:?} queda fuera de cámara"));
                 assert!(
-                    p.x >= 0.0
-                        && p.x <= vp.0 as f32
-                        && p.y >= 0.0
-                        && p.y <= vp.1 as f32,
+                    p.x >= 0.0 && p.x <= vp.0 as f32 && p.y >= 0.0 && p.y <= vp.1 as f32,
                     "{kind:?}: {label} fuera de la pantalla: {p:?}"
                 );
                 // El panel de UI ocupa el pie: nada de lo apuntado va ahí.
@@ -3614,7 +3916,8 @@ mod tests {
         let mut fb = Framebuffer::new(640, 360);
         let reaction = NetReaction::new(1.0, 0.12);
         draw_goal_reacting(&mut fb, &camera, 0.0, 1.0, Color::WHITE, 1, reaction);
-        assert!(fb.pixels().contains(&GOAL_NET_COLOR.shade(1.18).0));
+        let painted = fb.pixels().iter().filter(|pixel| **pixel != 0).count();
+        assert!(painted > 100, "el arco reaccionante debe pintar: {painted}");
         for (w, h) in [(1, 1), (2, 2), (3, 5), (8, 8), (33, 17)] {
             let mut fb = Framebuffer::new(w, h);
             draw_goal_reacting(&mut fb, &camera, 0.0, 1.0, Color::WHITE, 1, reaction);
@@ -3730,5 +4033,81 @@ mod tests {
                 draw_hud(&mut fb, &hud, &players, Some(Vec2::new(10.0, 10.0)));
             }
         }
+    }
+
+    #[test]
+    fn reacting_net_opens_in_three_axes_and_decays() {
+        let base = goal_net_segments(0.0, 1.0);
+        let hit = goal_net_segments_reacting(0.0, 1.0, NetReaction::new(1.0, 0.10));
+        assert_eq!(base.len(), hit.len());
+        let (mut moved_x, mut moved_y, mut moved_z) = (0, 0, 0);
+        for (rest, moved) in base.iter().zip(hit.iter()) {
+            for (a, b) in [(rest.0, moved.0), (rest.1, moved.1)] {
+                if (a.x - b.x).abs() > 1e-4 {
+                    moved_x += 1;
+                }
+                if (a.y - b.y).abs() > 1e-4 {
+                    moved_y += 1;
+                }
+                if (a.z - b.z).abs() > 1e-4 {
+                    moved_z += 1;
+                }
+            }
+        }
+        assert!(moved_x > 0, "la red debe empujarse hacia atrás");
+        assert!(moved_y > 0, "la red debe abrirse a los costados");
+        assert!(moved_z > 0, "la red debe ondular en altura");
+
+        // Determinista y con la deformación apagándose con el tiempo.
+        assert_eq!(
+            hit,
+            goal_net_segments_reacting(0.0, 1.0, NetReaction::new(1.0, 0.10))
+        );
+        let deformation = |segments: &[(Vec3, Vec3)]| {
+            segments
+                .iter()
+                .map(|(a, b)| (a.x - b.x).abs() + (a.y - b.y).abs() + (a.z - b.z).abs())
+                .sum::<f32>()
+        };
+        let later = goal_net_segments_reacting(0.0, 1.0, NetReaction::new(1.0, 2.0));
+        assert!(
+            deformation(&later) < deformation(&hit),
+            "la red debe aquietarse con el tiempo"
+        );
+    }
+
+    #[test]
+    fn wet_pitch_is_deterministic_and_bounded() {
+        let camera = Camera::broadcast(Vec2::new(PITCH_LENGTH * 0.5, PITCH_WIDTH * 0.5));
+        let render = |surface: &SurfaceStyle| {
+            let mut fb = Framebuffer::new(640, 360);
+            draw_pitch_field_styled(&mut fb, &camera, surface);
+            fb.pixels().to_vec()
+        };
+        let dry = render(&SurfaceStyle::default());
+        let wet = render(&SurfaceStyle::wet(0.9));
+        assert_ne!(dry, wet, "la lluvia debe cambiar el cuadro");
+        assert_eq!(wet, render(&SurfaceStyle::wet(0.9)), "determinista");
+        let changed = dry.iter().zip(&wet).filter(|(a, b)| a != b).count();
+        assert!(changed > 100, "la lluvia debe verse: {changed} px");
+        assert!(
+            changed < dry.len() / 2,
+            "la lluvia no puede repintar todo: {changed} px"
+        );
+    }
+
+    #[test]
+    fn pitch_cost_stays_bounded() {
+        let camera = Camera::broadcast(Vec2::new(PITCH_LENGTH * 0.5, PITCH_WIDTH * 0.5));
+        let mut fb = Framebuffer::new(1280, 720);
+        let start = std::time::Instant::now();
+        for frame in 0..3 {
+            draw_pitch_field_styled(&mut fb, &camera, &SurfaceStyle::wet(frame as f32 * 0.4));
+        }
+        let elapsed = start.elapsed();
+        assert!(
+            elapsed.as_millis() < 750,
+            "la cancha se volvió demasiado cara: {elapsed:?}"
+        );
     }
 }
