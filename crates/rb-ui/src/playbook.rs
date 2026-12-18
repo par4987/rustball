@@ -1626,6 +1626,10 @@ mod tests {
     fn corner_engine(seed_button: u8) -> MatchEngine {
         let mut engine = engine_for_playbook();
         engine.set_human_team(Some(0));
+        // El rival también queda bajo control humano: si la IA ejecuta el córner
+        // en el mismo paso, la ventana de decisión no llega a observarse y el
+        // test dependía de un detalle interno del motor.
+        let _ = engine.set_human_team_slot(1, Some(1));
         engine.add_play(0, play(22, "Córner 22")).unwrap();
         engine.add_play(0, play(23, "Córner 23")).unwrap();
         // El córner puede caer en cualquier lado: las dos bandas tienen jugada.
