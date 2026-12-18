@@ -878,6 +878,7 @@ fn season_config() -> SeasonConfig {
         promotion_slots: 0,
         relegation_slots: 0,
         continental_slots: 0,
+        international_windows: Vec::new(),
     }
 }
 

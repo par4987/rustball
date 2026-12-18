@@ -26,6 +26,8 @@
 use std::collections::BTreeSet;
 
 use rb_core::json::Json;
+use rb_data::international::InternationalSlot;
+use rb_data::jsonable::Jsonable;
 use rb_data::{Competition, CompetitionKind, CompetitionRules, World};
 
 use crate::custom::CustomCompetitionSpec;
@@ -162,6 +164,13 @@ pub struct SeasonConfig {
     pub relegation_slots: usize,
     /// Cupos a copas continentales que otorga la liga.
     pub continental_slots: usize,
+    /// Ventanas reservadas para selecciones. Vacío (default) = calendario de
+    /// siempre: ni los partidos de clubes ni los de selecciones cambian.
+    ///
+    /// Con ventanas configuradas, los partidos de clubes se evitan dentro de
+    /// ellas y los de selecciones se programan ahí, así un convocado nunca
+    /// juega dos partidos el mismo día (ver [`Season::from_world`]).
+    pub international_windows: Vec<InternationalWindow>,
 }
 
 impl Default for SeasonConfig {
@@ -174,7 +183,37 @@ impl Default for SeasonConfig {
             promotion_slots: 2,
             relegation_slots: 2,
             continental_slots: 3,
+            international_windows: Vec::new(),
         }
+    }
+}
+
+/// Ventana internacional: rango de fechas reservado para partidos de
+/// selecciones.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct InternationalWindow {
+    pub start: GameDate,
+    /// Días de duración (1 = sólo `start`).
+    pub days: u32,
+}
+
+impl InternationalWindow {
+    pub fn new(start: GameDate, days: u32) -> Self {
+        Self {
+            start,
+            days: days.max(1),
+        }
+    }
+
+    /// Último día de la ventana (inclusive).
+    pub fn end(self) -> GameDate {
+        self.start
+            .add_days(self.days.saturating_sub(1) as i64)
+    }
+
+    /// ¿`date` cae dentro de la ventana?
+    pub fn contains(self, date: GameDate) -> bool {
+        date >= self.start && date <= self.end()
     }
 }
 
@@ -184,6 +223,15 @@ pub struct CompetitionSeason {
     pub id: CompetitionId,
     pub name: String,
     pub kind: CompetitionKind,
+    /// Papel en el ciclo internacional; `None` = competición de clubes.
+    pub international: Option<InternationalSlot>,
+    /// ¿Se juega esta temporada?
+    ///
+    /// Las competiciones internacionales descansan fuera de su año (Mundial
+    /// `% 4 == 2`, continentales `% 4 == 0`, eliminatorias `% 4 == 1 y 3`), pero
+    /// se mantienen en la lista para no mover los índices que consumen la
+    /// carrera y la interfaz.
+    pub active: bool,
     /// División (1 = primera). Las custom quedan en 1.
     pub level: u8,
     /// Partidos de cada serie eliminatoria (1 o 2).
@@ -212,7 +260,13 @@ pub struct CompetitionSeason {
 
 impl CompetitionSeason {
     /// Una competición terminó cuando se jugó todo y, si hay llave, la final.
+    ///
+    /// Una competición internacional inactiva esta temporada se considera
+    /// terminada: no tiene partidos que jugar.
     pub fn is_complete(&self) -> bool {
+        if !self.active {
+            return true;
+        }
         if self.matches.is_empty() || self.matches.iter().any(|m| m.result.is_none()) {
             return false;
         }
@@ -258,6 +312,13 @@ pub struct SeasonReport {
     pub relegated: Vec<TeamId>,
     /// Clasificados a copas: cupos de la liga + campeones de copa.
     pub cup_qualifiers: Vec<TeamId>,
+    /// Selecciones participantes/clasificadas de cada competición
+    /// internacional, por id de competición.
+    ///
+    /// En la Fase 1 son los participantes de la edición jugada. Cuando existan
+    /// eliminatorias (Fase 3) serán los equipos que se clasifiquen. Lo consume
+    /// [`apply_international_changes`].
+    pub qualified: std::collections::BTreeMap<CompetitionId, Vec<TeamId>>,
 }
 
 // ---------------------------------------------------------------------------
@@ -291,7 +352,11 @@ impl Season {
             if unique_teams(&competition.teams).len() < 2 {
                 continue;
             }
-            season.add_competition(world, id)?;
+            // El ciclo internacional sólo decide si se juega; la competición
+            // se agrega igual (inactiva) para no mover los índices.
+            let international = world.international_slot(id);
+            let active = world.international_active(id, year);
+            season.add_competition_entry(world, id, international, active)?;
         }
         Ok(season)
     }
@@ -299,11 +364,23 @@ impl Season {
     /// Agrega una competición del mundo a la temporada y programa su calendario.
     /// Devuelve el índice interno de la competición dentro de `self.competitions`.
     pub fn add_competition(&mut self, world: &World, id: CompetitionId) -> Result<usize, String> {
+        let international = world.international_slot(id);
+        let active = world.international_active(id, self.year);
+        self.add_competition_entry(world, id, international, active)
+    }
+
+    fn add_competition_entry(
+        &mut self,
+        world: &World,
+        id: CompetitionId,
+        international: Option<InternationalSlot>,
+        active: bool,
+    ) -> Result<usize, String> {
         let competition = world
             .competition(id)
             .ok_or_else(|| format!("competición {id} inexistente"))?
             .clone();
-        self.add_competition_state(&competition, None)
+        self.add_competition_state(&competition, None, international, active)
     }
 
     /// Agrega una competición personalizada definida por el usuario.
@@ -328,13 +405,15 @@ impl Season {
         } else {
             None
         };
-        self.add_competition_state(&competition, groups)
+        self.add_competition_state(&competition, groups, None, true)
     }
 
     fn add_competition_state(
         &mut self,
         competition: &Competition,
         groups_override: Option<Vec<Vec<TeamId>>>,
+        international: Option<InternationalSlot>,
+        active: bool,
     ) -> Result<usize, String> {
         if self.competitions.iter().any(|c| c.id == competition.id) {
             return Err(format!(
@@ -407,6 +486,8 @@ impl Season {
             id: competition.id,
             name: competition.name.clone(),
             kind: competition.kind,
+            international,
+            active,
             level: competition.level.max(1),
             legs,
             away_goals: competition.rules.away_goals,
@@ -423,6 +504,12 @@ impl Season {
             champion: None,
         });
         let index = self.competitions.len() - 1;
+
+        if !active {
+            // Fuera de su año la competición internacional descansa: queda en la
+            // lista con sus grupos/tablas vacías y sin partidos.
+            return Ok(index);
+        }
 
         if direct_knockout {
             self.start_knockout_with_seeds(index, teams)?;
@@ -471,7 +558,7 @@ impl Season {
                     candidate = last.add_days(1);
                 }
             }
-            let date = self.pick_free_date(&teams_in_round, candidate);
+            let date = self.pick_free_date(index, &teams_in_round, candidate);
             last_date = Some(date);
             for (group, home, away) in round_fixtures {
                 matches.push(SeasonMatch {
@@ -491,11 +578,62 @@ impl Season {
         self.competitions[index].matches.extend(matches);
     }
 
+    /// Primer día de ventana en o después de `date`, si queda alguna.
+    fn next_window_date(&self, date: GameDate) -> Option<GameDate> {
+        let mut best: Option<GameDate> = None;
+        for window in &self.config.international_windows {
+            let candidate = if window.contains(date) {
+                Some(date)
+            } else if window.start > date {
+                Some(window.start)
+            } else {
+                None
+            };
+            if let Some(candidate) = candidate {
+                best = Some(best.map_or(candidate, |current| current.min(candidate)));
+            }
+        }
+        best
+    }
+
+    /// Primer día fuera de toda ventana en o después de `date`.
+    fn skip_windows(&self, mut date: GameDate) -> GameDate {
+        loop {
+            match self
+                .config
+                .international_windows
+                .iter()
+                .find(|window| window.contains(date))
+            {
+                // Las ventanas pueden solaparse: `end + 1` siempre avanza.
+                Some(window) => date = window.end().add_days(1),
+                None => return date,
+            }
+        }
+    }
+
     /// Primera fecha libre (a partir de `candidate`) en la que ninguno de los
     /// equipos indicados ya juega ese día. Avanza de a un día.
-    fn pick_free_date(&self, teams: &[TeamId], mut candidate: GameDate) -> GameDate {
+    ///
+    /// Con ventanas internacionales configuradas, los partidos de clubes se
+    /// corren fuera de ellas y los de selecciones se acercan a la próxima
+    /// ventana. Sin ventanas (default) el comportamiento es el de siempre.
+    fn pick_free_date(&self, index: usize, teams: &[TeamId], mut candidate: GameDate) -> GameDate {
+        let international = self.competitions[index].international.is_some();
+        let has_windows = !self.config.international_windows.is_empty();
         // Cota de seguridad: con partidos finitos siempre hay un día libre.
-        for _ in 0..(366 * 10) {
+        for _ in 0..(366 * 20) {
+            if has_windows {
+                if international {
+                    // Sin ventanas futuras se juega donde haya lugar: es una
+                    // limitación conocida de una configuración con pocas fechas.
+                    if let Some(date) = self.next_window_date(candidate) {
+                        candidate = date;
+                    }
+                } else {
+                    candidate = self.skip_windows(candidate);
+                }
+            }
             let busy = self.competitions.iter().any(|competition| {
                 competition.matches.iter().any(|m| {
                     m.date == candidate && teams.iter().any(|team| m.involves(*team))
@@ -625,7 +763,7 @@ impl Season {
         }
 
         for (round, tie, leg, phase, home, away, candidate) in pending {
-            let date = self.pick_free_date(&[home, away], candidate);
+            let date = self.pick_free_date(index, &[home, away], candidate);
             self.competitions[index].matches.push(SeasonMatch {
                 round: round as u32,
                 phase,
@@ -970,12 +1108,64 @@ impl Season {
             }
         }
 
+        // Edición internacional jugada: participantes de cada torneo activo.
+        // TODO(Fase 3): con eliminatorias, `qualified` del torneo final debe
+        // llevar sólo a los clasificados (por cupos), no a todos los inscriptos.
+        let mut qualified = std::collections::BTreeMap::new();
+        for competition in &self.competitions {
+            if competition.international.is_none() || !competition.active {
+                continue;
+            }
+            let mut teams: Vec<TeamId> =
+                competition.groups.iter().flatten().copied().collect();
+            teams.sort();
+            teams.dedup();
+            if !teams.is_empty() {
+                qualified.insert(competition.id, teams);
+            }
+        }
+
         Ok(SeasonReport {
             champions,
             promoted,
             relegated,
             cup_qualifiers,
+            qualified,
         })
+    }
+}
+
+/// Aplica el reporte de fin de temporada al estado internacional del mundo.
+///
+/// Guarda la edición jugada de cada competición internacional: temporada,
+/// participantes (`qualified`) y campeón. Es análoga a `apply_division_changes`
+/// de la carrera y se llama desde `Career::next_season` (rb-ui) antes de
+/// avanzar la temporada:
+///
+/// ```ignore
+/// apply_international_changes(world, &report);
+/// apply_division_changes(world, &report);
+/// ```
+pub fn apply_international_changes(world: &mut World, report: &SeasonReport) {
+    let season = world.meta.season;
+    let champions: std::collections::BTreeMap<CompetitionId, TeamId> = report
+        .champions
+        .iter()
+        .map(|champion| (champion.competition, champion.team))
+        .collect();
+    for (competition, teams) in &report.qualified {
+        if world.competition(*competition).is_none() {
+            continue;
+        }
+        let champion = champions.get(competition).copied();
+        let edition = world
+            .international
+            .editions
+            .entry(*competition)
+            .or_default();
+        edition.season = season;
+        edition.teams = teams.clone();
+        edition.champion = champion;
     }
 }
 
@@ -1063,6 +1253,15 @@ impl SeasonConfig {
                 "continental_slots".into(),
                 Json::Num(self.continental_slots as f64),
             ),
+            (
+                "international_windows".into(),
+                Json::Arr(
+                    self.international_windows
+                        .iter()
+                        .map(|window| window_to_json(*window))
+                        .collect(),
+                ),
+            ),
         ])
     }
 
@@ -1075,6 +1274,13 @@ impl SeasonConfig {
             promotion_slots: json_usize(json_field(j, "promotion_slots")?)?,
             relegation_slots: json_usize(json_field(j, "relegation_slots")?)?,
             continental_slots: json_usize(json_field(j, "continental_slots")?)?,
+            international_windows: match j.get("international_windows") {
+                Some(value) => json_array(value)?
+                    .iter()
+                    .map(window_from_json)
+                    .collect::<Result<_, _>>()?,
+                None => Vec::new(),
+            },
         })
     }
 }
@@ -1118,6 +1324,13 @@ impl CompetitionSeason {
                     .map(|team| Json::Num(team.0 as f64))
                     .unwrap_or(Json::Null),
             ),
+            (
+                "international".into(),
+                self.international
+                    .map(|slot| slot.to_json())
+                    .unwrap_or(Json::Null),
+            ),
+            ("active".into(), Json::Bool(self.active)),
         ])
     }
 
@@ -1149,6 +1362,14 @@ impl CompetitionSeason {
             None
         } else {
             Some(TeamId(json_u32(champion_json)?))
+        };
+        let international = match j.get("international") {
+            Some(value) if !value.is_null() => Some(InternationalSlot::from_json(value)?),
+            _ => None,
+        };
+        let active = match j.get("active") {
+            Some(value) => json_bool(value)?,
+            None => true,
         };
 
         // Reconstrucción de tablas: se re-juegan los resultados de liga/grupos.
@@ -1212,6 +1433,8 @@ impl CompetitionSeason {
             id,
             name,
             kind,
+            international,
+            active,
             level,
             legs,
             away_goals,
@@ -1373,6 +1596,22 @@ fn date_from_json(j: &Json) -> Result<GameDate, String> {
             .ok_or_else(|| format!("fecha inválida '{text}'")),
         _ => Err(format!("fecha inválida '{text}' (formato YYYY-MM-DD)")),
     }
+}
+
+fn window_to_json(window: InternationalWindow) -> Json {
+    Json::Obj(vec![
+        ("start".into(), date_to_json(window.start)),
+        ("days".into(), Json::Num(window.days as f64)),
+    ])
+}
+
+fn window_from_json(j: &Json) -> Result<InternationalWindow, String> {
+    let start = date_from_json(json_field(j, "start")?)?;
+    let days = json_u32(json_field(j, "days")?)?;
+    if days == 0 {
+        return Err("ventana internacional con 0 días".into());
+    }
+    Ok(InternationalWindow { start, days })
 }
 
 fn json_field<'a>(j: &'a Json, key: &str) -> Result<&'a Json, String> {
@@ -2091,5 +2330,312 @@ mod tests {
         );
         let mut season = Season::from_world(&world, 2026, SeasonConfig::default()).unwrap();
         assert!(season.add_competition(&world, id).is_err());
+    }
+
+    // --- ciclo internacional (Fase 1) ------------------------------------
+
+    use rb_data::international::{Confederation, InternationalSlot, QUALIFIERS_PREFIX};
+    use rb_data::{PlayerId, Position};
+
+    /// Mundo con selecciones nacionales (sin clubes).
+    fn selections_world(names: &[&str]) -> World {
+        let mut world = World::empty();
+        for name in names {
+            world.create_team(*name);
+        }
+        world
+    }
+
+    fn eight_selections() -> World {
+        selections_world(&[
+            "ARGENTINA", "BRAZIL", "URUGUAY", "CHILE", "SPAIN", "FRANCE", "ITALY", "GERMANY",
+        ])
+    }
+
+    #[test]
+    fn international_competitions_only_play_in_their_year() {
+        let mut world = eight_selections();
+        let report = world.ensure_international();
+        let world_cup = report.world_cup.unwrap();
+        let copa = *report
+            .continental
+            .get(&Confederation::Conmebol)
+            .expect("Copa América");
+        let euro = *report
+            .continental
+            .get(&Confederation::Uefa)
+            .expect("Eurocopa");
+
+        // 2026 % 4 == 2: Mundial.
+        let season = Season::from_world(&world, 2026, SeasonConfig::default()).unwrap();
+        assert!(season.competition(world_cup).unwrap().active);
+        assert!(!season.competition(copa).unwrap().active);
+        assert!(!season.competition(euro).unwrap().active);
+        assert!(!season.competition(world_cup).unwrap().matches.is_empty());
+        assert!(season.competition(copa).unwrap().matches.is_empty());
+        assert_eq!(
+            season.competition(world_cup).unwrap().international,
+            Some(InternationalSlot::WorldCup)
+        );
+
+        // 2027 % 4 == 3: eliminatorias (todavía no hay torneo) y descansan.
+        let season_2027 = Season::from_world(&world, 2027, SeasonConfig::default()).unwrap();
+        assert!(!season_2027.competition(world_cup).unwrap().active);
+        assert!(!season_2027.competition(copa).unwrap().active);
+        for id in [world_cup, copa, euro] {
+            assert_eq!(
+                season.competition_index(id),
+                season_2027.competition_index(id),
+                "la competición {id} cambió de índice"
+            );
+        }
+        // Una competición inactiva no impide cerrar la temporada.
+        assert!(season_2027.competitions.iter().all(|c| c.is_complete()));
+
+        // 2028 % 4 == 0: continentales.
+        let season_2028 = Season::from_world(&world, 2028, SeasonConfig::default()).unwrap();
+        assert!(!season_2028.competition(world_cup).unwrap().active);
+        assert!(season_2028.competition(copa).unwrap().active);
+        assert!(season_2028.competition(euro).unwrap().active);
+        assert!(!season_2028.competition(copa).unwrap().matches.is_empty());
+    }
+
+    #[test]
+    fn international_season_is_idempotent() {
+        let mut world = eight_selections();
+        world.ensure_international();
+        let calendar = world.international.calendar.clone();
+        let snapshot = world.to_json().to_string_pretty();
+
+        world.ensure_international();
+        assert_eq!(world.international.calendar, calendar);
+        assert_eq!(
+            world.to_json().to_string_pretty(),
+            snapshot,
+            "ensure_international no duplica competiciones ni cambia ids"
+        );
+
+        let a = Season::from_world(&world, 2026, SeasonConfig::default()).unwrap();
+        let b = Season::from_world(&world, 2026, SeasonConfig::default()).unwrap();
+        assert_eq!(a, b, "el calendario internacional es determinista");
+    }
+
+    /// Mundo chico con clubes y selecciones para probar ventanas.
+    ///
+    /// Devuelve el mundo, la liga de clubes y el jugador convocado por
+    /// Argentina (que pertenece al primer club).
+    fn window_world() -> (World, CompetitionId, PlayerId) {
+        use rb_data::import::generate_player;
+
+        let mut world = World::empty();
+        let clubs: Vec<TeamId> = ["Club Uno", "Club Dos", "Club Tres", "Club Cuatro"]
+            .iter()
+            .map(|name| world.create_team(*name))
+            .collect();
+        for name in ["Argentina", "Brasil", "Uruguay", "Chile"] {
+            world.create_team(name);
+        }
+        let mut player = generate_player(clubs[0], Position::Cmf, 8, "Convocado");
+        player.nationality = "Argentina".into();
+        let called_up = world.add_player(player);
+
+        let league = world.alloc_competition_id();
+        let mut competition = Competition::empty(league);
+        competition.kind = CompetitionKind::League;
+        competition.teams = clubs;
+        competition.format.legs = 1;
+        world.add_competition(competition);
+
+        world.ensure_international();
+        let selection = rb_data::international::national_teams(&world)
+            .into_iter()
+            .find(|national| national.country.name == "Argentina")
+            .unwrap()
+            .team;
+        world.call_up(selection, called_up).unwrap();
+        (world, league, called_up)
+    }
+
+    /// Un jugador no puede aparecer dos veces el mismo día (club + selección).
+    fn assert_no_player_collisions(season: &Season, world: &World) {
+        let mut by_date: BTreeMap<GameDate, Vec<PlayerId>> = BTreeMap::new();
+        for competition in &season.competitions {
+            for m in &competition.matches {
+                let mut squad = world.match_squad(m.home);
+                squad.extend(world.match_squad(m.away));
+                by_date.entry(m.date).or_default().extend(squad);
+            }
+        }
+        for (date, players) in by_date {
+            let unique: BTreeSet<PlayerId> = players.iter().copied().collect();
+            assert_eq!(
+                unique.len(),
+                players.len(),
+                "un convocado juega dos veces el {date}"
+            );
+        }
+    }
+
+    #[test]
+    fn international_window_has_no_player_collisions() {
+        let (world, league, called_up) = window_world();
+        // Ocho ventanas mensuales: alcanzan para grupos y llave del Mundial.
+        let windows: Vec<InternationalWindow> = (0..8)
+            .map(|month| {
+                InternationalWindow::new(GameDate::new(2026, 9, 1).add_days(month * 30), 7)
+            })
+            .collect();
+        let config = SeasonConfig {
+            international_windows: windows.clone(),
+            ..SeasonConfig::default()
+        };
+        let mut season = Season::from_world(&world, 2026, config).unwrap();
+        assert_no_player_collisions(&season, &world);
+
+        // Los partidos de clubes se corren fuera de las ventanas y los de
+        // selecciones se juegan adentro.
+        for competition in &season.competitions {
+            for m in &competition.matches {
+                let in_window = windows.iter().any(|window| window.contains(m.date));
+                if competition.international.is_some() {
+                    assert!(in_window, "partido de selección fuera de ventana: {}", m.date);
+                } else {
+                    assert!(!in_window, "partido de club dentro de ventana: {}", m.date);
+                }
+            }
+        }
+
+        // Al jugar la llave se siguen respetando las ventanas y el convocado.
+        play_all(&mut season);
+        assert_no_player_collisions(&season, &world);
+        let called_up_club = world.player(called_up).unwrap().team.unwrap();
+        assert!(world
+            .international
+            .squads
+            .values()
+            .any(|squad| squad.contains(called_up)));
+        // El club del convocado jugó su liga completa.
+        let club_matches = season
+            .competition(league)
+            .unwrap()
+            .matches
+            .iter()
+            .filter(|m| m.involves(called_up_club))
+            .count();
+        assert_eq!(club_matches, 3, "4 clubes, una rueda");
+    }
+
+    #[test]
+    fn json_roundtrip_keeps_international_calendar() {
+        let mut world = eight_selections();
+        world.ensure_international();
+        let windows = vec![
+            InternationalWindow::new(GameDate::new(2026, 9, 1), 7),
+            InternationalWindow::new(GameDate::new(2026, 10, 1), 5),
+        ];
+
+        // Temporada sin torneos activos: las competiciones quedan inactivas.
+        let inactive = Season::from_world(
+            &world,
+            2027,
+            SeasonConfig {
+                international_windows: windows.clone(),
+                ..SeasonConfig::default()
+            },
+        )
+        .unwrap();
+        let text = inactive.to_json().to_string_pretty();
+        let back = Season::from_json(&rb_core::json::parse(&text).unwrap()).unwrap();
+        assert_eq!(inactive, back);
+        assert_eq!(back.config.international_windows, windows);
+        assert!(back.competitions.iter().any(|c| !c.active));
+
+        // Temporada activa a medio jugar.
+        let mut active = Season::from_world(
+            &world,
+            2026,
+            SeasonConfig {
+                international_windows: windows,
+                ..SeasonConfig::default()
+            },
+        )
+        .unwrap();
+        for _ in 0..5 {
+            assert!(play_next(&mut active));
+        }
+        let back = Season::from_json(&active.to_json()).unwrap();
+        assert_eq!(active, back);
+
+        // Un guardado viejo (sin los campos nuevos) carga con los defaults.
+        let mut json = active.to_json();
+        strip_keys(&mut json, &["active", "international", "international_windows"]);
+        let old = Season::from_json(&json).unwrap();
+        assert!(old.config.international_windows.is_empty());
+        assert!(old.competitions.iter().all(|c| c.active && c.international.is_none()));
+    }
+
+    fn strip_keys(json: &mut Json, keys: &[&str]) {
+        match json {
+            Json::Obj(fields) => {
+                fields.retain(|(key, _)| !keys.contains(&key.as_str()));
+                for (_, value) in fields.iter_mut() {
+                    strip_keys(value, keys);
+                }
+            }
+            Json::Arr(items) => {
+                for item in items {
+                    strip_keys(item, keys);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    #[test]
+    fn eight_selections_play_everyone_and_report_the_edition() {
+        let mut world = eight_selections();
+        world.ensure_international();
+        let world_cup = world.competition_by_name("Mundial").unwrap();
+        assert!(
+            world
+                .competitions
+                .values()
+                .all(|competition| !competition.name.starts_with(QUALIFIERS_PREFIX)),
+            "la Fase 1 no crea eliminatorias"
+        );
+
+        let mut season = Season::from_world(&world, 2026, SeasonConfig::default()).unwrap();
+        play_all(&mut season);
+        let champion = season.champion(world_cup).expect("el Mundial tiene campeón");
+
+        // Con 8 selecciones todas juegan (grupos de 4 + llave de 4).
+        let mut played: BTreeSet<TeamId> = BTreeSet::new();
+        for m in &season.competition(world_cup).unwrap().matches {
+            played.insert(m.home);
+            played.insert(m.away);
+        }
+        assert_eq!(played.len(), 8, "con 8 selecciones juegan todas");
+
+        let report = season.finish().unwrap();
+        let qualified = report
+            .qualified
+            .get(&world_cup)
+            .expect("el Mundial figura en el reporte");
+        assert_eq!(qualified.len(), 8);
+        assert_eq!(
+            report
+                .champions
+                .iter()
+                .find(|entry| entry.competition == world_cup)
+                .map(|entry| entry.team),
+            Some(champion)
+        );
+
+        apply_international_changes(&mut world, &report);
+        let edition = world.international.edition(world_cup).unwrap();
+        assert_eq!(edition.season, world.meta.season);
+        assert_eq!(edition.teams, *qualified);
+        assert_eq!(edition.champion, Some(champion));
+        assert!(world.validate().is_empty(), "{:?}", world.validate());
     }
 }

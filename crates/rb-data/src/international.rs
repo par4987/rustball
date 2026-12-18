@@ -31,6 +31,11 @@ use crate::world::World;
 pub const WORLD_CUP_NAME: &str = "Mundial";
 /// Contenedor de amistosos internacionales.
 pub const FRIENDLY_NAME: &str = "Amistosos Internacionales";
+/// Prefijo de nombre de las eliminatorias ("Eliminatorias Mundial", ...).
+///
+/// Todavía no se generan (Fase 3): el ciclo ya las contempla para que una
+/// eliminatoria existente se juegue sólo en sus años.
+pub const QUALIFIERS_PREFIX: &str = "Eliminatorias";
 /// Mínimo de selecciones para armar un torneo continental.
 pub const MIN_CONTINENTAL_TEAMS: usize = 4;
 /// Mínimo de selecciones para armar cualquier competición.
@@ -96,6 +101,101 @@ impl Confederation {
             Confederation::Caf => "Copa Africana de Naciones",
             Confederation::Afc => "Copa Asiática",
             Confederation::Ofc => "Copa de Oceanía",
+        }
+    }
+}
+
+/// Papel de una competición dentro del ciclo internacional de `N` temporadas.
+///
+/// El ciclo por defecto (`cycle_seasons = 4`) es el de la propuesta:
+/// - Mundial: `season % 4 == 2`
+/// - Continentales: `season % 4 == 0`
+/// - Eliminatorias: `season % 4 == 1` y `season % 4 == 3`
+///
+/// Con otro largo de ciclo se reparte igual: continental en el desfase 0,
+/// Mundial en la mitad del ciclo y eliminatorias en el resto. Con ciclo 1 o 2
+/// los torneos se juegan todos los años (no hay años libres para eliminatorias).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum InternationalSlot {
+    /// Torneo continental de selecciones (Eurocopa, Copa América, ...).
+    Continental,
+    /// Eliminatorias (al Mundial o continentales).
+    Qualifiers,
+    /// Mundial de selecciones.
+    WorldCup,
+    /// Amistosos: fuera del calendario automático de la temporada.
+    Friendlies,
+}
+
+crate::impl_json_enum!(InternationalSlot {
+    Continental,
+    Qualifiers,
+    WorldCup,
+    Friendlies
+});
+
+impl InternationalSlot {
+    /// Todas las variantes en orden fijo.
+    pub const ALL: [InternationalSlot; 4] = [
+        InternationalSlot::Continental,
+        InternationalSlot::Qualifiers,
+        InternationalSlot::WorldCup,
+        InternationalSlot::Friendlies,
+    ];
+
+    /// Identificador estable para mostrar o guardar.
+    pub fn name(self) -> &'static str {
+        match self {
+            InternationalSlot::Continental => "Continental",
+            InternationalSlot::Qualifiers => "Qualifiers",
+            InternationalSlot::WorldCup => "WorldCup",
+            InternationalSlot::Friendlies => "Friendlies",
+        }
+    }
+
+    /// Papel de una competición según su nombre, si es internacional.
+    ///
+    /// Mismo criterio que [`is_international_competition`]: se reconoce por
+    /// nombre, así que una competición internacional renombrada deja de
+    /// detectarse (el calendario guardado en [`InternationalState`] la conserva).
+    pub fn of_competition(competition: &Competition) -> Option<Self> {
+        let name = competition.name.as_str();
+        if name == WORLD_CUP_NAME {
+            return Some(InternationalSlot::WorldCup);
+        }
+        if Confederation::ALL
+            .iter()
+            .any(|confederation| confederation.continental_cup_name() == name)
+        {
+            return Some(InternationalSlot::Continental);
+        }
+        if name == FRIENDLY_NAME {
+            return Some(InternationalSlot::Friendlies);
+        }
+        if name.starts_with(QUALIFIERS_PREFIX) {
+            return Some(InternationalSlot::Qualifiers);
+        }
+        None
+    }
+
+    /// ¿Esta competición se juega en `season` con un ciclo de `cycle_seasons`?
+    ///
+    /// Usa `rem_euclid` para que los años negativos también caigan en el ciclo.
+    pub fn active(self, season: i32, cycle_seasons: u8) -> bool {
+        if self == InternationalSlot::Friendlies {
+            return true;
+        }
+        let cycle = cycle_seasons.max(1) as i32;
+        if cycle == 1 {
+            return true;
+        }
+        let offset = season.rem_euclid(cycle) as u8;
+        let half = (cycle / 2) as u8;
+        match self {
+            InternationalSlot::Continental => offset == 0,
+            InternationalSlot::WorldCup => offset == half,
+            InternationalSlot::Qualifiers => offset != 0 && offset != half,
+            InternationalSlot::Friendlies => true,
         }
     }
 }
@@ -490,6 +590,19 @@ fn configure_tournament(
 pub fn build_international(world: &mut World) -> InternationalReport {
     let mut report = InternationalReport::default();
 
+    // Calendario del ciclo: se conserva lo asignado a competiciones que siguen
+    // existiendo y se completa por nombre. Es idempotente y no reordena nada.
+    let existing: BTreeSet<CompetitionId> = world.competitions.keys().copied().collect();
+    world
+        .international
+        .calendar
+        .retain(|competition, _| existing.contains(competition));
+    for (id, competition) in &world.competitions {
+        if let Some(slot) = InternationalSlot::of_competition(competition) {
+            world.international.calendar.entry(*id).or_insert(slot);
+        }
+    }
+
     // Una selección por país: si el mundo tiene duplicados, gana la de menor id
     // (national_teams ya viene ordenado por confederación, país e id).
     let mut seen: BTreeSet<&'static str> = BTreeSet::new();
@@ -544,6 +657,10 @@ pub fn build_international(world: &mut World) -> InternationalReport {
     report.teams = all_teams.clone();
 
     // --- Mundial: todas las selecciones ---
+    // TODO(Fase 3): si `world_cup_slots > 0` y hay más selecciones que cupos,
+    // armar "Eliminatorias ..." y jugar el Mundial con los clasificados. En la
+    // Fase 1 juegan todas para no crear torneos vacíos: con 8 selecciones,
+    // juegan las 8.
     let world_cup = world.upsert_competition(WORLD_CUP_NAME, |competition| {
         configure_tournament(
             competition,
@@ -554,6 +671,10 @@ pub fn build_international(world: &mut World) -> InternationalReport {
             95,
         );
     });
+    world
+        .international
+        .calendar
+        .insert(world_cup, InternationalSlot::WorldCup);
     report.world_cup = Some(world_cup);
 
     // --- Torneos continentales: solo con suficientes selecciones ---
@@ -578,6 +699,10 @@ pub fn build_international(world: &mut World) -> InternationalReport {
         let id = world.upsert_competition(cup_name, |competition| {
             configure_tournament(competition, short_name, region, teams.clone(), false, 85);
         });
+        world
+            .international
+            .calendar
+            .insert(id, InternationalSlot::Continental);
         report.continental.insert(confederation, id);
     }
 
@@ -602,6 +727,10 @@ pub fn build_international(world: &mut World) -> InternationalReport {
         competition.level = 0;
         competition.reputation = 60;
     });
+    world
+        .international
+        .calendar
+        .insert(friendlies, InternationalSlot::Friendlies);
     report.friendlies = Some(friendlies);
 
     report
@@ -731,6 +860,12 @@ crate::impl_json_struct!(InternationalEdition { season, teams, champion });
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct InternationalState {
     pub config: InternationalConfig,
+    /// Calendario del ciclo: qué competición ocupa cada casillero.
+    ///
+    /// Lo rearma [`build_international`] de forma idempotente. Si está vacío
+    /// (guardado viejo) [`World::international_slot`] infiere el casillero por
+    /// nombre.
+    pub calendar: BTreeMap<CompetitionId, InternationalSlot>,
     pub squads: BTreeMap<TeamId, NationalSquad>,
     pub editions: BTreeMap<CompetitionId, InternationalEdition>,
 }
@@ -739,6 +874,24 @@ impl InternationalState {
     /// Convocatoria de una selección, si existe.
     pub fn squad(&self, selection: TeamId) -> Option<&NationalSquad> {
         self.squads.get(&selection)
+    }
+
+    /// Casillero del ciclo de una competición, si el calendario lo conoce.
+    pub fn slot(&self, competition: CompetitionId) -> Option<InternationalSlot> {
+        self.calendar.get(&competition).copied()
+    }
+
+    /// ¿La competición se juega en `season`?
+    ///
+    /// `true` para competiciones que no son internacionales o que no figuran en
+    /// el calendario: sólo el Mundial, los continentales y las eliminatorias
+    /// descansan fuera de su año. La versión con fallback por nombre es
+    /// [`World::international_active`].
+    pub fn active(&self, competition: CompetitionId, season: i32) -> bool {
+        match self.calendar.get(&competition) {
+            Some(slot) => slot.active(season, self.config.cycle_seasons),
+            None => true,
+        }
     }
 
     /// Convocatoria editable de una selección, si existe.
@@ -803,6 +956,15 @@ impl InternationalState {
                 problems.push(format!(
                     "selecciones duplicadas para {}: {previous} y {id}",
                     country.name
+                ));
+            }
+        }
+
+        // El calendario del ciclo sólo puede apuntar a competiciones existentes.
+        for competition in self.calendar.keys() {
+            if !world.competitions.contains_key(competition) {
+                problems.push(format!(
+                    "calendario internacional: competición {competition} inexistente"
                 ));
             }
         }
@@ -938,8 +1100,20 @@ impl Jsonable for InternationalState {
                 })
                 .collect(),
         );
+        let calendar = Json::Arr(
+            self.calendar
+                .iter()
+                .map(|(competition, slot)| {
+                    Json::Obj(vec![
+                        ("competition".to_string(), competition.to_json()),
+                        ("slot".to_string(), slot.to_json()),
+                    ])
+                })
+                .collect(),
+        );
         Json::Obj(vec![
             ("config".into(), self.config.to_json()),
+            ("calendar".into(), calendar),
             ("squads".into(), squads),
             ("editions".into(), editions),
         ])
@@ -950,6 +1124,16 @@ impl Jsonable for InternationalState {
             Some(value) => InternationalConfig::from_json(value)?,
             None => InternationalConfig::default(),
         };
+        let mut calendar = BTreeMap::new();
+        if let Some(value) = j.get("calendar") {
+            for item in as_array(value)? {
+                let competition = CompetitionId::from_json(field(item, "competition")?)?;
+                let slot = InternationalSlot::from_json(field(item, "slot")?)?;
+                if calendar.insert(competition, slot).is_some() {
+                    return Err(format!("calendario duplicado para {competition}"));
+                }
+            }
+        }
         let mut squads = BTreeMap::new();
         if let Some(value) = j.get("squads") {
             for item in as_array(value)? {
@@ -972,6 +1156,7 @@ impl Jsonable for InternationalState {
         }
         Ok(Self {
             config,
+            calendar,
             squads,
             editions,
         })
@@ -999,11 +1184,7 @@ pub fn player_eligible(world: &World, selection: TeamId, player: PlayerId) -> bo
 /// Se reconoce por nombre (Mundial, continentales y amistosos). Limitación
 /// conocida: una competición internacional renombrada deja de detectarse.
 pub fn is_international_competition(competition: &Competition) -> bool {
-    competition.name == WORLD_CUP_NAME
-        || competition.name == FRIENDLY_NAME
-        || Confederation::ALL
-            .iter()
-            .any(|confederation| confederation.continental_cup_name() == competition.name)
+    InternationalSlot::of_competition(competition).is_some()
 }
 
 impl World {
@@ -1015,6 +1196,26 @@ impl World {
     /// integración en esos flujos llega en la Fase 1).
     pub fn ensure_international(&mut self) -> InternationalReport {
         build_international(self)
+    }
+
+    /// Casillero del ciclo de una competición internacional.
+    ///
+    /// Usa el calendario guardado y, si no está (guardado viejo o competición
+    /// agregada a mano), lo infiere por nombre.
+    pub fn international_slot(&self, competition: CompetitionId) -> Option<InternationalSlot> {
+        if let Some(slot) = self.international.slot(competition) {
+            return Some(slot);
+        }
+        self.competition(competition)
+            .and_then(InternationalSlot::of_competition)
+    }
+
+    /// ¿La competición se juega en `season`? `true` para las de clubes.
+    pub fn international_active(&self, competition: CompetitionId, season: i32) -> bool {
+        match self.international_slot(competition) {
+            Some(slot) => slot.active(season, self.international.config.cycle_seasons),
+            None => true,
+        }
     }
 
     /// Convocatoria de una selección, si existe.
@@ -1745,5 +1946,122 @@ mod tests {
         assert!(has("capitán"), "{problems:?}");
         assert!(has("competición inexistente"), "{problems:?}");
         assert!(has("campeón"), "{problems:?}");
+    }
+
+    // ---------------------------------------------------------------------
+    // Ciclo internacional de 4 años (Fase 1)
+    // ---------------------------------------------------------------------
+
+    #[test]
+    fn four_year_cycle_activates_one_slot_per_season() {
+        let cycle = InternationalConfig::default().cycle_seasons;
+        assert_eq!(cycle, 4, "el ciclo por defecto es de 4 temporadas");
+        for season in 2020_i32..2032 {
+            let offset = season.rem_euclid(4);
+            let world_cup = InternationalSlot::WorldCup.active(season, cycle);
+            let continental = InternationalSlot::Continental.active(season, cycle);
+            let qualifiers = InternationalSlot::Qualifiers.active(season, cycle);
+            assert_eq!(world_cup, offset == 2, "Mundial en {season}");
+            assert_eq!(continental, offset == 0, "continental en {season}");
+            assert_eq!(qualifiers, matches!(offset, 1 | 3), "eliminatorias en {season}");
+            assert_eq!(
+                [world_cup, continental, qualifiers]
+                    .iter()
+                    .filter(|active| **active)
+                    .count(),
+                1,
+                "en {season} juega exactamente un tipo de torneo"
+            );
+        }
+        // Los años negativos también caen en el ciclo (-2 % 4 == 2).
+        assert!(InternationalSlot::WorldCup.active(-2, 4));
+        assert!(InternationalSlot::Continental.active(-4, 4));
+        assert!(InternationalSlot::Qualifiers.active(-1, 4));
+        // Los amistosos no dependen del ciclo.
+        assert!(InternationalSlot::Friendlies.active(2026, 4));
+    }
+
+    #[test]
+    fn cycle_seasons_is_configurable() {
+        // Ciclo de 2: continental en el desfase 0 y Mundial en el 1.
+        assert!(InternationalSlot::Continental.active(2026, 2));
+        assert!(InternationalSlot::WorldCup.active(2027, 2));
+        assert!(!InternationalSlot::WorldCup.active(2026, 2));
+        // Con ciclo de 2 no quedan años libres para eliminatorias.
+        assert!(!InternationalSlot::Qualifiers.active(2026, 2));
+        assert!(!InternationalSlot::Qualifiers.active(2027, 2));
+        // Ciclo de 1: todo se juega siempre.
+        assert!(InternationalSlot::Qualifiers.active(2026, 1));
+        assert!(InternationalSlot::WorldCup.active(2026, 1));
+        assert!(InternationalSlot::Continental.active(2026, 1));
+    }
+
+    #[test]
+    fn calendar_active_uses_ids_and_falls_back_to_names() {
+        let mut world = test_world(&[
+            "ARGENTINA", "BRAZIL", "URUGUAY", "CHILE", "SPAIN", "FRANCE", "ITALY", "GERMANY",
+        ]);
+        world.ensure_international();
+        let world_cup = world.competition_by_name(WORLD_CUP_NAME).unwrap();
+        let copa = world.competition_by_name("Copa América").unwrap();
+        let euro = world.competition_by_name("Eurocopa").unwrap();
+
+        // La firma pedida: InternationalState::active(comp_id, season).
+        assert!(world.international.active(world_cup, 2026));
+        assert!(!world.international.active(world_cup, 2027));
+        assert!(world.international.active(copa, 2028));
+        // Continentales del mismo año comparten casillero.
+        assert_eq!(
+            world.international.slot(copa),
+            world.international.slot(euro)
+        );
+        assert_eq!(
+            world.international.slot(world_cup),
+            Some(InternationalSlot::WorldCup)
+        );
+
+        // Un guardado viejo sin calendario igual respeta el ciclo por nombre.
+        let mut old = world.clone();
+        old.international.calendar.clear();
+        assert!(
+            old.international.active(world_cup, 2027),
+            "sin calendario la competición no descansa"
+        );
+        assert!(!old.international_active(world_cup, 2027));
+        assert!(old.international_active(copa, 2028));
+
+        // Las eliminatorias se reconocen por el prefijo del nombre.
+        let mut qualifiers = Competition::empty(CompetitionId(999));
+        qualifiers.name = format!("{QUALIFIERS_PREFIX} Mundial");
+        assert_eq!(
+            InternationalSlot::of_competition(&qualifiers),
+            Some(InternationalSlot::Qualifiers)
+        );
+        assert!(InternationalSlot::Qualifiers.active(2027, 4));
+        assert!(!InternationalSlot::Qualifiers.active(2026, 4));
+    }
+
+    #[test]
+    fn eight_selections_fill_the_world_cup_without_qualifiers() {
+        let mut world = test_world(&[
+            "ARGENTINA", "BRAZIL", "URUGUAY", "CHILE", "SPAIN", "FRANCE", "ITALY", "GERMANY",
+        ]);
+        let report = world.ensure_international();
+        let world_cup = world.competition(report.world_cup.unwrap()).unwrap();
+        assert_eq!(world_cup.teams.len(), 8, "con 8 selecciones juegan todas");
+        assert_eq!(world_cup.format.group_count, 2);
+        assert_eq!(world_cup.format.qualify_per_group, 2);
+        assert!(
+            world
+                .competitions
+                .values()
+                .all(|competition| !competition.name.starts_with(QUALIFIERS_PREFIX)),
+            "no se crean eliminatorias vacías en la Fase 1"
+        );
+        // El calendario del ciclo queda armado e idempotente.
+        let calendar = world.international.calendar.clone();
+        assert_eq!(calendar.get(&world_cup.id), Some(&InternationalSlot::WorldCup));
+        world.ensure_international();
+        assert_eq!(world.international.calendar, calendar);
     }
 }

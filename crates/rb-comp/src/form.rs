@@ -648,6 +648,8 @@ mod tests {
             id: CompetitionId(1),
             name: "Liga de prueba".into(),
             kind: CompetitionKind::League,
+            international: None,
+            active: true,
             level: 1,
             legs: 1,
             away_goals: false,
