@@ -466,14 +466,8 @@ pub fn draw_aerial_haze(fb: &mut Framebuffer, camera: &Camera, strength: f32) {
     for d in 0..band {
         let t = d as f32 / band.max(1) as f32;
         let alpha = (1.0 - t) * (1.0 - t) * strength;
-        fb.blend_rect(
-            0,
-            base + d,
-            fb.width() as i32,
-            1,
-            Color::rgb(76, 98, 124),
-            alpha,
-        );
+        // Dithering: la bruma es un degradado muy tenue sobre el césped.
+        fb.blend_row_dithered(base + d, Color::rgb(76, 98, 124), alpha);
     }
 }
 
@@ -525,6 +519,20 @@ pub fn draw_projected_shadow(
     // Un objeto alto proyecta una sombra más larga y más tenue: la penumbra
     // gana ancho con la altura y el núcleo pierde fuerza.
     let softness = (height / (height + 1.0)).clamp(0.0, 1.0);
+    // Descarte fuera de pantalla antes de tocar píxeles: el rectángulo que
+    // cubre todas las capas se calcula primero.
+    let contact_rx = base_rx.round().max(1.0) as i32;
+    let ground_x = ground.x.round() as i32;
+    let ground_y = ground.y.round() as i32;
+    let max_rx = (base_rx * 1.77).round() as i32 + 2;
+    let (tip_px, tip_py) = (tip_x.round() as i32, tip_y.round() as i32);
+    let min_x = ground_x.min(tip_px) - max_rx;
+    let max_x = ground_x.max(tip_px) + max_rx;
+    let min_y = ground_y.min(tip_py) - max_rx;
+    let max_y = ground_y.max(tip_py) + max_rx;
+    if max_x < 0 || max_y < 0 || min_x >= fb.width() as i32 || min_y >= fb.height() as i32 {
+        return;
+    }
     let layers = 6;
     for layer in 0..layers {
         let t = layer as f32 / (layers - 1).max(1) as f32;
@@ -545,11 +553,10 @@ pub fn draw_projected_shadow(
     }
     // Núcleo de contacto: pegado a los pies, más oscuro cuanto más apoyado
     // está el objeto.
-    let contact_rx = base_rx.round().max(1.0) as i32;
     let contact_ry = ((base_rx * 0.42).round() as i32).max(1);
     fb.blend_ellipse(
-        ground.x.round() as i32,
-        ground.y.round() as i32,
+        ground_x,
+        ground_y,
         contact_rx,
         contact_ry,
         SHADOW_GROUND,
@@ -610,6 +617,17 @@ pub fn draw_ground_contact_shadow(
     let ry = (rx * 0.42).max(1.0);
     // Penumbra: ancha y tenue; el ancho crece con la altura (más difusa).
     let spread = 1.0 + (1.0 - opacity) * 0.8;
+    // Descarte fuera de pantalla: si la penumbra no toca el framebuffer no se
+    // rasteriza nada.
+    let extent_x = (rx * 1.8 * spread).round() as i32 + 1;
+    let extent_y = (ry * 1.8 * spread).round() as i32 + 1;
+    if cx + extent_x < 0
+        || cy + extent_y < 0
+        || cx - extent_x >= fb.width() as i32
+        || cy - extent_y >= fb.height() as i32
+    {
+        return;
+    }
     fb.blend_ellipse(
         cx,
         cy,

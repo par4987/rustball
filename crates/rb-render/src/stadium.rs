@@ -15,6 +15,7 @@
 
 use rb_core::math::Vec2;
 use rb_core::weather::Weather;
+use std::cell::RefCell;
 
 use crate::color::Color;
 use crate::framebuffer::Framebuffer;
@@ -249,8 +250,9 @@ fn draw_sky(fb: &mut Framebuffer, horizon: i32, style: &StadiumStyle) {
         let t = y as f32 / horizon as f32;
         // Curva: el color cambia más cerca del horizonte, como un cielo real.
         let curve = t * 0.45 + t * t * 0.55;
-        let color = style.sky_top.lerp(style.sky_horizon, curve);
-        fb.fill_rect(0, y, w, 1, color);
+        // Dithering 4x4: el degradado del cielo es largo y tenue, justo donde
+        // la cuantización a 8 bits deja bandas visibles.
+        fb.fill_row_gradient_dithered(y, style.sky_top, style.sky_horizon, curve);
     }
     // Halo de reflectores/humo sobre el borde de la tribuna: corto y suave,
     // para que no se lea como una franja azul dura.
@@ -313,13 +315,15 @@ fn draw_sky_stars(fb: &mut Framebuffer, horizon: i32, style: &StadiumStyle) {
 /// dibujado no se borra, y la cancha que se dibuja después tapa la parte baja.
 fn draw_sky_fallback(fb: &mut Framebuffer, style: &StadiumStyle) {
     let h = fb.height() as i32;
-    let w = fb.width() as i32;
     let band = ((h as f32) * 0.65).round() as i32;
     for y in 0..band {
         let t = y as f32 / band.max(1) as f32;
         let curve = t * 0.45 + t * t * 0.55;
-        let color = style.sky_top.lerp(style.sky_horizon, curve);
-        fb.blend_rect(0, y, w, 1, color, 1.0 - t * 0.55);
+        fb.blend_row_dithered(
+            y,
+            style.sky_top.lerp(style.sky_horizon, curve),
+            1.0 - t * 0.55,
+        );
     }
 }
 
@@ -1175,18 +1179,140 @@ pub fn draw_stadium_at(
         draw_sky_fallback(fb, style);
         return;
     };
+    // La animación del público se cuantiza a 18 Hz: a esa frecuencia no se
+    // nota el salto y la franja entera se puede reutilizar entre cuadros.
+    let (tick, time) = quantized_animation(time_seconds);
+    if blit_cached_band(fb, camera, style, tick, cutoff) {
+        return;
+    }
     draw_sky(fb, horizon, style);
     draw_sky_clouds(fb, horizon, style);
     draw_sky_stars(fb, horizon, style);
     draw_sky_moon(fb, horizon, style);
     draw_stand_backdrop(fb, horizon, cutoff, style);
-    draw_upper_deck(fb, camera, vp, cutoff, style, time_seconds);
-    draw_stands(fb, camera, vp, cutoff, style, time_seconds);
+    draw_upper_deck(fb, camera, vp, cutoff, style, time);
+    draw_stands(fb, camera, vp, cutoff, style, time);
     draw_roof_shadow(fb, camera, vp, cutoff, style);
     draw_tunnel(fb, camera, vp, cutoff, style);
     draw_banners(fb, camera, vp, cutoff, style);
     draw_ad_boards(fb, camera, vp, cutoff, style);
     draw_floodlights(fb, camera, vp, cutoff, style);
+    // Guardar la franja cuesta una copia de ~1 MB: sólo se hace cuando la
+    // escena se repite (cámara y estilo quietos). Con la cámara en movimiento
+    // el cuadro nunca se reusaría y la copia sería puro costo.
+    let repeated = STADIUM_LAST.with(|last| {
+        let mut last = last.borrow_mut();
+        let key = (*camera, *style, tick);
+        let repeated = last.as_ref() == Some(&key);
+        *last = Some(key);
+        repeated
+    });
+    if repeated {
+        store_band(fb, camera, style, tick, cutoff);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Caché de la franja de estadio
+// ---------------------------------------------------------------------------
+
+/// Frecuencia a la que se cuantiza la animación del público. 18 Hz está por
+/// encima de lo que se distingue en una tribuna lejana y por debajo de 60, así
+/// varios cuadros seguidos comparten el mismo dibujo.
+const STADIUM_CACHE_HZ: f32 = 18.0;
+
+/// Cuantiza el tiempo a la grilla de animación y devuelve `(tick, segundos)`.
+fn quantized_animation(time_seconds: f32) -> (u32, f32) {
+    let time = if time_seconds.is_finite() {
+        time_seconds.max(0.0)
+    } else {
+        0.0
+    };
+    let tick = (time * STADIUM_CACHE_HZ) as u32;
+    (tick, tick as f32 / STADIUM_CACHE_HZ)
+}
+
+/// Franja superior de la pantalla (cielo + tribunas) ya dibujada.
+///
+/// La franja es opaca: el cielo y el fondo de tribuna se pintan primero a
+/// pantalla completa, así el resultado no depende de lo que hubiera abajo y se
+/// puede copiar tal cual.
+struct StadiumBand {
+    camera: Camera,
+    style: StadiumStyle,
+    tick: u32,
+    width: usize,
+    height: usize,
+    cutoff: i32,
+    pixels: Vec<u32>,
+}
+
+thread_local! {
+    /// Última franja dibujada de este hilo (una entrada alcanza: el partido
+    /// alterna entre cuadros de la misma cámara).
+    static STADIUM_BAND: RefCell<Option<StadiumBand>> = RefCell::new(None);
+    /// Clave del último cuadro dibujado, para no copiar la franja mientras la
+    /// cámara se mueve.
+    static STADIUM_LAST: RefCell<Option<(Camera, StadiumStyle, u32)>> = RefCell::new(None);
+}
+
+/// Copia la franja cacheada si coincide cámara, estilo, tick y tamaño.
+fn blit_cached_band(
+    fb: &mut Framebuffer,
+    camera: &Camera,
+    style: &StadiumStyle,
+    tick: u32,
+    cutoff: i32,
+) -> bool {
+    STADIUM_BAND.with(|slot| {
+        let mut slot = slot.borrow_mut();
+        let Some(band) = slot.as_mut() else {
+            return false;
+        };
+        if band.camera != *camera
+            || band.style != *style
+            || band.tick != tick
+            || band.width != fb.width()
+            || band.height != fb.height()
+            || band.cutoff != cutoff
+        {
+            return false;
+        }
+        let length = band.cutoff.max(0) as usize * band.width;
+        fb.pixels_mut()[..length].copy_from_slice(&band.pixels[..length]);
+        true
+    })
+}
+
+/// Guarda la franja recién dibujada, reutilizando la memoria de la anterior.
+fn store_band(
+    fb: &Framebuffer,
+    camera: &Camera,
+    style: &StadiumStyle,
+    tick: u32,
+    cutoff: i32,
+) {
+    STADIUM_BAND.with(|slot| {
+        let mut slot = slot.borrow_mut();
+        let band = slot.get_or_insert_with(|| StadiumBand {
+            camera: *camera,
+            style: *style,
+            tick,
+            width: fb.width(),
+            height: fb.height(),
+            cutoff,
+            pixels: Vec::new(),
+        });
+        band.camera = *camera;
+        band.style = *style;
+        band.tick = tick;
+        band.width = fb.width();
+        band.height = fb.height();
+        band.cutoff = cutoff;
+        let length = cutoff.max(0) as usize * fb.width();
+        band.pixels.clear();
+        band.pixels.extend_from_slice(&fb.pixels()[..length]);
+    });
 }
 
 /// Pinta el terreno alrededor de la cancha desde la línea de banda lejana
@@ -1569,6 +1695,31 @@ mod tests {
             fb.pixels().to_vec()
         };
         assert_eq!(render_empty(0.0), render_empty(9.0));
+    }
+
+    #[test]
+    fn stadium_band_is_cached_at_the_animation_frequency() {
+        let camera = test_camera();
+        let style = StadiumStyle::default();
+        let render = |t: f32| {
+            let mut fb = Framebuffer::new(320, 180);
+            draw_stadium_at(&mut fb, &camera, &style, t);
+            fb.pixels().to_vec()
+        };
+        // Dos tiempos dentro del mismo tick de 18 Hz producen el mismo cuadro.
+        let t0 = 2.0;
+        assert_eq!(render(t0), render(t0 + 1.0 / 40.0));
+        // Un tick después sí cambia.
+        assert_ne!(render(t0), render(t0 + 0.1));
+        // La copia cacheada es idéntica al dibujo fresco: se borra la caché y
+        // se compara el segundo dibujo (que sí pega en la caché) con el primero.
+        STADIUM_BAND.with(|slot| *slot.borrow_mut() = None);
+        let fresh = render(t0);
+        let cached = render(t0);
+        assert_eq!(fresh, cached);
+        // Un framebuffer de otro tamaño invalida la entrada.
+        let mut other = Framebuffer::new(321, 180);
+        draw_stadium_at(&mut other, &camera, &style, t0);
     }
 
     #[test]

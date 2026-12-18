@@ -2,6 +2,23 @@
 
 use crate::color::Color;
 
+/// Matriz de Bayer 4x4 (valores 0..15) para dithering ordenado: reparte el
+/// error de cuantización de un degradado en un patrón estable y periódico.
+const BAYER_4X4: [u8; 16] = [
+    0, 8, 2, 10, //
+    12, 4, 14, 6, //
+    3, 11, 1, 9, //
+    15, 7, 13, 5,
+];
+
+/// Umbral de Bayer 4x4 en `(0, 1)` para la celda `(x, y)`.
+///
+/// Reparte el error de cuantización de un degradado en un patrón estable: el
+/// promedio de la zona es el color exacto pero sin bandas visibles.
+pub fn bayer4_threshold(x: i32, y: i32) -> f32 {
+    (BAYER_4X4[(y & 3) as usize * 4 + (x & 3) as usize] as f32 + 0.5) / 16.0
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Framebuffer {
     width: usize,
@@ -82,6 +99,67 @@ impl Framebuffer {
                 self.pixels[row + xx] = color.0;
             }
         }
+    }
+
+    /// Pinta una fila entera con el degradado entre `from` y `to` (`t` 0..1)
+    /// usando dithering ordenado 4x4.
+    ///
+    /// El color ideal de la fila se reparte entre los dos niveles de 8 bits
+    /// vecinos según la matriz de Bayer: el promedio es el color exacto pero
+    /// no aparecen bandas horizontales en cielos y degradados largos.
+    pub fn fill_row_gradient_dithered(&mut self, y: i32, from: Color, to: Color, t: f32) {
+        if y < 0 || y as usize >= self.height {
+            return;
+        }
+        let t = if t.is_finite() { t.clamp(0.0, 1.0) } else { 0.0 };
+        let mix = |a: u8, b: u8| a as f32 + (b as f32 - a as f32) * t;
+        let target = [mix(from.r(), to.r()), mix(from.g(), to.g()), mix(from.b(), to.b())];
+        // Patrón de la fila: un color por celda de la matriz 4x4.
+        let mut pattern = [0u32; 16];
+        for (index, slot) in pattern.iter_mut().enumerate() {
+            let threshold = (BAYER_4X4[index] as f32 + 0.5) / 16.0;
+            let channel = |value: f32| -> u32 {
+                let low = value.floor();
+                if threshold < value - low {
+                    (low + 1.0).min(255.0) as u32
+                } else {
+                    low as u32
+                }
+            };
+            *slot = (channel(target[0]) << 16)
+                | (channel(target[1]) << 8)
+                | channel(target[2]);
+        }
+        let row_start = y as usize * self.width;
+        let pattern_row = (y as usize & 3) * 4;
+        for (x, pixel) in self.pixels[row_start..row_start + self.width]
+            .iter_mut()
+            .enumerate()
+        {
+            *pixel = pattern[pattern_row + (x & 3)];
+        }
+    }
+
+    /// Igual que [`Framebuffer::blend_rect`] para una sola fila, pero con el
+    /// alpha repartido entre el nivel inferior y el superior según la fila de
+    /// Bayer 4x4.
+    ///
+    /// En un degradado vertical el color ideal es constante a lo largo de la
+    /// fila: la banda aparece entre filas. Alternar el alpha por fila (4 fases)
+    /// conserva el promedio y mata el escalón sin costar nada por píxel: es un
+    /// `blend_rect` común con el alpha ya elegido.
+    pub fn blend_row_dithered(&mut self, y: i32, color: Color, alpha: f32) {
+        if y < 0 || y as usize >= self.height || alpha.is_nan() || alpha <= 0.0 {
+            return;
+        }
+        let alpha = alpha.clamp(0.0, 1.0);
+        // Alpha en punto fijo 0..=256, con la parte fraccionaria para repartir.
+        let scaled = alpha * 256.0;
+        let low = scaled.floor();
+        let frac = scaled - low;
+        let threshold = bayer4_threshold(0, y);
+        let a = if threshold < frac { low + 1.0 } else { low };
+        self.blend_rect(0, y, self.width as i32, 1, color, a / 256.0);
     }
 
     pub fn draw_rect(&mut self, x: i32, y: i32, w: i32, h: i32, color: Color) {
@@ -674,6 +752,65 @@ mod tests {
         let before = fb.pixels().to_vec();
         fb.blend_rect(0, 0, 8, 8, Color::RED, 0.0);
         fb.blend_rect(0, 0, 8, 8, Color::RED, f32::NAN);
+        assert_eq!(fb.pixels(), before.as_slice());
+    }
+
+    #[test]
+    fn dithered_gradient_keeps_the_average_and_breaks_bands() {
+        let mut fb = Framebuffer::new(64, 8);
+        // Medio gris: la mitad de las celdas quedan en 127 y la otra en 128.
+        fb.fill_row_gradient_dithered(3, Color::BLACK, Color::WHITE, 0.5);
+        let row: Vec<u32> = (0..64)
+            .map(|x| fb.get_pixel(x, 3).unwrap().0)
+            .collect();
+        let values: std::collections::BTreeSet<u32> = row.iter().copied().collect();
+        assert_eq!(values.len(), 2, "el dithering debe alternar dos niveles");
+        let average = row
+            .iter()
+            .map(|v| Color(*v).r() as f64)
+            .sum::<f64>()
+            / row.len() as f64;
+        assert!((average - 127.5).abs() < 0.6, "promedio {average}");
+        // La fila de al lado usa otra fase del patrón (matriz 4x4).
+        assert_ne!(fb.get_pixel(0, 3), fb.get_pixel(0, 4));
+        // Un valor extremo es plano y no pinta fuera del buffer.
+        fb.fill_row_gradient_dithered(5, Color::RED, Color::BLUE, 0.0);
+        assert_eq!(fb.get_pixel(7, 5), Some(Color::RED));
+        fb.fill_row_gradient_dithered(-1, Color::RED, Color::BLUE, 0.5);
+        fb.fill_row_gradient_dithered(99, Color::RED, Color::BLUE, 0.5);
+    }
+
+    #[test]
+    fn dithered_blend_matches_the_requested_alpha_on_average() {
+        let mut fb = Framebuffer::new(64, 4);
+        fb.clear(Color::BLACK);
+        let color = Color::rgb(200, 200, 200);
+        // Alpha con fracción: entre las 4 fases de Bayer se reparte entre 128
+        // y 129 en punto fijo.
+        for y in 0..4 {
+            fb.blend_row_dithered(y, color, 0.503);
+        }
+        let average: f64 = (0..4)
+            .flat_map(|y| (0..64).map(move |x| (x, y)))
+            .map(|(x, y)| fb.get_pixel(x, y).unwrap().r() as f64)
+            .sum::<f64>()
+            / 256.0;
+        assert!((average - 0.503 * 200.0).abs() < 1.5, "promedio {average}");
+        // Las cuatro fases no son todas iguales: hay dithering de verdad.
+        let rows: std::collections::BTreeSet<u32> =
+            (0..4).map(|y| fb.get_pixel(0, y).unwrap().0).collect();
+        assert_eq!(rows.len(), 2, "debe alternar dos niveles");
+        // Determinista y seguro con valores raros.
+        let mut again = Framebuffer::new(64, 4);
+        again.clear(Color::BLACK);
+        for y in 0..4 {
+            again.blend_row_dithered(y, color, 0.503);
+        }
+        assert_eq!(fb.pixels(), again.pixels());
+        let before = fb.pixels().to_vec();
+        fb.blend_row_dithered(1, Color::RED, 0.0);
+        fb.blend_row_dithered(1, Color::RED, f32::NAN);
+        fb.blend_row_dithered(-3, Color::RED, 0.5);
         assert_eq!(fb.pixels(), before.as_slice());
     }
 

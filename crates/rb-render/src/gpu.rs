@@ -165,6 +165,18 @@ impl GpuContext {
     /// Sube un framebuffer RGBA y lo presenta como quad a pantalla completa.
     /// Devuelve los píxeles leídos de vuelta (para testear el camino).
     pub fn present_framebuffer(&self, source: &[u8], width: u32, height: u32) -> Vec<u8> {
+        self.present_framebuffer_with_post(source, width, height, GpuPostParams::NEUTRAL)
+    }
+
+    /// Igual que [`GpuContext::present_framebuffer`] pero aplicando el
+    /// post-proceso en el shader del quad (el mismo que usa el presentador).
+    pub fn present_framebuffer_with_post(
+        &self,
+        source: &[u8],
+        width: u32,
+        height: u32,
+        post: GpuPostParams,
+    ) -> Vec<u8> {
         let source_texture = self.device.create_texture(&wgpu::TextureDescriptor {
             label: Some("source"),
             size: wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
@@ -234,11 +246,18 @@ impl GpuContext {
         });
         let shader = self.device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("quad-shader"),
-            source: wgpu::ShaderSource::Wgsl(QUAD_SHADER.into()),
+            source: wgpu::ShaderSource::Wgsl(quad_shader().into()),
         });
+        let post_layout = post_bind_group_layout(&self.device);
+        let (post_buffer, post_bind_group) = create_post_uniforms(&self.device, &post_layout);
+        write_post_uniforms(
+            &self.queue,
+            &post_buffer,
+            &PostUniforms::new(&post, (width, height)),
+        );
         let pipeline_layout = self.device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("quad-pipeline-layout"),
-            bind_group_layouts: &[Some(&bind_group_layout)],
+            bind_group_layouts: &[Some(&bind_group_layout), Some(&post_layout)],
             immediate_size: 0,
         });
         let pipeline = self.device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
@@ -300,6 +319,7 @@ impl GpuContext {
             });
             pass.set_pipeline(&pipeline);
             pass.set_bind_group(0, &bind_group, &[]);
+            pass.set_bind_group(1, &post_bind_group, &[]);
             pass.draw(0..6, 0..1);
         }
         let bytes_per_row = width * 4;
@@ -397,10 +417,307 @@ mod tests {
             assert!((*a as i32 - *b as i32).abs() <= 2, "color {a} vs {b}");
         }
     }
+
+    #[test]
+    fn shader_post_grades_the_presented_frame_on_the_gpu() {
+        let Some(gpu) = GpuContext::new_headless() else {
+            return;
+        };
+        let source = vec![128u8, 128, 128, 255].repeat(4);
+        let neutral = gpu.present_framebuffer(&source, 2, 2);
+        for (a, b) in source.iter().zip(neutral.iter()) {
+            assert!((*a as i32 - *b as i32).abs() <= 2, "neutro {a} vs {b}");
+        }
+        // Con tinte cálido el shader sube el rojo y baja el azul.
+        let warm = gpu.present_framebuffer_with_post(
+            &source,
+            2,
+            2,
+            GpuPostParams::for_scene(
+                crate::post::PostStyle::graded(),
+                (crate::color::Color::BLACK, 0.0),
+                0.0,
+                0.0,
+            ),
+        );
+        let (r, g, b) = (warm[0] as i32, warm[1] as i32, warm[2] as i32);
+        assert!(r > b, "el grade cálido debe subir el rojo: r {r} g {g} b {b}");
+    }
 }
 
-/// Shader WGSL del quad de presentación.
-const QUAD_SHADER: &str = r#"
+// ---------------------------------------------------------------------------
+// Post-proceso en shader
+// ---------------------------------------------------------------------------
+
+/// Ajustes de post-proceso que el presentador GPU aplica en el shader.
+///
+/// Es la versión de una sola pasada de [`crate::post::apply_post`] más el tinte
+/// del clima, el velo/fade y la atenuación de las mallas 3D. El camino de
+/// software sigue usando `apply_post`/`apply_edge_aa_in` en CPU; el de GPU deja
+/// de hacerlo y pasa estos parámetros a los shaders, así el fondo 2D y las
+/// mallas 3D reciben el mismo tratamiento y en el orden correcto.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GpuPostParams {
+    /// Grade (contraste, saturación, levante, temperatura) y viñeta.
+    pub style: crate::post::PostStyle,
+    /// Color del tinte de clima (ver [`crate::weather::WeatherMood::tint`]).
+    pub weather_tint: crate::color::Color,
+    /// Fuerza del tinte de clima (0 = sin tinte).
+    pub weather_strength: f32,
+    /// Velo a negro (0 = nada, 1 = negro): fundidos y transiciones.
+    pub fade: f32,
+    /// Atenuación extra de las mallas 3D (pausa): 0 = intactas, 1 = negras.
+    pub mesh_attenuation: f32,
+}
+
+impl GpuPostParams {
+    /// Sin post: el shader deja la imagen como está (comportamiento previo).
+    pub const NEUTRAL: GpuPostParams = GpuPostParams {
+        style: crate::post::PostStyle::OFF,
+        weather_tint: crate::color::Color::BLACK,
+        weather_strength: 0.0,
+        fade: 0.0,
+        mesh_attenuation: 0.0,
+    };
+
+    /// Ajustes para un cuadro de partido a partir del estilo de post y el
+    /// tinte del clima.
+    pub fn for_scene(
+        style: crate::post::PostStyle,
+        weather_tint: (crate::color::Color, f32),
+        fade: f32,
+        mesh_attenuation: f32,
+    ) -> GpuPostParams {
+        GpuPostParams {
+            style,
+            weather_tint: weather_tint.0,
+            weather_strength: weather_tint.1,
+            fade,
+            mesh_attenuation,
+        }
+    }
+
+    /// Referencia en CPU del cálculo del shader, con la misma matemática en
+    /// coma flotante. Sirve para verificar sin GPU que el shader reproduce a
+    /// [`crate::post::apply_post`] (con bloom apagado) y que la malla recibe el
+    /// mismo grade que el fondo.
+    pub fn apply_pixel(
+        &self,
+        rgb: [u8; 3],
+        uv: (f32, f32),
+        viewport: (u32, u32),
+        attenuation: f32,
+    ) -> [u8; 3] {
+        let style = self.style.sane();
+        let mut color = [
+            rgb[0] as f32 / 255.0,
+            rgb[1] as f32 / 255.0,
+            rgb[2] as f32 / 255.0,
+        ];
+        // Grade: mismo pivote, escala y ganancias por canal que apply_post.
+        let scale = style.contrast * style.saturation;
+        let gains = [
+            1.0 + style.warmth * 0.16,
+            1.0 + style.warmth * 0.03,
+            1.0 - style.warmth * 0.15,
+        ];
+        for (channel, value) in color.iter_mut().enumerate() {
+            *value = (*value - 0.40) * scale + 0.40 + style.lift;
+            *value *= gains[channel];
+        }
+        // Tinte de clima.
+        let strength = if self.weather_strength.is_finite() {
+            self.weather_strength.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let tint = [
+            self.weather_tint.r() as f32 / 255.0,
+            self.weather_tint.g() as f32 / 255.0,
+            self.weather_tint.b() as f32 / 255.0,
+        ];
+        for (channel, value) in color.iter_mut().enumerate() {
+            let tinted = *value * tint[channel] + tint[channel] * 0.08;
+            *value += (tinted - *value) * strength;
+        }
+        // Viñeta normalizada por la esquina, igual que el camino software.
+        let (width, height) = (viewport.0.max(1) as f32, viewport.1.max(1) as f32);
+        let dx = (uv.0 - 0.5) * width;
+        let dy = (uv.1 - 0.5) * height;
+        let (cx, cy) = (width * 0.5, height * 0.5);
+        let distance = (dx * dx + dy * dy) / (cx * cx + cy * cy).max(1.0);
+        let mask = (1.0 - style.vignette * distance.min(1.0)).clamp(0.0, 1.0);
+        let fade = if self.fade.is_finite() {
+            self.fade.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let attenuation = if attenuation.is_finite() {
+            attenuation.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let factor = mask * (1.0 - fade) * (1.0 - attenuation);
+        color.map(|value| (value.clamp(0.0, 1.0) * factor * 255.0 + 0.5) as u8)
+    }
+}
+
+/// Uniformes del shader de post: mismo layout que `PostUniforms` en WGSL.
+///
+/// `repr(C)` con el relleno explícito para que `weather_tint` (vec4 en WGSL)
+/// caiga en el offset 48 que exige la alineación de 16 bytes.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct PostUniforms {
+    viewport: [f32; 2],
+    contrast: f32,
+    saturation: f32,
+    lift: f32,
+    warmth: f32,
+    vignette: f32,
+    fade: f32,
+    mesh_attenuation: f32,
+    _padding: [f32; 3],
+    weather_tint: [f32; 4],
+}
+
+impl PostUniforms {
+    /// Empaqueta los parámetros para el shader de un cuadro del tamaño dado.
+    fn new(params: &GpuPostParams, viewport: (u32, u32)) -> PostUniforms {
+        let style = params.style.sane();
+        let unit = |value: f32| {
+            if value.is_finite() {
+                value.clamp(0.0, 1.0)
+            } else {
+                0.0
+            }
+        };
+        PostUniforms {
+            viewport: [viewport.0.max(1) as f32, viewport.1.max(1) as f32],
+            contrast: style.contrast,
+            saturation: style.saturation,
+            lift: style.lift,
+            warmth: style.warmth,
+            vignette: style.vignette,
+            fade: unit(params.fade),
+            mesh_attenuation: unit(params.mesh_attenuation),
+            _padding: [0.0; 3],
+            weather_tint: [
+                params.weather_tint.r() as f32 / 255.0,
+                params.weather_tint.g() as f32 / 255.0,
+                params.weather_tint.b() as f32 / 255.0,
+                unit(params.weather_strength),
+            ],
+        }
+    }
+}
+
+/// Layout del bind group 1: los uniformes de post compartidos por los shaders.
+fn post_bind_group_layout(device: &wgpu::Device) -> wgpu::BindGroupLayout {
+    device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        label: Some("post-bind-layout"),
+        entries: &[wgpu::BindGroupLayoutEntry {
+            binding: 0,
+            visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+            ty: wgpu::BindingType::Buffer {
+                ty: wgpu::BufferBindingType::Uniform,
+                has_dynamic_offset: false,
+                min_binding_size: None,
+            },
+            count: None,
+        }],
+    })
+}
+
+/// Crea el buffer de uniformes de post y su bind group.
+fn create_post_uniforms(
+    device: &wgpu::Device,
+    layout: &wgpu::BindGroupLayout,
+) -> (wgpu::Buffer, wgpu::BindGroup) {
+    let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("post-uniforms"),
+        size: std::mem::size_of::<PostUniforms>() as u64,
+        usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("post-bind-group"),
+        layout,
+        entries: &[wgpu::BindGroupEntry {
+            binding: 0,
+            resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                buffer: &buffer,
+                offset: 0,
+                size: None,
+            }),
+        }],
+    });
+    (buffer, bind_group)
+}
+
+/// Sube los uniformes de post al buffer del bind group.
+fn write_post_uniforms(queue: &wgpu::Queue, buffer: &wgpu::Buffer, data: &PostUniforms) {
+    queue.write_buffer(buffer, 0, unsafe {
+        std::slice::from_raw_parts(
+            data as *const PostUniforms as *const u8,
+            std::mem::size_of::<PostUniforms>(),
+        )
+    });
+}
+
+/// WGSL compartido del post-proceso en shader.
+///
+/// Repite la matemática de [`crate::post::apply_post`] (grade por contraste,
+/// saturación, levante y temperatura; viñeta normalizada por el viewport;
+/// tinte de clima) más el velo/fade y la atenuación de las mallas. Lo usan
+/// tanto el quad de presentación (fondo 2D) como el pipeline de mallas 3D, así
+/// ambos reciben exactamente el mismo tratamiento en un solo pase.
+const POST_WGSL: &str = r#"
+struct PostUniforms {
+    viewport: vec2<f32>,
+    contrast: f32,
+    saturation: f32,
+    lift: f32,
+    warmth: f32,
+    vignette: f32,
+    fade: f32,
+    mesh_attenuation: f32,
+    weather_tint: vec4<f32>,
+};
+
+@group(1) @binding(0) var<uniform> post: PostUniforms;
+
+fn post_grade(color: vec3<f32>) -> vec3<f32> {
+    let scale = post.contrast * post.saturation;
+    var c = (color - vec3<f32>(0.40)) * scale + vec3<f32>(0.40) + vec3<f32>(post.lift);
+    c = c * vec3<f32>(
+        1.0 + post.warmth * 0.16,
+        1.0 + post.warmth * 0.03,
+        1.0 - post.warmth * 0.15,
+    );
+    return c;
+}
+
+fn post_apply(color: vec3<f32>, uv: vec2<f32>, attenuation: f32) -> vec3<f32> {
+    var c = post_grade(color);
+    // Tinte del clima (mismo color y fuerza que WeatherMood::tint en CPU).
+    c = mix(c, c * post.weather_tint.rgb + post.weather_tint.rgb * 0.08, post.weather_tint.a);
+    // Viñeta: distancia al cuadrado normalizada por la esquina, igual que el
+    // camino software.
+    let dx = (uv.x - 0.5) * post.viewport.x;
+    let dy = (uv.y - 0.5) * post.viewport.y;
+    let cx = post.viewport.x * 0.5;
+    let cy = post.viewport.y * 0.5;
+    let distance = (dx * dx + dy * dy) / max(cx * cx + cy * cy, 1.0);
+    let mask = clamp(1.0 - post.vignette * min(distance, 1.0), 0.0, 1.0);
+    // Velo/fade global y atenuación (pausa) sólo de las mallas 3D.
+    c = c * mask * (1.0 - post.fade) * (1.0 - attenuation);
+    return clamp(c, vec3<f32>(0.0), vec3<f32>(1.0));
+}
+"#;
+
+/// Cuerpo del shader del quad de presentación.
+const QUAD_BODY: &str = r#"
 struct VertexOutput {
     @builtin(position) position: vec4<f32>,
     @location(0) uv: vec2<f32>,
@@ -435,9 +752,16 @@ fn vs_main(@builtin(vertex_index) index: u32) -> VertexOutput {
 
 @fragment
 fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
-    return textureSample(source, source_sampler, in.uv);
+    let sampled = textureSample(source, source_sampler, in.uv);
+    // El quad de fondo no es una malla: sin atenuación extra.
+    return vec4<f32>(post_apply(sampled.rgb, in.uv, 0.0), sampled.a);
 }
 "#;
+
+/// Shader WGSL del quad de presentación, con el post-proceso incluido.
+fn quad_shader() -> String {
+    format!("{POST_WGSL}\n{QUAD_BODY}")
+}
 
 impl GpuContext {
     /// Crea el contexto para una ventana Win32 existente (HWND).
@@ -585,11 +909,18 @@ impl GpuContext {
         });
         let shader = self.device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("surface-shader"),
-            source: wgpu::ShaderSource::Wgsl(QUAD_SHADER.into()),
+            source: wgpu::ShaderSource::Wgsl(quad_shader().into()),
         });
+        let post_layout = post_bind_group_layout(&self.device);
+        let (post_buffer, post_bind_group) = create_post_uniforms(&self.device, &post_layout);
+        write_post_uniforms(
+            &self.queue,
+            &post_buffer,
+            &PostUniforms::new(&GpuPostParams::NEUTRAL, (width, height)),
+        );
         let pipeline_layout = self.device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("surface-pipeline-layout"),
-            bind_group_layouts: &[Some(&bind_group_layout)],
+            bind_group_layouts: &[Some(&bind_group_layout), Some(&post_layout)],
             immediate_size: 0,
         });
         let pipeline = self.device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
@@ -659,6 +990,7 @@ impl GpuContext {
             );
             pass.set_pipeline(&pipeline);
             pass.set_bind_group(0, &bind_group, &[]);
+            pass.set_bind_group(1, &post_bind_group, &[]);
             pass.draw(0..6, 0..1);
         }
         self.queue.submit(Some(encoder.finish()));
@@ -682,17 +1014,21 @@ pub struct GpuPresenter {
     mesh_pipeline: wgpu::RenderPipeline,
     depth: Option<(wgpu::Texture, wgpu::TextureView, u32, u32)>,
     vertex_buffer: Option<(wgpu::Buffer, u64)>,
+    post_buffer: wgpu::Buffer,
+    post_bind_group: wgpu::BindGroup,
+    post: GpuPostParams,
 }
 
 impl GpuPresenter {
     /// Crea el presentador para una ventana nativa. None si no hay GPU.
     pub fn new(hwnd: isize, width: u32, height: u32) -> Option<GpuPresenter> {
         let (context, surface, config) = GpuContext::new_for_hwnd(hwnd, width, height)?;
+        let post_layout = post_bind_group_layout(&context.device);
         let shader = context
             .device
             .create_shader_module(wgpu::ShaderModuleDescriptor {
                 label: Some("presenter-shader"),
-                source: wgpu::ShaderSource::Wgsl(QUAD_SHADER.into()),
+                source: wgpu::ShaderSource::Wgsl(quad_shader().into()),
             });
         let bind_group_layout =
             context
@@ -731,7 +1067,7 @@ impl GpuPresenter {
                 .device
                 .create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
                     label: Some("presenter-pipeline-layout"),
-                    bind_group_layouts: &[Some(&bind_group_layout)],
+                    bind_group_layouts: &[Some(&bind_group_layout), Some(&post_layout)],
                     immediate_size: 0,
                 });
         let pipeline = context
@@ -766,14 +1102,14 @@ impl GpuPresenter {
                 .device
                 .create_shader_module(wgpu::ShaderModuleDescriptor {
                     label: Some("presenter-mesh-shader"),
-                    source: wgpu::ShaderSource::Wgsl(MESH_SHADER.into()),
+                    source: wgpu::ShaderSource::Wgsl(mesh_shader().into()),
                 });
         let mesh_layout =
             context
                 .device
                 .create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
                     label: Some("presenter-mesh-layout"),
-                    bind_group_layouts: &[],
+                    bind_group_layouts: &[None, Some(&post_layout)],
                     immediate_size: 0,
                 });
         let mesh_pipeline =
@@ -810,6 +1146,8 @@ impl GpuPresenter {
                     cache: None,
                     multiview_mask: None,
                 });
+        let (post_buffer, post_bind_group) =
+            create_post_uniforms(&context.device, &post_layout);
         Some(GpuPresenter {
             context,
             rgba: Vec::new(),
@@ -823,7 +1161,21 @@ impl GpuPresenter {
             mesh_pipeline,
             depth: None,
             vertex_buffer: None,
+            post_buffer,
+            post_bind_group,
+            post: GpuPostParams::NEUTRAL,
         })
+    }
+
+    /// Fija el post-proceso del siguiente cuadro (grade, viñeta, clima, velo y
+    /// atenuación de mallas). [`GpuPostParams::NEUTRAL`] deja la imagen igual.
+    pub fn set_post(&mut self, params: GpuPostParams) {
+        self.post = params;
+    }
+
+    /// Post-proceso configurado para el siguiente cuadro.
+    pub fn post(&self) -> GpuPostParams {
+        self.post
     }
 
     /// Reconfigura la surface (al cambiar el tamaño de la ventana).
@@ -903,6 +1255,11 @@ impl GpuPresenter {
     pub fn present(&mut self, fb: &crate::framebuffer::Framebuffer) -> bool {
         let width = fb.width() as u32;
         let height = fb.height() as u32;
+        write_post_uniforms(
+            &self.context.queue,
+            &self.post_buffer,
+            &PostUniforms::new(&self.post, (width, height)),
+        );
         self.rgba.resize((width * height * 4) as usize, 0);
         for (chunk, pixel) in self.rgba.chunks_exact_mut(4).zip(fb.pixels()) {
             let value = *pixel;
@@ -981,6 +1338,7 @@ impl GpuPresenter {
             );
             pass.set_pipeline(&self.pipeline);
             pass.set_bind_group(0, bind_group, &[]);
+            pass.set_bind_group(1, &self.post_bind_group, &[]);
             pass.draw(0..6, 0..1);
         }
         self.context.queue.submit(Some(encoder.finish()));
@@ -1075,6 +1433,13 @@ impl GpuPresenter {
         }
         let width = fb.width() as u32;
         let height = fb.height() as u32;
+        // El post viaja por shader: el mismo grade/viñeta/clima para el fondo
+        // 2D y para las mallas 3D, más el velo y la atenuación de la malla.
+        write_post_uniforms(
+            &self.context.queue,
+            &self.post_buffer,
+            &PostUniforms::new(&self.post, (width, height)),
+        );
         self.rgba.resize((width * height * 4) as usize, 0);
         for (chunk, pixel) in self.rgba.chunks_exact_mut(4).zip(fb.pixels()) {
             let value = *pixel;
@@ -1173,6 +1538,7 @@ impl GpuPresenter {
             );
             pass.set_pipeline(&self.pipeline);
             pass.set_bind_group(0, hud_bind_group, &[]);
+            pass.set_bind_group(1, &self.post_bind_group, &[]);
             pass.draw(0..6, 0..1);
         }
         // Pasada 2: mallas 3D con z-buffer encima de la escena 2D, recortadas
@@ -1212,6 +1578,7 @@ impl GpuPresenter {
                 1.0,
             );
             pass.set_pipeline(&self.mesh_pipeline);
+            pass.set_bind_group(1, &self.post_bind_group, &[]);
             pass.set_vertex_buffer(0, vertex_buffer.slice(..));
             for region in regions {
                 pass.set_scissor_rect(
@@ -1371,8 +1738,8 @@ impl GpuVertex {
     }
 }
 
-/// Shader WGSL del pipeline de mallas.
-const MESH_SHADER: &str = r#"
+/// Cuerpo del shader del pipeline de mallas 3D.
+const MESH_BODY: &str = r#"
 struct VertexInput {
     @location(0) position: vec4<f32>,
     @location(1) color: vec4<f32>,
@@ -1381,6 +1748,7 @@ struct VertexInput {
 struct VertexOutput {
     @builtin(position) position: vec4<f32>,
     @location(0) color: vec4<f32>,
+    @location(1) fb_uv: vec2<f32>,
 };
 
 @vertex
@@ -1388,14 +1756,27 @@ fn vs_main(in: VertexInput) -> VertexOutput {
     var out: VertexOutput;
     out.position = in.position;
     out.color = in.color;
+    // Coordenada del framebuffer lógico: las mallas ya vienen en NDC de la
+    // escena 2D, así que la viñeta y el resto del post caen en el mismo lugar
+    // que en el quad de presentación.
+    let ndc = in.position.xy / in.position.w;
+    out.fb_uv = vec2<f32>(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
     return out;
 }
 
 @fragment
 fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
-    return in.color;
+    // La malla recibe el mismo grade/viñeta/clima que el fondo 2D más su
+    // propia atenuación (pausa, fundidos).
+    let graded = post_apply(in.color.rgb, in.fb_uv, post.mesh_attenuation);
+    return vec4<f32>(graded, in.color.a);
 }
 "#;
+
+/// Shader WGSL del pipeline de mallas, con el post-proceso incluido.
+fn mesh_shader() -> String {
+    format!("{POST_WGSL}\n{MESH_BODY}")
+}
 
 
 impl GpuContext {
@@ -1452,13 +1833,22 @@ impl GpuContext {
         );
         let shader = self.device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("mesh-shader"),
-            source: wgpu::ShaderSource::Wgsl(MESH_SHADER.into()),
+            source: wgpu::ShaderSource::Wgsl(mesh_shader().into()),
         });
+        let post_layout = post_bind_group_layout(&self.device);
+        let (post_buffer, post_bind_group) = create_post_uniforms(&self.device, &post_layout);
+        write_post_uniforms(
+            &self.queue,
+            &post_buffer,
+            &PostUniforms::new(&GpuPostParams::NEUTRAL, (width, height)),
+        );
         let pipeline_layout =
             self.device
                 .create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
                     label: Some("mesh-pipeline-layout"),
-                    bind_group_layouts: &[],
+                    // El grupo 0 no tiene bindings en el pipeline de mallas: el
+                    // post vive en el grupo 1, igual que en el shader compartido.
+                    bind_group_layouts: &[None, Some(&post_layout)],
                     immediate_size: 0,
                 });
         let pipeline = self
@@ -1524,6 +1914,7 @@ impl GpuContext {
                 multiview_mask: None,
             });
             pass.set_pipeline(&pipeline);
+            pass.set_bind_group(1, &post_bind_group, &[]);
             pass.set_vertex_buffer(0, vertex_buffer.slice(..));
             pass.draw(0..vertices.len() as u32, 0..1);
         }
@@ -1577,7 +1968,7 @@ impl GpuContext {
 
 use crate::pitch::{Camera, Vec3};
 use crate::raster3d::{
-    corner_color, rotate_normal, smooth_vertex_normals, Lighting, Mesh3, Transform3,
+    corner_color, rotate_normal, Lighting, Mesh3, Transform3,
 };
 
 /// Convierte una malla 3D transformada a vértices listos para el pipeline GPU.
@@ -1590,9 +1981,9 @@ pub fn mesh_to_gpu_vertices(
 ) -> Vec<GpuVertex> {
     let (width, height) = (viewport.0 as f32, viewport.1 as f32);
     let mut out = Vec::new();
-    // Normales suavizadas una sola vez por malla (mismo criterio que el
+    // Normales suavizadas cacheadas en la malla (mismo criterio que el
     // rasterizador por software).
-    let vertex_normals = smooth_vertex_normals(mesh);
+    let vertex_normals = mesh.vertex_normals();
     let forward = (camera.target - camera.eye).normalized_or(Vec3::new(0.0, 1.0, 0.0));
     for (triangle, color) in mesh.triangles.iter().zip(mesh.colors.iter()) {
         let points = [triangle[0], triangle[1], triangle[2]]
@@ -1759,6 +2150,108 @@ mod projection_tests {
 #[cfg(test)]
 mod overlay_clip_tests {
     use super::*;
+
+    #[test]
+    fn shader_post_uniform_layout_matches_wgsl() {
+        // `repr(C)` + relleno explícito: `weather_tint` (vec4 en WGSL) debe caer
+        // en el offset 48 que exige la alineación de 16 bytes.
+        let uniforms = PostUniforms::new(&GpuPostParams::NEUTRAL, (1280, 720));
+        assert_eq!(std::mem::size_of::<PostUniforms>(), 64);
+        let base = &uniforms as *const PostUniforms as usize;
+        let tint = &uniforms.weather_tint as *const [f32; 4] as usize;
+        assert_eq!(tint - base, 48);
+        assert_eq!(uniforms.viewport, [1280.0, 720.0]);
+    }
+
+    #[test]
+    fn shader_post_matches_cpu_post_without_bloom() {
+        use crate::framebuffer::Framebuffer;
+        use crate::post::{apply_post, PostStyle};
+        // Cuadro de prueba con un degradado y un bloque claro.
+        let width = 48usize;
+        let height = 27usize;
+        let mut frame = Framebuffer::new(width, height);
+        for y in 0..height {
+            for x in 0..width {
+                let color = crate::color::Color::rgb(
+                    (x * 5) as u8,
+                    (y * 9) as u8,
+                    ((x + y) * 3) as u8,
+                );
+                frame.put_pixel(x as i32, y as i32, color);
+            }
+        }
+        frame.fill_rect(20, 10, 8, 6, crate::color::Color::WHITE);
+        let viewport = (width as u32, height as u32);
+        for style in [PostStyle::default(), PostStyle::graded()] {
+            let params = GpuPostParams::for_scene(style, (crate::color::Color::BLACK, 0.0), 0.0, 0.0);
+            let mut cpu = frame.clone();
+            apply_post(&mut cpu, &style);
+            // Se compara en los centros de bloque del post de CPU: ahí la
+            // viñeta se evalúa exactamente en el mismo punto que en el shader.
+            for y in (2..height - 1).step_by(4) {
+                for x in (2..width - 1).step_by(4) {
+                    let expected = cpu.get_pixel(x as i32, y as i32).unwrap();
+                    let source = frame.get_pixel(x as i32, y as i32).unwrap();
+                    let uv = ((x as f32 + 0.5) / width as f32, (y as f32 + 0.5) / height as f32);
+                    let got = params.apply_pixel(
+                        [source.r(), source.g(), source.b()],
+                        uv,
+                        viewport,
+                        0.0,
+                    );
+                    for (channel, (a, b)) in [
+                        (expected.r(), got[0]),
+                        (expected.g(), got[1]),
+                        (expected.b(), got[2]),
+                    ]
+                    .into_iter()
+                    .enumerate()
+                    {
+                        assert!(
+                            (a as i32 - b as i32).abs() <= 2,
+                            "canal {channel}: cpu {a} vs shader {b} en ({x},{y})",
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn shader_post_neutral_preserves_and_extremes_black_out() {
+        let viewport = (1280u32, 720u32);
+        let pixel = [200u8, 120, 40];
+        let neutral = GpuPostParams::NEUTRAL.apply_pixel(pixel, (0.4, 0.6), viewport, 0.0);
+        assert_eq!(neutral, pixel, "el post neutro no toca el píxel");
+        // Velo total: negro.
+        let faded = GpuPostParams {
+            fade: 1.0,
+            ..GpuPostParams::NEUTRAL
+        };
+        assert_eq!(faded.apply_pixel(pixel, (0.4, 0.6), viewport, 0.0), [0, 0, 0]);
+        // Atenuación de malla total: negro.
+        let attenuated = GpuPostParams::NEUTRAL.apply_pixel(pixel, (0.4, 0.6), viewport, 1.0);
+        assert_eq!(attenuated, [0, 0, 0]);
+        // El tinte de clima cambia el color y la viñeta oscurece la esquina.
+        let tinted = GpuPostParams::for_scene(
+            crate::post::PostStyle::OFF,
+            (crate::color::Color::rgb(0, 0, 255), 0.6),
+            0.0,
+            0.0,
+        );
+        assert_ne!(tinted.apply_pixel(pixel, (0.4, 0.6), viewport, 0.0), pixel);
+        let vignetted = GpuPostParams {
+            style: crate::post::PostStyle {
+                vignette: 1.0,
+                ..crate::post::PostStyle::OFF
+            },
+            ..GpuPostParams::NEUTRAL
+        };
+        let corner = vignetted.apply_pixel([255, 255, 255], (0.0, 0.0), viewport, 0.0);
+        let center = vignetted.apply_pixel([255, 255, 255], (0.5, 0.5), viewport, 0.0);
+        assert!(corner[0] < center[0], "esquina {corner:?} centro {center:?}");
+    }
 
     fn area_of(regions: &[OverlayRect]) -> i32 {
         regions.iter().map(|region| region.2 * region.3).sum()

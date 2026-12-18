@@ -161,13 +161,31 @@ pub(crate) fn corner_color(
 // ---------------------------------------------------------------------------
 
 /// Malla indexada de triángulos con un color por triángulo.
-#[derive(Debug, Clone, Default, PartialEq)]
+///
+/// Las normales suavizadas por vértice que necesita el sombreado se calculan
+/// la primera vez que se dibuja y quedan guardadas junto a la malla, así una
+/// malla reutilizada (jugador cacheado, arco, red) no vuelve a pagar ese
+/// cálculo. La caché es interna y no participa de la igualdad: dos mallas con
+/// la misma geometría y colores son iguales aunque una ya se haya dibujado.
+#[derive(Debug, Clone, Default)]
 pub struct Mesh3 {
     pub vertices: Vec<Vec3>,
     /// Índices de vértices (en sentido antihorario visto desde afuera).
     pub triangles: Vec<[u32; 3]>,
     /// Color de cada triángulo (mismo largo que `triangles`).
     pub colors: Vec<Color>,
+    /// Normales por vértice cacheadas (ver [`Mesh3::vertex_normals`]).
+    normals: std::sync::OnceLock<Vec<Vec3>>,
+}
+
+impl PartialEq for Mesh3 {
+    /// Compara sólo la geometría y los colores: la caché de normales es un
+    /// detalle de rendimiento, no parte del valor de la malla.
+    fn eq(&self, other: &Self) -> bool {
+        self.vertices == other.vertices
+            && self.triangles == other.triangles
+            && self.colors == other.colors
+    }
 }
 
 impl Mesh3 {
@@ -188,6 +206,17 @@ impl Mesh3 {
                 .flatten()
                 .all(|index| (*index as usize) < self.vertices.len())
             && self.vertices.iter().all(|v| finite(*v))
+    }
+
+    /// Normales por vértice (promedio ponderado por área), calculadas una sola
+    /// vez por malla y guardadas junto a ella.
+    pub fn vertex_normals(&self) -> &[Vec3] {
+        self.normals.get_or_init(|| smooth_vertex_normals(self))
+    }
+
+    /// Descarta la caché de normales (la geometría cambió).
+    fn invalidate_normals(&mut self) {
+        self.normals.take();
     }
 
     fn push_quad(&mut self, a: Vec3, b: Vec3, c: Vec3, d: Vec3, color: Color) {
@@ -405,6 +434,7 @@ impl Mesh3 {
 
     /// Junta otra malla, desplazándola.
     pub fn extend_translated(&mut self, other: &Mesh3, offset: Vec3) {
+        self.invalidate_normals();
         let base = self.vertices.len() as u32;
         self.vertices.extend(
             other
@@ -435,6 +465,7 @@ impl Mesh3 {
     /// Sirve para reusar primitivas (una esfera achatada es un casco de pelo,
     /// una estirada es un torso más ancho): los índices y colores no cambian.
     pub fn scaled(mut self, scale: Vec3) -> Mesh3 {
+        self.invalidate_normals();
         for vertex in &mut self.vertices {
             vertex.x *= scale.x;
             vertex.y *= scale.y;
@@ -726,12 +757,42 @@ struct ShadedPoint {
 }
 
 impl ShadedPoint {
+    /// Punto neutro para inicializar el arreglo del recorte.
+    const EMPTY: ShadedPoint = ShadedPoint {
+        position: Vec3::new(0.0, 0.0, 0.0),
+        color: [0.0; 3],
+    };
+
     fn lerp(self, other: ShadedPoint, t: f32) -> ShadedPoint {
         ShadedPoint {
             position: self.position + (other.position - self.position) * t,
             color: lerp_rgb(self.color, other.color, t),
         }
     }
+}
+
+/// Polígono convexo ya recortado: un triángulo contra un plano deja 3 o 4
+/// vértices como máximo, así que el resultado vive en el stack.
+struct ClippedPolygon {
+    points: [ShadedPoint; 4],
+    len: usize,
+}
+
+impl ClippedPolygon {
+    fn empty() -> ClippedPolygon {
+        ClippedPolygon {
+            points: [ShadedPoint::EMPTY; 4],
+            len: 0,
+        }
+    }
+
+    fn push(&mut self, point: ShadedPoint) {
+        if self.len < self.points.len() {
+            self.points[self.len] = point;
+            self.len += 1;
+        }
+    }
+
 }
 
 /// Recorta un polígono convexo en espacio de cámara contra el plano cercano
@@ -741,11 +802,11 @@ impl ShadedPoint {
 /// interpolan linealmente sobre la arista, que en espacio de cámara es exacto
 /// (la arista es un segmento recto y `z` varía linealmente con el parámetro).
 /// Devuelve menos de 3 vértices si todo el polígono queda detrás.
-fn clip_near(points: &[ShadedPoint], clip_z: f32) -> Vec<ShadedPoint> {
-    let mut out: Vec<ShadedPoint> = Vec::with_capacity(points.len() + 2);
-    if points.is_empty() {
-        return out;
-    }
+///
+/// Escribe en un arreglo fijo (sin reservar memoria por triángulo): es una de
+/// las rutas más calientes del render por software.
+fn clip_near(points: &[ShadedPoint; 3], clip_z: f32) -> ClippedPolygon {
+    let mut out = ClippedPolygon::empty();
     for i in 0..points.len() {
         let current = points[i];
         let next = points[(i + 1) % points.len()];
@@ -784,10 +845,13 @@ fn raster_triangle(
     depth: &mut DepthBuffer,
     camera: &Camera,
     viewport: (u32, u32),
+    focal: f32,
     points: [Vec3; 3],
     colors: [[f32; 3]; 3],
 ) -> Option<(i32, i32, i32, i32)> {
-    let projected = points.map(|point| camera.project_camera_space(point, viewport));
+    // La focal se calcula una vez por malla y se reusa en cada triángulo.
+    let projected =
+        points.map(|point| camera.project_camera_space_with_focal(point, viewport, focal));
     let (Some(pa), Some(pb), Some(pc)) = (projected[0], projected[1], projected[2]) else {
         return None;
     };
@@ -895,7 +959,13 @@ pub fn draw_mesh(
     // también neutraliza un `near` negativo o NaN.
     let clip_z = camera.near.max(0.0) + NEAR_CLIP_EPSILON;
     // Normales suavizadas por vértice, calculadas una sola vez por malla.
-    let vertex_normals = smooth_vertex_normals(mesh);
+    let vertex_normals = mesh.vertex_normals();
+    // Base de la cámara una sola vez por malla: proyectar cientos de vértices
+    // no necesita recalcularla en cada punto.
+    let frame = camera.frame();
+    let Some(focal) = camera.focal_length(viewport) else {
+        return stats;
+    };
     let forward = normalize(sub(camera.target, camera.eye));
 
     for (triangle, color) in mesh.triangles.iter().zip(mesh.colors.iter()) {
@@ -903,14 +973,19 @@ pub fn draw_mesh(
             continue;
         };
         let indices = [i0, triangle[1], triangle[2]];
-        let Some(points) = indices
-            .iter()
-            .map(|index| mesh.vertices.get(*index as usize).copied())
-            .collect::<Option<Vec<Vec3>>>()
-        else {
-            continue;
-        };
-        if !points.iter().all(|p| finite(*p)) {
+        // Vértices en un arreglo fijo: sin reservar un Vec por triángulo.
+        let mut points = [Vec3::new(0.0, 0.0, 0.0); 3];
+        let mut valid = true;
+        for (slot, index) in points.iter_mut().zip(indices.iter()) {
+            match mesh.vertices.get(*index as usize) {
+                Some(vertex) if finite(*vertex) => *slot = *vertex,
+                _ => {
+                    valid = false;
+                    break;
+                }
+            }
+        }
+        if !valid {
             continue;
         }
         let world = [
@@ -949,9 +1024,9 @@ pub fn draw_mesh(
 
         // Espacio de cámara y recorte contra el plano cercano.
         let camera_points = [
-            camera.world_to_camera(world[0]),
-            camera.world_to_camera(world[1]),
-            camera.world_to_camera(world[2]),
+            camera.world_to_camera_with(world[0], &frame),
+            camera.world_to_camera_with(world[1], &frame),
+            camera.world_to_camera_with(world[2], &frame),
         ];
         let polygon = clip_near(
             &[
@@ -970,7 +1045,7 @@ pub fn draw_mesh(
             ],
             clip_z,
         );
-        if polygon.len() < 3 {
+        if polygon.len < 3 {
             // Todo el triángulo quedó detrás de la cámara.
             stats.culled += 1;
             continue;
@@ -978,14 +1053,23 @@ pub fn draw_mesh(
 
         let mut triangle_bounds = None;
         // Abanico: un polígono convexo de n vértices son n-2 triángulos.
-        for i in 1..polygon.len() - 1 {
+        for i in 1..polygon.len - 1 {
             let bounds = raster_triangle(
                 fb,
                 depth,
                 camera,
                 viewport,
-                [polygon[0].position, polygon[i].position, polygon[i + 1].position],
-                [polygon[0].color, polygon[i].color, polygon[i + 1].color],
+                focal,
+                [
+                    polygon.points[0].position,
+                    polygon.points[i].position,
+                    polygon.points[i + 1].position,
+                ],
+                [
+                    polygon.points[0].color,
+                    polygon.points[i].color,
+                    polygon.points[i + 1].color,
+                ],
             );
             triangle_bounds = union_bounds(triangle_bounds, bounds);
         }
@@ -1035,6 +1119,22 @@ mod tests {
             assert!(mesh.is_valid());
         }
         assert_eq!(Mesh3::cuboid(Vec3::new(1.0, 1.0, 1.0), Color::RED).triangle_count(), 12);
+    }
+
+    #[test]
+    fn vertex_normals_are_cached_and_invalidated_by_geometry_changes() {
+        let mut mesh = Mesh3::cuboid(Vec3::new(2.0, 2.0, 2.0), Color::RED);
+        let first = mesh.vertex_normals().to_vec();
+        let second = mesh.vertex_normals().to_vec();
+        assert_eq!(first, second, "la segunda lectura sale de la caché");
+        assert_eq!(first.len(), mesh.vertices.len());
+        // La igualdad no depende de la caché: una malla dibujada es igual a una
+        // recién construida con la misma geometría.
+        let fresh = Mesh3::cuboid(Vec3::new(2.0, 2.0, 2.0), Color::RED);
+        assert_eq!(mesh, fresh);
+        // Al concatenar geometría la caché se descarta y se recalcula completa.
+        mesh.extend(&Mesh3::cuboid(Vec3::new(1.0, 1.0, 1.0), Color::BLUE));
+        assert_eq!(mesh.vertex_normals().len(), mesh.vertices.len());
     }
 
     #[test]
@@ -1319,6 +1419,7 @@ mod tests {
             vertices: vec![a, b, c],
             triangles: vec![[0, 1, 2]],
             colors: vec![color],
+            ..Mesh3::default()
         }
     }
 

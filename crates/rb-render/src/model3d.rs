@@ -5,6 +5,7 @@
 use crate::color::Color;
 use crate::pitch::Vec3;
 use crate::raster3d::Mesh3;
+use std::sync::OnceLock;
 
 /// Altura aproximada de un jugador en metros.
 pub const PLAYER_HEIGHT: f32 = 1.8;
@@ -324,52 +325,67 @@ pub fn player_mesh(pose: &PlayerPose, kit: Color, skin: Color) -> Mesh3 {
 
 /// Malla del arco reglamentario: postes y travesaño, 7.32 x 2.44 m.
 pub fn goal_frame_mesh() -> Mesh3 {
-    let mut mesh = Mesh3::default();
+    static CACHE: OnceLock<Mesh3> = OnceLock::new();
+    CACHE
+        .get_or_init(|| {
+            let mut mesh = Mesh3::default();
 
-    let post = Mesh3::cuboid(Vec3::new(0.12, 0.12, 2.44), Color::WHITE);
-    mesh.extend_translated(&post, Vec3::new(-3.66, 0.0, 1.22));
-    mesh.extend_translated(&post, Vec3::new(3.66, 0.0, 1.22));
+            let post = Mesh3::cuboid(Vec3::new(0.12, 0.12, 2.44), Color::WHITE);
+            mesh.extend_translated(&post, Vec3::new(-3.66, 0.0, 1.22));
+            mesh.extend_translated(&post, Vec3::new(3.66, 0.0, 1.22));
 
-    let crossbar = Mesh3::cuboid(Vec3::new(7.56, 0.12, 0.12), Color::WHITE);
-    mesh.extend_translated(&crossbar, Vec3::new(0.0, 0.0, 2.38));
+            let crossbar = Mesh3::cuboid(Vec3::new(7.56, 0.12, 0.12), Color::WHITE);
+            mesh.extend_translated(&crossbar, Vec3::new(0.0, 0.0, 2.38));
 
-    mesh
+            mesh
+        })
+        .clone()
 }
 
 /// Banderín de esquina: asta blanca con bandera de esquina.
 pub fn corner_flag_mesh() -> Mesh3 {
-    let mut mesh = Mesh3::default();
+    static CACHE: OnceLock<Mesh3> = OnceLock::new();
+    CACHE
+        .get_or_init(|| {
+            let mut mesh = Mesh3::default();
 
-    let pole = Mesh3::cuboid(Vec3::new(0.04, 0.04, 1.5), Color::WHITE);
-    mesh.extend_translated(&pole, Vec3::new(0.0, 0.0, 0.75));
+            let pole = Mesh3::cuboid(Vec3::new(0.04, 0.04, 1.5), Color::WHITE);
+            mesh.extend_translated(&pole, Vec3::new(0.0, 0.0, 0.75));
 
-    let flag = Mesh3::cuboid(Vec3::new(0.3, 0.12, 0.02), Color::RED);
-    mesh.extend_translated(&flag, Vec3::new(0.16, 0.0, 1.44));
+            let flag = Mesh3::cuboid(Vec3::new(0.3, 0.12, 0.02), Color::RED);
+            mesh.extend_translated(&flag, Vec3::new(0.16, 0.0, 1.44));
 
-    mesh
+            mesh
+        })
+        .clone()
 }
 
 /// Red del arco: planos simples entre postes y travesaño.
 pub fn goal_net_mesh() -> Mesh3 {
-    let mut mesh = Mesh3::default();
-    let color = Color::WHITE.shade(0.95);
+    static CACHE: OnceLock<Mesh3> = OnceLock::new();
+    CACHE
+        .get_or_init(|| {
+            let mut mesh = Mesh3::default();
+            let color = Color::WHITE.shade(0.95);
 
-    // Planos verticales cada metro y medio entre postes.
-    for x in [-3.66f32, -1.83, 0.0, 1.83, 3.66] {
-        mesh.extend_translated(
-            &Mesh3::cuboid(Vec3::new(0.03, 0.05, 2.44), color),
-            Vec3::new(x, 0.03, 1.22),
-        );
-    }
-    // Planos horizontales cada metro entre travesaño y suelo.
-    for z in [0.4f32, 0.8, 1.2, 1.6, 2.0] {
-        mesh.extend_translated(
-            &Mesh3::cuboid(Vec3::new(7.32, 0.05, 0.03), color),
-            Vec3::new(-3.63, 0.03, z),
-        );
-    }
+            // Planos verticales cada metro y medio entre postes.
+            for x in [-3.66f32, -1.83, 0.0, 1.83, 3.66] {
+                mesh.extend_translated(
+                    &Mesh3::cuboid(Vec3::new(0.03, 0.05, 2.44), color),
+                    Vec3::new(x, 0.03, 1.22),
+                );
+            }
+            // Planos horizontales cada metro entre travesaño y suelo.
+            for z in [0.4f32, 0.8, 1.2, 1.6, 2.0] {
+                mesh.extend_translated(
+                    &Mesh3::cuboid(Vec3::new(7.32, 0.05, 0.03), color),
+                    Vec3::new(-3.63, 0.03, z),
+                );
+            }
 
-    mesh
+            mesh
+        })
+        .clone()
 }
 
 /// Direcciones de los 12 vértices de un icosaedro: base del patrón de paneles

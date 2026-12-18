@@ -420,7 +420,10 @@ fn build_bloom(fb: &Framebuffer, style: &PostStyle) -> Bloom {
 /// Pasada de caja separable con radio `radius` sobre una imagen RGB chica.
 ///
 /// `image` queda desenfocada y `scratch` se usa como buffer temporal (su
-/// contenido final no importa). El costo es lineal en píxeles por pasada.
+/// contenido final no importa). En vez de sumar la ventana entera por píxel,
+/// se mantiene la suma deslizante: al avanzar un píxel se resta el que sale de
+/// la ventana y se suma el que entra, así el costo es O(píxeles) sin importar
+/// el radio (bloom casi gratis).
 fn box_blur(
     image: &mut [[f32; 3]],
     scratch: &mut [[f32; 3]],
@@ -429,42 +432,70 @@ fn box_blur(
     radius: usize,
 ) {
     let radius = radius.min(width.max(height).saturating_sub(1) / 2);
-    if radius == 0 {
+    if radius == 0 || width == 0 || height == 0 {
         return;
     }
     // Horizontal: image -> scratch.
     for y in 0..height {
         let row = &image[y * width..(y + 1) * width];
         let out = &mut scratch[y * width..(y + 1) * width];
+        // Ventana inicial del píxel 0: [0 ..= radius] recortada al ancho.
+        let mut acc = [0.0f32; 3];
+        let last = radius.min(width - 1);
+        for item in &row[..=last] {
+            acc[0] += item[0];
+            acc[1] += item[1];
+            acc[2] += item[2];
+        }
         for x in 0..width {
-            let mut acc = [0.0f32; 3];
-            let mut count = 0.0f32;
             let from = x.saturating_sub(radius);
             let to = (x + radius).min(width - 1);
-            for item in &row[from..=to] {
-                acc[0] += item[0];
-                acc[1] += item[1];
-                acc[2] += item[2];
-                count += 1.0;
-            }
+            let count = (to - from + 1) as f32;
             out[x] = [acc[0] / count, acc[1] / count, acc[2] / count];
+            // Deslizar a x+1: sale `x - radius`, entra `x + 1 + radius`.
+            if x >= radius {
+                let old = row[x - radius];
+                acc[0] -= old[0];
+                acc[1] -= old[1];
+                acc[2] -= old[2];
+            }
+            let entering = x + 1 + radius;
+            if entering < width {
+                let new = row[entering];
+                acc[0] += new[0];
+                acc[1] += new[1];
+                acc[2] += new[2];
+            }
         }
     }
     // Vertical: scratch -> image.
     for x in 0..width {
+        let mut acc = [0.0f32; 3];
+        let last = radius.min(height - 1);
+        for row in 0..=last {
+            let item = scratch[row * width + x];
+            acc[0] += item[0];
+            acc[1] += item[1];
+            acc[2] += item[2];
+        }
         for y in 0..height {
-            let mut acc = [0.0f32; 3];
-            let mut count = 0.0f32;
             let from = y.saturating_sub(radius);
             let to = (y + radius).min(height - 1);
-            for row in from..=to {
-                let item = scratch[row * width + x];
-                acc[0] += item[0];
-                acc[1] += item[1];
-                acc[2] += item[2];
-                count += 1.0;
-            }
+            let count = (to - from + 1) as f32;
             image[y * width + x] = [acc[0] / count, acc[1] / count, acc[2] / count];
+            if y >= radius {
+                let old = scratch[(y - radius) * width + x];
+                acc[0] -= old[0];
+                acc[1] -= old[1];
+                acc[2] -= old[2];
+            }
+            let entering = y + 1 + radius;
+            if entering < height {
+                let new = scratch[entering * width + x];
+                acc[0] += new[0];
+                acc[1] += new[1];
+                acc[2] += new[2];
+            }
         }
     }
 }

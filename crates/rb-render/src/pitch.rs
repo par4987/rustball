@@ -117,6 +117,17 @@ pub struct Camera {
     pub near: f32,
 }
 
+/// Base ortonormal de una cámara ya calculada (ver [`Camera::frame`]).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CameraFrame {
+    /// Eje horizontal de la cámara.
+    pub right: Vec3,
+    /// Eje vertical de la cámara.
+    pub up: Vec3,
+    /// Eje de visión.
+    pub forward: Vec3,
+}
+
 impl Camera {
     /// Cámara base con parámetros explícitos.
     pub fn new(eye: Vec3, target: Vec3, fov_y: f32) -> Self {
@@ -151,6 +162,17 @@ impl Camera {
         (right, up, forward)
     }
 
+    /// Base ortonormal de la cámara lista para reutilizar al proyectar muchos
+    /// puntos: evita recalcular los productos vectoriales por cada vértice.
+    pub fn frame(&self) -> CameraFrame {
+        let (right, up, forward) = self.basis();
+        CameraFrame {
+            right,
+            up,
+            forward,
+        }
+    }
+
     fn camera_space(&self, point: Vec3, basis: (Vec3, Vec3, Vec3)) -> Vec3 {
         let rel = point - self.eye;
         let (right, up, forward) = basis;
@@ -164,6 +186,17 @@ impl Camera {
     /// para recortar geometría contra el plano cercano antes de proyectarla.
     pub fn world_to_camera(&self, point: Vec3) -> Vec3 {
         self.camera_space(point, self.basis())
+    }
+
+    /// Igual que [`Camera::world_to_camera`] pero con la base ya calculada con
+    /// [`Camera::frame`]: mismo resultado, mucho menos costo en lotes.
+    pub fn world_to_camera_with(&self, point: Vec3, frame: &CameraFrame) -> Vec3 {
+        let rel = point - self.eye;
+        Vec3::new(
+            rel.dot(frame.right),
+            rel.dot(frame.up),
+            rel.dot(frame.forward),
+        )
     }
 
     fn focal(&self, viewport: (u32, u32)) -> Option<f32> {
@@ -180,10 +213,20 @@ impl Camera {
     /// Devuelve `None` si el punto está sobre el plano cercano o detrás de la
     /// cámara.
     pub fn project_camera_space(&self, point: Vec3, viewport: (u32, u32)) -> Option<Projected> {
+        self.project_camera_space_with_focal(point, viewport, self.focal(viewport)?)
+    }
+
+    /// Igual que [`Camera::project_camera_space`] pero con la distancia focal
+    /// ya calculada: al proyectar un lote de puntos se paga una sola vez.
+    pub fn project_camera_space_with_focal(
+        &self,
+        point: Vec3,
+        viewport: (u32, u32),
+        focal: f32,
+    ) -> Option<Projected> {
         if point.z <= self.near {
             return None;
         }
-        let focal = self.focal(viewport)?;
         let (w, h) = viewport;
         let scale = focal / point.z;
         Some(Projected {
@@ -192,6 +235,11 @@ impl Camera {
             depth: point.z,
             scale,
         })
+    }
+
+    /// Distancia focal en píxeles para un viewport (o `None` si tiene alto 0).
+    pub fn focal_length(&self, viewport: (u32, u32)) -> Option<f32> {
+        self.focal(viewport)
     }
 
     /// Proyecta un punto del plano del césped (`z = 0`).
@@ -1099,6 +1147,43 @@ fn mix32(mut x: u32) -> u32 {
     x
 }
 
+/// Tablas de ruido del césped precalculadas una vez por hilo.
+///
+/// La textura de pasto recorre la pantalla celda por celda y antes hacía cuatro
+/// `mix32` por celda (dos de ellos dependían sólo de la fila o sólo de la
+/// columna). Esos valores se guardan en tablas de 1024 entradas: el mismo
+/// patrón de siempre, la mitad del trabajo por celda. El índice se repite cada
+/// 1024 celdas (6144 px de ancho), muy por encima de 4K.
+struct GrassNoise {
+    x_mix: Vec<u32>,
+    x_patch: Vec<u32>,
+    y_mix: Vec<u32>,
+    y_patch: Vec<u32>,
+}
+
+/// Cantidad de entradas de las tablas de ruido del césped.
+const GRASS_NOISE_LEN: u32 = 1024;
+
+impl GrassNoise {
+    fn new() -> GrassNoise {
+        let range: Vec<u32> = (0..GRASS_NOISE_LEN).collect();
+        GrassNoise {
+            x_mix: range.iter().map(|x| mix32(*x)).collect(),
+            x_patch: range.iter().map(|x| mix32(*x / 8)).collect(),
+            y_mix: range.iter().map(|y| mix32(y.rotate_left(11))).collect(),
+            y_patch: range
+                .iter()
+                .map(|y| mix32((*y / 6).rotate_left(11)))
+                .collect(),
+        }
+    }
+}
+
+thread_local! {
+    /// Tablas de ruido del césped, compartidas por todos los cuadros del hilo.
+    static GRASS_NOISE: GrassNoise = GrassNoise::new();
+}
+
 /// Gradiente de profundidad sobre el césped: la luz de los reflectores pega
 /// más cerca de la tribuna lejana y el campo se apaga hacia el espectador.
 ///
@@ -1118,7 +1203,6 @@ fn draw_pitch_depth_gradient(fb: &mut Framebuffer, camera: &Camera) {
         return;
     }
     let h = fb.height() as i32;
-    let w = fb.width() as i32;
     // Verde profundo: oscurece sin cambiar el tono del pasto.
     let tint = Color::rgb(10, 46, 22);
     for y in y0..h {
@@ -1128,7 +1212,9 @@ fn draw_pitch_depth_gradient(fb: &mut Framebuffer, camera: &Camera) {
         if alpha < 0.004 {
             continue;
         }
-        fb.blend_rect(0, y, w, 1, tint, alpha);
+        // Alpha dithered 4x4: el degradado de profundidad es muy tenue y sin
+        // dithering se ven bandas horizontales sobre el césped.
+        fb.blend_row_dithered(y, tint, alpha);
     }
 }
 
@@ -1153,44 +1239,48 @@ fn draw_grass_texture(fb: &mut Framebuffer, camera: &Camera) {
     let dark = Color::rgb(12, 54, 26);
     let dry = Color::rgb(150, 158, 88);
     let seed = 0x5EED_2017u32;
-    let mut cell_y = 0u32;
-    let mut y = y0;
-    while y < y1 {
-        let mut cell_x = 0u32;
-        let mut x = 0usize;
-        while x < fb.width() {
-            // Parche de escala gruesa (8x6 celdas finas): un gradiente suave
-            // entre zonas más iluminadas y más sombreadas del césped.
-            let patch_hash = mix32(
-                seed ^ mix32(cell_x / 8) ^ mix32((cell_y / 6).rotate_left(11)),
-            );
-            let patch = (patch_hash >> 8 & 0xFF) as f32 / 255.0;
-            let hash = mix32(patch_hash ^ mix32(cell_x) ^ mix32(cell_y.rotate_left(11)));
-            let pick = hash % 100;
-            // Densidad variable: los parches claros tienen más briznas.
-            let threshold = 22 + (patch * 34.0) as u32;
-            if pick < threshold {
-                let (color, alpha) = if patch > 0.55 {
-                    (light, 0.03 + (hash >> 8 & 0x7) as f32 * 0.009)
-                } else if patch < 0.28 {
-                    (dark, 0.05 + (hash >> 8 & 0x7) as f32 * 0.011)
-                } else if hash >> 5 & 0x3 == 0 {
-                    // Manchones secos dispersos: rompen el verde uniforme.
-                    (dry, 0.03 + (hash >> 8 & 0x3) as f32 * 0.008)
-                } else {
-                    (dark, 0.04 + (hash >> 8 & 0x7) as f32 * 0.010)
-                };
-                let len = 1 + (hash >> 12 & 0x3) as usize;
-                for dx in 0..len {
-                    fb.blend_pixel((x + dx) as i32, y as i32, color, alpha);
+    GRASS_NOISE.with(|noise| {
+        let mut cell_y = 0u32;
+        let mut y = y0;
+        while y < y1 {
+            let index_y = (cell_y % GRASS_NOISE_LEN) as usize;
+            let y_mix = noise.y_mix[index_y];
+            let y_patch = noise.y_patch[index_y];
+            let mut cell_x = 0u32;
+            let mut x = 0usize;
+            while x < fb.width() {
+                let index_x = (cell_x % GRASS_NOISE_LEN) as usize;
+                // Parche de escala gruesa (8x6 celdas finas): un gradiente suave
+                // entre zonas más iluminadas y más sombreadas del césped.
+                let patch_hash = mix32(seed ^ noise.x_patch[index_x] ^ y_patch);
+                let patch = (patch_hash >> 8 & 0xFF) as f32 / 255.0;
+                let hash = mix32(patch_hash ^ noise.x_mix[index_x] ^ y_mix);
+                let pick = hash % 100;
+                // Densidad variable: los parches claros tienen más briznas.
+                let threshold = 22 + (patch * 34.0) as u32;
+                if pick < threshold {
+                    let (color, alpha) = if patch > 0.55 {
+                        (light, 0.03 + (hash >> 8 & 0x7) as f32 * 0.009)
+                    } else if patch < 0.28 {
+                        (dark, 0.05 + (hash >> 8 & 0x7) as f32 * 0.011)
+                    } else if hash >> 5 & 0x3 == 0 {
+                        // Manchones secos dispersos: rompen el verde uniforme.
+                        (dry, 0.03 + (hash >> 8 & 0x3) as f32 * 0.008)
+                    } else {
+                        (dark, 0.04 + (hash >> 8 & 0x7) as f32 * 0.010)
+                    };
+                    let len = 1 + (hash >> 12 & 0x3) as usize;
+                    for dx in 0..len {
+                        fb.blend_pixel((x + dx) as i32, y as i32, color, alpha);
+                    }
                 }
+                cell_x += 1;
+                x += 6;
             }
-            cell_x += 1;
-            x += 6;
+            cell_y += 1;
+            y += 4;
         }
-        cell_y += 1;
-        y += 4;
-    }
+    });
 }
 
 /// Desgaste del césped: zonas donde el pasto está más pisado y pelado.
