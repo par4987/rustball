@@ -861,6 +861,45 @@ impl GpuContext {
             })
         }
         .ok()?;
+        Self::from_surface(instance, surface, width, height)
+    }
+
+    /// Crea el contexto para una surface sobre handles nativos crudos.
+    ///
+    /// En Linux son los handles de winit (Xlib/Xcb/Wayland); wgpu elige el
+    /// backend (Vulkan/GL) según lo disponible en la máquina.
+    pub fn new_for_raw_handles(
+        raw_display_handle: wgpu::rwh::RawDisplayHandle,
+        raw_window_handle: wgpu::rwh::RawWindowHandle,
+        width: u32,
+        height: u32,
+    ) -> Option<(
+        GpuContext,
+        wgpu::Surface<'static>,
+        wgpu::SurfaceConfiguration,
+    )> {
+        let instance = wgpu::Instance::default();
+        let surface = unsafe {
+            instance.create_surface_unsafe(wgpu::SurfaceTargetUnsafe::RawHandle {
+                raw_display_handle: Some(raw_display_handle),
+                raw_window_handle,
+            })
+        }
+        .ok()?;
+        Self::from_surface(instance, surface, width, height)
+    }
+
+    /// Resto de la creación: adapter, device, formato y configuración.
+    fn from_surface(
+        instance: wgpu::Instance,
+        surface: wgpu::Surface<'static>,
+        width: u32,
+        height: u32,
+    ) -> Option<(
+        GpuContext,
+        wgpu::Surface<'static>,
+        wgpu::SurfaceConfiguration,
+    )> {
         let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
             compatible_surface: Some(&surface),
             ..Default::default()
@@ -1121,6 +1160,27 @@ impl GpuPresenter {
     /// Crea el presentador para una ventana nativa. None si no hay GPU.
     pub fn new(hwnd: isize, width: u32, height: u32) -> Option<GpuPresenter> {
         let (context, surface, config) = GpuContext::new_for_hwnd(hwnd, width, height)?;
+        Self::from_context(context, surface, config)
+    }
+
+    /// Crea el presentador para handles nativos crudos (Linux X11/Wayland).
+    pub fn new_for_raw_handles(
+        raw_display_handle: wgpu::rwh::RawDisplayHandle,
+        raw_window_handle: wgpu::rwh::RawWindowHandle,
+        width: u32,
+        height: u32,
+    ) -> Option<GpuPresenter> {
+        let (context, surface, config) =
+            GpuContext::new_for_raw_handles(raw_display_handle, raw_window_handle, width, height)?;
+        Self::from_context(context, surface, config)
+    }
+
+    /// Recursos del presentador sobre una surface ya configurada.
+    fn from_context(
+        context: GpuContext,
+        surface: wgpu::Surface<'static>,
+        config: wgpu::SurfaceConfiguration,
+    ) -> Option<GpuPresenter> {
         let post_layout = post_bind_group_layout(&context.device);
         let shader = context
             .device

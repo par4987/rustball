@@ -1,8 +1,9 @@
 //! Backend de reproducción.
 //!
 //! En Windows usa Win32 `waveOut` (winmm) por FFI directa, sin crates: PCM
-//! 16-bit mono, tres buffers preparados y `waveOutWrite` no bloqueante. En el
-//! resto de las plataformas compila un stub que no abre dispositivo.
+//! 16-bit mono, tres buffers preparados y `waveOutWrite` no bloqueante. En
+//! Linux usa ALSA cargada con `dlopen` (`libasound.so.2`), también por FFI
+//! directa: no hace falta tener los headers de ALSA para compilar.
 
 /// Frames por buffer: ~23 ms a 44,1 kHz.
 pub(crate) const BLOCK_FRAMES: usize = 1024;
@@ -203,20 +204,209 @@ mod platform {
 
 #[cfg(not(windows))]
 mod platform {
-    //! Fallback compilable para plataformas sin Win32.
+    //! Salida de audio en Linux por ALSA, cargada con `dlopen`.
+    //!
+    //! `libasound.so.2` se resuelve en runtime (no hay headers en el build) y
+    //! solo se piden las funciones que se usan. El dispositivo se abre en modo
+    //! no bloqueante: si el buffer de ALSA está lleno, el bloque queda pendiente
+    //! para el próximo `pump` en vez de frenar el bucle del juego, igual que el
+    //! triple buffering de `waveOut` en Windows.
+
+    use std::ffi::{c_char, c_int, c_long, c_uint, c_ulong, c_void};
+    use std::ptr::null_mut;
 
     use crate::mixer::Mixer;
 
-    /// Stub sin dispositivo: `open` siempre falla y `pump` no hace nada.
-    #[allow(dead_code)]
-    pub(crate) struct Backend;
+    use super::BLOCK_FRAMES;
 
-    impl Backend {
-        pub(crate) fn open(_sample_rate: u32) -> Result<Self, String> {
-            Err("la salida de audio Win32 solo está implementada para Windows".to_string())
+    const RTLD_NOW: c_int = 2;
+    const SND_PCM_STREAM_PLAYBACK: c_int = 0;
+    const SND_PCM_FORMAT_S16_LE: c_int = 2;
+    const SND_PCM_ACCESS_RW_INTERLEAVED: c_int = 3;
+    const SND_PCM_NONBLOCK: c_int = 1;
+    /// Latencia pedida a ALSA: ~70 ms (tres bloques de ~23 ms a 44,1 kHz).
+    const LATENCY_US: c_uint = 70_000;
+    /// `EAGAIN`: el buffer de ALSA está lleno; se reintenta en el próximo pump.
+    const EAGAIN: c_long = 11;
+
+    extern "C" {
+        fn dlopen(filename: *const c_char, flag: c_int) -> *mut c_void;
+        fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
+        fn dlclose(handle: *mut c_void) -> c_int;
+    }
+
+    type SndPcm = *mut c_void;
+
+    type PcmOpen = unsafe extern "C" fn(*mut SndPcm, *const c_char, c_int, c_int) -> c_int;
+    type PcmSetParams =
+        unsafe extern "C" fn(SndPcm, c_int, c_int, c_uint, c_uint, c_int, c_uint) -> c_int;
+    type PcmWritei = unsafe extern "C" fn(SndPcm, *const c_void, c_ulong) -> c_long;
+    type PcmRecover = unsafe extern "C" fn(SndPcm, c_int, c_int) -> c_int;
+    type PcmDrain = unsafe extern "C" fn(SndPcm) -> c_int;
+    type PcmClose = unsafe extern "C" fn(SndPcm) -> c_int;
+    type StrError = unsafe extern "C" fn(c_int) -> *const c_char;
+
+    /// API mínima de ALSA resuelta en runtime.
+    struct Alsa {
+        handle: *mut c_void,
+        open: PcmOpen,
+        set_params: PcmSetParams,
+        writei: PcmWritei,
+        recover: PcmRecover,
+        drain: PcmDrain,
+        close: PcmClose,
+        strerror: StrError,
+    }
+
+    impl Alsa {
+        /// Carga `libasound.so.2`; `None` si no está instalada.
+        fn load() -> Option<Alsa> {
+            unsafe {
+                let handle = dlopen(b"libasound.so.2\0".as_ptr() as *const c_char, RTLD_NOW);
+                if handle.is_null() {
+                    return None;
+                }
+                macro_rules! symbol {
+                    ($name:literal, $ty:ty) => {{
+                        let pointer =
+                            dlsym(handle, concat!($name, "\0").as_ptr() as *const c_char);
+                        if pointer.is_null() {
+                            dlclose(handle);
+                            return None;
+                        }
+                        std::mem::transmute::<*mut c_void, $ty>(pointer)
+                    }};
+                }
+                Some(Alsa {
+                    handle,
+                    open: symbol!("snd_pcm_open", PcmOpen),
+                    set_params: symbol!("snd_pcm_set_params", PcmSetParams),
+                    writei: symbol!("snd_pcm_writei", PcmWritei),
+                    recover: symbol!("snd_pcm_recover", PcmRecover),
+                    drain: symbol!("snd_pcm_drain", PcmDrain),
+                    close: symbol!("snd_pcm_close", PcmClose),
+                    strerror: symbol!("snd_strerror", StrError),
+                })
+            }
         }
 
-        pub(crate) fn pump(&mut self, _mixer: &mut Mixer) {}
+        /// Texto del error de ALSA para un código negativo.
+        fn error_text(&self, code: c_int) -> String {
+            unsafe {
+                let message = (self.strerror)(code);
+                if message.is_null() {
+                    format!("código {code}")
+                } else {
+                    std::ffi::CStr::from_ptr(message)
+                        .to_string_lossy()
+                        .into_owned()
+                }
+            }
+        }
+    }
+
+    impl Drop for Alsa {
+        fn drop(&mut self) {
+            unsafe {
+                if !self.handle.is_null() {
+                    dlclose(self.handle);
+                    self.handle = null_mut();
+                }
+            }
+        }
+    }
+
+    /// Salida ALSA en modo no bloqueante.
+    pub(crate) struct Backend {
+        alsa: Alsa,
+        pcm: SndPcm,
+        /// Bloque mezclado listo para escribir.
+        scratch: Vec<i16>,
+        /// Frames del scratch que no entraron en ALSA y esperan al próximo pump.
+        pending: usize,
+    }
+
+    impl Backend {
+        pub(crate) fn open(sample_rate: u32) -> Result<Self, String> {
+            let alsa = Alsa::load().ok_or_else(|| {
+                "no se pudo cargar libasound.so.2 (¿falta ALSA?)".to_string()
+            })?;
+            unsafe {
+                let mut pcm: SndPcm = null_mut();
+                let result = (alsa.open)(
+                    &mut pcm,
+                    b"default\0".as_ptr() as *const c_char,
+                    SND_PCM_STREAM_PLAYBACK,
+                    SND_PCM_NONBLOCK,
+                );
+                if result != 0 {
+                    return Err(format!("snd_pcm_open falló: {}", alsa.error_text(result)));
+                }
+                let result = (alsa.set_params)(
+                    pcm,
+                    SND_PCM_FORMAT_S16_LE,
+                    SND_PCM_ACCESS_RW_INTERLEAVED,
+                    1,
+                    sample_rate,
+                    1,
+                    LATENCY_US,
+                );
+                if result != 0 {
+                    let message = alsa.error_text(result);
+                    (alsa.close)(pcm);
+                    return Err(format!("snd_pcm_set_params falló: {message}"));
+                }
+                Ok(Backend {
+                    alsa,
+                    pcm,
+                    scratch: vec![0i16; BLOCK_FRAMES],
+                    pending: 0,
+                })
+            }
+        }
+
+        /// Mezcla el próximo bloque y lo escribe en ALSA si hay lugar.
+        pub(crate) fn pump(&mut self, mixer: &mut Mixer) {
+            if !mixer.is_active() {
+                return;
+            }
+            if self.pending == 0 {
+                mixer.mix_into(&mut self.scratch);
+                self.pending = self.scratch.len();
+            }
+            while self.pending > 0 {
+                let offset = self.scratch.len() - self.pending;
+                let written = unsafe {
+                    (self.alsa.writei)(
+                        self.pcm,
+                        self.scratch[offset..].as_ptr() as *const c_void,
+                        self.pending as c_ulong,
+                    )
+                };
+                if written > 0 {
+                    self.pending -= written as usize;
+                } else if written == -EAGAIN {
+                    break;
+                } else {
+                    // Underrun u otro error: se recupera y se descarta el resto.
+                    unsafe { (self.alsa.recover)(self.pcm, written as c_int, 1) };
+                    self.pending = 0;
+                    break;
+                }
+            }
+        }
+    }
+
+    impl Drop for Backend {
+        fn drop(&mut self) {
+            unsafe {
+                if !self.pcm.is_null() {
+                    (self.alsa.drain)(self.pcm);
+                    (self.alsa.close)(self.pcm);
+                    self.pcm = null_mut();
+                }
+            }
+        }
     }
 }
 
