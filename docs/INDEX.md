@@ -8,6 +8,10 @@ cortos para redes en `media/social/`). Estado revisado: 18/12/2026.
 - [ARQUITECTURA.md](ARQUITECTURA.md) — los 8 crates, dependencias sin ciclos, módulos principales y flujo de datos de un frame y de un partido completo.
 - [PARTIDO.md](PARTIDO.md) — el motor de partido paso a paso: estados, reinicios, reglas, IA y métricas.
 
+## Plataforma
+
+- [PORT_LINUX.md](PORT_LINUX.md) — estado verificado del port a Linux, contrato de plataforma entre las ramas Windows/Linux, cambios necesarios archivo por archivo, plan por fases y reglas de coordinación.
+
 ## Juego y presentación
 
 - [MODOS_Y_PROGRESO.md](MODOS_Y_PROGRESO.md) — amistoso y reglas party, multijugador 1-4, torneo local, competiciones, carrera, leyenda, academia, escenarios y perfil con medallas.
