@@ -166,6 +166,7 @@ pub fn kind_for_screen(screen: Screen) -> CardKind {
         | Screen::CareerJobs
         | Screen::CareerAcademy
         | Screen::CareerWeek
+        | Screen::CareerTraining
         | Screen::CareerNational => CardKind::Career,
         Screen::LegendSetup
         | Screen::LegendHub
@@ -232,6 +233,11 @@ pub fn kind_for_command(command: &Command) -> CardKind {
         | Command::AcceptCareerJob(_)
         | Command::DeclineCareerJobs
         | Command::CycleCareerTraining
+        | Command::CycleIndividualFocus(_)
+        | Command::CycleIndividualIntensity(_)
+        | Command::CycleIndividualAbility(_)
+        | Command::CancelIndividualTraining(_)
+        | Command::ClearCompletedIndividualTraining
         | Command::CareerTalk(_, _)
         | Command::AcceptNationalOffer(_)
         | Command::DeclineNationalOffers
@@ -314,6 +320,7 @@ pub fn hint_for_screen(screen: Screen) -> &'static str {
         Screen::CareerJobs => "Ofertas de trabajo",
         Screen::CareerAcademy => "Cantera y desarrollo",
         Screen::CareerWeek => "Semana de trabajo",
+        Screen::CareerTraining => "Planes individuales por jugador",
         Screen::CareerNational => "Convocatoria de selección",
         Screen::LegendSetup => "Creá tu jugador",
         Screen::LegendHub => "Tu carrera como jugador",
@@ -392,6 +399,11 @@ pub fn hint_for_command(command: &Command) -> &'static str {
         Command::AcceptCareerJob(_) => "Aceptá la oferta",
         Command::DeclineCareerJobs => "Rechazá las ofertas",
         Command::CycleCareerTraining => "Cambiá el enfoque semanal",
+        Command::CycleIndividualFocus(_) => "Cambiá el foco del plan",
+        Command::CycleIndividualIntensity(_) => "Cambiá la intensidad",
+        Command::CycleIndividualAbility(_) => "Cambiá la habilidad objetivo",
+        Command::CancelIndividualTraining(_) => "Cancelá el plan",
+        Command::ClearCompletedIndividualTraining => "Quitá los planes completados",
         Command::CareerTalk(_, _) => "Hablá con el plantel",
         Command::AcceptNationalOffer(_) => "Aceptá la selección",
         Command::DeclineNationalOffers => "Rechazá las selecciones",

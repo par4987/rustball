@@ -58,10 +58,13 @@ pub use career::{
 pub use career_events::{
     adjust_board_confidence, board_confidence_for_result, board_confidence_for_review,
     board_confidence_label, developable, developable_players, generate_national_offers,
-    talk_effect, talk_text, CoachingStaff, MatchMood, NationalOffer, StaffAttributes, TalkEffect,
-    TalkOutcome, TalkVenue, TeamTalkTone, TrainingEffect, TrainingFocus, BOARD_CONFIDENCE_MAX,
-    BOARD_CONFIDENCE_MIN, BOARD_CONFIDENCE_START, NATIONAL_OFFER_LIMIT,
-    NATIONAL_OFFER_MIN_REPUTATION, TEAM_TALK_TONES, TRAINING_FOCUSES,
+    individual_gain, individual_injury_risk, talk_effect, talk_text, CoachingStaff,
+    IndividualFocus, IndividualPlan, IndividualTrainingBook, MatchMood, NationalOffer,
+    StaffAttributes, TalkEffect, TalkOutcome, TalkVenue, TeamTalkTone, TrainingEffect,
+    TrainingFocus, TrainingIntensity, BOARD_CONFIDENCE_MAX, BOARD_CONFIDENCE_MIN,
+    BOARD_CONFIDENCE_START, INDIVIDUAL_FOCUSES, INDIVIDUAL_PLAN_WEEKS,
+    INDIVIDUAL_TRAINING_SLOTS, NATIONAL_OFFER_LIMIT, NATIONAL_OFFER_MIN_REPUTATION,
+    TEAM_TALK_TONES, TRAINING_FOCUSES, TRAINING_INTENSITIES,
 };
 pub use coach::{
     attach_coach, attach_coach_to_opponents, closest_preset, coach_change_text,

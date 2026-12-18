@@ -81,6 +81,30 @@ impl AttributeKind {
         }
     }
 
+    /// Clave estable de guardado (no se traduce nunca).
+    pub fn key(self) -> &'static str {
+        match self {
+            AttributeKind::Pace => "pace",
+            AttributeKind::Acceleration => "acceleration",
+            AttributeKind::Shooting => "shooting",
+            AttributeKind::Finishing => "finishing",
+            AttributeKind::Passing => "passing",
+            AttributeKind::Vision => "vision",
+            AttributeKind::Dribbling => "dribbling",
+            AttributeKind::BallControl => "ball_control",
+            AttributeKind::Defending => "defending",
+            AttributeKind::Tackling => "tackling",
+            AttributeKind::Physical => "physical",
+            AttributeKind::Stamina => "stamina",
+            AttributeKind::GkReflexes => "gk_reflexes",
+            AttributeKind::GkHandling => "gk_handling",
+        }
+    }
+
+    pub fn from_key(key: &str) -> Option<Self> {
+        ATTRIBUTES.iter().copied().find(|kind| kind.key() == key)
+    }
+
     pub fn get(self, attributes: &Attributes) -> u8 {
         match self {
             AttributeKind::Pace => attributes.pace,

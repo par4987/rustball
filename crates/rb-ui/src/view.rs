@@ -581,6 +581,10 @@ fn detail_lines(state: &AppState) -> Vec<String> {
             Some(career) => career.week_lines(&state.world),
             None => vec!["No hay carrera activa.".into()],
         },
+        crate::screen::Screen::CareerTraining => match &state.career {
+            Some(career) => career.individual_training_lines(&state.world),
+            None => vec!["No hay carrera activa.".into()],
+        },
         crate::screen::Screen::CareerNational => match &state.career {
             Some(career) => crate::national::hub_lines(&state.world, career, &state.lineups),
             None => vec!["No hay carrera activa.".into()],

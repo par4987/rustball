@@ -11,7 +11,10 @@ use rb_data::{CompetitionId, CompetitionKind, CompetitionRules, PlayerId, TeamId
 
 use crate::academy::{AcademyField, AcademyResult, AcademySetup};
 use crate::career::{Career, CareerSave};
-use crate::career_events::{TalkVenue, TeamTalkTone, TEAM_TALK_TONES};
+use crate::career_events::{
+    IndividualFocus, TrainingIntensity, TalkVenue, TeamTalkTone, INDIVIDUAL_TRAINING_SLOTS,
+    TEAM_TALK_TONES,
+};
 use crate::coach::{CoachMode, CoachSettings};
 use crate::competition_editor::{CustomCompetitionDraft, CustomField, CUSTOM_FIELDS};
 use crate::competition_mode::{play_competition, CompetitionOutcome};
@@ -101,6 +104,8 @@ pub enum Screen {
     CareerAcademy,
     /// Semana de trabajo: entrenamiento, charla, cuerpo técnico y selecciones.
     CareerWeek,
+    /// Entrenamiento individual: planes por jugador, foco e intensidad.
+    CareerTraining,
     /// Convocatoria de la selección dirigida (estilo PES).
     CareerNational,
     LegendSetup,
@@ -162,6 +167,7 @@ impl Screen {
             Screen::CareerJobs => "Carrera · Ofertas de trabajo",
             Screen::CareerAcademy => "Carrera · Cantera y desarrollo",
             Screen::CareerWeek => "Carrera · Semana de trabajo",
+            Screen::CareerTraining => "Carrera · Entrenamiento individual",
             Screen::CareerNational => "Carrera · Selección nacional",
             Screen::LegendSetup => "Ser leyenda · Crear jugador",
             Screen::LegendHub => "Ser leyenda",
@@ -215,6 +221,7 @@ impl Screen {
             | Screen::CareerJobs
             | Screen::CareerAcademy
             | Screen::CareerWeek
+            | Screen::CareerTraining
             | Screen::CareerNational => Mode::Career,
             Screen::LegendSetup
             | Screen::LegendHub
@@ -276,6 +283,9 @@ impl Screen {
             Screen::CareerWeek => {
                 "Entrenamiento semanal, charla de equipo, cuerpo técnico y selecciones."
             }
+            Screen::CareerTraining => {
+                "Planes individuales por jugador: foco, habilidad objetivo e intensidad (cupos limitados)."
+            }
             Screen::CareerNational => {
                 "Convocatoria de la selección: armá la lista, alineación y confirmá antes del partido."
             }
@@ -315,7 +325,7 @@ impl Screen {
 }
 
 /// Todas las pantallas (para tests y para el mapa de navegación de la ventana).
-pub const ALL_SCREENS: [Screen; 48] = [
+pub const ALL_SCREENS: [Screen; 49] = [
     Screen::MainMenu,
     Screen::Profile,
     Screen::FriendlySetup,
@@ -338,6 +348,7 @@ pub const ALL_SCREENS: [Screen; 48] = [
     Screen::CareerJobs,
     Screen::CareerAcademy,
     Screen::CareerWeek,
+    Screen::CareerTraining,
     Screen::CareerNational,
     Screen::LegendSetup,
     Screen::LegendHub,
@@ -384,6 +395,8 @@ pub enum PickTarget {
     PlayerTeam(PlayerId),
     SignFreeAgentToTeam(TeamId),
     TrainingPlayer,
+    /// Elige un jugador del plantel para asignarle un plan individual.
+    CareerTrainingPlayer,
     /// Convoca un jugador a la selección `TeamId` (pool de elegibles).
     CallUpNational(TeamId),
 }
@@ -401,6 +414,7 @@ impl PickTarget {
             PickTarget::PlayerTeam(_) => "Transferir jugador",
             PickTarget::SignFreeAgentToTeam(_) => "Fichar agente libre",
             PickTarget::TrainingPlayer => "Elegir jugador para entrenar",
+            PickTarget::CareerTrainingPlayer => "Elegir jugador para el plan individual",
             PickTarget::CallUpNational(_) => "Convocar jugador a la selección",
         }
     }
@@ -586,6 +600,16 @@ pub enum Command {
     DeclineCareerJobs,
     /// Rota el enfoque de entrenamiento semanal.
     CycleCareerTraining,
+    /// Rota el foco del plan individual de un jugador.
+    CycleIndividualFocus(PlayerId),
+    /// Rota la intensidad del plan individual de un jugador.
+    CycleIndividualIntensity(PlayerId),
+    /// Rota el atributo objetivo del plan individual de un jugador.
+    CycleIndividualAbility(PlayerId),
+    /// Cancela el plan individual de un jugador.
+    CancelIndividualTraining(PlayerId),
+    /// Quita los planes individuales ya completados.
+    ClearCompletedIndividualTraining,
     /// Da la charla de la jornada (tono y lugar).
     CareerTalk(TeamTalkTone, TalkVenue),
     /// Acepta una oferta para dirigir una selección.
@@ -1423,6 +1447,14 @@ impl AppState {
                         format!("Enfoque semanal: {focus} (cambiar)"),
                         Action::Run(Command::CycleCareerTraining),
                     ));
+                    items.push(item(
+                        format!(
+                            "Entrenamiento individual ({}/{} cupos)",
+                            career.individual_training.active_count(),
+                            INDIVIDUAL_TRAINING_SLOTS
+                        ),
+                        Action::Navigate(Screen::CareerTraining),
+                    ));
                     items.push(item("Charla de equipo", Action::Heading));
                     for tone in TEAM_TALK_TONES {
                         items.push(item(
@@ -1458,6 +1490,56 @@ impl AppState {
                                 text_name(&self.world, national)
                             ),
                             Action::Navigate(Screen::CareerNational),
+                        ));
+                    }
+                }
+                items.push(item("Volver", Action::Back));
+                items
+            }
+            Screen::CareerTraining => {
+                let mut items = Vec::new();
+                if let Some(career) = &self.career {
+                    items.push(item(
+                        format!(
+                            "Asignar plan a jugador... ({}/{} cupos)",
+                            career.individual_training.active_count(),
+                            INDIVIDUAL_TRAINING_SLOTS
+                        ),
+                        Action::Pick(PickTarget::CareerTrainingPlayer),
+                    ));
+                    if career.individual_training.is_empty() {
+                        items.push(item(
+                            "Sin planes individuales: el plantel sigue el enfoque de equipo",
+                            Action::Heading,
+                        ));
+                    }
+                    for plan in career.individual_training.plans() {
+                        let name = self
+                            .world
+                            .player(plan.player)
+                            .map(|footballer| footballer.name.clone())
+                            .unwrap_or_else(|| format!("#{}", plan.player.0));
+                        items.push(item(
+                            format!("{name} · {} · foco {} (cambiar)", plan.status_label(), plan.focus.label()),
+                            Action::Run(Command::CycleIndividualFocus(plan.player)),
+                        ));
+                        items.push(item(
+                            format!("   habilidad objetivo: {} (cambiar)", plan.ability.label()),
+                            Action::Run(Command::CycleIndividualAbility(plan.player)),
+                        ));
+                        items.push(item(
+                            format!("   intensidad: {} (cambiar)", plan.intensity.label()),
+                            Action::Run(Command::CycleIndividualIntensity(plan.player)),
+                        ));
+                        items.push(item(
+                            "   cancelar plan",
+                            Action::Run(Command::CancelIndividualTraining(plan.player)),
+                        ));
+                    }
+                    if career.individual_training.plans().any(|plan| plan.is_complete()) {
+                        items.push(item(
+                            "Quitar planes completados",
+                            Action::Run(Command::ClearCompletedIndividualTraining),
                         ));
                     }
                 }
@@ -1511,6 +1593,14 @@ impl AppState {
             Screen::CareerSquad => {
                 let mut items = Vec::new();
                 if let Some(career) = &self.career {
+                    items.push(item(
+                        format!(
+                            "Entrenamiento individual ({}/{} cupos)",
+                            career.individual_training.active_count(),
+                            INDIVIDUAL_TRAINING_SLOTS
+                        ),
+                        Action::Navigate(Screen::CareerTraining),
+                    ));
                     let mut squad = career.squad_players(&self.world);
                     squad.sort_by_key(|id| {
                         std::cmp::Reverse(self.world.player(*id).map(|p| p.overall()).unwrap_or(0))
@@ -2499,6 +2589,11 @@ impl AppState {
                         .map(|squad| squad.contains(player.id))
                         .unwrap_or(false)
             }
+            PickTarget::CareerTrainingPlayer => self
+                .career
+                .as_ref()
+                .map(|career| career.squad_players(&self.world).contains(&player.id))
+                .unwrap_or(false),
             _ => true,
         }
     }
@@ -2658,6 +2753,7 @@ impl AppState {
         match target {
             PickTarget::SignFreeAgentToTeam(_)
             | PickTarget::TrainingPlayer
+            | PickTarget::CareerTrainingPlayer
             | PickTarget::CallUpNational(_) => self.navigate(Screen::PlayerPicker),
             _ => self.navigate(Screen::TeamPicker),
         }
@@ -2736,6 +2832,7 @@ impl AppState {
             },
             PickTarget::SignFreeAgentToTeam(_)
             | PickTarget::TrainingPlayer
+            | PickTarget::CareerTrainingPlayer
             | PickTarget::CallUpNational(_)
             | PickTarget::None => Outcome::Redraw,
         }
@@ -2776,6 +2873,30 @@ impl AppState {
                 self.training.player = Some(player);
                 self.back();
                 self.info("jugador elegido para entrenar")
+            }
+            PickTarget::CareerTrainingPlayer => {
+                let name = self
+                    .world
+                    .player(player)
+                    .map(|footballer| footballer.name.clone())
+                    .unwrap_or_else(|| format!("#{}", player.0));
+                let result = match self.career.as_mut() {
+                    Some(career) => career.assign_individual_training(
+                        player,
+                        IndividualFocus::Finishing,
+                        TrainingIntensity::Normal,
+                    ),
+                    None => Err("no hay carrera activa".into()),
+                };
+                match result {
+                    Ok(()) => {
+                        self.back();
+                        self.info(format!(
+                            "{name}: plan individual asignado (Definición · Normal)"
+                        ))
+                    }
+                    Err(error) => self.error(error),
+                }
             }
             PickTarget::CallUpNational(selection) => {
                 let name = self
@@ -3653,6 +3774,60 @@ impl AppState {
                     None => self.info("enfoque semanal desactivado"),
                 }
             }
+            Command::CycleIndividualFocus(player) => {
+                let result = self
+                    .career
+                    .as_mut()
+                    .and_then(|career| career.cycle_individual_focus(player));
+                match result {
+                    Some(focus) => self.info(format!("foco individual: {}", focus.label())),
+                    None => self.error("ese jugador no tiene plan individual"),
+                }
+            }
+            Command::CycleIndividualIntensity(player) => {
+                let result = self
+                    .career
+                    .as_mut()
+                    .and_then(|career| career.cycle_individual_intensity(player));
+                match result {
+                    Some(intensity) => self.info(format!(
+                        "intensidad: {} · {}",
+                        intensity.label(),
+                        intensity.description()
+                    )),
+                    None => self.error("ese jugador no tiene plan individual"),
+                }
+            }
+            Command::CycleIndividualAbility(player) => {
+                let result = self
+                    .career
+                    .as_mut()
+                    .and_then(|career| career.cycle_individual_ability(player));
+                match result {
+                    Some(ability) => self.info(format!("habilidad objetivo: {}", ability.label())),
+                    None => self.error("ese jugador no tiene plan individual"),
+                }
+            }
+            Command::CancelIndividualTraining(player) => {
+                let cancelled = self
+                    .career
+                    .as_mut()
+                    .map(|career| career.cancel_individual_training(player))
+                    .unwrap_or(false);
+                if cancelled {
+                    self.info("plan individual cancelado")
+                } else {
+                    self.error("ese jugador no tiene plan individual")
+                }
+            }
+            Command::ClearCompletedIndividualTraining => {
+                let removed = self
+                    .career
+                    .as_mut()
+                    .map(|career| career.clear_completed_individual_training())
+                    .unwrap_or(0);
+                self.info(format!("{removed} plan(es) completado(s) quitado(s)"))
+            }
             Command::CareerTalk(tone, venue) => {
                 match self.run_career(|career, world| career.hold_talk(world, tone, venue)) {
                     Ok(outcome) => self.info(outcome.text),
@@ -4521,6 +4696,85 @@ mod tests {
         assert!(state.training.score > 0);
         state.run_command(Command::ResetTraining);
         assert_eq!(state.training.attempts, 0);
+    }
+
+    /// Estado con una carrera activa y un jugador del plantel elegido.
+    fn career_state() -> (AppState, PlayerId) {
+        let mut state = AppState::sample();
+        let team = *state.world.teams.keys().next().unwrap();
+        let career = Career::new(&state.world, team, 11).unwrap();
+        let player = career.squad_players(&state.world)[0];
+        state.career = Some(career);
+        (state, player)
+    }
+
+    #[test]
+    fn career_individual_training_flow_assigns_cycles_and_cancels() {
+        let (mut state, player) = career_state();
+        state.navigate(Screen::CareerTraining);
+        // Asignar desde el selector de jugadores del plantel.
+        state.open_picker(PickTarget::CareerTrainingPlayer);
+        assert_eq!(state.screen, Screen::PlayerPicker);
+        state.pick_player(player);
+        assert_eq!(state.screen, Screen::CareerTraining);
+        let plan = state
+            .career
+            .as_ref()
+            .unwrap()
+            .individual_training
+            .plan(player)
+            .unwrap();
+        assert_eq!(plan.focus, IndividualFocus::Finishing);
+        assert_eq!(plan.intensity, TrainingIntensity::Normal);
+        // La vista muestra estado y progreso esperado.
+        let view = state.view();
+        assert!(view.lines.iter().any(|line| line.contains("en curso")));
+        assert!(view.lines.iter().any(|line| line.contains("esperado")));
+        // Rotar foco, habilidad e intensidad desde el menú.
+        state.run_command(Command::CycleIndividualFocus(player));
+        state.run_command(Command::CycleIndividualAbility(player));
+        state.run_command(Command::CycleIndividualIntensity(player));
+        let plan = state
+            .career
+            .as_ref()
+            .unwrap()
+            .individual_training
+            .plan(player)
+            .unwrap();
+        assert_eq!(plan.focus, IndividualFocus::Passing);
+        assert_eq!(plan.intensity, TrainingIntensity::Hard);
+        assert!(plan.focus.attributes().contains(&plan.ability));
+        // Cancelar libera el cupo y desarma el plan.
+        state.run_command(Command::CancelIndividualTraining(player));
+        assert!(state
+            .career
+            .as_ref()
+            .unwrap()
+            .individual_training
+            .plan(player)
+            .is_none());
+    }
+
+    #[test]
+    fn career_training_picker_lists_only_the_squad() {
+        let (mut state, _) = career_state();
+        let squad = state
+            .career
+            .as_ref()
+            .unwrap()
+            .squad_players(&state.world);
+        state.navigate(Screen::CareerTraining);
+        state.open_picker(PickTarget::CareerTrainingPlayer);
+        let picks: Vec<PlayerId> = state
+            .menu_items()
+            .iter()
+            .filter_map(|item| match item.action {
+                Action::PickPlayer(id) => Some(id),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(picks.len(), squad.len());
+        assert!(picks.iter().all(|id| squad.contains(id)));
     }
 
     #[test]

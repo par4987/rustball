@@ -68,11 +68,15 @@ use rb_data::lifecycle::{
 use rb_sim::quick_simulate;
 
 use crate::awards::{league_awards, SeasonAwards};
+use crate::editor::AttributeKind;
 use crate::career_events::{
     adjust_board_confidence, board_confidence_for_result, board_confidence_for_review,
-    board_confidence_label, developable_players, generate_national_offers, talk_effect, talk_text,
-    CoachingStaff, MatchMood, NationalOffer, TalkOutcome, TalkVenue, TeamTalkTone, TrainingFocus,
+    board_confidence_label, developable_players, generate_national_offers,
+    individual_injury_risk, individual_gain, talk_effect, talk_text, CoachingStaff,
+    IndividualFocus, IndividualPlan, IndividualTrainingBook, MatchMood, NationalOffer,
+    TalkOutcome, TalkVenue, TeamTalkTone, TrainingFocus, TrainingIntensity,
     BOARD_CONFIDENCE_MAX, BOARD_CONFIDENCE_MIN, BOARD_CONFIDENCE_START,
+    INDIVIDUAL_FOCUSES, INDIVIDUAL_TRAINING_SLOTS, TRAINING_INTENSITIES,
 };
 use crate::coach::{CoachMode, CoachSettings};
 use crate::contracts::{
@@ -379,6 +383,8 @@ pub struct Career {
     pub last_retirements: Vec<RetirementRecord>,
     /// Enfoque de entrenamiento semanal; `None` en guardados viejos (sin plan).
     pub training_focus: Option<TrainingFocus>,
+    /// Planes de entrenamiento individual por jugador (cupos limitados).
+    pub individual_training: IndividualTrainingBook,
     /// Moral del plantel (-10..10).
     pub morale: i16,
     /// Confianza de la dirigencia en el proyecto (0..100).
@@ -473,6 +479,7 @@ impl Career {
             last_retirements: Vec::new(),
             // El plan físico es el más neutro de los cinco para arrancar.
             training_focus: Some(TrainingFocus::Physical),
+            individual_training: IndividualTrainingBook::new(),
             morale: 0,
             board_confidence: BOARD_CONFIDENCE_START,
             staff: CoachingStaff::sample(seed, team),
@@ -814,11 +821,11 @@ impl Career {
         let mut news = availability_news;
         if team_played {
             news.extend(self.roll_squad_events(world, seed));
-            self.register_appearances(world);
+            let starters = self.register_appearances(world);
             // La semana de trabajo: el cuerpo técnico suma partidos, el
             // enfoque entrena al plantel y el resultado mueve a la dirigencia.
             self.staff.on_match();
-            self.apply_weekly_training(world);
+            news.extend(self.apply_weekly_training(world, &starters));
             if let Some(own) = played
                 .iter()
                 .find(|played| played.home == self.team || played.away == self.team)
@@ -964,6 +971,135 @@ impl Career {
             Some(focus) => vec![focus.line()],
             None => vec!["Sin enfoque semanal: el plantel no entrena entre fechas.".into()],
         }
+    }
+
+    // -- entrenamiento individual -----------------------------------------
+
+    /// Asigna un plan individual a un jugador (respeta los cupos).
+    pub fn assign_individual_training(
+        &mut self,
+        player: PlayerId,
+        focus: IndividualFocus,
+        intensity: TrainingIntensity,
+    ) -> Result<(), String> {
+        self.individual_training
+            .assign(IndividualPlan::new(player, focus, intensity))
+    }
+
+    /// Rota el foco del plan de un jugador.
+    pub fn cycle_individual_focus(&mut self, player: PlayerId) -> Option<IndividualFocus> {
+        self.individual_training
+            .plan_mut(player)
+            .map(IndividualPlan::cycle_focus)
+    }
+
+    /// Rota la intensidad del plan de un jugador.
+    pub fn cycle_individual_intensity(&mut self, player: PlayerId) -> Option<TrainingIntensity> {
+        self.individual_training
+            .plan_mut(player)
+            .map(IndividualPlan::cycle_intensity)
+    }
+
+    /// Rota el atributo objetivo dentro del foco del plan.
+    pub fn cycle_individual_ability(&mut self, player: PlayerId) -> Option<AttributeKind> {
+        self.individual_training
+            .plan_mut(player)
+            .map(IndividualPlan::cycle_ability)
+    }
+
+    /// Cancela el plan de un jugador. Devuelve si había uno.
+    pub fn cancel_individual_training(&mut self, player: PlayerId) -> bool {
+        self.individual_training.cancel(player)
+    }
+
+    /// Quita los planes ya completados.
+    pub fn clear_completed_individual_training(&mut self) -> usize {
+        self.individual_training.clear_completed()
+    }
+
+    /// Progreso esperado por semana del plan de un jugador.
+    pub fn individual_expected_gain(&self, player: PlayerId) -> Option<u32> {
+        let plan = self.individual_training.plan(player)?;
+        let played = self.appearances.get(&player).copied().unwrap_or(0) > 0;
+        Some(plan.expected_gain(self.staff.development_bonus(), played))
+    }
+
+    /// Resumen corto de los planes individuales para la semana de trabajo.
+    pub fn individual_training_summary(&self, world: &World) -> Vec<String> {
+        let mut lines = vec![format!(
+            "Planes individuales: {}/{} cupos",
+            self.individual_training.active_count(),
+            INDIVIDUAL_TRAINING_SLOTS
+        )];
+        if self.individual_training.is_empty() {
+            lines.push("Sin planes individuales: el plantel sigue el enfoque de equipo.".into());
+            return lines;
+        }
+        for plan in self.individual_training.plans() {
+            let name = world
+                .player(plan.player)
+                .map(|footballer| footballer.name.clone())
+                .unwrap_or_else(|| format!("#{}", plan.player.0));
+            lines.push(format!(
+                "· {name}: {} · {} · {} · {}/{} semanas",
+                plan.focus.label(),
+                plan.intensity.label(),
+                plan.status_label(),
+                plan.weeks,
+                crate::career_events::INDIVIDUAL_PLAN_WEEKS
+            ));
+        }
+        lines
+    }
+
+    /// Pantalla completa de entrenamiento individual: cupos, catálogo y planes.
+    pub fn individual_training_lines(&self, world: &World) -> Vec<String> {
+        let mut lines = vec![
+            format!(
+                "Entrenamiento individual · {}/{} cupos",
+                self.individual_training.active_count(),
+                INDIVIDUAL_TRAINING_SLOTS
+            ),
+            format!(
+                "Focos: {}",
+                INDIVIDUAL_FOCUSES
+                    .iter()
+                    .map(|focus| focus.label())
+                    .collect::<Vec<_>>()
+                    .join(" · ")
+            ),
+            format!(
+                "Intensidades: {}",
+                TRAINING_INTENSITIES
+                    .iter()
+                    .map(|intensity| format!(
+                        "{} (+{} desarrollo, -{} condición)",
+                        intensity.label(),
+                        intensity.development(),
+                        intensity.fatigue()
+                    ))
+                    .collect::<Vec<_>>()
+                    .join(" · ")
+            ),
+            "El plan se aplica al avanzar la jornada: suma al atributo objetivo, más si el jugador juega minutos y si el cuerpo técnico acompaña."
+                .into(),
+        ];
+        if self.individual_training.is_empty() {
+            lines.push(
+                "Sin planes individuales: asigná uno con «Asignar plan a jugador».".into(),
+            );
+            return lines;
+        }
+        let staff_bonus = self.staff.development_bonus();
+        for plan in self.individual_training.plans() {
+            let name = world
+                .player(plan.player)
+                .map(|footballer| footballer.name.clone())
+                .unwrap_or_else(|| format!("#{}", plan.player.0));
+            let played = self.appearances.get(&plan.player).copied().unwrap_or(0) > 0;
+            lines.push(plan.line(&name, staff_bonus, played));
+        }
+        lines
     }
 
     /// Último resultado del equipo propio en la carrera (liga o copa).
@@ -1211,6 +1347,9 @@ impl Career {
         let mut lines = vec!["Entrenamiento semanal".to_string()];
         lines.extend(self.training_lines());
         lines.push(String::new());
+        lines.push("Entrenamiento individual".into());
+        lines.extend(self.individual_training_summary(world));
+        lines.push(String::new());
         lines.push("Charla de la jornada".into());
         match &self.last_talk {
             Some(talk) => lines.push(talk.text.clone()),
@@ -1245,49 +1384,115 @@ impl Career {
     /// exactamente el mismo desarrollo. Los cupos de desarrollo salen del
     /// enfoque, del cuerpo técnico y de la moral, y se reparten entre los
     /// jugadores de hasta 25 años que no llegaron a su techo de potencial.
-    fn apply_weekly_training(&mut self, world: &mut World) {
-        let Some(focus) = self.training_focus else {
-            return;
-        };
-        let effect = focus.effect();
+    fn apply_weekly_training(&mut self, world: &mut World, starters: &[PlayerId]) -> Vec<String> {
+        let mut news = Vec::new();
         let squad = self.squad_players(world);
-        for player in &squad {
-            if let Some(footballer) = world.player_mut(*player) {
-                footballer.condition =
-                    (footballer.condition as i16 + effect.condition as i16).clamp(1, 100) as u8;
-                footballer.form =
-                    (footballer.form as i16 + (effect.morale / 2) as i16).clamp(-5, 5) as i8;
+        self.individual_training.retain_players(&squad);
+        if let Some(focus) = self.training_focus {
+            let effect = focus.effect();
+            for player in &squad {
+                if let Some(footballer) = world.player_mut(*player) {
+                    footballer.condition =
+                        (footballer.condition as i16 + effect.condition as i16).clamp(1, 100) as u8;
+                    footballer.form =
+                        (footballer.form as i16 + (effect.morale / 2) as i16).clamp(-5, 5) as i8;
+                }
+            }
+            let slots = (effect.development
+                + effect.youth
+                + self.staff.development_bonus() as i8
+                + (self.morale / 4) as i8)
+                .max(0) as usize;
+            if slots > 0 {
+                let mut rng = Rng::from_parts(
+                    self.seed ^ 0x7A41_2017,
+                    ((self.season as u64) << 32) ^ (self.round as u64),
+                );
+                let mut candidates = developable_players(world, &squad);
+                rng.shuffle(&mut candidates);
+                let attributes = focus.attributes();
+                for player in candidates.into_iter().take(slots) {
+                    let potential = self.lifecycle.potential(player).unwrap_or(99);
+                    let Some(footballer) = world.player_mut(player) else {
+                        continue;
+                    };
+                    if footballer.overall() >= potential {
+                        continue;
+                    }
+                    let attribute = attributes[rng.range_usize(0, attributes.len() - 1)];
+                    let current = attribute.get(&footballer.attributes);
+                    if current < 99 {
+                        attribute.set(&mut footballer.attributes, current + 1);
+                    }
+                }
             }
         }
-        let slots = (effect.development
-            + effect.youth
-            + self.staff.development_bonus() as i8
-            + (self.morale / 4) as i8)
-            .max(0) as usize;
-        if slots == 0 {
-            return;
-        }
-        let mut rng = Rng::from_parts(
-            self.seed ^ 0x7A41_2017,
-            ((self.season as u64) << 32) ^ (self.round as u64),
-        );
-        let mut candidates = developable_players(world, &squad);
-        rng.shuffle(&mut candidates);
-        let attributes = focus.attributes();
-        for player in candidates.into_iter().take(slots) {
+        // Planes individuales: cada uno desarrolla su atributo objetivo y cansa
+        // según la intensidad; los cupos ya están limitados al asignarlos.
+        let plans: Vec<IndividualPlan> = self.individual_training.active_plans().cloned().collect();
+        let staff_bonus = self.staff.development_bonus();
+        for plan in plans {
+            let player = plan.player;
+            let played = starters.contains(&player);
+            let gain = individual_gain(plan.intensity, staff_bonus, played);
+            let fatigue = plan.intensity.fatigue() as i16;
             let potential = self.lifecycle.potential(player).unwrap_or(99);
-            let Some(footballer) = world.player_mut(player) else {
-                continue;
-            };
-            if footballer.overall() >= potential {
-                continue;
+            if let Some(footballer) = world.player_mut(player) {
+                footballer.condition =
+                    (footballer.condition as i16 - fatigue).clamp(1, 100) as u8;
+                if footballer.overall() < potential {
+                    let mut order: Vec<AttributeKind> = vec![plan.ability];
+                    order.extend(
+                        plan.focus
+                            .attributes()
+                            .iter()
+                            .copied()
+                            .filter(|attribute| *attribute != plan.ability),
+                    );
+                    let mut remaining = gain;
+                    for attribute in order {
+                        if remaining == 0 {
+                            break;
+                        }
+                        let current = attribute.get(&footballer.attributes);
+                        if current < 99 {
+                            attribute.set(&mut footballer.attributes, current + 1);
+                            remaining -= 1;
+                        }
+                    }
+                }
             }
-            let attribute = attributes[rng.range_usize(0, attributes.len() - 1)];
-            let current = attribute.get(&footballer.attributes);
-            if current < 99 {
-                attribute.set(&mut footballer.attributes, current + 1);
+            let risk = individual_injury_risk(plan.intensity, staff_bonus);
+            if risk > 0.0 && self.status.injury(player).is_none() {
+                let mut rng = Rng::from_parts(
+                    self.seed ^ 0x7EA1_2017,
+                    (((self.season as u64) << 32) ^ ((self.round as u64) << 16)) ^ player.0 as u64,
+                );
+                if let Some(injury) = Injury::roll(&mut rng, risk) {
+                    self.status.injuries.insert(player, injury);
+                    let name = world
+                        .player(player)
+                        .map(|footballer| footballer.name.clone())
+                        .unwrap_or_default();
+                    news.push(format!("{name} lesionado en el plan individual: {}", injury.label()));
+                }
+            }
+            if let Some(entry) = self.individual_training.plan_mut(player) {
+                entry.progress += gain;
+                entry.weeks = entry.weeks.saturating_add(1);
+                if entry.is_complete() {
+                    let name = world
+                        .player(player)
+                        .map(|footballer| footballer.name.clone())
+                        .unwrap_or_default();
+                    news.push(format!(
+                        "{name} completó su plan individual de {}",
+                        entry.focus.label()
+                    ));
+                }
             }
         }
+        news
     }
 
     /// Mueve la confianza de la dirigencia con el resultado del partido.
@@ -1589,6 +1794,9 @@ impl Career {
         self.finished = false;
         self.objectives = board_objectives(world, self.team, self.competition);
         self.appearances.clear();
+        self.individual_training
+            .retain_players(&self.squad_players(world));
+        self.individual_training.clear_completed();
 
         // Mercado nuevo: pretemporada con ofertas frescas y noticias del resto.
         self.market.window = TransferWindow::for_round(0, 0);
@@ -2092,6 +2300,8 @@ impl Career {
                 world.transfer_player(player, Some(buyer))?;
                 self.contracts.remove(player);
                 self.status.retain_players(&self.squad_players(world));
+                self.individual_training
+                    .retain_players(&self.squad_players(world));
                 if let Some(club) = world.team_mut(self.team) {
                     club.budget = club.budget.saturating_add(fee);
                 }
@@ -2111,6 +2321,8 @@ impl Career {
                 world.transfer_player(player, None)?;
                 self.contracts.remove(player);
                 self.status.retain_players(&self.squad_players(world));
+                self.individual_training
+                    .retain_players(&self.squad_players(world));
                 self.market
                     .push_news(format!("{} quedó libre", target.name));
                 Ok(format!(
@@ -2671,7 +2883,10 @@ impl Career {
     }
 
     /// Suma un partido jugado a los once titulares disponibles (rendimiento).
-    fn register_appearances(&mut self, world: &World) {
+    ///
+    /// Devuelve los titulares para que el entrenamiento individual sepa quién
+    /// sumó minutos.
+    fn register_appearances(&mut self, world: &World) -> Vec<PlayerId> {
         let mut available: Vec<PlayerId> = self
             .squad_players(world)
             .into_iter()
@@ -2683,9 +2898,12 @@ impl Career {
                 player.0,
             )
         });
+        let mut starters = Vec::new();
         for player in available.into_iter().take(11) {
             *self.appearances.entry(player).or_insert(0) += 1;
+            starters.push(player);
         }
+        starters
     }
 
     /// Devuelve los cedidos a su club de origen antes del cierre de temporada.
@@ -2868,6 +3086,7 @@ impl Career {
                     .map(|focus| jstr(focus.key()))
                     .unwrap_or(Json::Null),
             ),
+            ("individual_training", self.individual_training.to_json()),
             ("morale", jnum(self.morale as f64)),
             ("board_confidence", jnum(self.board_confidence as f64)),
             ("staff", self.staff.to_json()),
@@ -3026,6 +3245,11 @@ impl Career {
                 .get("training_focus")
                 .and_then(|value| value.as_str())
                 .and_then(TrainingFocus::from_key),
+            // Los guardados viejos no tienen planes individuales: arrancan vacíos.
+            individual_training: match j.get("individual_training") {
+                None | Some(Json::Null) => IndividualTrainingBook::new(),
+                Some(value) => IndividualTrainingBook::from_json(value)?,
+            },
             morale: j
                 .get("morale")
                 .and_then(|value| value.as_f64())
@@ -4823,6 +5047,224 @@ mod tests {
             average_condition(&world_a, &squad) < average_condition(&world_b, &squad),
             "el enfoque de ataque baja la condición"
         );
+    }
+
+    // -- entrenamiento individual ----------------------------------------
+
+    /// Jugador joven con margen de potencial y un atributo objetivo bajo.
+    fn training_candidate(career: &Career, world: &World) -> (PlayerId, AttributeKind) {
+        let squad = career.squad_players(world);
+        let player = squad
+            .iter()
+            .copied()
+            .find(|player| {
+                world
+                    .player(*player)
+                    .map(|footballer| {
+                        footballer.overall() < career.potential_of(*player).unwrap_or(99)
+                            && footballer.attributes.finishing < 90
+                    })
+                    .unwrap_or(false)
+            })
+            .unwrap_or(squad[0]);
+        (player, AttributeKind::Finishing)
+    }
+
+    #[test]
+    fn individual_plan_develops_target_attribute_more_than_team_focus_alone() {
+        let world = World::sample();
+        let team = *world.teams.keys().next().unwrap();
+        let mut planned_world = world.clone();
+        let mut unplanned_world = world.clone();
+        let mut planned = Career::new(&world, team, 4242).unwrap();
+        let mut unplanned = Career::new(&world, team, 4242).unwrap();
+        // Enfoque físico: el desarrollo del equipo no toca la definición.
+        planned.set_training_focus(Some(TrainingFocus::Physical));
+        unplanned.set_training_focus(Some(TrainingFocus::Physical));
+        let (player, ability) = training_candidate(&planned, &world);
+        planned
+            .assign_individual_training(player, IndividualFocus::Finishing, TrainingIntensity::Hard)
+            .unwrap();
+        planned.individual_training.plan_mut(player).unwrap().ability = ability;
+        let start = ability.get(&world.player(player).unwrap().attributes);
+        for round in 0..8u64 {
+            planned.play_next_round(&mut planned_world, 900 + round).unwrap();
+            unplanned
+                .play_next_round(&mut unplanned_world, 900 + round)
+                .unwrap();
+        }
+        let planned_value = ability.get(&planned_world.player(player).unwrap().attributes);
+        let unplanned_value = ability.get(&unplanned_world.player(player).unwrap().attributes);
+        assert!(
+            planned_value > unplanned_value,
+            "el plan tiene que subir más el atributo objetivo: {planned_value} vs {unplanned_value} (arrancó {start})"
+        );
+    }
+
+    #[test]
+    fn hard_individual_plan_fatigues_more_than_light() {
+        let world = World::sample();
+        let team = *world.teams.keys().next().unwrap();
+        let mut hard_world = world.clone();
+        let mut light_world = world.clone();
+        let mut hard = Career::new(&world, team, 808).unwrap();
+        let mut light = Career::new(&world, team, 808).unwrap();
+        hard.set_training_focus(Some(TrainingFocus::Physical));
+        light.set_training_focus(Some(TrainingFocus::Physical));
+        let player = hard.squad_players(&world)[0];
+        hard.assign_individual_training(player, IndividualFocus::Pace, TrainingIntensity::Hard)
+            .unwrap();
+        light
+            .assign_individual_training(player, IndividualFocus::Pace, TrainingIntensity::Light)
+            .unwrap();
+        for round in 0..5u64 {
+            hard.play_next_round(&mut hard_world, 400 + round).unwrap();
+            light.play_next_round(&mut light_world, 400 + round).unwrap();
+        }
+        let hard_condition = hard_world.player(player).unwrap().condition;
+        let light_condition = light_world.player(player).unwrap().condition;
+        assert!(
+            hard_condition < light_condition,
+            "la intensidad alta cansa más: {hard_condition} vs {light_condition}"
+        );
+    }
+
+    #[test]
+    fn cancelled_individual_plan_does_not_apply() {
+        let world = World::sample();
+        let team = *world.teams.keys().next().unwrap();
+        let mut cancelled_world = world.clone();
+        let mut control_world = world.clone();
+        let mut cancelled = Career::new(&world, team, 55).unwrap();
+        let mut control = Career::new(&world, team, 55).unwrap();
+        cancelled.set_training_focus(Some(TrainingFocus::Physical));
+        control.set_training_focus(Some(TrainingFocus::Physical));
+        let player = cancelled.squad_players(&world)[0];
+        cancelled
+            .assign_individual_training(player, IndividualFocus::Pace, TrainingIntensity::Hard)
+            .unwrap();
+        assert!(cancelled.cancel_individual_training(player));
+        assert!(cancelled.individual_training.plan(player).is_none());
+        for round in 0..4u64 {
+            cancelled
+                .play_next_round(&mut cancelled_world, 120 + round)
+                .unwrap();
+            control
+                .play_next_round(&mut control_world, 120 + round)
+                .unwrap();
+        }
+        assert_eq!(
+            cancelled.to_json().to_string_pretty(),
+            control.to_json().to_string_pretty(),
+            "un plan cancelado no deja rastro"
+        );
+    }
+
+    #[test]
+    fn individual_training_is_deterministic() {
+        let world = World::sample();
+        let team = *world.teams.keys().next().unwrap();
+        let mut world_a = world.clone();
+        let mut world_b = world.clone();
+        let mut career_a = Career::new(&world, team, 321).unwrap();
+        let mut career_b = Career::new(&world, team, 321).unwrap();
+        let player = career_a.squad_players(&world)[0];
+        for career in [&mut career_a, &mut career_b] {
+            career
+                .assign_individual_training(
+                    player,
+                    IndividualFocus::Passing,
+                    TrainingIntensity::Normal,
+                )
+                .unwrap();
+        }
+        for round in 0..5u64 {
+            career_a.play_next_round(&mut world_a, 700 + round).unwrap();
+            career_b.play_next_round(&mut world_b, 700 + round).unwrap();
+        }
+        assert_eq!(
+            career_a.to_json().to_string_pretty(),
+            career_b.to_json().to_string_pretty()
+        );
+        assert_eq!(
+            world_a.player(player).unwrap().attributes,
+            world_b.player(player).unwrap().attributes
+        );
+    }
+
+    #[test]
+    fn individual_training_slots_are_limited_in_career() {
+        let (world, mut career) = career_for_sample();
+        let squad = career.squad_players(&world);
+        assert!(squad.len() > INDIVIDUAL_TRAINING_SLOTS);
+        for player in squad.iter().take(INDIVIDUAL_TRAINING_SLOTS) {
+            career
+                .assign_individual_training(
+                    *player,
+                    IndividualFocus::Passing,
+                    TrainingIntensity::Normal,
+                )
+                .unwrap();
+        }
+        let error = career
+            .assign_individual_training(
+                squad[INDIVIDUAL_TRAINING_SLOTS],
+                IndividualFocus::Pace,
+                TrainingIntensity::Hard,
+            )
+            .unwrap_err();
+        assert!(error.contains("cupo"), "{error}");
+        assert_eq!(
+            career.individual_training.active_count(),
+            INDIVIDUAL_TRAINING_SLOTS
+        );
+    }
+
+    #[test]
+    fn individual_training_persists_and_old_saves_default_to_empty() {
+        let (world, mut career) = career_for_sample();
+        let player = career.squad_players(&world)[0];
+        career
+            .assign_individual_training(
+                player,
+                IndividualFocus::Technique,
+                TrainingIntensity::Hard,
+            )
+            .unwrap();
+        let loaded = Career::from_json(&career.to_json()).unwrap();
+        assert_eq!(loaded.individual_training, career.individual_training);
+        assert_eq!(
+            loaded.individual_training.plan(player).unwrap().focus,
+            IndividualFocus::Technique
+        );
+
+        // Guardado viejo sin el campo: arranca sin planes y se puede jugar.
+        let Json::Obj(mut fields) = career.to_json() else {
+            panic!("la carrera no es un objeto");
+        };
+        fields.retain(|(key, _)| key.as_str() != "individual_training");
+        let mut old = Career::from_json(&Json::Obj(fields)).unwrap();
+        assert!(old.individual_training.is_empty());
+        old.play_next_round(&mut world.clone(), 3).unwrap();
+    }
+
+    #[test]
+    fn career_save_keeps_individual_training_plans() {
+        let (world, mut career) = career_for_sample();
+        let player = career.squad_players(&world)[0];
+        career
+            .assign_individual_training(player, IndividualFocus::Pace, TrainingIntensity::Normal)
+            .unwrap();
+        let pack = CareerSave {
+            world: world.clone(),
+            career,
+        };
+        let loaded = CareerSave::from_json(&pack.to_json()).unwrap();
+        assert_eq!(
+            loaded.career.individual_training,
+            pack.career.individual_training
+        );
+        assert!(loaded.career.individual_training.plan(player).is_some());
     }
 
     #[test]

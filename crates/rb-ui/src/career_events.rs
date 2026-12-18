@@ -876,6 +876,441 @@ pub fn developable_players(world: &World, squad: &[PlayerId]) -> Vec<PlayerId> {
 }
 
 // ---------------------------------------------------------------------------
+// Entrenamiento individual por jugador
+// ---------------------------------------------------------------------------
+
+/// Foco de un plan de entrenamiento individual.
+///
+/// Cada foco entrena un grupo chico de atributos del catálogo de `rb-data`
+/// ([`rb_data::Attributes`]); el primero es el atributo objetivo por defecto.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum IndividualFocus {
+    Finishing,
+    Passing,
+    Pace,
+    Physical,
+    Defending,
+    Stamina,
+    Technique,
+}
+
+/// Los siete focos, en orden estable para menús.
+pub const INDIVIDUAL_FOCUSES: [IndividualFocus; 7] = [
+    IndividualFocus::Finishing,
+    IndividualFocus::Passing,
+    IndividualFocus::Pace,
+    IndividualFocus::Physical,
+    IndividualFocus::Defending,
+    IndividualFocus::Stamina,
+    IndividualFocus::Technique,
+];
+
+impl IndividualFocus {
+    pub fn label(self) -> &'static str {
+        match self {
+            IndividualFocus::Finishing => "Definición",
+            IndividualFocus::Passing => "Pase",
+            IndividualFocus::Pace => "Velocidad",
+            IndividualFocus::Physical => "Físico",
+            IndividualFocus::Defending => "Defensa",
+            IndividualFocus::Stamina => "Resistencia",
+            IndividualFocus::Technique => "Técnica",
+        }
+    }
+
+    /// Clave estable de guardado (no se traduce nunca).
+    pub fn key(self) -> &'static str {
+        match self {
+            IndividualFocus::Finishing => "finishing",
+            IndividualFocus::Passing => "passing",
+            IndividualFocus::Pace => "pace",
+            IndividualFocus::Physical => "physical",
+            IndividualFocus::Defending => "defending",
+            IndividualFocus::Stamina => "stamina",
+            IndividualFocus::Technique => "technique",
+        }
+    }
+
+    pub fn from_key(key: &str) -> Option<Self> {
+        INDIVIDUAL_FOCUSES
+            .iter()
+            .copied()
+            .find(|focus| focus.key() == key)
+    }
+
+    /// Foco siguiente en el ciclo de menú.
+    pub fn next(self) -> Self {
+        let index = INDIVIDUAL_FOCUSES
+            .iter()
+            .position(|focus| *focus == self)
+            .unwrap_or(0);
+        INDIVIDUAL_FOCUSES[(index + 1) % INDIVIDUAL_FOCUSES.len()]
+    }
+
+    pub fn description(self) -> &'static str {
+        match self {
+            IndividualFocus::Finishing => "Remate y definición: aprende a convertir.",
+            IndividualFocus::Passing => "Pase y visión: mejor distribución.",
+            IndividualFocus::Pace => "Ritmo y aceleración: gana la espalda.",
+            IndividualFocus::Physical => "Físico y resistencia: aguanta el roce.",
+            IndividualFocus::Defending => "Defensa y quite: cierra el arco.",
+            IndividualFocus::Stamina => "Resistencia y físico: llega al final.",
+            IndividualFocus::Technique => "Gambeta y control: más fino con la pelota.",
+        }
+    }
+
+    /// Atributos que entrena el foco, en orden de prioridad.
+    pub fn attributes(self) -> &'static [AttributeKind] {
+        match self {
+            IndividualFocus::Finishing => &[AttributeKind::Finishing, AttributeKind::Shooting],
+            IndividualFocus::Passing => &[AttributeKind::Passing, AttributeKind::Vision],
+            IndividualFocus::Pace => &[AttributeKind::Pace, AttributeKind::Acceleration],
+            IndividualFocus::Physical => &[AttributeKind::Physical, AttributeKind::Stamina],
+            IndividualFocus::Defending => &[AttributeKind::Defending, AttributeKind::Tackling],
+            IndividualFocus::Stamina => &[AttributeKind::Stamina, AttributeKind::Physical],
+            IndividualFocus::Technique => &[AttributeKind::Dribbling, AttributeKind::BallControl],
+        }
+    }
+}
+
+/// Intensidad de un plan individual.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum TrainingIntensity {
+    Light,
+    Normal,
+    Hard,
+}
+
+/// Las tres intensidades, de menor a mayor.
+pub const TRAINING_INTENSITIES: [TrainingIntensity; 3] = [
+    TrainingIntensity::Light,
+    TrainingIntensity::Normal,
+    TrainingIntensity::Hard,
+];
+
+impl TrainingIntensity {
+    pub fn label(self) -> &'static str {
+        match self {
+            TrainingIntensity::Light => "Suave",
+            TrainingIntensity::Normal => "Normal",
+            TrainingIntensity::Hard => "Intensa",
+        }
+    }
+
+    pub fn key(self) -> &'static str {
+        match self {
+            TrainingIntensity::Light => "light",
+            TrainingIntensity::Normal => "normal",
+            TrainingIntensity::Hard => "hard",
+        }
+    }
+
+    pub fn from_key(key: &str) -> Option<Self> {
+        TRAINING_INTENSITIES
+            .iter()
+            .copied()
+            .find(|intensity| intensity.key() == key)
+    }
+
+    pub fn next(self) -> Self {
+        let index = TRAINING_INTENSITIES
+            .iter()
+            .position(|intensity| *intensity == self)
+            .unwrap_or(0);
+        TRAINING_INTENSITIES[(index + 1) % TRAINING_INTENSITIES.len()]
+    }
+
+    /// Puntos de desarrollo base por semana.
+    pub fn development(self) -> u32 {
+        match self {
+            TrainingIntensity::Light => 1,
+            TrainingIntensity::Normal => 2,
+            TrainingIntensity::Hard => 3,
+        }
+    }
+
+    /// Cansancio que resta a la condición física por semana.
+    pub fn fatigue(self) -> u8 {
+        match self {
+            TrainingIntensity::Light => 0,
+            TrainingIntensity::Normal => 1,
+            TrainingIntensity::Hard => 3,
+        }
+    }
+
+    /// Riesgo base de lesión por semana (0..1).
+    pub fn injury_risk(self) -> f32 {
+        match self {
+            TrainingIntensity::Light => 0.0,
+            TrainingIntensity::Normal => 0.012,
+            TrainingIntensity::Hard => 0.04,
+        }
+    }
+
+    pub fn description(self) -> &'static str {
+        match self {
+            TrainingIntensity::Light => "Suave: poco progreso, sin cansancio.",
+            TrainingIntensity::Normal => "Normal: progreso parejo y algo de cansancio.",
+            TrainingIntensity::Hard => "Intensa: más progreso, más cansancio y riesgo de lesión.",
+        }
+    }
+}
+
+/// Cupos de planes individuales activos a la vez.
+pub const INDIVIDUAL_TRAINING_SLOTS: usize = 4;
+/// Semanas que dura un plan antes de completarse.
+pub const INDIVIDUAL_PLAN_WEEKS: u8 = 6;
+
+/// Puntos de desarrollo que rinde una semana de plan individual.
+///
+/// Reglas deterministas: la intensidad manda, el cuerpo técnico suma (cupos
+/// extra como en el entrenamiento de equipo) y jugar minutos suma uno más.
+pub fn individual_gain(
+    intensity: TrainingIntensity,
+    staff_bonus: u8,
+    played_minutes: bool,
+) -> u32 {
+    intensity.development() + staff_bonus as u32 + u32::from(played_minutes)
+}
+
+/// Riesgo de lesión de una semana de plan individual.
+///
+/// La intensidad fija la base y la organización del cuerpo técnico la baja;
+/// nunca queda negativa.
+pub fn individual_injury_risk(intensity: TrainingIntensity, staff_bonus: u8) -> f32 {
+    (intensity.injury_risk() - staff_bonus as f32 * 0.005).max(0.0)
+}
+
+/// Plan de entrenamiento de un jugador.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IndividualPlan {
+    pub player: PlayerId,
+    pub focus: IndividualFocus,
+    /// Atributo objetivo dentro del catálogo de `rb-data`.
+    pub ability: AttributeKind,
+    pub intensity: TrainingIntensity,
+    /// Semanas aplicadas desde que se asignó.
+    pub weeks: u8,
+    /// Puntos de desarrollo acumulados.
+    pub progress: u32,
+}
+
+impl IndividualPlan {
+    /// Plan nuevo con el atributo objetivo principal del foco.
+    pub fn new(player: PlayerId, focus: IndividualFocus, intensity: TrainingIntensity) -> Self {
+        Self {
+            player,
+            focus,
+            ability: focus.attributes()[0],
+            intensity,
+            weeks: 0,
+            progress: 0,
+        }
+    }
+
+    /// ¿Ya cumplió sus semanas? Un plan completado no consume cupo ni entrena.
+    pub fn is_complete(&self) -> bool {
+        self.weeks >= INDIVIDUAL_PLAN_WEEKS
+    }
+
+    pub fn status_label(&self) -> &'static str {
+        if self.is_complete() {
+            "completado"
+        } else {
+            "en curso"
+        }
+    }
+
+    /// Rota el foco y repara el atributo objetivo si no pertenece al foco.
+    pub fn cycle_focus(&mut self) -> IndividualFocus {
+        self.focus = self.focus.next();
+        if !self.focus.attributes().contains(&self.ability) {
+            self.ability = self.focus.attributes()[0];
+        }
+        self.focus
+    }
+
+    pub fn cycle_intensity(&mut self) -> TrainingIntensity {
+        self.intensity = self.intensity.next();
+        self.intensity
+    }
+
+    /// Rota el atributo objetivo dentro de los atributos del foco.
+    pub fn cycle_ability(&mut self) -> AttributeKind {
+        let attributes = self.focus.attributes();
+        let index = attributes
+            .iter()
+            .position(|attribute| *attribute == self.ability)
+            .unwrap_or(0);
+        self.ability = attributes[(index + 1) % attributes.len()];
+        self.ability
+    }
+
+    /// Progreso esperado por semana con el cuerpo técnico actual.
+    pub fn expected_gain(&self, staff_bonus: u8, played: bool) -> u32 {
+        individual_gain(self.intensity, staff_bonus, played)
+    }
+
+    /// Línea de la pantalla con estado, progreso y expectativa.
+    pub fn line(&self, name: &str, staff_bonus: u8, played: bool) -> String {
+        format!(
+            "· {name}: {} · {} · {} · {}/{} semanas · esperado +{}/semana · acumulado {}",
+            self.status_label(),
+            self.focus.label(),
+            self.intensity.label(),
+            self.weeks,
+            INDIVIDUAL_PLAN_WEEKS,
+            self.expected_gain(staff_bonus, played),
+            self.progress
+        )
+    }
+
+    pub fn to_json(&self) -> Json {
+        obj(vec![
+            ("player", num(self.player.0 as f64)),
+            ("focus", text(self.focus.key())),
+            ("ability", text(self.ability.key())),
+            ("intensity", text(self.intensity.key())),
+            ("weeks", num(self.weeks as f64)),
+            ("progress", num(self.progress as f64)),
+        ])
+    }
+
+    pub fn from_json(j: &Json) -> Result<Self, String> {
+        let focus = IndividualFocus::from_key(&read_text(j, "focus")?)
+            .ok_or("foco individual desconocido")?;
+        let ability = AttributeKind::from_key(&read_text(j, "ability")?)
+            .ok_or("atributo objetivo desconocido")?;
+        let intensity = TrainingIntensity::from_key(&read_text(j, "intensity")?)
+            .ok_or("intensidad de entrenamiento desconocida")?;
+        Ok(Self {
+            player: PlayerId(read_u32(j, "player")?),
+            focus,
+            ability,
+            intensity,
+            weeks: read_u8_opt(j, "weeks")
+                .unwrap_or(0)
+                .min(INDIVIDUAL_PLAN_WEEKS),
+            progress: read_u32_opt(j, "progress").unwrap_or(0),
+        })
+    }
+}
+
+/// Planes individuales del plantel, uno por jugador.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct IndividualTrainingBook {
+    plans: std::collections::BTreeMap<PlayerId, IndividualPlan>,
+}
+
+impl IndividualTrainingBook {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Planes en orden estable de jugador.
+    pub fn plans(&self) -> impl Iterator<Item = &IndividualPlan> + '_ {
+        self.plans.values()
+    }
+
+    pub fn plan(&self, player: PlayerId) -> Option<&IndividualPlan> {
+        self.plans.get(&player)
+    }
+
+    pub fn plan_mut(&mut self, player: PlayerId) -> Option<&mut IndividualPlan> {
+        self.plans.get_mut(&player)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.plans.is_empty()
+    }
+
+    pub fn len(&self) -> usize {
+        self.plans.len()
+    }
+
+    /// Planes que todavía entrenan y ocupan cupo.
+    pub fn active_count(&self) -> usize {
+        self.plans
+            .values()
+            .filter(|plan| !plan.is_complete())
+            .count()
+    }
+
+    pub fn active_plans(&self) -> impl Iterator<Item = &IndividualPlan> + '_ {
+        self.plans.values().filter(|plan| !plan.is_complete())
+    }
+
+    pub fn slots_left(&self) -> usize {
+        INDIVIDUAL_TRAINING_SLOTS.saturating_sub(self.active_count())
+    }
+
+    /// Asigna un plan respetando cupos y sin duplicar al jugador.
+    ///
+    /// Reemplazar el plan completado de un jugador no consume un cupo nuevo.
+    pub fn assign(&mut self, plan: IndividualPlan) -> Result<(), String> {
+        let replacing_free = self
+            .plans
+            .get(&plan.player)
+            .map(|existing| existing.is_complete())
+            .unwrap_or(false);
+        if !replacing_free && self.active_count() >= INDIVIDUAL_TRAINING_SLOTS {
+            return Err(format!(
+                "cupo lleno: {INDIVIDUAL_TRAINING_SLOTS} planes individuales a la vez"
+            ));
+        }
+        if self
+            .plans
+            .get(&plan.player)
+            .map(|existing| !existing.is_complete())
+            .unwrap_or(false)
+        {
+            return Err("ese jugador ya tiene un plan individual activo".into());
+        }
+        self.plans.insert(plan.player, plan);
+        Ok(())
+    }
+
+    /// Cancela el plan de un jugador. Devuelve si había uno.
+    pub fn cancel(&mut self, player: PlayerId) -> bool {
+        self.plans.remove(&player).is_some()
+    }
+
+    /// Quita los planes completados y devuelve cuántos sacó.
+    pub fn clear_completed(&mut self) -> usize {
+        let before = self.plans.len();
+        self.plans.retain(|_, plan| !plan.is_complete());
+        before - self.plans.len()
+    }
+
+    /// Solo jugadores que siguen en el plantel.
+    pub fn retain_players(&mut self, squad: &[PlayerId]) {
+        self.plans.retain(|player, _| squad.contains(player));
+    }
+
+    pub fn to_json(&self) -> Json {
+        obj(vec![(
+            "plans",
+            Json::Arr(self.plans.values().map(IndividualPlan::to_json).collect()),
+        )])
+    }
+
+    pub fn from_json(j: &Json) -> Result<Self, String> {
+        let mut book = Self::new();
+        match j.get("plans") {
+            None | Some(Json::Null) => {}
+            Some(value) => {
+                let entries = value.as_arr().ok_or("'plans' no es una lista")?;
+                for entry in entries {
+                    let plan = IndividualPlan::from_json(entry)?;
+                    book.plans.insert(plan.player, plan);
+                }
+            }
+        }
+        Ok(book)
+    }
+}
+
+// ---------------------------------------------------------------------------
 // JSON helpers del módulo
 // ---------------------------------------------------------------------------
 
@@ -1154,5 +1589,137 @@ mod tests {
         world.add_player(test_player(2, 31, team));
         let ids = developable_players(&world, &[PlayerId(2), PlayerId(1)]);
         assert_eq!(ids, vec![PlayerId(1)]);
+    }
+
+    // -- entrenamiento individual ----------------------------------------
+
+    #[test]
+    fn individual_focuses_have_metadata_and_abilities() {
+        for focus in INDIVIDUAL_FOCUSES {
+            assert!(!focus.label().is_empty());
+            assert!(!focus.description().is_empty());
+            assert!(!focus.attributes().is_empty());
+            assert_eq!(IndividualFocus::from_key(focus.key()), Some(focus));
+            for ability in focus.attributes() {
+                assert!(!ability.label().is_empty());
+                assert_eq!(AttributeKind::from_key(ability.key()), Some(*ability));
+            }
+        }
+        let mut focus = IndividualFocus::Finishing;
+        for _ in 0..INDIVIDUAL_FOCUSES.len() {
+            focus = focus.next();
+        }
+        assert_eq!(focus, IndividualFocus::Finishing);
+        assert_eq!(IndividualFocus::from_key("nope"), None);
+    }
+
+    #[test]
+    fn intensity_scales_progress_fatigue_and_risk() {
+        for pair in TRAINING_INTENSITIES.windows(2) {
+            assert!(pair[1].development() > pair[0].development());
+            assert!(pair[1].fatigue() > pair[0].fatigue());
+            assert!(pair[1].injury_risk() > pair[0].injury_risk());
+            assert_eq!(TrainingIntensity::from_key(pair[0].key()), Some(pair[0]));
+        }
+        // Más cuerpo técnico y minutos suman desarrollo.
+        let base = individual_gain(TrainingIntensity::Normal, 0, false);
+        assert!(individual_gain(TrainingIntensity::Normal, 2, false) > base);
+        assert!(individual_gain(TrainingIntensity::Normal, 0, true) > base);
+        // El cuerpo técnico baja el riesgo de lesión, nunca por debajo de cero.
+        assert!(
+            individual_injury_risk(TrainingIntensity::Hard, 2)
+                < individual_injury_risk(TrainingIntensity::Hard, 0)
+        );
+        assert_eq!(individual_injury_risk(TrainingIntensity::Light, 0), 0.0);
+    }
+
+    #[test]
+    fn individual_book_respects_slots_duplicates_and_completion() {
+        let mut book = IndividualTrainingBook::new();
+        for id in 0..INDIVIDUAL_TRAINING_SLOTS as u32 {
+            book.assign(IndividualPlan::new(
+                PlayerId(id),
+                IndividualFocus::Finishing,
+                TrainingIntensity::Normal,
+            ))
+            .unwrap();
+        }
+        assert_eq!(book.active_count(), INDIVIDUAL_TRAINING_SLOTS);
+        assert_eq!(book.slots_left(), 0);
+        let error = book
+            .assign(IndividualPlan::new(
+                PlayerId(99),
+                IndividualFocus::Passing,
+                TrainingIntensity::Normal,
+            ))
+            .unwrap_err();
+        assert!(error.contains("cupo"), "{error}");
+        // Un jugador con plan activo no recibe otro.
+        assert!(book
+            .assign(IndividualPlan::new(
+                PlayerId(0),
+                IndividualFocus::Passing,
+                TrainingIntensity::Light,
+            ))
+            .is_err());
+        // Cancelar libera cupo.
+        assert!(book.cancel(PlayerId(1)));
+        assert_eq!(book.active_count(), INDIVIDUAL_TRAINING_SLOTS - 1);
+        book.assign(IndividualPlan::new(
+            PlayerId(99),
+            IndividualFocus::Pace,
+            TrainingIntensity::Hard,
+        ))
+        .unwrap();
+        // Un plan completado no ocupa cupo y se puede reemplazar.
+        book.plan_mut(PlayerId(2)).unwrap().weeks = INDIVIDUAL_PLAN_WEEKS;
+        assert_eq!(book.active_count(), INDIVIDUAL_TRAINING_SLOTS - 1);
+        assert!(book
+            .assign(IndividualPlan::new(
+                PlayerId(2),
+                IndividualFocus::Technique,
+                TrainingIntensity::Light,
+            ))
+            .is_ok());
+        // Los completados se limpian aparte.
+        book.plan_mut(PlayerId(3)).unwrap().weeks = INDIVIDUAL_PLAN_WEEKS;
+        assert_eq!(book.clear_completed(), 1);
+        // Retener al plantel descarta planes de jugadores que se fueron.
+        book.retain_players(&[PlayerId(0)]);
+        assert_eq!(book.len(), 1);
+    }
+
+    #[test]
+    fn individual_plan_cycles_and_serializes() {
+        let mut plan =
+            IndividualPlan::new(PlayerId(7), IndividualFocus::Finishing, TrainingIntensity::Light);
+        assert_eq!(plan.ability, AttributeKind::Finishing);
+        plan.cycle_focus();
+        assert!(plan.focus.attributes().contains(&plan.ability));
+        plan.cycle_ability();
+        assert!(plan.focus.attributes().contains(&plan.ability));
+        plan.cycle_intensity();
+        assert_eq!(plan.intensity, TrainingIntensity::Normal);
+        assert_eq!(plan.status_label(), "en curso");
+        plan.weeks = INDIVIDUAL_PLAN_WEEKS;
+        assert_eq!(plan.status_label(), "completado");
+        assert!(!plan.line("Jugador", 1, true).is_empty());
+
+        let mut book = IndividualTrainingBook::new();
+        book.assign(IndividualPlan::new(
+            PlayerId(7),
+            IndividualFocus::Technique,
+            TrainingIntensity::Hard,
+        ))
+        .unwrap();
+        assert_eq!(
+            IndividualTrainingBook::from_json(&book.to_json()).unwrap(),
+            book
+        );
+        // Guardado viejo sin el bloque: libro vacío.
+        assert_eq!(
+            IndividualTrainingBook::from_json(&obj(vec![])).unwrap(),
+            IndividualTrainingBook::new()
+        );
     }
 }
