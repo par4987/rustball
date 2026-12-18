@@ -264,6 +264,14 @@ pub fn run(world: World, max_frames: Option<u32>) -> io::Result<()> {
         let now = started.elapsed().as_secs_f32();
         let mut overlay_apply = false;
         for event in window.poll_events() {
+            // Shift se sigue aunque haya un overlay abierto: si se soltaba con
+            // el menú de pantalla o el de equipaciones abierto, quedaba
+            // "pegado" y el siguiente texto salía en mayúsculas.
+            match event {
+                InputEvent::KeyDown(Key::Shift) => shift = true,
+                InputEvent::KeyUp(Key::Shift) => shift = false,
+                _ => {}
+            }
             // La pantalla de equipaciones se come los eventos mientras está abierta.
             if let Some(overlay) = &mut kits_overlay {
                 match event {
@@ -288,6 +296,14 @@ pub fn run(world: World, max_frames: Option<u32>) -> io::Result<()> {
                     InputEvent::KeyDown(Key::Escape)
                     | InputEvent::KeyDown(Key::Backspace)
                     | InputEvent::KeyDown(Key::F4) => {
+                        // Se persiste antes de cerrar: el bloque posterior al
+                        // bucle ya no vería el overlay y la última edición se
+                        // perdería.
+                        if overlay.preferences != display.kits {
+                            display.kits = overlay.preferences;
+                            let _ = display.save(&state.save_dir);
+                            crate::kit_setup::set_active_preferences(display.kits);
+                        }
                         kits_overlay = None;
                         kit_drag = None;
                     }
@@ -392,8 +408,6 @@ pub fn run(world: World, max_frames: Option<u32>) -> io::Result<()> {
                 // La ventana escala la imagen: el framebuffer lógico no cambia
                 // de tamaño al maximizar ni al entrar a pantalla completa.
                 InputEvent::Resize { .. } => {}
-                InputEvent::KeyDown(Key::Shift) => shift = true,
-                InputEvent::KeyUp(Key::Shift) => shift = false,
                 // F10: menú de pantalla (modo y resolución). F11/Alt+Enter los
                 // maneja la ventana para que funcionen en cualquier pantalla.
                 InputEvent::KeyDown(Key::F10) => {
@@ -13687,14 +13701,17 @@ fn play_match(
     let mut mouse_click: Option<MouseButton> = None;
     let mut mouse_left_down = false;
 
+    // Si se abandona el partido (salir, cerrar ventana) se entrega el
+    // marcador que había: `result()` solo existe al terminar, y el
+    // `unwrap_or_default()` anterior registraba un 0-0 inexistente.
     let final_score = 'match_loop: loop {
         frames += 1;
         if smoke_frames.map(|max| frames > max).unwrap_or(false) {
-            break 'match_loop engine.result().unwrap_or_default();
+            break 'match_loop engine.result().unwrap_or_else(|| engine.score());
         }
         for event in window.poll_events() {
             match event {
-                InputEvent::Close => break 'match_loop engine.result().unwrap_or_default(),
+                InputEvent::Close => break 'match_loop engine.result().unwrap_or_else(|| engine.score()),
                 InputEvent::Resize { .. } => {}
                 InputEvent::KeyDown(key) => {
                     // Las repeticiones de tecla de Windows no cuentan como toque nuevo.
@@ -13707,7 +13724,7 @@ fn play_match(
                                 // Vuelta al juego: velo parcial, sin pantalla negra.
                                 transition.trigger_soft(0.45);
                             }
-                            Key::Q => break 'match_loop engine.result().unwrap_or_default(),
+                            Key::Q => break 'match_loop engine.result().unwrap_or_else(|| engine.score()),
                             _ => {}
                         }
                         continue;
@@ -13755,7 +13772,7 @@ fn play_match(
                             Key::Enter | Key::Space => Some(PlanInput::Confirm),
                             Key::Escape | Key::Backspace | Key::B => Some(PlanInput::Back),
                             Key::Tab => Some(PlanInput::Tab),
-                            Key::Q => break 'match_loop engine.result().unwrap_or_default(),
+                            Key::Q => break 'match_loop engine.result().unwrap_or_else(|| engine.score()),
                             _ => None,
                         };
                         if let Some(input) = plan_input {
@@ -13855,7 +13872,7 @@ fn play_match(
                                 }
                             }
                             PauseAction::Quit => {
-                                break 'match_loop engine.result().unwrap_or_default()
+                                break 'match_loop engine.result().unwrap_or_else(|| engine.score())
                             }
                             PauseAction::Redraw => {}
                         }
@@ -13903,7 +13920,7 @@ fn play_match(
                         }
                         Key::Escape => {
                             if engine.finished() {
-                                break 'match_loop engine.result().unwrap_or_default();
+                                break 'match_loop engine.result().unwrap_or_else(|| engine.score());
                             }
                             pause = Some(PauseMenu::in_match(world, &engine));
                             shoot_hold = [0.0; rb_sim::MAX_HUMAN_SLOTS];
@@ -13911,7 +13928,7 @@ fn play_match(
                         }
                         Key::Enter => {
                             if engine.finished() {
-                                break 'match_loop engine.result().unwrap_or_default();
+                                break 'match_loop engine.result().unwrap_or_else(|| engine.score());
                             }
                         }
                         Key::M => audio.set_muted(!audio.is_muted()),
@@ -14151,7 +14168,7 @@ fn play_match(
             }
         }
         if !window.is_open() {
-            break 'match_loop engine.result().unwrap_or_default();
+            break 'match_loop engine.result().unwrap_or_else(|| engine.score());
         }
 
         // El gamepad también navega el menú de pausa.
@@ -14178,8 +14195,16 @@ fn play_match(
                             .unwrap_or(0);
                         match_formation_editor(window, fb, &mut engine, team, &theme, &mut *audio)?;
                     }
-                    PauseAction::Quit => break 'match_loop engine.result().unwrap_or_default(),
+                    PauseAction::Quit => break 'match_loop engine.result().unwrap_or_else(|| engine.score()),
                     PauseAction::Redraw => {}
+                }
+            }
+            // Durante la pausa sólo navega el pad 0, pero el estado de los demás
+            // se mantiene al día: si no, al reanudar un botón mantenido en la
+            // pausa se disparaba como flanco nuevo.
+            for index in 1..pads.len() {
+                if let Some(pad) = pads[index].as_ref() {
+                    pad_states[index] = PadState::from_gamepad(pad);
                 }
             }
         }
