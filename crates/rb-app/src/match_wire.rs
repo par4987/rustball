@@ -1342,6 +1342,40 @@ pub fn draw_subtitles(
     }
 }
 
+/// Zona que ocupan los subtítulos visibles, si hay alguno.
+///
+/// Es la unión de las cajas que pinta [`draw_subtitles`]: el recorte de mallas
+/// 3D la usa para que un jugador no tape el relato en el camino GPU.
+pub fn subtitles_rect(
+    fb: &Framebuffer,
+    feed: &SubtitleFeed,
+    settings: CommentarySettings,
+    set_piece_active: bool,
+) -> Option<(i32, i32, i32, i32)> {
+    if !settings.enabled || !settings.subtitles {
+        return None;
+    }
+    let origin = subtitle_origin(fb.height() as i32, set_piece_active);
+    let height = text::text_height(SUBTITLE_SCALE);
+    let mut min_x = i32::MAX;
+    let mut max_x = i32::MIN;
+    let mut min_y = i32::MAX;
+    let mut max_y = i32::MIN;
+    for (index, subtitle) in feed.visible().enumerate() {
+        if subtitle.opacity() <= 0.0 {
+            continue;
+        }
+        let y = origin + index as i32 * SUBTITLE_LINE_HEIGHT;
+        let width = text::text_width(&subtitle.text, SUBTITLE_SCALE);
+        let x = (fb.width() as i32 - width) / 2;
+        min_x = min_x.min(x - 10);
+        max_x = max_x.max(x + width + 10);
+        min_y = min_y.min(y - 4);
+        max_y = max_y.max(y + height + 4);
+    }
+    (min_x <= max_x).then(|| (min_x, min_y, max_x - min_x, max_y - min_y))
+}
+
 /// Color de la etiqueta lateral según la categoría del relato.
 pub fn category_color(category: NarrativeCategory) -> Color {
     match category {
@@ -1387,17 +1421,7 @@ pub fn draw_restart_card(fb: &mut Framebuffer, notice: &RestartNotice) {
     let accent = notice.kind.accent();
     let title_scale = 3;
     let detail_scale = 2;
-    let title_w = text::text_width(notice.title, title_scale);
-    let detail_w = if notice.detail.is_empty() {
-        0
-    } else {
-        text::text_width(&notice.detail, detail_scale)
-    };
-    let content_w = title_w.max(detail_w);
-    let box_w = (content_w + 112).min(fb.width() as i32 - 32).max(280);
-    let box_h = 92;
-    let x = (fb.width() as i32 - box_w) / 2;
-    let y = RESTART_CARD_Y;
+    let (x, y, box_w, box_h) = restart_card_box(fb, notice);
     fb.fill_rounded_rect(x + 2, y + 3, box_w, box_h, 10, Color::rgb(2, 5, 8));
     fb.fill_rounded_rect(x, y, box_w, box_h, 10, Color::rgb(8, 14, 18));
     fb.draw_rect(x, y, box_w, box_h, accent);
@@ -1423,6 +1447,27 @@ pub fn draw_restart_card(fb: &mut Framebuffer, notice: &RestartNotice) {
         4,
         accent,
     );
+}
+
+/// Caja del cartel de reinicio `(x, y, ancho, alto)`.
+///
+/// La comparten el dibujo y el recorte de mallas 3D: el agujero del overlay
+/// queda siempre en la misma zona que el cartel pintado.
+fn restart_card_box(fb: &Framebuffer, notice: &RestartNotice) -> (i32, i32, i32, i32) {
+    let title_w = text::text_width(notice.title, 3);
+    let detail_w = if notice.detail.is_empty() {
+        0
+    } else {
+        text::text_width(&notice.detail, 2)
+    };
+    let content_w = title_w.max(detail_w);
+    let box_w = (content_w + 112).min(fb.width() as i32 - 32).max(280);
+    ((fb.width() as i32 - box_w) / 2, RESTART_CARD_Y, box_w, 92)
+}
+
+/// Zona opaca del cartel de reinicio, para que las figuras 3D no lo tapen.
+pub fn restart_card_rect(fb: &Framebuffer, notice: &RestartNotice) -> (i32, i32, i32, i32) {
+    restart_card_box(fb, notice)
 }
 
 fn draw_restart_icon(fb: &mut Framebuffer, x: i32, y: i32, kind: RestartCardKind, accent: Color) {
@@ -1963,6 +2008,64 @@ mod tests {
         // Por encima del panel de pelota parada (720 - 158 - 92 = 470).
         assert!(lifted + SUBTITLE_LINE_HEIGHT < 470);
         assert!(lifted > RESTART_CARD_Y + 100, "lejos del cartel de arriba");
+    }
+
+    #[test]
+    fn restart_card_rect_matches_the_drawn_card() {
+        let fb = Framebuffer::new(1280, 720);
+        let notice = RestartNotice {
+            kind: RestartCardKind::Offside,
+            title: "OFFSIDE",
+            detail: "NORTE · GUTIÉRREZ".into(),
+            remaining: 1.2,
+            duration: 2.0,
+        };
+        let (x, y, w, h) = restart_card_rect(&fb, &notice);
+        assert_eq!(y, RESTART_CARD_Y);
+        assert_eq!(h, 92);
+        assert!(w >= 280);
+        assert!(x > 0 && x + w <= 1280, "el cartel entra en la pantalla");
+        // Un detalle largo agranda la caja sin sacarla de pantalla.
+        let long = RestartNotice {
+            detail: "x".repeat(400),
+            ..notice
+        };
+        let (x2, _, w2, _) = restart_card_rect(&fb, &long);
+        assert!(w2 > w);
+        assert!(x2 >= 0 && x2 + w2 <= 1280);
+    }
+
+    #[test]
+    fn subtitles_rect_covers_the_visible_lines() {
+        let fb = Framebuffer::new(1280, 720);
+        let settings = CommentarySettings::default();
+        let mut feed = SubtitleFeed::default();
+        // Sin subtítulos visibles no hay zona que recortar.
+        assert_eq!(subtitles_rect(&fb, &feed, settings, false), None);
+        let mut subtitle = Subtitle::new("Un pase largo al hueco", NarrativeCategory::Passing);
+        subtitle.age = 0.5;
+        feed.push(subtitle);
+        let (x, y, w, h) = subtitles_rect(&fb, &feed, settings, false).expect("hay subtítulo");
+        assert!(x >= 0 && x + w <= 1280);
+        // La primera línea arranca en el origen de subtítulos (4 px de margen
+        // arriba) y la caja la cubre entera.
+        assert_eq!(y, subtitle_origin(720, false) - 4);
+        assert!(y + h > subtitle_origin(720, false) + text::text_height(SUBTITLE_SCALE));
+        assert!(h >= text::text_height(SUBTITLE_SCALE));
+        // Con pelota parada los subtítulos se suben y la zona también.
+        let lifted = subtitles_rect(&fb, &feed, settings, true).expect("sigue visible");
+        assert_eq!(lifted.1, y - SUBTITLE_SET_PIECE_LIFT);
+        // Relato apagado: no se dibuja nada, no hay zona.
+        let off = CommentarySettings {
+            enabled: false,
+            ..settings
+        };
+        assert_eq!(subtitles_rect(&fb, &feed, off, false), None);
+        let no_subtitles = CommentarySettings {
+            subtitles: false,
+            ..settings
+        };
+        assert_eq!(subtitles_rect(&fb, &feed, no_subtitles, false), None);
     }
 
     #[test]

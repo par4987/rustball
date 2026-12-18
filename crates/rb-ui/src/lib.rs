@@ -31,6 +31,7 @@ pub mod prematch;
 pub mod profile;
 pub mod save;
 pub mod scenarios;
+pub mod scoreboard;
 pub mod screen;
 pub mod setpiece;
 pub mod settings;
@@ -148,6 +149,7 @@ pub use party::{
 pub use scenarios::{
     star_criteria, ScenarioBrowser, ScenarioCard, ScenarioEntry, ScenarioMatch, SCENARIO_CATALOG,
 };
+pub use scoreboard::{match_names, unique_short_names, SCOREBOARD_NAME_MAX};
 pub use screen::{
     Action, AppState, Command, MenuItem, Message, Mode, Outcome, PickTarget, Prompt, PromptTarget,
     Screen, ALL_SCREENS,

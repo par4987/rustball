@@ -871,7 +871,11 @@ pub fn ai_transfer_round(
     let mut clubs: Vec<TeamId> = world
         .teams
         .values()
-        .filter(|club| club.id != excluded)
+        // Las selecciones nacionales no ficha jugadores: se arman con la
+        // convocatoria y el mercado sólo mueve clubes.
+        .filter(|club| {
+            club.id != excluded && !rb_data::international::is_national_team(world, club.id)
+        })
         .map(|club| club.id)
         .collect();
     clubs.sort();
@@ -1137,6 +1141,21 @@ mod tests {
             world.team(excluded).unwrap().squad,
             twin.team(excluded).unwrap().squad
         );
+        // Las selecciones nacionales tampoco entran en el mercado: se arman
+        // con la convocatoria.
+        let nationals: Vec<TeamId> = twin
+            .teams
+            .values()
+            .filter(|team| rb_data::international::is_national_team(&twin, team.id))
+            .map(|team| team.id)
+            .collect();
+        for team in nationals {
+            assert_eq!(
+                world.team(team).unwrap().squad,
+                twin.team(team).unwrap().squad,
+                "la selección {team:?} no ficha",
+            );
+        }
     }
 
     #[test]

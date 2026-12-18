@@ -2139,11 +2139,21 @@ pub fn snapshot(world: World, dir: &str) -> io::Result<()> {
         }
 
         // HUD de momentos destacados y velo de transición sobre el mismo cuadro.
+        // El cartel grande anuncia la atajada y la barra sólo muestra los
+        // momentos anteriores: el mismo evento no se dibuja dos veces y la
+        // barra (tres entradas) no se pisa con el cartel.
+        // El más nuevo va primero, como en el partido.
         let moments = [
-            rb_render::Moment::new(rb_render::MomentKind::Goal, "GOL · 63' J. Pérez"),
-            rb_render::Moment::new(rb_render::MomentKind::Save, "ATAJADA · R. Gómez"),
-            rb_render::Moment::new(rb_render::MomentKind::Foul, "FALTA · NORTE"),
+            rb_render::Moment::new(rb_render::MomentKind::Save, "R. Gómez"),
+            rb_render::Moment::new(rb_render::MomentKind::Goal, "63' J. Pérez"),
+            rb_render::Moment::new(rb_render::MomentKind::Foul, "NORTE"),
+            rb_render::Moment::new(rb_render::MomentKind::Offside, "J. Díaz"),
         ];
+        let moments_banner = Banner::moment(
+            Some(rb_render::MomentKind::Save),
+            "ATAJADA · R. Gómez",
+            0.5,
+        );
         rb_render::draw_moment_banner(
             &mut match_fb,
             rb_render::MomentKind::Save,
@@ -2151,7 +2161,12 @@ pub fn snapshot(world: World, dir: &str) -> io::Result<()> {
             0.5,
         );
         let moments_x = match_fb.width() as i32 - 450;
-        rb_render::draw_moment_bar(&mut match_fb, &moments, moments_x, 64);
+        rb_render::draw_moment_bar(
+            &mut match_fb,
+            &moments_for_bar(&moments, Some(&moments_banner)),
+            moments_x,
+            64,
+        );
         write_bmp(&match_fb, &format!("{dir}/moments.bmp"))?;
         let mut transition = rb_render::SceneTransition::new();
         transition.trigger(0.8);
@@ -7251,7 +7266,7 @@ impl PauseMenu {
                 .filter(|p| p.on_pitch && !p.sent_off)
                 .count(),
             PauseView::SubsIn { .. } => engine.teams[team].bench_indices().len(),
-            PauseView::Lineup => on_pitch_ordered(engine, team).len(),
+            PauseView::Lineup => lineup_rows(engine, team).len(),
             PauseView::Tactics => TACTIC_ROWS.len(),
             PauseView::GamePlan => self
                 .plan
@@ -7372,30 +7387,73 @@ impl PauseMenu {
                 PauseAction::Redraw
             }
             PauseView::Lineup => {
-                // Dos pasos: elegir el jugador y después el puesto de destino.
-                match self.lineup_pick {
-                    None => {
-                        self.lineup_pick = Some(self.cursor);
-                        self.message =
-                            Some("Elegí el puesto de destino (Enter) · Esc cancela.".into());
+                // Lista mixta: titulares (intercambiar puestos), banco (entra
+                // por un cambio) y reordenado automático. Dos pasos: elegir el
+                // origen y después el destino.
+                let rows = lineup_rows(engine, team);
+                let Some(row) = rows.get(self.cursor).copied() else {
+                    return PauseAction::Redraw;
+                };
+                match row {
+                    LineupRow::Auto => {
+                        auto_lineup(engine, team);
+                        self.lineup_pick = None;
+                        self.message = Some("Once reacomodado por puesto.".into());
                     }
-                    Some(first) => {
-                        if first == self.cursor {
+                    LineupRow::Starter(target) => match self.lineup_pick {
+                        None => {
+                            self.lineup_pick = Some(self.cursor);
+                            self.message = Some(
+                                "Elegí destino: otro puesto del once o un jugador del banco (cambio)."
+                                    .into(),
+                            );
+                        }
+                        Some(pick) if pick == self.cursor => {
                             self.lineup_pick = None;
                             self.message = None;
-                        } else {
-                            match swap_lineup_slots(engine, team, first, self.cursor) {
-                                Ok(()) => {
-                                    self.message = Some("Puestos intercambiados.".into());
-                                    self.lineup_pick = None;
+                        }
+                        Some(pick) => {
+                            let result = match rows.get(pick).copied() {
+                                Some(LineupRow::Starter(first)) => {
+                                    swap_lineup_slots(engine, team, first, target)
                                 }
-                                Err(error) => {
-                                    self.message = Some(error);
-                                    self.lineup_pick = None;
+                                Some(LineupRow::Bench(bench)) => {
+                                    lineup_substitute(engine, team, target, bench)
                                 }
+                                _ => Err("Elegí un puesto del once o del banco.".into()),
+                            };
+                            self.lineup_pick = None;
+                            self.message = Some(match result {
+                                Ok(()) => "Alineación actualizada.".into(),
+                                Err(error) => error,
+                            });
+                            // El cambio reordena cancha y banco: el cursor
+                            // vuelve arriba para no quedar fuera de la lista.
+                            self.cursor = 0;
+                        }
+                    },
+                    LineupRow::Bench(_) => match self.lineup_pick {
+                        Some(pick) => {
+                            if let Some(LineupRow::Starter(target)) = rows.get(pick).copied() {
+                                let bench = self.cursor - on_pitch_ordered(engine, team).len();
+                                let result = lineup_substitute(engine, team, target, bench);
+                                self.lineup_pick = None;
+                                self.message = Some(match result {
+                                    Ok(()) => "Cambio realizado.".into(),
+                                    Err(error) => error,
+                                });
+                                self.cursor = 0;
+                            } else {
+                                self.message =
+                                    Some("Elegí un titular del once para cambiarlo.".into());
                             }
                         }
-                    }
+                        None => {
+                            self.message =
+                                Some("El banco entra sólo por un titular (elegí primero el titular)."
+                                    .into());
+                        }
+                    },
                 }
                 PauseAction::Redraw
             }
@@ -7758,6 +7816,151 @@ fn swap_lineup_slots(
     Ok(())
 }
 
+/// Fila de la lista de alineación en partido.
+///
+/// La lista mezcla lo que se puede tocar desde la pausa: los once en cancha
+/// (intercambiar puestos), el banco (entra sólo por un cambio) y el reordenado
+/// automático.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LineupRow {
+    /// Índice dentro de [`on_pitch_ordered`].
+    Starter(usize),
+    /// Índice dentro de `bench_indices`.
+    Bench(usize),
+    /// Reacomodar a los once por encaje con la formación activa.
+    Auto,
+}
+
+/// Filas de la alineación en partido, en orden de dibujo.
+fn lineup_rows(engine: &MatchEngine, team: usize) -> Vec<LineupRow> {
+    let mut rows: Vec<LineupRow> = (0..on_pitch_ordered(engine, team).len())
+        .map(LineupRow::Starter)
+        .collect();
+    rows.extend((0..engine.teams[team].bench_indices().len()).map(LineupRow::Bench));
+    rows.push(LineupRow::Auto);
+    rows
+}
+
+/// Cambio entre un titular (fila de cancha) y un jugador del banco.
+///
+/// Usa la misma vía que la pantalla de sustituciones del motor, así que
+/// respeta el límite de cambios y las ventanas.
+fn lineup_substitute(
+    engine: &mut MatchEngine,
+    team: usize,
+    starter_row: usize,
+    bench_row: usize,
+) -> Result<(), String> {
+    let ordered = on_pitch_ordered(engine, team);
+    let bench = engine.teams[team].bench_indices();
+    let (Some(&out), Some(&incoming)) = (ordered.get(starter_row), bench.get(bench_row)) else {
+        return Err("Jugador fuera de la alineación.".into());
+    };
+    let out_id = engine.teams[team].players[out].player_id;
+    let in_id = engine.teams[team].players[incoming].player_id;
+    engine.substitute(team, out_id, in_id)
+}
+
+/// Contexto de formación del motor traducido al de los datos.
+///
+/// El motor usa `Kickoff/Attack/Defence` y la formación guardada del equipo
+/// `Kickoff/WithBall/WithoutBall`: son los mismos tres grupos de PES.
+fn data_formation_context(context: rb_sim::offball::FormationContext) -> rb_data::FormationContext {
+    match context {
+        rb_sim::offball::FormationContext::Kickoff => rb_data::FormationContext::Kickoff,
+        rb_sim::offball::FormationContext::Attack => rb_data::FormationContext::WithBall,
+        rb_sim::offball::FormationContext::Defence => rb_data::FormationContext::WithoutBall,
+    }
+}
+
+/// Rango de la línea de un puesto: 0 arquero, 1 defensa, 2 medio, 3 ataque.
+fn position_line_rank(position: rb_data::Position) -> i32 {
+    if position.is_goalkeeper() {
+        0
+    } else if position.is_defender() {
+        1
+    } else if position.is_midfielder() {
+        2
+    } else {
+        3
+    }
+}
+
+/// Reacomoda a los once en cancha por encaje con los puestos de la formación
+/// activa, sin cambiar quién juega.
+///
+/// Es la "alineación automática" en partido: el arquero siempre va al arco y
+/// el resto se asigna al puesto libre más parecido (misma posición, después
+/// misma línea, y la distancia al puesto viejo desempata).
+fn auto_lineup(engine: &mut MatchEngine, team: usize) {
+    let context = data_formation_context(engine.formation_context(team));
+    let slots = engine.teams[team].formation.context_slots(context).to_vec();
+    if slots.is_empty() {
+        return;
+    }
+    let players: Vec<usize> = on_pitch_ordered(engine, team);
+    let mut used = vec![false; slots.len()];
+    let mut assignment: Vec<(usize, usize)> = Vec::new();
+    // Primero el arquero, para que ningún jugador de campo le saque el arco.
+    let mut order: Vec<usize> = players
+        .iter()
+        .copied()
+        .filter(|index| engine.teams[team].players[*index].is_goalkeeper())
+        .collect();
+    order.extend(
+        players
+            .iter()
+            .copied()
+            .filter(|index| !engine.teams[team].players[*index].is_goalkeeper()),
+    );
+    for index in order {
+        let player = &engine.teams[team].players[index];
+        let old_slot = engine.teams[team]
+            .formation
+            .slots
+            .get(player.formation_slot)
+            .map(|slot| (slot.x, slot.y))
+            .unwrap_or((0.5, 0.5));
+        let best = (0..slots.len())
+            .filter(|slot| !used[*slot])
+            .min_by(|a, b| {
+                let cost = |slot: usize| {
+                    let target = &slots[slot];
+                    let gk = if target.position.is_goalkeeper() != player.is_goalkeeper() {
+                        50
+                    } else {
+                        0
+                    };
+                    let line =
+                        (position_line_rank(target.position) - position_line_rank(player.position))
+                            .abs();
+                    let exact = if target.position == player.position {
+                        0
+                    } else {
+                        1
+                    };
+                    let dx = target.x - old_slot.0;
+                    let dy = target.y - old_slot.1;
+                    // El costo entero manda; la distancia desempata sin
+                    // superar nunca un escalón de posición (1 unidad).
+                    gk * 100
+                        + line * 10
+                        + exact * 2
+                        + if dx * dx + dy * dy > 0.5 { 1 } else { 0 }
+                };
+                cost(*a).cmp(&cost(*b))
+            });
+        if let Some(best) = best {
+            used[best] = true;
+            assignment.push((index, best));
+        }
+    }
+    for (index, slot) in assignment {
+        engine.teams[team].players[index].formation_slot = slot;
+    }
+    engine.teams[team].normalize_goalkeepers();
+}
+
 fn draw_pause_menu(
     fb: &mut Framebuffer,
     engine: &MatchEngine,
@@ -7973,31 +8176,52 @@ fn draw_pause_menu(
                 fb,
                 content_x,
                 content_y - 12,
-                "Alineación en cancha · elegí dos puestos para intercambiarlos",
+                "Alineación · once, banco y auto · Enter elige origen y destino",
                 theme.dim,
                 1,
             );
             let ordered = on_pitch_ordered(engine, team);
+            let bench = engine.teams[team].bench_indices();
+            let rows = lineup_rows(engine, team);
             let mut cards = Vec::new();
-            let items: Vec<String> = ordered
+            let items: Vec<String> = rows
                 .iter()
                 .enumerate()
-                .map(|(index, player_index)| {
-                    let player = &engine.teams[team].players[*player_index];
-                    cards.push(player.yellow_cards > 0);
-                    format!(
-                        "{}#{:>2} {:<14} {:<3} OVR {:>2}  ENERGÍA {:>3}%",
-                        if menu.lineup_pick == Some(index) {
-                            "* "
-                        } else {
-                            "  "
-                        },
-                        player.number,
-                        player.short_name,
-                        player.position.short(),
-                        player.overall(),
-                        (player.stamina * 100.0) as u32
-                    )
+                .map(|(row_index, row)| {
+                    let marker = if menu.lineup_pick == Some(row_index) {
+                        "* "
+                    } else {
+                        "  "
+                    };
+                    match row {
+                        LineupRow::Starter(index) => {
+                            let player = &engine.teams[team].players[ordered[*index]];
+                            cards.push(player.yellow_cards > 0);
+                            format!(
+                                "{marker}#{:>2} {:<14} {:<3} OVR {:>2}  ENERGÍA {:>3}%",
+                                player.number,
+                                player.short_name,
+                                player.position.short(),
+                                player.overall(),
+                                (player.stamina * 100.0) as u32
+                            )
+                        }
+                        LineupRow::Bench(index) => {
+                            let player = &engine.teams[team].players[bench[*index]];
+                            cards.push(player.yellow_cards > 0);
+                            format!(
+                                "{marker}BANCO #{:>2} {:<10} {:<3} OVR {:>2}",
+                                player.number,
+                                player.short_name,
+                                player.position.short(),
+                                player.overall()
+                            )
+                        }
+                        LineupRow::Auto => {
+                            cards.push(false);
+                            format!("{marker}AUTO · reacomodar el once por puesto")
+                        }
+                    }
                 })
                 .collect();
             draw_menu(
@@ -8294,7 +8518,8 @@ fn draw_pause_menu(
     }
     let footer = match menu.view {
         PauseView::Lineup => {
-            "W/S elegir · Enter marca el origen y el destino · Esc volver".to_string()
+            "W/S elegir · Enter origen y destino (puesto o banco) · AUTO reordena · Esc volver"
+                .to_string()
         }
         PauseView::Tactics => format!(
             "Perfil {} (P/Back cambia) · W/S elegir · A/D ajustar · Enter estrategia completa · Esc volver",
@@ -8326,6 +8551,36 @@ fn pause_panel_rect(fb: &Framebuffer) -> (i32, i32, i32, i32) {
     ((fb.width() as i32 - w) / 2, (fb.height() as i32 - h) / 2, w, h)
 }
 
+/// Carteles del HUD que se dibujan sobre la escena 3D.
+#[derive(Debug, Clone, Copy, Default)]
+struct HudNotices<'a> {
+    /// Cartel grande de evento (centrado arriba).
+    banner: Option<&'a Banner>,
+    /// Entradas visibles de la barra de momentos.
+    moment_chips: usize,
+}
+
+impl HudNotices<'_> {
+    /// Zonas que ocupan los carteles, para recortar las mallas 3D.
+    fn rects(&self, fb: &Framebuffer) -> Vec<rb_render::gpu::OverlayRect> {
+        let mut rects = Vec::new();
+        // El cartel grande se dibuja a escala 3 en la altura 150
+        // (`draw_event_banner` y `draw_moment_banner` usan la misma caja).
+        if let Some(banner) = self.banner {
+            let width = text::text_width(&banner.text, 3);
+            let x = (fb.width() as i32 - width) / 2;
+            rects.push((x - 18, 140, width + 36, text::text_height(3) + 20));
+        }
+        // Barra de momentos: arranca en (ancho - 450, 64) y apila 24 px por chip.
+        if self.moment_chips > 0 {
+            let x = (fb.width() as i32 - 450).max(0);
+            let width = (fb.width() as i32 - x - 30).max(20);
+            rects.push((x, 64, width, self.moment_chips as i32 * 24));
+        }
+        rects
+    }
+}
+
 /// Zonas opacas de UI dibujadas encima de la escena 3D en el cuadro actual.
 ///
 /// En el camino GPU las mallas 3D se presentan después del framebuffer 2D: sin
@@ -8335,6 +8590,8 @@ fn match_overlay_rects(
     fb: &Framebuffer,
     engine: &MatchEngine,
     pause: Option<&PauseMenu>,
+    notices: HudNotices,
+    extra: &[rb_render::gpu::OverlayRect],
     profile: ControlProfile,
     controls: &rb_ui::MultiplayerSetup,
 ) -> Vec<rb_render::gpu::OverlayRect> {
@@ -8365,6 +8622,11 @@ fn match_overlay_rects(
         let x = (fb.width() as i32 - width) / 2;
         rects.push((x - 16, 92, width + 32, 30));
     }
+    // Cartel de evento y barra de momentos: texto que las figuras 3D no deben tapar.
+    rects.extend(notices.rects(fb));
+    // Carteles transitorios (reinicio, penal, subtítulos, feed y barras de
+    // potencia): también se dibujan sobre la escena 3D.
+    rects.extend_from_slice(extra);
     rects
 }
 
@@ -12335,7 +12597,10 @@ fn play_match(
                         banner = Some(Banner::moment(moment_kind, description.clone(), 2.8));
                     }
                     if let Some(kind) = moment_kind {
-                        moments.insert(0, rb_render::Moment::new(kind, description.clone()));
+                        moments.insert(
+                            0,
+                            rb_render::Moment::new(kind, moment_chip_text(kind, &description)),
+                        );
                         moments.truncate(4);
                     }
                     // Los hitos de descanso los muestra el cartel de la fase:
@@ -12601,7 +12866,8 @@ fn play_match(
         }
         if replay.is_none() && celebration.is_none() {
             let moments_x = fb.width() as i32 - 450;
-            rb_render::draw_moment_bar(fb, &moments, moments_x, 64);
+            let bar = moments_for_bar(&moments, banner.as_ref());
+            rb_render::draw_moment_bar(fb, &bar, moments_x, 64);
         }
         if let Some(notice) = &restart_card {
             draw_restart_card(fb, notice);
@@ -12669,8 +12935,68 @@ fn play_match(
         if collect_gpu && !gpu_meshes.is_empty() {
             // Las mallas 3D se presentan después del framebuffer 2D: se
             // recortan fuera de los paneles de UI para que no los tapen.
-            let overlays =
-                match_overlay_rects(fb, &engine, pause.as_ref(), profile, controls);
+            let chips = if replay.is_none() && celebration.is_none() {
+                moments_for_bar(&moments, banner.as_ref()).len()
+            } else {
+                0
+            };
+            let notices = HudNotices {
+                // El cartel de evento no se dibuja si manda el de reinicio.
+                banner: if restart_card.is_none() {
+                    banner.as_ref()
+                } else {
+                    None
+                },
+                moment_chips: chips,
+            };
+            let mut extra: Vec<rb_render::gpu::OverlayRect> = Vec::new();
+            if let Some(notice) = &restart_card {
+                extra.push(crate::match_wire::restart_card_rect(fb, notice));
+            }
+            if let Some((kind, age)) = penalty_result {
+                if let Some(rect) = crate::hud_rules::penalty_result_rect(fb, kind, age) {
+                    extra.push(rect);
+                }
+            }
+            if pause.is_none() {
+                if let Some(rect) = crate::match_wire::subtitles_rect(
+                    fb,
+                    narrative_session.feed(),
+                    commentary,
+                    engine.set_piece_state().is_some(),
+                ) {
+                    extra.push(rect);
+                }
+                if let Some(rect) = crate::hud_rules::event_feed_rect(fb, &feed) {
+                    extra.push(rect);
+                }
+                // Barras de potencia de remate (una por ranura humana).
+                for (slot, hold) in shoot_hold.iter().enumerate() {
+                    if *hold > 0.0 {
+                        extra.push((
+                            (fb.width() as i32 - 320) / 2,
+                            fb.height() as i32 - 64 - slot as i32 * 24,
+                            320,
+                            16,
+                        ));
+                    }
+                }
+            }
+            // Aviso de los ocho segundos del arquero (se dibuja con el HUD).
+            if replay.is_none() && celebration.is_none() {
+                if let Some(rect) = crate::hud_rules::keeper_hold_rect(fb, &engine) {
+                    extra.push(rect);
+                }
+            }
+            let overlays = match_overlay_rects(
+                fb,
+                &engine,
+                pause.as_ref(),
+                notices,
+                &extra,
+                profile,
+                controls,
+            );
             // El post del cuadro (grade, viñeta y tinte del clima) viaja por
             // shader: la CPU no lo aplica cuando la GPU está activa.
             window.set_post(gpu_post_for_match(&engine));
@@ -12847,6 +13173,69 @@ impl Banner {
             (1.0 - self.remaining / self.life).clamp(0.0, 1.0)
         }
     }
+}
+
+/// Texto de un momento para la barra del HUD.
+///
+/// La barra dibuja la etiqueta del tipo antes del texto ("OFFSIDE ..."), así
+/// que si la descripción ya empieza con esa palabra se quita para no leer
+/// "OFFSIDE Offside: GUTI" dos veces.
+fn moment_chip_text(kind: rb_render::MomentKind, description: &str) -> String {
+    let label_word = kind
+        .label()
+        .split_whitespace()
+        .next()
+        .unwrap_or_default();
+    let mut parts = description.splitn(2, char::is_whitespace);
+    let first = parts.next().unwrap_or_default();
+    let rest = parts
+        .next()
+        .unwrap_or_default()
+        .trim_start_matches(|c: char| c == ':' || c == '-' || c == '·' || c.is_whitespace());
+    let first: String = first
+        .chars()
+        .filter(|c| c.is_alphanumeric())
+        .collect::<String>();
+    if !rest.is_empty() && fold_label(&first) == fold_label(label_word) {
+        rest.to_string()
+    } else {
+        description.to_string()
+    }
+}
+
+/// Mayúsculas sin acentos para comparar etiquetas.
+fn fold_label(text: &str) -> String {
+    text.chars()
+        .map(|c| match c {
+            'á' | 'à' | 'ä' | 'â' | 'ã' | 'Á' | 'À' | 'Ä' | 'Â' | 'Ã' => 'A',
+            'é' | 'è' | 'ë' | 'ê' | 'É' | 'È' | 'Ë' | 'Ê' => 'E',
+            'í' | 'ì' | 'ï' | 'î' | 'Í' | 'Ì' | 'Ï' | 'Î' => 'I',
+            'ó' | 'ò' | 'ö' | 'ô' | 'õ' | 'Ó' | 'Ò' | 'Ö' | 'Ô' | 'Õ' => 'O',
+            'ú' | 'ù' | 'ü' | 'û' | 'Ú' | 'Ù' | 'Ü' | 'Û' => 'U',
+            other => other.to_ascii_uppercase(),
+        })
+        .collect()
+}
+
+/// Momentos que van a la barra del HUD: sin el que ya muestra el cartel
+/// grande y como mucho tres entradas.
+///
+/// El cartel se dibuja centrado a la altura 150 y la barra arranca en 64 con
+/// 24 píxeles por entrada: con cuatro entradas la barra llegaba a 160 y se
+/// pisaba con el cartel. Además, repetir el mismo texto en los dos lugares se
+/// leía como un evento duplicado.
+fn moments_for_bar(
+    moments: &[rb_render::Moment],
+    banner: Option<&Banner>,
+) -> Vec<rb_render::Moment> {
+    const MAX_CHIPS: usize = 3;
+    // El cartel y el momento más nuevo salen del mismo evento: mientras el
+    // cartel esté vivo, ese momento no se repite en la barra.
+    let banner_kind = banner.and_then(|banner| banner.kind);
+    let skip = usize::from(
+        banner_kind.is_some() && moments.first().map(|moment| moment.kind) == banner_kind,
+    );
+    moments.iter().skip(skip).take(MAX_CHIPS).cloned().collect()
 }
 
 /// Prepara el festejo y la repetición de un gol.
@@ -13458,7 +13847,12 @@ fn render_replay_framed(
         apply_post(fb, &PostStyle::default());
     }
 
-    let mut hud = HudState::new(home_name.to_string(), away_name.to_string());
+    // Marcador: abreviaturas cortas y únicas por equipo. El HUD no tiene ancho
+    // para el nombre completo y dos clubes con el mismo prefijo se veían
+    // idénticos ("DEPORTIVU DEPORTIVU").
+    let (home_label, away_label) =
+        rb_ui::match_names(home_name, away_name, rb_ui::SCOREBOARD_NAME_MAX);
+    let mut hud = HudState::new(home_label, away_label);
     hud.home_color = home_color;
     hud.away_color = away_color;
     hud.home_score = engine.teams[0].score;
@@ -13468,6 +13862,9 @@ fn render_replay_framed(
     hud.clock_seconds = clock;
     hud.stoppage_seconds = clock_added_time(engine);
     crate::hud_rules::fill_hud(&mut hud, engine);
+    // El cartel de evento del HUD se apaga: la repetición ya tiene su propio
+    // cartel con goleador y minuto, y el ticker duplicaba el texto encima.
+    hud.event = None;
     draw_hud(fb, &hud, &sprites, Some(frame.ball));
 
     rb_render::draw_replay_badge(
@@ -15007,7 +15404,12 @@ fn render_match(
         );
     }
 
-    let mut hud = HudState::new(home_name.to_string(), away_name.to_string());
+    // Marcador: abreviaturas cortas y únicas por equipo (ver el mismo criterio
+    // en la repetición): con el nombre completo recortado dos equipos podían
+    // quedar con la misma etiqueta.
+    let (home_label, away_label) =
+        rb_ui::match_names(home_name, away_name, rb_ui::SCOREBOARD_NAME_MAX);
+    let mut hud = HudState::new(home_label, away_label);
     hud.home_color = home_color;
     hud.away_color = away_color;
     hud.home_score = engine.teams[0].score;
@@ -15022,6 +15424,9 @@ fn render_match(
         -1
     };
     crate::hud_rules::fill_hud(&mut hud, engine);
+    // El ticker de evento del HUD se apaga: el cartel grande de la app ya
+    // anuncia el mismo evento (y se pisaban en la parte superior).
+    hud.event = None;
     // Post-proceso de la escena, antes del HUD. Con GPU lo aplica el shader
     // sobre la imagen completa (fondo y mallas) al presentar.
     if !gpu_active {
@@ -22823,6 +23228,52 @@ mod tests {
         assert_eq!(banner.progress(), 1.0);
     }
 
+    #[test]
+    fn moment_bar_skips_the_banner_event_and_caps_at_three() {
+        let moments = [
+            rb_render::Moment::new(rb_render::MomentKind::Save, "R. Gómez"),
+            rb_render::Moment::new(rb_render::MomentKind::Goal, "63' J. Pérez"),
+            rb_render::Moment::new(rb_render::MomentKind::Foul, "NORTE"),
+            rb_render::Moment::new(rb_render::MomentKind::Offside, "J. Díaz"),
+        ];
+        // Sin cartel: los tres más nuevos (el más nuevo primero).
+        let bar = moments_for_bar(&moments, None);
+        assert_eq!(bar.len(), 3);
+        assert_eq!(bar[0].text, "R. Gómez");
+        assert_eq!(bar[2].text, "NORTE");
+        // Con el cartel de la atajada, ese momento no se repite en la barra.
+        let banner = Banner::moment(Some(rb_render::MomentKind::Save), "ATAJADA · R. Gómez", 2.0);
+        let bar = moments_for_bar(&moments, Some(&banner));
+        assert_eq!(bar.len(), 3);
+        assert!(bar.iter().all(|moment| moment.kind != rb_render::MomentKind::Save));
+        assert_eq!(bar[0].text, "63' J. Pérez");
+        // Un cartel que no es de un momento (cámara, perfil) no oculta nada.
+        let notice = Banner::new("Cámara: Broadcast", 1.2);
+        assert_eq!(moments_for_bar(&moments, Some(&notice)).len(), 3);
+    }
+
+    #[test]
+    fn moment_chip_text_drops_a_repeated_label() {
+        use rb_render::MomentKind;
+        assert_eq!(moment_chip_text(MomentKind::Goal, "GOL SUR GUTI"), "SUR GUTI");
+        assert_eq!(
+            moment_chip_text(MomentKind::Offside, "Offside: GUTIERREZ"),
+            "GUTIERREZ"
+        );
+        assert_eq!(moment_chip_text(MomentKind::Save, "Atajada: R. Gómez"), "R. Gómez");
+        // Etiquetas con acento también se reconocen.
+        assert_eq!(
+            moment_chip_text(MomentKind::Injury, "Lesión grave: Molina"),
+            "grave: Molina"
+        );
+        // Si la etiqueta no está repetida, el texto queda completo.
+        assert_eq!(
+            moment_chip_text(MomentKind::Card, "Amarilla: LEDESMA"),
+            "Amarilla: LEDESMA"
+        );
+        assert_eq!(moment_chip_text(MomentKind::Penalty, "PENAL"), "PENAL");
+    }
+
     // --- Pelota parada y penal -------------------------------------------
 
     fn penalty_engine(human_team: usize) -> MatchEngine {
@@ -23514,6 +23965,109 @@ mod tests {
     }
 
     #[test]
+    fn pause_lineup_lists_bench_and_auto_and_substitutes() {
+        let mut engine = engine_for_pause();
+        let rows = lineup_rows(&engine, 0);
+        let bench_row = rows
+            .iter()
+            .position(|row| matches!(row, LineupRow::Bench(_)))
+            .expect("hay banco");
+        assert_eq!(rows.last(), Some(&LineupRow::Auto));
+        assert_eq!(rows.len(), on_pitch_ordered(&engine, 0).len() + engine.teams[0].bench_indices().len() + 1);
+
+        let mut menu = PauseMenu::new();
+        menu.view = PauseView::Lineup;
+        let subs_before = engine.teams[0].subs_used;
+        // Titular de campo como origen y un jugador del banco como destino:
+        // se hace un cambio real en el motor.
+        menu.cursor = 1;
+        menu.activate(&mut engine);
+        assert_eq!(menu.lineup_pick, Some(1));
+        menu.cursor = bench_row;
+        menu.activate(&mut engine);
+        assert_eq!(engine.teams[0].subs_used, subs_before + 1);
+        assert!(menu.lineup_pick.is_none());
+        assert!(menu.message.is_some());
+    }
+
+    #[test]
+    fn auto_lineup_puts_the_goalkeeper_in_goal_and_keeps_slots_unique() {
+        let mut engine = engine_for_pause();
+        // Desordena: el primer delantero toma el puesto de un defensor.
+        let ordered = on_pitch_ordered(&engine, 0);
+        let defender = ordered
+            .iter()
+            .copied()
+            .find(|index| engine.teams[0].players[*index].position.is_defender())
+            .expect("hay defensores");
+        let forward = ordered
+            .iter()
+            .copied()
+            .find(|index| engine.teams[0].players[*index].position.is_forward())
+            .expect("hay delanteros");
+        let defender_slot = engine.teams[0].players[defender].formation_slot;
+        let forward_slot = engine.teams[0].players[forward].formation_slot;
+        engine.teams[0].players[defender].formation_slot = forward_slot;
+        engine.teams[0].players[forward].formation_slot = defender_slot;
+
+        auto_lineup(&mut engine, 0);
+
+        let goalkeeper = engine.teams[0]
+            .players
+            .iter()
+            .find(|player| player.on_pitch && player.is_goalkeeper())
+            .expect("arquero en cancha");
+        let slot = &engine.teams[0].formation.slots[goalkeeper.formation_slot];
+        assert!(slot.position.is_goalkeeper(), "el arquero va al arco");
+        let mut slots: Vec<usize> = engine.teams[0]
+            .players
+            .iter()
+            .filter(|player| player.on_pitch && !player.sent_off)
+            .map(|player| player.formation_slot)
+            .collect();
+        let total = slots.len();
+        slots.sort_unstable();
+        slots.dedup();
+        assert_eq!(slots.len(), total, "dos jugadores en el mismo puesto");
+    }
+
+    #[test]
+    fn pause_lineup_view_draws_starters_bench_and_auto() {
+        let engine = engine_for_pause();
+        let rows = lineup_rows(&engine, 0);
+        let mut menu = PauseMenu::new();
+        menu.view = PauseView::Lineup;
+        // Cursor en la última fila (AUTO): la lista tiene más filas que las
+        // visibles y el dibujo tiene que desplazarse sin salirse del panel.
+        menu.cursor = rows.len() - 1;
+        let mut fb = Framebuffer::new(1280, 720);
+        draw_pause_menu(
+            &mut fb,
+            &engine,
+            &menu,
+            &menu_theme(),
+            ControlProfile::default(),
+            &rb_ui::MultiplayerSetup::default(),
+        );
+        let first = fb.pixels()[0];
+        assert!(fb.pixels().iter().any(|pixel| *pixel != first), "dibuja algo");
+        // Layout: las doce filas visibles entran en el panel de pausa.
+        let (_, panel_y, _, panel_h) = pause_panel_rect(&fb);
+        let line_height = text::text_height(2) + 12;
+        assert!(
+            panel_y + 100 + 12 * line_height <= panel_y + panel_h - 36,
+            "la lista de alineación se sale del panel"
+        );
+        // Hit-test por cursor: la navegación recorre cancha, banco y auto y
+        // vuelve al principio.
+        menu.cursor = 0;
+        menu.up(&engine);
+        assert_eq!(menu.cursor, rows.len() - 1);
+        menu.down(&engine);
+        assert_eq!(menu.cursor, 0);
+    }
+
+    #[test]
     fn match_formation_edit_reassigns_every_pitch_slot() {
         let mut engine = engine_for_pause();
         let formation = rb_data::Formation::preset("3-5-2").unwrap();
@@ -23596,21 +24150,84 @@ mod tests {
         let mut engine = engine_for_pause();
         let controls = rb_ui::MultiplayerSetup::default();
         let profile = ControlProfile::default();
-        let no_pause = match_overlay_rects(&fb, &engine, None, profile, &controls);
+        let no_pause = match_overlay_rects(
+            &fb,
+            &engine,
+            None,
+            HudNotices::default(),
+            &[],
+            profile,
+            &controls,
+        );
         assert!(no_pause.is_empty());
 
         let mut menu = PauseMenu::new();
-        let pause = match_overlay_rects(&fb, &engine, Some(&menu), profile, &controls);
+        let pause = match_overlay_rects(
+            &fb,
+            &engine,
+            Some(&menu),
+            HudNotices::default(),
+            &[],
+            profile,
+            &controls,
+        );
         assert_eq!(pause, vec![pause_panel_rect(&fb)]);
 
         menu.view = PauseView::GamePlan;
-        let plan = match_overlay_rects(&fb, &engine, Some(&menu), profile, &controls);
+        let plan = match_overlay_rects(
+            &fb,
+            &engine,
+            Some(&menu),
+            HudNotices::default(),
+            &[],
+            profile,
+            &controls,
+        );
         assert_eq!(plan, vec![(0, 0, 1280, 720)]);
+
+        // Cartel de evento y barra de momentos: también son UI sobre la escena.
+        let banner = Banner::moment(Some(rb_render::MomentKind::Goal), "GOL 63'", 2.0);
+        let notices = HudNotices {
+            banner: Some(&banner),
+            moment_chips: 3,
+        };
+        let hud_rects = match_overlay_rects(&fb, &engine, None, notices, &[], profile, &controls);
+        assert_eq!(hud_rects.len(), 2);
+        // El cartel queda centrado arriba y la barra a la derecha.
+        let (bx, by, bw, _) = hud_rects[0];
+        assert!(bx > 0 && by >= 130 && bx + bw < 1280);
+        let (mx, my, _, mh) = hud_rects[1];
+        assert_eq!((mx, my, mh), (830, 64, 72));
+        // Sin carteles no se agrega nada.
+        assert!(match_overlay_rects(
+            &fb,
+            &engine,
+            None,
+            HudNotices::default(),
+            &[],
+            profile,
+            &controls
+        )
+        .is_empty());
+        // Los carteles transitorios (reinicio, penal, subtítulos, feed) suman
+        // sus propias zonas de recorte.
+        let extra = [(10, 20, 30, 40), (100, 200, 300, 40)];
+        let with_extra =
+            match_overlay_rects(&fb, &engine, None, HudNotices::default(), &extra, profile, &controls);
+        assert_eq!(with_extra, extra.to_vec());
 
         // Resumen final: también ocupa toda la pantalla.
         engine.set_time_scale(rb_sim::DEFAULT_TIME_SCALE);
         engine.simulate_to_end();
-        let finished = match_overlay_rects(&fb, &engine, None, profile, &controls);
+        let finished = match_overlay_rects(
+            &fb,
+            &engine,
+            None,
+            HudNotices::default(),
+            &[],
+            profile,
+            &controls,
+        );
         assert_eq!(finished, vec![(0, 0, 1280, 720)]);
     }
 

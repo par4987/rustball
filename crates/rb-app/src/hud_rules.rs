@@ -153,6 +153,30 @@ pub fn draw_event_feed(fb: &mut Framebuffer, feed: &[(String, f32)]) {
     }
 }
 
+/// Zona del feed de eventos abajo a la izquierda, si tiene líneas visibles.
+///
+/// Misma geometría que [`draw_event_feed`]: una línea cada 14 píxeles desde el
+/// pie, con el ancho de la línea más larga que se va a dibujar.
+pub fn event_feed_rect(fb: &Framebuffer, feed: &[(String, f32)]) -> Option<(i32, i32, i32, i32)> {
+    let lines: Vec<&(String, f32)> = feed.iter().rev().take(FEED_LINES).collect();
+    if lines.is_empty() {
+        return None;
+    }
+    let width = lines
+        .iter()
+        .map(|(text_value, _)| text::text_width(text_value, 1))
+        .max()
+        .unwrap_or(0);
+    let bottom = fb.height() as i32 - 48;
+    let top = bottom - (lines.len() as i32 - 1) * 14;
+    Some((
+        12,
+        top - 2,
+        width + 8,
+        bottom - top + text::text_height(1) + 4,
+    ))
+}
+
 /// Completa el HUD del partido con el estado rico por widgets: jugador
 /// controlado (dorsal, nombre y stamina), tarjetas acumuladas por equipo y el
 /// último evento.
@@ -339,12 +363,8 @@ pub fn draw_keeper_hold_warning(fb: &mut Framebuffer, engine: &MatchEngine) {
 pub fn draw_keeper_hold_card(fb: &mut Framebuffer, warning: &KeeperHoldWarning) {
     let layout = rb_render::HudLayout::for_framebuffer(fb);
     let scale = layout.text_scale.max(1);
+    let (x, y, width, height) = keeper_hold_card_box(fb, warning);
     let bar_h = (layout.unit / 2).max(3);
-    let width = (text::text_width(&warning.text, scale) + layout.pad * 2).max(layout.unit * 40);
-    let height = text::text_height(scale) + bar_h + layout.pad * 2;
-    let (_, plate_y, _, _) = layout.name_plate();
-    let x = (fb.width() as i32 - width) / 2;
-    let y = plate_y - height - layout.unit;
     let edge = if warning.urgent {
         Color::rgb(240, 80, 60)
     } else {
@@ -377,6 +397,29 @@ pub fn draw_keeper_hold_card(fb: &mut Framebuffer, warning: &KeeperHoldWarning) 
         bar_h,
         timer_color(1.0 - warning.fraction),
     );
+}
+
+/// Caja del aviso del arquero `(x, y, ancho, alto)`.
+///
+/// La comparten el dibujo y el recorte de mallas 3D.
+fn keeper_hold_card_box(fb: &Framebuffer, warning: &KeeperHoldWarning) -> (i32, i32, i32, i32) {
+    let layout = rb_render::HudLayout::for_framebuffer(fb);
+    let scale = layout.text_scale.max(1);
+    let bar_h = (layout.unit / 2).max(3);
+    let width = (text::text_width(&warning.text, scale) + layout.pad * 2).max(layout.unit * 40);
+    let height = text::text_height(scale) + bar_h + layout.pad * 2;
+    let (_, plate_y, _, _) = layout.name_plate();
+    (
+        (fb.width() as i32 - width) / 2,
+        plate_y - height - layout.unit,
+        width,
+        height,
+    )
+}
+
+/// Zona del aviso del arquero, para que las figuras 3D no lo tapen.
+pub fn keeper_hold_rect(fb: &Framebuffer, engine: &MatchEngine) -> Option<(i32, i32, i32, i32)> {
+    keeper_hold_warning(engine).map(|warning| keeper_hold_card_box(fb, &warning))
 }
 
 /// Texto secundario del panel.
@@ -580,6 +623,23 @@ pub fn draw_penalty_result(
         4,
         color,
     );
+}
+
+/// Zona del cartel del resultado de un penal, si está visible.
+///
+/// Misma caja que [`draw_penalty_result`] (el texto va adentro): el recorte de
+/// mallas 3D la usa para que las figuras no tapen el cartel.
+pub fn penalty_result_rect(
+    fb: &Framebuffer,
+    kind: rb_ui::PenaltyResultKind,
+    age: f32,
+) -> Option<(i32, i32, i32, i32)> {
+    if age < 0.0 || age > kind.seconds() {
+        return None;
+    }
+    let width = text::text_width(kind.headline(), 4).max(text::text_width(kind.detail(), 1));
+    let box_h = text::text_height(4) + 46;
+    Some(((fb.width() as i32 - width) / 2 - 24, 210 - 16, width + 48, box_h))
 }
 
 #[cfg(test)]
@@ -1051,5 +1111,56 @@ mod tests {
         let warning = keeper_hold_warning_for(0, "Local", 3.0).expect("aviso");
         draw_keeper_hold_card(&mut fb, &warning);
         assert_ne!(fb.pixels(), before.as_slice(), "el aviso se pinta");
+    }
+
+    #[test]
+    fn event_feed_rect_follows_the_drawn_lines() {
+        let fb = Framebuffer::new(1280, 720);
+        assert_eq!(event_feed_rect(&fb, &[]), None);
+        let feed = vec![
+            ("GOL · 63' J. Pérez".to_string(), 0.5),
+            ("ATAJADA · R. Gómez".to_string(), 1.0),
+        ];
+        let (x, y, w, h) = event_feed_rect(&fb, &feed).expect("hay feed");
+        assert_eq!(x, 12);
+        // Dos líneas: la de abajo en el pie y la de arriba 14 px más arriba.
+        assert_eq!(y, 720 - 48 - 14 - 2);
+        assert_eq!(h, 14 + text::text_height(1) + 4);
+        // El ancho cubre la línea más larga.
+        assert!(w >= text::text_width("ATAJADA · R. Gómez", 1));
+        assert!(x + w < 1280);
+        // Muchas líneas: se recortan a las que se dibujan.
+        let crowded: Vec<(String, f32)> = (0..12)
+            .map(|index| (format!("Evento {index}"), index as f32))
+            .collect();
+        let (_, y2, _, h2) = event_feed_rect(&fb, &crowded).unwrap();
+        assert_eq!(h2, (FEED_LINES as i32 - 1) * 14 + text::text_height(1) + 4);
+        assert_eq!(y2, 720 - 48 - (FEED_LINES as i32 - 1) * 14 - 2);
+    }
+
+    #[test]
+    fn penalty_result_rect_is_visible_only_while_the_card_lives() {
+        let fb = Framebuffer::new(1280, 720);
+        let kind = rb_ui::PenaltyResultKind::Goal;
+        assert_eq!(penalty_result_rect(&fb, kind, -0.1), None);
+        assert_eq!(penalty_result_rect(&fb, kind, kind.seconds() + 0.1), None);
+        let (x, y, w, h) = penalty_result_rect(&fb, kind, 0.5).expect("cartel visible");
+        assert!(x > 0 && x + w < 1280, "centrado y dentro de pantalla");
+        assert_eq!(y, 210 - 16);
+        assert_eq!(h, text::text_height(4) + 46);
+        // El ancho cubre también el detalle, que se dibuja en escala 1.
+        assert!(w >= text::text_width(kind.detail(), 1) + 48);
+    }
+
+    #[test]
+    fn keeper_hold_rect_covers_the_warning_card() {
+        let fb = Framebuffer::new(1280, 720);
+        let warning = keeper_hold_warning_for(0, "Local", 3.0).expect("aviso");
+        let (x, y, w, h) = keeper_hold_card_box(&fb, &warning);
+        assert!(x > 0 && x + w < 1280, "el aviso entra a lo ancho");
+        assert!(y > 0 && y + h < 720, "el aviso entra a lo alto");
+        // Sin retención del arquero no hay zona que recortar.
+        let engine = engine_for_rules();
+        assert_eq!(keeper_hold_rect(&fb, &engine), None);
     }
 }
