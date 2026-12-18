@@ -477,8 +477,8 @@ mod tests {
 
     #[test]
     fn step_cursor_moves_in_two_dimensions() {
-        let layout = MainMenuLayout::for_size(1280, 720, 9);
         let mut state = sample_state();
+        let layout = MainMenuLayout::for_size(1280, 720, state.menu_items().len());
         state.cursor = 0;
         assert!(layout.step_cursor(&mut state, 1, 0));
         assert_eq!(state.cursor, 1, "derecha: tarjeta vecina");

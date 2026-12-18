@@ -4,6 +4,7 @@
 //! la pantalla actual y los borradores del editor; [`ScreenView`] describe qué
 //! mostrar y el frontend (consola hoy, ventana mañana) decide cómo pintarlo.
 
+pub mod academy;
 pub mod awards;
 pub mod career;
 pub mod career_events;
@@ -23,11 +24,13 @@ pub mod lineup;
 pub mod main_menu;
 pub mod match_mode;
 pub mod multiplayer;
+pub mod party;
 pub mod picker;
 pub mod playbook;
 pub mod prematch;
 pub mod profile;
 pub mod save;
+pub mod scenarios;
 pub mod screen;
 pub mod setpiece;
 pub mod settings;
@@ -36,6 +39,10 @@ pub mod training;
 pub mod transfers;
 pub mod view;
 
+pub use academy::{
+    difficulty_key, drill_key, stars_ascii, AcademyField, AcademyResult, AcademySetup,
+    ACADEMY_DURATIONS,
+};
 pub use awards::{
     league_awards, league_scorers, legend_awards, season_seed, AwardWinner, LegendAwards,
     SeasonAwards,
@@ -129,10 +136,17 @@ pub use prematch::{
     pressure_label, preview_lines, rival_plan, PlanSource, TacticalBrief,
 };
 pub use profile::{
-    activity_label, activity_thresholds, ActivityProgress, DrillRecord, LadderRecord,
-    LocalProfile, Medal, ProfileStats, ScenarioRecord, SeriesRecord, ACTIVITIES,
+    activity_label, activity_thresholds, AcademyRecord, ActivityProgress, DrillRecord,
+    LadderRecord, LocalProfile, Medal, ProfileStats, ScenarioRecord, SeriesRecord, ACTIVITIES,
     ACTIVITY_CAREER, ACTIVITY_CHALLENGES, ACTIVITY_COMPETITION, ACTIVITY_FRIENDLY,
     ACTIVITY_LEGEND, ACTIVITY_TRAINING, PROFILE_FILE,
+};
+pub use party::{
+    random_teams, PartyGame, PartyRule, PartyRules, PartyState, PartyUpdate, FIRST_TO_OPTIONS,
+    SERIES_FORMATS,
+};
+pub use scenarios::{
+    star_criteria, ScenarioBrowser, ScenarioCard, ScenarioEntry, ScenarioMatch, SCENARIO_CATALOG,
 };
 pub use screen::{
     Action, AppState, Command, MenuItem, Message, Mode, Outcome, PickTarget, Prompt, PromptTarget,

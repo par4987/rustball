@@ -9,6 +9,7 @@ use std::path::PathBuf;
 
 use rb_data::{CompetitionId, CompetitionKind, CompetitionRules, PlayerId, TeamId, World};
 
+use crate::academy::{AcademyField, AcademyResult, AcademySetup};
 use crate::career::{Career, CareerSave};
 use crate::career_events::{TalkVenue, TeamTalkTone, TEAM_TALK_TONES};
 use crate::coach::{CoachMode, CoachSettings};
@@ -23,11 +24,13 @@ use crate::fields::ValueKind;
 use crate::gameplan::GamePlanBook;
 use crate::legend::{self, LegendCareer, LegendField, LegendSetup, LEGEND_FIELDS};
 use crate::lineup::{player_by_number, Lineup, LineupBook};
-use crate::match_mode::{simulate_match, MatchReport};
+use crate::match_mode::{simulate_match_with_modifiers, MatchReport};
 use crate::multiplayer::MultiplayerSetup;
 use crate::picker::{self, PickerFilter, PickerScope, PickerSort, PickerStage, TeamPickerPath};
+use crate::party::{PartyRule, PartyState};
 use crate::profile::LocalProfile;
 use crate::save::{self, SaveSlot};
+use crate::scenarios::ScenarioBrowser;
 use crate::settings::{SettingsField, SETTINGS_FIELDS};
 use crate::training::{TrainingDrill, TrainingSession, TRAINING_DRILLS};
 use crate::view::{self, ScreenView};
@@ -78,6 +81,8 @@ pub enum Screen {
     FriendlySetup,
     /// Asignación de controles por ranura del partido multijugador.
     ControlsSetup,
+    /// Reglas party del amistoso: serie, sorteo y reglas de casa.
+    PartyRules,
     MatchResult,
     CompetitionMenu,
     CompetitionDetail,
@@ -102,6 +107,20 @@ pub enum Screen {
     LegendMarket,
     TrainingMenu,
     TrainingSession,
+    /// Academia: elegir ejercicio, dificultad y duración.
+    AcademySetup,
+    /// Academia: sesión en curso.
+    AcademySession,
+    /// Academia: resultado con medalla y estrellas.
+    AcademyResult,
+    /// Catálogo de escenarios de práctica.
+    ScenarioCatalog,
+    /// Detalle de un escenario: objetivos, estrellas y código.
+    ScenarioDetail,
+    /// Escenario en curso.
+    ScenarioMatch,
+    /// Resultado de un escenario.
+    ScenarioResult,
     EditorMenu,
     TeamList,
     TeamEditor,
@@ -123,6 +142,7 @@ impl Screen {
             Screen::Profile => "Progreso · Perfil local",
             Screen::FriendlySetup => "Amistoso",
             Screen::ControlsSetup => "Amistoso · Controles",
+            Screen::PartyRules => "Amistoso · Reglas party",
             Screen::MatchResult => "Resultado del partido",
             Screen::CompetitionMenu => "Competiciones",
             Screen::CompetitionDetail => "Detalle de competición",
@@ -146,6 +166,13 @@ impl Screen {
             Screen::LegendMarket => "Ser leyenda · Mercado de pases",
             Screen::TrainingMenu => "Entrenamiento",
             Screen::TrainingSession => "Entrenamiento · Sesión",
+            Screen::AcademySetup => "Academia · Configurar",
+            Screen::AcademySession => "Academia · Sesión",
+            Screen::AcademyResult => "Academia · Resultado",
+            Screen::ScenarioCatalog => "Escenarios",
+            Screen::ScenarioDetail => "Escenario · Detalle",
+            Screen::ScenarioMatch => "Escenario · Partido",
+            Screen::ScenarioResult => "Escenario · Resultado",
             Screen::EditorMenu => "Editor",
             Screen::TeamList => "Editor · Equipos",
             Screen::TeamEditor => "Editor · Equipo",
@@ -165,7 +192,10 @@ impl Screen {
         match self {
             Screen::MainMenu => Mode::Menu,
             Screen::Profile => Mode::Profile,
-            Screen::FriendlySetup | Screen::ControlsSetup | Screen::MatchResult => Mode::Friendly,
+            Screen::FriendlySetup
+            | Screen::ControlsSetup
+            | Screen::PartyRules
+            | Screen::MatchResult => Mode::Friendly,
             Screen::CompetitionMenu
             | Screen::CompetitionDetail
             | Screen::CompetitionTeams
@@ -186,7 +216,15 @@ impl Screen {
             | Screen::LegendHub
             | Screen::LegendStats
             | Screen::LegendMarket => Mode::Legend,
-            Screen::TrainingMenu | Screen::TrainingSession => Mode::Training,
+            Screen::TrainingMenu
+            | Screen::TrainingSession
+            | Screen::AcademySetup
+            | Screen::AcademySession
+            | Screen::AcademyResult => Mode::Training,
+            Screen::ScenarioCatalog
+            | Screen::ScenarioDetail
+            | Screen::ScenarioMatch
+            | Screen::ScenarioResult => Mode::Competition,
             Screen::EditorMenu
             | Screen::TeamList
             | Screen::TeamEditor
@@ -211,6 +249,9 @@ impl Screen {
             Screen::FriendlySetup => "Elegí dos equipos, ajustá la formación y jugá un amistoso.",
             Screen::ControlsSetup => {
                 "Elegí el modo y qué dispositivo controla cada ranura humana (hasta 4)."
+            }
+            Screen::PartyRules => {
+                "Serie, equipos al azar y reglas de casa del amistoso: cada fila se rota al activarla."
             }
             Screen::MatchResult => "Resumen del último partido simulado.",
             Screen::CompetitionMenu => "Ligas, copas y competiciones personalizadas.",
@@ -237,6 +278,19 @@ impl Screen {
             Screen::LegendMarket => "Ofertas de clubes para la próxima temporada.",
             Screen::TrainingMenu => "Elegí jugador y ejercicio para practicar.",
             Screen::TrainingSession => "Cada intento suma puntos según la habilidad.",
+            Screen::AcademySetup => {
+                "Elegí ejercicio, dificultad y duración; la arena libre no tiene reloj."
+            }
+            Screen::AcademySession => {
+                "Jugá la sesión: cada acierto suma puntos y al final se otorga la medalla."
+            }
+            Screen::AcademyResult => "Medalla, estrellas y récord guardado en tu perfil.",
+            Screen::ScenarioCatalog => "Desafíos de práctica con objetivo y estrellas.",
+            Screen::ScenarioDetail => {
+                "Objetivo, estrellas y código compartible del escenario elegido."
+            }
+            Screen::ScenarioMatch => "Escenario en curso: simulación configurada desde el inicio.",
+            Screen::ScenarioResult => "Estrellas conseguidas y récord del escenario.",
             Screen::EditorMenu => "Editá equipos, jugadores, competiciones y reglas.",
             Screen::TeamList => "Creá un equipo o elegí uno para editar.",
             Screen::TeamEditor => "Datos, colores, táctica y plantilla del equipo.",
@@ -254,11 +308,12 @@ impl Screen {
 }
 
 /// Todas las pantallas (para tests y para el mapa de navegación de la ventana).
-pub const ALL_SCREENS: [Screen; 39] = [
+pub const ALL_SCREENS: [Screen; 47] = [
     Screen::MainMenu,
     Screen::Profile,
     Screen::FriendlySetup,
     Screen::ControlsSetup,
+    Screen::PartyRules,
     Screen::MatchResult,
     Screen::CompetitionMenu,
     Screen::CompetitionDetail,
@@ -282,6 +337,13 @@ pub const ALL_SCREENS: [Screen; 39] = [
     Screen::LegendMarket,
     Screen::TrainingMenu,
     Screen::TrainingSession,
+    Screen::AcademySetup,
+    Screen::AcademySession,
+    Screen::AcademyResult,
+    Screen::ScenarioCatalog,
+    Screen::ScenarioDetail,
+    Screen::ScenarioMatch,
+    Screen::ScenarioResult,
     Screen::EditorMenu,
     Screen::TeamList,
     Screen::TeamEditor,
@@ -356,6 +418,8 @@ pub enum PromptTarget {
     Lineup(TeamId),
     /// Confirmación del borrado del perfil local (texto «borrar»).
     ProfileReset,
+    /// Código compartible de un escenario pegado por el usuario.
+    ScenarioCode,
 }
 
 impl PromptTarget {
@@ -377,6 +441,7 @@ impl PromptTarget {
             PromptTarget::Save => "Nombre del guardado".into(),
             PromptTarget::Lineup(_) => "Alineación".into(),
             PromptTarget::ProfileReset => "Borrar el progreso local (escribí «borrar»)".into(),
+            PromptTarget::ScenarioCode => "Código del escenario (RB1-...)".into(),
         }
     }
 
@@ -397,6 +462,7 @@ impl PromptTarget {
             | PromptTarget::PickerSearch
             | PromptTarget::Lineup(_)
             | PromptTarget::ProfileReset
+            | PromptTarget::ScenarioCode
             | PromptTarget::Save => ValueKind::Text,
         }
     }
@@ -420,6 +486,7 @@ impl PromptTarget {
             | PromptTarget::PickerSearch
             | PromptTarget::Lineup(_)
             | PromptTarget::ProfileReset
+            | PromptTarget::ScenarioCode
             | PromptTarget::Save => String::new(),
         }
     }
@@ -528,6 +595,26 @@ pub enum Command {
     LoadCareer(String),
     TrainingAttempt,
     ResetTraining,
+    /// Rota un campo de la configuración de academia (`-1` va hacia atrás).
+    CycleAcademy(AcademyField, isize),
+    /// Arranca la sesión de academia con la configuración elegida.
+    StartAcademy,
+    /// Termina la sesión y registra el resultado en el perfil.
+    FinishAcademy,
+    /// Reinicia la sesión actual con la misma semilla.
+    RestartAcademy,
+    /// Abre el detalle del escenario `index` del catálogo.
+    OpenScenario(usize),
+    /// Arranca el escenario elegido en un motor de partido.
+    PlayScenario,
+    /// Simula el escenario en curso y evalúa el resultado.
+    SimulateScenario,
+    /// Rota una regla party del amistoso.
+    CyclePartyRule(PartyRule),
+    /// Sortea local y visitante del amistoso.
+    RandomizeFriendlyTeams,
+    /// Reinicia la serie party en curso.
+    ResetPartySeries,
     ValidateWorld,
     LoadSave(String),
     DeleteSave(String),
@@ -635,6 +722,16 @@ pub struct AppState {
     pub career_saves: Vec<SaveSlot>,
     pub custom: CustomCompetitionDraft,
     pub training: TrainingSession,
+    /// Academia: configuración elegida, sesión en curso y último resultado.
+    pub academy: AcademySetup,
+    pub academy_session: Option<rb_sim::TrainingAcademy>,
+    pub academy_result: Option<AcademyResult>,
+    /// Catálogo de escenarios, escenario en curso y resultado.
+    pub scenarios: ScenarioBrowser,
+    pub scenario_match: Option<crate::scenarios::ScenarioMatch>,
+    pub scenario_outcome: Option<rb_sim::ScenarioOutcome>,
+    /// Reglas party y serie del amistoso.
+    pub party: PartyState,
     pub saves: Vec<SaveSlot>,
     pub save_dir: PathBuf,
     /// Perfil local de progreso (medallas, récords y estadísticas).
@@ -676,6 +773,13 @@ impl AppState {
             career_saves: Vec::new(),
             custom: CustomCompetitionDraft::new(),
             training: TrainingSession::default(),
+            academy: AcademySetup::new(),
+            academy_session: None,
+            academy_result: None,
+            scenarios: ScenarioBrowser::new(),
+            scenario_match: None,
+            scenario_outcome: None,
+            party: PartyState::new(),
             saves: Vec::new(),
             save_dir: save::saves_dir(),
             profile: LocalProfile::new(),
@@ -913,9 +1017,11 @@ impl AppState {
             Screen::MainMenu => vec![
                 item("Amistoso", Action::Navigate(Screen::FriendlySetup)),
                 item("Competiciones", Action::Navigate(Screen::CompetitionMenu)),
+                item("Escenarios", Action::Navigate(Screen::ScenarioCatalog)),
                 item("Carrera offline", Action::Navigate(Screen::CareerSetup)),
                 item("Ser leyenda", Action::Navigate(Screen::LegendSetup)),
                 item("Entrenamiento", Action::Navigate(Screen::TrainingMenu)),
+                item("Academia", Action::Navigate(Screen::AcademySetup)),
                 item("Progreso", Action::Navigate(Screen::Profile)),
                 item("Editor", Action::Navigate(Screen::EditorMenu)),
                 item("Ajustes", Action::Navigate(Screen::Settings)),
@@ -949,6 +1055,29 @@ impl AppState {
                         format!("Controles: {}", self.multiplayer.summary()),
                         Action::Navigate(Screen::ControlsSetup),
                     ),
+                    item(
+                        format!("Serie: {}", self.party.rules.series_label()),
+                        Action::Run(Command::CyclePartyRule(PartyRule::Series)),
+                    ),
+                    item(
+                        format!(
+                            "Reglas de casa: {}",
+                            self.party.rules.house_summary()
+                        ),
+                        Action::Navigate(Screen::PartyRules),
+                    ),
+                    item(
+                        format!(
+                            "Equipos al azar: {}",
+                            if self.party.rules.random_teams {
+                                "Sí"
+                            } else {
+                                "No"
+                            }
+                        ),
+                        Action::Run(Command::CyclePartyRule(PartyRule::RandomTeams)),
+                    ),
+                    item("Sortear equipos", Action::Run(Command::RandomizeFriendlyTeams)),
                 ];
                 // Un solo editor del once inicial por equipo: formación (tres
                 // contextos), alineación, banco y capitán en la misma pantalla.
@@ -973,6 +1102,40 @@ impl AppState {
                     }
                 }
                 items.push(item("Jugar amistoso", Action::Run(Command::PlayFriendly)));
+                if let Some(series) = &self.party.series {
+                    if !series.is_finished() {
+                        items.push(item(
+                            format!(
+                                "Reiniciar serie ({}-{})",
+                                series.wins_home, series.wins_away
+                            ),
+                            Action::Run(Command::ResetPartySeries),
+                        ));
+                    }
+                }
+                items.push(item("Volver", Action::Back));
+                items
+            }
+            Screen::PartyRules => {
+                let mut items: Vec<MenuItem> = PartyRule::ALL
+                    .iter()
+                    .map(|rule| {
+                        item(
+                            format!(
+                                "{}: {}",
+                                rule.label(),
+                                self.party.rules.value(*rule)
+                            ),
+                            Action::Run(Command::CyclePartyRule(*rule)),
+                        )
+                    })
+                    .collect();
+                if self.party.series.is_some() {
+                    items.push(item(
+                        "Reiniciar serie",
+                        Action::Run(Command::ResetPartySeries),
+                    ));
+                }
                 items.push(item("Volver", Action::Back));
                 items
             }
@@ -1565,6 +1728,10 @@ impl AppState {
                     format!("Jugador: {player}"),
                     Action::Pick(PickTarget::TrainingPlayer),
                 )];
+                items.push(item(
+                    "Academia de entrenamiento",
+                    Action::Navigate(Screen::AcademySetup),
+                ));
                 for drill in TRAINING_DRILLS {
                     items.push(item(
                         drill.label(),
@@ -1578,6 +1745,81 @@ impl AppState {
                 item("Intentar", Action::Run(Command::TrainingAttempt)),
                 item("Reiniciar sesión", Action::Run(Command::ResetTraining)),
                 item("Cambiar ejercicio", Action::Back),
+                item("Menú principal", Action::Home),
+            ],
+            Screen::AcademySetup => {
+                let mut items: Vec<MenuItem> = AcademyField::ALL
+                    .iter()
+                    .map(|field| {
+                        item(
+                            format!("{}: {}", field.label(), self.academy.value(*field)),
+                            Action::Run(Command::CycleAcademy(*field, 1)),
+                        )
+                    })
+                    .collect();
+                items.push(item("Empezar sesión", Action::Run(Command::StartAcademy)));
+                items.push(item("Volver", Action::Back));
+                items
+            }
+            Screen::AcademySession => vec![
+                item("Terminar sesión", Action::Run(Command::FinishAcademy)),
+                item("Reiniciar sesión", Action::Run(Command::RestartAcademy)),
+                item("Cambiar ejercicio", Action::Back),
+                item("Menú principal", Action::Home),
+            ],
+            Screen::AcademyResult => vec![
+                item("Repetir ejercicio", Action::Run(Command::StartAcademy)),
+                item(
+                    "Cambiar configuración",
+                    Action::Navigate(Screen::AcademySetup),
+                ),
+                item("Menú principal", Action::Home),
+            ],
+            Screen::ScenarioCatalog => {
+                let mut items: Vec<MenuItem> = self
+                    .scenarios
+                    .cards()
+                    .iter()
+                    .enumerate()
+                    .map(|(index, card)| {
+                        let best = self
+                            .profile
+                            .scenario_record(&card.id)
+                            .filter(|record| record.best_stars > 0)
+                            .map(|record| format!(" · {}", "*".repeat(record.best_stars as usize)))
+                            .unwrap_or_default();
+                        item(
+                            format!("{} · {}{best}", card.name, card.spec.objective.label()),
+                            Action::Run(Command::OpenScenario(index)),
+                        )
+                    })
+                    .collect();
+                items.push(item(
+                    "Aceptar código...",
+                    Action::Prompt(PromptTarget::ScenarioCode),
+                ));
+                items.push(item("Volver", Action::Back));
+                items
+            }
+            Screen::ScenarioDetail => vec![
+                item("Jugar escenario", Action::Run(Command::PlayScenario)),
+                item(
+                    "Aceptar código...",
+                    Action::Prompt(PromptTarget::ScenarioCode),
+                ),
+                item("Volver", Action::Back),
+            ],
+            Screen::ScenarioMatch => vec![
+                item("Simular partido", Action::Run(Command::SimulateScenario)),
+                item("Abandonar escenario", Action::Back),
+                item("Menú principal", Action::Home),
+            ],
+            Screen::ScenarioResult => vec![
+                item("Repetir escenario", Action::Run(Command::PlayScenario)),
+                item(
+                    "Volver al catálogo",
+                    Action::Navigate(Screen::ScenarioCatalog),
+                ),
                 item("Menú principal", Action::Home),
             ],
             Screen::EditorMenu => vec![
@@ -2657,12 +2899,206 @@ impl AppState {
                     Err("escribí «borrar» para confirmar".into())
                 }
             }
+            PromptTarget::ScenarioCode => {
+                let card = self
+                    .scenarios
+                    .accept_code(raw)
+                    .map_err(|error| error.to_string())?;
+                if self.screen != Screen::ScenarioDetail {
+                    self.navigate(Screen::ScenarioDetail);
+                }
+                Ok(format!(
+                    "escenario aceptado: {} · {}",
+                    card.name,
+                    card.spec.objective.label()
+                ))
+            }
             PromptTarget::Save => {
                 let path = save::save_world(&self.world, &self.save_dir, raw)?;
                 self.refresh_saves();
                 Ok(format!("guardado en {}", path.display()))
             }
         }
+    }
+
+    // -- academia, escenarios y party --------------------------------------
+
+    /// Rota un campo de la academia (atajo de teclado/gamepad: `forward`).
+    pub fn cycle_academy(&mut self, field: AcademyField, forward: bool) -> Outcome {
+        self.run_command(Command::CycleAcademy(field, if forward { 1 } else { -1 }))
+    }
+
+    /// Especificación de la sesión de academia en curso.
+    pub fn academy_spec(&self) -> Option<rb_sim::TrainingSpec> {
+        self.academy_session.as_ref().map(|session| session.spec())
+    }
+
+    /// Arranca la academia con la configuración elegida.
+    pub fn start_academy(&mut self) -> Outcome {
+        let Some(team) = self
+            .friendly_home
+            .or_else(|| self.world.teams.keys().next().copied())
+        else {
+            return self.error("el mundo no tiene equipos");
+        };
+        let seed = self.next_seed();
+        let spec = self.academy.spec(seed);
+        let player = self.training.player;
+        self.academy_session = Some(rb_sim::TrainingAcademy::with_spec(
+            &self.world,
+            team,
+            spec,
+            player,
+        ));
+        self.academy_result = None;
+        self.navigate(Screen::AcademySession);
+        self.info(format!(
+            "academia: {} · {} · {}",
+            spec.drill.label(),
+            spec.difficulty.label(),
+            match spec.duration {
+                Some(seconds) => format!("{} s", seconds.round() as u32),
+                None => "sin reloj".into(),
+            }
+        ))
+    }
+
+    /// Avanza la sesión de academia; al terminar registra el resultado.
+    /// Devuelve `true` si la sesión terminó con este paso.
+    pub fn step_academy(&mut self, dt: f32, input: rb_sim::PlayerInput) -> bool {
+        let finished = match &mut self.academy_session {
+            Some(session) => {
+                session.step(dt, input);
+                session.is_finished()
+            }
+            None => false,
+        };
+        if finished {
+            self.finish_academy();
+        }
+        finished
+    }
+
+    /// Termina la sesión (o la deja terminar si es arena libre), guarda la
+    /// medalla y las estrellas en el perfil y muestra el resultado.
+    pub fn finish_academy(&mut self) -> Outcome {
+        let Some(mut session) = self.academy_session.take() else {
+            return self.error("no hay sesión de academia");
+        };
+        if !session.is_finished() {
+            session.finish();
+        }
+        let result = session.result();
+        let setup = self.academy.clone();
+        let summary = setup.register_result(&mut self.profile, result);
+        self.profile_dirty = true;
+        let medal = summary.medal.map(|medal| medal.label()).unwrap_or("sin medalla");
+        self.academy_result = Some(summary);
+        self.navigate(Screen::AcademyResult);
+        self.info(format!(
+            "resultado: {} puntos · {} · {} estrella(s)",
+            summary.score, medal, summary.stars
+        ))
+    }
+
+    /// Abre el detalle de un escenario del catálogo.
+    pub fn open_scenario(&mut self, index: usize) -> Outcome {
+        self.scenarios.set_cursor(index);
+        self.navigate(Screen::ScenarioDetail);
+        Outcome::Redraw
+    }
+
+    /// Arranca el escenario elegido con los equipos del amistoso.
+    pub fn play_scenario(&mut self) -> Outcome {
+        let (Some(home), Some(away)) = (self.friendly_home, self.friendly_away) else {
+            return self.error("elegí local y visitante en el amistoso");
+        };
+        if home == away {
+            return self.error("local y visitante deben ser distintos");
+        }
+        match self.scenarios.build_match(&self.world, home, away) {
+            Ok(scenario) => {
+                self.scenario_match = Some(scenario);
+                self.scenario_outcome = None;
+                self.navigate(Screen::ScenarioMatch);
+                self.info("escenario iniciado")
+            }
+            Err(error) => self.error(error),
+        }
+    }
+
+    /// Simula el escenario en curso hasta el final y evalúa el resultado.
+    pub fn simulate_scenario(&mut self) -> Outcome {
+        let Some(scenario) = &mut self.scenario_match else {
+            return self.error("no hay escenario en curso");
+        };
+        scenario.simulate_to_end();
+        self.finish_scenario()
+    }
+
+    /// Evalúa el escenario en curso contra su objetivo, guarda el récord y
+    /// muestra el resultado. Es el paso que también usan los tests.
+    pub fn finish_scenario(&mut self) -> Outcome {
+        let Some(scenario) = self.scenario_match.take() else {
+            return self.error("no hay escenario en curso");
+        };
+        let outcome = scenario.evaluate();
+        let id = scenario.card_id().to_string();
+        let name = self
+            .scenarios
+            .selected()
+            .filter(|card| card.id == id)
+            .map(|card| card.name.clone())
+            .unwrap_or_else(|| id.clone());
+        self.profile.record_scenario_outcome(
+            &id,
+            outcome.stars as u32,
+            outcome.stars,
+            outcome.achieved,
+        );
+        self.profile_dirty = true;
+        self.scenario_outcome = Some(outcome);
+        self.navigate(Screen::ScenarioResult);
+        self.info(format!(
+            "{name}: {} estrella(s) · {}-{}",
+            outcome.stars, outcome.final_score.home_goals, outcome.final_score.away_goals
+        ))
+    }
+
+    /// Rota una regla party del amistoso.
+    pub fn cycle_party_rule(&mut self, rule: PartyRule) -> Outcome {
+        self.run_command(Command::CyclePartyRule(rule))
+    }
+
+    /// Sortea local y visitante del amistoso.
+    pub fn randomize_friendly_teams(&mut self) -> Outcome {
+        let seed = self.next_seed();
+        match crate::party::random_teams(&self.world, seed) {
+            Some((home, away)) => {
+                self.friendly_home = Some(home);
+                self.friendly_away = Some(away);
+                self.party.clear_series();
+                self.info(format!(
+                    "sorteo: {} vs {}",
+                    text_name(&self.world, home),
+                    text_name(&self.world, away)
+                ))
+            }
+            None => self.error("no hay equipos suficientes para sortear"),
+        }
+    }
+
+    /// Registra el marcador en la serie party en curso.
+    pub fn record_party_result(
+        &mut self,
+        home_goals: u8,
+        away_goals: u8,
+    ) -> Result<String, String> {
+        let (Some(home), Some(away)) = (self.friendly_home, self.friendly_away) else {
+            return Err("elegí local y visitante".into());
+        };
+        let update = self.party.record_result(home_goals, away_goals)?;
+        Ok(update.line(&self.world, home, away))
     }
 
     // -- comandos ----------------------------------------------------------
@@ -2692,20 +3128,49 @@ impl AppState {
                 None => self.error("no hay otro dispositivo libre para esa ranura"),
             },
             Command::PlayFriendly => {
-                let (Some(home), Some(away)) = (self.friendly_home, self.friendly_away) else {
+                let (Some(mut home), Some(mut away)) = (self.friendly_home, self.friendly_away)
+                else {
                     return self.error("elegí local y visitante");
                 };
                 if home == away {
                     return self.error("local y visitante deben ser distintos");
                 }
+                let seed = self.next_seed();
+                // El sorteo party elige los equipos del partido y los deja
+                // fijados en la pantalla del amistoso.
+                if self.party.rules.random_teams {
+                    if let Some((drawn_home, drawn_away)) =
+                        crate::party::random_teams(&self.world, seed)
+                    {
+                        home = drawn_home;
+                        away = drawn_away;
+                        self.friendly_home = Some(home);
+                        self.friendly_away = Some(away);
+                    }
+                }
+                let mut notes: Vec<String> = Vec::new();
+                if let Err(error) = self.party.ensure_series(home, away, seed) {
+                    notes.push(format!("serie: {error}"));
+                }
                 let mut rules = CompetitionRules::standard();
                 rules.match_minutes = self.world.settings.half_minutes.saturating_mul(2).max(2);
-                let seed = self.next_seed();
-                let report = simulate_match(&self.world, home, away, &rules, seed);
+                let modifiers = self.party.rules.modifiers();
+                let report =
+                    simulate_match_with_modifiers(&self.world, home, away, &rules, seed, modifiers);
                 self.record_friendly_result(report.home_goals, report.away_goals);
+                if self.party.series.is_some() {
+                    match self.party.record_result(report.home_goals, report.away_goals) {
+                        Ok(update) => notes.push(update.line(&self.world, home, away)),
+                        Err(error) => notes.push(format!("serie: {error}")),
+                    }
+                }
                 self.last_match = Some(report);
                 self.navigate(Screen::MatchResult);
-                self.info("amistoso jugado")
+                if notes.is_empty() {
+                    self.info("amistoso jugado")
+                } else {
+                    self.info(format!("amistoso jugado · {}", notes.join(" · ")))
+                }
             }
             Command::PlayCompetition(competition) => {
                 let seed = self.next_seed();
@@ -3133,6 +3598,43 @@ impl AppState {
             Command::ResetTraining => {
                 self.training.reset();
                 self.info("sesión reiniciada")
+            }
+            Command::CycleAcademy(field, delta) => {
+                self.academy.cycle(field, delta >= 0);
+                self.info(format!("{}: {}", field.label(), self.academy.value(field)))
+            }
+            Command::StartAcademy => self.start_academy(),
+            Command::FinishAcademy => self.finish_academy(),
+            Command::RestartAcademy => match &mut self.academy_session {
+                Some(session) => {
+                    session.restart();
+                    self.info("sesión de academia reiniciada")
+                }
+                None => self.error("no hay sesión de academia"),
+            },
+            Command::OpenScenario(index) => {
+                self.scenarios.set_cursor(index);
+                self.navigate(Screen::ScenarioDetail);
+                Outcome::Redraw
+            }
+            Command::PlayScenario => self.play_scenario(),
+            Command::SimulateScenario => self.simulate_scenario(),
+            Command::CyclePartyRule(rule) => {
+                self.party.rules.cycle(rule);
+                if rule == PartyRule::Series {
+                    // Cambiar el formato arranca la serie de nuevo.
+                    self.party.clear_series();
+                }
+                self.info(format!(
+                    "{}: {}",
+                    rule.label(),
+                    self.party.rules.value(rule)
+                ))
+            }
+            Command::RandomizeFriendlyTeams => self.randomize_friendly_teams(),
+            Command::ResetPartySeries => {
+                self.party.reset_series();
+                self.info("serie reiniciada")
             }
             Command::ValidateWorld => {
                 let problems = self.world.validate();

@@ -190,6 +190,8 @@ pub struct ScenarioRecord {
     pub completions: u32,
     /// Mejor puntaje obtenido.
     pub best_score: u32,
+    /// Mejor cantidad de estrellas obtenidas (0..=3).
+    pub best_stars: u8,
 }
 
 impl ScenarioRecord {
@@ -198,6 +200,7 @@ impl ScenarioRecord {
             ("plays", num(self.plays)),
             ("completions", num(self.completions)),
             ("best_score", num(self.best_score)),
+            ("best_stars", num(self.best_stars)),
         ])
     }
 
@@ -206,6 +209,64 @@ impl ScenarioRecord {
             plays: u32_of(value, "plays"),
             completions: u32_of(value, "completions"),
             best_score: u32_of(value, "best_score"),
+            best_stars: u32_of(value, "best_stars").min(3) as u8,
+        }
+    }
+}
+
+/// Récord de la academia: mejor resultado por ejercicio y dificultad.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct AcademyRecord {
+    /// Sesiones jugadas en esta combinación.
+    pub plays: u32,
+    /// Mejor puntaje.
+    pub best_score: u32,
+    /// Mejor cantidad de estrellas (0..=3).
+    pub best_stars: u8,
+    /// Mejor medalla (nunca baja).
+    pub medal: Option<Medal>,
+}
+
+impl AcademyRecord {
+    /// Suma una sesión y devuelve `true` si mejoró el récord.
+    pub fn record(&mut self, score: u32, stars: u8, medal: Option<Medal>) -> bool {
+        self.plays += 1;
+        let mut improved = false;
+        if score > self.best_score {
+            self.best_score = score;
+            improved = true;
+        }
+        if stars > self.best_stars {
+            self.best_stars = stars;
+            improved = true;
+        }
+        if let Some(medal) = medal {
+            if self.medal.map(|current| medal > current).unwrap_or(true) {
+                self.medal = Some(medal);
+                improved = true;
+            }
+        }
+        improved
+    }
+
+    pub fn to_json(&self) -> Json {
+        obj([
+            ("plays", num(self.plays)),
+            ("best_score", num(self.best_score)),
+            ("best_stars", num(self.best_stars)),
+            (
+                "medal",
+                self.medal.map(Medal::to_json).unwrap_or(Json::Null),
+            ),
+        ])
+    }
+
+    pub fn from_json(value: &Json) -> Self {
+        Self {
+            plays: u32_of(value, "plays"),
+            best_score: u32_of(value, "best_score"),
+            best_stars: u32_of(value, "best_stars").min(3) as u8,
+            medal: value.get("medal").and_then(Medal::from_json),
         }
     }
 }
@@ -400,6 +461,8 @@ pub struct LocalProfile {
     pub drill_records: BTreeMap<String, DrillRecord>,
     /// Récords por escenario.
     pub scenario_records: BTreeMap<String, ScenarioRecord>,
+    /// Récords de la academia por ejercicio y dificultad.
+    pub academy_records: BTreeMap<String, AcademyRecord>,
     pub ladder_record: Option<LadderRecord>,
     pub series_record: Option<SeriesRecord>,
     pub stats: ProfileStats,
@@ -565,6 +628,49 @@ impl LocalProfile {
         improved
     }
 
+    /// Registra el resultado de un escenario con sus estrellas. Devuelve si
+    /// mejoró el récord.
+    pub fn record_scenario_outcome(
+        &mut self,
+        scenario: &str,
+        score: u32,
+        stars: u8,
+        completed: bool,
+    ) -> bool {
+        let improved = self.record_scenario_result(scenario, score, completed);
+        let record = self
+            .scenario_records
+            .entry(scenario.to_string())
+            .or_default();
+        let stars_improved = stars > record.best_stars;
+        if stars_improved {
+            record.best_stars = stars.min(3);
+        }
+        improved || stars_improved
+    }
+
+    // -- academia ---------------------------------------------------------
+
+    /// Récord de la academia de un ejercicio y dificultad.
+    pub fn academy_record(&self, key: &str) -> Option<&AcademyRecord> {
+        self.academy_records.get(key)
+    }
+
+    /// Suma una sesión de academia: medalla, estrellas y mejor puntaje.
+    /// Devuelve `true` si mejoró algún récord.
+    pub fn record_academy_result(
+        &mut self,
+        key: &str,
+        score: u32,
+        stars: u8,
+        medal: Option<Medal>,
+    ) -> bool {
+        self.academy_records
+            .entry(key.to_string())
+            .or_default()
+            .record(score, stars, medal)
+    }
+
     // -- escalera y serie --------------------------------------------------
 
     /// Registra una fecha de carrera en la escalera. Devuelve `true` si cambió
@@ -698,11 +804,17 @@ impl LocalProfile {
             .iter()
             .map(|(scenario, record)| (scenario.clone(), record.to_json()))
             .collect();
+        let academy = self
+            .academy_records
+            .iter()
+            .map(|(key, record)| (key.clone(), record.to_json()))
+            .collect();
         obj([
             ("version", num(PROFILE_VERSION)),
             ("medals", Json::Obj(medals)),
             ("drill_records", Json::Obj(drills)),
             ("scenario_records", Json::Obj(scenarios)),
+            ("academy_records", Json::Obj(academy)),
             (
                 "ladder_record",
                 self.ladder_record
@@ -746,6 +858,13 @@ impl LocalProfile {
                 profile
                     .scenario_records
                     .insert(scenario.clone(), ScenarioRecord::from_json(record));
+            }
+        }
+        if let Some(entries) = value.get("academy_records").and_then(Json::as_obj) {
+            for (key, record) in entries {
+                profile
+                    .academy_records
+                    .insert(key.clone(), AcademyRecord::from_json(record));
             }
         }
         profile.ladder_record = value
@@ -811,6 +930,8 @@ mod tests {
         profile.update_drill("Remate", 42, true);
         profile.update_drill("Remate", 18, false);
         profile.update_scenario("Liga de prueba", 7, true);
+        profile.record_scenario_outcome("Escenario de prueba", 3, 2, true);
+        profile.record_academy_result("shooting-normal", 320, 2, Some(Medal::Silver));
         profile.update_ladder(3, true, false);
         profile.update_series(2, 20, 14, 1);
         profile.record_match(3, 1);
@@ -831,6 +952,14 @@ mod tests {
         assert_eq!(loaded.medal(ACTIVITY_TRAINING), Some(Medal::Gold));
         assert_eq!(loaded.drill_record("Remate").unwrap().best, 42);
         assert_eq!(loaded.scenario_record("Liga de prueba").unwrap().plays, 1);
+        assert_eq!(
+            loaded.scenario_record("Escenario de prueba").unwrap().best_stars,
+            2
+        );
+        assert_eq!(
+            loaded.academy_record("shooting-normal").unwrap().best_score,
+            320
+        );
         assert_eq!(loaded.ladder().unwrap().best_position, 3);
         assert_eq!(loaded.series().unwrap().goals, 14);
         assert_eq!(loaded.stats.matches_played, 3);
@@ -897,6 +1026,18 @@ mod tests {
         assert_eq!(scenario.best_score, 5);
         assert_eq!(scenario.plays, 2);
         assert_eq!(scenario.completions, 1);
+
+        // Academia: el récord guarda el mejor puntaje, las mejores estrellas y
+        // la mejor medalla; nunca baja.
+        assert!(profile.record_academy_result("passing-hard", 120, 1, Some(Medal::Bronze)));
+        assert!(!profile.record_academy_result("passing-hard", 80, 1, Some(Medal::Bronze)));
+        assert!(profile.record_academy_result("passing-hard", 90, 2, Some(Medal::Silver)));
+        assert!(!profile.record_academy_result("passing-hard", 60, 0, None));
+        let academy = profile.academy_record("passing-hard").unwrap();
+        assert_eq!(academy.best_score, 120);
+        assert_eq!(academy.best_stars, 2);
+        assert_eq!(academy.medal, Some(Medal::Silver));
+        assert_eq!(academy.plays, 4);
     }
 
     #[test]

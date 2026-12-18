@@ -208,6 +208,19 @@ fn detail_lines(state: &AppState) -> Vec<String> {
                 "Alineación por texto: «auto», «cap <dorsal>» o dorsales separados por coma."
                     .into(),
             );
+            lines.push(format!(
+                "Party: {} · equipos al azar {} · casa: {}",
+                state.party.rules.series_label(),
+                if state.party.rules.random_teams {
+                    "Sí"
+                } else {
+                    "No"
+                },
+                state.party.rules.house_summary()
+            ));
+            if let Some(score) = state.party.score_line() {
+                lines.push(score);
+            }
             lines
         }
         crate::screen::Screen::ControlsSetup => {
@@ -235,21 +248,33 @@ fn detail_lines(state: &AppState) -> Vec<String> {
             );
             lines
         }
-        crate::screen::Screen::MatchResult => match &state.last_match {
-            Some(report) => vec![
-                report.summary(&state.world),
-                format!(
-                    "Semilla {} · {}",
-                    report.seed,
-                    if report.from_sim {
-                        "goles del motor rb-sim"
-                    } else {
-                        "modelo rápido de respaldo"
-                    }
-                ),
-            ],
-            None => vec!["Todavía no jugaste ningún partido.".into()],
-        },
+        crate::screen::Screen::MatchResult => {
+            let mut lines = match &state.last_match {
+                Some(report) => vec![
+                    report.summary(&state.world),
+                    format!(
+                        "Semilla {} · {}",
+                        report.seed,
+                        if report.from_sim {
+                            "goles del motor rb-sim"
+                        } else {
+                            "modelo rápido de respaldo"
+                        }
+                    ),
+                ],
+                None => vec!["Todavía no jugaste ningún partido.".into()],
+            };
+            if let Some(score) = state.party.score_line() {
+                lines.push(score);
+            }
+            if let Some(champion) = state.party.champion() {
+                lines.push(format!(
+                    "Campeón de la serie: {}",
+                    text::team_name(&state.world, champion)
+                ));
+            }
+            lines
+        }
         crate::screen::Screen::CompetitionMenu => vec![format!(
             "{} competiciones en el mundo.",
             state.world.competitions.len()
@@ -613,6 +638,198 @@ fn detail_lines(state: &AppState) -> Vec<String> {
             }
             lines
         }
+        crate::screen::Screen::AcademySetup => {
+            let setup = &state.academy;
+            vec![
+                format!(
+                    "Ejercicio: {} · dificultad {}",
+                    setup.drill.label(),
+                    setup.difficulty.label()
+                ),
+                setup.thresholds_line(),
+                setup.best_line(&state.profile),
+                "La dirección de la sesión depende de la semilla: la misma configuración se repite igual.".into(),
+                "Enter/clic rota el valor de la fila; el botón izquierdo o el hombro van para atrás.".into(),
+            ]
+        }
+        crate::screen::Screen::AcademySession => match &state.academy_session {
+            Some(session) => {
+                let spec = session.spec();
+                let result = session.result();
+                let engine = session.engine();
+                let mut lines = vec![
+                    format!(
+                        "Ejercicio: {} · {} · {}",
+                        spec.drill.label(),
+                        spec.difficulty.label(),
+                        match spec.duration {
+                            Some(seconds) => format!("{} s", seconds.round() as u32),
+                            None => "sin reloj (arena libre)".into(),
+                        }
+                    ),
+                    format!(
+                        "Puntaje {} · mejor combo {} · tiempo restante {:.1}s",
+                        engine.score, engine.best_combo, engine.time_left
+                    ),
+                ];
+                lines.extend(session.summary());
+                if let Some(medal) = result.medal {
+                    lines.push(format!(
+                        "Medalla proyectada: {} · {} estrella(s)",
+                        medal.label(),
+                        result.stars
+                    ));
+                }
+                lines.push("«Terminar sesión» guarda el resultado en el perfil.".into());
+                lines
+            }
+            None => vec!["No hay sesión de academia: empezá una desde la configuración.".into()],
+        },
+        crate::screen::Screen::AcademyResult => match &state.academy_result {
+            Some(result) => {
+                let mut lines = result.lines();
+                lines.push(state.academy.thresholds_line());
+                lines.push(format!(
+                    "En el perfil: {}",
+                    state.academy.best_line(&state.profile)
+                ));
+                lines
+            }
+            None => vec!["Todavía no hay resultado de academia.".into()],
+        },
+        crate::screen::Screen::ScenarioCatalog => {
+            let mut lines = vec![format!(
+                "{} escenarios disponibles: {} del catálogo{}.",
+                state.scenarios.len(),
+                state.scenarios.catalog().len(),
+                if state.scenarios.custom.is_some() {
+                    " + 1 pegado por código"
+                } else {
+                    ""
+                }
+            )];
+            if let Some(error) = &state.scenarios.code_error {
+                lines.push(format!("Último código rechazado: {error}"));
+            }
+            lines.push(
+                "Los códigos RB1-... se comparten y se aceptan desde «Aceptar código».".into(),
+            );
+            lines
+        }
+        crate::screen::Screen::ScenarioDetail => match state.scenarios.selected() {
+            Some(card) => {
+                let mut lines = card.detail_lines();
+                match state.profile.scenario_record(&card.id) {
+                    Some(record) => lines.push(format!(
+                        "Tu récord: {} estrella(s) · {} jugadas · {} completadas",
+                        record.best_stars, record.plays, record.completions
+                    )),
+                    None => {
+                        lines.push("Tu récord: todavía no jugaste este escenario.".into())
+                    }
+                }
+                lines
+            }
+            None => vec!["No hay escenario seleccionado.".into()],
+        },
+        crate::screen::Screen::ScenarioMatch => match &state.scenario_match {
+            Some(scenario) => {
+                let engine = scenario.engine();
+                let spec = scenario.spec();
+                let mut lines = vec![format!(
+                    "Minuto {:.0} · marcador {}-{}",
+                    engine.minute(),
+                    engine.teams[0].score,
+                    engine.teams[1].score
+                )];
+                lines.push(format!(
+                    "Objetivo: {} · dificultad {}",
+                    spec.objective.label(),
+                    spec.difficulty.label()
+                ));
+                lines.push(format!(
+                    "Estrellas: 2 = cumplir el objetivo · 3 = {}",
+                    crate::scenarios::star_criteria(spec.objective)[2]
+                        .trim_start_matches("3 estrellas: ")
+                ));
+                let modifiers = engine.modifiers();
+                lines.push(format!(
+                    "Reglas: offside {} · faltas {} · tarjetas {} · finalización {} · balón {}",
+                    if modifiers.offside_enabled { "sí" } else { "no" },
+                    if modifiers.fouls_enabled { "sí" } else { "no" },
+                    if modifiers.cards_enabled { "sí" } else { "no" },
+                    modifiers.win_condition.label(),
+                    modifiers
+                        .ball_preset
+                        .map(|preset| preset.label())
+                        .unwrap_or("normal")
+                ));
+                lines.push(
+                    "«Simular partido» corre el resto del partido y evalúa el objetivo.".into(),
+                );
+                lines
+            }
+            None => vec!["No hay escenario en curso.".into()],
+        },
+        crate::screen::Screen::ScenarioResult => match state.scenario_outcome {
+            Some(outcome) => {
+                let mut lines = vec![
+                    format!(
+                        "Marcador final {} - {}",
+                        outcome.final_score.home_goals, outcome.final_score.away_goals
+                    ),
+                    format!(
+                        "Objetivo {} · {} estrella(s)",
+                        if outcome.achieved {
+                            "cumplido"
+                        } else {
+                            "no cumplido"
+                        },
+                        outcome.stars
+                    ),
+                ];
+                if let Some(card) = state.scenarios.selected() {
+                    lines.push(format!("{} · código {}", card.name, card.share_code()));
+                    if let Some(record) = state.profile.scenario_record(&card.id) {
+                        lines.push(format!(
+                            "Récord guardado: {} estrella(s) · {} jugadas",
+                            record.best_stars, record.plays
+                        ));
+                    }
+                }
+                lines
+            }
+            None => vec!["Todavía no terminaste un escenario.".into()],
+        },
+        crate::screen::Screen::PartyRules => {
+            let rules = &state.party.rules;
+            let modifiers = rules.modifiers();
+            let mut lines = vec![
+                format!(
+                    "Serie: {} · equipos al azar: {}",
+                    rules.series_label(),
+                    if rules.random_teams { "Sí" } else { "No" }
+                ),
+                format!("Reglas de casa: {}", rules.house_summary()),
+                format!(
+                    "Modificadores: offside {} · faltas {} · tarjetas {} · laterales {} · finalización {} · balón {}",
+                    if modifiers.offside_enabled { "sí" } else { "no" },
+                    if modifiers.fouls_enabled { "sí" } else { "no" },
+                    if modifiers.cards_enabled { "sí" } else { "no" },
+                    if modifiers.throw_ins_enabled { "sí" } else { "no" },
+                    modifiers.win_condition.label(),
+                    modifiers
+                        .ball_preset
+                        .map(|preset| preset.label())
+                        .unwrap_or("normal")
+                ),
+                "Cada fila del menú rota su valor al activarla.".into(),
+            ];
+            if let Some(score) = state.party.score_line() {
+                lines.push(score);
+            }
+            lines
+        }
         crate::screen::Screen::EditorMenu => {
             let mut lines = vec![format!(
                 "Mundo: {} · {} equipos · {} jugadores · {} competiciones",
@@ -816,6 +1033,23 @@ fn profile_lines(state: &AppState) -> Vec<String> {
         progress.ascii_bar(12)
     ));
 
+    lines.push("ACADEMIA".into());
+    if profile.academy_records.is_empty() {
+        lines.push("· Todavía no jugaste la academia.".into());
+    } else {
+        for (key, record) in &profile.academy_records {
+            lines.push(format!(
+                "· {key}: {} pts · {} estrella(s) · medalla {}",
+                record.best_score,
+                record.best_stars,
+                record
+                    .medal
+                    .map(Medal::label)
+                    .unwrap_or("sin medalla")
+            ));
+        }
+    }
+
     lines.push("ESCENARIOS".into());
     if profile.scenario_records.is_empty() {
         lines.push("· Todavía no jugaste competiciones.".into());
@@ -827,8 +1061,8 @@ fn profile_lines(state: &AppState) -> Vec<String> {
                 scenario.clone()
             };
             lines.push(format!(
-                "· {name}: {}J · {}C · récord {} partidos",
-                record.plays, record.completions, record.best_score
+                "· {name}: {}J · {}C · récord {} · {} estrella(s)",
+                record.plays, record.completions, record.best_score, record.best_stars
             ));
         }
         let progress = profile.activity_progress(ACTIVITY_COMPETITION);

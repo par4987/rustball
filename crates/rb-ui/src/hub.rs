@@ -141,14 +141,21 @@ pub fn kind_for_action(action: &Action) -> CardKind {
 pub fn kind_for_screen(screen: Screen) -> CardKind {
     match screen {
         Screen::MainMenu => CardKind::Home,
-        Screen::FriendlySetup | Screen::ControlsSetup | Screen::MatchResult => CardKind::Play,
+        Screen::FriendlySetup
+        | Screen::ControlsSetup
+        | Screen::PartyRules
+        | Screen::MatchResult => CardKind::Play,
         Screen::CompetitionMenu
         | Screen::CompetitionDetail
         | Screen::CompetitionTeams
         | Screen::CompetitionRules
         | Screen::CompetitionResult
         | Screen::CustomCompetitionEditor
-        | Screen::CompetitionEditor => CardKind::Competition,
+        | Screen::CompetitionEditor
+        | Screen::ScenarioCatalog
+        | Screen::ScenarioDetail
+        | Screen::ScenarioMatch
+        | Screen::ScenarioResult => CardKind::Competition,
         Screen::CareerSetup
         | Screen::CareerHub
         | Screen::CareerTable
@@ -163,7 +170,11 @@ pub fn kind_for_screen(screen: Screen) -> CardKind {
         | Screen::LegendHub
         | Screen::LegendStats
         | Screen::LegendMarket => CardKind::Legend,
-        Screen::TrainingMenu | Screen::TrainingSession => CardKind::Training,
+        Screen::TrainingMenu
+        | Screen::TrainingSession
+        | Screen::AcademySetup
+        | Screen::AcademySession
+        | Screen::AcademyResult => CardKind::Training,
         Screen::Profile => CardKind::Stats,
         Screen::EditorMenu
         | Screen::TeamList
@@ -182,9 +193,12 @@ pub fn kind_for_screen(screen: Screen) -> CardKind {
 /// Tipo visual de un comando inmediato.
 pub fn kind_for_command(command: &Command) -> CardKind {
     match command {
-        Command::PlayFriendly | Command::CycleMatchMode | Command::CycleSlotDevice(_) => {
-            CardKind::Play
-        }
+        Command::PlayFriendly
+        | Command::CycleMatchMode
+        | Command::CycleSlotDevice(_)
+        | Command::CyclePartyRule(_)
+        | Command::RandomizeFriendlyTeams
+        | Command::ResetPartySeries => CardKind::Play,
         Command::PlayCompetition(_)
         | Command::DeleteCompetition(_)
         | Command::AddAllTeamsToCompetition(_)
@@ -194,7 +208,10 @@ pub fn kind_for_command(command: &Command) -> CardKind {
         | Command::CommitCustomCompetition
         | Command::NewCustomCompetition
         | Command::NewLeague
-        | Command::NewCup => CardKind::Competition,
+        | Command::NewCup
+        | Command::OpenScenario(_)
+        | Command::PlayScenario
+        | Command::SimulateScenario => CardKind::Competition,
         Command::StartCareer
         | Command::AdvanceCareerRound
         | Command::SimulateCareerSeason
@@ -229,9 +246,13 @@ pub fn kind_for_command(command: &Command) -> CardKind {
         | Command::RetireLegend
         | Command::ResetLegend
         | Command::LoadLegend(_) => CardKind::Legend,
-        Command::RunTraining(_) | Command::TrainingAttempt | Command::ResetTraining => {
-            CardKind::Training
-        }
+        Command::RunTraining(_)
+        | Command::TrainingAttempt
+        | Command::ResetTraining
+        | Command::CycleAcademy(_, _)
+        | Command::StartAcademy
+        | Command::FinishAcademy
+        | Command::RestartAcademy => CardKind::Training,
         Command::ValidateWorld => CardKind::Editor,
         Command::LoadSave(_) | Command::DeleteSave(_) | Command::RefreshSaves => CardKind::Save,
         Command::CyclePickerSort => CardKind::Sort,
@@ -270,6 +291,7 @@ pub fn hint_for_screen(screen: Screen) -> &'static str {
         Screen::MainMenu => "Volver al inicio",
         Screen::FriendlySetup => "Jugá un amistoso rápido",
         Screen::ControlsSetup => "Asigná dispositivos y teclas",
+        Screen::PartyRules => "Serie, sorteo y reglas de casa",
         Screen::MatchResult => "Mirá el resultado",
         Screen::CompetitionMenu => "Ligas, copas y torneos",
         Screen::CompetitionDetail => "Fixture y tabla",
@@ -294,6 +316,13 @@ pub fn hint_for_screen(screen: Screen) -> &'static str {
         Screen::LegendMarket => "Mercado de pases",
         Screen::TrainingMenu => "Elegí un ejercicio",
         Screen::TrainingSession => "Sesión de entrenamiento",
+        Screen::AcademySetup => "Configurá la academia",
+        Screen::AcademySession => "Sesión de academia",
+        Screen::AcademyResult => "Medalla y estrellas",
+        Screen::ScenarioCatalog => "Desafíos de práctica",
+        Screen::ScenarioDetail => "Objetivo, estrellas y código",
+        Screen::ScenarioMatch => "Escenario en curso",
+        Screen::ScenarioResult => "Estrellas del escenario",
         Screen::Profile => "Medallas, récords y estadísticas",
         Screen::EditorMenu => "Editá equipos, jugadores y torneos",
         Screen::TeamList => "Todos los clubes",
@@ -315,11 +344,21 @@ pub fn hint_for_command(command: &Command) -> &'static str {
         Command::PlayFriendly => "Jugá el amistoso",
         Command::CycleMatchMode => "Cambiá el modo de juego",
         Command::CycleSlotDevice(_) => "Cambiá el dispositivo",
+        Command::CyclePartyRule(_) => "Cambiá la regla party",
+        Command::RandomizeFriendlyTeams => "Sorteá los equipos",
+        Command::ResetPartySeries => "Reiniciá la serie",
         Command::PlayCompetition(_) => "Jugá la competición",
         Command::DeleteTeam(_) => "Borrar el equipo",
         Command::DeletePlayer(_) => "Borrar el jugador",
         Command::ReleasePlayer(_) => "Liberar al jugador",
         Command::RunTraining(_) => "Empezá el ejercicio",
+        Command::CycleAcademy(_, _) => "Cambiá la opción",
+        Command::StartAcademy => "Empezá la sesión",
+        Command::FinishAcademy => "Terminá y guardá la medalla",
+        Command::RestartAcademy => "Reiniciá la sesión",
+        Command::OpenScenario(_) => "Abrí el escenario",
+        Command::PlayScenario => "Jugá el escenario",
+        Command::SimulateScenario => "Simulá y evaluá",
         Command::DeleteCompetition(_) => "Borrar la competición",
         Command::AddAllTeamsToCompetition(_) => "Sumá todos los equipos",
         Command::RemoveTeamFromCompetition(_, _) => "Quitá el equipo",
@@ -686,12 +725,14 @@ mod tests {
         assert!(cards.len() >= 10);
         let kinds: Vec<CardKind> = cards.iter().map(|card| card.kind).collect();
         assert_eq!(
-            &kinds[..10],
+            kinds,
             &[
                 CardKind::Play,
                 CardKind::Competition,
+                CardKind::Competition,
                 CardKind::Career,
                 CardKind::Legend,
+                CardKind::Training,
                 CardKind::Training,
                 CardKind::Stats,
                 CardKind::Editor,

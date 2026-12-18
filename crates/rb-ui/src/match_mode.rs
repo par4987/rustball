@@ -8,6 +8,7 @@
 use rb_comp::MatchResult;
 use rb_core::rng::Rng;
 use rb_data::{CompetitionRules, TeamId, World};
+use rb_sim::MatchModifiers;
 
 use crate::coach::attach_coach_to_opponents;
 use crate::gameplan::GamePlanBook;
@@ -101,6 +102,27 @@ pub fn simulate_match(
     seed: u64,
 ) -> MatchReport {
     let engine = match_engine(world, home, away, rules, seed);
+    report_from_engine(engine, world, home, away, seed, MAX_STEPS)
+}
+
+/// Como [`simulate_match`], pero con modificadores de reglas y balón
+/// (offside, faltas, primero a N goles, gol de oro, preset de balón).
+pub fn simulate_match_with_modifiers(
+    world: &World,
+    home: TeamId,
+    away: TeamId,
+    rules: &CompetitionRules,
+    seed: u64,
+    modifiers: MatchModifiers,
+) -> MatchReport {
+    let config = rb_sim::MatchConfig {
+        home,
+        away,
+        rules: rules.clone(),
+        physics: world.physics,
+        seed,
+    };
+    let engine = config.with_modifiers(modifiers).engine(world);
     report_from_engine(engine, world, home, away, seed, MAX_STEPS)
 }
 
@@ -412,5 +434,25 @@ mod tests {
         if report.home_goals == report.away_goals {
             assert!(report.home_penalties.is_some());
         }
+    }
+
+    #[test]
+    fn modifiers_simulation_is_deterministic() {
+        let world = World::sample();
+        let teams: Vec<TeamId> = world.teams.keys().take(2).copied().collect();
+        let mut rules = CompetitionRules::standard();
+        rules.match_minutes = 1;
+        let modifiers = MatchModifiers::default().with_offside(false).with_fouls(false);
+        let first = simulate_match_with_modifiers(
+            &world,
+            teams[0],
+            teams[1],
+            &rules,
+            5,
+            modifiers.clone(),
+        );
+        let again = simulate_match_with_modifiers(&world, teams[0], teams[1], &rules, 5, modifiers);
+        assert_eq!(first, again, "los modificadores también son deterministas");
+        assert_eq!(first.seed, 5);
     }
 }
