@@ -16,6 +16,7 @@ use crate::ai::DifficultyParams;
 use crate::ball::{MatchBall, PlayerRef, BALL_RADIUS};
 use crate::coach::{AiCoach, CoachContext, CoachDecision, CoachPlayer, CoachSnapshot};
 use crate::contact::{ContactKind, PlayerContact};
+use crate::emotion::{EmotionAspect, EmotionEvent, TeamEmotion, TEAM_TALK_EMOTION_WEIGHT};
 use crate::events::{
     CardKind, CardReason, GoalDisallowedReason, MatchEvent, MatchEventKind,
 };
@@ -1007,6 +1008,13 @@ pub struct MatchEngine {
     referee_kit: Rgb,
     /// Confianza de cada equipo (-1..1): sube al convertir, baja al recibir.
     momentum: [f32; 2],
+    /// Moral de cada equipo (-1..1) por eventos: sube con lo bueno y baja con
+    /// lo malo, decae hacia 0 y se resetea a medias en el entretiempo (ver
+    /// [`crate::emotion`]).
+    emotion: [TeamEmotion; 2],
+    /// La moral modula la decisión. Se apaga sólo para medir su efecto con la
+    /// misma semilla (tests y reportes).
+    emotion_enabled: bool,
     /// Tiempo (s reales) que cada arquero lleva reteniendo la pelota en juego.
     keeper_hold: [f32; 2],
     /// El tiro libre en curso es indirecto (offside, juego peligroso, disidencia).
@@ -1207,6 +1215,8 @@ impl MatchEngine {
             team_colors,
             referee_kit,
             momentum: [0.0, 0.0],
+            emotion: [TeamEmotion::new(); 2],
+            emotion_enabled: true,
             keeper_hold: [0.0; 2],
             free_kick_indirect: false,
             indirect_untouched: false,
@@ -2725,6 +2735,7 @@ impl MatchEngine {
         self.update_ai(dt);
         self.update_referee(dt);
         self.update_momentum(dt);
+        self.update_emotion(game_dt);
         self.move_players(dt, game_dt);
         if self.ball.owner.is_none() {
             let physics = self.effective_physics();
@@ -6553,7 +6564,9 @@ impl MatchEngine {
             // Anticipación: a menor dificultad, persigue la pelota donde está
             // en vez de interceptar su trayectoria.
             let point = self.intercept_point(p.pos, p.effective_speed());
-            let anticipation = self.difficulty_params(team).anticipation.clamp(0.25, 1.0);
+            let anticipation = (self.difficulty_params(team).anticipation
+                * self.emotion_factor(team, EmotionAspect::Anticipation))
+            .clamp(0.25, 1.0);
             let mut target = ball.lerp(point, anticipation);
             // De cerca, corta la salida hacia el arco en vez de perseguir la
             // pelota: el rival tiene que ir hacia el arco para progresar.
@@ -8689,6 +8702,9 @@ impl MatchEngine {
             * self.difficulty_params(owner.team).pass_error
             * self.weather.pass_error_factor()
             * (1.0 - self.momentum(owner.team) * 0.12)
+            // La moral es otra señal (no repite el momentum): con buen ánimo el
+            // pase sale más limpio.
+            / self.emotion_factor(owner.team, EmotionAspect::PassPrecision)
             * fatigue
             * skill_error_scale;
         if skill_error_scale < 1.0 {
@@ -9629,7 +9645,7 @@ impl MatchEngine {
             0.0
         };
 
-        let success_p = (0.32 + (tackler_def - dribbler) / 240.0
+        let success_p = ((0.32 + (tackler_def - dribbler) / 240.0
             + if committed { 0.05 } else { 0.0 }
             + (self.ai_skill(team) - 0.5) * 0.08
             + if well_timed { 0.07 } else { -0.08 }
@@ -9640,6 +9656,8 @@ impl MatchEngine {
             // La presión y la agresividad del Game Plan mejoran la entrada.
             + (self.instructions(team).pressing.factor() - 1.0) * 0.05
             + (self.instructions(team).aggression_factor() - 0.5) * 0.06)
+            // El ánimo del equipo pesa en la agresividad, acotado y leve.
+            * self.emotion_factor(team, EmotionAspect::Aggression))
             .clamp(0.04, 0.7);
 
         if self.rng.chance(success_p) {
@@ -9812,6 +9830,13 @@ impl MatchEngine {
             team: self.team_id(team),
             player: player_id,
         });
+        // Quien la comete se enfría; quien la recibe se calienta.
+        self.apply_emotion_event(team, EmotionEvent::FoulCommitted);
+        if let Some(victim) = self.ball.owner {
+            if victim.team != team {
+                self.apply_emotion_event(victim.team, EmotionEvent::FoulReceived);
+            }
+        }
 
         // Lesión del rival que recibió la falta (no del que la cometió). El
         // riesgo crece con el cansancio del agredido y con su poca resistencia.
@@ -10008,6 +10033,9 @@ impl MatchEngine {
             team: self.team_id(team),
             player: challenger_id,
         });
+        // Cargo contra el arquero: falta cometida (y recibida por el rival).
+        self.apply_emotion_event(team, EmotionEvent::FoulCommitted);
+        self.apply_emotion_event(keeper_team, EmotionEvent::FoulReceived);
         let keeper_pos = self.teams[keeper_team].players[keeper].pos;
         let challenger_pos = self.teams[team].players[challenger].pos;
         let own_goal = geometry::goal_center(self.defending_goal_side(keeper_team));
@@ -10214,6 +10242,11 @@ impl MatchEngine {
                     player: pid,
                 });
                 self.record_card(team, player, CardKind::Yellow, reason, second);
+                // La amarilla enfría el ánimo; en la doble amarilla manda la
+                // roja que viene después: no se cuenta dos veces.
+                if !second {
+                    self.apply_emotion_event(team, EmotionEvent::YellowCard);
+                }
                 if second {
                     self.send_off(team, player, CardReason::SecondYellow, false);
                 }
@@ -10318,6 +10351,9 @@ impl MatchEngine {
             team: self.team_id(team),
             player: pid,
         });
+        // Expulsión: golpe anímico para el que la sufre y empujón para el rival.
+        self.apply_emotion_event(team, EmotionEvent::RedCard);
+        self.apply_emotion_event(1 - team, EmotionEvent::RivalSentOff);
         self.record_card(team, player, CardKind::Red, reason, !direct);
         if self.ball.owner == Some(PlayerRef { team, player }) {
             self.ball.owner = None;
@@ -10660,12 +10696,17 @@ impl MatchEngine {
                 self.event(MatchEventKind::PenaltyGoal {
                     team: self.team_id(team),
                 });
+                // Un penal convertido vale moral para el ejecutor y gol en
+                // contra para el arquero/rival.
+                self.apply_emotion_event(team, EmotionEvent::PenaltyScored);
+                self.apply_emotion_event(1 - team, EmotionEvent::GoalAgainst);
                 self.begin_restart(RestartKind::Kickoff, 1 - team, geometry::CENTER);
             }
             PenaltyOutcome::Miss => {
                 self.event(MatchEventKind::PenaltyMiss {
                     team: self.team_id(team),
                 });
+                self.apply_emotion_event(team, EmotionEvent::PenaltyMissed);
                 let spot = Vec2::new(
                     side.x() + if side == GoalSide::Left { 5.5 } else { -5.5 },
                     geometry::PITCH_WIDTH / 2.0,
@@ -10710,6 +10751,10 @@ impl MatchEngine {
     fn move_players(&mut self, dt: f32, game_dt: f32) {
         let weather_speed = self.weather.player_speed_factor();
         let momentum = [self.momentum(0), self.momentum(1)];
+        let emotion_sprint = [
+            self.emotion_factor(0, EmotionAspect::Sprint),
+            self.emotion_factor(1, EmotionAspect::Sprint),
+        ];
         for t in 0..2 {
             let len = self.teams[t].players.len();
             for i in 0..len {
@@ -10761,7 +10806,8 @@ impl MatchEngine {
                     * if p.sprint { SPRINT_SPEED_FACTOR } else { 1.0 }
                     * if p.burst_timer > 0.0 { BURST_SPEED_FACTOR } else { 1.0 }
                     * weather_speed
-                    * (1.0 + momentum[t] * 0.02);
+                    * (1.0 + momentum[t] * 0.02)
+                    * emotion_sprint[t];
                 // Al girar en contra de la inercia hay que frenar: nadie cambia
                 // de dirección a velocidad máxima en un paso.
                 let desired = if dist > 0.2 {
@@ -11710,6 +11756,12 @@ impl MatchEngine {
                 team: self.team_id(t),
                 goalkeeper: gk_id,
             });
+            // La atajada levanta la moral del arquero y su equipo; si es clave
+            // (penal o tramo final), pesa más.
+            self.apply_emotion_event(t, EmotionEvent::KeeperSave);
+            if self.pending_penalty.is_some() || self.clock.minute() >= 75.0 {
+                self.apply_emotion_event(t, EmotionEvent::KeySave);
+            }
             // Una atajada cierra el intento: se aplica la Ley 14 con el
             // resultado "no gol" (puede corresponder retoma).
             if self.resolve_penalty_kick(false).is_some() {
@@ -11872,6 +11924,9 @@ impl MatchEngine {
             team: self.team_id(keeper_team),
             goalkeeper: gk_id,
         });
+        // Atajada de penal: siempre clave.
+        self.apply_emotion_event(keeper_team, EmotionEvent::KeeperSave);
+        self.apply_emotion_event(keeper_team, EmotionEvent::KeySave);
         self.resolve_penalty_kick(false);
     }
 
@@ -12033,6 +12088,9 @@ impl MatchEngine {
                     self.event(MatchEventKind::Woodwork {
                         team: self.team_id(team),
                     });
+                    // Un remate al palo deja la sensación de "casi": la moral
+                    // sube un poco aunque no sea gol.
+                    self.apply_emotion_event(team, EmotionEvent::Woodwork);
                     return true;
                 }
             }
@@ -12051,6 +12109,9 @@ impl MatchEngine {
                     self.event(MatchEventKind::Woodwork {
                         team: self.team_id(team),
                     });
+                    // Un remate al palo deja la sensación de "casi": la moral
+                    // sube un poco aunque no sea gol.
+                    self.apply_emotion_event(team, EmotionEvent::Woodwork);
                     return true;
                 }
             }
@@ -12225,6 +12286,10 @@ impl MatchEngine {
         self.teams[scoring].score += 1;
         self.stats.off_ball.goals[scoring] += 1;
         self.bump_momentum(scoring, 0.35);
+        // Moral: el que convierte sube, el que lo recibe baja. El momentum ya
+        // movió la misma jugada, así que la emoción no lo vuelve a alimentar.
+        self.apply_emotion_event(scoring, EmotionEvent::GoalFor);
+        self.apply_emotion_event(defending, EmotionEvent::GoalAgainst);
         if own_goal {
             self.stats.own_goals[scoring] += 1;
         } else if let Some(scorer) = scorer {
@@ -12366,11 +12431,86 @@ impl MatchEngine {
             return;
         }
         self.momentum[team] = (self.momentum[team] + delta).clamp(-1.0, 1.0);
+        // La charla mueve también la moral, en la misma dirección y con menos
+        // peso: el momentum es confianza inmediata; la moral, el ánimo que
+        // persiste unos minutos.
+        if self.emotion_enabled {
+            self.emotion[team].add(delta * TEAM_TALK_EMOTION_WEIGHT);
+        }
     }
 
     /// Momentum actual del equipo (-1..1): confianza tras goles y charlas.
     pub fn team_momentum(&self, team: usize) -> f32 {
         self.momentum[team.min(1)]
+    }
+
+    // ------------------------------------------------------------------
+    // Emoción y moral (ver [`crate::emotion`])
+    // ------------------------------------------------------------------
+
+    /// Moral actual del equipo (-1..1), con su último cambio y cantidad de
+    /// eventos aplicados.
+    pub fn emotion(&self, team: usize) -> TeamEmotion {
+        self.emotion.get(team).copied().unwrap_or_default()
+    }
+
+    /// Cambio efectivo de moral del último evento del equipo (puede ser menor
+    /// que la magnitud del evento si pegó en el tope).
+    pub fn emotion_delta(&self, team: usize) -> f32 {
+        self.emotion
+            .get(team)
+            .map(|e| e.last_delta())
+            .unwrap_or(0.0)
+    }
+
+    /// Factor multiplicativo (`0.97..=1.03`) que la moral aporta a un aspecto
+    /// de la decisión. Con la emoción apagada (o el equipo inválido) es 1.0.
+    pub fn emotion_factor(&self, team: usize, aspect: EmotionAspect) -> f32 {
+        if !self.emotion_enabled {
+            return 1.0;
+        }
+        self.emotion
+            .get(team)
+            .map(|emotion| emotion.factor(aspect))
+            .unwrap_or(1.0)
+    }
+
+    /// Aplica un evento a la moral del equipo y devuelve el cambio efectivo.
+    ///
+    /// Los eventos que ya mueven el `momentum` por otra vía (el gol) no lo
+    /// vuelven a mover: la misma jugada no se cuenta dos veces.
+    pub fn apply_emotion_event(&mut self, team: usize, event: EmotionEvent) -> f32 {
+        if team > 1 || !self.emotion_enabled {
+            return 0.0;
+        }
+        let delta = self.emotion[team].apply(event);
+        let feed = event.momentum_feed();
+        if feed != 0.0 {
+            self.momentum[team] = (self.momentum[team] + feed).clamp(-1.0, 1.0);
+        }
+        delta
+    }
+
+    /// Enciende o apaga el efecto de la moral en la decisión. Apagada, el
+    /// partido con la misma semilla juega igual que antes de la emoción: es la
+    /// línea base para medir su efecto.
+    pub fn set_emotion_enabled(&mut self, enabled: bool) {
+        self.emotion_enabled = enabled;
+    }
+
+    pub fn emotion_enabled(&self) -> bool {
+        self.emotion_enabled
+    }
+
+    /// Decae la moral hacia 0 con el tiempo de juego transcurrido.
+    fn update_emotion(&mut self, game_dt: f32) {
+        if !self.emotion_enabled {
+            return;
+        }
+        let minutes = game_dt.max(0.0) / 60.0;
+        for emotion in self.emotion.iter_mut() {
+            emotion.decay(minutes);
+        }
     }
 
     /// El árbitro acompaña la jugada: corre por detrás y a un costado del balón,
@@ -12588,6 +12728,11 @@ impl MatchEngine {
                 self.phase = MatchPhase::HalfTime;
                 self.half_time_timer = 1.2;
                 self.event(MatchEventKind::HalfTime);
+                // Entretiempo: la moral se resetea a medias (el vestuario
+                // reordena el ánimo) y la charla técnica la vuelve a mover.
+                for emotion in self.emotion.iter_mut() {
+                    emotion.partial_reset();
+                }
                 for t in 0..2 {
                     self.teams[t].attacking_dir *= -1.0;
                     // Descanso: los jugadores recuperan parte de la energía.
