@@ -16,12 +16,17 @@ sin motor externo. Equipos, jugadores, escudos y ligas se generan por código.
 - El motor de competiciones además resuelve **draft**, **series al mejor de X** y
   **escalera por divisiones** (`rb-comp`).
 - **Multijugador local de 1 a 4 humanos** (dos bloques de teclado y dos gamepads):
-  1P vs PC, 1v1, co-op, 2v1 y 2v2, con controles asignables por jugador.
+  1P vs PC, 1v1, co-op, 2v1 y 2v2, con controles asignables por jugador, más
+  **fútbol reducido 4v4** (cancha escalada, sin offside e IA propia).
 - **Perfil local de progreso**: medallas por actividad (bronce, plata, oro),
   récords y estadísticas acumuladas en `saves/profile.json`.
 - **Carrera profunda**: decisiones semanales, charla al plantel, cuerpo técnico
-  con bonificaciones, confianza de la dirigencia y ofertas para dirigir
-  selecciones nacionales.
+  con bonificaciones, confianza de la dirigencia, **entrenamiento individual por
+  jugador**, cantera con desarrollo y retiro, y **agentes libres operados por la
+  IA** (fichajes por necesidad y presupuesto, liberaciones y noticias).
+- **Selecciones nacionales**: convocatoria de hasta 23, ciclo de 4 años,
+  eliminatorias con cupos por confederación y partidos internacionales en la
+  carrera, con historial propio.
 
 **Partido**
 - Reglas de juego (IFAB): offside, faltas, tarjetas, expulsiones, penales y tanda
@@ -72,8 +77,14 @@ sin motor externo. Equipos, jugadores, escudos y ligas se generan por código.
 - **Animación en capas**: locomoción, fintas y acciones mezcladas por parte del
   cuerpo, sin que una capa pise las articulaciones de otra.
 - **Post-proceso en shaders** (corrección de color, viñeta y bloom) tanto en GPU
-  como en software, y **LOD humano** con fundido entre malla de detalle alto y
-  bajo según el tamaño en pantalla.
+  como en software, **bloom GPU**, **red 3D reactiva**, **tribunas de fondo**
+  detrás de ambos arcos, y **LOD humano con expresiones** que funde entre malla
+  de detalle alto y bajo según el tamaño en pantalla.
+- **Equipaciones por equipo**: patrón de camiseta, color secundario real en
+  partido, equipación de arquero y alternativa, con resolución de choque entre
+  equipos y árbitro manual.
+- **HUD híbrido**: widgets modernos sobre la placa clásica (marcador, radar,
+  tarjetas, fatiga y momentum), con costo medido por cuadro.
 
 ## Compilar y probar
 
@@ -82,10 +93,13 @@ cargo test --workspace --offline
 cargo run -p rb-app -- play
 ```
 
+La suite lista **2.636 tests** en los 8 crates (ver [STATUS.md](STATUS.md) para el
+desglose y las cifras verificadas del mundo de ejemplo).
+
 Otros comandos:
 
 ```powershell
-cargo run -p rb-app -- snapshot [dir]   # capturas BMP del menú y un partido (QA visual)
+cargo run -p rb-app -- snapshot [dir]   # capturas BMP de menús, partido, HUD, 3D y tácticas (QA visual)
 cargo run -p rb-app -- sim [semilla]    # partido detallado en consola
 cargo run -p rb-app -- season          # liga completa simulada
 cargo run -p rb-app -- demo            # el mundo de ejemplo, validado

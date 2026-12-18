@@ -13,6 +13,10 @@ la experiencia de juego. Todos los datos y gráficos son propios/generados.
 
 ## Restricciones del entorno (importante)
 
+> **Nota (18/12/2026):** este apartado describe el arranque del proyecto y se
+> conserva como contexto histórico. Hoy el workspace vendoriza sus dependencias
+> y tiene presentación GPU (wgpu) opcional además del rasterizador por software.
+
 - Esta máquina **no tiene red** hacia crates.io y el cache local no trae
   `wgpu`/`winit`/`bevy`/`glam`.
 - Regla: **cero dependencias externas** hasta que haya red. Usar solo `std`.
@@ -30,6 +34,7 @@ la experiencia de juego. Todos los datos y gráficos son propios/generados.
 | `rb-comp` | fixtures, tablas, llaves eliminatorias, temporada, formatos custom | sim/render |
 | `rb-sim` | simulación de partido: física, IA, reglas, sustituciones, eventos | render/ui |
 | `rb-render` | framebuffer software, primitivas, ventana Win32, HUD, cámara | data/sim |
+| `rb-audio` | síntesis de sonidos, mezcla, ambiente de tribuna y clima, salida waveOut | data/sim |
 | `rb-ui` | pantallas, modos offline, editor, flujos de carrera | render/sim (idealmente) |
 | `rb-app` | binario: une todo y parsea CLI |
 
@@ -90,10 +95,10 @@ competiciones/reglas, ajustes, guardado/carga. Navegación con teclado y mouse.
   editor visual de formación.
 - **M4 (hecho):** modos: amistoso, competición, carrera de técnico, carrera de
   jugador, entrenamiento jugable, práctica de arquero; guardado/carga.
-- **M5 (en curso):** pulido de feel: spin del balón, variantes de remate,
+- **M5 (hecho):** pulido de feel: spin del balón, variantes de remate,
   cámaras, audio dinámico, menú de pausa táctico, IA de desmarques y uno-dos.
-- **M6 (pendiente):** balance fino, más contenido de equipos/ligas, animaciones
-  más ricas y rendimiento.
+- **M6 (en curso):** balance fino y rendimiento en release; el contenido de
+  equipos/ligas y las animaciones ya crecieron (ver [STATUS.md](STATUS.md)).
 
 ## Convenciones
 

@@ -7,22 +7,37 @@ Resumen verificable del juego de fútbol en Rust con contenido propio.
 
 | Comprobación | Resultado |
 |---|---|
-| `cargo test --workspace --offline -- --list` | 2.493 tests listados (el conteo crece con cada ola) |
-| `cargo run -p rb-app -- demo` | `Temporada 2026 · 734 equipos · 13212 jugadores · 70 competiciones` · Validación: OK |
+| `cargo test --workspace --offline -- --list` | **2.636 tests** listados |
+| `cargo run -p rb-app --offline -- demo` | `Temporada 2026 · 734 equipos · 13212 jugadores · 70 competiciones` · Validación: OK |
+| `cargo run -p rb-app --offline -- snapshot target\shots_final` | **195 capturas BMP** en la raíz (menú, partido, HUD, tácticas, playbook, pelota parada, festejo, resumen, 13 cámaras y 3D) más una secuencia de 40 cuadros en `motion/` |
 
 La suite completa se corre con `cargo test --workspace --offline`.
+
+### Tests por crate
+
+| crate | tests listados |
+|---|---|
+| `rb-core` | 16 |
+| `rb-data` | 187 |
+| `rb-comp` | 128 |
+| `rb-sim` | 778 |
+| `rb-render` | 354 |
+| `rb-audio` | 307 |
+| `rb-ui` | 463 |
+| `rb-app` | 403 |
+| **total** | **2.636** |
 
 ## Crates (8)
 
 | crate | contenido |
 |---|---|
 | `rb-core` | matemática 2D, RNG determinista, JSON y fechas propios, clima |
-| `rb-data` | modelo editable, persistencia, formaciones de 3 contextos, estadios, importadores, pirámide, selecciones y presets |
-| `rb-comp` | fixtures, tablas, llaves, temporada completa, formatos personalizados, draft, series, escalera y torneo local |
-| `rb-sim` | motor de partido: física, IA, reglas, set pieces, playbook, tanda, entrenamiento/academia, Game Plan, habilidades y moral de equipo |
+| `rb-data` | modelo editable, persistencia, formaciones de 3 contextos, estadios, importadores, pirámide, selecciones (convocatoria y ciclo internacional), agentes libres y presets |
+| `rb-comp` | fixtures, tablas, llaves, temporada completa, formatos personalizados, draft, series, escalera, torneo local y clasificación internacional |
+| `rb-sim` | motor de partido: física, IA, reglas, set pieces, playbook, tanda, entrenamiento/academia, Game Plan, habilidades y moral de equipo; fútbol reducido 4v4 |
 | `rb-render` | framebuffer, cancha/estadio, sprites, HUD moderno, escudos, clima, post-proceso, ventana Win32, presentación GPU y gamepad |
 | `rb-audio` | síntesis, mezcla, ambiente de clima/tribuna, relato y salida waveOut |
-| `rb-ui` | pantallas, modos offline, editor, carrera, leyenda, multijugador local, torneo local, academia, escenarios, reglas party y perfil |
+| `rb-ui` | pantallas, modos offline, editor, carrera (club y selección), leyenda, multijugador local, torneo local, academia, escenarios, reglas party y perfil |
 | `rb-app` | bucle de juego en ventana, CLI, consola interactiva, LOD humano y animación en capas |
 
 ## Capacidades
@@ -36,6 +51,8 @@ La suite completa se corre con `cargo test --workspace --offline`.
   motor resuelve draft, series al mejor de X y escalera por divisiones.
 - **Multijugador local de 1 a 4 humanos** (`MAX_HUMAN_SLOTS = 4`): cinco modos
   (1P vs PC, 1v1, co-op, 2v1 y 2v2) con dos bloques de teclado y dos gamepads.
+  También hay **fútbol reducido 4v4** (rush) con cancha escalada, sin offside e
+  IA propia.
 - **Perfil local**: medallas por actividad (bronce/plata/oro), récords y
   estadísticas acumuladas, guardado en `saves/profile.json`.
 - **Reglas party**: serie al mejor de 1/3/5/7, sorteo de equipos, sin offside,
@@ -44,8 +61,16 @@ La suite completa se corre con `cargo test --workspace --offline`.
   estrellas (más escenarios pegados por código compartible) y sesiones de
   academia con dificultad, duración y medalla.
 - **Carrera profunda**: decisiones semanales, charla al plantel, cuerpo técnico
-  con bonificaciones, confianza de la dirigencia y ofertas para dirigir
-  selecciones nacionales.
+  con bonificaciones, confianza de la dirigencia, **entrenamiento individual
+  por jugador** (foco, habilidad, intensidad y cupos), cantera con desarrollo y
+  retiro, y **mercado con agentes libres operados por la IA** (fichajes por
+  necesidad y presupuesto, liberaciones y noticias).
+- **Selecciones nacionales**: convocatoria de hasta 23 jugadores, ciclo
+  internacional de 4 años (Mundial/continentales/eliminatorias), cupos por
+  confederación, amistosos internacionales y pantalla propia en carrera con
+  historial y poda de alineaciones. La propuesta completa quedó implementada
+  (ver [docs/PROPUESTA_SELECCIONES_Y_LIBRES.md](docs/PROPUESTA_SELECCIONES_Y_LIBRES.md),
+  marcada como histórica).
 - **Formaciones con 3 contextos** (`FormationContext::ALL`): inicio, con pelota y
   sin pelota, editables por separado y validadas.
 - **Posiciones secundarias**: rendimiento pleno en el puesto natural y reducido
@@ -67,11 +92,15 @@ La suite completa se corre con `cargo test --workspace --offline`.
 - **Reglas de juego (IFAB)**: offside, faltas, tarjetas, expulsiones con
   reacomodo, penales y tanda interactiva, manos (Ley 12), DOGSO, SPA, fuerza
   excesiva, ley de la ventaja, lesiones, alargue y descuento.
-- **Presentación**: HUD por widgets (cursor, anillo de dirección con potencia,
-  radar translúcido, tarjetas y panel de datos con estadísticas, fatiga y
-  momentum), 13 cámaras, animación en capas, repeticiones, intro y resumen con
-  MVP, vibración del gamepad, post-proceso en shaders (GPU y software) y LOD
-  humano con fundido.
+- **Equipaciones**: por equipo con patrón de camiseta, color secundario,
+  equipación de arquero y alternativa; resolución de choque entre equipos y
+  árbitro manual desde la pantalla de equipaciones.
+- **Presentación**: HUD híbrido por widgets (cursor, anillo de dirección con
+  potencia, radar translúcido, tarjetas y panel de datos con estadísticas,
+  fatiga y momentum), 13 cámaras, animación en capas, repeticiones, intro y
+  resumen con MVP, festejos por situación con seis animaciones, vibración del
+  gamepad, post-proceso en shaders (GPU y software), bloom en GPU, red 3D
+  reactiva, tribunas de fondo y LOD humano con expresiones.
 - **Pantalla completa con resolución**: `F10` abre el menú de resoluciones del
   monitor, `F11`/`Alt+Enter` alterna; arranca en fullscreen 720p y se guarda en
   `saves/display.json`.
@@ -91,10 +120,11 @@ validación OK, según `cargo run -p rb-app -- demo`.
 ## Pendientes conocidos
 
 - Medición GPU vs software en partido completo.
-- Animaciones más ricas (más poses, transiciones y festejos en cancha).
-- IA de compañeros más profunda (triangulaciones, rupturas coordinadas).
-- Más contenido de ligas y competiciones con datos propios o abiertos.
 - Balance fino y rendimiento en release.
+- Port de la ventana en Linux: la capa de plataforma ya compila con el stub
+  no-Windows, pero el backend de ventana/audio/gamepad sigue pendiente
+  (ver [docs/PORT_LINUX.md](docs/PORT_LINUX.md)).
+- Más contenido de ligas y competiciones con datos propios o abiertos.
 
 ## Cómo ejecutar
 
@@ -104,4 +134,5 @@ cargo test --workspace --offline   # suite completa
 cargo run -p rb-app -- play       # juego en ventana (menús, editor, partidos)
 cargo run -p rb-app -- sim 42     # partido detallado en consola
 cargo run -p rb-app -- season     # liga completa simulada
+cargo run -p rb-app -- snapshot target\shots_final   # capturas de QA visual
 ```

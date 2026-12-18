@@ -1,6 +1,22 @@
 # Propuesta: competiciones de selecciones, convocatoria estilo PES y agentes libres
 
-**Estado:** propuesta de diseño e implementación. No hay código implementado todavía.
+> **Documento histórico (18/12/2026).** Esta propuesta **ya se implementó** y se
+> conserva como registro del diseño y de las decisiones. Estado actual en
+> [STATUS.md](../STATUS.md); el mapa de juego en
+> [MODOS_Y_PROGRESO.md](MODOS_Y_PROGRESO.md).
+>
+> Implementación por fases (commits del repo):
+>
+> | Fase | Commit |
+> |---|---|
+> | 0. Fundaciones (estado internacional opcional, convocatoria de 23, `match_squad`, validaciones) | `c51b539` |
+> | 1. Competiciones (ciclo de 4 años, ventanas, calendario) | `7205f15` |
+> | 2. Convocatoria y partidos de selección en carrera | `da2d057` |
+> | 3. Eliminatorias con cupos por confederación | `90c45ef` |
+> | 4. Agentes libres operados por la IA | `420f82d` |
+
+**Estado original del documento:** propuesta de diseño e implementación. No hay código implementado todavía.
+
 
 **Alcance:** las tres mejoras diagnosticadas en el estado actual:
 

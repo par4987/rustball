@@ -1,8 +1,14 @@
 # Referencias visuales · PES 2017 → Rustball
 
+> **Documento histórico (18/12/2026).** Es un análisis de brechas visuales al
+> momento de escribirse; varias propuestas ya se implementaron (patrón y
+> secundario de equipación, festejos por situación, expresiones y LOD, red 3D).
+> Las capturas propias vigentes se regeneran con
+> `cargo run -p rb-app -- snapshot target\shots_final` y se copian a `docs/media/`.
+
 Análisis de las capturas locales de **PES 2017** (`E:\Projects\PES\PES 2017\shots`)
-comparadas con las capturas propias de **Rustball** (`docs/media/`, `snapshots/` y
-`capturas/`) para proponer mejoras concretas de **aspecto y animación de los
+comparadas con las capturas propias de **Rustball** (`docs/media/` y la salida de
+`snapshot`) para proponer mejoras concretas de **aspecto y animación de los
 jugadores**, implementables en `rb-render` / `rb-app`.
 
 **Regla legal aplicada:** las capturas de PES son referencia local y **no se
@@ -28,8 +34,8 @@ relativas a `E:\Projects\PES\PES 2017\shots\` y las de Rustball a `rustball\`.
 
 Se analizaron **más de 30 capturas** de PES 2017 (cinemáticas de intro, menús,
 pantallas de configuración y **una sola captura dentro del partido**) y las
-**12 capturas de partido de Rustball** de `docs/media/` más las capturas de
-`snapshots/`. Las cinco mejoras de mayor valor son:
+**12 capturas de partido de Rustball** de `docs/media/` más las capturas
+generadas por `snapshot`. Las cinco mejoras de mayor valor son:
 
 1. **Kit con identidad:** usar el color secundario que ya está en los datos
    (`TeamColors.secondary`) para mangas, medias, short y franjas, y sumar un
@@ -80,9 +86,8 @@ Las demás capturas de `shots\` son duplicados o pantallas de menú equivalentes
 `docs/media/`: `match_play.png`, `match_kickoff.png`, `match_attack.png`,
 `match_late.png`, `moments.png`, `celebration.png`, `setpiece.png`,
 `shootout.png`, `replay.png`, `training.png` (todas 1280×720).
-Además `snapshots/players3d.png` (plano general con jugadores 3D) y
-`docs/media/replay.png`, `capturas/match.png` (versiones chicas de las mismas
-vistas).
+Además `docs/media/players3d.png` (plano general con jugadores 3D) y
+`docs/media/replay.png` (misma vista en 1280×720).
 
 ### 1.3 Método
 

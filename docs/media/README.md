@@ -1,0 +1,48 @@
+# Media de Rustball
+
+Capturas PNG del juego y GIFs cortos. Todo el contenido es propio: se genera
+desde el binario del juego y no hay assets de terceros.
+
+## Cómo se regenera
+
+```powershell
+cd rustball
+cargo run -p rb-app --offline -- snapshot target\shots_final
+```
+
+Los BMP de `target\shots_final` se convierten a PNG con Pillow; `demo.gif` y los
+clips de `social/` se arman desde esos cuadros (y desde `motion/` para el
+partido). La verificación de que cada GIF abre con `n_frames > 1` también se hace
+con Pillow.
+
+## Capturas (`docs/media/*.png`)
+
+| Grupo | Archivos |
+|---|---|
+| Menú y navegación | `menu_main.png`, `menu_friendly.png`, `menu_lineup.png`, `menu_team_select.png`, `menu_transition.png`, `display_menu.png`, `formation.png`, `training.png`, `profile.png`, `settings_coach.png`, `competition.png`, `editor.png`, `custom.png` |
+| Previa y carrera | `prematch.png`, `prematch_strategy.png`, `prematch_coach.png`, `prematch_career.png`, `coach_banner.png`, `commentary_subtitles.png` |
+| Partido | `match_play.png`, `match_attack.png`, `match_kickoff.png`, `match_late.png`, `camera_broadcast.png`, `moments.png`, `intro.png`, `multiplayer_hud.png`, `referee_card.png`, `replay.png`, `restart_offside.png`, `phase_extra_time.png` |
+| HUD | `hud_rules.png`, `hud_warm_clear.png`, `hud_cold_rain.png` |
+| Táctica y alineación | `tactics_quick.png`, `tactics_plan.png`, `tactics_plan_roles.png`, `lineup_formation.png`, `lineup_formation_defense.png`, `pause_tactics.png`, `pause_subs_in.png` |
+| Playbook | `playbook_library.png`, `playbook_movement.png`, `playbook_assignment.png` |
+| Pelota parada y resumen | `setpiece.png`, `setpiece_ui_corner.png`, `setpiece_ui_free_kick.png`, `shootout.png`, `summary.png`, `summary_general.png`, `summary_valoraciones.png` |
+| Festejos | `celebration.png`, `celebration_stands.png` |
+| Equipaciones | `kits_auto.png`, `kits_clash.png`, `kits_swatches.png`, `kits_referee_manual.png` |
+| 3D | `players3d.png` |
+
+## GIFs
+
+- `demo.gif` — secuencia de 20 cuadros de partido a 1280×720, armada desde
+  `target\shots_final\motion`.
+- `social/menu.gif`, `social/tactics.gif`, `social/setpiece.gif`,
+  `social/celebration.gif` — clips de 480×270 que alternan capturas relacionadas.
+- `social/evolution_1.gif` — la secuencia de partido en 480×270.
+
+## Vistas que el comando `snapshot` no emite
+
+El comando `snapshot` cubre menús, previa, partido, HUD, tácticas, playbook,
+pelota parada, resumen, festejos, equipaciones y 3D. **No** genera capturas de las
+pantallas de carrera (cantera, selección nacional, mercado): están documentadas en
+[MODOS_Y_PROGRESO.md](../MODOS_Y_PROGRESO.md) y cubiertas por tests, pero no hay
+PNG de ellas en `media/`. Si se agregan al snapshot en el futuro, conviene
+sumarlas a esta tabla y a `README.md`.

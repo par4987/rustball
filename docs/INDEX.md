@@ -10,7 +10,7 @@ cortos para redes en `media/social/`). Estado revisado: 18/12/2026.
 
 ## Plataforma
 
-- [PORT_LINUX.md](PORT_LINUX.md) — estado verificado del port a Linux, contrato de plataforma entre las ramas Windows/Linux, cambios necesarios archivo por archivo, plan por fases y reglas de coordinación.
+- [PORT_LINUX.md](PORT_LINUX.md) — estado verificado del port a Linux, contrato de plataforma entre las ramas Windows/Linux, cambios necesarios archivo por archivo, plan por fases y reglas de coordinación. El error que bloqueaba la compilación ya se corrigió; el backend de ventana/audio/gamepad sigue pendiente.
 
 ## Juego y presentación
 
@@ -24,7 +24,7 @@ cortos para redes en `media/social/`). Estado revisado: 18/12/2026.
 
 - [DATOS_REALES.md](DATOS_REALES.md) — fuentes, licencias y riesgos de usar datos reales de clubes, ligas y planteles.
 - [IMPORTADORES.md](IMPORTADORES.md) — qué importadores de datos reales se publican y cómo usarlos con responsabilidad.
-- [PROPUESTA_SELECCIONES_Y_LIBRES.md](PROPUESTA_SELECCIONES_Y_LIBRES.md) — propuesta de implementación para competiciones de selecciones, convocatoria estilo PES y agentes libres en la IA.
+- [PROPUESTA_SELECCIONES_Y_LIBRES.md](PROPUESTA_SELECCIONES_Y_LIBRES.md) — **documento histórico**: propuesta de diseño para selecciones, convocatoria estilo PES y agentes libres en la IA, ya implementada. Se conserva como registro del diseño.
 
 ## Investigación de referencia (PES 2017)
 
@@ -36,13 +36,15 @@ cortos para redes en `media/social/`). Estado revisado: 18/12/2026.
 - [PES_FORMACIONES_TRANSICIONES.md](PES_FORMACIONES_TRANSICIONES.md) — formaciones múltiples por equipo y transiciones entre contextos.
 - [PES_GESTION_PLANTEL.md](PES_GESTION_PLANTEL.md) — resistencia, lesiones, transferencias y contratos, para inspirar el modo carrera.
 - [PES_MENU_RESEARCH.md](PES_MENU_RESEARCH.md) — estructura de menús y flujos, sin assets ni textos de Konami.
-- [PES_BRECHA_OLA4.md](PES_BRECHA_OLA4.md) — brechas de la ola 4: mecánicas no cubiertas, priorizadas y con cómo verificarlas.
-- [PES_BRECHA_OLA5.md](PES_BRECHA_OLA5.md) — brechas de la ola 5: arquero, juego aéreo, línea defensiva/offside y pelota parada.
-- [REFERENCIAS_VISUALES.md](REFERENCIAS_VISUALES.md) — capturas de referencia contra las de Rustball: aspecto y animación de los jugadores.
+- [PES_BRECHA_OLA4.md](PES_BRECHA_OLA4.md) — **documento histórico** de la ola 4: brechas priorizadas y cómo verificarlas; varias ya se cerraron.
+- [PES_BRECHA_OLA5.md](PES_BRECHA_OLA5.md) — **documento histórico** de la ola 5: arquero, juego aéreo, línea defensiva/offside y pelota parada; varias ya se cerraron.
+- [REFERENCIAS_VISUALES.md](REFERENCIAS_VISUALES.md) — **documento histórico**: capturas de referencia contra las de Rustball: aspecto y animación de los jugadores; varias mejoras ya se implementaron.
 
 ## Media
 
 `media/` guarda las capturas PNG del juego, `demo.gif` (secuencia de partido) y
 `social/` con los GIFs cortos de menú, táctica, pelota parada y festejo. Todos se
-generan desde `cargo run -p rb-app -- snapshot <dir>` y se convierten a PNG/GIF
-con Pillow; no hay assets de terceros.
+generan desde `cargo run -p rb-app -- snapshot target\shots_final` y se convierten
+a PNG/GIF con Pillow; no hay assets de terceros. El catálogo de archivos y las
+limitaciones (las vistas de carrera, cantera, selección y mercado no las emite el
+comando `snapshot`) están en [media/README.md](media/README.md).

@@ -32,13 +32,14 @@ entorno, y diseño propuesto para el sistema de estrategia de Rustball.
    deber por jugador (quedarse, subir siempre, marcar a un rival), asignación
    de marcaje y roles de balón parado (córner y tiro libre). Es lo que
    distingue a FM (roles + duties) y a PES (marcaje estrecho, delantero
-   liberado, "jugadores para rematar") y hoy no existe en HEAD [V].
+   liberado, "jugadores para rematar") y ya existe en HEAD (`TeamOrders`,
+   `PlayerDuty`, test `player_orders_apply_from_match_config`).
 4. **Balón parado como sub-modo propio, con selector sobre la cancha.** PES
    elige ejecutantes (tiro libre lejano/cercano, secundario, córner izquierdo/
    derecho, penales) y hasta 3 jugadores que suben al área en jugadas a balón
-   parado [V]. Rustball ya arma el córner por prioridad de puesto [V]; el
-   siguiente paso es que el usuario asigne los roles y que el motor proponga
-   automáticamente a los mejores cabeceadores.
+   parado [V]. Rustball ya arma el córner por prioridad de puesto [V] y el
+   usuario puede asignar los roles desde el playbook; el motor conserva esos
+   roles manuales (test `manual_set_piece_roles_are_kept_by_the_engine`).
 5. **UI en dos niveles: pantalla de estrategia completa + panel rápido en
    pausa, con presets editables.** La pantalla completa edita todo (cancha,
    instrucciones, jugadores, balón parado, marcaje, presets); la pausa muestra
@@ -96,10 +97,10 @@ sale del código actual.
 | Directo vs posesión | Estilos de ataque: pase corto / pase largo | Pases / posición de creación | Passing Directness | `style` (3 valores) |
 | Zona de ataque | Por bandas / centro | Posición de creación | Focus Play Overlap / middle | — (no existe) |
 | Marcaje | Zonal / al hombre / estrecho | Instrucciones + work rates | Marking + marcas individuales | `marking` |
-| Permuta / fluidez | Mantener formación vs cambio de posiciones; formación fluida | Posición libre u organizada | Roam from position / interchange | `fluidity` (en curso) |
-| Jugadores al ataque | "Jugad. en ataque" (número) | Instrucciones + jugadores dentro del área | Attacking mentality + support duties | `attack_support` (en curso) |
-| Jugadores al área en balón parado | "Jugadores para rematar" (máx. 3) | Rutinas de córner | Set-piece routines | córner automático por puesto |
-| Instrucción individual | Marcaje estrecho, delantero liberado, estilos COM | Player instructions + work rates | Role + duty + PI | `PlayerDuty` (en curso) |
+| Permuta / fluidez | Mantener formación vs cambio de posiciones; formación fluida | Posición libre u organizada | Roam from position / interchange | `fluidity` |
+| Jugadores al ataque | "Jugad. en ataque" (número) | Instrucciones + jugadores dentro del área | Attacking mentality + support duties | `attack_support` |
+| Jugadores al área en balón parado | "Jugadores para rematar" (máx. 3) | Rutinas de córner | Set-piece routines | roles manuales del playbook |
+| Instrucción individual | Marcaje estrecho, delantero liberado, estilos COM | Player instructions + work rates | Role + duty + PI | `PlayerDuty` |
 
 Lectura de diseño [I]: los tres juegos coinciden en separar **instrucciones de
 equipo** (el "plan") de **instrucciones individuales** (el "rol"), y en ofrecer
@@ -420,8 +421,8 @@ texto (`encode`/`decode`, en curso).
 | `marking` | zonal/hombre | sí | Zonal: cuida la zona; al hombre: se pega al rival más cercano. `engine.rs` ~3.178. |
 | `offside_trap` | bool | sí | Sube la línea y arriesga la ruptura (queda marcada 1 s). `engine.rs` ~3.312 y ~5.524. |
 | `tackle_aggression` | 0..100 | sí | Escala intentos de quite y probabilidad de falta. `engine.rs` ~2.823 y ~4.473. |
-| `attack_support` | 1..3 | **en curso** | Cuántos acompañan el ataque y cuántos pueblan el área en córner/tiro libre. |
-| `fluidity` | 0..100 | **en curso** | 0 rígido, 100 intercambio de zonas y coberturas. |
+| `attack_support` | 1..3 | sí | Cuántos acompañan el ataque y cuántos pueblan el área en córner/tiro libre (test `attack_support_level_sets_how_many_join`). |
+| `fluidity` | 0..100 | sí | 0 rígido, 100 intercambio de zonas y coberturas (test `fluidity_moves_players_away_from_their_posts`). |
 
 Presets existentes (`TacticalPreset::ALL`): Equilibrado, Tiki-taka,
 Contraataque, Presión alta y Catenaccio, con los valores documentados en la
@@ -429,9 +430,9 @@ tabla del módulo.
 
 ### 6.3 Órdenes por jugador
 
-El árbol de trabajo documenta `TeamOrders`, `PlayerDuty` y roles de córner y
-tiro libre (`corner_role`, `free_kick_role`), con serialización propia. En
-HEAD **no existen** todavía; son parte de task-53.
+`TeamOrders`, `PlayerDuty` y los roles de córner y tiro libre (`corner_role`,
+`free_kick_role`) existen con serialización propia y se aplican al motor desde la
+configuración del partido (test `player_orders_apply_from_match_config`).
 
 ### 6.4 Balón parado en el motor
 
@@ -441,7 +442,9 @@ HEAD **no existen** todavía; son parte de task-53.
   rebote), más pase corto y ejecutor. El equipo que defiende asigna un marcador
   por atacante y cubre primer palo, frontal y pase corto; el arquero queda en
   la línea.
-- No hay selección manual de rematadores ni de ejecutores en el motor.
+- La selección manual de rematadores y ejecutores existe en el motor y en la UI
+  (playbook de pelota parada, `setpiece_ui_taker`; test
+  `manual_set_piece_roles_are_kept_by_the_engine`).
 
 ### 6.5 UI actual
 

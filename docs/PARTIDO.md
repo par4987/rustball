@@ -714,4 +714,5 @@ El determinismo se verifica con la semilla: `same_seed_same_result`
   (`penalty_save_chance`, `crates/rb-sim/src/engine.rs:11810`) no se contrastó
   contra un modelo externo.
 - **Rendimiento:** no se midió el costo de un partido completo en este
-  documento; `STATUS.md:60-66` lista los pendientes de rendimiento.
+  documento; `STATUS.md` (§ Pendientes conocidos) lista los pendientes de
+  rendimiento.

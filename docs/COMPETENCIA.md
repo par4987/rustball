@@ -46,7 +46,7 @@ El punto demostrable: decisiones que cruzan crates y archivos completos
 4. Entrenamiento jugable.
 5. Editor: crear un equipo o una competición personalizada.
 6. Mostrar `docs/media/` o correr `snapshot` para enseñar las vistas renderizadas.
-7. Cierre: repo público + tests (`cargo test --workspace`, 2.493 tests).
+7. Cierre: repo público + tests (`cargo test --workspace`, 2.636 tests).
 
 ## Borrador del post (X)
 

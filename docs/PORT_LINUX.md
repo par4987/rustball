@@ -4,13 +4,19 @@ Documento de coordinación entre el desarrollo en Windows y el port a Linux.
 Todo lo que sigue está respaldado por evidencia tomada en esta máquina Linux
 (X11, Rust 1.100.1). Última verificación: **18/12/2026**.
 
+> **Actualización (18/12/2026):** el error que bloqueaba la compilación ya se
+> corrigió (`enable_gpu` en el stub no-Windows, commit `f50797e`), así que
+> `cargo check --workspace` compila en Linux. El **backend de ventana** (y los de
+> audio, gamepad y voz) siguen pendientes según el plan por fases. Las secciones
+> que describen el árbol roto quedan como registro histórico.
+
 ## Resumen
 
 El juego está separado en 8 crates. La lógica (datos, competiciones,
 simulación, UI, casi todo el render) es Rust portable y ya pasa su suite en
 Linux. Lo específico de Windows está acotado a cuatro capas de plataforma
-(ventana/presentación, audio, gamepad y voz SAPI), pero **el workspace no
-compila hoy en Linux** por un error en la capa de ventana.
+(ventana/presentación, audio, gamepad y voz SAPI). El workspace **ya compila** en
+Linux con el stub no-Windows; falta el backend de ventana para poder jugar.
 
 | Capa | Archivo | Implementación Windows | Necesario en Linux |
 |---|---|---|---|
@@ -26,7 +32,7 @@ Comandos y resultados en esta PC (Linux, X11, `DISPLAY=:0`):
 
 | Comprobación | Resultado |
 |---|---|
-| `cargo check --workspace` | ❌ Falla en `rb-render` (1 error) |
+| `cargo check --workspace` | ✅ Compila (el error de `enable_gpu` se corrigió en `f50797e`) |
 | `cargo test -p rb-core` | ✅ 16/16 |
 | `cargo test -p rb-audio` | ✅ 306/306 |
 | `cargo test -p rb-comp` | ✅ 123/123 |
@@ -34,7 +40,7 @@ Comandos y resultados en esta PC (Linux, X11, `DISPLAY=:0`):
 | `cargo test -p rb-sim` | ✅ 721/721 + integraciones (5, 6, 3, 1, 5, 1) |
 | `cargo test -p rb-ui` | ⏳ 396 tests en ejecución al cierre de este documento; sin fallas hasta el corte |
 
-### El error de compilación
+### El error de compilación (histórico, ya corregido)
 
 ```text
 error[E0599]: no method named `enable_gpu` found for struct `PlatformWindow`
@@ -42,11 +48,11 @@ error[E0599]: no method named `enable_gpu` found for struct `PlatformWindow`
 ```
 
 `Window::enable_gpu` (parte común) llama a `self.platform.enable_gpu()`, pero el
-stub no-Windows (`window.rs:1396-1483`) no implementa ese método. Es el **único**
-error del crate: el resto de `rb-render` (incluido `gpu.rs`) compila en Linux.
+stub no-Windows (`window.rs:1396-1483`) no implementaba ese método. Era el
+**único** error del crate; ya se agregó el stub (commit `f50797e`).
 
-> Mientras eso no se corrija, **ningún binario de `rb-app` se puede ejecutar en
-> Linux** (ni `demo` ni `snapshot`), porque `rb-app` depende de `rb-render`.
+> Falta el backend real de ventana para ejecutar `play` en Linux; `demo` y
+> `snapshot` no dependen de la ventana.
 
 ## Entorno de referencia (esta PC)
 
@@ -217,7 +223,7 @@ compartidos. Es opcional para el primer milestone.
 
 | Fase | Alcance | Aceptación |
 |---|---|---|
-| **0. Compilar** | Arreglar stub `enable_gpu`; regenerar `Cargo.lock` | `cargo check --workspace` verde en Linux |
+| **0. Compilar** ✅ | Stub `enable_gpu` corregido (`f50797e`) | `cargo check --workspace` verde en Linux |
 | **1. Baseline** | Correr toda la suite en Linux | `cargo test --workspace` pasa (sin `rb-render` de ventana) |
 | **2. Ventana** | Backend Linux (winit recomendado) + teclado/mouse/resize/título/fullscreen/resoluciones | `cargo run -p rb-render --example window_smoke` abre ventana; `cargo run -p rb-app -- play` corre en X11 |
 | **3. GPU** | Surface por plataforma + decisión de fallback software | `RUSTBALL_NO_GPU=0` presenta por GPU y sin GPU sigue andando |

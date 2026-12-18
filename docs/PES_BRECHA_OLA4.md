@@ -1,5 +1,10 @@
 # PES 2017 → Rustball · Brechas de la ola 4
 
+> **Documento histórico (18/12/2026).** Es el diagnóstico de brechas al momento
+> de escribirse; varias ya se cerraron (selecciones, agentes libres, moral,
+> entrenamiento individual, equipaciones, festejos, 4v4, HUD). Se conserva como
+> registro de la investigación. El estado actual está en [STATUS.md](../STATUS.md).
+
 > Investigación con método **leanrea** (evidencia primero) sobre la instalación
 > local de **PES 2017 (PC)** en `E:\Projects\PES\PES 2017` (solo lectura) y
 > comparación contra lo ya implementado en Rustball (`E:\Projects\PES\PES 2017\rustball`).

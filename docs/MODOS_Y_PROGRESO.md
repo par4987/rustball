@@ -35,7 +35,9 @@ y hasta dos gamepads) y su color. Los modos son:
 - **2v2**: dos humanos por equipo.
 
 La asignación de controles se hace en `ControlsSetup` y se valida contra los
-dispositivos disponibles (un 2v2 pide cuatro dispositivos).
+dispositivos disponibles (un 2v2 pide cuatro dispositivos). Además existe el
+**fútbol reducido 4v4** (`rush` en `rb-sim`): cancha escalada, cuatro por lado,
+sin offside, reinicios rápidos, formación e IA propias.
 
 ## 3. Torneo local
 
@@ -74,6 +76,33 @@ La **semana de trabajo** (`CareerWeek`, `career_events`) agrega:
   decisiones.
 - **Ofertas de selecciones nacionales**: se aceptan en pretemporada y se
   dirigen en paralelo al club.
+- **Entrenamiento individual**: por jugador se elige foco, habilidad,
+  intensidad y se respetan cupos (`IndividualTrainingBook`); el plan se aplica
+  semana a semana y tiene riesgo de lesión propio.
+- **Cantera y retiro**: cada temporada egresa una camada juvenil y los veteranos
+  se retiran de forma progresiva; la pantalla de academia de carrera muestra
+  ambos movimientos.
+- **Mercado con agentes libres de la IA**: al cerrar la temporada la IA libera
+  excedentes (`ai_release_surplus`) y ficha libres según necesidad y presupuesto
+  (`ai_free_agent_round`), con noticias del mercado. El club del usuario queda
+  siempre excluido de esas decisiones automáticas.
+
+### Selecciones
+
+La selección nacional se dirige en paralelo al club (`crates/rb-ui/src/national.rs`
+y `rb-data/src/international.rs`):
+
+- **Convocatoria de hasta 23** (`MAX_CALLUP`): convocar, quitar y
+  auto-convocar desde la pantalla de selección o desde el editor; los jugadores
+  convocados no cambian de club (`Player.team` sigue siendo el club).
+- **Ciclo de 4 años**: Mundial, torneos continentales y eliminatorias se
+  reparten por año, con ventanas internacionales para no pisar fechas de clubes.
+- **Eliminatorias con cupos**: cuando una confederación tiene más selecciones
+  que cupos se arma "Eliminatorias [Confederación]" y la fase final se recorta a
+  los clasificados; los cupos salen de `InternationalConfig`.
+- **Partidos internacionales en carrera**: se juegan con la convocatoria y la
+  alineación guardada, con historial y títulos de selección separados de los del
+  club; al quitar un convocado su alineación se poda.
 
 Las carreras se guardan en `saves/careers/`.
 
@@ -132,3 +161,4 @@ Todos cuelgan de `saves/`:
 - Perfil local: `profile.json`.
 - Libro de playbook por equipo: `playbooks.txt`.
 - Preferencia de pantalla: `display.json`.
+- Preferencias de equipaciones: dentro de `display.json`.

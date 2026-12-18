@@ -565,7 +565,7 @@ para el partido del equipo propio y el rápido para el resto
   render no usa crates externos, pero `gpu.rs` usa `wgpu`; este documento sigue
   al código, no al comentario.
 - **Rendimiento GPU vs software en partido completo**: pendiente según
-  `STATUS.md:60-66`; no hay medición en este documento.
+  `STATUS.md` (§ Pendientes conocidos); no hay medición en este documento.
 - **Contenido exacto del mundo de ejemplo**: cambia con los generadores; los
   números citados en README/STATUS corresponden a la última ejecución de
   `cargo run -p rb-app -- demo`, no se re-ejecutó acá.
