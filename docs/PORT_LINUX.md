@@ -32,7 +32,7 @@ Comandos y resultados en esta PC (Linux, X11, `DISPLAY=:0`):
 | `cargo test -p rb-comp` | ✅ 123/123 |
 | `cargo test -p rb-data` | ✅ 168/168 |
 | `cargo test -p rb-sim` | ✅ 721/721 + integraciones (5, 6, 3, 1, 5, 1) |
-| `cargo test -p rb-ui` | ⏳ 396 tests en ejecución al cierre de este documento; sin fallas hasta el corte |
+| `cargo test -p rb-ui` | ✅ 396/396 + integraciones (6, 3, 6, 3, 2, 7, 7); ~40 min |
 
 ### El error de compilación
 
@@ -262,5 +262,5 @@ cargo run -p rb-audio --example voice_demo
   en otra máquina (o contenedor con weston headless).
 - Sin headers de desarrollo, cualquier enfoque que enlace X11/ALSA en build
   time va a fallar en esta PC; usar dlopen o crates que lo hagan.
-- `rb-ui` tiene 396 tests lentos (minutos): tenerlo en cuenta para timeouts de
-  CI.
+- `rb-ui` tiene 396 tests lentos (~40 min en esta PC) y `rb-sim` ~13 min:
+  tenerlo en cuenta para timeouts de CI.
