@@ -9,7 +9,6 @@
 use rb_core::math::Vec2;
 
 use crate::ball::PlayerRef;
-use crate::geometry;
 
 use super::{MatchEngine, FIXED_DT, SLIDE_REACH};
 
@@ -122,7 +121,7 @@ impl MatchEngine {
         let goal = self.attacking_goal(last_team);
         let toward_goal = (goal - self.ball.pos).dot(self.ball.velocity) > 0.0;
         let in_attacking_third =
-            (self.ball.pos.x - geometry::CENTER.x) * dir > geometry::PITCH_LENGTH / 6.0;
+            (self.ball.pos.x - self.pitch.center().x) * dir > self.pitch.length / 6.0;
         if toward_goal && in_attacking_third && self.ball.speed() > 8.0 {
             return true;
         }
@@ -151,7 +150,7 @@ impl MatchEngine {
         let speed = self.ball.speed();
         let incoming = self.ball.velocity.normalized_or(-away);
         let outgoing = (away * 0.75 + incoming * 0.25).normalized_or(away);
-        self.ball.pos = geometry::clamp_to_pitch(self.referee + away * REFEREE_CONTACT_RADIUS);
+        self.ball.pos = self.pitch.clamp_to_pitch(self.referee + away * REFEREE_CONTACT_RADIUS);
         self.ball.velocity = outgoing * speed * 0.5;
     }
 
@@ -166,15 +165,15 @@ impl MatchEngine {
         for _ in 0..150 {
             probe.step(FIXED_DT, &physics);
             if probe.pos.x <= 0.0 {
-                return geometry::in_goal_mouth(probe.pos.y)
-                    && probe.height <= geometry::GOAL_HEIGHT;
+                return self.pitch.in_goal_mouth(probe.pos.y)
+                    && probe.height <= self.pitch.goal_height;
             }
-            if probe.pos.x >= geometry::PITCH_LENGTH {
-                return geometry::in_goal_mouth(probe.pos.y)
-                    && probe.height <= geometry::GOAL_HEIGHT;
+            if probe.pos.x >= self.pitch.length {
+                return self.pitch.in_goal_mouth(probe.pos.y)
+                    && probe.height <= self.pitch.goal_height;
             }
             if probe.pos.y < 0.0
-                || probe.pos.y > geometry::PITCH_WIDTH
+                || probe.pos.y > self.pitch.width
                 || probe.speed() < 1.0
             {
                 return false;
@@ -278,17 +277,17 @@ impl MatchEngine {
                 let t = toward / aim.x;
                 if t > 0.0 {
                     let y = from.y + aim.y * t;
-                    return geometry::clamp_to_pitch(Vec2::new(goal.x, y));
+                    return self.pitch.clamp_to_pitch(Vec2::new(goal.x, y));
                 }
             }
             // Apuntó hacia el otro lado: el balón sale en esa dirección.
-            return geometry::clamp_to_pitch(from + aim * 14.0);
+            return self.pitch.clamp_to_pitch(from + aim * 14.0);
         }
         // Apuntado lateral puro: se desplaza sobre la boca del arco.
-        let (min_y, max_y) = geometry::goal_mouth_y();
+        let (min_y, max_y) = self.pitch.goal_mouth_y();
         Vec2::new(
             goal.x,
-            (goal.y + aim.y * (geometry::GOAL_WIDTH / 2.0 - 0.25)).clamp(min_y - 3.0, max_y + 3.0),
+            (goal.y + aim.y * (self.pitch.goal_width / 2.0 - 0.25)).clamp(min_y - 3.0, max_y + 3.0),
         )
     }
 
@@ -300,7 +299,7 @@ impl MatchEngine {
     /// distancia del portador que reduce el ángulo de tiro sin quedar pegado a
     /// él (no se lo encara de frente ni se lo deja pasar).
     pub(super) fn one_on_one_spot(&self, team: usize, keeper: usize, carrier: Vec2) -> Vec2 {
-        let goal = geometry::goal_center(self.defending_goal_side(team));
+        let goal = self.pitch.goal_center(self.defending_goal_side(team));
         let d_goal = carrier.distance(goal);
         let d_keeper = self.teams[team].players[keeper].pos.distance(carrier);
         // Cuanto más cerca está el portador del arco, menos metros hay para
@@ -315,18 +314,19 @@ impl MatchEngine {
         // El arquero no sale del área: sin manos fuera sería peor que el 1v1.
         let side = self.defending_goal_side(team);
         for _ in 0..6 {
-            if geometry::in_penalty_area(spot, side) {
+            if self.pitch.in_penalty_area(spot, side) {
                 break;
             }
             spot = goal.lerp(spot, 0.8);
         }
-        geometry::clamp_to_pitch(spot)
+        self.pitch.clamp_to_pitch(spot)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::geometry;
     use crate::engine::{MatchConfig, MatchPhase, RestartKind};
     use crate::events::MatchEventKind;
     use crate::input::{PassKind, ShotKind};

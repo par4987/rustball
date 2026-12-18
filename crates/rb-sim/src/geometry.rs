@@ -1,4 +1,10 @@
 //! Geometría de la cancha y helpers compartidos por simulación y render.
+//!
+//! Las constantes de este módulo son la cancha reglamentaria de 11v11. Para
+//! formatos reducidos (fútbol 4v4, 5v5, ...) [`PitchGeometry`] guarda las mismas
+//! medidas escaladas de forma uniforme y el motor de partido la consulta en vez
+//! de las constantes: el 11v11 usa [`PitchGeometry::STANDARD`], idéntico a las
+//! constantes de siempre.
 
 use rb_core::math::Vec2;
 
@@ -15,6 +21,192 @@ pub const CENTER_CIRCLE_RADIUS: f32 = 9.15;
 pub const CORNER_ARC_RADIUS: f32 = 1.0;
 
 pub const CENTER: Vec2 = Vec2::new(PITCH_LENGTH / 2.0, PITCH_WIDTH / 2.0);
+
+/// Medidas de la cancha para un partido.
+///
+/// Todos los campos son metros. [`PitchGeometry::STANDARD`] repite las
+/// constantes reglamentarias del módulo, así que un partido 11v11 se comporta
+/// exactamente igual que antes de existir este tipo. Un formato reducido usa
+/// [`PitchGeometry::for_players`], que escala el campo (y sus áreas) de forma
+/// uniforme conservando la superficie por jugador.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PitchGeometry {
+    pub length: f32,
+    pub width: f32,
+    pub goal_width: f32,
+    pub goal_height: f32,
+    pub penalty_area_width: f32,
+    pub penalty_area_depth: f32,
+    pub goal_area_width: f32,
+    pub goal_area_depth: f32,
+    pub penalty_spot_distance: f32,
+    pub center_circle_radius: f32,
+    pub corner_arc_radius: f32,
+}
+
+impl PitchGeometry {
+    /// Cancha reglamentaria (105 x 68 m): el default de todo partido 11v11.
+    pub const STANDARD: PitchGeometry = PitchGeometry {
+        length: PITCH_LENGTH,
+        width: PITCH_WIDTH,
+        goal_width: GOAL_WIDTH,
+        goal_height: GOAL_HEIGHT,
+        penalty_area_width: PENALTY_AREA_WIDTH,
+        penalty_area_depth: PENALTY_AREA_DEPTH,
+        goal_area_width: GOAL_AREA_WIDTH,
+        goal_area_depth: GOAL_AREA_DEPTH,
+        penalty_spot_distance: PENALTY_SPOT_DISTANCE,
+        center_circle_radius: CENTER_CIRCLE_RADIUS,
+        corner_arc_radius: CORNER_ARC_RADIUS,
+    };
+
+    /// Cancha escalada de forma uniforme: `scale` 1.0 es la reglamentaria.
+    /// El arco conserva su altura reglamentaria (un arco de 4v4 no puede ser
+    /// altísimo) pero achica su ancho con el campo.
+    pub fn scaled(scale: f32) -> Self {
+        if !scale.is_finite() || scale >= 1.0 {
+            return Self::STANDARD;
+        }
+        let scale = scale.clamp(0.25, 1.0);
+        let mut pitch = Self::STANDARD;
+        pitch.length = PITCH_LENGTH * scale;
+        pitch.width = PITCH_WIDTH * scale;
+        pitch.goal_width = (GOAL_WIDTH * scale).max(2.4);
+        pitch.penalty_area_width = PENALTY_AREA_WIDTH * scale;
+        pitch.penalty_area_depth = PENALTY_AREA_DEPTH * scale;
+        pitch.goal_area_width = GOAL_AREA_WIDTH * scale;
+        pitch.goal_area_depth = GOAL_AREA_DEPTH * scale;
+        pitch.penalty_spot_distance = PENALTY_SPOT_DISTANCE * scale;
+        pitch.center_circle_radius = CENTER_CIRCLE_RADIUS * scale;
+        pitch.corner_arc_radius = (CORNER_ARC_RADIUS * scale).max(0.5);
+        pitch
+    }
+
+    /// Cancha para `per_side` jugadores por equipo.
+    ///
+    /// La escala es `sqrt(per_side / 11)`: la superficie por jugador queda
+    /// igual que en 11v11 (8 jugadores en 4v4 ocupan un 36% del área de 22 en
+    /// 11v11). Con 11 o más jugadores es la cancha reglamentaria.
+    pub fn for_players(per_side: usize) -> Self {
+        if per_side >= 11 {
+            return Self::STANDARD;
+        }
+        let scale = (per_side.clamp(1, 11) as f32 / 11.0).sqrt();
+        Self::scaled(scale)
+    }
+
+    /// Factor de escala respecto de la cancha reglamentaria (1.0 en 11v11).
+    pub fn scale(&self) -> f32 {
+        if PITCH_LENGTH > 0.0 {
+            self.length / PITCH_LENGTH
+        } else {
+            1.0
+        }
+    }
+
+    pub fn center(&self) -> Vec2 {
+        Vec2::new(self.length / 2.0, self.width / 2.0)
+    }
+
+    /// x de la línea de gol de `side`.
+    pub fn goal_x(&self, side: GoalSide) -> f32 {
+        match side {
+            GoalSide::Left => 0.0,
+            GoalSide::Right => self.length,
+        }
+    }
+
+    pub fn goal_center(&self, side: GoalSide) -> Vec2 {
+        Vec2::new(self.goal_x(side), self.width / 2.0)
+    }
+
+    pub fn goal_mouth_y(&self) -> (f32, f32) {
+        (
+            self.width / 2.0 - self.goal_width / 2.0,
+            self.width / 2.0 + self.goal_width / 2.0,
+        )
+    }
+
+    pub fn in_goal_mouth(&self, y: f32) -> bool {
+        let (min, max) = self.goal_mouth_y();
+        (min..=max).contains(&y)
+    }
+
+    pub fn in_penalty_area(&self, p: Vec2, side: GoalSide) -> bool {
+        let y_min = self.width / 2.0 - self.penalty_area_width / 2.0;
+        let y_max = self.width / 2.0 + self.penalty_area_width / 2.0;
+        match side {
+            GoalSide::Left => {
+                p.x >= 0.0 && p.x <= self.penalty_area_depth && p.y >= y_min && p.y <= y_max
+            }
+            GoalSide::Right => {
+                p.x <= self.length
+                    && p.x >= self.length - self.penalty_area_depth
+                    && p.y >= y_min
+                    && p.y <= y_max
+            }
+        }
+    }
+
+    pub fn in_goal_area(&self, p: Vec2, side: GoalSide) -> bool {
+        let y_min = self.width / 2.0 - self.goal_area_width / 2.0;
+        let y_max = self.width / 2.0 + self.goal_area_width / 2.0;
+        match side {
+            GoalSide::Left => {
+                p.x >= 0.0 && p.x <= self.goal_area_depth && p.y >= y_min && p.y <= y_max
+            }
+            GoalSide::Right => {
+                p.x <= self.length
+                    && p.x >= self.length - self.goal_area_depth
+                    && p.y >= y_min
+                    && p.y <= y_max
+            }
+        }
+    }
+
+    /// Distancia (m) al borde más cercano del área penal de `side`: positiva
+    /// adentro, negativa afuera.
+    pub fn penalty_area_margin(&self, p: Vec2, side: GoalSide) -> f32 {
+        let y_min = self.width / 2.0 - self.penalty_area_width / 2.0;
+        let y_max = self.width / 2.0 + self.penalty_area_width / 2.0;
+        let (line, other_line) = match side {
+            GoalSide::Left => (p.x, self.penalty_area_depth - p.x),
+            GoalSide::Right => (
+                self.length - p.x,
+                p.x - (self.length - self.penalty_area_depth),
+            ),
+        };
+        line.min(other_line).min(p.y - y_min).min(y_max - p.y)
+    }
+
+    pub fn penalty_spot(&self, side: GoalSide) -> Vec2 {
+        match side {
+            GoalSide::Left => Vec2::new(self.penalty_spot_distance, self.width / 2.0),
+            GoalSide::Right => {
+                Vec2::new(self.length - self.penalty_spot_distance, self.width / 2.0)
+            }
+        }
+    }
+
+    pub fn clamp_to_pitch(&self, p: Vec2) -> Vec2 {
+        Vec2::new(p.x.clamp(0.0, self.length), p.y.clamp(0.0, self.width))
+    }
+
+    pub fn mirror(&self, p: Vec2) -> Vec2 {
+        Vec2::new(self.length - p.x, self.width - p.y)
+    }
+
+    /// ¿El punto está dentro de la cancha (con tolerancia)?
+    pub fn contains(&self, p: Vec2) -> bool {
+        p.x >= 0.0 && p.x <= self.length && p.y >= 0.0 && p.y <= self.width
+    }
+}
+
+impl Default for PitchGeometry {
+    fn default() -> Self {
+        Self::STANDARD
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GoalSide {
@@ -218,5 +410,50 @@ mod tests {
         let half = rotate_towards(Vec2::X, -Vec2::X, 0.2);
         assert!((half.length() - 1.0).abs() < 1e-4);
         assert!(half.y.abs() > 0.15, "debe empezar a girar: {half:?}");
+    }
+
+    #[test]
+    fn standard_geometry_matches_the_regulation_constants() {
+        let pitch = PitchGeometry::STANDARD;
+        assert_eq!(pitch, PitchGeometry::default());
+        assert_eq!(pitch.length, PITCH_LENGTH);
+        assert_eq!(pitch.width, PITCH_WIDTH);
+        assert_eq!(pitch.center(), CENTER);
+        assert_eq!(pitch.goal_center(GoalSide::Right), Vec2::new(105.0, 34.0));
+        assert_eq!(pitch.goal_mouth_y(), goal_mouth_y());
+        assert_eq!(pitch.penalty_spot(GoalSide::Left), penalty_spot(GoalSide::Left));
+        assert_eq!(
+            pitch.clamp_to_pitch(Vec2::new(-3.0, 80.0)),
+            clamp_to_pitch(Vec2::new(-3.0, 80.0))
+        );
+        assert_eq!(pitch.scale(), 1.0);
+        assert!(pitch.in_penalty_area(Vec2::new(10.0, 34.0), GoalSide::Left));
+        assert!(!pitch.in_penalty_area(CENTER, GoalSide::Left));
+    }
+
+    #[test]
+    fn small_pitch_scales_areas_and_keeps_everything_inside() {
+        let small = PitchGeometry::for_players(4);
+        assert!(small.length < PITCH_LENGTH);
+        assert!(small.width < PITCH_WIDTH);
+        assert!(small.goal_width < GOAL_WIDTH);
+        // Misma superficie por jugador: 8 jugadores en la cancha reducida.
+        let area_ratio = (small.length * small.width) / (PITCH_LENGTH * PITCH_WIDTH);
+        assert!((area_ratio - 4.0 / 11.0).abs() < 1e-3, "área relativa {area_ratio}");
+        // El área penal escalada sigue adentro de la cancha y el punto penal
+        // también.
+        let spot = small.penalty_spot(GoalSide::Left);
+        assert!(small.in_penalty_area(spot, GoalSide::Left));
+        assert!(!small.in_penalty_area(small.center(), GoalSide::Left));
+        assert_eq!(
+            small.clamp_to_pitch(Vec2::new(-1.0, small.width + 1.0)),
+            Vec2::new(0.0, small.width)
+        );
+        assert!(small.in_goal_area(Vec2::new(1.0, small.width / 2.0), GoalSide::Left));
+        // El arco conserva la altura reglamentaria.
+        assert_eq!(small.goal_height, GOAL_HEIGHT);
+        // Y el 11v11 sigue siendo el reglamentario.
+        assert_eq!(PitchGeometry::for_players(11), PitchGeometry::STANDARD);
+        assert_eq!(PitchGeometry::for_players(22), PitchGeometry::STANDARD);
     }
 }

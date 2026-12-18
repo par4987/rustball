@@ -31,7 +31,7 @@ use rb_core::math::{lerp, Vec2};
 use rb_data::Attributes;
 
 use crate::ai::AiRole;
-use crate::geometry;
+use crate::geometry::PitchGeometry;
 use crate::spatial::{
     self, DefenderShadow, IntentHysteresis, SupportBreak, SupportBreakInput,
 };
@@ -638,6 +638,8 @@ pub struct AttackInput {
     pub base: Vec2,
     pub ball: Vec2,
     pub carrier: Vec2,
+    /// Cancha del partido: el centro y el ancho cambian en formato reducido.
+    pub pitch: PitchGeometry,
     /// +1 ataca hacia x creciente, -1 hacia x decreciente.
     pub dir: f32,
     /// Línea de offside del equipo atacante (x).
@@ -856,7 +858,7 @@ fn attack_decision_base(input: &AttackInput) -> AttackDecision {
     }
 
     // 6) Sostener amplitud: la instrucción de amplitud manda sobre la base.
-    let center = geometry::PITCH_WIDTH / 2.0;
+    let center = input.pitch.width / 2.0;
     let width = 0.75 + input.instructions.width as f32 / 100.0 * 0.5;
     let target = Vec2::new(
         input.base.x + dir * 2.0,
@@ -955,7 +957,7 @@ pub fn support_break_input(input: &AttackInput) -> SupportBreakInput {
         pos: input.pos,
         carrier: input.carrier,
         carrier_pressure: input.carrier_pressure,
-        build_up: (input.ball.x - geometry::CENTER.x) * input.dir < -10.0,
+        build_up: (input.ball.x - input.pitch.center().x) * input.dir < -10.0,
         dir: input.dir,
         offside_line: input.offside_line,
         space_behind_line: input.space_behind_line,
@@ -1498,6 +1500,7 @@ mod tests {
             base: Vec2::new(40.0, 34.0),
             ball: Vec2::new(50.0, 34.0),
             carrier: Vec2::new(50.0, 34.0),
+            pitch: PitchGeometry::STANDARD,
             dir: 1.0,
             offside_line: 70.0,
             marker: None,

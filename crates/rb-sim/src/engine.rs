@@ -1,7 +1,8 @@
 //! Motor de partido: reloj, fases, IA, reglas, sustituciones y penales.
 //!
-//! Coordenadas en metros sobre una cancha de 105 x 68:
-//! x de 0 a 105 (largo), y de 0 a 68 (ancho). El equipo local arranca atacando
+//! Coordenadas en metros sobre la cancha del partido: 105 x 68 por defecto
+//! (11v11). En fútbol reducido la cancha se escala y las medidas viven en
+//! [`PitchGeometry`] (ver [`MatchFormat`]). El equipo local arranca atacando
 //! hacia +x y el visitante hacia -x; en el entretiempo se cambian los lados.
 
 use rb_core::math::{FixedStep, Vec2};
@@ -23,14 +24,15 @@ use crate::emotion::{EmotionAspect, EmotionEvent, TeamEmotion, TEAM_TALK_EMOTION
 use crate::events::{
     CardKind, CardReason, GoalDisallowedReason, MatchEvent, MatchEventKind,
 };
-use crate::geometry::{self, GoalSide};
+use crate::format::MatchFormat;
+use crate::geometry::{self, GoalSide, PitchGeometry};
 use crate::injury;
 use crate::input::{KeeperAction, KeeperActionOption, PlayerInput, ShotKind};
 use crate::kits::{self, Rgb};
 use crate::modifiers::{MatchModifiers, WinCondition};
 use crate::offball::{self, AttributeEffects, FormationContext};
 use crate::player::{
-    build_match_team, MatchPlayer, MatchTeam, BURST_SPEED_FACTOR, DIVE_SPEED_FACTOR,
+    build_match_team_for_format, MatchPlayer, MatchTeam, BURST_SPEED_FACTOR, DIVE_SPEED_FACTOR,
     SPRINT_SPEED_FACTOR,
 };
 use crate::positioning::{self, Situation, SituationInput};
@@ -193,6 +195,7 @@ impl MatchConfig {
             plan: Some(plan),
             orders: None,
             modifiers: MatchModifiers::standard(),
+            format: MatchFormat::default(),
         }
     }
 
@@ -204,6 +207,7 @@ impl MatchConfig {
             plan: None,
             orders: Some([home, away]),
             modifiers: MatchModifiers::standard(),
+            format: MatchFormat::default(),
         }
     }
 
@@ -215,6 +219,20 @@ impl MatchConfig {
             plan: None,
             orders: None,
             modifiers,
+            format: MatchFormat::default(),
+        }
+    }
+
+    /// Formato del partido (11v11 por defecto o fútbol reducido). El formato
+    /// fija la cancha escalada, el número de jugadores por lado y las reglas
+    /// simplificadas del modo reducido.
+    pub fn with_format(self, format: MatchFormat) -> MatchSetup {
+        MatchSetup {
+            config: self,
+            plan: None,
+            orders: None,
+            modifiers: format.default_modifiers(),
+            format,
         }
     }
 }
@@ -229,6 +247,8 @@ pub struct MatchSetup {
     pub orders: Option<[TeamOrders; 2]>,
     /// Interruptores de reglas y preset de balón del partido.
     pub modifiers: MatchModifiers,
+    /// Formato del partido: 11v11 o reducido (ver [`MatchFormat`]).
+    pub format: MatchFormat,
 }
 
 impl MatchSetup {
@@ -239,6 +259,7 @@ impl MatchSetup {
             plan: None,
             orders: None,
             modifiers: MatchModifiers::standard(),
+            format: MatchFormat::default(),
         }
     }
 
@@ -251,6 +272,12 @@ impl MatchSetup {
     /// Reemplaza los modificadores de reglas del partido.
     pub fn with_modifiers(mut self, modifiers: MatchModifiers) -> Self {
         self.modifiers = modifiers;
+        self
+    }
+
+    /// Reemplaza el formato del partido (ver [`MatchFormat`]).
+    pub fn with_format(mut self, format: MatchFormat) -> Self {
+        self.format = format;
         self
     }
 
@@ -280,12 +307,15 @@ struct CornerGeometry {
     corner: Vec2,
     to_field: Vec2,
     run: Vec2,
+    /// Escala de la cancha: 1.0 en 11v11 y menor en fútbol reducido.
+    scale: f32,
 }
 
 impl CornerGeometry {
     /// Punto de cada rol. `None` para roles que no se ubican acá.
     fn spot(&self, role: SetPieceRole) -> Option<Vec2> {
         let near = self.near_side;
+        let scale = self.scale;
         let (depth, lateral) = match role {
             SetPieceRole::NearPost => (4.5, near * 2.2),
             SetPieceRole::FarPost => (7.0, -near * 3.2),
@@ -294,19 +324,26 @@ impl CornerGeometry {
             SetPieceRole::Rebound => (8.2, near * 6.2),
             SetPieceRole::SecondWave => (14.8, near * 5.5),
             SetPieceRole::ShortPass => {
-                return Some(self.corner + self.to_field * 8.5);
+                return Some(self.corner + self.to_field * 8.5 * scale);
             }
             SetPieceRole::Taker => {
-                return Some(self.corner + Vec2::new(self.inward * 0.7, near * -0.7));
+                return Some(
+                    self.corner + Vec2::new(self.inward * 0.7, near * -0.7) * scale,
+                );
             }
             SetPieceRole::StayBack => {
                 return Some(Vec2::new(
-                    self.line_x + self.inward * 52.5,
-                    self.goal_y - near * 10.0,
+                    self.line_x + self.inward * 52.5 * scale,
+                    self.goal_y - near * 10.0 * scale,
                 ));
             }
         };
-        Some(Vec2::new(self.line_x + self.inward * depth, self.goal_y + lateral) + self.run)
+        Some(
+            Vec2::new(
+                self.line_x + self.inward * depth * scale,
+                self.goal_y + lateral * scale,
+            ) + self.run,
+        )
     }
 }
 
@@ -956,6 +993,10 @@ struct DefensiveRecovery {
 
 pub struct MatchEngine {
     pub config: MatchConfig,
+    /// Formato del partido (11v11 o reducido).
+    pub format: MatchFormat,
+    /// Medidas de la cancha del formato: reglamentarias en 11v11.
+    pub pitch: PitchGeometry,
     /// Interruptores de reglas y preset de balón del partido (ver
     /// [`MatchModifiers`]). Se leen en los puntos donde el motor aplica cada
     /// regla; los valores por defecto no cambian el comportamiento clásico.
@@ -1150,6 +1191,13 @@ pub struct MatchEngine {
 
 impl MatchEngine {
     pub fn new(world: &World, config: MatchConfig) -> Self {
+        Self::new_with_format(world, config, MatchFormat::default())
+    }
+
+    /// Construye el motor para un formato de partido: cancha escalada y
+    /// `format.per_side()` jugadores por lado en el reducido.
+    pub fn new_with_format(world: &World, config: MatchConfig, format: MatchFormat) -> Self {
+        let pitch = format.pitch();
         let bench = config.rules.bench_size;
         // Kits en cancha: local, visitante y los arqueros de ambos. Con ellos se
         // elige la camiseta del árbitro más contrastante (ver `crate::kits`).
@@ -1165,8 +1213,8 @@ impl MatchEngine {
         ];
         let referee_kit = kits::referee_kit(&kits::match_kit_colors(&team_colors));
         let mut teams = [
-            build_match_team(world, config.home, 1.0, bench),
-            build_match_team(world, config.away, -1.0, bench),
+            build_match_team_for_format(world, config.home, 1.0, bench, format),
+            build_match_team_for_format(world, config.away, -1.0, bench, format),
         ];
         teams[0].max_subs = config.rules.substitutions;
         teams[1].max_subs = config.rules.substitutions;
@@ -1185,7 +1233,9 @@ impl MatchEngine {
 
         let mut engine = Self {
             config,
-            modifiers: MatchModifiers::standard(),
+            format,
+            pitch,
+            modifiers: format.default_modifiers(),
             assist: AssistConfig::default(),
             instructions,
             orders: [TeamOrders::new(), TeamOrders::new()],
@@ -1208,7 +1258,7 @@ impl MatchEngine {
             fixed: FixedStep::new(FIXED_DT),
             restart_kind: RestartKind::Kickoff,
             restart_team: 0,
-            restart_spot: geometry::CENTER,
+            restart_spot: pitch.center(),
             restart_timer: 0.0,
             half_time_timer: 0.0,
             extra_break_timer: 0.0,
@@ -1227,7 +1277,7 @@ impl MatchEngine {
             set_piece: None,
             set_piece_timer: 0.0,
             set_piece_seconds: SET_PIECE_SECONDS_DEFAULT,
-            referee: geometry::CENTER + Vec2::new(0.0, 8.0),
+            referee: pitch.center() + Vec2::new(0.0, 8.0),
             referee_facing: Vec2::X,
             team_colors,
             referee_kit,
@@ -1281,7 +1331,7 @@ impl MatchEngine {
             active_play: None,
         };
         engine.rng = Rng::new(engine.config.seed);
-        engine.begin_restart(RestartKind::Kickoff, 0, geometry::CENTER);
+        engine.begin_restart(RestartKind::Kickoff, 0, pitch.center());
         engine
     }
 
@@ -1293,9 +1343,10 @@ impl MatchEngine {
             plan,
             orders,
             modifiers,
+            format,
         } = setup;
-        let mut engine = Self::new(world, config);
-        engine.set_modifiers(modifiers);
+        let mut engine = Self::new_with_format(world, config, format);
+        engine.set_modifiers(format.prepare_modifiers(modifiers));
         if let Some(plan) = plan {
             engine.set_instructions(0, plan.home);
             engine.set_instructions(1, plan.away);
@@ -1852,7 +1903,10 @@ impl MatchEngine {
     /// Reemplaza los modificadores del partido. Se puede llamar antes o
     /// durante el juego: cada regla se consulta en el momento de aplicarse.
     pub fn set_modifiers(&mut self, modifiers: MatchModifiers) {
-        self.modifiers = modifiers;
+        // El formato reducido no tiene offside: se mantiene apagado aunque el
+        // llamador pase modificadores estándar. Faltas, tarjetas y balón sí
+        // quedan como el usuario los configuró.
+        self.modifiers = self.format.prepare_modifiers(modifiers);
     }
 
     /// Asistencia del jugador humano por tipo de acción y calibración de
@@ -2398,7 +2452,7 @@ impl MatchEngine {
             return;
         };
         let current = self.controlled_index_slot(slot);
-        let in_box = geometry::in_penalty_area(self.ball.pos, self.defending_goal_side(team));
+        let in_box = self.pitch.in_penalty_area(self.ball.pos, self.defending_goal_side(team));
         let mut candidates: Vec<(usize, f32)> = self.teams[team]
             .players
             .iter()
@@ -2523,7 +2577,7 @@ impl MatchEngine {
         } else if input.moving() {
             let pos = self.teams[team].players[controlled].pos;
             let target =
-                geometry::clamp_to_pitch(pos + input.move_dir.normalized_or_zero() * 10.0);
+                self.pitch.clamp_to_pitch(pos + input.move_dir.normalized_or_zero() * 10.0);
             self.teams[team].players[controlled].target = target;
             self.teams[team].players[controlled].sprint = input.sprint;
         } else {
@@ -2660,7 +2714,7 @@ impl MatchEngine {
     }
 
     fn attacking_goal(&self, team: usize) -> Vec2 {
-        geometry::goal_center(geometry::attacking_goal(self.teams[team].attacking_dir))
+        self.pitch.goal_center(geometry::attacking_goal(self.teams[team].attacking_dir))
     }
 
     fn half_seconds(&self) -> f32 {
@@ -2753,7 +2807,7 @@ impl MatchEngine {
             MatchPhase::HalfTime => {
                 self.half_time_timer -= dt;
                 if self.half_time_timer <= 0.0 {
-                    self.begin_restart(RestartKind::Kickoff, 1, geometry::CENTER);
+                    self.begin_restart(RestartKind::Kickoff, 1, self.pitch.center());
                 }
                 return;
             }
@@ -2761,7 +2815,7 @@ impl MatchEngine {
                 self.extra_break_timer -= dt;
                 if self.extra_break_timer <= 0.0 {
                     let kick = if self.clock.half == 3 { 0 } else { 1 };
-                    self.begin_restart(RestartKind::Kickoff, kick, geometry::CENTER);
+                    self.begin_restart(RestartKind::Kickoff, kick, self.pitch.center());
                 }
                 return;
             }
@@ -2891,6 +2945,44 @@ impl MatchEngine {
     // Reinicios y fases
     // ---------------------------------------------------------------------
 
+    /// Espera (segundos de juego) antes de ejecutar un reinicio. En el fútbol
+    /// reducido los saques y córners se juegan rápido.
+    fn restart_wait(&self, kind: RestartKind) -> f32 {
+        let base = match kind {
+            RestartKind::Kickoff => 1.0,
+            RestartKind::ThrowIn => 0.6,
+            RestartKind::GoalKick => 1.0,
+            // El córner espera a que los jugadores entren al área: la jugada
+            // se arma antes del centro.
+            RestartKind::Corner => CORNER_RESTART_SECONDS,
+            RestartKind::FreeKick => 0.8,
+            RestartKind::Penalty => 1.4,
+        };
+        if self.format.quick_restarts() {
+            (base * 0.35).max(0.15)
+        } else {
+            base
+        }
+    }
+
+    /// Pausa de presentación de un reinicio. El reducido la acorta para que el
+    /// juego no se corte tanto.
+    fn restart_hold_for(&self, kind: RestartKind) -> f32 {
+        let base = match kind {
+            RestartKind::Kickoff => RESTART_HOLD_KICKOFF,
+            RestartKind::ThrowIn => RESTART_HOLD_THROW_IN,
+            RestartKind::GoalKick => RESTART_HOLD_GOAL_KICK,
+            RestartKind::Corner => RESTART_HOLD_CORNER,
+            RestartKind::FreeKick => RESTART_HOLD_FREE_KICK,
+            RestartKind::Penalty => RESTART_HOLD_PENALTY,
+        };
+        if self.format.quick_restarts() {
+            base * 0.4
+        } else {
+            base
+        }
+    }
+
     fn begin_restart(&mut self, kind: RestartKind, team: usize, spot: Vec2) {
         // Un reinicio nuevo cierra la jugada preparada anterior: la fase
         // extendida termina acá (salida por lateral/fondo, falta, nuevo saque).
@@ -2913,7 +3005,7 @@ impl MatchEngine {
         self.pending_penalty = None;
         self.penalty_keeper_dive = Vec2::ZERO;
         self.last_passer = None;
-        self.ball.pos = geometry::clamp_to_pitch(spot);
+        self.ball.pos = self.pitch.clamp_to_pitch(spot);
         self.ball.velocity = Vec2::ZERO;
         self.ball.height = 0.0;
         self.ball.vertical_velocity = 0.0;
@@ -2926,8 +3018,8 @@ impl MatchEngine {
         // del ejecutor ni del área de saque.
         if self.referee.distance(self.ball.pos) < 4.0 {
             let away = (self.referee - self.ball.pos)
-                .normalized_or((geometry::CENTER - self.ball.pos).normalized_or(Vec2::X));
-            self.referee = geometry::clamp_to_pitch(self.ball.pos + away * 4.5);
+                .normalized_or((self.pitch.center() - self.ball.pos).normalized_or(Vec2::X));
+            self.referee = self.pitch.clamp_to_pitch(self.ball.pos + away * 4.5);
             self.referee_facing = -away;
         }
         // Las posesiones que nacen de un reinicio no son recuperaciones.
@@ -2949,26 +3041,10 @@ impl MatchEngine {
         self.throw_in_taker = None;
         self.keeper_backpass = [false; 2];
         self.keeper_holding_hands = [false; 2];
-        self.restart_timer = match kind {
-            RestartKind::Kickoff => 1.0,
-            RestartKind::ThrowIn => 0.6,
-            RestartKind::GoalKick => 1.0,
-            // El córner espera a que los jugadores entren al área: la jugada
-            // se arma antes del centro.
-            RestartKind::Corner => CORNER_RESTART_SECONDS,
-            RestartKind::FreeKick => 0.8,
-            RestartKind::Penalty => 1.4,
-        };
+        self.restart_timer = self.restart_wait(kind);
         // Pausa de escena: lo que pida el cartel (una tarjeta) manda, y cada
         // reinicio tiene su mínimo para que se vea la jugada.
-        let hold = match kind {
-            RestartKind::Kickoff => RESTART_HOLD_KICKOFF,
-            RestartKind::ThrowIn => RESTART_HOLD_THROW_IN,
-            RestartKind::GoalKick => RESTART_HOLD_GOAL_KICK,
-            RestartKind::Corner => RESTART_HOLD_CORNER,
-            RestartKind::FreeKick => RESTART_HOLD_FREE_KICK,
-            RestartKind::Penalty => RESTART_HOLD_PENALTY,
-        };
+        let hold = self.restart_hold_for(kind);
         self.restart_hold = hold.max(self.scene_hold);
         self.scene_hold = 0.0;
         self.phase = match kind {
@@ -3005,7 +3081,10 @@ impl MatchEngine {
         // La barrera se arma en cualquier tiro libre cercano al arco, no sólo
         // cuando lo ejecuta el humano.
         if kind == RestartKind::FreeKick {
-            self.setup_wall(team);
+            // En el fútbol reducido no hay barrera: se patea directo.
+            if self.format.wall_enabled() {
+                self.setup_wall(team);
+            }
             self.setup_free_kick_attack(team);
             if playable {
                 self.setup_free_kick_defence(team);
@@ -3017,6 +3096,8 @@ impl MatchEngine {
     /// (offside, juego peligroso, disidencia). El indirecto no puede terminar
     /// en gol sin que otro jugador toque el balón.
     fn begin_free_kick(&mut self, team: usize, spot: Vec2, indirect: bool) {
+        // En el reducido todo tiro libre es directo.
+        let indirect = indirect && !self.format.direct_free_kicks();
         self.begin_restart(RestartKind::FreeKick, team, spot);
         self.free_kick_indirect = indirect;
     }
@@ -3038,10 +3119,10 @@ impl MatchEngine {
     }
 
     fn setup_kickoff(&mut self, kicking: usize) {
-        self.ball.pos = geometry::CENTER;
+        self.ball.pos = self.pitch.center();
         for t in 0..2 {
             let dir = self.teams[t].attacking_dir;
-            let goal = geometry::goal_center(self.defending_goal_side(t));
+            let goal = self.pitch.goal_center(self.defending_goal_side(t));
             let count = self.teams[t].players.len();
             for i in 0..count {
                 let p = &self.teams[t].players[i];
@@ -3051,9 +3132,9 @@ impl MatchEngine {
                 let base = self.teams[t].formation_base(p);
                 let mut pos = base;
                 if dir > 0.0 {
-                    pos.x = pos.x.min(geometry::CENTER.x - 1.0);
+                    pos.x = pos.x.min(self.pitch.center().x - 1.0);
                 } else {
-                    pos.x = pos.x.max(geometry::CENTER.x + 1.0);
+                    pos.x = pos.x.max(self.pitch.center().x + 1.0);
                 }
                 // El arquero no se aleja de su arco.
                 if p.is_goalkeeper() {
@@ -3071,7 +3152,7 @@ impl MatchEngine {
         let taker = self.pick_player(kicking, |p| !p.is_goalkeeper());
         if let Some(i) = taker {
             self.teams[kicking].players[i].pos =
-                geometry::CENTER - Vec2::new(self.teams[kicking].attacking_dir * 0.6, 0.0);
+                self.pitch.center() - Vec2::new(self.teams[kicking].attacking_dir * 0.6, 0.0);
             self.teams[kicking].players[i].target = self.teams[kicking].players[i].pos;
         }
         // Ley 8: salvo el que saca, nadie puede estar dentro del círculo
@@ -3087,18 +3168,18 @@ impl MatchEngine {
                 if !p.on_pitch || p.sent_off {
                     continue;
                 }
-                let delta = p.pos - geometry::CENTER;
-                if delta.length() < geometry::CENTER_CIRCLE_RADIUS {
+                let delta = p.pos - self.pitch.center();
+                if delta.length() < self.pitch.center_circle_radius {
                     let away = delta.normalized_or(Vec2::new(-dir, 0.0));
-                    p.pos = geometry::CENTER + away * (geometry::CENTER_CIRCLE_RADIUS + 0.2);
+                    p.pos = self.pitch.center() + away * (self.pitch.center_circle_radius + 0.2);
                 }
                 // Cada equipo en su propia mitad.
                 if dir > 0.0 {
-                    p.pos.x = p.pos.x.min(geometry::CENTER.x - 0.5);
+                    p.pos.x = p.pos.x.min(self.pitch.center().x - 0.5);
                 } else {
-                    p.pos.x = p.pos.x.max(geometry::CENTER.x + 0.5);
+                    p.pos.x = p.pos.x.max(self.pitch.center().x + 0.5);
                 }
-                p.pos = geometry::clamp_to_pitch(p.pos);
+                p.pos = self.pitch.clamp_to_pitch(p.pos);
                 p.target = p.pos;
             }
         }
@@ -3109,7 +3190,7 @@ impl MatchEngine {
     /// objetivo y el jugador llega caminando, para no distorsionar las métricas
     /// agregadas de una simulación IA vs IA.
     fn place_at_restart(&mut self, team: usize, index: usize, spot: Vec2, snap: bool) {
-        let spot = geometry::clamp_to_pitch(spot);
+        let spot = self.pitch.clamp_to_pitch(spot);
         let p = &mut self.teams[team.min(1)].players[index];
         if snap {
             p.pos = spot;
@@ -3127,9 +3208,9 @@ impl MatchEngine {
         let team = team.min(1);
         let playable = self.human_count() > 0;
         let dir = self.teams[team].attacking_dir;
-        let own_goal = geometry::goal_center(self.defending_goal_side(team));
+        let own_goal = self.pitch.goal_center(self.defending_goal_side(team));
         let line_x = own_goal.x;
-        let center_y = geometry::CENTER.y;
+        let center_y = self.pitch.center().y;
         // El arquero ejecutor se para junto al balón.
         if let Some(gk) = self.teams[team].goalkeeper_index() {
             let spot = Vec2::new(self.ball.pos.x - dir * 0.8, self.ball.pos.y);
@@ -3161,11 +3242,13 @@ impl MatchEngine {
                     .get(p.formation_slot)
                     .map(|slot| slot.y)
                     .unwrap_or(0.5);
-                let offset = (slot_y - 0.5) * geometry::PITCH_WIDTH;
+                let offset = (slot_y - 0.5) * self.pitch.width;
                 // Avance desde el arco que se saca, en metros.
                 let advance = if taking {
                     match line {
-                        PositionLine::Defense => 16.0 + 6.0 * (offset.abs() / 34.0),
+                        PositionLine::Defense => {
+                            16.0 + 6.0 * (offset.abs() / (self.pitch.width / 2.0).max(1.0))
+                        }
                         PositionLine::Midfield => 34.0,
                         PositionLine::Attack => 48.0,
                         PositionLine::Goalkeeper => 8.0,
@@ -3179,6 +3262,9 @@ impl MatchEngine {
                         PositionLine::Goalkeeper => 8.0,
                     }
                 };
+                // Las distancias de la salida se piensan en metros de cancha
+                // reglamentaria: en el reducido se escalan con el campo.
+                let advance = advance * self.pitch.scale();
                 let lateral = if taking {
                     match line {
                         PositionLine::Defense => offset * 1.15,
@@ -3236,14 +3322,14 @@ impl MatchEngine {
     ) -> Vec<SetPieceAssignment> {
         let dir = self.teams[attacking].attacking_dir;
         let side = geometry::attacking_goal(dir);
-        let line_x = side.x();
-        let goal_y = geometry::CENTER.y;
-        let corner = geometry::clamp_to_pitch(corner);
+        let line_x = self.pitch.goal_x(side);
+        let goal_y = self.pitch.center().y;
+        let corner = self.pitch.clamp_to_pitch(corner);
         let near_side = if corner.y < goal_y { -1.0 } else { 1.0 };
         let inward = -dir;
         let progress = progress.clamp(0.0, 1.0);
         let run = Vec2::new(dir * progress * 1.4, -near_side * progress * 0.9);
-        let to_field = (geometry::CENTER - corner).normalized_or(Vec2::X);
+        let to_field = (self.pitch.center() - corner).normalized_or(Vec2::X);
         let geometry = CornerGeometry {
             line_x,
             goal_y,
@@ -3252,6 +3338,7 @@ impl MatchEngine {
             corner,
             to_field,
             run,
+            scale: self.pitch.scale(),
         };
         self.set_piece_roles(attacking, RestartKind::Corner)
             .into_iter()
@@ -3262,7 +3349,7 @@ impl MatchEngine {
                     player,
                     player_id: self.teams[attacking].players[player].player_id,
                     role,
-                    spot: geometry::clamp_to_pitch(spot),
+                    spot: self.pitch.clamp_to_pitch(spot),
                 })
             })
             .collect()
@@ -3504,7 +3591,7 @@ impl MatchEngine {
                         .or_else(|| self.nearest_outfield(attacking, self.ball.pos));
                     if let Some(taker) = taker {
                         let spot = self.ball.pos + Vec2::new(-dir * 0.7, 0.0);
-                        plan.push((attacking, taker, geometry::clamp_to_pitch(spot)));
+                        plan.push((attacking, taker, self.pitch.clamp_to_pitch(spot)));
                     }
                     return plan;
                 }
@@ -3513,12 +3600,12 @@ impl MatchEngine {
         let defending = 1 - attacking;
         let dir = self.teams[attacking].attacking_dir;
         let side = geometry::attacking_goal(dir);
-        let line_x = side.x();
-        let goal_y = geometry::CENTER.y;
-        let corner = geometry::clamp_to_pitch(self.ball.pos);
+        let line_x = self.pitch.goal_x(side);
+        let goal_y = self.pitch.center().y;
+        let corner = self.pitch.clamp_to_pitch(self.ball.pos);
         let near_side = if corner.y < goal_y { -1.0 } else { 1.0 };
         let inward = -dir;
-        let to_field = (geometry::CENTER - corner).normalized_or(Vec2::X);
+        let to_field = (self.pitch.center() - corner).normalized_or(Vec2::X);
         let assignments = self.corner_assignments_at(attacking, progress, corner);
         let mut plan: Vec<(usize, usize, Vec2)> = assignments
             .iter()
@@ -3552,7 +3639,7 @@ impl MatchEngine {
             if let Some(d) = defenders.get(rank) {
                 let mark = *attacker_spot
                     + Vec2::new(dir * 0.95, if rank % 2 == 0 { 0.45 } else { -0.45 });
-                plan.push((defending, *d, geometry::clamp_to_pitch(mark)));
+                plan.push((defending, *d, self.pitch.clamp_to_pitch(mark)));
             }
         }
         // Primer palo, frontal y pase corto.
@@ -3563,7 +3650,7 @@ impl MatchEngine {
         ];
         for (rank, spot) in extra.iter().enumerate() {
             if let Some(d) = defenders.get(5 + rank) {
-                plan.push((defending, *d, geometry::clamp_to_pitch(*spot)));
+                plan.push((defending, *d, self.pitch.clamp_to_pitch(*spot)));
             }
         }
         // El arquero defiende la línea, levemente volcado al lado del córner.
@@ -3586,7 +3673,7 @@ impl MatchEngine {
                 team,
             } => Some((
                 team,
-                1.0 - (self.restart_timer / CORNER_RESTART_SECONDS).clamp(0.0, 1.0),
+                1.0 - (self.restart_timer / self.restart_wait(RestartKind::Corner)).clamp(0.0, 1.0),
             )),
             MatchPhase::SetPiece {
                 kind: RestartKind::Corner,
@@ -3601,18 +3688,24 @@ impl MatchEngine {
 
     /// Corre a un jugador hasta que esté a `min` metros de `spot` sin salirse
     /// de la cancha: si el borde lo devuelve, lo empuja hacia adentro.
-    fn push_to_distance(pos: Vec2, spot: Vec2, min: f32, fallback: Vec2) -> Vec2 {
+    fn push_to_distance(
+        pitch: PitchGeometry,
+        pos: Vec2,
+        spot: Vec2,
+        min: f32,
+        fallback: Vec2,
+    ) -> Vec2 {
         let delta = pos - spot;
         if delta.length() >= min {
             return pos;
         }
         let away = delta.normalized_or(fallback);
-        let pushed = geometry::clamp_to_pitch(spot + away * min);
+        let pushed = pitch.clamp_to_pitch(spot + away * min);
         if pushed.distance(spot) >= min - 0.01 {
             return pushed;
         }
-        let inward = (geometry::CENTER - spot).normalized_or(Vec2::X);
-        geometry::clamp_to_pitch(spot + inward * min)
+        let inward = (pitch.center() - spot).normalized_or(Vec2::X);
+        pitch.clamp_to_pitch(spot + inward * min)
     }
 
     /// Distancias mínimas que deben respetar los rivales en cada reinicio
@@ -3622,7 +3715,7 @@ impl MatchEngine {
         let rival = 1 - team;
         let fallback = Vec2::new(-self.teams[rival].attacking_dir, 0.0);
         let min_distance = match kind {
-            RestartKind::FreeKick | RestartKind::Corner => Some(geometry::CENTER_CIRCLE_RADIUS + 0.3),
+            RestartKind::FreeKick | RestartKind::Corner => Some(self.pitch.center_circle_radius + 0.3),
             RestartKind::ThrowIn => Some(2.2),
             _ => None,
         };
@@ -3632,7 +3725,7 @@ impl MatchEngine {
                 if !p.on_pitch || p.sent_off {
                     continue;
                 }
-                p.pos = MatchEngine::push_to_distance(p.pos, spot, min, fallback);
+                p.pos = MatchEngine::push_to_distance(self.pitch, p.pos, spot, min, fallback);
                 p.target = p.pos;
             }
         }
@@ -3643,14 +3736,14 @@ impl MatchEngine {
                 if !p.on_pitch || p.sent_off {
                     continue;
                 }
-                if geometry::in_penalty_area(p.pos, side) {
+                if self.pitch.in_penalty_area(p.pos, side) {
                     p.pos.x = match side {
-                        GoalSide::Left => geometry::PENALTY_AREA_DEPTH + 0.5,
+                        GoalSide::Left => self.pitch.penalty_area_depth + 0.5,
                         GoalSide::Right => {
-                            geometry::PITCH_LENGTH - geometry::PENALTY_AREA_DEPTH - 0.5
+                            self.pitch.length - self.pitch.penalty_area_depth - 0.5
                         }
                     };
-                    p.pos = geometry::clamp_to_pitch(p.pos);
+                    p.pos = self.pitch.clamp_to_pitch(p.pos);
                     p.target = p.pos;
                 }
             }
@@ -3659,7 +3752,7 @@ impl MatchEngine {
 
     fn setup_penalty(&mut self, team: usize) {
         let side = geometry::attacking_goal(self.teams[team].attacking_dir);
-        let spot = geometry::penalty_spot(side);
+        let spot = self.pitch.penalty_spot(side);
         self.ball.pos = spot;
         let shooter = self
             .pick_player(team, |p| !p.is_goalkeeper())
@@ -3682,18 +3775,18 @@ impl MatchEngine {
                     );
                 } else if t == 1 - team && i == keeper {
                     self.teams[t].players[i].pos =
-                        Vec2::new(side.x(), geometry::CENTER.y);
+                        Vec2::new(self.pitch.goal_x(side), self.pitch.center().y);
                 } else {
                     // Fuera del área y además fuera del semicírculo de 9.15 m
                     // del punto penal (el arco del área chica no alcanza).
                     let mut pos = self.teams[t].players[i].pos;
-                    pos.y = pos.y.clamp(8.0, geometry::PITCH_WIDTH - 8.0);
-                    let limit = geometry::PENALTY_SPOT_DISTANCE
-                        + geometry::CENTER_CIRCLE_RADIUS
+                    pos.y = pos.y.clamp(8.0, self.pitch.width - 8.0);
+                    let limit = self.pitch.penalty_spot_distance
+                        + self.pitch.center_circle_radius
                         + 0.5;
                     match side {
                         GoalSide::Left => pos.x = pos.x.max(limit),
-                        GoalSide::Right => pos.x = pos.x.min(geometry::PITCH_LENGTH - limit),
+                        GoalSide::Right => pos.x = pos.x.min(self.pitch.length - limit),
                     }
                     self.teams[t].players[i].pos = pos;
                 }
@@ -3748,16 +3841,16 @@ impl MatchEngine {
                 // acomodó `setup_kickoff`), no el mejor de la plantilla en
                 // cualquier lugar de la cancha: si no, el balón salía del
                 // medio y aparecía pegado a un jugador lejano.
-                if let Some(i) = self.nearest_outfield(team, geometry::CENTER) {
+                if let Some(i) = self.nearest_outfield(team, self.pitch.center()) {
                     let dir = self.teams[team].attacking_dir;
-                    let spot = geometry::CENTER - Vec2::new(dir * 0.6, 0.0);
+                    let spot = self.pitch.center() - Vec2::new(dir * 0.6, 0.0);
                     let taker = &mut self.teams[team].players[i];
                     taker.pos = spot;
                     taker.target = spot;
                     taker.vel = Vec2::ZERO;
                     taker.facing = Vec2::new(dir, 0.0);
                     self.give_ball_to(team, i);
-                    self.ball.pos = geometry::CENTER;
+                    self.ball.pos = self.pitch.center();
                     // El que saca es el ejecutor del reinicio: su gol en propia
                     // directo da córner (Ley 8).
                     self.restart_origin = Some((RestartKind::Kickoff, PlayerRef { team, player: i }));
@@ -3787,7 +3880,7 @@ impl MatchEngine {
                 } else {
                     Vec2::new(self.teams[team].attacking_dir * -0.4, 0.0)
                 };
-                self.teams[team].players[i].pos = geometry::clamp_to_pitch(spot + behind);
+                self.teams[team].players[i].pos = self.pitch.clamp_to_pitch(spot + behind);
                 self.teams[team].players[i].target = self.teams[team].players[i].pos;
                 self.teams[team].players[i].vel = Vec2::ZERO;
 
@@ -3797,7 +3890,7 @@ impl MatchEngine {
                 if kind == RestartKind::ThrowIn {
                     // El lateral se saca desde la línea y mirando al campo.
                     self.teams[team].players[i].facing =
-                        (geometry::CENTER - spot).normalized_or(Vec2::new(-self.teams[team].attacking_dir, 0.0));
+                        (self.pitch.center() - spot).normalized_or(Vec2::new(-self.teams[team].attacking_dir, 0.0));
                     if let Some(receiver) = self.best_pass_option(team, i, true) {
                         let mate = self.teams[team].players[receiver].pos;
                         aim = (mate - spot).normalized_or(aim);
@@ -4315,13 +4408,13 @@ impl MatchEngine {
     ) -> Option<Vec<(usize, PlayRole, Vec2)>> {
         let active = self.active_play.as_ref().filter(|active| active.team == team)?;
         let play = self.playbooks[team].get(active.play)?;
-        let ball = geometry::clamp_to_pitch(self.ball.pos);
+        let ball = self.pitch.clamp_to_pitch(self.ball.pos);
         let dir = self.teams[team].attacking_dir;
-        let line_x = geometry::attacking_goal(dir).x();
-        let goal_y = geometry::CENTER.y;
+        let line_x = self.pitch.goal_x(geometry::attacking_goal(dir));
+        let goal_y = self.pitch.center().y;
         let near = if ball.y < goal_y { -1.0 } else { 1.0 };
         let inward = -dir;
-        let to_field = (geometry::CENTER - ball).normalized_or(Vec2::X);
+        let to_field = (self.pitch.center() - ball).normalized_or(Vec2::X);
         let progress = progress.clamp(0.0, 1.0);
         let mut spots = Vec::new();
         for (player, role) in &active.assignments {
@@ -4349,7 +4442,7 @@ impl MatchEngine {
                 }
             };
             let offset = if role.is_box() { run } else { Vec2::ZERO };
-            spots.push((*player, *role, geometry::clamp_to_pitch(spot + offset)));
+            spots.push((*player, *role, self.pitch.clamp_to_pitch(spot + offset)));
         }
         Some(spots)
     }
@@ -4402,7 +4495,7 @@ impl MatchEngine {
             plan.push((
                 defending,
                 *defender,
-                geometry::clamp_to_pitch(*spot + offset),
+                self.pitch.clamp_to_pitch(*spot + offset),
             ));
         }
         if let Some(gk) = self.teams[defending].goalkeeper_index() {
@@ -4410,8 +4503,8 @@ impl MatchEngine {
                 defending,
                 gk,
                 Vec2::new(
-                    geometry::attacking_goal(dir).x() - dir * 0.6,
-                    geometry::CENTER.y,
+                    self.pitch.goal_x(geometry::attacking_goal(dir)) - dir * 0.6,
+                    self.pitch.center().y,
                 ),
             ));
         }
@@ -4561,12 +4654,12 @@ impl MatchEngine {
         } else {
             spot - Vec2::new(dir, 0.0).normalized_or(Vec2::X) * 0.9
         };
-        self.teams[team].players[taker].pos = geometry::clamp_to_pitch(behind);
+        self.teams[team].players[taker].pos = self.pitch.clamp_to_pitch(behind);
         self.teams[team].players[taker].target = self.teams[team].players[taker].pos;
         self.teams[team].players[taker].vel = Vec2::ZERO;
         if throw_in {
             self.teams[team].players[taker].facing =
-                (geometry::CENTER - spot).normalized_or(Vec2::new(-dir, 0.0));
+                (self.pitch.center() - spot).normalized_or(Vec2::new(-dir, 0.0));
         }
         self.give_ball_to(team, taker);
         self.ball.pos = spot;
@@ -4647,13 +4740,13 @@ impl MatchEngine {
         taker: usize,
     ) {
         let team = team.min(1);
-        let spot = geometry::clamp_to_pitch(self.restart_spot);
+        let spot = self.pitch.clamp_to_pitch(self.restart_spot);
         let dir = self.teams[team].attacking_dir;
         let throw_in = kind == RestartKind::ThrowIn;
         let behind = if throw_in {
             spot
         } else {
-            geometry::clamp_to_pitch(spot - Vec2::new(dir, 0.0).normalized_or(Vec2::X) * 0.9)
+            self.pitch.clamp_to_pitch(spot - Vec2::new(dir, 0.0).normalized_or(Vec2::X) * 0.9)
         };
         let taker_pos = self.teams[team].players[taker].pos;
         let previous_gk = self.teams[team].players[previous].is_goalkeeper();
@@ -4661,7 +4754,7 @@ impl MatchEngine {
         // En el saque de arco el arquero tiene un lugar propio: si deja de
         // ejecutar vuelve al arco, y si pasa a ejecutar va al balón.
         if kind == RestartKind::GoalKick && previous_gk {
-            let own_goal = geometry::goal_center(self.defending_goal_side(team));
+            let own_goal = self.pitch.goal_center(self.defending_goal_side(team));
             let goal_spot = Vec2::new(own_goal.x + dir * 2.0, own_goal.y);
             self.place_at_restart(team, previous, goal_spot, true);
             self.place_at_restart(team, taker, behind, true);
@@ -4677,7 +4770,7 @@ impl MatchEngine {
         }
         let goal = self.attacking_goal(team);
         self.teams[team].players[taker].facing = if throw_in {
-            (geometry::CENTER - spot).normalized_or(Vec2::new(-dir, 0.0))
+            (self.pitch.center() - spot).normalized_or(Vec2::new(-dir, 0.0))
         } else {
             (goal - behind).normalized_or(Vec2::new(dir, 0.0))
         };
@@ -4802,8 +4895,8 @@ impl MatchEngine {
         let keeper_slot = piece.keeper_slot;
         let keeper_team = 1 - shooter_team;
         let side = geometry::attacking_goal(self.teams[shooter_team].attacking_dir);
-        let line_x = side.x();
-        let goal_y = geometry::CENTER.y;
+        let line_x = self.pitch.goal_x(side);
+        let goal_y = self.pitch.center().y;
         let keeper = self.teams[keeper_team].goalkeeper_index();
         if let Some(k) = keeper {
             let human_keeper = keeper_slot.is_some();
@@ -4827,8 +4920,8 @@ impl MatchEngine {
             }
         }
         // Nadie más puede invadir: si no, cada penal terminaría en retoma.
-        let spot = geometry::penalty_spot(side);
-        let limit = geometry::PENALTY_SPOT_DISTANCE + geometry::CENTER_CIRCLE_RADIUS + 0.5;
+        let spot = self.pitch.penalty_spot(side);
+        let limit = self.pitch.penalty_spot_distance + self.pitch.center_circle_radius + 0.5;
         for t in 0..2 {
             for i in 0..self.teams[t].players.len() {
                 if !self.teams[t].players[i].on_pitch || self.teams[t].players[i].sent_off {
@@ -4841,20 +4934,20 @@ impl MatchEngine {
                     continue;
                 }
                 let pos = self.teams[t].players[i].pos;
-                let inside = geometry::in_penalty_area(pos, side)
-                    || pos.distance(spot) < geometry::CENTER_CIRCLE_RADIUS + 0.5;
+                let inside = self.pitch.in_penalty_area(pos, side)
+                    || pos.distance(spot) < self.pitch.center_circle_radius + 0.5;
                 if !inside {
                     continue;
                 }
                 let p = &mut self.teams[t].players[i];
-                p.pos.y = p.pos.y.clamp(8.0, geometry::PITCH_WIDTH - 8.0);
+                p.pos.y = p.pos.y.clamp(8.0, self.pitch.width - 8.0);
                 match side {
                     GoalSide::Left => p.pos.x = p.pos.x.max(limit),
                     GoalSide::Right => {
-                        p.pos.x = p.pos.x.min(geometry::PITCH_LENGTH - limit);
+                        p.pos.x = p.pos.x.min(self.pitch.length - limit);
                     }
                 }
-                p.pos = geometry::clamp_to_pitch(p.pos);
+                p.pos = self.pitch.clamp_to_pitch(p.pos);
                 p.target = p.pos;
             }
         }
@@ -4876,7 +4969,7 @@ impl MatchEngine {
     fn setup_wall(&mut self, attacking: usize) {
         let defending = 1 - attacking;
         let ball = self.ball.pos;
-        let goal = geometry::goal_center(self.defending_goal_side(defending));
+        let goal = self.pitch.goal_center(self.defending_goal_side(defending));
         // La barrera sólo tiene sentido si el tiro libre es cerca del arco.
         if ball.distance(goal) > 40.0 {
             return;
@@ -4886,7 +4979,7 @@ impl MatchEngine {
         // se escalona hacia el centro, donde el arquero cierra el palo lejano
         // desde su bisectriz. La geometría vive en `crate::spatial`.
         let near_sign = if ball.y >= goal.y { 1.0 } else { -1.0 };
-        let near_post = Vec2::new(goal.x, goal.y + near_sign * geometry::GOAL_WIDTH / 2.0);
+        let near_post = Vec2::new(goal.x, goal.y + near_sign * self.pitch.goal_width / 2.0);
         let spots = spatial::defensive_wall(ball, goal, near_post, 3);
         let wall_center = spots.first().copied().unwrap_or(ball + to_goal * spatial::WALL_DISTANCE);
         let mut candidates: Vec<(usize, f32)> = self.teams[defending]
@@ -4907,10 +5000,10 @@ impl MatchEngine {
         // El arquero cubre el palo lejano desde la línea: con el balón parado no
         // sale a achicar como en juego abierto (ARQ-01 · move free kick).
         if let Some(gk) = self.teams[defending].goalkeeper_index() {
-            let far_post = Vec2::new(goal.x, goal.y - near_sign * geometry::GOAL_WIDTH / 2.0);
+            let far_post = Vec2::new(goal.x, goal.y - near_sign * self.pitch.goal_width / 2.0);
             let mut spot = goal.lerp(far_post, 0.6);
             spot.x += self.teams[defending].attacking_dir * 0.35;
-            let spot = geometry::clamp_to_pitch(spot);
+            let spot = self.pitch.clamp_to_pitch(spot);
             let p = &mut self.teams[defending].players[gk];
             p.pos = spot;
             p.target = spot;
@@ -4923,22 +5016,23 @@ impl MatchEngine {
     /// [`MatchEngine::execute_restart`].
     fn setup_free_kick_attack(&mut self, attacking: usize) {
         let dir = self.teams[attacking].attacking_dir;
-        let goal = geometry::goal_center(geometry::attacking_goal(dir));
+        let goal = self.pitch.goal_center(geometry::attacking_goal(dir));
         let ball = self.ball.pos;
         // Sólo tiene sentido cerca del arco rival y en su campo.
-        if ball.distance(goal) > 38.0 || (ball.x - geometry::CENTER.x) * dir < -5.0 {
+        if ball.distance(goal) > 38.0 || (ball.x - self.pitch.center().x) * dir < -5.0 {
             return;
         }
         let playable = self.human_count() > 0;
-        let near_side = if ball.y < geometry::CENTER.y { -1.0 } else { 1.0 };
+        let near_side = if ball.y < self.pitch.center().y { -1.0 } else { 1.0 };
         let geometry = CornerGeometry {
-            line_x: geometry::attacking_goal(dir).x(),
-            goal_y: geometry::CENTER.y,
+            line_x: self.pitch.goal_x(geometry::attacking_goal(dir)),
+            goal_y: self.pitch.center().y,
             near_side,
             inward: -dir,
             corner: ball,
-            to_field: (geometry::CENTER - ball).normalized_or(Vec2::X),
+            to_field: (self.pitch.center() - ball).normalized_or(Vec2::X),
             run: Vec2::ZERO,
+            scale: self.pitch.scale(),
         };
         // Una jugada preparada manda sobre el reparto manual/automático.
         let play_spots = self
@@ -4970,7 +5064,7 @@ impl MatchEngine {
             let Some(spot) = geometry.spot(role) else {
                 continue;
             };
-            let spot = geometry::clamp_to_pitch(spot);
+            let spot = self.pitch.clamp_to_pitch(spot);
             let p = &mut self.teams[attacking].players[index];
             if playable {
                 p.pos = spot;
@@ -4994,7 +5088,7 @@ impl MatchEngine {
             .filter(|p| {
                 p.on_pitch
                     && !p.sent_off
-                    && p.pos.distance(ball) < geometry::CENTER_CIRCLE_RADIUS + 1.5
+                    && p.pos.distance(ball) < self.pitch.center_circle_radius + 1.5
             })
             .map(|p| p.pos)
             .collect();
@@ -5009,8 +5103,8 @@ impl MatchEngine {
                 let delta = p.pos - *w;
                 if delta.length() < min {
                     let away = delta
-                        .normalized_or((geometry::CENTER - *w).normalized_or(Vec2::X));
-                    p.pos = geometry::clamp_to_pitch(*w + away * (min + 0.15));
+                        .normalized_or((self.pitch.center() - *w).normalized_or(Vec2::X));
+                    p.pos = self.pitch.clamp_to_pitch(*w + away * (min + 0.15));
                     p.target = p.pos;
                     p.vel = Vec2::ZERO;
                 }
@@ -5027,7 +5121,7 @@ impl MatchEngine {
         let defending = 1 - attacking;
         let playable = self.human_count() > 0;
         let ball = self.ball.pos;
-        let goal = geometry::goal_center(self.defending_goal_side(defending));
+        let goal = self.pitch.goal_center(self.defending_goal_side(defending));
         if ball.distance(goal) > 40.0 {
             return;
         }
@@ -5062,7 +5156,7 @@ impl MatchEngine {
             .iter()
             .enumerate()
             .filter(|(_, p)| p.on_pitch && !p.sent_off && !p.is_goalkeeper())
-            .filter(|(_, p)| geometry::in_penalty_area(p.target, side))
+            .filter(|(_, p)| self.pitch.in_penalty_area(p.target, side))
             .map(|(i, p)| (i, p.target))
             .collect();
         attackers.sort_by(|a, b| {
@@ -5094,7 +5188,7 @@ impl MatchEngine {
             if let Some(index) = spare_iter.next() {
                 let rebound = Vec2::new(
                     goal.x - to_goal.x * 9.0,
-                    geometry::CENTER.y + if ball.y < geometry::CENTER.y { 4.0 } else { -4.0 },
+                    self.pitch.center().y + if ball.y < self.pitch.center().y { 4.0 } else { -4.0 },
                 );
                 self.place_at_restart(defending, *index, rebound, playable);
             }
@@ -5130,8 +5224,8 @@ impl MatchEngine {
     fn encroaching_rival(&self, team: usize, limit: f32) -> Option<usize> {
         let spot = self.ball.pos;
         let defending = 1 - team;
-        let (mouth_min, mouth_max) = geometry::goal_mouth_y();
-        let own_goal = geometry::goal_center(self.defending_goal_side(defending));
+        let (mouth_min, mouth_max) = self.pitch.goal_mouth_y();
+        let own_goal = self.pitch.goal_center(self.defending_goal_side(defending));
         let mut best: Option<(usize, f32)> = None;
         for (i, p) in self.teams[defending].players.iter().enumerate() {
             if !p.on_pitch || p.sent_off {
@@ -5181,7 +5275,7 @@ impl MatchEngine {
                 // Foul throw: los pies del ejecutor van en la línea o afuera
                 // del campo (Ley 15). Si están adentro, lateral para el rival.
                 let taker_pos = self.teams[team].players[taker].pos;
-                if taker_pos.y > 0.25 && taker_pos.y < geometry::PITCH_WIDTH - 0.25 {
+                if taker_pos.y > 0.25 && taker_pos.y < self.pitch.width - 0.25 {
                     self.retake_restart(RestartKind::ThrowIn, 1 - team, false);
                     return true;
                 }
@@ -5195,7 +5289,7 @@ impl MatchEngine {
             RestartKind::Corner => {
                 // Ley 17: si el rival invade los 9.15 m, el córner se repite.
                 if self
-                    .encroaching_rival(team, geometry::CENTER_CIRCLE_RADIUS - 0.2)
+                    .encroaching_rival(team, self.pitch.center_circle_radius - 0.2)
                     .is_some()
                 {
                     self.retake_restart(RestartKind::Corner, team, false);
@@ -5206,7 +5300,7 @@ impl MatchEngine {
                 // Ley 16: el rival debe estar fuera del área hasta el saque.
                 let side = self.defending_goal_side(team);
                 let invaded = self.teams[1 - team].players.iter().any(|p| {
-                    p.on_pitch && !p.sent_off && geometry::in_penalty_area(p.pos, side)
+                    p.on_pitch && !p.sent_off && self.pitch.in_penalty_area(p.pos, side)
                 });
                 if invaded {
                     self.retake_restart(RestartKind::GoalKick, team, false);
@@ -5230,7 +5324,7 @@ impl MatchEngine {
         self.teams[1 - team].players.iter().any(|p| {
             p.on_pitch
                 && !p.sent_off
-                && p.pos.distance(geometry::CENTER) < geometry::CENTER_CIRCLE_RADIUS - 0.3
+                && p.pos.distance(self.pitch.center()) < self.pitch.center_circle_radius - 0.3
         })
     }
 
@@ -5351,10 +5445,10 @@ impl MatchEngine {
                 let aimed = Vec2::new(
                     match goal_side {
                         GoalSide::Left => 6.0,
-                        GoalSide::Right => geometry::PITCH_LENGTH - 6.0,
+                        GoalSide::Right => self.pitch.length - 6.0,
                     },
-                    (geometry::PITCH_WIDTH / 2.0 + aim.y.clamp(-1.0, 1.0) * 7.0)
-                        .clamp(8.0, geometry::PITCH_WIDTH - 8.0),
+                    (self.pitch.width / 2.0 + aim.y.clamp(-1.0, 1.0) * 7.0)
+                        .clamp(8.0, self.pitch.width - 8.0),
                 );
                 // Destinatario de la jugada preparada: el centro va a él
                 // aunque haya otro cabeceador mejor ubicado.
@@ -5368,7 +5462,7 @@ impl MatchEngine {
                             || !mate.on_pitch
                             || mate.sent_off
                             || mate.is_goalkeeper()
-                            || !geometry::in_penalty_area(mate.pos, goal_side)
+                            || !self.pitch.in_penalty_area(mate.pos, goal_side)
                         {
                             continue;
                         }
@@ -5384,7 +5478,7 @@ impl MatchEngine {
                     Some(i) => {
                         let mate = &self.teams[team].players[i];
                         (
-                            geometry::clamp_to_pitch(mate.pos + mate.vel * 0.25),
+                            self.pitch.clamp_to_pitch(mate.pos + mate.vel * 0.25),
                             Some(i),
                         )
                     }
@@ -5424,15 +5518,15 @@ impl MatchEngine {
                         let target = match play_target {
                             Some(index) => {
                                 let mate = &self.teams[team].players[index];
-                                geometry::clamp_to_pitch(mate.pos + mate.vel * 0.25)
+                                self.pitch.clamp_to_pitch(mate.pos + mate.vel * 0.25)
                             }
                             None => Vec2::new(
                                 match goal_side {
                                     GoalSide::Left => 12.0,
-                                    GoalSide::Right => geometry::PITCH_LENGTH - 12.0,
+                                    GoalSide::Right => self.pitch.length - 12.0,
                                 },
-                                (geometry::PITCH_WIDTH / 2.0 + aim.y.clamp(-1.0, 1.0) * 8.0)
-                                    .clamp(8.0, geometry::PITCH_WIDTH - 8.0),
+                                (self.pitch.width / 2.0 + aim.y.clamp(-1.0, 1.0) * 8.0)
+                                    .clamp(8.0, self.pitch.width - 8.0),
                             ),
                         };
                         self.arc_kick(owner, target, 5.5, true, play_target);
@@ -5443,15 +5537,15 @@ impl MatchEngine {
                 // Lateral con las manos (Ley 15): el balón sale de las manos a
                 // la altura de la cabeza y llega al campo como un lanzamiento.
                 let mut target = match self.play_cross_target(team) {
-                    Some(index) => geometry::clamp_to_pitch(self.teams[team].players[index].pos),
-                    None => geometry::clamp_to_pitch(pos + aim * (12.0 + power * 18.0)),
+                    Some(index) => self.pitch.clamp_to_pitch(self.teams[team].players[index].pos),
+                    None => self.pitch.clamp_to_pitch(pos + aim * (12.0 + power * 18.0)),
                 };
                 // Tiene que entrar al campo: si el apuntado se va por la línea,
                 // se corrige hacia adentro.
                 if pos.y <= 0.5 {
                     target.y = target.y.max(2.0);
-                } else if pos.y >= geometry::PITCH_WIDTH - 0.5 {
-                    target.y = target.y.min(geometry::PITCH_WIDTH - 2.0);
+                } else if pos.y >= self.pitch.width - 0.5 {
+                    target.y = target.y.min(self.pitch.width - 2.0);
                 }
                 self.throw_ball_in(owner, target, power);
             }
@@ -5471,9 +5565,9 @@ impl MatchEngine {
                 let target = match receiver {
                     Some(i) => {
                         let mate = &self.teams[team].players[i];
-                        geometry::clamp_to_pitch(mate.pos + mate.vel * 0.5)
+                        self.pitch.clamp_to_pitch(mate.pos + mate.vel * 0.5)
                     }
-                    None => geometry::clamp_to_pitch(pos + aim * (35.0 + power * 35.0)),
+                    None => self.pitch.clamp_to_pitch(pos + aim * (35.0 + power * 35.0)),
                 };
                 let distance = pos.distance(target);
                 let apex = (4.0 + power * 3.0 + distance * 0.06).clamp(5.0, 11.0);
@@ -5625,7 +5719,7 @@ impl MatchEngine {
                     p.on_pitch
                         && !p.sent_off
                         && !p.is_goalkeeper()
-                        && geometry::in_penalty_area(p.pos, side)
+                        && self.pitch.in_penalty_area(p.pos, side)
                 })
                 .count() as u32;
             cross.max_box = cross.max_box.max(in_box);
@@ -5666,7 +5760,7 @@ impl MatchEngine {
                     continue;
                 }
                 if p.is_goalkeeper()
-                    && !geometry::in_penalty_area(ball_pos, defending_side)
+                    && !self.pitch.in_penalty_area(ball_pos, defending_side)
                 {
                     continue;
                 }
@@ -5765,7 +5859,7 @@ impl MatchEngine {
                     if player.on_pitch && !player.sent_off {
                         let distance = player.pos.distance(ball_pos);
                         if distance < 9.15 {
-                            player.target = geometry::clamp_to_pitch(
+                            player.target = self.pitch.clamp_to_pitch(
                                 ball_pos
                                     + (player.pos - ball_pos).normalized_or(Vec2::X) * 11.0,
                             );
@@ -5796,7 +5890,7 @@ impl MatchEngine {
                 let pressers = self.closest_players(t, rival_pos, if double_press { 3 } else { 2 });
                 let params = self.difficulty_params(t);
                 let in_box =
-                    geometry::in_penalty_area(rival_pos, self.defending_goal_side(t));
+                    self.pitch.in_penalty_area(rival_pos, self.defending_goal_side(t));
                 // Al arquero que tiene el balón en las manos no se le intenta
                 // quitar: la IA no comete esa falta (el humano sí puede, y la
                 // paga con tarjeta en `keeper_challenge_foul`).
@@ -5871,7 +5965,7 @@ impl MatchEngine {
         // perdió decide entre contra-presionar y replegarse según su plan.
         let loser = 1 - team;
         let loss_advance =
-            (self.ball.pos.x - geometry::CENTER.x) * self.teams[loser].attacking_dir;
+            (self.ball.pos.x - self.pitch.center().x) * self.teams[loser].attacking_dir;
         let mode = crate::transition::transition_mode(
             self.instructions(loser).pressing,
             loss_advance,
@@ -5918,7 +6012,7 @@ impl MatchEngine {
             self.stats.off_ball.counter_presses[loser] += 1;
         }
         let dir = self.teams[team].attacking_dir;
-        if (self.ball.pos.x - geometry::CENTER.x) * dir > 0.0 {
+        if (self.ball.pos.x - self.pitch.center().x) * dir > 0.0 {
             self.stats.high_recoveries[team] += 1;
         }
         if self.instructions(team).style == PlayingStyle::Counter {
@@ -5947,7 +6041,7 @@ impl MatchEngine {
             self.central_last = None;
             return;
         };
-        if (self.ball.pos.y - geometry::CENTER.y).abs() > CENTRAL_LANE_HALF_WIDTH {
+        if (self.ball.pos.y - self.pitch.center().y).abs() > CENTRAL_LANE_HALF_WIDTH {
             self.central_last = None;
             return;
         }
@@ -6144,7 +6238,7 @@ impl MatchEngine {
                 team, index, slot, chaser,
             ));
             if decision.intent == offball::DefenceIntent::CounterPress {
-                return Some(geometry::clamp_to_pitch(
+                return Some(self.pitch.clamp_to_pitch(
                     slot.lerp(decision.target, decision.weight.max(0.55)),
                 ));
             }
@@ -6155,7 +6249,7 @@ impl MatchEngine {
         if Some(index) == chaser {
             if let Some(owner) = self.ball.owner {
                 let carrier = self.teams[owner.team].players[owner.player].pos;
-                let own_goal = geometry::goal_center(self.defending_goal_side(team));
+                let own_goal = self.pitch.goal_center(self.defending_goal_side(team));
                 let contain = carrier
                     + (own_goal - carrier).normalized_or(-Vec2::new(
                         self.teams[team].attacking_dir,
@@ -6164,7 +6258,7 @@ impl MatchEngine {
                 target = slot.lerp(contain, 0.3);
             }
         }
-        Some(geometry::clamp_to_pitch(target))
+        Some(self.pitch.clamp_to_pitch(target))
     }
 
     /// Mantiene al árbitro a distancia reglamentaria del balón aunque la
@@ -6175,11 +6269,11 @@ impl MatchEngine {
             return;
         }
         let away = (self.referee - ball).normalized_or(Vec2::Y);
-        let mut spot = geometry::clamp_to_pitch(ball + away * 2.6);
+        let mut spot = self.pitch.clamp_to_pitch(ball + away * 2.6);
         if spot.distance(ball) < 2.4 {
             // Pegado a la banda: se corre hacia adentro de la cancha.
-            let inward = (geometry::CENTER - ball).normalized_or(Vec2::X);
-            spot = geometry::clamp_to_pitch(ball + inward * 2.6);
+            let inward = (self.pitch.center() - ball).normalized_or(Vec2::X);
+            spot = self.pitch.clamp_to_pitch(ball + inward * 2.6);
         }
         if spot.distance(ball) >= 2.4 {
             self.referee = spot;
@@ -6231,7 +6325,7 @@ impl MatchEngine {
         if !(-28.0..=12.0).contains(&relative) {
             return;
         }
-        if (self.ball.pos.x - geometry::CENTER.x) * dir <= 0.0 {
+        if (self.ball.pos.x - self.pitch.center().x) * dir <= 0.0 {
             return;
         }
         // Cuánto tarda en llegar a la línea: la ventana dura hasta pasar la
@@ -6404,6 +6498,7 @@ impl MatchEngine {
             base,
             ball: self.ball.pos,
             carrier,
+            pitch: self.pitch,
             dir: self.teams[team].attacking_dir,
             offside_line,
             marker: self.nearest_opponent(team, player.pos).map(|rival| rival.pos),
@@ -6462,7 +6557,7 @@ impl MatchEngine {
                 .ball
                 .owner
                 .map(|owner| self.teams[owner.team].players[owner.player].pos),
-            own_goal: geometry::goal_center(self.defending_goal_side(team)),
+            own_goal: self.pitch.goal_center(self.defending_goal_side(team)),
             dir: self.teams[team].attacking_dir,
             // La línea que sostiene el equipo es su propio segundo último
             // defensor: la misma que el rival intenta romper.
@@ -6585,7 +6680,7 @@ impl MatchEngine {
         if p.break_timer > 0.0 && self.ball.owner.is_none() {
             let toward = (ball - p.pos).dot(Vec2::new(dir, 0.0)) > 0.0;
             if toward && p.pos.distance(ball) < 24.0 {
-                return geometry::clamp_to_pitch(self.intercept_point(p.pos, p.effective_speed()));
+                return self.pitch.clamp_to_pitch(self.intercept_point(p.pos, p.effective_speed()));
             }
         }
         let mut base = self.tactical_base(team, p, has_possession);
@@ -6611,13 +6706,13 @@ impl MatchEngine {
 
         if Some(index) == chaser {
             if has_possession {
-                return geometry::clamp_to_pitch(ball - Vec2::new(dir * 4.0, 0.0));
+                return self.pitch.clamp_to_pitch(ball - Vec2::new(dir * 4.0, 0.0));
             }
             // Árbol de decisión del que encara al portador rival: presionar,
             // contener o replegar (ver `crate::decisions::press_choice`).
             if let Some(owner) = self.ball.owner {
                 let carrier = self.teams[owner.team].players[owner.player].pos;
-                let own_goal = geometry::goal_center(self.defending_goal_side(team));
+                let own_goal = self.pitch.goal_center(self.defending_goal_side(team));
                 let to_goal = (own_goal - carrier).normalized_or(-Vec2::new(dir, 0.0));
                 let carrier_to_goal = carrier.distance(own_goal);
                 // Compañeros entre el portador y nuestro arco: la cobertura.
@@ -6638,7 +6733,7 @@ impl MatchEngine {
                     p.pos.distance(carrier),
                     carrier_to_goal,
                     cover_behind,
-                    geometry::in_penalty_area(carrier, self.defending_goal_side(team)),
+                    self.pitch.in_penalty_area(carrier, self.defending_goal_side(team)),
                     self.instructions(team).pressing.factor(),
                     p.stamina,
                 );
@@ -6646,10 +6741,10 @@ impl MatchEngine {
                     crate::decisions::PressChoice::Contain => {
                         // Jockey: del lado del arco, a un paso del portador,
                         // sin tirarse a robar.
-                        return geometry::clamp_to_pitch(carrier + to_goal * 1.7);
+                        return self.pitch.clamp_to_pitch(carrier + to_goal * 1.7);
                     }
                     crate::decisions::PressChoice::Recover => {
-                        return geometry::clamp_to_pitch(base);
+                        return self.pitch.clamp_to_pitch(base);
                     }
                     crate::decisions::PressChoice::Press => {}
                 }
@@ -6666,13 +6761,13 @@ impl MatchEngine {
             if let Some(owner) = self.ball.owner {
                 let carrier = self.teams[owner.team].players[owner.player].pos;
                 if p.pos.distance(carrier) < 6.0 {
-                    let own_goal = geometry::goal_center(self.defending_goal_side(team));
+                    let own_goal = self.pitch.goal_center(self.defending_goal_side(team));
                     let block = carrier
                         + (own_goal - carrier).normalized_or(-Vec2::new(dir, 0.0)) * 0.8;
                     target = target.lerp(block, 0.6);
                 }
             }
-            return geometry::clamp_to_pitch(target);
+            return self.pitch.clamp_to_pitch(target);
         }
 
         // Contra-presión: el equipo acaba de perder el balón y los más cercanos
@@ -6689,7 +6784,7 @@ impl MatchEngine {
                     team, index, base, chaser,
                 ));
                 if decision.intent == offball::DefenceIntent::CounterPress {
-                    return geometry::clamp_to_pitch(base.lerp(decision.target, decision.weight));
+                    return self.pitch.clamp_to_pitch(base.lerp(decision.target, decision.weight));
                 }
             }
         }
@@ -6710,11 +6805,11 @@ impl MatchEngine {
                         // No más de 3 m del portador: sigue siendo presión.
                         let cut = carrier
                             + (option_pos - carrier).normalized_or(-Vec2::new(dir, 0.0)) * 3.0;
-                        return geometry::clamp_to_pitch(cut);
+                        return self.pitch.clamp_to_pitch(cut);
                     }
                     let side = if p.pos.y >= carrier.y { 1.0 } else { -1.0 };
                     let spot = carrier + Vec2::new(-dir * 1.0, side * 1.2);
-                    return geometry::clamp_to_pitch(spot);
+                    return self.pitch.clamp_to_pitch(spot);
                 }
             }
         }
@@ -6735,7 +6830,7 @@ impl MatchEngine {
                 let goal = self.attacking_goal(team);
                 if index == cross.kicker {
                     // El que centró acompaña por si hay rebote.
-                    return geometry::clamp_to_pitch(Vec2::new(goal.x - dir * 16.0, landing.y));
+                    return self.pitch.clamp_to_pitch(Vec2::new(goal.x - dir * 16.0, landing.y));
                 }
                 let mut candidates: Vec<(usize, f32)> = self.teams[team]
                     .players
@@ -6766,7 +6861,7 @@ impl MatchEngine {
                         _ => None,
                     };
                     if let Some(target) = target {
-                        return geometry::clamp_to_pitch(target);
+                        return self.pitch.clamp_to_pitch(target);
                     }
                 }
             }
@@ -6780,8 +6875,8 @@ impl MatchEngine {
                 .unwrap_or(ball);
             let carrier_pressure = self.nearest_opponent_distance(team, carrier);
             let ball_shift = Vec2::new(
-                (ball.x - geometry::CENTER.x) * 0.30,
-                (ball.y - geometry::CENTER.y) * 0.25,
+                (ball.x - self.pitch.center().x) * 0.30,
+                (ball.y - self.pitch.center().y) * 0.25,
             );
             let mut target = base + ball_shift;
             // Estilo: la posesión juega más junto al portador; el contragolpe
@@ -6842,12 +6937,12 @@ impl MatchEngine {
             }
             // Balón en zona de centro (banda del tercio ofensivo): la jugada se
             // prepara metiendo gente al área.
-            let crossing_zone = (ball.y - geometry::CENTER.y).abs() > 16.0
-                && (ball.x - geometry::CENTER.x) * dir > 20.0;
+            let crossing_zone = (ball.y - self.pitch.center().y).abs() > 16.0
+                && (ball.x - self.pitch.center().x) * dir > 20.0;
             if p.role == crate::ai::AiRole::Attacker {
                 // Con el balón en el último tercio el delantero acompaña
                 // hasta el área; lejos de ahí se mantiene cerca de su puesto.
-                let deep_attack = (ball.x - geometry::CENTER.x) * dir > 15.0;
+                let deep_attack = (ball.x - self.pitch.center().x) * dir > 15.0;
                 let run = if deep_attack {
                     22.0
                 } else if p.run_timer > 0.0 {
@@ -6864,7 +6959,7 @@ impl MatchEngine {
                     -1.5
                 };
                 let desired_x = if dir > 0.0 {
-                    let line_x = (line + edge).clamp(2.0, geometry::PITCH_LENGTH - 2.0);
+                    let line_x = (line + edge).clamp(2.0, self.pitch.length - 2.0);
                     // Atacando en el último tercio manda la línea rival (se
                     // pisa el área si hace falta); lejos, el puesto propio.
                     if deep_attack {
@@ -6873,7 +6968,7 @@ impl MatchEngine {
                         line_x.min(base.x + run)
                     }
                 } else {
-                    let line_x = (line + edge).clamp(2.0, geometry::PITCH_LENGTH - 2.0);
+                    let line_x = (line + edge).clamp(2.0, self.pitch.length - 2.0);
                     if deep_attack {
                         line_x
                     } else {
@@ -6922,7 +7017,7 @@ impl MatchEngine {
                 // Un mediocampista que pasó sigue de largo.
                 target += Vec2::new(dir * 8.0, 0.0);
             }
-            let advanced = (ball.x - geometry::CENTER.x) * dir > 12.0;
+            let advanced = (ball.x - self.pitch.center().x) * dir > 12.0;
             // Nivel de apoyo al ataque: sólo los primeros jugadores del equipo
             // acompañan la jugada; el resto sostiene su puesto.
             let support_level = self.instructions(team).support_level();
@@ -6937,8 +7032,8 @@ impl MatchEngine {
                     p.position,
                     rb_data::Position::Lb | rb_data::Position::Rb
                 ) {
-                    let same_side = (p.pos.y - geometry::CENTER.y)
-                        * (ball.y - geometry::CENTER.y)
+                    let same_side = (p.pos.y - self.pitch.center().y)
+                        * (ball.y - self.pitch.center().y)
                         > 0.0;
                     if same_side {
                         target += Vec2::new(dir * 9.0, 0.0);
@@ -7028,7 +7123,7 @@ impl MatchEngine {
                     target.x -= dir * pull;
                 }
             }
-            return geometry::clamp_to_pitch(target);
+            return self.pitch.clamp_to_pitch(target);
         }
 
         if possession.is_some() {
@@ -7039,10 +7134,10 @@ impl MatchEngine {
                     .iter()
                     .find(|q| q.on_pitch && !q.sent_off && q.player_id == marked)
                 {
-                    let own_goal = geometry::goal_center(self.defending_goal_side(team));
+                    let own_goal = self.pitch.goal_center(self.defending_goal_side(team));
                     let target = opponent.pos
                         + (own_goal - opponent.pos).normalized_or(Vec2::new(-dir, 0.0)) * 0.9;
-                    return geometry::clamp_to_pitch(target);
+                    return self.pitch.clamp_to_pitch(target);
                 }
             }
             // 1v1: si el portador rival está a distancia de jugada, el defensor
@@ -7050,13 +7145,13 @@ impl MatchEngine {
             // de lejos. Antes sólo lo hacía el único perseguidor, por eso los
             // rivales "sólo miraban correr" cuando el balón estaba dominado.
             if let Some(engage) = self.engage_target(team, index) {
-                return geometry::clamp_to_pitch(engage);
+                return self.pitch.clamp_to_pitch(engage);
             }
             // Cobertura: el segundo defensor más cercano se ubica entre la
             // pelota y el arco propio, con profundidad según su lectura del
             // espacio (PES: `coverDist` 5,5 m y ajustes por conciencia).
             if p.position.is_defender() && self.is_second_closest_defender(team, index) {
-                let own_goal = geometry::goal_center(self.defending_goal_side(team));
+                let own_goal = self.pitch.goal_center(self.defending_goal_side(team));
                 let to_goal = (own_goal - ball).normalized_or(Vec2::new(-dir, 0.0));
                 let effects = self.off_ball_effects(team, index);
                 let depth = 5.5 + effects.cover_quality * 3.5;
@@ -7065,12 +7160,12 @@ impl MatchEngine {
                 // Control espacial: la cobertura se corre al hueco más
                 // peligroso del rival en vez de quedarse en el punto nominal.
                 let dangerous = self.pitch_control.best_nearby(cover, 1 - team, 5.0);
-                return geometry::clamp_to_pitch(cover.lerp(dangerous, 0.25));
+                return self.pitch.clamp_to_pitch(cover.lerp(dangerous, 0.25));
             }
             // Defender: según el esquema de marcaje.
             if let Some(mark) = self.marking_target(team, index, base) {
                 let plan = self.instructions(team);
-                let own_goal = geometry::goal_center(self.defending_goal_side(team));
+                let own_goal = self.pitch.goal_center(self.defending_goal_side(team));
                 let effects = self.off_ball_effects(team, index);
                 // Distancia de marca: la habilidad de marcaje decide si se pega
                 // al rival o se queda mirando (PES: `defenceMark` y matchup por
@@ -7119,7 +7214,7 @@ impl MatchEngine {
                 if let Some((lane, weight)) = self.block_lane_target(team, index, base) {
                     target = target.lerp(lane, weight);
                 }
-                return geometry::clamp_to_pitch(target);
+                return self.pitch.clamp_to_pitch(target);
             }
         }
 
@@ -7147,7 +7242,7 @@ impl MatchEngine {
             return base;
         }
         let dir = self.teams[team].attacking_dir;
-        let own_goal = geometry::goal_center(self.defending_goal_side(team));
+        let own_goal = self.pitch.goal_center(self.defending_goal_side(team));
         let ball_advance = (self.ball.pos.x - own_goal.x) * dir;
         let base_advance = (base.x - own_goal.x) * dir;
         // En campo propio la línea no puede jugar adelantada de la pelota: si el
@@ -7169,16 +7264,23 @@ impl MatchEngine {
     /// ~10 m la mitad de cancha ni queda pegada al arco.
     fn coordinated_line_advance(&self, team: usize) -> f32 {
         let dir = self.teams[team].attacking_dir;
-        let own_goal = geometry::goal_center(self.defending_goal_side(team));
+        let own_goal = self.pitch.goal_center(self.defending_goal_side(team));
         let ball_advance = (self.ball.pos.x - own_goal.x) * dir;
         let plan = self.instructions(team);
         // La presión alta juega el bloque más adelante y la baja lo repliega:
         // la altura de la línea no es sólo la instrucción de línea.
-        let line_offset = (34.0
+        // Las distancias están pensadas en una cancha reglamentaria: en el
+        // reducido se escalan con el campo (en 11v11 la escala es 1.0).
+        let scale = self.pitch.scale();
+        let line_offset = ((34.0
             - plan.defensive_line as f32 * 0.16
             - (plan.pressing.factor() - 1.0) * 8.0)
-            .clamp(12.0, 40.0);
-        (ball_advance - line_offset).clamp(6.0, (ball_advance - 3.0).max(6.0).min(62.0))
+            .clamp(12.0, 40.0))
+            * scale;
+        (ball_advance - line_offset).clamp(
+            6.0 * scale,
+            (ball_advance - 3.0 * scale).max(6.0 * scale).min(62.0 * scale),
+        )
     }
 
     /// Coordina la altura del bloque sin balón con la jugada.
@@ -7209,7 +7311,7 @@ impl MatchEngine {
             return base;
         }
         let dir = self.teams[team].attacking_dir;
-        let own_goal = geometry::goal_center(self.defending_goal_side(team));
+        let own_goal = self.pitch.goal_center(self.defending_goal_side(team));
         let base_advance = (base.x - own_goal.x) * dir;
         let back_advance = self.coordinated_line_advance(team);
         // Distancia de cada línea a la última: el bloque se arma escalonado y
@@ -7254,7 +7356,7 @@ impl MatchEngine {
             t = player_pos.distance(future) / speed;
         }
         let decay = (1.0 - friction * t * 0.5).clamp(0.15, 1.0);
-        geometry::clamp_to_pitch(ball + velocity * (t * decay))
+        self.pitch.clamp_to_pitch(ball + velocity * (t * decay))
     }
 
     /// Punto estimado de caída del balón: resuelve el tiempo de vuelo vertical
@@ -7268,7 +7370,7 @@ impl MatchEngine {
             / gravity)
             .max(0.0);
         let decay = (1.0 - physics.ball_air_drag * flight * 0.5).clamp(0.25, 1.0);
-        geometry::clamp_to_pitch(self.ball.pos + self.ball.velocity * (flight * decay))
+        self.pitch.clamp_to_pitch(self.ball.pos + self.ball.velocity * (flight * decay))
     }
 
     /// Registra un centro en vuelo: la jugada sigue viva y los compañeros
@@ -7282,7 +7384,7 @@ impl MatchEngine {
                 p.on_pitch
                     && !p.sent_off
                     && !p.is_goalkeeper()
-                    && geometry::in_penalty_area(p.pos, side)
+                    && self.pitch.in_penalty_area(p.pos, side)
             })
             .count() as u32;
         self.cross_flight = Some(CrossFlight {
@@ -7300,7 +7402,7 @@ impl MatchEngine {
     /// elige la siguiente amenaza.
     fn marking_target(&self, team: usize, index: usize, point: Vec2) -> Option<&MatchPlayer> {
         let other = 1 - team;
-        let own_goal = geometry::goal_center(self.defending_goal_side(team));
+        let own_goal = self.pitch.goal_center(self.defending_goal_side(team));
         let ball = self.ball.pos;
         let marker_pos = self.teams[team].players[index].pos;
         let marker_effects = self.off_ball_effects(team, index);
@@ -7371,7 +7473,7 @@ impl MatchEngine {
             return None;
         }
         let effects = self.off_ball_effects(team, index);
-        let own_goal = geometry::goal_center(self.defending_goal_side(team));
+        let own_goal = self.pitch.goal_center(self.defending_goal_side(team));
         let to_goal = (own_goal - carrier)
             .normalized_or(-Vec2::new(self.teams[team].attacking_dir, 0.0));
         // El primero va al balón; el segundo cierra a distancia de quite sin
@@ -7409,11 +7511,11 @@ impl MatchEngine {
             return None;
         }
         // Ligeramente del lado del arco propio: cortar por delante, no por detrás.
-        let own_goal = geometry::goal_center(self.defending_goal_side(team));
+        let own_goal = self.pitch.goal_center(self.defending_goal_side(team));
         let goal_side = (own_goal - spot).normalized_or(Vec2::X) * 0.8;
         let effects = self.off_ball_effects(team, index);
         let weight = (0.12 + effects.mark_reaction * 0.22).clamp(0.12, 0.34);
-        Some((geometry::clamp_to_pitch(spot + goal_side), weight))
+        Some((self.pitch.clamp_to_pitch(spot + goal_side), weight))
     }
 
     fn nearest_opponent(&self, team: usize, point: Vec2) -> Option<&MatchPlayer> {
@@ -7500,7 +7602,7 @@ impl MatchEngine {
     /// Espacio libre detrás de la última línea rival en el carril del jugador.
     fn space_behind_line(&self, team: usize, pos: Vec2, offside_line: f32) -> f32 {
         let dir = self.teams[team].attacking_dir;
-        let goal = geometry::goal_center(geometry::attacking_goal(dir));
+        let goal = self.pitch.goal_center(geometry::attacking_goal(dir));
         let depth_point = Vec2::new(goal.x - dir * 6.0, pos.y);
         let depth = ((depth_point.x - offside_line) * dir).max(0.0);
         if depth <= 0.0 {
@@ -7565,7 +7667,7 @@ impl MatchEngine {
             fixer_is_nine_or_ten: fixer.role == crate::ai::AiRole::Attacker,
             receiver_same_sector: (player.pos.y - fixer.pos.y).abs() < 18.0,
             receiver_is_wide_or_second_striker: player.role == crate::ai::AiRole::Attacker
-                && (player.pos.y - geometry::CENTER.y).abs() > 6.0,
+                && (player.pos.y - self.pitch.center().y).abs() > 6.0,
             space_in_gap: (player.pos - fixer.pos).length(),
         };
         spatial::fix_and_break_bonus(&input)
@@ -7600,8 +7702,8 @@ impl MatchEngine {
         } else {
             0.66 + plan.width as f32 / 100.0 * 0.52
         };
-        base.y = geometry::PITCH_WIDTH / 2.0
-            + (base.y - geometry::PITCH_WIDTH / 2.0) * width;
+        base.y = self.pitch.width / 2.0
+            + (base.y - self.pitch.width / 2.0) * width;
         let attack_shift = (tactics.attacking as f32 - 50.0) / 50.0 * 6.0;
         // Altura de la línea: ±8 m respecto de la formación original.
         let line_shift = (plan.defensive_line as f32 - 50.0) / 50.0 * 8.0;
@@ -7687,11 +7789,11 @@ impl MatchEngine {
         } else if situation.is_restart() {
             1.0
         } else {
-            ((self.ball.pos.distance(geometry::CENTER) - 8.0) / 12.0).clamp(0.0, 1.0)
+            ((self.ball.pos.distance(self.pitch.center()) - 8.0) / 12.0).clamp(0.0, 1.0)
         };
         if zone > 0.0 && !shape.is_neutral() {
             base.x += dir * shape.depth * zone;
-            let center_y = geometry::PITCH_WIDTH / 2.0;
+            let center_y = self.pitch.width / 2.0;
             base.y = center_y + (base.y - center_y) * (1.0 + (shape.width - 1.0) * zone);
             if (shape.line_stretch - 1.0).abs() > f32::EPSILON {
                 // Estirar o juntar las líneas alrededor del centro del bloque.
@@ -7738,7 +7840,7 @@ impl MatchEngine {
                 base.y += (self.ball.pos.y - base.y) * fluidity * 0.15;
             }
         }
-        geometry::clamp_to_pitch(base)
+        self.pitch.clamp_to_pitch(base)
     }
 
     /// Situación de juego del equipo en este instante: reanudación en curso o,
@@ -7759,9 +7861,9 @@ impl MatchEngine {
             team,
             has_possession,
             counter_active: self.transition[team] > 0.0 || self.counter_timer[team] > 0.0,
-            ball_advance: (self.ball.pos.x - geometry::CENTER.x) * dir,
-            ball_side: ((self.ball.pos.y - geometry::CENTER.y)
-                / (geometry::PITCH_WIDTH / 2.0))
+            ball_advance: (self.ball.pos.x - self.pitch.center().x) * dir,
+            ball_side: ((self.ball.pos.y - self.pitch.center().y)
+                / (self.pitch.width / 2.0))
                 .clamp(-1.0, 1.0),
         })
     }
@@ -7848,7 +7950,7 @@ impl MatchEngine {
     fn ball_to_own_goal(&self, team: usize) -> f32 {
         self.ball
             .pos
-            .distance(geometry::goal_center(self.defending_goal_side(team)))
+            .distance(self.pitch.goal_center(self.defending_goal_side(team)))
     }
 
     /// Necesidad de gol del equipo (-1 va cómodo .. 1 urgido), según resultado
@@ -7940,7 +8042,7 @@ impl MatchEngine {
             .flatten()
             .any(|h| h.team == owner.team && h.controlled == Some(owner.player));
         // Fuera de su área el arquero no puede usar las manos: es mano.
-        if !geometry::in_penalty_area(keeper_pos, self.defending_goal_side(owner.team)) {
+        if !self.pitch.in_penalty_area(keeper_pos, self.defending_goal_side(owner.team)) {
             self.commit_handball(owner.team, owner.player, true);
             return;
         }
@@ -7990,11 +8092,11 @@ impl MatchEngine {
         self.stats.corners[1 - team] += 1;
         let side = self.defending_goal_side(team);
         let corner = Vec2::new(
-            side.x(),
-            if self.ball.pos.y < geometry::PITCH_WIDTH / 2.0 {
+            self.pitch.goal_x(side),
+            if self.ball.pos.y < self.pitch.width / 2.0 {
                 0.0
             } else {
-                geometry::PITCH_WIDTH
+                self.pitch.width
             },
         );
         self.begin_restart(RestartKind::Corner, 1 - team, corner);
@@ -8061,7 +8163,7 @@ impl MatchEngine {
             match part {
                 KeeperBodyControl::Hands => {
                     let side = self.defending_goal_side(team);
-                    if geometry::in_penalty_area(gk_pos, side) {
+                    if self.pitch.in_penalty_area(gk_pos, side) {
                         self.commit_keeper_backpass(team, gk);
                     } else {
                         self.commit_handball(team, gk, true);
@@ -8136,7 +8238,7 @@ impl MatchEngine {
             };
             let gk_pos = self.teams[team].players[gk].pos;
             let side = self.defending_goal_side(team);
-            let goal = geometry::goal_center(side);
+            let goal = self.pitch.goal_center(side);
             // Sólo un balón que amenaza el arco: el que se va a otra parte no se
             // toca (el arquero no se lo juega a lo loco).
             if (goal - self.ball.pos).dot(self.ball.velocity) <= 0.0 {
@@ -8154,7 +8256,7 @@ impl MatchEngine {
             self.stats.keeper_body_blocks[team] += 1;
             // Bloqueo: el balón rebota lejos del arco y del cuerpo del arquero.
             let away = (self.ball.pos - goal)
-                .normalized_or((geometry::CENTER - goal).normalized_or(Vec2::X));
+                .normalized_or((self.pitch.center() - goal).normalized_or(Vec2::X));
             let lateral = if self.ball.pos.y < goal.y { -1.0 } else { 1.0 };
             let speed = self.ball.speed();
             self.ball.velocity = (away * 0.7 + Vec2::new(0.0, lateral * 0.6))
@@ -8187,7 +8289,7 @@ impl MatchEngine {
         let owner = PlayerRef { team, player: keeper };
         let pos = self.teams[team].players[keeper].pos;
         let dir = self.teams[team].attacking_dir;
-        let own_goal = geometry::goal_center(self.defending_goal_side(team));
+        let own_goal = self.pitch.goal_center(self.defending_goal_side(team));
         // No se juega corto hacia atrás: un pase al propio arco termina en gol
         // en contra. El receptor tiene que estar más adelante que el arquero.
         let receiver = self
@@ -8200,7 +8302,7 @@ impl MatchEngine {
             let (mate_pos, lane) = {
                 let mate = &self.teams[team].players[receiver];
                 (
-                    geometry::clamp_to_pitch(mate.pos + mate.vel * 0.3),
+                    self.pitch.clamp_to_pitch(mate.pos + mate.vel * 0.3),
                     self.pass_lane_clear(team, pos, mate.pos),
                 )
             };
@@ -8214,8 +8316,8 @@ impl MatchEngine {
             }
         } else {
             let target = Vec2::new(
-                geometry::CENTER.x + dir * 25.0,
-                self.rng.range_f32(10.0, geometry::PITCH_WIDTH - 10.0),
+                self.pitch.center().x + dir * 25.0,
+                self.rng.range_f32(10.0, self.pitch.width - 10.0),
             );
             self.arc_kick(owner, target, 6.0, false, None);
         }
@@ -8236,7 +8338,7 @@ impl MatchEngine {
             return;
         }
         let goal = self.attacking_goal(team);
-        let own_goal = geometry::goal_center(self.defending_goal_side(team));
+        let own_goal = self.pitch.goal_center(self.defending_goal_side(team));
         let distance = pos.distance(goal);
         let own_third = pos.distance(own_goal) < 35.0;
         let pressure = self.nearest_opponent_distance(team, pos);
@@ -8258,13 +8360,13 @@ impl MatchEngine {
                 if let Some(receiver) = self.best_pass_option(team, index, true) {
                     let mate_pos = {
                         let mate = &self.teams[team].players[receiver];
-                        geometry::clamp_to_pitch(mate.pos + mate.vel * 0.3)
+                        self.pitch.clamp_to_pitch(mate.pos + mate.vel * 0.3)
                     };
                     self.pass_to(owner, mate_pos, Some(receiver), true);
                 } else {
                     let target = Vec2::new(
-                        geometry::CENTER.x + dir * 30.0,
-                        self.rng.range_f32(8.0, geometry::PITCH_WIDTH - 8.0),
+                        self.pitch.center().x + dir * 30.0,
+                        self.rng.range_f32(8.0, self.pitch.width - 8.0),
                     );
                     self.arc_kick(owner, target, 6.5, false, None);
                 }
@@ -8279,14 +8381,14 @@ impl MatchEngine {
             if let Some(receiver) = self.best_pass_option(team, index, true) {
                 if self.rng.chance(2.2 * dt) {
                     let mate = &self.teams[team].players[receiver];
-                    let mate_pos = geometry::clamp_to_pitch(mate.pos + mate.vel * 0.3);
+                    let mate_pos = self.pitch.clamp_to_pitch(mate.pos + mate.vel * 0.3);
                     self.pass_to(owner, mate_pos, Some(receiver), true);
                     return;
                 }
             } else if self.rng.chance(0.8 * dt) {
                 let target = Vec2::new(
-                    geometry::CENTER.x + dir * 30.0,
-                    self.rng.range_f32(8.0, geometry::PITCH_WIDTH - 8.0),
+                    self.pitch.center().x + dir * 30.0,
+                    self.rng.range_f32(8.0, self.pitch.width - 8.0),
                 );
                 self.arc_kick(owner, target, 6.5, false, None);
                 self.teams[team].players[index].action_cooldown = 0.5;
@@ -8296,7 +8398,7 @@ impl MatchEngine {
 
         // Remate: dentro del área se remata casi de inmediato; cerca del arco
         // con espacios también se intenta. Lejos, se prioriza jugar.
-        let in_box = geometry::in_penalty_area(
+        let in_box = self.pitch.in_penalty_area(
             pos,
             geometry::attacking_goal(self.teams[team].attacking_dir),
         );
@@ -8324,8 +8426,8 @@ impl MatchEngine {
 
         // Centro desde la banda en el tercio ofensivo. Con gente atacando el
         // área se centra; sin nadie en el área es más un pelotazo que un centro.
-        let in_final_third = (pos.x - geometry::CENTER.x) * dir > 20.0;
-        let wide = (pos.y - geometry::CENTER.y).abs() > 16.0;
+        let in_final_third = (pos.x - self.pitch.center().x) * dir > 20.0;
+        let wide = (pos.y - self.pitch.center().y).abs() > 16.0;
         if in_final_third && wide && distance < 38.0 {
             let side = geometry::attacking_goal(dir);
             let box_attackers = self.teams[team]
@@ -8335,8 +8437,8 @@ impl MatchEngine {
                     mate.on_pitch
                         && !mate.sent_off
                         && !mate.is_goalkeeper()
-                        && (geometry::in_penalty_area(mate.pos, side)
-                            || geometry::in_penalty_area(mate.target, side))
+                        && (self.pitch.in_penalty_area(mate.pos, side)
+                            || self.pitch.in_penalty_area(mate.target, side))
                 })
                 .count();
             // Sin nadie atacando el área el centro es un pelotazo: mejor
@@ -8354,7 +8456,7 @@ impl MatchEngine {
 
         // Centro raso atrás desde la línea de fondo.
         let byline = if dir > 0.0 {
-            pos.x > geometry::PITCH_LENGTH - 12.0
+            pos.x > self.pitch.length - 12.0
         } else {
             pos.x < 12.0
         };
@@ -8395,7 +8497,7 @@ impl MatchEngine {
                 let mate = &self.teams[team].players[receiver];
                 // Pase con ventaja: se apunta a donde va el compañero, no a
                 // donde está.
-                let mate_pos = geometry::clamp_to_pitch(mate.pos + mate.vel * 0.35);
+                let mate_pos = self.pitch.clamp_to_pitch(mate.pos + mate.vel * 0.35);
                 self.pass_to(owner, mate_pos, Some(receiver), true);
                 return;
             }
@@ -8438,7 +8540,7 @@ impl MatchEngine {
                 .normalized_or(Vec2::Y);
             desired = (desired + avoid * 0.8).normalized_or(desired);
         }
-        let target = geometry::clamp_to_pitch(pos + desired * 5.0);
+        let target = self.pitch.clamp_to_pitch(pos + desired * 5.0);
         self.teams[team].players[index].target = target;
         // Sin cooldown: el portador re-evalúa cada paso. Si no, las
         // probabilidades por segundo (que se escalan con dt) quedan diluidas y
@@ -8736,7 +8838,7 @@ impl MatchEngine {
                 let shadow = self.lane_shadow(owner.team, from, mate.pos);
                 if spatial::lead_pass_priority(shadow, true) {
                     let lead = spatial::lead_pass_target(from, mate.pos, mate.vel, speed);
-                    target = geometry::clamp_to_pitch(lead.point);
+                    target = self.pitch.clamp_to_pitch(lead.point);
                     self.stats.lead_passes[owner.team] += 1;
                 }
             }
@@ -8989,7 +9091,7 @@ impl MatchEngine {
             .goalkeeper_index()
             .map(|i| self.teams[1 - team].players[i].pos.y)
             .unwrap_or(goal.y);
-        ((goal.y - keeper_y) / (geometry::GOAL_WIDTH / 2.0)).clamp(-1.0, 1.0)
+        ((goal.y - keeper_y) / (self.pitch.goal_width / 2.0)).clamp(-1.0, 1.0)
     }
 
     /// Remate con potencia (0..1) y dirección lateral (-1..1).
@@ -9071,7 +9173,7 @@ impl MatchEngine {
             self.stats.skill_usage[team].record(PlayerSkill::FinesseShot);
         }
         let aim_y = (goal.y
-            + aim_offset.clamp(-1.0, 1.0) * (geometry::GOAL_WIDTH / 2.0 - 0.25) * aim_scale
+            + aim_offset.clamp(-1.0, 1.0) * (self.pitch.goal_width / 2.0 - 0.25) * aim_scale
             + self.rng.range_f32(-spread, spread))
             .clamp(goal.y - 14.0, goal.y + 14.0);
         let aim = Vec2::new(goal.x, aim_y);
@@ -9081,7 +9183,7 @@ impl MatchEngine {
         }
         let spin =
             -aim_offset * (4.0 + power * 6.0) + self.rng.range_f32(-1.0, 1.0) + trivela;
-        let on_target = (aim_y - goal.y).abs() <= geometry::GOAL_WIDTH / 2.0;
+        let on_target = (aim_y - goal.y).abs() <= self.pitch.goal_width / 2.0;
         self.stats.shots[team] += 1;
         // Métrica: el remate tiene vuelo real si su pico supera medio metro.
         let gravity = self.effective_physics().gravity.max(0.1);
@@ -9131,7 +9233,7 @@ impl MatchEngine {
     /// Calidad del ángulo de remate al arco (0..1).
     fn shot_angle_quality(&self, team: usize, pos: Vec2) -> f32 {
         let goal = self.attacking_goal(team);
-        let (min_y, max_y) = geometry::goal_mouth_y();
+        let (min_y, max_y) = self.pitch.goal_mouth_y();
         let left = (Vec2::new(goal.x, min_y) - pos).normalized_or(Vec2::X);
         let right = (Vec2::new(goal.x, max_y) - pos).normalized_or(Vec2::X);
         let angle = left.dot(right).clamp(-1.0, 1.0).acos();
@@ -9146,9 +9248,9 @@ impl MatchEngine {
         let target = Vec2::new(
             match side {
                 GoalSide::Left => 15.0,
-                GoalSide::Right => geometry::PITCH_LENGTH - 15.0,
+                GoalSide::Right => self.pitch.length - 15.0,
             },
-            geometry::PITCH_WIDTH / 2.0,
+            self.pitch.width / 2.0,
         );
         let mut best: Option<(usize, f32)> = None;
         for (i, mate) in self.teams[team].players.iter().enumerate() {
@@ -9197,7 +9299,7 @@ impl MatchEngine {
         // El toque es del jugador, pero no puede retomar la pelota al instante:
         // tiene que perseguirla (si no, la gambeta no existe).
         player.kick_timer = 0.3;
-        player.target = geometry::clamp_to_pitch(pos + dir * 7.0);
+        player.target = self.pitch.clamp_to_pitch(pos + dir * 7.0);
     }
 
     /// Centro al área buscando un compañero.
@@ -9210,10 +9312,10 @@ impl MatchEngine {
         // Mejor receptor dentro del área: cerca del punto penal y con buen remate.
         let box_center = Vec2::new(
             match side {
-                GoalSide::Left => geometry::PENALTY_SPOT_DISTANCE,
-                GoalSide::Right => geometry::PITCH_LENGTH - geometry::PENALTY_SPOT_DISTANCE,
+                GoalSide::Left => self.pitch.penalty_spot_distance,
+                GoalSide::Right => self.pitch.length - self.pitch.penalty_spot_distance,
             },
-            geometry::PITCH_WIDTH / 2.0,
+            self.pitch.width / 2.0,
         );
         let mut best: Option<(usize, f32)> = None;
         let mut box_attackers = 0u32;
@@ -9223,8 +9325,8 @@ impl MatchEngine {
             }
             // Vale el que ya está en el área y el que está entrando: el centro
             // busca a los que atacan el balón, no sólo a los que esperan.
-            let in_box = geometry::in_penalty_area(mate.pos, side);
-            let heading_to_box = geometry::in_penalty_area(mate.target, side);
+            let in_box = self.pitch.in_penalty_area(mate.pos, side);
+            let heading_to_box = self.pitch.in_penalty_area(mate.target, side);
             if !in_box && !heading_to_box {
                 continue;
             }
@@ -9294,7 +9396,7 @@ impl MatchEngine {
                 // balón con las manos, no de cabeza.
                 if p.is_goalkeeper()
                     && self.keeper_hands_allowed(t)
-                    && geometry::in_penalty_area(p.pos, self.defending_goal_side(t))
+                    && self.pitch.in_penalty_area(p.pos, self.defending_goal_side(t))
                 {
                     continue;
                 }
@@ -9418,9 +9520,9 @@ impl MatchEngine {
 
         let dir = self.teams[team].attacking_dir;
         let goal = self.attacking_goal(team);
-        let own_goal = geometry::goal_center(self.defending_goal_side(team));
-        let attacking_half = (ball_pos.x - geometry::CENTER.x) * dir > 0.0;
-        let own_box = geometry::in_penalty_area(ball_pos, self.defending_goal_side(team));
+        let own_goal = self.pitch.goal_center(self.defending_goal_side(team));
+        let attacking_half = (ball_pos.x - self.pitch.center().x) * dir > 0.0;
+        let own_box = self.pitch.in_penalty_area(ball_pos, self.defending_goal_side(team));
         let rival_distance = self.nearest_opponent_distance(team, ball_pos);
         let action = crate::tactics::aerial_action(
             attacking_half,
@@ -9460,8 +9562,8 @@ impl MatchEngine {
                     Vec2::new(
                         goal.x,
                         goal.y + self.rng.range_f32(
-                            -geometry::GOAL_WIDTH / 2.0,
-                            geometry::GOAL_WIDTH / 2.0,
+                            -self.pitch.goal_width / 2.0,
+                            self.pitch.goal_width / 2.0,
                         ),
                     ),
                     16.0 + physical / 6.0,
@@ -9471,7 +9573,7 @@ impl MatchEngine {
             } else {
                 let away = (ball_pos - own_goal).normalized_or(Vec2::X);
                 (
-                    geometry::clamp_to_pitch(
+                    self.pitch.clamp_to_pitch(
                         ball_pos
                             + away * 30.0
                             + Vec2::new(0.0, self.rng.range_f32(-15.0, 15.0)),
@@ -9522,7 +9624,7 @@ impl MatchEngine {
                 continue;
             }
             let opposite_side =
-                (mate.pos.y - geometry::CENTER.y) * (pos.y - geometry::CENTER.y) < 0.0;
+                (mate.pos.y - self.pitch.center().y) * (pos.y - self.pitch.center().y) < 0.0;
             if !opposite_side {
                 continue;
             }
@@ -9658,7 +9760,7 @@ impl MatchEngine {
             let mate_break = self.teams[team].players[receiver].break_timer > 0.0;
             let mate_pos = self.teams[team].players[receiver].pos;
             let mate_vel = self.teams[team].players[receiver].vel;
-            let mut target = geometry::clamp_to_pitch(
+            let mut target = self.pitch.clamp_to_pitch(
                 mate_pos
                     + mate_vel * 0.5
                     + Vec2::new(dir * if mate_break { 4.0 } else { 6.0 }, 0.0),
@@ -9669,7 +9771,7 @@ impl MatchEngine {
                     if mark.pos.distance(mate_pos) < 6.0 {
                         let side = if mate_pos.y >= mark.pos.y { 1.0 } else { -1.0 };
                         target.y =
-                            (target.y + side * 5.0).clamp(2.0, geometry::PITCH_WIDTH - 2.0);
+                            (target.y + side * 5.0).clamp(2.0, self.pitch.width - 2.0);
                     }
                 }
             }
@@ -9677,7 +9779,7 @@ impl MatchEngine {
             if mate_break {
                 // Pase al pie del que arranca: la corrida ya lo dejó en el
                 // espacio y el balón debe llegarle a él, no a la zona.
-                let feet = geometry::clamp_to_pitch(mate_pos + mate_vel * 0.4);
+                let feet = self.pitch.clamp_to_pitch(mate_pos + mate_vel * 0.4);
                 let distance = pos.distance(feet);
                 let power = (12.0 + distance * 0.6).clamp(12.0, 28.0);
                 self.kick_ball_with_intent(
@@ -9710,7 +9812,7 @@ impl MatchEngine {
             let aim = aim
                 .unwrap_or(Vec2::new(dir, 0.0))
                 .normalized_or(Vec2::new(dir, 0.0));
-            let target = geometry::clamp_to_pitch(pos + aim * 22.0);
+            let target = self.pitch.clamp_to_pitch(pos + aim * 22.0);
             let power = (8.0 + pos.distance(target) * 0.6).clamp(10.0, 26.0);
             self.kick_ball_with_intent(
                 owner,
@@ -9789,7 +9891,7 @@ impl MatchEngine {
         // quite: es falta del rival (Ley 12). Se cobra falta, tarjeta según
         // gravedad y el arquero conserva la pelota; un gol posterior del
         // infractor queda anulado por la infracción registrada.
-        let keeper_in_box = geometry::in_penalty_area(
+        let keeper_in_box = self.pitch.in_penalty_area(
             self.teams[owner.team].players[owner.player].pos,
             self.defending_goal_side(owner.team),
         );
@@ -9809,7 +9911,7 @@ impl MatchEngine {
 
         // En el área propia se jockeya: entrar a robar regala penales.
         let owner_in_box =
-            geometry::in_penalty_area(owner_pos, self.defending_goal_side(team));
+            self.pitch.in_penalty_area(owner_pos, self.defending_goal_side(team));
         if owner_in_box && !self.rng.chance(if committed { 0.5 } else { 0.06 }) {
             // Se jockeyeó: el duelo se pierde (el portador conserva el balón).
             self.stats.duels_lost[team] += 1;
@@ -9822,7 +9924,7 @@ impl MatchEngine {
             + self.teams[owner.team].players[owner.player].attributes.ball_control as f32 * 0.5;
         // Temporización: entrar de frente (del lado del arco) es mucho mejor que
         // perseguir por detrás.
-        let own_goal = geometry::goal_center(self.defending_goal_side(team));
+        let own_goal = self.pitch.goal_center(self.defending_goal_side(team));
         let goal_side = (own_goal - owner_pos).normalized_or(Vec2::new(-1.0, 0.0));
         let well_timed = (tackler_pos - owner_pos).dot(goal_side) > -0.5;
         // Cobertura corporal: el balance y el radio físico del portador deciden
@@ -10087,7 +10189,7 @@ impl MatchEngine {
         }
 
         // Tarjetas: se juzga la falta (juego brusco, DOGSO, disidencia).
-        let in_box = geometry::in_penalty_area(self.ball.pos, self.defending_goal_side(team));
+        let in_box = self.pitch.in_penalty_area(self.ball.pos, self.defending_goal_side(team));
         let victim_pos = self
             .ball
             .owner
@@ -10095,7 +10197,7 @@ impl MatchEngine {
         let tackler_pos = self.teams[team].players[player].pos;
         let from_behind = victim_pos
             .map(|vp| {
-                let goal = geometry::goal_center(self.defending_goal_side(team));
+                let goal = self.pitch.goal_center(self.defending_goal_side(team));
                 (tackler_pos - vp).dot((goal - vp).normalized_or(Vec2::X)) < -0.2
             })
             .unwrap_or(false);
@@ -10268,7 +10370,7 @@ impl MatchEngine {
         self.apply_emotion_event(keeper_team, EmotionEvent::FoulReceived);
         let keeper_pos = self.teams[keeper_team].players[keeper].pos;
         let challenger_pos = self.teams[team].players[challenger].pos;
-        let own_goal = geometry::goal_center(self.defending_goal_side(keeper_team));
+        let own_goal = self.pitch.goal_center(self.defending_goal_side(keeper_team));
         let from_behind = (challenger_pos - keeper_pos)
             .dot((own_goal - keeper_pos).normalized_or(Vec2::X))
             < -0.2;
@@ -10393,7 +10495,7 @@ impl MatchEngine {
         if !p.on_pitch || p.sent_off {
             return crate::rules::PromisingAttack::default();
         }
-        let goal = geometry::goal_center(self.defending_goal_side(fouling_team));
+        let goal = self.pitch.goal_center(self.defending_goal_side(fouling_team));
         let aim = (goal - p.pos).normalized_or(Vec2::X);
         let heading = if p.vel.length() > 0.3 { p.vel } else { p.facing };
         let toward_goal = heading.normalized_or(aim).dot(aim) > 0.20;
@@ -10417,7 +10519,7 @@ impl MatchEngine {
         crate::rules::PromisingAttack {
             has_control: true,
             toward_goal,
-            in_attacking_half: (p.pos.x - geometry::CENTER.x)
+            in_attacking_half: (p.pos.x - self.pitch.center().x)
                 * self.teams[victim.team].attacking_dir
                 > 0.0,
             space_ahead,
@@ -10546,7 +10648,7 @@ impl MatchEngine {
         if !p.on_pitch || p.sent_off {
             return false;
         }
-        let goal = geometry::goal_center(self.defending_goal_side(fouling_team));
+        let goal = self.pitch.goal_center(self.defending_goal_side(fouling_team));
         // Con el balón controlado, la dirección es la de la carrera; si está
         // parado, la de la mirada.
         let heading = if p.vel.length() > 0.3 { p.vel } else { p.facing };
@@ -10754,7 +10856,7 @@ impl MatchEngine {
         });
         // Tarjeta por mano: amarilla para la mano deliberada; roja si el balón
         // iba al arco y la mano lo negó (Ley 12).
-        let goal = geometry::goal_center(self.defending_goal_side(team));
+        let goal = self.pitch.goal_center(self.defending_goal_side(team));
         let gravity = self.effective_physics().gravity;
         let denies_goal = !carried
             && crate::rules::handball_denies_goal(
@@ -10766,7 +10868,7 @@ impl MatchEngine {
                 goal,
             );
         let is_keeper = self.teams[team].players[player].is_goalkeeper();
-        let in_own_box = geometry::in_penalty_area(spot, self.defending_goal_side(team));
+        let in_own_box = self.pitch.in_penalty_area(spot, self.defending_goal_side(team));
         // DOGSO por mano: roja siempre, salvo el arquero dentro de su área
         // (Ley 12: el arquero está exento de la roja por mano en su área).
         let already_booked = self.teams[team].players[player].yellow_cards > 0;
@@ -10811,7 +10913,7 @@ impl MatchEngine {
         self.event(MatchEventKind::DroppedBall {
             team: self.team_id(team),
         });
-        self.ball.pos = geometry::clamp_to_pitch(spot);
+        self.ball.pos = self.pitch.clamp_to_pitch(spot);
         self.ball.velocity = Vec2::ZERO;
         self.ball.height = 0.0;
         self.ball.vertical_velocity = 0.0;
@@ -10820,6 +10922,7 @@ impl MatchEngine {
             let p = &mut self.teams[1 - team].players[i];
             if p.on_pitch && !p.sent_off {
                 p.pos = MatchEngine::push_to_distance(
+                    self.pitch,
                     p.pos,
                     self.ball.pos,
                     DROPPED_BALL_DISTANCE,
@@ -10876,7 +10979,7 @@ impl MatchEngine {
 
     fn penalty_situation_for(&self, team: usize, taker: Option<usize>) -> PenaltySituation {
         let side = geometry::attacking_goal(self.teams[team].attacking_dir);
-        let spot = geometry::penalty_spot(side);
+        let spot = self.pitch.penalty_spot(side);
         let keeper = self
             .teams
             .get(1 - team)
@@ -10885,7 +10988,7 @@ impl MatchEngine {
         let keeper_off_line = self.teams[1 - team]
             .players
             .get(keeper)
-            .map(|p| (p.pos.x - side.x()).abs() > 0.35)
+            .map(|p| (p.pos.x - self.pitch.goal_x(side)).abs() > 0.35)
             .unwrap_or(false);
         let mut situation = PenaltySituation {
             keeper_off_line,
@@ -10899,8 +11002,8 @@ impl MatchEngine {
                 if t == team && Some(i) == taker {
                     continue;
                 }
-                let inside = geometry::in_penalty_area(p.pos, side)
-                    || p.pos.distance(spot) < geometry::CENTER_CIRCLE_RADIUS;
+                let inside = self.pitch.in_penalty_area(p.pos, side)
+                    || p.pos.distance(spot) < self.pitch.center_circle_radius;
                 if inside {
                     if t == team {
                         situation.attacker_encroach = true;
@@ -10916,7 +11019,7 @@ impl MatchEngine {
     /// Aplica el resultado de un penal (gol, errado o retoma).
     pub fn resolve_penalty(&mut self, team: usize, scored: bool, outcome: PenaltyOutcome) {
         let side = geometry::attacking_goal(self.teams[team].attacking_dir);
-        let spot = geometry::penalty_spot(side);
+        let spot = self.pitch.penalty_spot(side);
         match outcome {
             PenaltyOutcome::Goal => {
                 self.teams[team].score += 1;
@@ -10930,7 +11033,7 @@ impl MatchEngine {
                 // contra para el arquero/rival.
                 self.apply_emotion_event(team, EmotionEvent::PenaltyScored);
                 self.apply_emotion_event(1 - team, EmotionEvent::GoalAgainst);
-                self.begin_restart(RestartKind::Kickoff, 1 - team, geometry::CENTER);
+                self.begin_restart(RestartKind::Kickoff, 1 - team, self.pitch.center());
             }
             PenaltyOutcome::Miss => {
                 self.event(MatchEventKind::PenaltyMiss {
@@ -10938,8 +11041,8 @@ impl MatchEngine {
                 });
                 self.apply_emotion_event(team, EmotionEvent::PenaltyMissed);
                 let spot = Vec2::new(
-                    side.x() + if side == GoalSide::Left { 5.5 } else { -5.5 },
-                    geometry::PITCH_WIDTH / 2.0,
+                    self.pitch.goal_x(side) + if side == GoalSide::Left { self.pitch.goal_area_depth } else { -self.pitch.goal_area_depth },
+                    self.pitch.width / 2.0,
                 );
                 self.begin_restart(RestartKind::GoalKick, 1 - team, spot);
             }
@@ -10996,7 +11099,7 @@ impl MatchEngine {
                 if p.slide_timer > 0.0 {
                     let slide_speed = 12.0 * (p.slide_timer / 0.6).clamp(0.25, 1.0);
                     p.vel = p.slide_dir * slide_speed;
-                    p.pos = geometry::clamp_to_pitch(p.pos + p.vel * dt);
+                    p.pos = self.pitch.clamp_to_pitch(p.pos + p.vel * dt);
                     p.facing = p.slide_dir;
                     // Una barrida es un esfuerzo máximo: gasta como un sprint.
                     let cost = crate::fitness::drain(
@@ -11018,7 +11121,7 @@ impl MatchEngine {
                         * (0.45 + 0.35 * progress)
                         * weather_speed;
                     p.vel = p.dive_dir.normalized_or(p.facing) * speed;
-                    p.pos = geometry::clamp_to_pitch(p.pos + p.vel * dt);
+                    p.pos = self.pitch.clamp_to_pitch(p.pos + p.vel * dt);
                     p.facing = p.vel.normalized_or(p.facing);
                     let cost = crate::fitness::drain(
                         0.9,
@@ -11063,7 +11166,7 @@ impl MatchEngine {
                 let before = p.vel;
                 p.vel += dv.clamp_length(accel_limit * dt);
                 p.pos += p.vel * dt;
-                p.pos = geometry::clamp_to_pitch(p.pos);
+                p.pos = self.pitch.clamp_to_pitch(p.pos);
                 // Giro suave del cuerpo hacia la dirección de carrera.
                 if p.vel.length() > 0.15 {
                     let target_facing = p.vel.normalized_or(p.facing);
@@ -11106,7 +11209,7 @@ impl MatchEngine {
         }
         for (k, (t, i, _)) in positions.iter().enumerate() {
             self.teams[*t].players[*i].pos =
-                geometry::clamp_to_pitch(self.teams[*t].players[*i].pos + pushes[k]);
+                self.pitch.clamp_to_pitch(self.teams[*t].players[*i].pos + pushes[k]);
         }
 
         // El árbitro también ocupa espacio: los jugadores lo esquivan.
@@ -11119,7 +11222,7 @@ impl MatchEngine {
                 let delta = p.pos - referee;
                 let distance = delta.length();
                 if distance > 0.001 && distance < 1.2 {
-                    p.pos = geometry::clamp_to_pitch(
+                    p.pos = self.pitch.clamp_to_pitch(
                         p.pos + delta.normalized_or(Vec2::Y) * (1.2 - distance),
                     );
                 }
@@ -11164,7 +11267,7 @@ impl MatchEngine {
             // el cuerpo giró hacia su arco, se corrige. Así el balón queda
             // delante del pecho y no entre el arquero y su arco.
             if p.is_goalkeeper() && self.keeper_holding_hands[owner.team] {
-                let to_field = (owner_pos - geometry::goal_center(defending_side))
+                let to_field = (owner_pos - self.pitch.goal_center(defending_side))
                     .normalized_or(Vec2::new(self.teams[owner.team].attacking_dir, 0.0));
                 if facing.dot(to_field) < 0.0 {
                     facing = (facing + to_field * 1.5).normalized_or(to_field);
@@ -11190,7 +11293,7 @@ impl MatchEngine {
             }
             p.shielding = shielding;
             let mut ball_pos = p.pos + offset;
-            let in_box = geometry::in_penalty_area(p.pos, defending_side);
+            let in_box = self.pitch.in_penalty_area(p.pos, defending_side);
             if p.is_goalkeeper() {
                 // Con las manos la pelota va delante del pecho, a la altura de
                 // los guantes: la posesión del arquero se ve tomada con las
@@ -11201,7 +11304,7 @@ impl MatchEngine {
                 }
                 // Un arquero con el balón en las manos no lo lleva fuera de la
                 // cancha: su posesión nunca debe convertirse en gol en contra.
-                ball_pos = geometry::clamp_to_pitch(ball_pos);
+                ball_pos = self.pitch.clamp_to_pitch(ball_pos);
             }
             let velocity = p.vel;
             self.ball.pos = ball_pos;
@@ -11319,7 +11422,7 @@ impl MatchEngine {
                     // Cesión dentro del área: indirecto. Fuera del área es
                     // mano común (tiro libre directo, Ley 12).
                     let side = self.defending_goal_side(t);
-                    if geometry::in_penalty_area(self.teams[t].players[i].pos, side) {
+                    if self.pitch.in_penalty_area(self.teams[t].players[i].pos, side) {
                         self.commit_keeper_backpass(t, i);
                     } else {
                         self.commit_handball(t, i, true);
@@ -11466,11 +11569,11 @@ impl MatchEngine {
                 let relative_x = if dir > 0.0 {
                     self.ball.pos.x
                 } else {
-                    geometry::PITCH_LENGTH - self.ball.pos.x
+                    self.pitch.length - self.ball.pos.x
                 };
-                let third = if relative_x < geometry::PITCH_LENGTH / 3.0 {
+                let third = if relative_x < self.pitch.length / 3.0 {
                     0
-                } else if relative_x < geometry::PITCH_LENGTH * 2.0 / 3.0 {
+                } else if relative_x < self.pitch.length * 2.0 / 3.0 {
                     1
                 } else {
                     2
@@ -11491,7 +11594,7 @@ impl MatchEngine {
         let p = &self.teams[team].players[player];
         let dir = self.teams[team].attacking_dir;
         // Solo en campo rival.
-        if (p.pos.x - geometry::CENTER.x) * dir <= 0.0 {
+        if (p.pos.x - self.pitch.center().x) * dir <= 0.0 {
             return false;
         }
         let line = self.offside_line(team);
@@ -11509,7 +11612,7 @@ impl MatchEngine {
     fn offside_margin(&self, team: usize, player: usize) -> f32 {
         let p = &self.teams[team].players[player];
         let dir = self.teams[team].attacking_dir;
-        if (p.pos.x - geometry::CENTER.x) * dir <= 0.0 {
+        if (p.pos.x - self.pitch.center().x) * dir <= 0.0 {
             return 0.0;
         }
         let front = p.pos.x + dir * p.body_front();
@@ -11528,9 +11631,9 @@ impl MatchEngine {
             second_last.min(self.ball.pos.x)
         };
         if dir > 0.0 {
-            line.max(geometry::CENTER.x)
+            line.max(self.pitch.center().x)
         } else {
-            line.min(geometry::CENTER.x)
+            line.min(self.pitch.center().x)
         }
     }
 
@@ -11659,7 +11762,7 @@ impl MatchEngine {
                 {
                     continue;
                 }
-                player.pos = geometry::clamp_to_pitch(player.pos + Vec2::new(dir * step, 0.0));
+                player.pos = self.pitch.clamp_to_pitch(player.pos + Vec2::new(dir * step, 0.0));
                 player.target = player.pos;
             }
         } else {
@@ -11757,7 +11860,7 @@ impl MatchEngine {
             .map(|p| p.pos.x + dir * p.body_front())
             .collect();
         if xs.is_empty() {
-            return geometry::CENTER.x;
+            return self.pitch.center().x;
         }
         if xs.len() == 1 {
             // Un solo rival en cancha: la línea es su último jugador (nadie
@@ -11829,7 +11932,7 @@ impl MatchEngine {
         // el arquero no puede "devolver" una pelota que entró. Mientras una
         // parte siga sobre la línea, sigue en juego (Leyes 9 y 10).
         if self.ball.pos.x + BALL_RADIUS < 0.0
-            || self.ball.pos.x - BALL_RADIUS > geometry::PITCH_LENGTH
+            || self.ball.pos.x - BALL_RADIUS > self.pitch.length
         {
             return;
         }
@@ -11839,8 +11942,8 @@ impl MatchEngine {
             if let Some(gk) = self.teams[t].goalkeeper_index() {
                 let gk_pos = self.teams[t].players[gk].pos;
                 let rival_pos = self.teams[owner.team].players[owner.player].pos;
-                let in_box = geometry::in_penalty_area(rival_pos, self.defending_goal_side(t));
-                let gk_in_box = geometry::in_penalty_area(gk_pos, self.defending_goal_side(t));
+                let in_box = self.pitch.in_penalty_area(rival_pos, self.defending_goal_side(t));
+                let gk_in_box = self.pitch.in_penalty_area(gk_pos, self.defending_goal_side(t));
                 let distance = gk_pos.distance(rival_pos);
                 if in_box && gk_in_box && distance < 2.6 {
                     let keeper_skills = self.teams[t].players[gk].skills();
@@ -11902,12 +12005,12 @@ impl MatchEngine {
             let side = self.defending_goal_side(t);
             let gk_pos = self.teams[t].players[gk].pos;
             // Con las manos sólo dentro de su área (Ley 12).
-            if !geometry::in_penalty_area(gk_pos, side) {
+            if !self.pitch.in_penalty_area(gk_pos, side) {
                 continue;
             }
-            let goal = geometry::goal_center(side);
+            let goal = self.pitch.goal_center(side);
             let toward_goal = (goal - self.ball.pos).dot(self.ball.velocity) > 0.0;
-            let ball_in_box = geometry::in_penalty_area(self.ball.pos, side);
+            let ball_in_box = self.pitch.in_penalty_area(self.ball.pos, side);
             // Sólo interesa una pelota que amenaza el arco o que ya está en el
             // área (un centro, un rebote).
             if !toward_goal && !ball_in_box {
@@ -12099,8 +12202,8 @@ impl MatchEngine {
             return;
         }
         let side = geometry::attacking_goal(self.teams[pending.team].attacking_dir);
-        let line_x = side.x();
-        let goal_y = geometry::CENTER.y;
+        let line_x = self.pitch.goal_x(side);
+        let goal_y = self.pitch.center().y;
         let toward = match side {
             GoalSide::Left => velocity.x < -0.01,
             GoalSide::Right => velocity.x > 0.01,
@@ -12120,7 +12223,7 @@ impl MatchEngine {
             (self.ball.height + self.ball.vertical_velocity * time - 0.5 * gravity * time * time)
                 .max(0.0);
         let gap = (cross_y - keeper_pos.y).abs();
-        let aim_norm = ((cross_y - goal_y) / (geometry::GOAL_WIDTH / 2.0)).clamp(-1.5, 1.5);
+        let aim_norm = ((cross_y - goal_y) / (self.pitch.goal_width / 2.0)).clamp(-1.5, 1.5);
         // El palo ayuda, pero no tanto como para que la estirada pese más que la
         // potencia y la puntería del remate.
         let dive_bonus = shootout_dive_bonus(self.penalty_keeper_dive, Vec2::new(0.0, aim_norm)) * 0.5;
@@ -12175,7 +12278,7 @@ impl MatchEngine {
         // toda la línea (Leyes 9 y 10): un balón apoyado en la línea sigue en
         // juego.
         let past_left = pos.x + radius < 0.0;
-        let past_right = pos.x - radius > geometry::PITCH_LENGTH;
+        let past_right = pos.x - radius > self.pitch.length;
         if past_left || past_right {
             let side = if past_left {
                 GoalSide::Left
@@ -12189,10 +12292,10 @@ impl MatchEngine {
             // línea (check_goalkeeper_save): ya no hay atajada posible después.
             // Para que valga, TODO el balón pasó entre los postes y por debajo
             // del travesaño (Ley 10).
-            let (mouth_min, mouth_max) = geometry::goal_mouth_y();
+            let (mouth_min, mouth_max) = self.pitch.goal_mouth_y();
             let inside_goal = pos.y - radius > mouth_min
                 && pos.y + radius < mouth_max
-                && self.ball.height + radius <= geometry::GOAL_HEIGHT;
+                && self.ball.height + radius <= self.pitch.goal_height;
             if inside_goal {
                 // Ley 14: un penal en curso no sigue el flujo normal del gol:
                 // puede repetirse por invasión del atacante o arquero adelantado.
@@ -12225,8 +12328,8 @@ impl MatchEngine {
                     team: self.team_id(defending),
                 });
                 let spot = Vec2::new(
-                    side.x() + if side == GoalSide::Left { 5.5 } else { -5.5 },
-                    geometry::PITCH_WIDTH / 2.0,
+                    self.pitch.goal_x(side) + if side == GoalSide::Left { self.pitch.goal_area_depth } else { -self.pitch.goal_area_depth },
+                    self.pitch.width / 2.0,
                 );
                 self.begin_restart(RestartKind::GoalKick, defending, spot);
             } else {
@@ -12235,8 +12338,8 @@ impl MatchEngine {
                     team: self.team_id(attacking),
                 });
                 let corner = Vec2::new(
-                    side.x(),
-                    if pos.y < geometry::PITCH_WIDTH / 2.0 { 0.0 } else { geometry::PITCH_WIDTH },
+                    self.pitch.goal_x(side),
+                    if pos.y < self.pitch.width / 2.0 { 0.0 } else { self.pitch.width },
                 );
                 self.begin_restart(RestartKind::Corner, attacking, corner);
             }
@@ -12244,7 +12347,7 @@ impl MatchEngine {
         }
 
         // Salida por la banda: también con todo el balón cruzando la línea.
-        if pos.y + radius < 0.0 || pos.y - radius > geometry::PITCH_WIDTH {
+        if pos.y + radius < 0.0 || pos.y - radius > self.pitch.width {
             // Un penal en curso que se va por la banda tampoco fue gol.
             if self.pending_penalty.is_some() {
                 self.resolve_penalty_kick(false);
@@ -12255,8 +12358,8 @@ impl MatchEngine {
                 None => self.rng.range_u32(0, 1) as usize,
             };
             let spot = Vec2::new(
-                pos.x.clamp(1.0, geometry::PITCH_LENGTH - 1.0),
-                if pos.y < 0.0 { 0.0 } else { geometry::PITCH_WIDTH },
+                pos.x.clamp(1.0, self.pitch.length - 1.0),
+                if pos.y < 0.0 { 0.0 } else { self.pitch.width },
             );
             if self.modifiers.throw_ins_enabled {
                 self.event(MatchEventKind::ThrowIn {
@@ -12285,10 +12388,10 @@ impl MatchEngine {
             return false;
         }
         let clearance = BALL_RADIUS + GOAL_FRAME_RADIUS;
-        let (mouth_min, mouth_max) = geometry::goal_mouth_y();
+        let (mouth_min, mouth_max) = self.pitch.goal_mouth_y();
         let team = self.ball.last_touch.map(|t| t.team).unwrap_or(0);
         for side in [GoalSide::Left, GoalSide::Right] {
-            let line_x = side.x();
+            let line_x = self.pitch.goal_x(side);
             let outward = match side {
                 GoalSide::Left => 1.0,
                 GoalSide::Right => -1.0,
@@ -12298,7 +12401,7 @@ impl MatchEngine {
                 continue;
             }
             // Postes: caños verticales, del césped al travesaño.
-            if self.ball.height - BALL_RADIUS < geometry::GOAL_HEIGHT {
+            if self.ball.height - BALL_RADIUS < self.pitch.goal_height {
                 for post_y in [mouth_min - GOAL_FRAME_RADIUS, mouth_max + GOAL_FRAME_RADIUS] {
                     let post = Vec2::new(line_x, post_y);
                     let delta = self.ball.pos - post;
@@ -12328,7 +12431,7 @@ impl MatchEngine {
             if self.ball.pos.y > mouth_min - clearance
                 && self.ball.pos.y < mouth_max + clearance
             {
-                let bar_height = geometry::GOAL_HEIGHT + GOAL_FRAME_RADIUS;
+                let bar_height = self.pitch.goal_height + GOAL_FRAME_RADIUS;
                 let dh = self.ball.height - bar_height;
                 if dh < 0.0 && (dx * dx + dh * dh).sqrt() < clearance {
                     // Por debajo del travesaño: cae y vuelve al campo.
@@ -12399,11 +12502,11 @@ impl MatchEngine {
                         team: self.team_id(scoring),
                     });
                     let corner = Vec2::new(
-                        side.x(),
-                        if self.ball.pos.y < geometry::PITCH_WIDTH / 2.0 {
+                        self.pitch.goal_x(side),
+                        if self.ball.pos.y < self.pitch.width / 2.0 {
                             0.0
                         } else {
-                            geometry::PITCH_WIDTH
+                            self.pitch.width
                         },
                     );
                     self.begin_restart(RestartKind::Corner, scoring, corner);
@@ -12419,8 +12522,8 @@ impl MatchEngine {
                 self.throw_in_taker = None;
                 if taker.team == scoring {
                     let spot = Vec2::new(
-                        side.x() + if side == GoalSide::Left { 5.5 } else { -5.5 },
-                        geometry::PITCH_WIDTH / 2.0,
+                        self.pitch.goal_x(side) + if side == GoalSide::Left { self.pitch.goal_area_depth } else { -self.pitch.goal_area_depth },
+                        self.pitch.width / 2.0,
                     );
                     self.event(MatchEventKind::GoalKick {
                         team: self.team_id(defending),
@@ -12432,11 +12535,11 @@ impl MatchEngine {
                         team: self.team_id(1 - defending),
                     });
                     let corner = Vec2::new(
-                        side.x(),
-                        if self.ball.pos.y < geometry::PITCH_WIDTH / 2.0 {
+                        self.pitch.goal_x(side),
+                        if self.ball.pos.y < self.pitch.width / 2.0 {
                             0.0
                         } else {
-                            geometry::PITCH_WIDTH
+                            self.pitch.width
                         },
                     );
                     self.begin_restart(RestartKind::Corner, 1 - defending, corner);
@@ -12454,7 +12557,7 @@ impl MatchEngine {
                     team: self.team_id(scoring),
                     reason: GoalDisallowedReason::Handball,
                 });
-                if geometry::in_penalty_area(hand.spot, self.defending_goal_side(hand.team)) {
+                if self.pitch.in_penalty_area(hand.spot, self.defending_goal_side(hand.team)) {
                     // Mano del que convirtió en su propia área: penal al rival.
                     self.begin_restart(RestartKind::Penalty, 1 - hand.team, hand.spot);
                 } else {
@@ -12478,18 +12581,18 @@ impl MatchEngine {
                     team: self.team_id(1 - defending),
                 });
                 let corner = Vec2::new(
-                    side.x(),
-                    if self.ball.pos.y < geometry::PITCH_WIDTH / 2.0 {
+                    self.pitch.goal_x(side),
+                    if self.ball.pos.y < self.pitch.width / 2.0 {
                         0.0
                     } else {
-                        geometry::PITCH_WIDTH
+                        self.pitch.width
                     },
                 );
                 self.begin_restart(RestartKind::Corner, 1 - defending, corner);
             } else {
                 let spot = Vec2::new(
-                    side.x() + if side == GoalSide::Left { 5.5 } else { -5.5 },
-                    geometry::PITCH_WIDTH / 2.0,
+                    self.pitch.goal_x(side) + if side == GoalSide::Left { self.pitch.goal_area_depth } else { -self.pitch.goal_area_depth },
+                    self.pitch.width / 2.0,
                 );
                 self.begin_restart(RestartKind::GoalKick, defending, spot);
             }
@@ -12550,7 +12653,7 @@ impl MatchEngine {
         self.add_stoppage(12.0);
         // La celebración se ve: el saque de centro arranca con una pausa.
         self.scene_hold = self.scene_hold.max(1.6);
-        self.begin_restart(RestartKind::Kickoff, defending, geometry::CENTER);
+        self.begin_restart(RestartKind::Kickoff, defending, self.pitch.center());
     }
 
     // ---------------------------------------------------------------------
@@ -12610,7 +12713,7 @@ impl MatchEngine {
             return Vec::new();
         }
         let pos = self.teams[owner.team].players[owner.player].pos;
-        let in_box = geometry::in_penalty_area(pos, self.defending_goal_side(owner.team));
+        let in_box = self.pitch.in_penalty_area(pos, self.defending_goal_side(owner.team));
         let hands_allowed = in_box && self.keeper_hands_allowed(owner.team);
         [
             KeeperAction::Roll,
@@ -12763,25 +12866,25 @@ impl MatchEngine {
         // ángulo de visión (como un árbitro de verdad).
         let chase = (gap / 18.0).clamp(0.0, 1.0);
         let diagonal = 1.0 - chase;
-        let target = geometry::clamp_to_pitch(
+        let target = self.pitch.clamp_to_pitch(
             focus - Vec2::new(toward * 7.0 * diagonal, 0.0)
                 + Vec2::new(
                     0.0,
-                    if focus.y > geometry::CENTER.y { -10.0 } else { 10.0 } * diagonal,
+                    if focus.y > self.pitch.center().y { -10.0 } else { 10.0 } * diagonal,
                 ),
         );
         let delta = target - self.referee;
         let distance = delta.length();
         if distance > 0.5 {
             let step = delta.normalized_or_zero() * speed.min(distance * 2.0) * dt;
-            self.referee = geometry::clamp_to_pitch(self.referee + step);
+            self.referee = self.pitch.clamp_to_pitch(self.referee + step);
             self.referee_facing = delta.normalized_or(self.referee_facing);
         }
         // Nunca encima del balón: el margen cubre el movimiento del balón en el
         // resto del paso (puede venir a 30 m/s hacia el árbitro).
         if self.referee.distance(ball) < 3.2 {
             let away = (self.referee - ball).normalized_or(Vec2::Y);
-            self.referee = geometry::clamp_to_pitch(ball + away * 3.2);
+            self.referee = self.pitch.clamp_to_pitch(ball + away * 3.2);
         }
     }
 
@@ -13057,7 +13160,7 @@ impl MatchEngine {
     pub fn begin_penalty(&mut self, team: usize) {
         let team = team.min(1);
         let side = geometry::attacking_goal(self.teams[team].attacking_dir);
-        self.begin_restart(RestartKind::Penalty, team, geometry::penalty_spot(side));
+        self.begin_restart(RestartKind::Penalty, team, self.pitch.penalty_spot(side));
     }
 
     fn take_penalty(&mut self, team: usize) {
@@ -13111,7 +13214,7 @@ impl MatchEngine {
             dive: None,
         });
         self.ball.owner = None;
-        self.ball.pos = geometry::CENTER;
+        self.ball.pos = self.pitch.center();
         self.ball.velocity = Vec2::ZERO;
         self.event(MatchEventKind::ExtraTime);
     }

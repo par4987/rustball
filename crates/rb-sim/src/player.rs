@@ -2,12 +2,14 @@
 
 use rb_core::math::Vec2;
 use rb_data::{
-    Attributes, Formation, Player as DataPlayer, PlayerId, Position, Tactics, TeamId, World,
+    Attributes, Formation, FormationSlot, Player as DataPlayer, PlayerId, Position, Tactics,
+    TeamId, World,
 };
 
 use crate::ai::AiRole;
 use crate::fitness;
-use crate::geometry;
+use crate::format::MatchFormat;
+use crate::geometry::{self, PitchGeometry};
 use crate::skills::{PlayerProfile, PlayerSkills};
 use crate::tactics::header_rating;
 
@@ -341,6 +343,8 @@ pub struct MatchTeam {
     pub name: String,
     pub short_name: String,
     pub attacking_dir: f32,
+    /// Medidas de la cancha del partido (reglamentaria en 11v11).
+    pub pitch: PitchGeometry,
     pub score: u8,
     pub penalty_score: Option<u8>,
     pub subs_used: u8,
@@ -388,7 +392,7 @@ impl MatchTeam {
             return Some(index);
         }
         // Arquero de emergencia: el jugador de campo más cercano al arco propio.
-        let goal = geometry::goal_center(geometry::defending_goal(self.attacking_dir));
+        let goal = self.pitch.goal_center(geometry::defending_goal(self.attacking_dir));
         self.players
             .iter()
             .enumerate()
@@ -406,7 +410,7 @@ impl MatchTeam {
     pub fn formation_base(&self, player: &MatchPlayer) -> Vec2 {
         let slots = &self.formation.slots;
         if slots.is_empty() {
-            return geometry::CENTER;
+            return self.pitch.center();
         }
         let slot = &slots[player.formation_slot.min(slots.len() - 1)];
         let x = if self.attacking_dir > 0.0 {
@@ -419,7 +423,7 @@ impl MatchTeam {
         } else {
             1.0 - slot.y
         };
-        Vec2::new(x * geometry::PITCH_LENGTH, y * geometry::PITCH_WIDTH)
+        Vec2::new(x * self.pitch.length, y * self.pitch.width)
     }
 
     /// Cantidad de arqueros en cancha (posición natural `Gk`).
@@ -448,7 +452,7 @@ impl MatchTeam {
         match keepers.len() {
             1 => {}
             0 => {
-                let own_goal = geometry::goal_center(geometry::defending_goal(self.attacking_dir));
+                let own_goal = self.pitch.goal_center(geometry::defending_goal(self.attacking_dir));
                 let Some(best) = self
                     .players
                     .iter()
@@ -507,6 +511,30 @@ pub fn build_match_team(
     attacking_dir: f32,
     bench_size: u8,
 ) -> MatchTeam {
+    build_match_team_for_format(
+        world,
+        team_id,
+        attacking_dir,
+        bench_size,
+        MatchFormat::ElevenASide,
+    )
+}
+
+/// Igual que [`build_match_team`] pero para un formato de partido.
+///
+/// En fútbol reducido arma `format.per_side()` titulares por lado (arquero
+/// incluido) sobre la cancha escalada del formato y con una formación
+/// reducida derivada de la táctica del equipo: no fuerza 11 puestos ni rellena
+/// con juveniles sintéticos de más. El 11v11 se arma exactamente como siempre.
+pub fn build_match_team_for_format(
+    world: &World,
+    team_id: TeamId,
+    attacking_dir: f32,
+    bench_size: u8,
+    format: MatchFormat,
+) -> MatchTeam {
+    let per_side = format.per_side();
+    let pitch = format.pitch();
     let data_team = world.team(team_id);
     let name = data_team
         .map(|t| t.name.clone())
@@ -515,11 +543,12 @@ pub fn build_match_team(
         .map(|t| t.short_name.clone())
         .unwrap_or_else(|| name.chars().take(10).collect());
     let tactics = data_team.map(|t| t.tactics.clone()).unwrap_or_default();
-    let formation = if tactics.formation.slots.len() >= 11 {
+    let base_formation = if tactics.formation.slots.len() >= 11 {
         tactics.formation.clone()
     } else {
         Formation::preset("4-3-3").expect("preset válido")
     };
+    let formation = reduced_formation(&base_formation, per_side);
 
     // La convocatoria de una selección puede traer jugadores de otros clubes
     // (o libres); para clubes `match_squad` devuelve el plantel del club.
@@ -534,7 +563,7 @@ pub fn build_match_team(
     let mut used = vec![false; squad.len()];
     let mut starters: Vec<usize> = Vec::new();
 
-    for (slot_index, slot) in slots.iter().take(11).enumerate() {
+    for (slot_index, slot) in slots.iter().take(per_side).enumerate() {
         let mut best: Option<(usize, i32)> = None;
         for (i, player) in squad.iter().enumerate() {
             if used[i] {
@@ -566,7 +595,7 @@ pub fn build_match_team(
             .find(|(i, p)| !used[*i] && p.position.is_goalkeeper())
         {
             used[gk] = true;
-            if starters.len() >= 11 {
+            if starters.len() >= per_side {
                 let replaced = starters.pop().unwrap();
                 used[replaced] = false;
             }
@@ -578,12 +607,9 @@ pub fn build_match_team(
     for (slot_index, squad_index) in starters.iter().enumerate() {
         let mut mp = MatchPlayer::from_data(squad[*squad_index], slot_index);
         let slot = &slots[slot_index.min(slots.len() - 1)];
-        let mut pos = Vec2::new(
-            slot.x * geometry::PITCH_LENGTH,
-            slot.y * geometry::PITCH_WIDTH,
-        );
+        let mut pos = Vec2::new(slot.x * pitch.length, slot.y * pitch.width);
         if attacking_dir < 0.0 {
-            pos = geometry::mirror(pos);
+            pos = pitch.mirror(pos);
         }
         mp.pos = pos;
         mp.target = pos;
@@ -592,7 +618,8 @@ pub fn build_match_team(
         players.push(mp);
     }
 
-    // Completar con juveniles sintéticos si el plantel no alcanza para 11.
+    // Completar con juveniles sintéticos si el plantel no alcanza para el
+    // formato (11 en un partido reglamentario, N en uno reducido).
     let average = if squad.is_empty() {
         world.team(team_id).map(|t| t.reputation).unwrap_or(55)
     } else {
@@ -600,7 +627,7 @@ pub fn build_match_team(
     }
     .clamp(45, 75);
     let mut next_number = players.iter().map(|p| p.number).max().unwrap_or(0) + 1;
-    while players.len() < 11 {
+    while players.len() < per_side {
         let slot_index = players.len();
         let position = slots
             .get(slot_index)
@@ -612,12 +639,9 @@ pub fn build_match_team(
         let mut mp = MatchPlayer::from_data(&data, slot_index);
         mp.on_pitch = true;
         let slot = &slots[slot_index.min(slots.len() - 1)];
-        let mut pos = Vec2::new(
-            slot.x * geometry::PITCH_LENGTH,
-            slot.y * geometry::PITCH_WIDTH,
-        );
+        let mut pos = Vec2::new(slot.x * pitch.length, slot.y * pitch.width);
         if attacking_dir < 0.0 {
-            pos = geometry::mirror(pos);
+            pos = pitch.mirror(pos);
         }
         mp.pos = pos;
         mp.target = pos;
@@ -649,6 +673,7 @@ pub fn build_match_team(
         name,
         short_name,
         attacking_dir,
+        pitch,
         score: 0,
         penalty_score: None,
         subs_used: 0,
@@ -662,6 +687,73 @@ pub fn build_match_team(
     // formación traiga más de un puesto de arquero o el plantel sea raro.
     team.normalize_goalkeepers();
     team
+}
+
+/// Reduce una formación de 11 puestos a `per_side` (arquero incluido).
+///
+/// Conserva un arquero y reparte los puestos de campo de la formación original
+/// en orden de avance, tomando una muestra uniforme: el 4v4 de un 4-3-3 queda
+/// con arquero, un defensor, un volante y un delantero. Los puestos se acotan
+/// lejos de las líneas para que el equipo reducido no arranque pegado a la
+/// banda. Con `per_side >= 11` devuelve la formación original sin tocarla.
+fn reduced_formation(base: &Formation, per_side: usize) -> Formation {
+    if per_side >= 11 {
+        return base.clone();
+    }
+    let mut slots = Vec::with_capacity(per_side);
+    let keeper = base
+        .slots
+        .iter()
+        .find(|slot| slot.position.is_goalkeeper())
+        .cloned()
+        .unwrap_or(FormationSlot {
+            position: Position::Gk,
+            x: 0.04,
+            y: 0.5,
+        });
+    slots.push(FormationSlot {
+        position: keeper.position,
+        x: 0.04,
+        y: 0.5,
+    });
+    let mut outfield: Vec<FormationSlot> = base
+        .slots
+        .iter()
+        .filter(|slot| !slot.position.is_goalkeeper())
+        .cloned()
+        .collect();
+    outfield.sort_by(|a, b| {
+        a.x.partial_cmp(&b.x)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then(a.y.partial_cmp(&b.y).unwrap_or(std::cmp::Ordering::Equal))
+    });
+    if outfield.is_empty() {
+        outfield = Formation::preset("4-3-3")
+            .expect("preset válido")
+            .slots
+            .into_iter()
+            .filter(|slot| !slot.position.is_goalkeeper())
+            .collect();
+    }
+    let needed = per_side.saturating_sub(1);
+    for i in 0..needed {
+        let index = if needed <= 1 {
+            outfield.len() / 2
+        } else {
+            i * (outfield.len() - 1) / (needed - 1)
+        };
+        let source = outfield[index.min(outfield.len() - 1)].clone();
+        slots.push(FormationSlot {
+            position: source.position,
+            x: source.x.clamp(0.12, 0.88),
+            y: source.y.clamp(0.10, 0.90),
+        });
+    }
+    Formation {
+        name: format!("{per_side}v{per_side}"),
+        slots,
+        contexts: Default::default(),
+    }
 }
 
 /// Jugador de relleno para equipos con plantel incompleto.

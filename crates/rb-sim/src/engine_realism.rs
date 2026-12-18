@@ -52,7 +52,7 @@ impl MatchEngine {
         let ball = self.ball.pos;
         // A un toque del balón, va derecho a él.
         if p.pos.distance(ball) < 2.0 {
-            return Some(geometry::clamp_to_pitch(ball));
+            return Some(self.pitch.clamp_to_pitch(ball));
         }
         let meeting = if self.ball.is_airborne() {
             // Un balón aéreo se espera donde cae, no donde está.
@@ -69,7 +69,7 @@ impl MatchEngine {
         } else {
             meeting.lerp(pass.target, 0.35)
         };
-        let mut target = geometry::clamp_to_pitch(target);
+        let mut target = self.pitch.clamp_to_pitch(target);
         // Si el punto de encuentro está marcado, se recibe al lado libre: el
         // receptor se despega del marcador en vez de esperar el choque.
         let mark = self.nearest_opponent_distance(team, target);
@@ -77,7 +77,7 @@ impl MatchEngine {
             if let Some(marker) = self.nearest_opponent(team, target) {
                 let away = (target - marker.pos)
                     .normalized_or(Vec2::new(-self.teams[team].attacking_dir, 0.0));
-                target = geometry::clamp_to_pitch(target + away * (2.5 - mark).min(2.0));
+                target = self.pitch.clamp_to_pitch(target + away * (2.5 - mark).min(2.0));
             }
         }
         // Si el pase lo dejó adelantado, no se condena solo: persigue hasta la
@@ -104,7 +104,7 @@ impl MatchEngine {
         self.pass_flight = Some(PassFlight {
             team,
             player: receiver,
-            target: geometry::clamp_to_pitch(target),
+            target: self.pitch.clamp_to_pitch(target),
             timer: PASS_FLIGHT_SECONDS,
         });
     }
@@ -187,11 +187,11 @@ impl MatchEngine {
     /// 5. posición base sobre la línea balón-arco.
     pub(super) fn keeper_target(&self, team: usize, index: usize) -> Vec2 {
         let side = self.defending_goal_side(team);
-        let goal = geometry::goal_center(side);
+        let goal = self.pitch.goal_center(side);
         let dir = self.teams[team].attacking_dir;
         let ball = self.ball.pos;
         let p = &self.teams[team].players[index];
-        let in_box = geometry::in_penalty_area(ball, side);
+        let in_box = self.pitch.in_penalty_area(ball, side);
         let owner = self.ball.owner;
         let rival_owns = owner.map(|o| o.team != team).unwrap_or(false);
         let loose = owner.is_none();
@@ -202,18 +202,18 @@ impl MatchEngine {
         if owner == Some(crate::ball::PlayerRef { team, player: index })
             && self.keeper_holding_hands[team]
         {
-            let to_field = (geometry::CENTER - goal)
+            let to_field = (self.pitch.center() - goal)
                 .normalized_or(Vec2::new(dir, 0.0));
             // Punto de reparto: bien adentro del área, abierto al centro.
             let mut spot = goal + to_field * 6.0;
-            spot.y += (geometry::CENTER.y - spot.y) * 0.35;
+            spot.y += (self.pitch.center().y - spot.y) * 0.35;
             // Nunca retroceder hacia el arco: si ya está más adelantado que el
             // punto de reparto (atrapó un centro cerca del borde), sostiene su
             // posición y encara la cancha hasta soltar el balón.
             if (spot.x - p.pos.x) * dir < 0.0 {
                 spot.x = p.pos.x;
             }
-            return geometry::clamp_to_pitch(spot);
+            return self.pitch.clamp_to_pitch(spot);
         }
 
         // 0.5) Tiro libre defendiendo: el arquero cubre el palo lejano de la
@@ -222,16 +222,16 @@ impl MatchEngine {
         // abierto, porque el balón está parado y la barrera ya está armada.
         if let Some(piece) = self.set_piece.as_ref() {
             if piece.kind == crate::engine::RestartKind::FreeKick && piece.team != team {
-                let goal = geometry::goal_center(side);
+                let goal = self.pitch.goal_center(side);
                 if ball.distance(goal) <= 40.0 {
                     let near_sign = if ball.y >= goal.y { 1.0 } else { -1.0 };
                     let far_post =
-                        Vec2::new(goal.x, goal.y - near_sign * geometry::GOAL_WIDTH / 2.0);
+                        Vec2::new(goal.x, goal.y - near_sign * self.pitch.goal_width / 2.0);
                     // Sobre la línea, dos tercios hacia el palo lejano, y medio
                     // paso al frente para achicar apenas el ángulo.
                     let mut spot = goal.lerp(far_post, 0.6);
                     spot.x += dir * 0.35;
-                    return geometry::clamp_to_pitch(spot);
+                    return self.pitch.clamp_to_pitch(spot);
                 }
             }
         }
@@ -247,7 +247,7 @@ impl MatchEngine {
             {
                 if read.time < 1.2 && (read.on_target || (read.cross_y - goal.y).abs() < 8.0) {
                     let y = read.cross_y.clamp(goal.y - 9.0, goal.y + 9.0);
-                    return geometry::clamp_to_pitch(Vec2::new(goal.x + dir * 0.55, y));
+                    return self.pitch.clamp_to_pitch(Vec2::new(goal.x + dir * 0.55, y));
                 }
             }
         }
@@ -255,7 +255,7 @@ impl MatchEngine {
         // 2) Centro o balón aéreo que cae en el área: sale a cortar.
         if loose && in_box && self.ball.is_airborne() {
             let landing = self.ball_landing_point();
-            if geometry::in_penalty_area(landing, side) {
+            if self.pitch.in_penalty_area(landing, side) {
                 let mine = p.pos.distance(landing);
                 let rival = self.nearest_opponent_distance(team, landing);
                 // Posición futura del balón cuando el arquero llegue: la altura
@@ -283,7 +283,7 @@ impl MatchEngine {
                     crate::decisions::KeeperDecision::Press
                     | crate::decisions::KeeperDecision::Block
                     | crate::decisions::KeeperDecision::BlockLate => {
-                        return geometry::clamp_to_pitch(landing);
+                        return self.pitch.clamp_to_pitch(landing);
                     }
                     _ => {}
                 }
@@ -318,7 +318,7 @@ impl MatchEngine {
                 let t = (depth / d_goal.max(1.0)).clamp(0.03, 0.55);
                 let mut pos = goal.lerp(carrier, t);
                 pos.y = pos.y.clamp(goal.y - 6.0, goal.y + 6.0);
-                return geometry::clamp_to_pitch(pos);
+                return self.pitch.clamp_to_pitch(pos);
             }
         }
 
@@ -326,7 +326,7 @@ impl MatchEngine {
         if loose && in_box && p.pos.distance(ball) < 9.0 {
             let rival = self.nearest_opponent_distance(team, ball);
             if p.pos.distance(ball) < rival + 1.5 {
-                return geometry::clamp_to_pitch(ball);
+                return self.pitch.clamp_to_pitch(ball);
             }
         }
 
@@ -338,11 +338,11 @@ impl MatchEngine {
         let sweep = (self.coordinated_line_advance(team) * 0.15).clamp(0.0, 6.0);
         let depth = (1.2 + distance * 0.05 + sweep).clamp(0.8, 4.8 + sweep);
         let near_sign = if ball.y >= goal.y { 1.0 } else { -1.0 };
-        let near_post = Vec2::new(goal.x, goal.y + near_sign * geometry::GOAL_WIDTH / 2.0);
-        let far_post = Vec2::new(goal.x, goal.y - near_sign * geometry::GOAL_WIDTH / 2.0);
+        let near_post = Vec2::new(goal.x, goal.y + near_sign * self.pitch.goal_width / 2.0);
+        let far_post = Vec2::new(goal.x, goal.y - near_sign * self.pitch.goal_width / 2.0);
         let mut pos = crate::spatial::keeper_bisector(ball, goal, near_post, far_post, depth);
         pos.y = pos.y.clamp(goal.y - 5.0, goal.y + 5.0);
-        geometry::clamp_to_pitch(pos)
+        self.pitch.clamp_to_pitch(pos)
     }
 
     /// Altura estimada del balón dentro de `seconds`: vuelo vertical con la
@@ -363,16 +363,16 @@ impl MatchEngine {
             return None;
         }
         let side = self.defending_goal_side(team);
-        let goal = geometry::goal_center(side);
+        let goal = self.pitch.goal_center(side);
         let physics = self.effective_physics();
         let mut probe = self.ball.clone();
         let dt = 1.0 / 60.0;
-        let margin = geometry::GOAL_WIDTH / 2.0 + 2.0;
+        let margin = self.pitch.goal_width / 2.0 + 2.0;
         for step in 1..=75u32 {
             probe.step(dt, &physics);
             let crossed = match side {
                 GoalSide::Left => probe.pos.x <= 0.9,
-                GoalSide::Right => probe.pos.x >= geometry::PITCH_LENGTH - 0.9,
+                GoalSide::Right => probe.pos.x >= self.pitch.length - 0.9,
             };
             if crossed {
                 if (probe.pos.y - goal.y).abs() <= margin {
@@ -418,7 +418,7 @@ impl MatchEngine {
         keeper: usize,
         wanted: Vec2,
     ) -> Vec2 {
-        let goal = geometry::goal_center(self.defending_goal_side(team));
+        let goal = self.pitch.goal_center(self.defending_goal_side(team));
         let pos = self.teams[team].players[keeper].pos;
         let to_field = (pos - goal)
             .normalized_or(Vec2::new(self.teams[team].attacking_dir, 0.0));
@@ -437,16 +437,16 @@ impl MatchEngine {
     pub(super) fn keeper_should_release(&self, team: usize, keeper: usize) -> bool {
         let p = &self.teams[team].players[keeper];
         let side = self.defending_goal_side(team);
-        if !geometry::in_penalty_area(p.pos, side) {
+        if !self.pitch.in_penalty_area(p.pos, side) {
             return false;
         }
         if p.vel.length() > 0.4 {
             let ahead = p.pos + p.vel.normalized_or_zero() * super::KEEPER_RELEASE_LOOKAHEAD;
-            if !geometry::in_penalty_area(ahead, side) {
+            if !self.pitch.in_penalty_area(ahead, side) {
                 return true;
             }
         }
-        geometry::penalty_area_margin(p.pos, side) < 0.8
+        self.pitch.penalty_area_margin(p.pos, side) < 0.8
     }
 
     /// Salida del arquero a cortar un centro o un balón aéreo al área.
@@ -477,7 +477,7 @@ impl MatchEngine {
             }
             let side = self.defending_goal_side(t);
             let gk_pos = self.teams[t].players[gk].pos;
-            if !geometry::in_penalty_area(gk_pos, side) {
+            if !self.pitch.in_penalty_area(gk_pos, side) {
                 continue;
             }
             // Un remate inminente al arco lo maneja la lógica de atajada.
@@ -546,7 +546,7 @@ impl MatchEngine {
             }
             let dive = (ball - gk_pos).normalized_or(Vec2::new(0.0, 1.0));
             if self.rng.chance(catch_p) {
-                let goal = geometry::goal_center(side);
+                let goal = self.pitch.goal_center(side);
                 if gk_pos.distance(goal) > 6.0 {
                     self.stats.keeper_rushes[t] += 1;
                 }
@@ -555,7 +555,7 @@ impl MatchEngine {
             } else {
                 // Puñetazo: el balón sale lejos del arco y de la cabeza.
                 self.stats.keeper_parries[t] += 1;
-                let goal = geometry::goal_center(side);
+                let goal = self.pitch.goal_center(side);
                 let away = (ball - goal).normalized_or(Vec2::X);
                 let lateral = if ball.y < goal.y { -1.0 } else { 1.0 };
                 self.ball.velocity =
@@ -603,7 +603,7 @@ impl MatchEngine {
         };
         let mut best: Option<(Vec2, f32)> = None;
         for angle in angles {
-            let spot = geometry::clamp_to_pitch(carrier + forward.rotate(*angle) * radius);
+            let spot = self.pitch.clamp_to_pitch(carrier + forward.rotate(*angle) * radius);
             // No quedar adelantado ni pisar el área sin intención.
             if (spot.x - offside) * dir > -0.5 {
                 continue;
@@ -674,8 +674,8 @@ impl MatchEngine {
                 p.on_pitch
                     && !p.sent_off
                     && !p.is_goalkeeper()
-                    && (geometry::in_penalty_area(p.pos, side)
-                        || geometry::in_penalty_area(p.target, side))
+                    && (self.pitch.in_penalty_area(p.pos, side)
+                        || self.pitch.in_penalty_area(p.target, side))
             })
             .count()
     }

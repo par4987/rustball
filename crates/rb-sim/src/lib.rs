@@ -4,6 +4,7 @@
 //! - `quick_simulate`: marcador rápido para temporadas.
 //! - `tactics`: instrucciones de equipo y presets de estilo (Game Plan).
 //! - `geometry`: medidas oficiales de la cancha.
+//! - `format`: formato de partido (11v11 o fútbol reducido 4v4 estilo Rush).
 //! - `emotion`: moral de equipo por eventos, con efecto leve en la decisión.
 
 pub mod ai;
@@ -17,6 +18,7 @@ pub mod emotion;
 pub mod engine;
 pub mod events;
 pub mod fitness;
+pub mod format;
 pub mod geometry;
 pub mod injury;
 pub mod input;
@@ -44,6 +46,7 @@ pub use emotion::*;
 pub use engine::*;
 pub use events::*;
 pub use fitness::*;
+pub use format::*;
 pub use injury::*;
 pub use input::*;
 pub use kits::*;

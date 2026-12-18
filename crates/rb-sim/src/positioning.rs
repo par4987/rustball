@@ -18,7 +18,7 @@ use rb_core::math::Vec2;
 use rb_data::PositionLine;
 
 use crate::engine::RestartKind;
-use crate::geometry;
+use crate::geometry::PitchGeometry;
 use crate::player::MatchTeam;
 use crate::tactics::{PlayingStyle, TeamInstructions};
 
@@ -371,14 +371,25 @@ pub fn line_metrics_from(
     players: impl Iterator<Item = (Vec2, PositionLine)>,
     attacking_dir: f32,
 ) -> LineMetrics {
+    line_metrics_from_pitch(players, attacking_dir, PitchGeometry::STANDARD)
+}
+
+/// Igual que [`line_metrics_from`] pero con la cancha del partido: en un
+/// formato reducido el centro del campo no está en x = 52.5.
+pub fn line_metrics_from_pitch(
+    players: impl Iterator<Item = (Vec2, PositionLine)>,
+    attacking_dir: f32,
+    pitch: PitchGeometry,
+) -> LineMetrics {
     let dir = if attacking_dir >= 0.0 { 1.0 } else { -1.0 };
+    let center_x = pitch.center().x;
     let mut lines: [Vec<f32>; 3] = [Vec::new(), Vec::new(), Vec::new()];
     let mut advances: Vec<f32> = Vec::new();
     let mut laterals: Vec<f32> = Vec::new();
     let mut sum = Vec2::ZERO;
     let mut count = 0u32;
     for (pos, line) in players {
-        let advance = (pos.x - geometry::CENTER.x) * dir;
+        let advance = (pos.x - center_x) * dir;
         match line {
             PositionLine::Goalkeeper => continue,
             PositionLine::Defense => lines[0].push(advance),
@@ -436,11 +447,12 @@ pub fn line_metrics_from(
 
 /// Métricas del bloque de un equipo en cancha (sin arqueros).
 pub fn team_line_metrics(team: &MatchTeam) -> LineMetrics {
-    line_metrics_from(
+    line_metrics_from_pitch(
         team.on_pitch()
             .filter(|(_, p)| !p.is_goalkeeper())
             .map(|(_, p)| (p.pos, p.position.line())),
         team.attacking_dir,
+        team.pitch,
     )
 }
 

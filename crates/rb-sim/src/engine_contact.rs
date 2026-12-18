@@ -9,7 +9,6 @@ use rb_core::math::Vec2;
 use crate::ball::PlayerRef;
 use crate::contact::{self, ContactKind, PlayerContact};
 use crate::events::MatchEventKind;
-use crate::geometry;
 
 use super::MatchEngine;
 
@@ -48,8 +47,8 @@ impl MatchEngine {
         let b_pos = self.teams[victim_team].players[victim].pos;
         // Separación: cada cuerpo se corre la mitad de lo que se superponían.
         let (push_a, push_b) = contact::separation(a_pos, b_pos, kind.contact_distance());
-        self.teams[team].players[player].pos = geometry::clamp_to_pitch(a_pos + push_a);
-        self.teams[victim_team].players[victim].pos = geometry::clamp_to_pitch(b_pos + push_b);
+        self.teams[team].players[player].pos = self.pitch.clamp_to_pitch(a_pos + push_a);
+        self.teams[victim_team].players[victim].pos = self.pitch.clamp_to_pitch(b_pos + push_b);
         if kind == ContactKind::Sliding {
             self.teams[team].players[player].slide_contact_done = true;
         }

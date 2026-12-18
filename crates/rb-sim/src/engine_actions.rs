@@ -111,7 +111,7 @@ impl MatchEngine {
             let receiver = pending.receiver;
             let target = {
                 let runner = &self.teams[pending.team].players[initiator];
-                geometry::clamp_to_pitch(
+                self.pitch.clamp_to_pitch(
                     runner.pos
                         + runner.vel * 0.4
                         + Vec2::new(self.teams[pending.team].attacking_dir * 2.0, 0.0),
@@ -163,7 +163,7 @@ impl MatchEngine {
                 self.second_press[slot] = None;
                 continue;
             }
-            let target = geometry::clamp_to_pitch(point);
+            let target = self.pitch.clamp_to_pitch(point);
             let p = &mut self.teams[team].players[player];
             p.target = target;
             p.sprint = true;
@@ -196,7 +196,7 @@ impl MatchEngine {
         };
         let mate_pos = {
             let mate = &self.teams[team].players[receiver];
-            geometry::clamp_to_pitch(mate.pos + mate.vel * 0.25)
+            self.pitch.clamp_to_pitch(mate.pos + mate.vel * 0.25)
         };
         self.pass_to(owner, mate_pos, Some(receiver), true);
         self.one_two = Some(OneTwo {
@@ -216,11 +216,11 @@ impl MatchEngine {
         let dir = self.teams[team].attacking_dir;
         let pos = self.teams[team].players[runner].pos;
         let line = self.opponent_offside_line(team);
-        let mut target = geometry::clamp_to_pitch(pos + Vec2::new(dir * 12.0, 0.0));
+        let mut target = self.pitch.clamp_to_pitch(pos + Vec2::new(dir * 12.0, 0.0));
         if dir > 0.0 {
             target.x = target.x.min((line - 0.5).max(1.0));
         } else {
-            target.x = target.x.max((line + 0.5).min(geometry::PITCH_LENGTH - 1.0));
+            target.x = target.x.max((line + 0.5).min(self.pitch.length - 1.0));
         }
         let p = &mut self.teams[team].players[runner];
         p.target = target;
@@ -271,7 +271,7 @@ impl MatchEngine {
         };
         let mate_pos = {
             let mate = &self.teams[team].players[receiver];
-            geometry::clamp_to_pitch(mate.pos + mate.vel * 0.35)
+            self.pitch.clamp_to_pitch(mate.pos + mate.vel * 0.35)
         };
         match kind {
             PassKind::Auto => self.pass_to(owner, mate_pos, Some(receiver), true),
@@ -293,7 +293,7 @@ impl MatchEngine {
         let team = owner.team;
         let pos = self.teams[team].players[owner.player].pos;
         let aim = direction.normalized_or(Vec2::new(self.teams[team].attacking_dir, 0.0));
-        let target = geometry::clamp_to_pitch(pos + aim * 22.0);
+        let target = self.pitch.clamp_to_pitch(pos + aim * 22.0);
         let receiver = self.manual_pass_receiver(team, owner.player, aim);
         match kind {
             PassKind::Driven => self.driven_pass(owner, target, receiver),
@@ -332,17 +332,17 @@ impl MatchEngine {
         let side = geometry::attacking_goal(self.teams[team].attacking_dir);
         let box_center = Vec2::new(
             match side {
-                GoalSide::Left => geometry::PENALTY_SPOT_DISTANCE,
-                GoalSide::Right => geometry::PITCH_LENGTH - geometry::PENALTY_SPOT_DISTANCE,
+                GoalSide::Left => self.pitch.penalty_spot_distance,
+                GoalSide::Right => self.pitch.length - self.pitch.penalty_spot_distance,
             },
-            geometry::PITCH_WIDTH / 2.0,
+            self.pitch.width / 2.0,
         );
         let mut best: Option<(usize, f32)> = None;
         for (i, mate) in self.teams[team].players.iter().enumerate() {
             if i == owner.player || !mate.on_pitch || mate.sent_off || mate.is_goalkeeper() {
                 continue;
             }
-            if !geometry::in_penalty_area(mate.pos, side) {
+            if !self.pitch.in_penalty_area(mate.pos, side) {
                 continue;
             }
             let score = -mate.pos.distance(box_center) + mate.attributes.finishing as f32 * 0.05;
@@ -381,10 +381,10 @@ impl MatchEngine {
         let side = geometry::attacking_goal(self.teams[team].attacking_dir);
         let box_center = Vec2::new(
             match side {
-                GoalSide::Left => geometry::PENALTY_SPOT_DISTANCE,
-                GoalSide::Right => geometry::PITCH_LENGTH - geometry::PENALTY_SPOT_DISTANCE,
+                GoalSide::Left => self.pitch.penalty_spot_distance,
+                GoalSide::Right => self.pitch.length - self.pitch.penalty_spot_distance,
             },
-            geometry::PITCH_WIDTH / 2.0,
+            self.pitch.width / 2.0,
         );
         let mut best: Option<(usize, f32)> = None;
         for (i, mate) in self.teams[team].players.iter().enumerate() {
@@ -405,7 +405,7 @@ impl MatchEngine {
             Some((i, _)) => {
                 let mate = &self.teams[team].players[i];
                 (
-                    geometry::clamp_to_pitch(mate.pos + mate.vel * 0.7 + Vec2::new(dir * 2.0, 0.0)),
+                    self.pitch.clamp_to_pitch(mate.pos + mate.vel * 0.7 + Vec2::new(dir * 2.0, 0.0)),
                     Some(i),
                 )
             }
@@ -446,7 +446,7 @@ impl MatchEngine {
         p.kick_timer = p.kick_timer.max(0.2);
         p.burst_timer = 0.3;
         p.facing = dir;
-        p.target = geometry::clamp_to_pitch(pos + dir * 6.0);
+        p.target = self.pitch.clamp_to_pitch(pos + dir * 6.0);
         p.sprint = true;
         self.stats.fake_shots[team] += 1;
         true
@@ -530,7 +530,7 @@ impl MatchEngine {
                 let side = if lateral >= 0.0 { 1.0 } else { -1.0 };
                 let kick = dir * push + facing.perp() * (side * 1.5);
                 self.ball.kick(kick, 0.0, owner);
-                let target = geometry::clamp_to_pitch(pos + kick.normalized_or(dir) * 6.5);
+                let target = self.pitch.clamp_to_pitch(pos + kick.normalized_or(dir) * 6.5);
                 let p = &mut self.teams[team].players[index];
                 p.burst_timer = 0.5;
                 p.run_timer = 0.5;
@@ -546,7 +546,7 @@ impl MatchEngine {
                 };
                 // El cuerpo amaga a un lado y el balón sale para el otro.
                 self.ball.kick(side * 3.0 + facing * 1.4, 0.0, owner);
-                let target = geometry::clamp_to_pitch(pos - side * 2.6 + facing * 3.2);
+                let target = self.pitch.clamp_to_pitch(pos - side * 2.6 + facing * 3.2);
                 let p = &mut self.teams[team].players[index];
                 p.burst_timer = 0.45;
                 p.run_timer = 0.4;
@@ -563,7 +563,7 @@ impl MatchEngine {
                 p.run_timer = 0.5;
                 p.kick_timer = 0.35;
                 p.facing = geometry::rotate_towards(facing, -facing, 2.4);
-                let target = geometry::clamp_to_pitch(pos + p.facing * 5.0);
+                let target = self.pitch.clamp_to_pitch(pos + p.facing * 5.0);
                 p.target = target;
             }
         }
@@ -716,7 +716,7 @@ impl MatchEngine {
                 player: index,
             });
         // Con las manos sólo puede jugar dentro de su área (Ley 12).
-        let hands_allowed = geometry::in_penalty_area(
+        let hands_allowed = self.pitch.in_penalty_area(
             self.teams[team].players[index].pos,
             self.defending_goal_side(team),
         ) && self.keeper_hands_allowed(team);
@@ -777,10 +777,10 @@ impl MatchEngine {
             match self.best_pass_option_towards(team, keeper, aim, true) {
                 Some(i) => {
                     let mate = &self.teams[team].players[i];
-                    (geometry::clamp_to_pitch(mate.pos + mate.vel * 0.8), Some(i))
+                    (self.pitch.clamp_to_pitch(mate.pos + mate.vel * 0.8), Some(i))
                 }
                 None => (
-                    geometry::clamp_to_pitch(pos + aim * (28.0 + power * 30.0)),
+                    self.pitch.clamp_to_pitch(pos + aim * (28.0 + power * 30.0)),
                     None,
                 ),
             }
@@ -803,12 +803,12 @@ impl MatchEngine {
             match best {
                 Some((i, _)) => {
                     let mate = &self.teams[team].players[i];
-                    (geometry::clamp_to_pitch(mate.pos + mate.vel * 0.8), Some(i))
+                    (self.pitch.clamp_to_pitch(mate.pos + mate.vel * 0.8), Some(i))
                 }
                 None => (
-                    geometry::clamp_to_pitch(Vec2::new(
-                        geometry::CENTER.x + dir * 30.0,
-                        geometry::CENTER.y,
+                    self.pitch.clamp_to_pitch(Vec2::new(
+                        self.pitch.center().x + dir * 30.0,
+                        self.pitch.center().y,
                     )),
                     None,
                 ),
@@ -926,7 +926,7 @@ impl MatchEngine {
             return;
         };
         let mate_pos = self.teams[team].players[receiver].pos;
-        let target = geometry::clamp_to_pitch(
+        let target = self.pitch.clamp_to_pitch(
             mate_pos
                 + Vec2::new(
                     aim.x * (8.0 + power * 10.0),
@@ -980,7 +980,7 @@ impl MatchEngine {
             player: keeper,
         };
         self.ball.owner = None;
-        self.ball.pos = geometry::clamp_to_pitch(pos + aim * 0.7);
+        self.ball.pos = self.pitch.clamp_to_pitch(pos + aim * 0.7);
         self.ball.velocity = aim * (1.5 + power * 2.5);
         self.ball.height = 0.0;
         self.ball.vertical_velocity = 0.0;
@@ -1002,16 +1002,16 @@ impl MatchEngine {
         let mut target = self.intercept_point(gk_pos, speed);
         // No se pasa de mitad de cancha: si el balón está lejos, achica el arco.
         if self.teams[team].attacking_dir > 0.0 {
-            target.x = target.x.min(geometry::CENTER.x);
+            target.x = target.x.min(self.pitch.center().x);
         } else {
-            target.x = target.x.max(geometry::CENTER.x);
+            target.x = target.x.max(self.pitch.center().x);
         }
         if gk_pos.distance(self.ball.pos) > 35.0 {
-            let goal = geometry::goal_center(self.defending_goal_side(team));
+            let goal = self.pitch.goal_center(self.defending_goal_side(team));
             target = goal + (self.ball.pos - goal).normalized_or(Vec2::X) * 4.0;
         }
         let p = &mut self.teams[team].players[keeper];
-        p.target = geometry::clamp_to_pitch(target);
+        p.target = self.pitch.clamp_to_pitch(target);
         p.sprint = true;
         self.stats.keeper_rushes[team] += 1;
     }
@@ -1030,7 +1030,7 @@ impl MatchEngine {
     pub(super) fn keeper_hand_action(&mut self, team: usize, keeper: usize) -> bool {
         let pos = self.teams[team].players[keeper].pos;
         // Con las manos sólo dentro del área.
-        if !geometry::in_penalty_area(pos, self.defending_goal_side(team)) {
+        if !self.pitch.in_penalty_area(pos, self.defending_goal_side(team)) {
             return false;
         }
         let pressure = self.nearest_opponent_distance(team, pos);
@@ -1084,10 +1084,10 @@ impl MatchEngine {
         let aim = self.aim_point(from, aim_dir, goal);
         let aim = Vec2::new(
             aim.x,
-            (aim.y + self.rng.range_f32(-spread, spread)).clamp(0.0, geometry::PITCH_WIDTH),
+            (aim.y + self.rng.range_f32(-spread, spread)).clamp(0.0, self.pitch.width),
         );
         let spin = -aim_side * (4.0 + power * 6.0);
-        let on_target = (aim.y - goal.y).abs() <= geometry::GOAL_WIDTH / 2.0
+        let on_target = (aim.y - goal.y).abs() <= self.pitch.goal_width / 2.0
             && (aim.x - goal.x).abs() < 0.5;
         self.stats.shots[team] += 1;
         let gravity = self.effective_physics().gravity.max(0.1);
@@ -1126,9 +1126,9 @@ impl MatchEngine {
         let dir = self.teams[team].attacking_dir;
         let goal = self.attacking_goal(team);
         let distance = pos.distance(goal);
-        let wide = (pos.y - geometry::CENTER.y).abs() > 16.0;
-        let in_final_third = (pos.x - geometry::CENTER.x) * dir > 20.0;
-        let in_middle = (pos.x - geometry::CENTER.x) * dir > -10.0;
+        let wide = (pos.y - self.pitch.center().y).abs() > 16.0;
+        let in_final_third = (pos.x - self.pitch.center().x) * dir > 20.0;
+        let in_middle = (pos.x - self.pitch.center().x) * dir > -10.0;
 
         // Pared: presionado y con un compañero adelantado.
         if pressure < 5.0 && self.rng.chance(0.55 * dt) && self.one_two_pass(owner, Vec2::ZERO) {

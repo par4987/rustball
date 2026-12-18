@@ -354,6 +354,7 @@ impl MatchEngine {
             plan: setup.plan,
             orders: setup.orders,
             modifiers: spec.modifiers.clone(),
+            format: setup.format,
         };
         let mut engine = MatchEngine::from_setup(world, setup);
         engine.set_difficulty(spec.difficulty);
@@ -416,7 +417,7 @@ impl MatchEngine {
         let kicking = if home_share >= 0.5 { 0 } else { 1 };
         match spec.ball_spot {
             Some(spot) => self.begin_free_kick(kicking, spot, false),
-            None => self.begin_restart(RestartKind::Kickoff, kicking, geometry::CENTER),
+            None => self.begin_restart(RestartKind::Kickoff, kicking, self.pitch.center()),
         }
     }
 }
