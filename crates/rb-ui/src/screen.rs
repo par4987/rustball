@@ -101,6 +101,8 @@ pub enum Screen {
     CareerAcademy,
     /// Semana de trabajo: entrenamiento, charla, cuerpo técnico y selecciones.
     CareerWeek,
+    /// Convocatoria de la selección dirigida (estilo PES).
+    CareerNational,
     LegendSetup,
     LegendHub,
     LegendStats,
@@ -160,6 +162,7 @@ impl Screen {
             Screen::CareerJobs => "Carrera · Ofertas de trabajo",
             Screen::CareerAcademy => "Carrera · Cantera y desarrollo",
             Screen::CareerWeek => "Carrera · Semana de trabajo",
+            Screen::CareerNational => "Carrera · Selección nacional",
             Screen::LegendSetup => "Ser leyenda · Crear jugador",
             Screen::LegendHub => "Ser leyenda",
             Screen::LegendStats => "Ser leyenda · Estadísticas",
@@ -211,7 +214,8 @@ impl Screen {
             | Screen::CareerHistory
             | Screen::CareerJobs
             | Screen::CareerAcademy
-            | Screen::CareerWeek => Mode::Career,
+            | Screen::CareerWeek
+            | Screen::CareerNational => Mode::Career,
             Screen::LegendSetup
             | Screen::LegendHub
             | Screen::LegendStats
@@ -272,6 +276,9 @@ impl Screen {
             Screen::CareerWeek => {
                 "Entrenamiento semanal, charla de equipo, cuerpo técnico y selecciones."
             }
+            Screen::CareerNational => {
+                "Convocatoria de la selección: armá la lista, alineación y confirmá antes del partido."
+            }
             Screen::LegendSetup => "Creá tu jugador, elegí posición, edad y club inicial.",
             Screen::LegendHub => "Jugá temporadas, mirá estadísticas, mercado y retirate.",
             Screen::LegendStats => "Atributos, historial, selección y resumen de carrera.",
@@ -308,7 +315,7 @@ impl Screen {
 }
 
 /// Todas las pantallas (para tests y para el mapa de navegación de la ventana).
-pub const ALL_SCREENS: [Screen; 47] = [
+pub const ALL_SCREENS: [Screen; 48] = [
     Screen::MainMenu,
     Screen::Profile,
     Screen::FriendlySetup,
@@ -331,6 +338,7 @@ pub const ALL_SCREENS: [Screen; 47] = [
     Screen::CareerJobs,
     Screen::CareerAcademy,
     Screen::CareerWeek,
+    Screen::CareerNational,
     Screen::LegendSetup,
     Screen::LegendHub,
     Screen::LegendStats,
@@ -376,6 +384,8 @@ pub enum PickTarget {
     PlayerTeam(PlayerId),
     SignFreeAgentToTeam(TeamId),
     TrainingPlayer,
+    /// Convoca un jugador a la selección `TeamId` (pool de elegibles).
+    CallUpNational(TeamId),
 }
 
 impl PickTarget {
@@ -391,6 +401,7 @@ impl PickTarget {
             PickTarget::PlayerTeam(_) => "Transferir jugador",
             PickTarget::SignFreeAgentToTeam(_) => "Fichar agente libre",
             PickTarget::TrainingPlayer => "Elegir jugador para entrenar",
+            PickTarget::CallUpNational(_) => "Convocar jugador a la selección",
         }
     }
 }
@@ -581,6 +592,12 @@ pub enum Command {
     AcceptNationalOffer(usize),
     /// Descarta las ofertas de selección.
     DeclineNationalOffers,
+    /// Auto-convoca la mejor lista balanceada por línea.
+    AutoCallUp(TeamId),
+    /// Quita un convocado de la selección y poda su alineación.
+    RemoveCallUp(TeamId, PlayerId),
+    /// Confirma la convocatoria de la selección.
+    ConfirmNationalSquad(TeamId),
     EndCareer,
     StartLegend,
     AdvanceLegendRound,
@@ -1371,6 +1388,12 @@ impl AppState {
                         "Semana de trabajo",
                         Action::Navigate(Screen::CareerWeek),
                     ));
+                    if let Some(national) = career.national_team {
+                        items.push(item(
+                            format!("Selección: {}", text_name(&self.world, national)),
+                            Action::Navigate(Screen::CareerNational),
+                        ));
+                    }
                     if !career.job_offers.is_empty() {
                         items.push(item(
                             format!("Ofertas de trabajo ({})", career.job_offers.len()),
@@ -1425,6 +1448,60 @@ impl AppState {
                         items.push(item(
                             "Rechazar ofertas de selección",
                             Action::Run(Command::DeclineNationalOffers),
+                        ));
+                    }
+                    if let Some(national) = career.national_team {
+                        items.push(item("Selección nacional", Action::Heading));
+                        items.push(item(
+                            format!(
+                                "Convocatoria de {}",
+                                text_name(&self.world, national)
+                            ),
+                            Action::Navigate(Screen::CareerNational),
+                        ));
+                    }
+                }
+                items.push(item("Volver", Action::Back));
+                items
+            }
+            Screen::CareerNational => {
+                let mut items = Vec::new();
+                if let Some(career) = &self.career {
+                    if let Some(national) = career.national_team {
+                        items.push(item(
+                            "Convocar jugador...",
+                            Action::Pick(PickTarget::CallUpNational(national)),
+                        ));
+                        items.push(item(
+                            "Auto-convocar",
+                            Action::Run(Command::AutoCallUp(national)),
+                        ));
+                        items.push(item(
+                            "Alinear XI",
+                            Action::Prompt(PromptTarget::Lineup(national)),
+                        ));
+                        items.push(item(
+                            "Confirmar convocatoria",
+                            Action::Run(Command::ConfirmNationalSquad(national)),
+                        ));
+                        if let Some(squad) = self.world.national_squad(national) {
+                            items.push(item("Quitar de la convocatoria", Action::Heading));
+                            for player in squad.players.clone() {
+                                let name = self
+                                    .world
+                                    .player(player)
+                                    .map(|footballer| footballer.name.clone())
+                                    .unwrap_or_else(|| format!("#{}", player.0));
+                                items.push(item(
+                                    format!("Quitar {name}"),
+                                    Action::Run(Command::RemoveCallUp(national, player)),
+                                ));
+                            }
+                        }
+                    } else {
+                        items.push(item(
+                            "Todavía no dirigís ninguna selección",
+                            Action::Heading,
                         ));
                     }
                 }
@@ -1881,6 +1958,39 @@ impl AppState {
                 let Some(team) = self.selected_team else {
                     return vec![item("Volver", Action::Back)];
                 };
+                // Una selección no tiene acciones de club: sólo convocatoria.
+                if rb_data::international::is_national_team(&self.world, team) {
+                    let mut items = vec![
+                        item(
+                            "Convocar jugador...",
+                            Action::Pick(PickTarget::CallUpNational(team)),
+                        ),
+                        item("Auto-convocar", Action::Run(Command::AutoCallUp(team))),
+                        item(
+                            "Alinear XI",
+                            Action::Prompt(PromptTarget::Lineup(team)),
+                        ),
+                        item(
+                            "Confirmar convocatoria",
+                            Action::Run(Command::ConfirmNationalSquad(team)),
+                        ),
+                    ];
+                    if let Some(squad) = self.world.national_squad(team) {
+                        for player in squad.players.clone() {
+                            let name = self
+                                .world
+                                .player(player)
+                                .map(|footballer| footballer.name.clone())
+                                .unwrap_or_else(|| format!("#{}", player.0));
+                            items.push(item(
+                                format!("Quitar {name}"),
+                                Action::Run(Command::RemoveCallUp(team, player)),
+                            ));
+                        }
+                    }
+                    items.push(item("Volver", Action::Back));
+                    return items;
+                }
                 let mut items = vec![
                     item(
                         "Crear jugador",
@@ -2111,20 +2221,25 @@ impl AppState {
             Screen::PlayerPicker => {
                 let mut items = self.picker_controls();
                 for player in self.sorted_players() {
-                    let team = player
-                        .team
-                        .map(|t| crate::text::team_short(&self.world, t))
-                        .unwrap_or_else(|| "LIB".into());
-                    items.push(item(
-                        format!(
-                            "{} · {} ({}, {})",
-                            team,
-                            player.name,
-                            player.position.short(),
-                            player.overall()
-                        ),
-                        Action::PickPlayer(player.id),
-                    ));
+                    let label = match self.pick_target {
+                        PickTarget::CallUpNational(_) => {
+                            crate::national::picker_label(&self.world, player.id)
+                        }
+                        _ => {
+                            let team = player
+                                .team
+                                .map(|t| crate::text::team_short(&self.world, t))
+                                .unwrap_or_else(|| "LIB".into());
+                            format!(
+                                "{} · {} ({}, {})",
+                                team,
+                                player.name,
+                                player.position.short(),
+                                player.overall()
+                            )
+                        }
+                    };
+                    items.push(item(label, Action::PickPlayer(player.id)));
                 }
                 items.push(item("Volver", Action::Back));
                 items
@@ -2363,14 +2478,27 @@ impl AppState {
                 .world
                 .player(player)
                 .map(|p| p.team != Some(team))
-                .unwrap_or(true),
+                .unwrap_or(true)
+                // Una selección no ficha jugadores: no es destino de transferencia.
+                && !rb_data::international::is_national_team(&self.world, team),
             _ => true,
         }
     }
 
     fn player_visible_in_picker(&self, player: &rb_data::Player) -> bool {
         match self.pick_target {
-            PickTarget::SignFreeAgentToTeam(_) => player.team.is_none(),
+            PickTarget::SignFreeAgentToTeam(team) => {
+                player.team.is_none()
+                    && !rb_data::international::is_national_team(&self.world, team)
+            }
+            PickTarget::CallUpNational(selection) => {
+                rb_data::international::player_eligible(&self.world, selection, player.id)
+                    && !self
+                        .world
+                        .national_squad(selection)
+                        .map(|squad| squad.contains(player.id))
+                        .unwrap_or(false)
+            }
             _ => true,
         }
     }
@@ -2528,11 +2656,24 @@ impl AppState {
         self.picker_path.reset();
         self.cursor = 0;
         match target {
-            PickTarget::SignFreeAgentToTeam(_) | PickTarget::TrainingPlayer => {
-                self.navigate(Screen::PlayerPicker)
-            }
+            PickTarget::SignFreeAgentToTeam(_)
+            | PickTarget::TrainingPlayer
+            | PickTarget::CallUpNational(_) => self.navigate(Screen::PlayerPicker),
             _ => self.navigate(Screen::TeamPicker),
         }
+    }
+
+    /// Mueve un jugador a un equipo desde el editor con las reglas del juego.
+    ///
+    /// Una selección nunca es destino: no ficha jugadores, se usa la
+    /// convocatoria ([`PickTarget::CallUpNational`]).
+    pub fn transfer_to(&mut self, player: PlayerId, team: TeamId) -> Result<(), String> {
+        if rb_data::international::is_national_team(&self.world, team) {
+            return Err(
+                "una selección nacional no ficha jugadores: usá la convocatoria".into(),
+            );
+        }
+        self.world.transfer_player(player, Some(team))
     }
 
     fn pick_team(&mut self, team: TeamId) -> Outcome {
@@ -2583,21 +2724,20 @@ impl AppState {
                     format!("{} quitado", text_name(&self.world, team))
                 })
             }
-            PickTarget::PlayerTeam(player) => {
-                match self.world.transfer_player(player, Some(team)) {
-                    Ok(()) => {
-                        self.finish_team_pick();
-                        self.info(format!(
-                            "jugador transferido a {}",
-                            text_name(&self.world, team)
-                        ))
-                    }
-                    Err(error) => self.error(error),
+            PickTarget::PlayerTeam(player) => match self.transfer_to(player, team) {
+                Ok(()) => {
+                    self.finish_team_pick();
+                    self.info(format!(
+                        "jugador transferido a {}",
+                        text_name(&self.world, team)
+                    ))
                 }
-            }
-            PickTarget::SignFreeAgentToTeam(_) | PickTarget::TrainingPlayer | PickTarget::None => {
-                Outcome::Redraw
-            }
+                Err(error) => self.error(error),
+            },
+            PickTarget::SignFreeAgentToTeam(_)
+            | PickTarget::TrainingPlayer
+            | PickTarget::CallUpNational(_)
+            | PickTarget::None => Outcome::Redraw,
         }
     }
 
@@ -2611,6 +2751,11 @@ impl AppState {
     fn pick_player(&mut self, player: PlayerId) -> Outcome {
         match self.pick_target {
             PickTarget::SignFreeAgentToTeam(team) => {
+                if rb_data::international::is_national_team(&self.world, team) {
+                    return self.error(
+                        "una selección nacional no ficha jugadores: usá la convocatoria",
+                    );
+                }
                 match self.world.transfer_player(player, Some(team)) {
                     Ok(()) => {
                         let name = self
@@ -2631,6 +2776,36 @@ impl AppState {
                 self.training.player = Some(player);
                 self.back();
                 self.info("jugador elegido para entrenar")
+            }
+            PickTarget::CallUpNational(selection) => {
+                let name = self
+                    .world
+                    .player(player)
+                    .map(|footballer| footballer.name.clone())
+                    .unwrap_or_else(|| format!("#{}", player.0));
+                // El tope configurado manda aunque `call_up` sólo conozca el máximo duro.
+                let limit = self.world.international.config.callup_size as usize;
+                let called = self
+                    .world
+                    .national_squad(selection)
+                    .map(|squad| squad.len())
+                    .unwrap_or(0);
+                if called >= limit {
+                    return self.error(format!(
+                        "la convocatoria de {} ya tiene {called} jugadores",
+                        text_name(&self.world, selection)
+                    ));
+                }
+                match self.world.call_up(selection, player) {
+                    Ok(()) => {
+                        // Se queda en el selector para convocar varios seguidos.
+                        self.info(format!(
+                            "{name} convocado por {}",
+                            text_name(&self.world, selection)
+                        ))
+                    }
+                    Err(error) => self.error(error),
+                }
             }
             _ => Outcome::Redraw,
         }
@@ -3204,6 +3379,8 @@ impl AppState {
             Command::DeletePlayer(player) => {
                 if self.world.remove_player(player).is_some() {
                     self.selected_player = None;
+                    // La baja limpia convocatorias (en rb-data) y alineaciones.
+                    crate::national::prune_world_lineups(&mut self.lineups, &self.world);
                     self.back();
                     self.info("jugador eliminado")
                 } else {
@@ -3298,6 +3475,10 @@ impl AppState {
                     return self.error("no hay equipos en el mundo");
                 };
                 let seed = self.next_seed();
+                // Las selecciones y sus competiciones deben existir antes de
+                // armar la temporada de la carrera.
+                self.world.ensure_international();
+                crate::national::ensure_ai_callups(&mut self.world);
                 match Career::new(&self.world, team, seed) {
                     Ok(career) => {
                         self.career = Some(career);
@@ -3344,6 +3525,9 @@ impl AppState {
                         return self.error(error);
                     }
                 };
+                // Los retiros pudieron vaciar convocatorias: se poda la
+                // alineación de las selecciones contra la lista nueva.
+                crate::national::prune_world_lineups(&mut self.lineups, &self.world);
                 self.career = Some(career);
                 self.info(message)
             }
@@ -3479,10 +3663,20 @@ impl AppState {
                 let Some(mut career) = self.career.take() else {
                     return self.error("no hay carrera activa");
                 };
-                let result = career.accept_national_offer(index);
+                let result = career.accept_national_offer(&mut self.world, index);
+                let national = career.national_team;
                 self.career = Some(career);
                 match result {
-                    Ok(message) => self.info(message),
+                    Ok(message) => {
+                        if let Some(national) = national {
+                            crate::national::prune_lineup(
+                                &mut self.lineups,
+                                &self.world,
+                                national,
+                            );
+                        }
+                        self.info(message)
+                    }
                     Err(error) => self.error(error),
                 }
             }
@@ -3491,6 +3685,36 @@ impl AppState {
                     career.decline_national_offers();
                 }
                 self.info("ofertas de selección descartadas")
+            }
+            Command::AutoCallUp(selection) => {
+                match crate::national::auto_callup(&mut self.world, selection) {
+                    Ok(count) => {
+                        crate::national::prune_lineup(
+                            &mut self.lineups,
+                            &self.world,
+                            selection,
+                        );
+                        self.info(format!("{count} jugadores convocados"))
+                    }
+                    Err(error) => self.error(error),
+                }
+            }
+            Command::RemoveCallUp(selection, player) => {
+                match crate::national::remove_callup(
+                    &mut self.world,
+                    &mut self.lineups,
+                    selection,
+                    player,
+                ) {
+                    Ok(message) => self.info(message),
+                    Err(error) => self.error(error),
+                }
+            }
+            Command::ConfirmNationalSquad(selection) => {
+                match crate::national::confirm_callup(&mut self.world, selection) {
+                    Ok(message) => self.info(message),
+                    Err(error) => self.error(error),
+                }
             }
             Command::EndCareer => {
                 self.career = None;
@@ -3697,16 +3921,34 @@ impl AppState {
     /// partido del equipo propio jugado en la ventana, se registra tal cual;
     /// el resto de la fecha se simula igual.
     pub fn advance_career_round_with(&mut self, played: Option<rb_comp::MatchResult>) -> Outcome {
+        let team = self.career.as_ref().map(|career| career.team);
+        self.advance_career_round_with_team(
+            played.and_then(|result| team.map(|team| (team, result))),
+        )
+    }
+
+    /// Como [`AppState::advance_career_round_with`], pero el resultado jugado
+    /// en la ventana puede ser del club **o** de la selección dirigida. `team`
+    /// identifica cuál de los dos jugó.
+    pub fn advance_career_round_with_team(
+        &mut self,
+        played: Option<(TeamId, rb_comp::MatchResult)>,
+    ) -> Outcome {
         let Some(mut career) = self.career.take() else {
             return self.error("no hay carrera activa");
         };
         let seed = self.next_seed();
-        let injected = played.and_then(|result| {
+        let injected = played.and_then(|(team, result)| {
             career
-                .next_match_fixture()
-                .map(|(competition, index, _)| (competition, index, result))
+                .fixture_for(team)
+                .map(|(competition, index, _)| crate::national::InjectedResult {
+                    team,
+                    competition,
+                    index,
+                    result,
+                })
         });
-        let message = match career.play_next_round_with_plans_and_result(
+        let message = match career.play_next_round_with_window_result(
             &mut self.world,
             seed,
             &self.gameplans,
@@ -4913,5 +5155,60 @@ mod tests {
         assert_eq!(second.profile.stats.matches_won, 1);
         assert_eq!(second.profile.drill_record("Pases").unwrap().best, 33);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn callup_picker_lists_only_eligible_uncalled_players() {
+        use rb_data::international::{national_teams, player_eligible};
+
+        let mut state = AppState::sample();
+        let selection = national_teams(&state.world)[0].team;
+        state.open_picker(PickTarget::CallUpNational(selection));
+        assert_eq!(state.screen, Screen::PlayerPicker);
+
+        let visible: Vec<PlayerId> = state.sorted_players().iter().map(|p| p.id).collect();
+        assert!(!visible.is_empty());
+        assert!(visible
+            .iter()
+            .all(|id| player_eligible(&state.world, selection, *id)));
+        assert!(visible.iter().all(|id| !state
+            .world
+            .national_squad(selection)
+            .map(|squad| squad.contains(*id))
+            .unwrap_or(false)));
+
+        let chosen = visible[0];
+        let club_before = state.world.player(chosen).unwrap().team;
+        state.pick_player(chosen);
+        assert!(state
+            .world
+            .national_squad(selection)
+            .unwrap()
+            .contains(chosen));
+        // Convocar no cambia el club del jugador.
+        assert_eq!(state.world.player(chosen).unwrap().team, club_before);
+        // Ya convocado: sale del pool del selector.
+        assert!(!state.sorted_players().iter().any(|p| p.id == chosen));
+    }
+
+    #[test]
+    fn national_squad_screen_has_no_club_actions() {
+        use rb_data::international::national_teams;
+
+        let mut state = AppState::sample();
+        let selection = national_teams(&state.world)[0].team;
+        state.selected_team = Some(selection);
+        state.navigate(Screen::TeamSquad);
+        let labels: Vec<String> = state
+            .menu_items()
+            .into_iter()
+            .map(|item| item.label)
+            .collect();
+        assert!(labels.iter().any(|label| label.contains("Convocar")));
+        assert!(labels.iter().any(|label| label.contains("Auto-convocar")));
+        assert!(!labels.iter().any(|label| label.contains("Crear jugador")));
+        assert!(!labels
+            .iter()
+            .any(|label| label.contains("Fichar agente libre")));
     }
 }

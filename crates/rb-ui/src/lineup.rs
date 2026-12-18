@@ -504,17 +504,25 @@ pub fn formation_of(world: &World, team: TeamId) -> Formation {
 }
 
 /// Jugadores del plantel del equipo.
+///
+/// Usa [`World::match_squad`]: para un club es su plantel y para una selección
+/// es la convocatoria válida (los convocados pueden jugar en clubes distintos o
+/// estar libres).
 pub fn squad_players(world: &World, team: TeamId) -> Vec<PlayerId> {
-    world.players_of(team).iter().map(|player| player.id).collect()
+    world.match_squad(team)
 }
 
 /// Jugador del plantel por dorsal (o el primero si no hay match).
 pub fn player_by_number(world: &World, team: TeamId, number: u32) -> Option<PlayerId> {
     world
-        .players_of(team)
+        .match_squad(team)
         .into_iter()
-        .find(|player| player.number as u32 == number)
-        .map(|player| player.id)
+        .find(|id| {
+            world
+                .player(*id)
+                .map(|player| player.number as u32 == number)
+                .unwrap_or(false)
+        })
 }
 
 fn is_goalkeeper(world: &World, id: PlayerId) -> bool {

@@ -24,6 +24,7 @@ pub mod lineup;
 pub mod main_menu;
 pub mod match_mode;
 pub mod multiplayer;
+pub mod national;
 pub mod party;
 pub mod picker;
 pub mod playbook;
@@ -118,6 +119,12 @@ pub use match_mode::{
 pub use multiplayer::{
     slot_color, slot_label, KeyboardBlock, MatchMode, MultiplayerSetup, Seat, SlotDevice,
     MAX_GAMEPADS,
+};
+pub use national::{
+    available_players, best_callup, callup_lines, confirm_callup, eligible_lines,
+    eligible_players, ensure_ai_callups, ensure_callup, grouped_callup, hub_lines, line_quotas,
+    prune_lineup, prune_world_lineups, remove_callup, suggested_captain, window_lines,
+    CallupLine, InjectedResult, NationalRecord, CALLUP_SHAPE,
 };
 pub use playbook::{
     assignment_contexts, pitch_tokens, role_spot, trigger_label, trigger_play, AssignmentContext,

@@ -853,9 +853,10 @@ fn play_legend_round(
     Ok(true)
 }
 
-/// Juega en la ventana el próximo partido del club de la carrera y aplica el
-/// resultado a la fecha. Devuelve false si no hay partido que jugar en la
-/// fecha en curso (entonces el comando avanza la jornada simulando).
+/// Juega en la ventana el próximo partido del club de la carrera (o de la
+/// selección dirigida, en ventana internacional) y aplica el resultado a la
+/// fecha. Devuelve false si no hay partido que jugar en la fecha en curso
+/// (entonces el comando avanza la jornada simulando).
 fn play_career_round(
     state: &mut AppState,
     window: &mut Window,
@@ -863,17 +864,18 @@ fn play_career_round(
     theme: &Theme,
     audio: &mut AudioEngine,
 ) -> io::Result<bool> {
-    let fixture = state.career.as_ref().and_then(|career| {
-        career
-            .next_match_fixture()
-            .filter(|(_, _, scheduled)| Some(scheduled.date) == career.next_date())
-    });
-    let Some((competition, _, scheduled)) = fixture else {
+    let fixture = state
+        .career
+        .as_ref()
+        .and_then(|career| career.next_window_fixture());
+    let Some((user_team, competition, _, scheduled)) = fixture else {
         return Ok(false);
     };
-    let career = state.career.as_ref().expect("carrera activa");
-    let human_side = if scheduled.home == career.team { 0 } else { 1 };
-    let rules = career_match_rules(&state.world, career, &scheduled);
+    let human_side = if scheduled.home == user_team { 0 } else { 1 };
+    let rules = {
+        let career = state.career.as_ref().expect("carrera activa");
+        career_match_rules(&state.world, career, &scheduled)
+    };
     let seed = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
@@ -881,6 +883,7 @@ fn play_career_round(
     // Contexto del torneo para el relato (ronda, tabla, racha y últimos
     // resultados del equipo en la temporada de la carrera).
     let narrative = {
+        let career = state.career.as_ref().expect("carrera activa");
         let competition_name = state
             .world
             .competition(competition)
@@ -907,12 +910,15 @@ fn play_career_round(
         // Igual que en competición: se puede jugar el partido o simularlo.
         allow_simulate: true,
     };
-    info.breadcrumb = format!(
-        "Carrera · temporada {} · fecha {} · vs {}",
-        career.season,
-        career.round + 1,
-        team_name(&state.world, info.rival_team())
-    );
+    info.breadcrumb = {
+        let career = state.career.as_ref().expect("carrera activa");
+        format!(
+            "Carrera · temporada {} · fecha {} · vs {}",
+            career.season,
+            career.round + 1,
+            team_name(&state.world, info.rival_team())
+        )
+    };
     info.context = if info.human_side() == 0 {
         "LOCAL".into()
     } else {
@@ -950,7 +956,7 @@ fn play_career_round(
     };
     // La carrera lee el libro de planes al jugar la fecha.
     state.gameplans = GamePlanBook::load(&state.save_dir);
-    let _ = state.advance_career_round_with(Some(score.to_result()));
+    let _ = state.advance_career_round_with_team(Some((user_team, score.to_result())));
     Ok(true)
 }
 
@@ -5866,6 +5872,13 @@ fn draw_hint_group(
 fn hero_team(state: &AppState) -> Option<TeamId> {
     let candidate = match state.screen {
         Screen::FriendlySetup | Screen::ControlsSetup => state.friendly_home.or(state.friendly_away),
+        // La pantalla de selección muestra a la selección dirigida.
+        Screen::CareerNational => state
+            .career
+            .as_ref()
+            .and_then(|career| career.national_team)
+            .or(state.career_team)
+            .or(state.selected_team),
         Screen::CareerHub
         | Screen::CareerTable
         | Screen::CareerMarket

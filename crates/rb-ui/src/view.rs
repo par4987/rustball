@@ -581,6 +581,10 @@ fn detail_lines(state: &AppState) -> Vec<String> {
             Some(career) => career.week_lines(&state.world),
             None => vec!["No hay carrera activa.".into()],
         },
+        crate::screen::Screen::CareerNational => match &state.career {
+            Some(career) => crate::national::hub_lines(&state.world, career, &state.lineups),
+            None => vec!["No hay carrera activa.".into()],
+        },
         crate::screen::Screen::CareerJobs => match &state.career {
             Some(career) => {
                 let mut lines = vec![
@@ -872,6 +876,21 @@ fn detail_lines(state: &AppState) -> Vec<String> {
             None => vec!["No hay equipo seleccionado.".into()],
         },
         crate::screen::Screen::TeamSquad => match state.selected_team.and_then(|id| state.world.team(id)) {
+            Some(team) if rb_data::international::is_national_team(&state.world, team.id) => {
+                let mut lines = vec![format!(
+                    "{} · selección nacional · convocatoria",
+                    team.name
+                )];
+                lines.extend(crate::national::callup_lines(&state.world, team.id));
+                lines.push(String::new());
+                lines.extend(crate::national::eligible_lines(&state.world, team.id, 6));
+                lines.push(String::new());
+                lines.push(format!(
+                    "Alineación: {}",
+                    state.lineup(team.id).summary(&state.world)
+                ));
+                lines
+            }
             Some(team) => {
                 let squad = state.world.players_of(team.id);
                 let average = if squad.is_empty() {

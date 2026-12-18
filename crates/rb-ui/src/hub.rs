@@ -165,7 +165,8 @@ pub fn kind_for_screen(screen: Screen) -> CardKind {
         | Screen::CareerHistory
         | Screen::CareerJobs
         | Screen::CareerAcademy
-        | Screen::CareerWeek => CardKind::Career,
+        | Screen::CareerWeek
+        | Screen::CareerNational => CardKind::Career,
         Screen::LegendSetup
         | Screen::LegendHub
         | Screen::LegendStats
@@ -234,6 +235,9 @@ pub fn kind_for_command(command: &Command) -> CardKind {
         | Command::CareerTalk(_, _)
         | Command::AcceptNationalOffer(_)
         | Command::DeclineNationalOffers
+        | Command::AutoCallUp(_)
+        | Command::RemoveCallUp(_, _)
+        | Command::ConfirmNationalSquad(_)
         | Command::EndCareer
         | Command::LoadCareer(_) => CardKind::Career,
         Command::StartLegend
@@ -310,6 +314,7 @@ pub fn hint_for_screen(screen: Screen) -> &'static str {
         Screen::CareerJobs => "Ofertas de trabajo",
         Screen::CareerAcademy => "Cantera y desarrollo",
         Screen::CareerWeek => "Semana de trabajo",
+        Screen::CareerNational => "Convocatoria de selección",
         Screen::LegendSetup => "Creá tu jugador",
         Screen::LegendHub => "Tu carrera como jugador",
         Screen::LegendStats => "Estadísticas de la leyenda",
@@ -390,6 +395,9 @@ pub fn hint_for_command(command: &Command) -> &'static str {
         Command::CareerTalk(_, _) => "Hablá con el plantel",
         Command::AcceptNationalOffer(_) => "Aceptá la selección",
         Command::DeclineNationalOffers => "Rechazá las selecciones",
+        Command::AutoCallUp(_) => "Armá la convocatoria automática",
+        Command::RemoveCallUp(_, _) => "Quitá al convocado",
+        Command::ConfirmNationalSquad(_) => "Confirmá la convocatoria",
         Command::EndCareer => "Terminá la carrera",
         Command::StartLegend => "Arrancá la leyenda",
         Command::AdvanceLegendRound => "Jugá la fecha",

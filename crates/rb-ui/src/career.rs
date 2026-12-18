@@ -54,7 +54,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use rb_comp::{
-    CompetitionId, LeagueTable, MatchResult, Season, SeasonConfig, SeasonReport, TableEntry,
+    apply_international_changes, CompetitionId, LeagueTable, MatchResult, Season, SeasonConfig,
+    SeasonReport, TableEntry,
 };
 use rb_core::json::Json;
 use rb_core::rng::Rng;
@@ -80,6 +81,7 @@ use crate::contracts::{
 };
 use crate::gameplan::GamePlanBook;
 use crate::match_mode::{shootout, simulate_match_with_plans};
+use crate::national::{self, InjectedResult, NationalRecord};
 use crate::save::sanitize_name;
 use crate::transfers::{
     ai_transfer_round, asking_price, generate_incoming_offers, negotiate_contract, negotiate_fee,
@@ -387,6 +389,11 @@ pub struct Career {
     pub national_offers: Vec<NationalOffer>,
     /// Selección nacional que dirige el técnico, si aceptó una oferta.
     pub national_team: Option<TeamId>,
+    /// Historial de la selección dirigida, agregado por temporada. Separado
+    /// del historial del club.
+    pub national_records: Vec<NationalRecord>,
+    /// Títulos ganados con selecciones, separados de los del club.
+    pub national_trophies: Vec<CareerTrophy>,
     /// Última charla dada.
     pub last_talk: Option<TalkOutcome>,
     /// Jornada de la última charla: se permite una por jornada.
@@ -471,6 +478,8 @@ impl Career {
             staff: CoachingStaff::sample(seed, team),
             national_offers: Vec::new(),
             national_team: None,
+            national_records: Vec::new(),
+            national_trophies: Vec::new(),
             last_talk: None,
             last_talk_round: None,
             season_state,
@@ -546,14 +555,19 @@ impl Career {
         self.season_state.next_match(self.team).cloned()
     }
 
-    /// Próximo partido del equipo con la competición y el índice que ocupa en
-    /// la temporada compartida. Permite inyectar el resultado jugado en la
-    /// ventana (ver [`Career::play_next_round_with_plans_and_result`]).
-    pub fn next_match_fixture(&self) -> Option<(CompetitionId, usize, rb_comp::SeasonMatch)> {
+    /// Próximo partido de `team` con la competición y el índice que ocupa en la
+    /// temporada compartida.
+    ///
+    /// Es la base de [`Career::next_match_fixture`] (club) y de
+    /// [`Career::next_national_fixture`] (selección dirigida).
+    pub fn fixture_for(
+        &self,
+        team: TeamId,
+    ) -> Option<(CompetitionId, usize, rb_comp::SeasonMatch)> {
         let mut best: Option<(CompetitionId, usize, rb_comp::SeasonMatch)> = None;
         for competition in &self.season_state.competitions {
             for (index, scheduled) in competition.matches.iter().enumerate() {
-                if scheduled.result.is_some() || !scheduled.involves(self.team) {
+                if scheduled.result.is_some() || !scheduled.involves(team) {
                     continue;
                 }
                 let better = match &best {
@@ -566,6 +580,13 @@ impl Career {
             }
         }
         best
+    }
+
+    /// Próximo partido del equipo con la competición y el índice que ocupa en
+    /// la temporada compartida. Permite inyectar el resultado jugado en la
+    /// ventana (ver [`Career::play_next_round_with_plans_and_result`]).
+    pub fn next_match_fixture(&self) -> Option<(CompetitionId, usize, rb_comp::SeasonMatch)> {
+        self.fixture_for(self.team)
     }
 
     /// Rival del próximo partido (el otro equipo del encuentro).
@@ -644,6 +665,26 @@ impl Career {
         coach: CoachSettings,
         injected: Option<(CompetitionId, usize, MatchResult)>,
     ) -> Result<Vec<CareerMatch>, String> {
+        let injected = injected.map(|(competition, index, result)| InjectedResult {
+            team: self.team,
+            competition,
+            index,
+            result,
+        });
+        self.play_next_round_with_window_result(world, seed, plans, coach, injected)
+    }
+
+    /// Como [`Career::play_next_round_with_plans`], pero acepta el resultado de
+    /// un partido jugado en la ventana para el club **o** para la selección
+    /// dirigida ([`InjectedResult`]).
+    pub fn play_next_round_with_window_result(
+        &mut self,
+        world: &mut World,
+        seed: u64,
+        plans: &GamePlanBook,
+        coach: CoachSettings,
+        injected: Option<InjectedResult>,
+    ) -> Result<Vec<CareerMatch>, String> {
         self.play_next_round_inner(world, seed, Some(plans), coach, injected)
     }
 
@@ -653,7 +694,7 @@ impl Career {
         seed: u64,
         plans: Option<&GamePlanBook>,
         coach: CoachSettings,
-        injected: Option<(CompetitionId, usize, MatchResult)>,
+        injected: Option<InjectedResult>,
     ) -> Result<Vec<CareerMatch>, String> {
         if self.finished {
             return Err("la temporada ya terminó".into());
@@ -687,14 +728,11 @@ impl Career {
             // El partido propio ya se jugó fuera (ventana): se usa tal cual.
             let from_window = matches!(
                 injected,
-                Some((played_competition, played_index, _))
-                    if played_competition == competition && played_index == index
+                Some(played) if played.competition == competition && played.index == index
             );
             let mut result = match injected {
-                Some((played_competition, played_index, result))
-                    if played_competition == competition && played_index == index =>
-                {
-                    result
+                Some(played) if played.competition == competition && played.index == index => {
+                    played.result
                 }
                 _ => match plans {
                     // El partido propio usa el motor detallado con los planes.
@@ -709,6 +747,21 @@ impl Career {
                         coach.enabled(CoachMode::Career),
                     )
                     .result(),
+                    // El partido de la selección dirigida también es del usuario.
+                    Some(plans) if self.national_team.is_some_and(|team| scheduled.involves(team)) => {
+                        let national = self.national_team.expect("recién comprobado");
+                        simulate_match_with_plans(
+                            world,
+                            scheduled.home,
+                            scheduled.away,
+                            &rules,
+                            match_seed,
+                            plans,
+                            &[national],
+                            coach.enabled(CoachMode::Career),
+                        )
+                        .result()
+                    }
                     _ => quick_simulate(world, scheduled.home, scheduled.away, &rules, match_seed)
                         .to_result(),
                 },
@@ -737,6 +790,7 @@ impl Career {
                 self.season_state
                     .record_result(competition, index, result)?;
             }
+            self.register_national_match(scheduled.home, scheduled.away, result);
             played.push(CareerMatch {
                 round: self.round,
                 home: scheduled.home,
@@ -1085,8 +1139,14 @@ impl Career {
     ///
     /// La carrera sigue en el club: la selección se dirige en paralelo, como
     /// permiten los juegos de gestión. Suma la mitad del sueldo de la
-    /// selección al contrato del técnico, reputación y confianza.
-    pub fn accept_national_offer(&mut self, index: usize) -> Result<String, String> {
+    /// selección al contrato del técnico, reputación y confianza, y genera la
+    /// primera convocatoria (balanceada por puesto) para que se pueda jugar la
+    /// próxima ventana internacional.
+    pub fn accept_national_offer(
+        &mut self,
+        world: &mut World,
+        index: usize,
+    ) -> Result<String, String> {
         if self.round != 0 || !self.results.is_empty() {
             return Err("solo se puede aceptar en la pretemporada".into());
         }
@@ -1099,20 +1159,51 @@ impl Career {
             .cloned()
             .ok_or("oferta de selección inexistente")?;
         self.national_team = Some(offer.team);
+        // Convocatoria inicial: la mejor balanceada por línea. El usuario la
+        // edita después desde la pantalla de selección.
+        let called = national::auto_callup(world, offer.team).unwrap_or(0);
+        // El calendario de la pretemporada se rearma con ventanas
+        // internacionales para que los partidos de selección no se crucen con
+        // los de clubes (todavía no se jugó ninguna fecha).
+        self.refresh_calendar_for_national(world)?;
         self.manager_wage = self.manager_wage.saturating_add(offer.wage / 2);
         self.reputation = self.reputation.saturating_add(2).min(99);
         self.board_confidence = adjust_board_confidence(self.board_confidence, 5);
         self.national_offers.clear();
         Ok(format!(
-            "dirigís la selección de {} · sueldo extra {}",
+            "dirigís la selección de {} · sueldo extra {} · {} convocados",
             offer.country,
-            offer.wage / 2
+            offer.wage / 2,
+            called
         ))
     }
 
     /// Descarta las ofertas de selección.
     pub fn decline_national_offers(&mut self) {
         self.national_offers.clear();
+    }
+
+    /// Rearma el calendario de la temporada en curso con ventanas
+    /// internacionales si dirigís una selección.
+    ///
+    /// Sólo vale en pretemporada (sin fechas jugadas): los partidos de clubes
+    /// se corren fuera de las ventanas y los de selecciones se agrupan ahí,
+    /// así un convocado no juega dos partidos el mismo día.
+    pub fn refresh_calendar_for_national(&mut self, world: &World) -> Result<(), String> {
+        if self.round != 0 || !self.results.is_empty() {
+            return Err("sólo se puede rearmar el calendario en la pretemporada".into());
+        }
+        let config = SeasonConfig {
+            start: self.season_state.config.start,
+            international_windows: if self.national_team.is_some() {
+                national::international_windows(self.season)
+            } else {
+                Vec::new()
+            },
+            ..self.season_state.config.clone()
+        };
+        self.season_state = Season::from_world(world, self.season, config)?;
+        Ok(())
     }
 
     /// Texto de la pantalla de la semana de trabajo.
@@ -1140,6 +1231,10 @@ impl Career {
         lines.extend(self.project_lines(world));
         lines.push(String::new());
         lines.extend(self.national_offer_lines(world));
+        if self.national_team.is_some() {
+            lines.push(String::new());
+            lines.extend(self.national_summary_lines(world));
+        }
         lines
     }
 
@@ -1441,6 +1536,18 @@ impl Career {
 
         // Ascensos y descensos sobre las competiciones del mundo.
         apply_division_changes(world, &report);
+        // Selecciones: guarda la edición del ciclo jugada y suma los títulos
+        // internacionales al palmarés de selección (separado del club).
+        let national_titles_before = self.national_trophies.len();
+        self.register_national_trophies(world, &report);
+        if self.national_trophies.len() > national_titles_before {
+            // Ganar un torneo internacional también suma prestigio.
+            self.reputation = (self.reputation as i16 + 5).clamp(1, 99) as u8;
+        }
+        apply_international_changes(world, &report);
+        // Convocatorias de la IA para las selecciones sin lista. Las que ya
+        // tienen convocatoria (la del usuario incluida) no se tocan.
+        national::ensure_ai_callups(world);
 
         // Nueva temporada: mismo motor, calendario nuevo.
         self.season += 1;
@@ -1468,6 +1575,12 @@ impl Career {
 
         let config = SeasonConfig {
             start: GameDate::new(self.season, 7, 1),
+            // Con una selección dirigida se reservan ventanas internacionales.
+            international_windows: if self.national_team.is_some() {
+                national::international_windows(self.season)
+            } else {
+                Vec::new()
+            },
             ..self.season_state.config.clone()
         };
         self.season_state = Season::from_world(world, self.season, config)?;
@@ -1796,6 +1909,21 @@ impl Career {
                     .map(|team| crate::text::team_short(world, team))
                     .unwrap_or_else(|| "s/d".into())
             ));
+        }
+        // Palmarés de selección: separado del club.
+        if !self.national_trophies.is_empty() || !self.national_records.is_empty() {
+            lines.push(String::new());
+            lines.push(format!(
+                "Selección: {} títulos · {} temporadas dirigidas",
+                self.national_trophies.len(),
+                self.national_records.len()
+            ));
+            for trophy in self.national_trophies.iter().rev().take(6) {
+                lines.push(format!("· {}", trophy.label()));
+            }
+            for record in self.national_records.iter().rev().take(6) {
+                lines.push(format!("· {}", record.label()));
+            }
         }
         lines
     }
@@ -2759,6 +2887,24 @@ impl Career {
                     .unwrap_or(Json::Null),
             ),
             (
+                "national_records",
+                jarr(
+                    self.national_records
+                        .iter()
+                        .map(NationalRecord::to_json)
+                        .collect(),
+                ),
+            ),
+            (
+                "national_trophies",
+                jarr(
+                    self.national_trophies
+                        .iter()
+                        .map(CareerTrophy::to_json)
+                        .collect(),
+                ),
+            ),
+            (
                 "last_talk",
                 self.last_talk
                     .as_ref()
@@ -2904,6 +3050,25 @@ impl Career {
                     .collect::<Result<_, _>>()?,
             },
             national_team: opt_u32(j, "national_team")?.map(TeamId),
+            // Palmarés e historial de selección: opcionales para guardados viejos.
+            national_records: match j.get("national_records") {
+                None | Some(Json::Null) => Vec::new(),
+                Some(value) => value
+                    .as_arr()
+                    .ok_or("'national_records' no es una lista")?
+                    .iter()
+                    .map(NationalRecord::from_json)
+                    .collect::<Result<_, _>>()?,
+            },
+            national_trophies: match j.get("national_trophies") {
+                None | Some(Json::Null) => Vec::new(),
+                Some(value) => value
+                    .as_arr()
+                    .ok_or("'national_trophies' no es una lista")?
+                    .iter()
+                    .map(CareerTrophy::from_json)
+                    .collect::<Result<_, _>>()?,
+            },
             last_talk: match j.get("last_talk") {
                 None | Some(Json::Null) => None,
                 Some(value) => Some(TalkOutcome::from_json(value)?),
@@ -4780,7 +4945,7 @@ mod tests {
 
     #[test]
     fn national_offers_need_reputation_and_achievements() {
-        let (world, mut career) = career_for_sample();
+        let (mut world, mut career) = career_for_sample();
         career.reputation = 20;
         career.trophies.clear();
         career.history.clear();
@@ -4795,10 +4960,14 @@ mod tests {
         });
         assert!(career.refresh_national_offers(&world) > 0);
         let offer = career.national_offers[0].clone();
-        let message = career.accept_national_offer(0).unwrap();
+        let message = career.accept_national_offer(&mut world, 0).unwrap();
         assert!(message.contains(&offer.country));
         assert_eq!(career.national_team, Some(offer.team));
         assert!(career.national_offers.is_empty());
+        // Aceptar la oferta deja la convocatoria armada.
+        let squad = world.national_squad(offer.team).expect("convocatoria");
+        assert!(!squad.is_empty());
+        assert!(squad.is_ready(&world));
         // Con una selección ya dirigida no hay ofertas nuevas.
         assert_eq!(career.refresh_national_offers(&world), 0);
         assert!(!career.national_offer_lines(&world).is_empty());
