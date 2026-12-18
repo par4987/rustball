@@ -1006,6 +1006,136 @@ pub fn draw_celebration_tag(fb: &mut Framebuffer, label: &str, color: Color, ela
 }
 
 // ---------------------------------------------------------------------------
+// Festejo: confeti, bengalas y flashes
+// ---------------------------------------------------------------------------
+
+/// Hash entero determinista para repartir partículas sin RNG con estado.
+fn hash32(mut x: u32) -> u32 {
+    x ^= x >> 16;
+    x = x.wrapping_mul(0x85EB_CA6B);
+    x ^= x >> 13;
+    x = x.wrapping_mul(0xC2B2_AE35);
+    x ^= x >> 16;
+    x
+}
+
+/// Confeti del festejo: papelitos de colores que caen en abanico desde arriba.
+///
+/// Cada partícula sale de un hash de su índice y del tiempo: sin estado ni RNG,
+/// el mismo cuadro dibuja exactamente el mismo confeti. `intensity` 0..1 escala
+/// la cantidad y `colors` es la paleta (normalmente los colores de los equipos).
+pub fn draw_confetti(fb: &mut Framebuffer, time: f32, intensity: f32, colors: &[Color]) {
+    let time = non_negative(time);
+    let intensity = unit(intensity);
+    let width = fb.width() as i32;
+    let height = fb.height() as i32;
+    if width < 4 || height < 4 || intensity <= 0.0 || colors.is_empty() {
+        return;
+    }
+    let count = (120.0 * intensity) as u32;
+    let w = width as f32;
+    let h = height as f32;
+    for index in 0..count {
+        let a = hash32(index.wrapping_mul(0x9E37_79B9) ^ 0x51ED_2701);
+        let b = hash32(a ^ 0xC2B2_AE35);
+        let c = hash32(b ^ 0x1656_67B1);
+        // Caída con deriva y vaivén: el papelito no baja en línea recta.
+        let fall = 38.0 + (b % 70) as f32;
+        let drift = ((a % 90) as f32 - 45.0) * 0.6;
+        let sway = (time * 1.6 + (c % 628) as f32 / 100.0).sin() * 9.0;
+        let y = ((b % 1000) as f32 / 1000.0 * h + fall * time).rem_euclid(h);
+        // Sólo la parte alta del cuadro: el confeti cae sobre el festejo.
+        if y > h * 0.78 {
+            continue;
+        }
+        let x = ((a % 1000) as f32 / 1000.0 * w + drift * time + sway).rem_euclid(w);
+        let color = colors[(c as usize) % colors.len()];
+        // El papelito gira: el brillo cambia con el tiempo.
+        let flip = (time * 7.0 + (a % 100) as f32).sin().abs();
+        let shade = 0.75 + 0.45 * flip;
+        let piece_w = 2 + (b % 2) as i32;
+        fb.fill_rect(x as i32, y as i32, piece_w, 2, color.shade(shade));
+    }
+}
+
+/// Humo de bengalas del festejo: columnas que suben desde la tribuna con un
+/// núcleo encendido. Determinista en el tiempo; `tint` es el color del fuego.
+pub fn draw_flare_smoke(fb: &mut Framebuffer, time: f32, intensity: f32, tint: Color) {
+    let time = non_negative(time);
+    let intensity = unit(intensity);
+    let width = fb.width() as i32;
+    let height = fb.height() as i32;
+    if width < 8 || height < 8 || intensity <= 0.0 {
+        return;
+    }
+    let count = (10.0 * intensity) as u32;
+    let w = width as f32;
+    let h = height as f32;
+    for index in 0..count {
+        let a = hash32(index.wrapping_mul(0xD1B5_4A35) ^ 0xB529_7A4D);
+        let b = hash32(a ^ 0x68E3_1DA4);
+        let base_x = (a % 1000) as f32 / 1000.0 * w;
+        // La bengala arde en la tribuna, arriba del césped.
+        let base_y = h * (0.16 + 0.22 * ((b % 1000) as f32 / 1000.0));
+        let speed = 0.10 + 0.10 * ((a >> 8) % 100) as f32 / 100.0;
+        let cycle = (time * speed + (b % 100) as f32 / 100.0).rem_euclid(1.0);
+        let rise = cycle * h * 0.20;
+        let x = base_x + (time * 7.0 + a as f32).sin() * 3.0 * cycle;
+        let y = base_y - rise;
+        // Columna de humo: bocanadas que crecen y se desvanecen al subir.
+        for puff in 0..3 {
+            let t = (cycle - puff as f32 * 0.08).max(0.0);
+            let radius = (2.0 + t * 16.0) as i32;
+            let alpha = (1.0 - t) * 0.16 * intensity;
+            if alpha <= 0.01 {
+                continue;
+            }
+            soft_disc(
+                fb,
+                x as i32 + (puff as i32 - 1) * 2,
+                y as i32 + puff as i32 * 3,
+                radius,
+                Color::rgb(168, 172, 180),
+                alpha,
+            );
+        }
+        // Núcleo encendido de la bengala: fuego que parpadea.
+        let flicker = 0.6 + 0.4 * (time * 17.0 + a as f32 * 0.01).sin().abs();
+        let glow = (0.5 + 0.5 * (1.0 - cycle)).clamp(0.0, 1.0);
+        let fire = tint.lerp(Color::WHITE, 0.35);
+        fb.blend_pixel(x as i32, base_y as i32, fire, 0.85 * glow * flicker * intensity);
+        if glow * intensity > 0.4 {
+            fb.blend_pixel(
+                x as i32,
+                base_y as i32 - 1,
+                Color::rgb(255, 236, 190),
+                0.5 * flicker,
+            );
+        }
+    }
+}
+
+/// Disco suave de humo: se apaga hacia el borde en vez de cortar en círculo.
+fn soft_disc(fb: &mut Framebuffer, cx: i32, cy: i32, radius: i32, color: Color, alpha: f32) {
+    let radius = radius.clamp(1, 24);
+    let r2 = (radius * radius) as f32;
+    for dy in -radius..=radius {
+        for dx in -radius..=radius {
+            let d2 = (dx * dx + dy * dy) as f32;
+            if d2 > r2 {
+                continue;
+            }
+            let falloff = 1.0 - (d2 / r2).sqrt();
+            let a = alpha * falloff * falloff;
+            if a <= 0.004 {
+                continue;
+            }
+            fb.blend_pixel(cx + dx, cy + dy, color, a);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
 
@@ -1022,6 +1152,73 @@ mod tests {
             (5, Vec2::new(40.0, 20.0)),
             (6, Vec2::new(90.0, 50.0)),
         ]
+    }
+
+    /// Confeti y bengalas: deterministas, con intensidad 0 no pintan nada y
+    /// ocupan una parte acotada del cuadro incluso con tiempos rotos.
+    #[test]
+    fn celebration_particles_are_deterministic_and_bounded() {
+        let paint = |draw: &dyn Fn(&mut Framebuffer)| {
+            let mut fb = Framebuffer::new(320, 180);
+            fb.clear(Color::BLACK);
+            draw(&mut fb);
+            fb.pixels().to_vec()
+        };
+        let changed =
+            |pixels: &[u32]| pixels.iter().filter(|p| **p != Color::BLACK.0).count();
+        let colors = [Color::RED, Color::WHITE, Color::BLUE];
+        let confetti = |time: f32, intensity: f32| {
+            move |fb: &mut Framebuffer| draw_confetti(fb, time, intensity, &colors)
+        };
+        // Determinista y sensible al tiempo y a la intensidad.
+        assert_eq!(paint(&confetti(4.2, 0.9)), paint(&confetti(4.2, 0.9)));
+        assert_ne!(paint(&confetti(4.2, 0.9)), paint(&confetti(5.1, 0.9)));
+        // Intensidad 0: no pinta nada.
+        assert_eq!(changed(&paint(&confetti(4.2, 0.0))), 0);
+        // Ocupa una parte razonable del cuadro, no lo llena.
+        let full = changed(&paint(&confetti(4.2, 1.0)));
+        assert!(full > 0 && full < 320 * 180 / 2, "confeti: {full}");
+        // Bengalas: deterministas, acotadas y sensibles al tiempo.
+        let smoke =
+            |time: f32| move |fb: &mut Framebuffer| draw_flare_smoke(fb, time, 0.9, Color::RED);
+        assert_eq!(paint(&smoke(3.0)), paint(&smoke(3.0)));
+        assert_ne!(paint(&smoke(3.0)), paint(&smoke(3.4)));
+        let smoke_pixels = changed(&paint(&smoke(3.0)));
+        assert!(
+            smoke_pixels > 0 && smoke_pixels < 320 * 180 / 2,
+            "humo: {smoke_pixels}"
+        );
+        // Tiempos e intensidades rotos no rompen el dibujo.
+        for time in [-3.0, f32::NAN, f32::INFINITY, 1.0e6] {
+            let _ = paint(&confetti(time, f32::NAN));
+            let _ = paint(&|fb: &mut Framebuffer| draw_flare_smoke(fb, time, 5.0, Color::RED));
+        }
+        // Cuadros mínimos no panican.
+        for (w, h) in [(1usize, 1usize), (2, 2), (5, 3)] {
+            let mut fb = Framebuffer::new(w, h);
+            draw_confetti(&mut fb, 1.0, 1.0, &colors);
+            draw_flare_smoke(&mut fb, 1.0, 1.0, Color::RED);
+        }
+    }
+
+    /// Costo a demanda de confeti y bengalas:
+    /// `cargo test -p rb-render --offline particles_cost_report -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn particles_cost_report() {
+        let colors = [Color::RED, Color::WHITE, Color::BLUE, Color::YELLOW];
+        for (label, intensity) in [("confeti + bengalas (0.9)", 0.9f32), ("confeti + bengalas (0.5)", 0.5)] {
+            let mut fb = Framebuffer::new(1280, 720);
+            let frames = 120;
+            let start = std::time::Instant::now();
+            for frame in 0..frames {
+                let time = frame as f32 / 60.0;
+                draw_confetti(&mut fb, time, intensity, &colors);
+                draw_flare_smoke(&mut fb, time, intensity, Color::RED);
+            }
+            let per = start.elapsed().as_secs_f64() * 1000.0 / frames as f64;
+            println!("{label}: {per:.3} ms/cuadro");
+        }
     }
 
     fn scorer() -> Vec2 {

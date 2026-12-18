@@ -187,6 +187,101 @@ pub fn player_kit(primary: Color, spec: &rb_data::KitSpec) -> PlayerKit {
     }
 }
 
+/// Capitán de cada equipo en cancha: el líder nato (habilidad Líder), si no el
+/// que más habilidades tiene y, a igualdad, el dorsal más bajo.
+///
+/// Es determinista y no necesita estado: la lista de jugadores en cancha ya
+/// ordena el desempate por dorsal.
+pub fn team_captains(engine: &MatchEngine) -> [Option<rb_data::PlayerId>; 2] {
+    std::array::from_fn(|t| {
+        engine.teams[t]
+            .players
+            .iter()
+            .filter(|player| player.on_pitch && !player.sent_off)
+            .min_by(|a, b| {
+                let rank = |player: &rb_sim::MatchPlayer| {
+                    (
+                        !player.skills().has(rb_sim::PlayerSkill::Leader),
+                        std::cmp::Reverse(player.skills().len()),
+                        player.number,
+                    )
+                };
+                rank(a).cmp(&rank(b))
+            })
+            .map(|player| player.player_id)
+    })
+}
+
+/// Suciedad y sudor deterministas de un jugador en este instante.
+///
+/// El barro sale de las barridas, las entradas y los minutos jugados (con la
+/// cancha mojada pega más); el sudor del cansancio, la lluvia y el esfuerzo
+/// reciente. Ambos en 0..1 y sin RNG: el mismo jugador en el mismo cuadro da
+/// siempre el mismo valor.
+pub fn wear_marks(player: &rb_sim::MatchPlayer, wetness: f32) -> (f32, f32) {
+    let wetness = if wetness.is_finite() {
+        wetness.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let stamina = if player.stamina.is_finite() {
+        player.stamina.clamp(0.0, 1.0)
+    } else {
+        1.0
+    };
+    let minutes = if player.minutes_played.is_finite() {
+        player.minutes_played.clamp(0.0, 120.0)
+    } else {
+        0.0
+    };
+    let slide = if player.slide_timer > 0.0 { 0.30 } else { 0.0 };
+    let dirt = (player.tackles as f32 * 0.05 + minutes / 90.0 * 0.30 + slide + wetness * 0.12)
+        .clamp(0.0, 1.0);
+    let sweat = ((1.0 - stamina) * 0.75
+        + wetness * 0.25
+        + if player.sprint { 0.15 } else { 0.0 })
+        .clamp(0.0, 1.0);
+    (dirt, sweat)
+}
+
+/// Accesorios deterministas por dorsal: `(venda, tobillera)`.
+///
+/// La mitad de los jugadores no lleva nada, y un lesionado siempre lleva venda:
+/// se decide por hash del dorsal y del equipo, sin RNG con estado.
+pub fn wear_accessories(number: u8, side: usize, injured: bool) -> (bool, bool) {
+    let hash = (number as u32)
+        .wrapping_mul(2_654_435_761)
+        .wrapping_add(side as u32 * 7919);
+    let bandage = injured || hash % 5 == 0;
+    let ankle_tape = hash % 3 == 0;
+    (bandage, ankle_tape)
+}
+
+/// Intensidad 0..1 de los flashes de cámara de la tribuna en este instante.
+///
+/// Al gritar un gol (o un penal convertido) la tribuna se llena de fotógrafos y
+/// la ráfaga se apaga en dos segundos y medio. Sin gol reciente devuelve 0.
+pub fn goal_flash_intensity(events: &[MatchEvent], elapsed: f32) -> f32 {
+    let elapsed = if elapsed.is_finite() {
+        elapsed.max(0.0)
+    } else {
+        0.0
+    };
+    for event in events.iter().rev() {
+        let at = event.minute * 60.0;
+        if !at.is_finite() || elapsed < at - 1.0 {
+            continue;
+        }
+        if matches!(
+            event.kind,
+            MatchEventKind::Goal { .. } | MatchEventKind::PenaltyGoal { .. }
+        ) {
+            return (1.0 - (elapsed - at).max(0.0) / 2.5).clamp(0.0, 1.0);
+        }
+    }
+    0.0
+}
+
 /// Expresión facial de reacción a lo último que pasó en el partido.
 ///
 /// `None` cuando no hay nada reciente: la cara vuelve al estado normal
@@ -1810,6 +1905,107 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// El capitán de cada equipo es único, está en cancha y es determinista.
+    #[test]
+    fn team_captains_are_unique_on_pitch_and_deterministic() {
+        let engine = sample_engine(7);
+        let captains = team_captains(&engine);
+        assert_eq!(captains, team_captains(&engine));
+        for (team, captain) in captains.iter().enumerate() {
+            let captain = captain.expect("equipo sin capitán");
+            let player = engine.teams[team]
+                .players
+                .iter()
+                .find(|player| player.player_id == captain)
+                .expect("capitán fuera del plantel");
+            assert!(player.on_pitch && !player.sent_off);
+            // Si hay un líder en cancha, el brazalete es para él.
+            if engine.teams[team]
+                .players
+                .iter()
+                .any(|other| other.on_pitch && other.skills().has(rb_sim::PlayerSkill::Leader))
+            {
+                assert!(player.skills().has(rb_sim::PlayerSkill::Leader));
+            }
+        }
+    }
+
+    /// Suciedad y sudor son deterministas, quedan en 0..1 y reaccionan a las
+    /// acciones, al cansancio y a la lluvia.
+    #[test]
+    fn wear_marks_are_deterministic_and_bounded() {
+        let mut engine = sample_engine(3);
+        play(&mut engine, 25.0);
+        let player = engine.teams[0].players[0].clone();
+        let (dirt, sweat) = wear_marks(&player, 0.0);
+        assert_eq!((dirt, sweat), wear_marks(&player, 0.0));
+        assert!((0.0..=1.0).contains(&dirt) && (0.0..=1.0).contains(&sweat));
+        // La cancha mojada ensucia y moja más.
+        let (wet_dirt, wet_sweat) = wear_marks(&player, 1.0);
+        assert!(wet_dirt > dirt && wet_sweat > sweat);
+        // Entradas y minutos suben el barro; el cansancio sube el sudor.
+        let mut busy = player.clone();
+        busy.tackles = 8;
+        busy.minutes_played = 90.0;
+        busy.stamina = 0.2;
+        let (busy_dirt, busy_sweat) = wear_marks(&busy, 0.0);
+        assert!(busy_dirt > dirt && busy_sweat > sweat);
+        // Valores rotos se sanean.
+        let mut odd = player;
+        odd.stamina = f32::NAN;
+        odd.minutes_played = f32::INFINITY;
+        let (odd_dirt, odd_sweat) = wear_marks(&odd, f32::NAN);
+        assert!(odd_dirt.is_finite() && odd_sweat.is_finite());
+        assert!((0.0..=1.0).contains(&odd_dirt) && (0.0..=1.0).contains(&odd_sweat));
+    }
+
+    /// Venda y tobillera son deterministas por dorsal; un lesionado siempre
+    /// lleva venda y el hash reparte el resto.
+    #[test]
+    fn wear_accessories_are_deterministic_by_number() {
+        for number in 1..=30u8 {
+            assert_eq!(
+                wear_accessories(number, 0, false),
+                wear_accessories(number, 0, false)
+            );
+            assert!(wear_accessories(number, 0, true).0, "el lesionado no lleva venda");
+        }
+        let bandaged = (1..=30u8)
+            .filter(|number| wear_accessories(*number, 0, false).0)
+            .count();
+        let taped = (1..=30u8)
+            .filter(|number| wear_accessories(*number, 0, false).1)
+            .count();
+        assert!(bandaged > 0 && bandaged < 30, "vendas: {bandaged}");
+        assert!(taped > 0 && taped < 30, "tobilleras: {taped}");
+    }
+
+    /// El flash de cámaras aparece con el gol y se apaga en pocos segundos.
+    #[test]
+    fn goal_flash_fades_after_a_goal() {
+        let goal = event(
+            45.0,
+            MatchEventKind::Goal {
+                team: rb_data::TeamId(0),
+                scorer: None,
+                own_goal: false,
+            },
+        );
+        let events = vec![goal];
+        assert_eq!(goal_flash_intensity(&events, 45.0 * 60.0), 1.0);
+        let half = goal_flash_intensity(&events, 45.0 * 60.0 + 1.25);
+        assert!((half - 0.5).abs() < 1e-4, "{half}");
+        assert_eq!(goal_flash_intensity(&events, 45.0 * 60.0 + 5.0), 0.0);
+        // Antes del gol (o sin eventos) no hay flash.
+        assert_eq!(goal_flash_intensity(&events, 40.0 * 60.0), 0.0);
+        assert_eq!(goal_flash_intensity(&[], 10.0), 0.0);
+        // Un penal convertido también enciende la tribuna.
+        let penalty = event(70.0, MatchEventKind::PenaltyGoal { team: rb_data::TeamId(1) });
+        assert_eq!(goal_flash_intensity(&[penalty], 70.0 * 60.0), 1.0);
+        // Entradas rotas no rompen la cuenta.
+        assert_eq!(goal_flash_intensity(&events, f32::NAN), 0.0);
     }
 
     #[test]

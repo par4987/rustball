@@ -5,6 +5,7 @@
 use crate::color::Color;
 use crate::pitch::{NetReaction, Vec3, GOAL_NET_DEPTH};
 use crate::raster3d::Mesh3;
+use crate::weather::Wind;
 use std::sync::OnceLock;
 
 /// Altura aproximada de un jugador en metros.
@@ -64,6 +65,16 @@ fn shift(mesh: &mut Mesh3, offset: Vec3) {
         v.y += offset.y;
         v.z += offset.z;
     }
+}
+
+/// Cuadrilátero de dos triángulos con el orden de vértices dado.
+fn quad(mesh: &mut Mesh3, a: Vec3, b: Vec3, c: Vec3, d: Vec3, color: Color) {
+    let base = mesh.vertices.len() as u32;
+    mesh.vertices.extend([a, b, c, d]);
+    mesh.triangles.push([base, base + 1, base + 2]);
+    mesh.triangles.push([base, base + 2, base + 3]);
+    mesh.colors.push(color);
+    mesh.colors.push(color);
 }
 
 /// Agrega una caja centrada en `center`.
@@ -360,6 +371,53 @@ pub fn corner_flag_mesh() -> Mesh3 {
         .clone()
 }
 
+/// Banderín de esquina con la tela ondeando con el viento.
+///
+/// La bandera es una grilla de cuadriláteros de doble cara (se ve desde los dos
+/// lados de la cancha) y cada vértice se desplaza con [`Wind::sway`], que es
+/// determinista en el tiempo: el mismo cuadro da la misma tela. Con
+/// [`Wind::CALM`] queda plana.
+pub fn corner_flag_mesh_wind(time: f32, wind: Wind) -> Mesh3 {
+    let mut mesh = Mesh3::default();
+    let pole = Mesh3::cuboid(Vec3::new(0.04, 0.04, 1.5), Color::WHITE);
+    mesh.extend_translated(&pole, Vec3::new(0.0, 0.0, 0.75));
+    const COLS: usize = 3;
+    const ROWS: usize = 2;
+    let width = 0.34f32;
+    let height = 0.18f32;
+    // La tela cuelga del asta; el borde del asta no se mueve.
+    let base = Vec3::new(0.02, 0.0, 1.42);
+    let point = |col: usize, row: usize| -> Vec3 {
+        let u = col as f32 / COLS as f32;
+        let v = row as f32 / ROWS as f32;
+        let flutter = wind.sway(time, (col * 7 + row * 13) as u32) * u;
+        base + Vec3::new(
+            u * width,
+            flutter * 0.6,
+            (v - 0.5) * height + flutter * 0.25,
+        )
+    };
+    for col in 0..COLS {
+        for row in 0..ROWS {
+            let color = if (col + row) % 2 == 0 {
+                Color::rgb(214, 42, 48)
+            } else {
+                Color::rgb(188, 30, 38)
+            };
+            let (a, b, c, d) = (
+                point(col, row),
+                point(col + 1, row),
+                point(col + 1, row + 1),
+                point(col, row + 1),
+            );
+            // Dos caras: la bandera se ve desde los dos lados.
+            quad(&mut mesh, a, b, c, d, color);
+            quad(&mut mesh, d, c, b, a, color.shade(0.92));
+        }
+    }
+    mesh
+}
+
 /// Grosor de cada hilo de la red (metros): fino para que de cerca se lea como
 /// malla y no como barrotes.
 pub const NET_THREAD: f32 = 0.018;
@@ -470,6 +528,43 @@ pub fn goal_net_mesh_reacting(reaction: NetReaction) -> Mesh3 {
         vertex.x += side * lateral;
     }
     mesh
+}
+
+/// Red del arco mecida por el viento (sin reacción al gol).
+pub fn goal_net_mesh_wind(time: f32, wind: Wind) -> Mesh3 {
+    let mut mesh = goal_net_mesh();
+    apply_net_wind(&mut mesh, time, wind);
+    mesh
+}
+
+/// Red del arco con la reacción al gol y el viento combinados: primero el
+/// hundimiento elástico del golpe y después el flameo del viento.
+pub fn goal_net_mesh_reacting_wind(reaction: NetReaction, time: f32, wind: Wind) -> Mesh3 {
+    let mut mesh = goal_net_mesh_reacting(reaction);
+    apply_net_wind(&mut mesh, time, wind);
+    mesh
+}
+
+/// Deforma los vértices de la red con el viento.
+///
+/// El desplazamiento es una función de la posición (no del índice del vértice),
+/// así los hilos que comparten posición se mueven juntos y la malla no se
+/// desarma; no agrega ni quita triángulos.
+fn apply_net_wind(mesh: &mut Mesh3, time: f32, wind: Wind) {
+    if wind.is_calm() {
+        return;
+    }
+    let time = if time.is_finite() { time.max(0.0) } else { 0.0 };
+    let gust = wind.gust(time, 3);
+    for vertex in &mut mesh.vertices {
+        let depth = (vertex.y / GOAL_NET_DEPTH).clamp(0.0, 1.0);
+        // Más movimiento cerca del fondo de la red y arriba.
+        let reach = (0.25 + depth) * (0.5 + vertex.z * 0.18);
+        let phase = time * 2.2 + vertex.x * 0.7 + vertex.z * 1.3;
+        let flutter = wind.strength * gust * reach * (phase.sin() * 0.7 + (phase * 1.9).sin() * 0.3);
+        vertex.x += flutter * 0.30;
+        vertex.y += flutter * 0.45;
+    }
 }
 
 /// Direcciones de los 12 vértices de un icosaedro: base del patrón de paneles
@@ -629,6 +724,45 @@ mod tests {
         assert_eq!(corner_flag_mesh(), corner_flag_mesh());
     }
 
+    /// El viento mece la red y la bandera de forma determinista, sin sumar
+    /// triángulos; en calma las mallas quedan exactamente en reposo.
+    #[test]
+    fn wind_deforms_net_and_flag_deterministically() {
+        assert_eq!(goal_net_mesh_wind(3.0, Wind::CALM), goal_net_mesh());
+        let windy = Wind::new(0.8, 0.3);
+        let net = goal_net_mesh_wind(3.0, windy);
+        assert_eq!(net, goal_net_mesh_wind(3.0, windy));
+        assert_ne!(net, goal_net_mesh());
+        assert_eq!(
+            net.triangle_count(),
+            goal_net_mesh().triangle_count(),
+            "el viento no debe agregar triángulos"
+        );
+        assert!(net.is_valid());
+        // Cambia con el tiempo pero se mantiene acotado y finito.
+        assert_ne!(net, goal_net_mesh_wind(4.0, windy));
+        for step in 0..80 {
+            let mesh = goal_net_mesh_wind(step as f32 * 0.25, windy);
+            assert!(mesh.vertices.iter().all(|v| v.x.is_finite() && v.y.is_finite() && v.z.is_finite()));
+        }
+        // Reacción al gol y viento combinados: malla válida y distinta de cada
+        // efecto por separado.
+        let reaction = NetReaction::new(1.0, 0.10);
+        let both = goal_net_mesh_reacting_wind(reaction, 3.0, windy);
+        assert!(both.is_valid());
+        assert_ne!(both, goal_net_mesh_reacting(reaction));
+        assert_ne!(both, goal_net_mesh_wind(3.0, windy));
+        // Banderín: plano en calma, ondeando con viento, siempre barato.
+        let calm = corner_flag_mesh_wind(1.0, Wind::CALM);
+        assert_eq!(calm, corner_flag_mesh_wind(1.0, Wind::CALM));
+        assert!(calm.is_valid());
+        let flag = corner_flag_mesh_wind(1.0, Wind::new(0.9, 0.2));
+        assert!(flag.is_valid());
+        assert_ne!(flag, calm);
+        assert!(flag.triangle_count() <= 48, "banderín caro: {}", flag.triangle_count());
+        assert_eq!(flag, corner_flag_mesh_wind(1.0, Wind::new(0.9, 0.2)));
+    }
+
     #[test]
     fn ball_mesh_is_sphere_with_patches() {
         let mesh = ball_mesh(0.11);
@@ -650,6 +784,48 @@ mod tests {
         let lb = bounds(&large);
         // El balon mas grande debe tener un bounding box mayor.
         assert!((lb.1.x - lb.0.x) > (sb.1.x - sb.0.x), "el balon grande debe ser mas ancho");
+    }
+
+    /// Costo a demanda del viento en red y banderines:
+    /// `cargo test -p rb-render --offline wind_cost_report -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn wind_cost_report() {
+        let wind = Wind::new(0.8, 0.3);
+        let frames = 400;
+        let measure = |label: &str, mut run: Box<dyn FnMut(f32)>| {
+            for frame in 0..20 {
+                run(frame as f32 * 0.02);
+            }
+            let start = std::time::Instant::now();
+            for frame in 0..frames {
+                run(frame as f32 * 0.02);
+            }
+            let per = start.elapsed().as_secs_f64() * 1000.0 / frames as f64;
+            println!("{label}: {per:.4} ms/cuadro");
+        };
+        measure(
+            "Red del arco (2, con viento)",
+            Box::new(move |time| {
+                let _ = goal_net_mesh_wind(time, wind);
+                let _ = goal_net_mesh_wind(time + 0.3, wind);
+            }),
+        );
+        measure(
+            "Banderines (4, con viento)",
+            Box::new(move |time| {
+                for index in 0..4 {
+                    let _ = corner_flag_mesh_wind(time + index as f32 * 0.1, wind);
+                }
+            }),
+        );
+        measure(
+            "Red del arco (2, en calma)",
+            Box::new(move |time| {
+                let _ = goal_net_mesh_wind(time, Wind::CALM);
+                let _ = goal_net_mesh_wind(time + 0.3, Wind::CALM);
+            }),
+        );
     }
 
     #[test]

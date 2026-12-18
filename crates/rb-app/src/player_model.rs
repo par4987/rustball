@@ -178,6 +178,12 @@ impl KitPattern {
 /// Short, medias y cuello del árbitro: negro reglamentario.
 pub const REFEREE_SHORTS: Color = Color::rgb(22, 22, 26);
 
+/// Color del brazalete de capitán (el clásico amarillo vivo).
+pub const CAPTAIN_BAND: Color = Color::rgb(244, 196, 32);
+
+/// Color de la venda y la tobillera (tela adhesiva clara).
+pub const KIT_TAPE: Color = Color::rgb(232, 226, 210);
+
 /// Arquetipo de contextura: agrupa las medidas que en una persona real van
 /// juntas, para que un jugador no sea una combinación al azar de altura,
 /// hombros, cuello, cabeza y piernas.
@@ -396,6 +402,96 @@ pub fn blink_at(time: f32, seed: u32) -> f32 {
     (phase / BLINK_SECONDS * std::f32::consts::PI).sin()
 }
 
+/// Nombre en la espalda de la camiseta, acotado a lo que se lee a distancia.
+///
+/// Es un valor fijo y `Copy` (no un `String`) porque [`PlayerBuild`] viaja
+/// copiado en cada figura del cuadro: el nombre se normaliza una vez a
+/// mayúsculas ASCII sin acentos y se guarda en un arreglo.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ShirtName {
+    chars: [u8; Self::CAPACITY],
+    len: u8,
+}
+
+impl ShirtName {
+    /// Caracteres que entran: los nombres de camiseta reales rondan 6-9.
+    pub const CAPACITY: usize = 10;
+    /// Nombre vacío.
+    pub const EMPTY: ShirtName = ShirtName {
+        chars: [b' '; Self::CAPACITY],
+        len: 0,
+    };
+
+    /// Normaliza un nombre: mayúsculas, sin acentos y sólo los signos que la
+    /// fuente 3x5 sabe dibujar. Se recorta a [`ShirtName::CAPACITY`].
+    pub fn new(name: &str) -> Self {
+        let mut chars = [b' '; Self::CAPACITY];
+        let mut len = 0;
+        for ch in name.chars() {
+            let Some(glyph) = name_char(ch) else {
+                continue;
+            };
+            if len == Self::CAPACITY {
+                break;
+            }
+            chars[len] = glyph;
+            len += 1;
+        }
+        while len > 0 && chars[len - 1] == b' ' {
+            len -= 1;
+        }
+        Self {
+            chars,
+            len: len as u8,
+        }
+    }
+
+    /// Caracteres ya normalizados.
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.chars[..self.len as usize]
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    pub fn len(&self) -> usize {
+        self.len as usize
+    }
+}
+
+impl Default for ShirtName {
+    fn default() -> Self {
+        Self::EMPTY
+    }
+}
+
+/// Carácter normalizado del nombre, o `None` si no tiene glifo.
+fn name_char(ch: char) -> Option<u8> {
+    // Se compara en minúscula para cubrir también las mayúsculas acentuadas
+    // (Ñ, Ü...): `to_ascii_uppercase` no las toca y quedarían sin glifo.
+    let lowered = ch.to_lowercase().next().unwrap_or(ch);
+    let plain = match lowered {
+        'á' | 'à' | 'ä' | 'â' | 'ã' | 'å' => 'a',
+        'é' | 'è' | 'ë' | 'ê' => 'e',
+        'í' | 'ì' | 'ï' | 'î' => 'i',
+        'ó' | 'ò' | 'ö' | 'ô' | 'õ' => 'o',
+        'ú' | 'ù' | 'ü' | 'û' => 'u',
+        'ñ' => 'n',
+        'ç' => 'c',
+        other => other,
+    };
+    let upper = plain.to_ascii_uppercase();
+    if upper.is_ascii_uppercase() || upper.is_ascii_digit() {
+        Some(upper as u8)
+    } else {
+        match upper {
+            ' ' | '.' | '\'' | '-' => Some(upper as u8),
+            _ => None,
+        }
+    }
+}
+
 /// Contextura y kit de un jugador, derivados de sus datos.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct PlayerBuild {
@@ -440,6 +536,20 @@ pub struct PlayerBuild {
     /// Dorsal del jugador (0 = sin dorsal): se dibuja en la espalda cuando el
     /// kit lo permite.
     pub dorsal: u8,
+    /// Nombre en la espalda (arriba del dorsal).
+    pub name: ShirtName,
+    /// Es capitán: brazalete en el brazo izquierdo.
+    pub captain: bool,
+    /// Parche de competición en la manga.
+    pub patch: bool,
+    /// Venda en la muñeca/antebrazo.
+    pub bandage: bool,
+    /// Tobillera sobre el botín.
+    pub ankle_tape: bool,
+    /// Suciedad 0..1: manchas de barro en short y medias.
+    pub dirt: f32,
+    /// Sudor 0..1: brillo en piel y tela mojada.
+    pub sweat: f32,
 }
 
 impl Default for PlayerBuild {
@@ -469,6 +579,13 @@ impl PlayerBuild {
             glove: Color::rgb(232, 232, 238),
             boot: Color::rgb(24, 24, 28),
             dorsal: 0,
+            name: ShirtName::EMPTY,
+            captain: false,
+            patch: false,
+            bandage: false,
+            ankle_tape: false,
+            dirt: 0.0,
+            sweat: 0.0,
         }
     }
 
@@ -542,6 +659,13 @@ impl PlayerBuild {
             glove: glove_palette[((hash >> 15) % glove_palette.len() as u32) as usize],
             boot: boot_palette[((hash >> 18) % boot_palette.len() as u32) as usize],
             dorsal: number,
+            name: ShirtName::EMPTY,
+            captain: false,
+            patch: false,
+            bandage: false,
+            ankle_tape: false,
+            dirt: 0.0,
+            sweat: 0.0,
         };
         if keeper {
             // Arqueros típicamente más altos y con guantes bien visibles.
@@ -939,6 +1063,122 @@ fn draw_dorsal_digit(
     }
 }
 
+/// Glifo 3x5 del nombre en la camiseta: cinco filas de arriba abajo y el bit 2
+/// como columna izquierda. Es una fuente mínima propia (no la 5x7 de la UI)
+/// para que el nombre entre en la espalda con pocos triángulos.
+fn name_glyph(c: u8) -> Option<[u8; 5]> {
+    Some(match c {
+        b'A' => [0b010, 0b101, 0b111, 0b101, 0b101],
+        b'B' => [0b110, 0b101, 0b110, 0b101, 0b110],
+        b'C' => [0b011, 0b100, 0b100, 0b100, 0b011],
+        b'D' => [0b110, 0b101, 0b101, 0b101, 0b110],
+        b'E' => [0b111, 0b100, 0b110, 0b100, 0b111],
+        b'F' => [0b111, 0b100, 0b110, 0b100, 0b100],
+        b'G' => [0b011, 0b100, 0b101, 0b101, 0b011],
+        b'H' => [0b101, 0b101, 0b111, 0b101, 0b101],
+        b'I' => [0b111, 0b010, 0b010, 0b010, 0b111],
+        b'J' => [0b001, 0b001, 0b001, 0b101, 0b010],
+        b'K' => [0b101, 0b101, 0b110, 0b101, 0b101],
+        b'L' => [0b100, 0b100, 0b100, 0b100, 0b111],
+        b'M' => [0b101, 0b111, 0b111, 0b101, 0b101],
+        b'N' => [0b101, 0b111, 0b111, 0b111, 0b101],
+        b'O' => [0b010, 0b101, 0b101, 0b101, 0b010],
+        b'P' => [0b110, 0b101, 0b110, 0b100, 0b100],
+        b'Q' => [0b010, 0b101, 0b101, 0b111, 0b011],
+        b'R' => [0b110, 0b101, 0b110, 0b101, 0b101],
+        b'S' => [0b011, 0b100, 0b010, 0b001, 0b110],
+        b'T' => [0b111, 0b010, 0b010, 0b010, 0b010],
+        b'U' => [0b101, 0b101, 0b101, 0b101, 0b011],
+        b'V' => [0b101, 0b101, 0b101, 0b101, 0b010],
+        b'W' => [0b101, 0b101, 0b111, 0b111, 0b101],
+        b'X' => [0b101, 0b101, 0b010, 0b101, 0b101],
+        b'Y' => [0b101, 0b101, 0b010, 0b010, 0b010],
+        b'Z' => [0b111, 0b001, 0b010, 0b100, 0b111],
+        b'0' => [0b111, 0b101, 0b101, 0b101, 0b111],
+        b'1' => [0b010, 0b110, 0b010, 0b010, 0b111],
+        b'2' => [0b110, 0b001, 0b010, 0b100, 0b111],
+        b'3' => [0b110, 0b001, 0b010, 0b001, 0b110],
+        b'4' => [0b101, 0b101, 0b111, 0b001, 0b001],
+        b'5' => [0b111, 0b100, 0b110, 0b001, 0b110],
+        b'6' => [0b011, 0b100, 0b111, 0b101, 0b111],
+        b'7' => [0b111, 0b001, 0b010, 0b010, 0b010],
+        b'8' => [0b111, 0b101, 0b111, 0b101, 0b111],
+        b'9' => [0b111, 0b101, 0b111, 0b001, 0b110],
+        b'.' => [0b000, 0b000, 0b000, 0b000, 0b010],
+        b'\'' => [0b010, 0b010, 0b000, 0b000, 0b000],
+        b'-' => [0b000, 0b000, 0b111, 0b000, 0b000],
+        _ => return None,
+    })
+}
+
+/// Dibuja el nombre en la espalda con la fuente 3x5.
+///
+/// Cada tramo encendido de cada fila es un cuadrilátero (dos triángulos), no un
+/// cuadrilátero por píxel: un nombre de diez letras cuesta decenas de
+/// triángulos en vez de cientos y entra en el presupuesto del LOD alto.
+/// `origin` es el centro del texto sobre el plano de la espalda y `pixel` el
+/// lado de un píxel de la fuente.
+fn draw_shirt_name(mesh: &mut Mesh3, origin: Vec3, pixel: f32, name: ShirtName, color: Color) {
+    if name.is_empty() || !pixel.is_finite() || pixel <= 0.0 {
+        return;
+    }
+    let advance = 4.0 * pixel;
+    let total = name.len() as f32 * advance - pixel;
+    // Visto desde atrás, la pantalla avanza hacia -y: el texto se centra y se
+    // escribe hacia ese lado para leerse de izquierda a derecha.
+    let start_y = origin.y + total * 0.5;
+    let top_z = origin.z + 2.5 * pixel;
+    for (index, glyph) in name.as_bytes().iter().enumerate() {
+        let Some(rows) = name_glyph(*glyph) else {
+            continue;
+        };
+        let glyph_y = start_y - index as f32 * advance;
+        for (row, bits) in rows.into_iter().enumerate() {
+            let z1 = top_z - row as f32 * pixel;
+            let z0 = z1 - pixel;
+            let mut column = 0usize;
+            while column < 3 {
+                if bits & (1 << (2 - column)) == 0 {
+                    column += 1;
+                    continue;
+                }
+                let start = column;
+                while column < 3 && bits & (1 << (2 - column)) != 0 {
+                    column += 1;
+                }
+                let y0 = glyph_y - start as f32 * pixel;
+                let y1 = glyph_y - column as f32 * pixel;
+                quad(
+                    mesh,
+                    Vec3::new(origin.x, y0, z0),
+                    Vec3::new(origin.x, y1, z0),
+                    Vec3::new(origin.x, y1, z1),
+                    Vec3::new(origin.x, y0, z1),
+                    color,
+                );
+            }
+        }
+    }
+}
+
+/// Mancha de barro 0..1 de una cara del kit.
+///
+/// Hash estable por jugador (dorsal) y por celda (segmento, banda): la mayoría
+/// de las celdas quedan limpias y unas pocas se manchan, siempre las mismas
+/// para el mismo jugador. Sin estado ni RNG, como el resto del modelo.
+fn mud_spot(seed: u32, a: u32, b: u32) -> f32 {
+    let hash = seed
+        .wrapping_mul(2_654_435_761)
+        ^ a.wrapping_mul(73_856_093)
+        ^ b.wrapping_mul(19_349_663);
+    let unit = (hash % 1000) as f32 / 1000.0;
+    if unit > 0.58 {
+        (unit - 0.58) / 0.42
+    } else {
+        0.0
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Malla del jugador
 // ---------------------------------------------------------------------------
@@ -1013,9 +1253,25 @@ pub fn player_mesh_with_kit(
     let torso_seg = detail.torso_segments();
     let head_seg = detail.head_segments();
 
-    let shorts = kit.shorts;
-    let sock = kit.socks;
+    // Suciedad y sudor: se resuelven como color, no como geometría, salvo unas
+    // pocas manchas de barro. El barro va al short y a las medias; el sudor
+    // aclara la piel y oscurece la tela mojada.
+    let dirt = if b.dirt.is_finite() {
+        b.dirt.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let sweat = if b.sweat.is_finite() {
+        b.sweat.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    const MUD: Color = Color::rgb(76, 58, 38);
+    let shorts = kit.shorts.lerp(MUD, 0.48 * dirt);
+    let sock = kit.socks.lerp(MUD, 0.40 * dirt);
+    let sock_trim = kit.sock_band.lerp(MUD, 0.20 * dirt);
     let collar = kit.collar;
+    let skin = skin.lerp(Color::WHITE, 0.10 * sweat);
     let skin_leg = skin.shade(0.97);
     let hair = b.hair;
     let boot = b.boot;
@@ -1023,7 +1279,7 @@ pub fn player_mesh_with_kit(
     let width = b.width;
     let limbs = b.limbs;
     let h = b.head;
-    let shirt = kit.shirt;
+    let shirt = kit.shirt.lerp(kit.shirt.shade(0.84), 0.30 * sweat);
 
     // --- Torso: cintura angosta, pecho ancho, hombros caídos hacia el cuello ---
     let spine = rig.chest - rig.pelvis;
@@ -1114,14 +1370,14 @@ pub fn player_mesh_with_kit(
                 (0.011, 0.024)
             } else {
                 // Un poco más grande en el LOD bajo para que se lea a lo lejos.
-                (0.012, 0.026)
+                (0.0135, 0.028)
             };
             if tens > 0 {
                 // Vistos desde atrás, +y queda a la izquierda de la pantalla:
                 // las decenas van en +y para leerse "27" y no "72".
                 draw_dorsal_digit(
                     &mut mesh,
-                    Vec3::new(face_x, panel_center.y + 0.023, panel_center.z),
+                    Vec3::new(face_x, panel_center.y + 0.026, panel_center.z),
                     half_width,
                     half_height,
                     tens,
@@ -1129,7 +1385,7 @@ pub fn player_mesh_with_kit(
                 );
                 draw_dorsal_digit(
                     &mut mesh,
-                    Vec3::new(face_x, panel_center.y - 0.023, panel_center.z),
+                    Vec3::new(face_x, panel_center.y - 0.026, panel_center.z),
                     half_width,
                     half_height,
                     units,
@@ -1145,6 +1401,18 @@ pub fn player_mesh_with_kit(
                     digit_color,
                 );
             }
+        }
+        // Nombre en la espalda, arriba del dorsal. Sólo en el LOD alto: en la
+        // cámara de transmisión el texto mide un par de píxeles y no se lee;
+        // ahí el que identifica es el dorsal, que se dibuja en los dos niveles.
+        if high {
+            draw_shirt_name(
+                &mut mesh,
+                Vec3::new(face_x, panel_center.y, panel_center.z + 0.052),
+                0.0030,
+                b.name,
+                digit_color,
+            );
         }
     }
 
@@ -1167,15 +1435,27 @@ pub fn player_mesh_with_kit(
     mesh.extend(&loft(
         &shorts_rings,
         torso_seg,
-        |segment, _| {
+        |segment, band| {
             // Franja lateral del short en el color del ribete del kit.
             let lateral = (std::f32::consts::TAU * segment as f32 / torso_seg as f32).sin();
             // El vivo lateral del short es sólo color: se pinta igual en los
             // dos niveles de detalle, sin sumar triángulos.
-            if lateral.abs() > 0.9 {
+            let base = if lateral.abs() > 0.9 {
                 kit.trim
             } else {
                 shorts
+            };
+            // Manchas de barro tras barridas y minutos: no suman geometría, se
+            // pintan cara por cara con un hash estable del dorsal. Pegan más
+            // abajo (ruedo del short) que en la cintura.
+            if dirt > 0.02 {
+                let bias = 0.35 + 0.65 * band as f32 / 2.0;
+                base.lerp(
+                    MUD,
+                    0.72 * dirt * bias * mud_spot(b.dorsal as u32, segment as u32, band as u32),
+                )
+            } else {
+                base
             }
         },
         None,
@@ -1517,6 +1797,13 @@ pub fn player_mesh_with_kit(
         let palm_normal = forward
             .cross(lateral)
             .normalized_or(Vec3::new(0.0, 0.0, 1.0));
+        // Guante del arquero con paleta propia: el color del guante más un
+        // acento derivado que contrasta, distinto de la piel del jugador.
+        let glove_accent = if b.keeper {
+            b.glove.lerp(rb_render::contrast_color(b.glove), 0.45)
+        } else {
+            skin
+        };
         let (hand_color, cuff_color) = if b.keeper {
             (b.glove, b.glove.shade(0.82))
         } else {
@@ -1622,6 +1909,9 @@ pub fn player_mesh_with_kit(
                 |segment, band| {
                     if band == 0 {
                         cuff_color
+                    } else if b.keeper && high && segment == 0 {
+                        // Dorso del guante: acento propio del arquero.
+                        hand_color.lerp(glove_accent, 0.35)
                     } else if high && segment % 2 == 1 {
                         // Surco entre dedos: una sombra suave, no geometría extra.
                         hand_color.shade(0.84)
@@ -1632,6 +1922,14 @@ pub fn player_mesh_with_kit(
                 Some(cuff_color),
                 Some(hand_color.shade(0.94)),
             ));
+            // Muñequera del guante: cierra la bocamanga con el acento.
+            if b.keeper {
+                let strap = path_rings(&[
+                    (hand - fore_dir * 0.032, 0.033, 0.041),
+                    (hand - fore_dir * 0.018, 0.034, 0.042),
+                ]);
+                mesh.extend(&loft(&strap, limb_seg, |_, _| glove_accent, None, None));
+            }
             if high {
                 let thumb_from =
                     hand + fore_dir * 0.025 + Vec3::new(0.010, -side_of(index) * 0.024, 0.0);
@@ -1647,6 +1945,63 @@ pub fn player_mesh_with_kit(
                     hand_color.shade(0.98),
                 ));
             }
+        }
+        // Brazalete de capitán: doble banda en el bíceps izquierdo, visible
+        // desde la tribuna por el color fuerte.
+        if b.captain && index == 0 {
+            let center = shoulder + arm_dir * (upper_len * 0.52);
+            let band = |offset: f32, radius: f32, color: Color| {
+                let rings = path_rings(&[
+                    (center + arm_dir * offset - arm_dir * 0.010, radius, radius),
+                    (center + arm_dir * offset + arm_dir * 0.010, radius, radius),
+                ]);
+                (rings, color)
+            };
+            for (rings, color) in [
+                band(0.0, 0.055 * limbs, CAPTAIN_BAND),
+                band(0.012, 0.056 * limbs, Color::rgb(28, 28, 34)),
+            ] {
+                mesh.extend(&loft(
+                    &rings,
+                    limb_seg,
+                    |_, _| color,
+                    None,
+                    None,
+                ));
+            }
+        }
+        // Parche de competición en la manga: una placa chica sobre el hombro.
+        if b.patch {
+            let center = shoulder
+                + arm_dir * (0.075 + 0.06 * b.sleeve)
+                + Vec3::new(0.0, side * 0.050, 0.0);
+            mesh.extend_translated(
+                &Mesh3::cuboid(Vec3::new(0.014, 0.010, 0.020), Color::rgb(214, 178, 64)),
+                center,
+            );
+        }
+        // Venda en la muñeca: se enrolla sobre el final del antebrazo.
+        if b.bandage {
+            let tape = KIT_TAPE;
+            let from = elbow + fore_dir * (fore_len * 0.70);
+            let to = elbow + fore_dir * (fore_len * 0.86);
+            let rings = path_rings(&[
+                (from, 0.047 * limbs, 0.044 * limbs),
+                (to, 0.045 * limbs, 0.042 * limbs),
+            ]);
+            mesh.extend(&loft(
+                &rings,
+                limb_seg,
+                |_, band| {
+                    if band == 0 {
+                        tape
+                    } else {
+                        tape.shade(0.93)
+                    }
+                },
+                None,
+                None,
+            ));
         }
     }
 
@@ -1710,19 +2065,51 @@ pub fn player_mesh_with_kit(
         mesh.extend(&loft(
             &path_rings(&leg_points),
             limb_seg,
-            |_, band| {
-                if band < sock_band_start {
+            |segment, band| {
+                let base = if band < sock_band_start {
                     skin_leg
                 } else if band == sock_band_start {
-                    kit.sock_band
+                    sock_trim
                 } else {
                     sock
+                };
+                if dirt > 0.02 && band >= sock_band_start {
+                    base.lerp(
+                        MUD,
+                        0.66 * dirt * mud_spot(b.dorsal as u32 + 7, segment as u32, band as u32),
+                    )
+                } else {
+                    base
                 }
             },
             // La tapa de arriba queda bajo el short: si asoma, debe ser tela.
             Some(shorts),
             Some(sock.shade(0.9)),
         ));
+        // Tobillera: venda sobre la caña del botín, en los dos niveles de
+        // detalle (una banda de pocos triángulos).
+        if b.ankle_tape {
+            let tape = KIT_TAPE;
+            let from = ankle - shin * 0.034;
+            let to = ankle + shin * 0.016;
+            let rings = path_rings(&[
+                (from, 0.041 * leg_girth, 0.039 * leg_girth),
+                (to, 0.040 * leg_girth, 0.038 * leg_girth),
+            ]);
+            mesh.extend(&loft(
+                &rings,
+                limb_seg,
+                |_, band| {
+                    if band == 0 {
+                        tape
+                    } else {
+                        tape.shade(0.94)
+                    }
+                },
+                None,
+                None,
+            ));
+        }
         // Botín: cuerpo alargado hacia la punta y suela plana.
         let boot_points: Vec<(Vec3, f32, f32)> = if high {
             vec![
@@ -1799,6 +2186,7 @@ pub fn referee_build() -> PlayerBuild {
         glove: Color::rgb(232, 232, 238),
         boot: Color::rgb(18, 18, 22),
         dorsal: 0,
+        ..PlayerBuild::neutral()
     }
 }
 
@@ -3615,6 +4003,174 @@ mod tests {
         assert!(low_hairy.triangle_count() <= 620);
     }
 
+    /// El nombre de camiseta se normaliza, se recorta y es determinista.
+    #[test]
+    fn shirt_name_normalizes_and_fits_the_back() {
+        assert_eq!(ShirtName::default(), ShirtName::EMPTY);
+        assert!(ShirtName::new("").is_empty());
+        // Mayúsculas sin acentos.
+        assert_eq!(ShirtName::new("Güemes").as_bytes(), b"GUEMES");
+        assert_eq!(ShirtName::new("Ñáñez").as_bytes(), b"NANEZ");
+        assert_eq!(ShirtName::new("de la cruz").as_bytes(), b"DE LA CRUZ");
+        // Sólo los signos que la fuente 3x5 dibuja; el resto se descarta.
+        assert_eq!(ShirtName::new("A/B_C#").as_bytes(), b"ABC");
+        // Recorte a la capacidad y estabilidad.
+        let long = ShirtName::new("ABCDEFGHIJKLMNOP");
+        assert_eq!(long.len(), ShirtName::CAPACITY);
+        assert_eq!(long, ShirtName::new("ABCDEFGHIJKLMNOP"));
+    }
+
+    /// El nombre es un detalle del LOD alto: en el bajo no suma triángulos (ahí
+    /// manda el dorsal, que se agranda) y el alto sigue dentro de presupuesto.
+    #[test]
+    fn shirt_name_is_high_lod_only_and_within_budget() {
+        let rig = rig_for(
+            SimPose::Run,
+            &GaitInput {
+                speed: 6.0,
+                phase: 0.8,
+                ..GaitInput::default()
+            },
+        );
+        let plain = PlayerBuild::neutral();
+        let named = PlayerBuild {
+            name: ShirtName::new("RODRIGUEZ"),
+            ..plain
+        };
+        let mesh = |build: PlayerBuild, detail| player_mesh(&rig, Color::RED, SKIN, &build, detail);
+        let low_plain = mesh(plain, PlayerDetail::Low);
+        let low_named = mesh(named, PlayerDetail::Low);
+        assert_eq!(
+            low_named.triangle_count(),
+            low_plain.triangle_count(),
+            "el nombre no debe costar en el LOD bajo"
+        );
+        let high_plain = mesh(plain, PlayerDetail::High);
+        let high_named = mesh(named, PlayerDetail::High);
+        assert!(
+            high_named.triangle_count() > high_plain.triangle_count(),
+            "el nombre no se dibuja en el LOD alto"
+        );
+        assert!(
+            high_named.triangle_count() <= 1800,
+            "nombre caro: {} triángulos",
+            high_named.triangle_count()
+        );
+        assert_ne!(high_named, high_plain);
+        assert_eq!(high_named, mesh(named, PlayerDetail::High));
+    }
+
+    /// Accesorios: poca geometría en los dos niveles, determinista y con los
+    /// colores propios del brazalete y la venda.
+    #[test]
+    fn accessories_add_small_deterministic_geometry() {
+        let rig = rig_for(
+            SimPose::Idle,
+            &GaitInput {
+                speed: 0.4,
+                ..GaitInput::default()
+            },
+        );
+        let plain = PlayerBuild::neutral();
+        let dressed = PlayerBuild {
+            captain: true,
+            patch: true,
+            bandage: true,
+            ankle_tape: true,
+            ..plain
+        };
+        let mesh = |build: PlayerBuild, detail| player_mesh(&rig, Color::RED, SKIN, &build, detail);
+        for detail in DETAILS {
+            let base = mesh(plain, detail);
+            let full = mesh(dressed, detail);
+            assert!(full.is_valid(), "{detail:?}: malla inválida");
+            assert!(
+                full.triangle_count() > base.triangle_count(),
+                "{detail:?}: los accesorios no se dibujan"
+            );
+            let extra = full.triangle_count() - base.triangle_count();
+            assert!(
+                extra <= 100,
+                "{detail:?}: accesorios caros ({extra} triángulos)"
+            );
+            assert_eq!(full, mesh(dressed, detail), "{detail:?}: no determinista");
+        }
+        let high = mesh(dressed, PlayerDetail::High);
+        assert!(high.colors.contains(&CAPTAIN_BAND), "falta el brazalete");
+        assert!(high.colors.contains(&KIT_TAPE), "faltan venda/tobillera");
+        assert!(!mesh(plain, PlayerDetail::High).colors.contains(&CAPTAIN_BAND));
+    }
+
+    /// Suciedad y sudor: sólo cambian colores (mismos triángulos), de forma
+    /// determinista, y los valores rotos se sanean.
+    #[test]
+    fn dirt_and_sweat_tint_without_adding_geometry() {
+        let rig = rig_for(
+            SimPose::Run,
+            &GaitInput {
+                speed: 6.0,
+                phase: 0.3,
+                ..GaitInput::default()
+            },
+        );
+        let plain = PlayerBuild::neutral();
+        let mesh = |build: PlayerBuild| player_mesh(&rig, Color::RED, SKIN, &build, PlayerDetail::High);
+        let clean = mesh(plain);
+        let dirty = mesh(PlayerBuild { dirt: 0.9, ..plain });
+        let sweaty = mesh(PlayerBuild { sweat: 0.9, ..plain });
+        assert_eq!(clean.triangle_count(), dirty.triangle_count());
+        assert_eq!(clean.triangle_count(), sweaty.triangle_count());
+        assert_ne!(clean, dirty, "el barro no cambia el color");
+        assert_ne!(clean, sweaty, "el sudor no cambia el color");
+        assert_ne!(dirty, sweaty);
+        assert_eq!(dirty, mesh(PlayerBuild { dirt: 0.9, ..plain }));
+        // Valores no finitos o fuera de rango no rompen la malla.
+        let odd = mesh(PlayerBuild {
+            dirt: f32::NAN,
+            sweat: f32::INFINITY,
+            ..plain
+        });
+        assert_eq!(odd, clean);
+        let extreme = mesh(PlayerBuild {
+            dirt: 5.0,
+            sweat: -3.0,
+            ..plain
+        });
+        assert!(extreme.is_valid());
+        assert_eq!(extreme, mesh(PlayerBuild { dirt: 1.0, sweat: 0.0, ..plain }));
+    }
+
+    /// Los guantes del arquero tienen paleta propia (guante + acento), distinta
+    /// de la piel de un jugador de campo.
+    #[test]
+    fn keeper_gloves_use_their_own_palette() {
+        let rig = rig_for(
+            SimPose::Dive,
+            &GaitInput {
+                speed: 2.0,
+                keeper: true,
+                ..GaitInput::default()
+            },
+        );
+        let glove = Color::rgb(240, 240, 80);
+        let keeper = PlayerBuild {
+            keeper: true,
+            glove,
+            ..PlayerBuild::neutral()
+        };
+        let keeper_mesh = player_mesh(&rig, Color::GREEN, SKIN, &keeper, PlayerDetail::High);
+        assert!(keeper_mesh.colors.contains(&glove), "falta el guante");
+        let accent = glove.lerp(rb_render::contrast_color(glove), 0.45);
+        assert!(
+            keeper_mesh.colors.contains(&accent),
+            "falta el acento del guante"
+        );
+        // Un jugador de campo no lleva guantes ni ese acento.
+        let field = player_mesh(&rig, Color::GREEN, SKIN, &PlayerBuild::neutral(), PlayerDetail::High);
+        assert!(!field.colors.contains(&glove));
+        assert!(!field.colors.contains(&accent));
+    }
+
     /// El parpadeo es determinista, se desfasa por jugador y cierra el ojo sin
     /// cambiar el presupuesto de triángulos.
     #[test]
@@ -3687,6 +4243,51 @@ mod tests {
             "peor caso del LOD bajo: {} triángulos",
             mesh.triangle_count()
         );
+    }
+
+    /// Peor caso con la indumentaria completa del partido: nombre en la
+    /// espalda, accesorios, suciedad, sudor, pelo y barba con volumen y dorsal
+    /// de dos dígitos.
+    ///
+    /// El LOD bajo mantiene el techo de 720 (22 figuras por cuadro en la cámara
+    /// de transmisión, sin nombre). El alto sube a 2000 porque sólo se elige
+    /// para jugadores grandes en pantalla (festejo, repetición, primer plano):
+    /// pocas figuras por cuadro pagan el detalle completo.
+    #[test]
+    fn worst_case_full_dress_stays_cheap() {
+        let rig = rig_for(
+            SimPose::Run,
+            &GaitInput {
+                speed: 6.0,
+                phase: 0.4,
+                ..GaitInput::default()
+            },
+        );
+        let dressed = PlayerBuild {
+            dorsal: 88,
+            name: ShirtName::new("RODRIGUEZ"),
+            captain: true,
+            patch: true,
+            bandage: true,
+            ankle_tape: true,
+            dirt: 0.8,
+            sweat: 0.8,
+            hair_style: 5,
+            beard: 2,
+            ..PlayerBuild::neutral()
+        };
+        for (detail, limit) in [
+            (PlayerDetail::Low, 720),
+            (PlayerDetail::High, 2000),
+        ] {
+            let mesh = player_mesh(&rig, Color::RED, SKIN, &dressed, detail);
+            assert!(mesh.is_valid(), "{detail:?}: malla inválida");
+            assert!(
+                mesh.triangle_count() <= limit,
+                "{detail:?} con indumentaria completa: {} > {limit} triángulos",
+                mesh.triangle_count()
+            );
+        }
     }
 
     #[test]
@@ -3923,6 +4524,27 @@ mod tests {
                 "{detail:?}: {} triángulos, {} vértices",
                 mesh.triangle_count(),
                 mesh.vertices.len()
+            );
+        }
+        // Peor caso del partido: nombre, accesorios, suciedad y sudor.
+        let dressed = PlayerBuild {
+            dorsal: 88,
+            name: ShirtName::new("RODRIGUEZ"),
+            captain: true,
+            patch: true,
+            bandage: true,
+            ankle_tape: true,
+            dirt: 0.8,
+            sweat: 0.8,
+            hair_style: 5,
+            beard: 2,
+            ..PlayerBuild::neutral()
+        };
+        for detail in DETAILS {
+            let mesh = player_mesh(&rig, Color::RED, SKIN, &dressed, detail);
+            println!(
+                "Partido {detail:?} (nombre + accesorios + suciedad): {} triángulos",
+                mesh.triangle_count()
             );
         }
         let start = std::time::Instant::now();

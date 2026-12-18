@@ -17,7 +17,7 @@ use rb_core::time::GameDate;
 use rb_core::weather::Weather;
 use rb_data::{CompetitionId, CompetitionKind, CompetitionRules, PlayerId, TeamId, World};
 use rb_render::menu as vmenu;
-use rb_render::model3d::{corner_flag_mesh, goal_frame_mesh, goal_net_mesh, PLAYER_HEIGHT};
+use rb_render::model3d::{goal_frame_mesh, PLAYER_HEIGHT};
 use rb_render::{
     apply_edge_aa, apply_edge_aa_in, apply_post, draw_background, draw_ball_trail, draw_footer,
     draw_header, draw_hud, draw_hud_modern, draw_lines, draw_match_view, draw_match_view_at,
@@ -557,12 +557,13 @@ pub fn run(world: World, max_frames: Option<u32>) -> io::Result<()> {
             let (home, away) = friendly_teams(&state);
             let home_name = team_name(&state.world, home);
             let away_name = team_name(&state.world, away);
-            kit_hits = crate::kit_setup::draw(
+            kit_hits = crate::kit_setup::draw_at(
                 &mut fb,
                 &theme,
                 &state.world,
                 overlay,
                 (&home_name, &away_name),
+                now,
             );
         }
         window.present(&fb);
@@ -1211,12 +1212,13 @@ pub fn snapshot(world: World, dir: &str) -> io::Result<()> {
         for (name, preferences, cursor) in setups {
             let mut kit_state = crate::kit_setup::KitSetupState::new(preferences, home, away);
             kit_state.set_cursor(cursor);
-            let _ = crate::kit_setup::draw(
+            let _ = crate::kit_setup::draw_at(
                 &mut fb,
                 &theme,
                 &state.world,
                 &kit_state,
                 (&home_name, &away_name),
+                1.1,
             );
             write_bmp(&fb, &format!("{dir}/{name}.bmp"))?;
         }
@@ -2519,12 +2521,26 @@ pub fn snapshot(world: World, dir: &str) -> io::Result<()> {
                 };
             // Contextura distinta por pose: la hoja de QA muestra la variedad.
             let qa_build = |index: usize, sim_pose: rb_sim::PlayerPose| {
-                crate::player_model::PlayerBuild::for_player(
+                let mut build = crate::player_model::PlayerBuild::for_player(
                     index as u8 * 3 + 1,
                     55 + index as u8 * 7,
                     50 + index as u8 * 9,
                     sim_pose == rb_sim::PlayerPose::Dive,
-                )
+                );
+                // La hoja también es QA de indumentaria: nombre en la espalda,
+                // brazalete, parche, venda, tobillera, barro y sudor crecientes.
+                const NAMES: [&str; 10] = [
+                    "GOMEZ", "RUIZ", "SOSA", "PERALTA", "AGUIRRE", "MOLINA", "CABRAL", "VERA",
+                    "NUNEZ", "PAZ",
+                ];
+                build.name = crate::player_model::ShirtName::new(NAMES[index % NAMES.len()]);
+                build.captain = index == 0;
+                build.patch = true;
+                build.bandage = index % 3 == 1;
+                build.ankle_tape = index % 2 == 0;
+                build.dirt = index as f32 / 9.0;
+                build.sweat = 0.30 + 0.50 * (index as f32 / 9.0);
+                build
             };
             for (index, sim_pose) in qa_poses.into_iter().enumerate() {
                 let px = 44.0 + (index % 5) as f32 * 4.0;
@@ -2655,8 +2671,24 @@ pub fn snapshot(world: World, dir: &str) -> io::Result<()> {
             {
                 let px = bodies_center_x - 1.9 + index as f32 * 0.76;
                 let py = 34.0;
-                let build =
+                let mut build =
                     crate::player_model::PlayerBuild::for_player(number, physical, pace, keeper);
+                // Nombre, accesorios y marcas para revisar de cerca la
+                // indumentaria: la espalda muestra el nombre sobre el dorsal.
+                build.name = crate::player_model::ShirtName::new(match label {
+                    "Delantero" => "SOSA",
+                    "Medio" => "RUIZ",
+                    "Defensa" => "PAZ",
+                    "Arquero" => "CABRAL",
+                    "Perfil" => "MOLINA",
+                    _ => "AGUIRRE",
+                });
+                build.captain = index == 2;
+                build.patch = true;
+                build.bandage = index == 1;
+                build.ankle_tape = index == 3 || index == 4;
+                build.dirt = 0.12 * index as f32;
+                build.sweat = 0.20 + 0.10 * index as f32;
                 let rig = crate::player_rig::rig_for(
                     rb_sim::PlayerPose::Idle,
                     &crate::player_rig::GaitInput {
@@ -2707,6 +2739,61 @@ pub fn snapshot(world: World, dir: &str) -> io::Result<()> {
                 }
             }
             write_bmp(&bodies_fb, &format!("{dir}/bodies3d.bmp"))?;
+
+            // Jumbotrón con marcador: cámara de transmisión centrada en la
+            // cancha para leer el resultado y el minuto en la platea alta.
+            let mut jumbo_fb = Framebuffer::new(1280, 720);
+            let jumbo_camera = Camera::broadcast(Vec2::new(PITCH_LENGTH * 0.5, PITCH_WIDTH * 0.5));
+            let jumbo_style = StadiumStyle {
+                scoreboard: Some(rb_render::Scoreboard::new(2, 1, 67)),
+                camera_flash: 0.6,
+                ..StadiumStyle::default()
+            };
+            rb_render::draw_match_view_at(&mut jumbo_fb, &jumbo_camera, &jumbo_style, 1.0);
+            write_bmp(&jumbo_fb, &format!("{dir}/jumbotron.bmp"))?;
+
+            // Viento en red y banderín: tres copias lado a lado (calma, viento,
+            // viento en otro instante) para comparar la deformación de la tela.
+            let mut wind_fb = Framebuffer::new(1280, 720);
+            let mut wind_depth = rb_render::DepthBuffer::new(1280, 720);
+            let wind_camera = Camera::new(
+                rb_render::Vec3::new(9.0, -13.0, 5.2),
+                rb_render::Vec3::new(9.0, 4.0, 1.2),
+                46f32.to_radians(),
+            );
+            rb_render::draw_pitch(&mut wind_fb, &wind_camera);
+            let windy = rb_render::Wind::new(0.95, 0.4);
+            let lighting = rb_render::Lighting::default();
+            for (x, wind, at) in [
+                (2.0f32, rb_render::Wind::CALM, 0.9f32),
+                (11.0, windy, 0.9),
+                (20.0, windy, 2.4),
+            ]
+            .into_iter()
+            {
+                let net = rb_render::goal_net_mesh_wind(at, wind);
+                let net_transform =
+                    rb_render::Transform3::new(rb_render::Vec3::new(x, 6.0, 0.0), 0.0, 1.0);
+                rb_render::draw_mesh(
+                    &mut wind_fb,
+                    &mut wind_depth,
+                    &wind_camera,
+                    &net,
+                    &net_transform,
+                    &lighting,
+                );
+                let flag = rb_render::corner_flag_mesh_wind(at, wind);
+                let flag_transform = rb_render::Transform3::at(rb_render::Vec3::new(x, 0.0, 0.0));
+                rb_render::draw_mesh(
+                    &mut wind_fb,
+                    &mut wind_depth,
+                    &wind_camera,
+                    &flag,
+                    &flag_transform,
+                    &lighting,
+                );
+            }
+            write_bmp(&wind_fb, &format!("{dir}/wind_net_flags.bmp"))?;
 
             // Primer plano de caras: seis contexturas distintas a distancia
             // corta para comparar rasgos, peinados y barbas.
@@ -13558,9 +13645,28 @@ fn take_card_replay(
 
 fn capture_frame(engine: &MatchEngine) -> ReplayFrame {
     let mut players = Vec::with_capacity(22);
+    let captains = crate::match_wire::team_captains(engine);
+    let wetness = rb_render::surface_for_weather(engine.weather()).wetness();
     for (team_index, team) in engine.teams.iter().enumerate() {
         for player in team.players.iter() {
             if player.on_pitch && !player.sent_off {
+                let mut build = crate::player_model::PlayerBuild::for_player(
+                    player.number,
+                    player.attributes.physical,
+                    player.attributes.pace,
+                    player.is_goalkeeper(),
+                );
+                // Mismos detalles de indumentaria que el partido en vivo.
+                build.name = crate::player_model::ShirtName::new(&player.short_name);
+                build.captain = captains[team_index] == Some(player.player_id);
+                build.patch = true;
+                let (bandage, ankle_tape) =
+                    crate::match_wire::wear_accessories(player.number, team_index, player.injury > 0);
+                build.bandage = bandage;
+                build.ankle_tape = ankle_tape;
+                let (dirt, sweat) = crate::match_wire::wear_marks(player, wetness);
+                build.dirt = dirt;
+                build.sweat = sweat;
                 players.push(ReplayPlayer {
                     team: team_index,
                     number: player.number,
@@ -13569,12 +13675,7 @@ fn capture_frame(engine: &MatchEngine) -> ReplayFrame {
                     facing: player.facing,
                     pose: player.pose(),
                     context: PoseContext::from_player(player, engine.ball.pos),
-                    build: crate::player_model::PlayerBuild::for_player(
-                        player.number,
-                        player.attributes.physical,
-                        player.attributes.pace,
-                        player.is_goalkeeper(),
-                    ),
+                    build,
                 });
             }
         }
@@ -14060,8 +14161,21 @@ fn render_celebration(
     let blend = rb_render::smoothstep(elapsed / 0.45);
     let camera = base.lerp(&directed, blend);
     let shot = plan.shot_at(elapsed).shot;
+    let captains = crate::match_wire::team_captains(engine);
+    let wetness = rb_render::surface_for_weather(engine.weather()).wetness();
+    let wind = rb_render::Wind::for_weather(engine.weather());
+    // La tribuna del festejo: marcador en el jumbotrón, ráfaga de flashes al
+    // gritar el gol y el viento del clima en banderas y tifo.
+    let mut stadium_style = StadiumStyle::default();
+    stadium_style.wind = wind.strength;
+    stadium_style.camera_flash = (1.0 - elapsed / 2.5).clamp(0.0, 1.0);
+    stadium_style.scoreboard = Some(rb_render::Scoreboard::new(
+        engine.teams[0].score,
+        engine.teams[1].score,
+        celebration.minute.round().max(0.0) as u16,
+    ));
     // El árbitro va en 3D como en el partido, no como figura 2D.
-    draw_match_view_at(fb, &camera, &StadiumStyle::default(), time);
+    draw_match_view_at(fb, &camera, &stadium_style, time);
 
     // Misma malla 3D que el partido: el festejo no cambia de modelo. El
     // goleador hace su animación, los compañeros cercanos corren a abrazarlo
@@ -14113,6 +14227,16 @@ fn render_celebration(
                 elapsed + player.number as f32 * 0.11,
                 player.number as u32 + team_index as u32 * 101,
             );
+            build.name = crate::player_model::ShirtName::new(&player.short_name);
+            build.captain = captains[team_index] == Some(player.player_id);
+            build.patch = true;
+            let (bandage, ankle_tape) =
+                crate::match_wire::wear_accessories(player.number, team_index, player.injury > 0);
+            build.bandage = bandage;
+            build.ankle_tape = ankle_tape;
+            let (dirt, sweat) = crate::match_wire::wear_marks(player, wetness);
+            build.dirt = dirt;
+            build.sweat = sweat;
             let (position, facing, rig) = if team_index == celebration.team_index {
                 let companion = plan
                     .companions
@@ -14206,9 +14330,11 @@ fn render_celebration(
         } else {
             1
         };
-        add_static_pitch_meshes_with_net(
+        add_static_pitch_meshes_with_wind(
             &mut scene,
             Some((net_side, rb_render::pitch::NetReaction::new(1.0, elapsed))),
+            wind,
+            elapsed,
         );
         scene.ball(celebration.frame.ball, celebration.frame.ball_height);
         scene.screen_bounds()
@@ -14222,6 +14348,17 @@ fn render_celebration(
     if !gpu_active {
         apply_post(fb, &PostStyle::default());
     }
+
+    // Confeti y humo de bengalas del festejo: deterministas en el tiempo y
+    // después del post para que los colores no se apaguen con el grado.
+    let celebration_colors = [
+        home_color,
+        away_color,
+        Color::WHITE,
+        Color::rgb(240, 200, 64),
+    ];
+    rb_render::draw_confetti(fb, elapsed, 0.9, &celebration_colors);
+    rb_render::draw_flare_smoke(fb, elapsed, 0.8, celebration.color);
 
     rb_render::draw_celebration_overlay(
         fb,
@@ -14952,7 +15089,7 @@ fn render_shootout(
     );
     // Jugadores 3D en la tanda, con el mismo modelo y camino que el partido.
     let mut figures: Vec<Figure3D> = Vec::with_capacity(2);
-    for (sprite, _pose, rig, build) in [
+    for (sprite, _pose, rig, mut build) in [
         (
             shooter,
             shooter_pose,
@@ -14966,6 +15103,18 @@ fn render_shootout(
             crate::player_model::PlayerBuild::for_player(1, 58, 52, true),
         ),
     ] {
+        // La tanda también muestra la indumentaria completa: nombre, brazalete
+        // del ejecutor y guantes del arquero.
+        build.name = crate::player_model::ShirtName::new(if build.keeper {
+            "CABRAL"
+        } else {
+            "SOSA"
+        });
+        build.captain = !build.keeper;
+        build.patch = true;
+        build.ankle_tape = !build.keeper;
+        build.sweat = 0.35;
+        build.dirt = 0.15;
         figures.push(Figure3D::new(
             sprite.position,
             sprite.facing,
@@ -15300,8 +15449,20 @@ fn add_static_pitch_meshes_with_net(
     scene: &mut Scene3D<'_>,
     net: Option<(usize, rb_render::pitch::NetReaction)>,
 ) {
+    add_static_pitch_meshes_with_wind(scene, net, rb_render::Wind::CALM, 0.0);
+}
+
+/// Igual que [`add_static_pitch_meshes_with_net`] pero con el viento de la
+/// escena: la red del arco flamea y los banderines de córner ondean. La
+/// deformación se hace en CPU, así el rasterizador por software y el pipeline
+/// GPU reciben exactamente la misma malla.
+fn add_static_pitch_meshes_with_wind(
+    scene: &mut Scene3D<'_>,
+    net: Option<(usize, rb_render::pitch::NetReaction)>,
+    wind: rb_render::Wind,
+    time: f32,
+) {
     let goal_frame = goal_frame_mesh();
-    let rest_net = goal_net_mesh();
     let goal_y = PITCH_WIDTH / 2.0;
     for (index, gx) in [0.0, PITCH_LENGTH].into_iter().enumerate() {
         // La red cuelga detrás de la línea: el arco izquierdo la extiende hacia
@@ -15316,13 +15477,13 @@ fn add_static_pitch_meshes_with_net(
         scene.mesh_untracked(&goal_frame, &transform);
         let net_mesh = match net {
             Some((side, reaction)) if side == index => {
-                rb_render::model3d::goal_net_mesh_reacting(reaction)
+                rb_render::model3d::goal_net_mesh_reacting_wind(reaction, time, wind)
             }
-            _ => rest_net.clone(),
+            _ => rb_render::model3d::goal_net_mesh_wind(time, wind),
         };
         scene.mesh_untracked(&net_mesh, &transform);
     }
-    let corner_flag = corner_flag_mesh();
+    let corner_flag = rb_render::model3d::corner_flag_mesh_wind(time, wind);
     for (cx, cy) in [
         (0.0, 0.0),
         (PITCH_LENGTH, 0.0),
@@ -15425,11 +15586,21 @@ fn render_match(
         None => camera_shot.camera_with_attack(view_focus, camera_height, attack_direction),
     };
     let weather = engine.weather();
+    // Estilo del estadio con el marcador del partido en el jumbotrón y la
+    // ráfaga de flashes de cámara cuando se grita un gol.
+    let mut stadium_style = StadiumStyle::for_weather(weather);
+    stadium_style.scoreboard = Some(rb_render::Scoreboard::new(
+        engine.teams[0].score,
+        engine.teams[1].score,
+        (engine.clock.elapsed / 60.0) as u16,
+    ));
+    stadium_style.camera_flash =
+        crate::match_wire::goal_flash_intensity(engine.events(), engine.clock.elapsed);
     // El árbitro 2D queda afuera: se dibuja en 3D con la malla del jugador.
     draw_match_view_full_without_referee(
         fb,
         &camera,
-        &StadiumStyle::for_weather(weather),
+        &stadium_style,
         &rb_render::surface_for_weather(weather),
         weather,
         &WeatherStyle::default(),
@@ -15443,6 +15614,10 @@ fn render_match(
     let mut rigs = Vec::with_capacity(22);
     let mut builds = Vec::with_capacity(22);
     let mut wears = Vec::with_capacity(22);
+    // Capitán de cada equipo y mojado de la cancha: alimentan los accesorios y
+    // las marcas de suciedad/sudor de cada figura.
+    let captains = crate::match_wire::team_captains(engine);
+    let wetness = rb_render::surface_for_weather(engine.weather()).wetness();
     for t in 0..2 {
         let kit = if t == 0 { home_color } else { away_color };
         let gk_kit = if t == 0 { home_gk } else { away_gk };
@@ -15485,6 +15660,20 @@ fn render_match(
                     time + player.number as f32 * 0.13,
                     player.number as u32 + t as u32 * 101,
                 );
+                // Nombre en la espalda además del dorsal.
+                build.name = crate::player_model::ShirtName::new(&player.short_name);
+                // Accesorios: brazalete del capitán, parche de competición y
+                // venda/tobillera deterministas por dorsal.
+                build.captain = captains[t] == Some(player.player_id);
+                build.patch = true;
+                let (bandage, ankle_tape) =
+                    crate::match_wire::wear_accessories(player.number, t, player.injury > 0);
+                build.bandage = bandage;
+                build.ankle_tape = ankle_tape;
+                // Suciedad y sudor deterministas por acciones, minutos y clima.
+                let (dirt, sweat) = crate::match_wire::wear_marks(player, wetness);
+                build.dirt = dirt;
+                build.sweat = sweat;
                 builds.push(build);
                 // Indumentaria real del club (secundario, short, medias y
                 // patrón) según sea jugador de campo o arquero.
@@ -15551,7 +15740,12 @@ fn render_match(
             .with_surface_wetness(rb_render::surface_for_weather(engine.weather()).wetness());
         scene.figures(&figures);
         // Arcos, red y banderines en 3D sobre las líneas de fondo y esquinas.
-        add_static_pitch_meshes(&mut scene);
+        add_static_pitch_meshes_with_wind(
+            &mut scene,
+            None,
+            rb_render::Wind::for_weather(engine.weather()),
+            time,
+        );
         scene.ball_rotated(engine.ball.pos, engine.ball.height, engine.ball.rotation);
         scene.screen_bounds()
     };
@@ -20795,6 +20989,21 @@ mod tests {
             hit,
             net_frame(Some((0, rb_render::pitch::NetReaction::new(1.0, 0.10))))
         );
+        // El viento deforma la red y los banderines de la escena 3D, también de
+        // forma determinista.
+        let windy_frame = |wind: rb_render::Wind, time: f32| {
+            let mut fb = Framebuffer::new(320, 180);
+            fb.clear(Color::BLACK);
+            let camera = Camera::broadcast(Vec2::new(10.0, PITCH_WIDTH * 0.5));
+            let mut scene = Scene3D::new(&mut fb, camera, None);
+            add_static_pitch_meshes_with_wind(&mut scene, None, wind, time);
+            drop(scene);
+            fb.pixels().to_vec()
+        };
+        let calm = windy_frame(rb_render::Wind::CALM, 1.0);
+        let windy = windy_frame(rb_render::Wind::new(0.9, 0.3), 1.0);
+        assert_ne!(calm, windy, "el viento no mueve la red ni los banderines");
+        assert_eq!(windy, windy_frame(rb_render::Wind::new(0.9, 0.3), 1.0));
     }
 
     #[test]

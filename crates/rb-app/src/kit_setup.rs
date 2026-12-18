@@ -17,13 +17,19 @@ use std::cell::Cell;
 
 use rb_core::json::Json;
 use rb_data::{TeamId, World};
-use rb_render::{text, Color, Framebuffer, Theme};
+use rb_render::{
+    draw_mesh, text, Camera, Color, DepthBuffer, Framebuffer, Lighting, Theme, Transform3, Vec3,
+};
 use rb_ui::{
     alternate_color, color_distance, KitPriority, Rgb, ALTERNATE_COUNT, CLASH_THRESHOLD,
     SAFETY_COLORS,
 };
 
 use crate::match_wire::{engine_rgb, player_kit, MatchKitColors};
+use crate::player_model::{
+    player_mesh_with_kit, skin_tone, PlayerBuild, PlayerDetail, PlayerKit, ShirtName,
+};
+use crate::player_rig::{rig_for, GaitInput};
 
 // ---------------------------------------------------------------------------
 // Preferencias
@@ -675,6 +681,73 @@ fn row_choice(state: &KitSetupState, row: KitRow) -> Option<Rgb> {
     }
 }
 
+/// Vista previa 3D de una equipación: un jugador con la camiseta elegida,
+/// girando lento con el reloj de la pantalla.
+///
+/// Se rasteriza en un framebuffer del tamaño del panel y se copia recortado: la
+/// figura nunca se sale del recuadro ni pisa el resto de la pantalla.
+fn draw_kit_player_3d(
+    fb: &mut Framebuffer,
+    (x, y, w, h): (i32, i32, i32, i32),
+    wear: PlayerKit,
+    time: f32,
+) {
+    if w < 18 || h < 28 {
+        return;
+    }
+    let time = if time.is_finite() { time.max(0.0) } else { 0.0 };
+    let mut preview = Framebuffer::new(w as usize, h as usize);
+    // Fondo de cancha: noche y una franja de pasto con su línea de horizonte.
+    preview.clear(Color::rgb(10, 18, 20));
+    preview.fill_rect(0, h * 2 / 3, w, h / 3 + 1, Color::rgb(18, 52, 28));
+    preview.fill_rect(0, h * 2 / 3, w, 1, Color::rgb(52, 104, 60));
+    let mut depth = DepthBuffer::new(w as usize, h as usize);
+    let rig = rig_for(
+        rb_sim::PlayerPose::Idle,
+        &GaitInput {
+            speed: 0.4,
+            time,
+            ..GaitInput::default()
+        },
+    );
+    // La misma malla y los mismos accesorios que en el partido: la vista previa
+    // muestra el kit completo (nombre, dorsal, brazalete, parche y tobillera).
+    let build = PlayerBuild {
+        dorsal: 10,
+        name: ShirtName::new("RUSTBALL"),
+        captain: true,
+        patch: true,
+        ankle_tape: true,
+        sweat: 0.25,
+        ..PlayerBuild::neutral()
+    };
+    let mesh = player_mesh_with_kit(&rig, &wear, skin_tone(10, 2), &build, PlayerDetail::High);
+    // La cámara se ajusta al alto del panel: el jugador ocupa ~2/3 del recuadro.
+    let distance = h as f32 * 0.045 + 0.4;
+    let camera = Camera::new(
+        Vec3::new(distance, -distance * 0.32, h as f32 * 0.014 + 0.5),
+        Vec3::new(0.0, 0.0, 0.92),
+        32f32.to_radians(),
+    );
+    // Giro lento con el reloj: de tres cuartos hacia la espalda y de vuelta.
+    let transform = Transform3::new(Vec3::new(0.0, 0.0, 0.0), 0.65 + time * 0.35, 1.0);
+    draw_mesh(
+        &mut preview,
+        &mut depth,
+        &camera,
+        &mesh,
+        &transform,
+        &Lighting::default(),
+    );
+    for py in 0..h {
+        for px in 0..w {
+            if let Some(color) = preview.get_pixel(px, py) {
+                fb.put_pixel(x + px, y + py, color);
+            }
+        }
+    }
+}
+
 /// Dibuja la pantalla de equipaciones y devuelve las filas clickeables.
 ///
 /// Todo el contenido se recorta al panel: en ventanas chicas las filas se
@@ -685,6 +758,19 @@ pub fn draw(
     world: &World,
     state: &KitSetupState,
     team_names: (&str, &str),
+) -> Vec<KitHit> {
+    draw_at(fb, theme, world, state, team_names, 0.0)
+}
+
+/// Igual que [`draw`] con el reloj de la pantalla: la vista previa 3D del
+/// jugador gira lentamente con el tiempo.
+pub fn draw_at(
+    fb: &mut Framebuffer,
+    theme: &Theme,
+    world: &World,
+    state: &KitSetupState,
+    team_names: (&str, &str),
+    time: f32,
 ) -> Vec<KitHit> {
     let width = fb.width() as i32;
     let height = fb.height() as i32;
@@ -704,7 +790,7 @@ pub fn draw(
     let inner_x = x + 28;
     let inner_w = panel_w - 56;
     let preview_y = y + 70;
-    let preview_h = 96;
+    let preview_h = 108;
     let preview_w = (inner_w - 20) / 2;
     for (index, (name, field, keeper)) in [
         (team_names.0, colors.home, colors.home_goalkeeper),
@@ -718,8 +804,10 @@ pub fn draw(
         fb.draw_rect(px, preview_y, preview_w, preview_h, theme.panel_border);
         let name = text::truncate(name, preview_w - 24, 1);
         text::draw_text(fb, px + 12, preview_y + 8, &name, theme.text, 1);
-        // Vista previa: camiseta de campo y de arquero con su nombre de color.
-        let jersey_w = (preview_w / 2 - 26).max(24);
+        // Vista previa: camiseta de campo, camiseta de arquero y el jugador 3D
+        // con la equipación de campo elegida (girando con el reloj).
+        let third = ((preview_w - 20) / 3).max(20);
+        let jersey_w = (third - 8).max(24);
         let jersey_h = 44;
         let field_x = px + 14;
         draw_jersey(
@@ -731,7 +819,7 @@ pub fn draw(
             field,
             theme.panel_border,
         );
-        let gk_x = px + preview_w / 2 + 6;
+        let gk_x = field_x + third;
         draw_jersey(
             fb,
             gk_x,
@@ -740,6 +828,22 @@ pub fn draw(
             jersey_h,
             keeper,
             theme.panel_border,
+        );
+        let figure_wear = if index == 0 {
+            colors.home_wear
+        } else {
+            colors.away_wear
+        };
+        draw_kit_player_3d(
+            fb,
+            (
+                gk_x + third,
+                preview_y + 22,
+                (preview_w - (gk_x + third - px) - 10).max(0),
+                preview_h - 30,
+            ),
+            figure_wear,
+            time,
         );
         text::draw_text(
             fb,
@@ -1174,6 +1278,33 @@ mod tests {
             let (x, y, w, h) = hit.rect;
             assert!(x >= 0 && y >= 0 && x + w <= 640 && y + h <= 480);
         }
+    }
+
+    /// La vista previa 3D dibuja un jugador con el kit elegido y gira con el
+    /// reloj: el mismo tiempo da el mismo cuadro y otro tiempo cambia la figura.
+    #[test]
+    fn kit_preview_3d_rotates_with_time_inside_the_panel() {
+        let (world, home, away) = teams();
+        let state = KitSetupState::new(KitPreferences::default(), home, away);
+        let theme = Theme::default();
+        let render = |time: f32| {
+            let mut fb = Framebuffer::new(1280, 720);
+            let _ = draw_at(
+                &mut fb,
+                &theme,
+                &world,
+                &state,
+                ("Local", "Visitante"),
+                time,
+            );
+            fb.pixels().to_vec()
+        };
+        let a = render(0.6);
+        assert_eq!(a, render(0.6), "la vista previa no es determinista");
+        assert_ne!(a, render(2.4), "la figura no gira con el reloj");
+        // Ocupa una parte del cuadro, no lo pinta entero.
+        let painted = a.iter().filter(|p| **p != 0).count();
+        assert!(painted > 0 && painted < a.len());
     }
 
     #[test]

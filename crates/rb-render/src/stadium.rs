@@ -73,6 +73,42 @@ pub struct StadiumStyle {
     pub end_tiers: u8,
     /// Altura que sube cada grada de fondo, en metros.
     pub end_tier_rise: f32,
+    /// Viento 0..1 en la tribuna: agita banderas y tifo.
+    pub wind: f32,
+    /// Intensidad extra de flashes de cámara 0..1 (0 = los destellos normales,
+    /// 1 = ráfaga de fotógrafos en el momento del gol).
+    pub camera_flash: f32,
+    /// Marcador del jumbotrón; `None` no lo dibuja.
+    pub scoreboard: Option<Scoreboard>,
+}
+
+/// Datos del marcador 3D de la platea alta: resultado y minuto.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Scoreboard {
+    pub home: u8,
+    pub away: u8,
+    /// Minuto de juego (0..=130).
+    pub minute: u16,
+}
+
+impl Scoreboard {
+    pub fn new(home: u8, away: u8, minute: u16) -> Self {
+        Self {
+            home,
+            away,
+            minute: minute.min(130),
+        }
+    }
+
+    /// Texto del resultado, con el guion de los marcadores de estadio.
+    pub fn score_text(&self) -> String {
+        format!("{} - {}", self.home, self.away)
+    }
+
+    /// Texto del minuto, como se muestra en el jumbotrón.
+    pub fn minute_text(&self) -> String {
+        format!("{}'", self.minute)
+    }
 }
 
 impl Default for StadiumStyle {
@@ -110,6 +146,9 @@ impl Default for StadiumStyle {
             end_stands: true,
             end_tiers: 4,
             end_tier_rise: 2.0,
+            wind: 0.32,
+            camera_flash: 0.0,
+            scoreboard: None,
         }
     }
 }
@@ -130,6 +169,7 @@ impl StadiumStyle {
                 light_color: Color::rgb(255, 232, 196),
                 halo_strength: 0.38,
                 ground: Color::rgb(34, 72, 34),
+                wind: 0.20,
                 ..base
             },
             // Lluvia fría: cielo plomizo y luces más azules y débiles.
@@ -139,6 +179,7 @@ impl StadiumStyle {
                 light_color: Color::rgb(198, 216, 240),
                 halo_strength: 0.20,
                 ground: Color::rgb(18, 46, 30),
+                wind: 0.70,
                 ..base
             },
             // Nieve: aire gris claro, sin halo marcado.
@@ -148,6 +189,7 @@ impl StadiumStyle {
                 light_color: Color::rgb(230, 236, 248),
                 halo_strength: 0.26,
                 ground: Color::rgb(30, 58, 38),
+                wind: 0.45,
                 ..base
             },
         }
@@ -707,6 +749,13 @@ fn draw_crowd_face(
         0.0
     };
     let tick = (time * 2.0).floor() as u32;
+    // Viento de la tribuna: agita banderas y tifo. El mismo número para todas
+    // las gradas y cuadros, así la animación sigue siendo determinista.
+    let wind = if style.wind.is_finite() {
+        style.wind.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
     // Base y distancia focal de la cámara una sola vez: proyectar miles de
     // asientos con `project_point` recalcularía los productos vectoriales en
     // cada uno y eso pesa más que el propio dibujo del público.
@@ -813,7 +862,17 @@ fn draw_crowd_face(
                 ((h >> 16) as usize) % palette
             };
             let color = style.crowd_colors[color_index]
-                .shade((0.70 + 0.42 * wave) * depth_shade * section_tint[section])
+                .shade(
+                    (0.70 + 0.42 * wave)
+                        * depth_shade
+                        * section_tint[section]
+                        // El tifo ondea con el viento: brillo oscilante por sector.
+                        * if mosaic {
+                            1.0 + wind * 0.28 * (time * 2.2 + section as f32 * 1.7).sin()
+                        } else {
+                            1.0
+                        },
+                )
                 // La muchedumbre iluminada por reflectores no es tan saturada
                 // como la paleta pura: se mezcla con la tribuna.
                 .lerp(style.stand_front, 0.34);
@@ -839,7 +898,9 @@ fn draw_crowd_face(
                     if (h >> 9) & 0xFF == 0 {
                         let flag = style.crowd_colors[(h as usize >> 4) % palette]
                             .shade(1.15 + 0.25 * wave);
-                        let sway = ((time * 3.0 + seat as f32).sin() * 1.5) as i32;
+                        // El viento estira el vaivén de la bandera.
+                        let sway = ((time * (2.4 + 2.2 * wind) + seat as f32).sin()
+                            * (1.2 + 2.6 * wind)) as i32;
                         let pole = py - 4 - sway.abs();
                         fb.put_pixel(px + 2, pole, Color::rgb(210, 214, 220));
                         fb.fill_rect(px + 1, pole, 3, 2, flag);
@@ -847,10 +908,20 @@ fn draw_crowd_face(
                     }
                     // Destellos de cámara: hash por tick, así aparecen y se
                     // apagan de un cuadro a otro repartidos por la tribuna.
-                    if (h & 0x3F) == 0 {
-                        let flash = mix32(row_base ^ tick.wrapping_mul(0x9E37_79B9) ^ seat);
-                        if flash & 0xFF > 132 {
-                            let color = if flash & 1 == 0 {
+                    // En el gol (camera_flash alto) se multiplican: la tribuna
+                    // se llena de flashes.
+                    let flash_strength = if style.camera_flash.is_finite() {
+                        style.camera_flash.clamp(0.0, 1.0)
+                    } else {
+                        0.0
+                    };
+                    let flash_spread = if flash_strength > 0.35 { 0x1F } else { 0x3F };
+                    if (h & flash_spread) == 0 {
+                        let sparkle = mix32(row_base ^ tick.wrapping_mul(0x9E37_79B9) ^ seat);
+                        let threshold =
+                            132u32.saturating_sub((flash_strength * 96.0) as u32);
+                        if sparkle & 0xFF > threshold {
+                            let color = if sparkle & 1 == 0 {
                                 Color::rgb(255, 246, 214)
                             } else {
                                 Color::WHITE
@@ -1160,9 +1231,7 @@ fn draw_upper_deck(
     if !style.upper_deck {
         return;
     }
-    let tiers = style.tiers.max(1) as usize;
-    let y_start = STAND_BASE_Y + tiers as f32 * TIER_DEPTH + UPPER_DECK_GAP;
-    let z_start = STAND_BASE_Z + tiers as f32 * TIER_RISE + 2.5;
+    let (y_start, z_start) = upper_deck_origin(style);
     let rows = 4usize;
     let max_y = cutoff - 1;
 
@@ -1314,6 +1383,113 @@ fn draw_upper_deck(
             lamp_x += 12.0;
         }
     }
+}
+
+/// Origen `(y, z)` de la platea alta: lo comparten el dibujo de la grada y el
+/// jumbotrón, que se dibuja después de las gradas bajas para no quedar tapado.
+fn upper_deck_origin(style: &StadiumStyle) -> (f32, f32) {
+    let tiers = style.tiers.max(1) as usize;
+    (
+        STAND_BASE_Y + tiers as f32 * TIER_DEPTH + UPPER_DECK_GAP,
+        STAND_BASE_Z + tiers as f32 * TIER_RISE + 2.5,
+    )
+}
+
+/// Pantalla gigante (jumbotrón) en la platea alta.
+///
+/// Es un cuadrilátero en el plano de la tribuna, proyectado con la misma cámara
+/// que el resto del estadio: se lee como un objeto 3D más de la cancha y no como
+/// un cartel pegado a la pantalla. Muestra el resultado y el minuto.
+fn draw_jumbotron(
+    fb: &mut Framebuffer,
+    camera: &Camera,
+    vp: (u32, u32),
+    cutoff: i32,
+    style: &StadiumStyle,
+    y_start: f32,
+    z_start: f32,
+) {
+    let Some(board) = style.scoreboard else {
+        return;
+    };
+    let max_y = cutoff - 1;
+    let center_x = PITCH_LENGTH * 0.5;
+    // Montada en la cara de la platea alta, de cara a la cancha: por delante
+    // de las filas (en y) y a media altura del segundo anillo (en z), así no
+    // queda escondida detrás del techo en voladizo.
+    let y = y_start + 0.2 * UPPER_TIER_DEPTH;
+    let z = z_start + 0.8 * UPPER_TIER_RISE;
+    let half_w = 10.0;
+    let height = 2.4 * UPPER_TIER_RISE;
+    let quad = [
+        Vec3::new(center_x - half_w, y, z),
+        Vec3::new(center_x + half_w, y, z),
+        Vec3::new(center_x + half_w, y, z + height),
+        Vec3::new(center_x - half_w, y, z + height),
+    ];
+    let Some(poly) = project_quad_px(camera, quad, vp, max_y) else {
+        return;
+    };
+    let x0 = poly.iter().map(|p| p.0).min().unwrap_or(0);
+    let x1 = poly.iter().map(|p| p.0).max().unwrap_or(0);
+    let y0 = poly.iter().map(|p| p.1).min().unwrap_or(0);
+    let y1 = poly.iter().map(|p| p.1).max().unwrap_or(0);
+    if x1 - x0 < 26 || y1 - y0 < 14 {
+        return;
+    }
+    // Marco metálico claro contra la tribuna oscura y pantalla.
+    fb.fill_polygon(&poly, Color::rgb(104, 114, 134));
+    for edge in 0..4 {
+        let a = poly[edge];
+        let b = poly[(edge + 1) % 4];
+        fb.draw_line_aa(
+            a.0 as f32,
+            a.1 as f32,
+            b.0 as f32,
+            b.1 as f32,
+            Color::rgb(158, 170, 190),
+        );
+    }
+    // Pantalla interior: un recorte del cuadrilátero para dejar el marco.
+    let inset = ((x1 - x0).min(y1 - y0) / 12).max(1);
+    let screen = [
+        (x0 + inset, y0 + inset),
+        (x1 - inset, y0 + inset),
+        (x1 - inset, y1 - inset),
+        (x0 + inset, y1 - inset),
+    ];
+    fb.fill_polygon(&screen, Color::rgb(6, 16, 22));
+    // Filo encendido de la pantalla: se lee como un panel LED.
+    let glow = Color::rgb(84, 206, 216);
+    fb.draw_line(screen[0].0, screen[0].1, screen[1].0, screen[1].1, glow);
+    // Píxeles encendidos de la pantalla: grilla tenue para que se lea como LED.
+    let dot = Color::rgb(18, 42, 46);
+    let mut gx = screen[0].0 + 2;
+    while gx < screen[1].0 - 2 {
+        let mut gy = screen[0].1 + 2;
+        while gy < screen[2].1 - 2 {
+            fb.blend_pixel(gx, gy, dot, 0.35);
+            gy += 3;
+        }
+        gx += 3;
+    }
+    // Resultado grande y minuto debajo, centrados en la pantalla.
+    let inner_w = (x1 - x0 - inset * 4).max(1);
+    let score = board.score_text();
+    let scale = ((inner_w / text::text_width(&score, 1).max(1)).clamp(1, 4)) as i32;
+    let score_x = (x0 + x1) / 2 - text::text_width(&score, scale) / 2;
+    let score_y = (y0 + y1) / 2 - text::text_height(scale) / 2 - scale * 2;
+    text::draw_text(fb, score_x, score_y, &score, Color::rgb(240, 246, 230), scale);
+    let minute = board.minute_text();
+    let minute_scale = (scale / 2).max(1);
+    text::draw_text(
+        fb,
+        (x0 + x1) / 2 - text::text_width(&minute, minute_scale) / 2,
+        score_y + text::text_height(scale) + scale * 2,
+        &minute,
+        Color::rgb(250, 210, 90),
+        minute_scale,
+    );
 }
 
 /// Boca del túnel de vestuarios, en el centro de la tribuna.
@@ -1928,6 +2104,12 @@ fn draw_stand_groups(
                 draw_roof_shadow(fb, camera, vp, cutoff, style);
                 draw_tunnel(fb, camera, vp, cutoff, style);
                 draw_banners(fb, camera, vp, cutoff, style);
+                // El jumbotrón va al final: cuelga de la platea alta y así ni
+                // las gradas delanteras ni el túnel lo tapan.
+                if style.upper_deck && style.scoreboard.is_some() {
+                    let (y_start, z_start) = upper_deck_origin(style);
+                    draw_jumbotron(fb, camera, vp, cutoff, style, y_start, z_start);
+                }
             }
             StandGroup::EndLeft => {
                 draw_end_stand(fb, camera, vp, cutoff, style, time_seconds, -1.0);
@@ -2351,6 +2533,149 @@ mod tests {
         let bottom = painted_in_band(&fb, h * 3 / 4, h);
         assert!(top > 0, "la zona superior debe tener contenido");
         assert_eq!(bottom, 0, "la zona inferior no debe tocarse");
+    }
+
+    /// El jumbotrón se dibuja en la platea con el marcador y el minuto: cambia
+    /// con el resultado y no aparece si el estilo no lo pide.
+    #[test]
+    fn jumbotron_shows_the_scoreboard_in_the_upper_deck() {
+        let camera = test_camera();
+        let render = |board: Option<Scoreboard>| {
+            let mut fb = Framebuffer::new(1280, 720);
+            draw_stadium_at(
+                &mut fb,
+                &camera,
+                &StadiumStyle {
+                    scoreboard: board,
+                    ..StadiumStyle::default()
+                },
+                0.0,
+            );
+            fb
+        };
+        let shown = render(Some(Scoreboard::new(2, 1, 67)));
+        let without = render(None);
+        assert_ne!(shown.pixels(), without.pixels(), "el jumbotrón no se dibuja");
+        // Sólo la tribuna (sin cancha): el texto del marcador queda encendido.
+        let upper = |board: Option<Scoreboard>| {
+            let mut fb = Framebuffer::new(1280, 720);
+            draw_stand_groups(
+                &mut fb,
+                &camera,
+                (1280, 720),
+                200,
+                &StadiumStyle {
+                    scoreboard: board,
+                    ..StadiumStyle::default()
+                },
+                0.0,
+            );
+            fb
+        };
+        let bright = |fb: &Framebuffer| {
+            fb.pixels()
+                .iter()
+                .filter(|p| **p == Color::rgb(240, 246, 230).0)
+                .count()
+        };
+        assert!(bright(&upper(Some(Scoreboard::new(2, 1, 67)))) > 20, "marcador ilegible");
+        assert_eq!(bright(&upper(None)), 0, "marcador sin pedirlo");
+        // Otro resultado cambia la pantalla.
+        let other = render(Some(Scoreboard::new(0, 3, 12)));
+        assert_ne!(shown.pixels(), other.pixels());
+        // Determinista.
+        assert_eq!(
+            shown.pixels(),
+            render(Some(Scoreboard::new(2, 1, 67))).pixels()
+        );
+        // El texto se arma con el guion y el minuto, y el minuto se acota.
+        let board = Scoreboard::new(2, 1, 67);
+        assert_eq!(board.score_text(), "2 - 1");
+        assert_eq!(board.minute_text(), "67'");
+        assert_eq!(Scoreboard::new(0, 0, 999).minute, 130);
+    }
+
+    /// El viento anima banderas y tifo de forma determinista: mismo tiempo y
+    /// mismo viento dan el mismo cuadro; sin viento el cuadro es otro.
+    #[test]
+    fn wind_animates_the_stand_deterministically() {
+        let camera = test_camera();
+        let render = |wind: f32, time: f32| {
+            let mut fb = Framebuffer::new(1280, 720);
+            draw_stadium_at(
+                &mut fb,
+                &camera,
+                &StadiumStyle {
+                    wind,
+                    ..StadiumStyle::default()
+                },
+                time,
+            );
+            fb.pixels().to_vec()
+        };
+        let still = render(0.0, 2.0);
+        let breezy = render(1.0, 2.0);
+        assert_ne!(still, breezy, "el viento no cambia la tribuna");
+        assert_eq!(breezy, render(1.0, 2.0), "la animación no es determinista");
+        // Valores rotos caen a calma en vez de romper el dibujo.
+        let _ = render(f32::NAN, f32::NAN);
+    }
+
+    /// La ráfaga de flashes del gol ilumina más asientos que la tribuna normal.
+    #[test]
+    fn camera_flash_brightens_the_crowd() {
+        let camera = test_camera();
+        let render = |flash: f32| {
+            let mut fb = Framebuffer::new(1280, 720);
+            draw_stadium_at(
+                &mut fb,
+                &camera,
+                &StadiumStyle {
+                    camera_flash: flash,
+                    ..StadiumStyle::default()
+                },
+                1.0,
+            );
+            fb
+        };
+        let normal = render(0.0);
+        let burst = render(1.0);
+        assert_ne!(normal.pixels(), burst.pixels());
+        let bright = |fb: &Framebuffer| {
+            fb.pixels()
+                .iter()
+                .filter(|p| **p == Color::WHITE.0 || **p == Color::rgb(255, 246, 214).0)
+                .count()
+        };
+        assert!(
+            bright(&burst) > bright(&normal),
+            "el flash no ilumina más: {} vs {}",
+            bright(&burst),
+            bright(&normal)
+        );
+    }
+
+    /// El jumbotrón sobrevive a la composición completa (estadio + cancha):
+    /// el marcador queda encendido en la vista de partido.
+    #[test]
+    fn jumbotron_is_visible_in_the_composed_match_view() {
+        let camera = test_camera();
+        let mut fb = Framebuffer::new(1280, 720);
+        draw_match_view_at(
+            &mut fb,
+            &camera,
+            &StadiumStyle {
+                scoreboard: Some(Scoreboard::new(3, 0, 12)),
+                ..StadiumStyle::default()
+            },
+            0.0,
+        );
+        let bright = fb
+            .pixels()
+            .iter()
+            .filter(|p| **p == Color::rgb(240, 246, 230).0)
+            .count();
+        assert!(bright > 20, "el marcador no sobrevive a la composición: {bright}");
     }
 
     #[test]

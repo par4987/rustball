@@ -106,6 +106,73 @@ pub fn weather_wetness(weather: Weather) -> f32 {
     }
 }
 
+/// Viento de la escena, compartido por la lluvia, las banderas, la red del arco
+/// y el tifo.
+///
+/// Es un valor puro y acotado: no hay RNG con estado, así que el mismo clima y
+/// el mismo tiempo producen siempre el mismo movimiento en el rasterizador por
+/// software y en el pipeline GPU (que recibe las mallas ya deformadas en CPU).
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct Wind {
+    /// Fuerza 0..1 (0 = calma).
+    pub strength: f32,
+    /// Dirección en el plano de la cancha (radianes).
+    pub direction: f32,
+}
+
+impl Wind {
+    /// Sin viento: las mallas quedan exactamente en reposo.
+    pub const CALM: Wind = Wind {
+        strength: 0.0,
+        direction: 0.0,
+    };
+
+    pub fn new(strength: f32, direction: f32) -> Self {
+        Self {
+            strength: if strength.is_finite() {
+                strength.clamp(0.0, 1.0)
+            } else {
+                0.0
+            },
+            direction: if direction.is_finite() { direction } else { 0.0 },
+        }
+    }
+
+    /// Viento característico del clima: la lluvia trae más viento que un día
+    /// claro y la nieve queda en el medio.
+    pub fn for_weather(weather: Weather) -> Self {
+        match weather {
+            Weather::Clear => Self::new(0.22, 0.4),
+            Weather::Rain => Self::new(0.62, -0.7),
+            Weather::Snow => Self::new(0.38, 1.1),
+        }
+    }
+
+    /// Componente del viento en una dirección del plano.
+    pub fn along(self, direction: f32) -> f32 {
+        self.strength * (self.direction - direction).cos()
+    }
+
+    /// Ráfaga suave y determinista: multiplica la fuerza entre ~0.7 y ~1.3.
+    pub fn gust(self, time: f32, seed: u32) -> f32 {
+        let time = if time.is_finite() { time.max(0.0) } else { 0.0 };
+        let phase = time * 1.7 + seed as f32 * 0.37;
+        1.0 + 0.3 * (phase.sin() * 0.6 + (phase * 0.37 + 1.3).sin() * 0.4)
+    }
+
+    /// Desplazamiento (metros) de una tela en `time`: fuerza por ráfaga por una
+    /// oscilación lenta. Acotado y determinista.
+    pub fn sway(self, time: f32, seed: u32) -> f32 {
+        let time = if time.is_finite() { time.max(0.0) } else { 0.0 };
+        self.strength * self.gust(time, seed) * (0.10 + 0.06 * (time * 2.3 + seed as f32 * 0.7).sin())
+    }
+
+    /// Sin fuerza: no hay nada que deformar.
+    pub fn is_calm(self) -> bool {
+        self.strength <= 1e-4
+    }
+}
+
 /// Carácter atmosférico del clima: el que decide el color de la escena.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WeatherMood {
@@ -528,6 +595,32 @@ mod tests {
         let style = WeatherStyle::default();
         let pixels = render(Weather::Clear, &style, 3.0, 64, 36);
         assert_eq!(painted(&pixels), 0);
+    }
+
+    /// El viento es determinista, acotado y más fuerte con lluvia que en un día
+    /// claro; en calma no mueve nada y las entradas rotas se sanean.
+    #[test]
+    fn wind_is_bounded_deterministic_and_ordered_by_weather() {
+        assert!(Wind::CALM.is_calm());
+        assert_eq!(Wind::CALM.sway(3.0, 1), 0.0);
+        let rain = Wind::for_weather(Weather::Rain);
+        let clear = Wind::for_weather(Weather::Clear);
+        assert!(rain.strength > clear.strength);
+        for weather in Weather::ALL {
+            let wind = Wind::for_weather(weather);
+            assert!((0.0..=1.0).contains(&wind.strength));
+            assert_eq!(wind, Wind::for_weather(weather));
+            assert!((0.7..=1.3).contains(&wind.gust(2.3, 5)));
+            for step in 0..200 {
+                let sway = wind.sway(step as f32 * 0.1, 7);
+                assert!(sway.is_finite() && sway.abs() <= 0.5, "{sway}");
+            }
+        }
+        // Entradas rotas no rompen el viento.
+        let odd = Wind::new(f32::NAN, f32::INFINITY);
+        assert!(odd.is_calm());
+        assert!(odd.sway(f32::NAN, 0).is_finite());
+        assert!(Wind::new(5.0, f32::NAN).strength == 1.0);
     }
 
     #[test]
