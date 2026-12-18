@@ -21,3 +21,6 @@
 /tools/jdk21/
 /tools/ghidra_appdata/
 *.zip
+
+# Artefactos de empaquetado
+/packaging/dist/

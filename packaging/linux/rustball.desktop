@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=Rustball
+GenericName=Juego de fútbol
+Comment=Juego de fútbol offline inspirado en PES 2017
+Exec=rustball
+Icon=rustball
+Terminal=false
+Categories=Game;SportsGame;
+Keywords=futbol;soccer;pes;rustball;
+StartupWMClass=Rustball

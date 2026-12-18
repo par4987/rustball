@@ -1,0 +1,3 @@
+# Artefactos generados por los scripts de empaquetado.
+dist/
+__pycache__/
