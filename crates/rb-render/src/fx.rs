@@ -358,7 +358,11 @@ fn draw_puddle(
             scale,
             Vec2::ZERO,
         ) {
-            fb.blend_polygon(&layer, PUDDLE_WATER, body_alpha * (0.6 + ring as f32 * 0.35));
+            fb.blend_polygon(
+                &layer,
+                PUDDLE_WATER,
+                body_alpha * (0.6 + ring as f32 * 0.35),
+            );
         }
     }
 
@@ -501,8 +505,16 @@ pub fn draw_projected_shadow(
     if !ground.x.is_finite() || !ground.y.is_finite() {
         return;
     }
-    let height = if height.is_finite() { height.max(0.0) } else { 0.0 };
-    let radius = if radius.is_finite() { radius.max(0.05) } else { 0.3 };
+    let height = if height.is_finite() {
+        height.max(0.0)
+    } else {
+        0.0
+    };
+    let radius = if radius.is_finite() {
+        radius.max(0.05)
+    } else {
+        0.3
+    };
     // La sombra cae del lado opuesto a la fuente de luz, sobre el plano del
     // césped.
     let light = Vec2::new(lighting.direction.x, lighting.direction.y);
@@ -643,8 +655,67 @@ pub fn draw_ground_contact_shadow(
         rx.round().max(1.0) as i32,
         ry.round().max(1.0) as i32,
         SHADOW_GROUND,
-        0.26 * opacity,
+        0.32 * opacity,
     );
+    // Núcleo duro bajo el botín: apenas más chico y bien oscuro, para que el
+    // pie se lea apoyado en vez de flotando sobre una mancha difusa.
+    fb.blend_ellipse(
+        cx,
+        cy,
+        ((rx * 0.58).round() as i32).max(1),
+        ((ry * 0.78).round() as i32).max(1),
+        SHADOW_GROUND,
+        0.20 * opacity,
+    );
+}
+
+/// Reflejo tenue de una figura sobre césped húmedo.
+///
+/// Con la cancha mojada el pasto devuelve una silueta invertida y borrosa: unas
+/// elipses alargadas debajo del punto de apoyo, en el color del kit, con la
+/// opacidad proporcional a la humedad. Se dibuja antes de la figura (la malla
+/// tapa la mitad de arriba) y cuesta tres mezclas por figura.
+pub fn draw_ground_reflection(
+    fb: &mut Framebuffer,
+    camera: &Camera,
+    position: Vec2,
+    radius: f32,
+    color: Color,
+    wetness: f32,
+) {
+    let wetness = if wetness.is_finite() {
+        wetness.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    if wetness <= 0.05 || !position.is_finite() {
+        return;
+    }
+    let vp = viewport(fb);
+    let Some(ground) = camera.project(position, vp) else {
+        return;
+    };
+    if !ground.x.is_finite() || !ground.y.is_finite() {
+        return;
+    }
+    let scale = ground.scale.max(0.2);
+    let radius = if radius.is_finite() {
+        radius.clamp(0.05, 3.0)
+    } else {
+        0.3
+    };
+    let rx = (radius * scale * 0.8).clamp(1.0, 180.0);
+    let cx = ground.x.round() as i32;
+    let cy = ground.y.round() as i32;
+    // Tres capas: la más cercana al pie es la más opaca y las siguientes se
+    // estiran hacia la cámara y se apagan, como un reflejo roto por el pasto.
+    for layer in 0..3 {
+        let t = layer as f32 / 2.0;
+        let ry = (rx * (0.45 + t * 0.85)).round().max(1.0) as i32;
+        let y = cy + (ry as f32 * 0.75) as i32;
+        let alpha = wetness * 0.11 * (1.0 - t * 0.55);
+        fb.blend_ellipse(cx, y, rx.round().max(1.0) as i32, ry, color, alpha);
+    }
 }
 
 /// Color base de las sombras sobre el césped.
@@ -1198,9 +1269,7 @@ mod tests {
             fb.pixels()
                 .iter()
                 .zip(clean.pixels())
-                .map(|(drawn, base)| {
-                    (Color(*base).g() as i64 - Color(*drawn).g() as i64).max(0)
-                })
+                .map(|(drawn, base)| (Color(*base).g() as i64 - Color(*drawn).g() as i64).max(0))
                 .max()
                 .unwrap_or(0)
         };
@@ -1217,12 +1286,44 @@ mod tests {
         // Chico o fuera de cámara: seguro.
         let mut tiny = Framebuffer::new(3, 3);
         draw_ground_contact_shadow(&mut tiny, &camera, position, f32::NAN, f32::NAN);
-        draw_ground_contact_shadow(
+        draw_ground_contact_shadow(&mut tiny, &camera, Vec2::new(-500.0, -500.0), 0.3, 0.0);
+    }
+
+    #[test]
+    fn wet_ground_reflection_scales_with_wetness() {
+        let camera = camera();
+        let position = Vec2::new(52.5, 34.0);
+        let clean = grass_frame(640, 360);
+        // Seco: no hay reflejo, ni un píxel.
+        let mut dry = grass_frame(640, 360);
+        draw_ground_reflection(&mut dry, &camera, position, 0.35, Color::WHITE, 0.0);
+        assert_eq!(dry.pixels(), clean.pixels(), "sin humedad no hay reflejo");
+        // Mojado: pinta, y más humedad pinta más.
+        let mut wet = grass_frame(640, 360);
+        draw_ground_reflection(&mut wet, &camera, position, 0.35, Color::WHITE, 0.85);
+        let mut wetter = grass_frame(640, 360);
+        draw_ground_reflection(&mut wetter, &camera, position, 0.35, Color::WHITE, 1.0);
+        assert!(diff_count(&clean, &wet) > 0, "el reflejo no pinta nada");
+        let brightness = |fb: &Framebuffer| -> i64 {
+            fb.pixels()
+                .iter()
+                .zip(clean.pixels())
+                .map(|(drawn, base)| (Color(*drawn).r() as i64 - Color(*base).r() as i64).max(0))
+                .sum()
+        };
+        assert!(brightness(&wetter) > brightness(&wet));
+        // Determinista y seguro con valores raros.
+        let mut again = grass_frame(640, 360);
+        draw_ground_reflection(&mut again, &camera, position, 0.35, Color::WHITE, 0.85);
+        assert_eq!(wet.pixels(), again.pixels());
+        let mut tiny = Framebuffer::new(3, 3);
+        draw_ground_reflection(
             &mut tiny,
             &camera,
-            Vec2::new(-500.0, -500.0),
-            0.3,
-            0.0,
+            Vec2::new(f32::NAN, 0.0),
+            f32::NAN,
+            Color::WHITE,
+            f32::NAN,
         );
     }
 

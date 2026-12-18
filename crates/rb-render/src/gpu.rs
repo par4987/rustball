@@ -14,20 +14,17 @@ impl GpuContext {
     /// Crea el contexto sin ventana. Devuelve None si no hay adaptador.
     pub fn new_headless() -> Option<GpuContext> {
         let instance = wgpu::Instance::default();
-        let adapter = pollster::block_on(
-            instance.request_adapter(&wgpu::RequestAdapterOptions::default()),
-        )
-        .ok()?;
-        let (device, queue) = pollster::block_on(adapter.request_device(
-            &wgpu::DeviceDescriptor {
-                label: Some("rustball-device"),
-                required_features: wgpu::Features::empty(),
-                required_limits: wgpu::Limits::downlevel_defaults(),
-                memory_hints: wgpu::MemoryHints::Performance,
-                trace: wgpu::Trace::Off,
-                ..Default::default()
-            },
-        ))
+        let adapter =
+            pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default()))
+                .ok()?;
+        let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+            label: Some("rustball-device"),
+            required_features: wgpu::Features::empty(),
+            required_limits: wgpu::Limits::downlevel_defaults(),
+            memory_hints: wgpu::MemoryHints::Performance,
+            trace: wgpu::Trace::Off,
+            ..Default::default()
+        }))
         .ok()?;
         let adapter_info = adapter.get_info();
         Some(GpuContext {
@@ -47,12 +44,15 @@ impl GpuContext {
         self.adapter_info.backend
     }
 
-
     /// Renderiza un triángulo a una textura y devuelve los píxeles RGBA.
     pub fn render_test_triangle(&self, width: u32, height: u32) -> Vec<u8> {
         let texture = self.device.create_texture(&wgpu::TextureDescriptor {
             label: Some("test-target"),
-            size: wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
+            size: wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
             mip_level_count: 1,
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
@@ -62,35 +62,39 @@ impl GpuContext {
             texture_binding_view_dimension: Some(wgpu::TextureViewDimension::D2),
         });
         let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
-        let shader = self.device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("test-shader"),
-            source: wgpu::ShaderSource::Wgsl(TEST_SHADER.into()),
-        });
-        let pipeline = self.device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("test-pipeline"),
-            layout: None,
-            vertex: wgpu::VertexState {
-                module: &shader,
-                entry_point: Some("vs_main"),
-                compilation_options: Default::default(),
-                buffers: &[],
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: &shader,
-                entry_point: Some("fs_main"),
-                compilation_options: Default::default(),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format: wgpu::TextureFormat::Rgba8Unorm,
-                    blend: None,
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-            }),
-            primitive: wgpu::PrimitiveState::default(),
-            depth_stencil: None,
-            multisample: wgpu::MultisampleState::default(),
-            cache: None,
-            multiview_mask: None,
-        });
+        let shader = self
+            .device
+            .create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some("test-shader"),
+                source: wgpu::ShaderSource::Wgsl(TEST_SHADER.into()),
+            });
+        let pipeline = self
+            .device
+            .create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some("test-pipeline"),
+                layout: None,
+                vertex: wgpu::VertexState {
+                    module: &shader,
+                    entry_point: Some("vs_main"),
+                    compilation_options: Default::default(),
+                    buffers: &[],
+                },
+                fragment: Some(wgpu::FragmentState {
+                    module: &shader,
+                    entry_point: Some("fs_main"),
+                    compilation_options: Default::default(),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format: wgpu::TextureFormat::Rgba8Unorm,
+                        blend: None,
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
+                }),
+                primitive: wgpu::PrimitiveState::default(),
+                depth_stencil: None,
+                multisample: wgpu::MultisampleState::default(),
+                cache: None,
+                multiview_mask: None,
+            });
 
         let mut encoder = self
             .device
@@ -179,7 +183,11 @@ impl GpuContext {
     ) -> Vec<u8> {
         let source_texture = self.device.create_texture(&wgpu::TextureDescriptor {
             label: Some("source"),
-            size: wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
+            size: wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
             mip_level_count: 1,
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
@@ -201,7 +209,11 @@ impl GpuContext {
                 bytes_per_row: Some(width * 4),
                 rows_per_image: Some(height),
             },
-            wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
+            wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
         );
         let source_view = source_texture.create_view(&wgpu::TextureViewDescriptor::default());
         let sampler = self.device.create_sampler(&wgpu::SamplerDescriptor {
@@ -209,27 +221,29 @@ impl GpuContext {
             min_filter: wgpu::FilterMode::Linear,
             ..Default::default()
         });
-        let bind_group_layout = self.device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("quad-bind-layout"),
-            entries: &[
-                wgpu::BindGroupLayoutEntry {
-                    binding: 0,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                        view_dimension: wgpu::TextureViewDimension::D2,
-                        multisampled: false,
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 1,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
-                    count: None,
-                },
-            ],
-        });
+        let bind_group_layout =
+            self.device
+                .create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                    label: Some("quad-bind-layout"),
+                    entries: &[
+                        wgpu::BindGroupLayoutEntry {
+                            binding: 0,
+                            visibility: wgpu::ShaderStages::FRAGMENT,
+                            ty: wgpu::BindingType::Texture {
+                                sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                                view_dimension: wgpu::TextureViewDimension::D2,
+                                multisampled: false,
+                            },
+                            count: None,
+                        },
+                        wgpu::BindGroupLayoutEntry {
+                            binding: 1,
+                            visibility: wgpu::ShaderStages::FRAGMENT,
+                            ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                            count: None,
+                        },
+                    ],
+                });
         let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("quad-bind-group"),
             layout: &bind_group_layout,
@@ -244,10 +258,12 @@ impl GpuContext {
                 },
             ],
         });
-        let shader = self.device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("quad-shader"),
-            source: wgpu::ShaderSource::Wgsl(quad_shader().into()),
-        });
+        let shader = self
+            .device
+            .create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some("quad-shader"),
+                source: wgpu::ShaderSource::Wgsl(quad_shader().into()),
+            });
         let post_layout = post_bind_group_layout(&self.device);
         let (post_buffer, post_bind_group) = create_post_uniforms(&self.device, &post_layout);
         write_post_uniforms(
@@ -255,39 +271,47 @@ impl GpuContext {
             &post_buffer,
             &PostUniforms::new(&post, (width, height)),
         );
-        let pipeline_layout = self.device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("quad-pipeline-layout"),
-            bind_group_layouts: &[Some(&bind_group_layout), Some(&post_layout)],
-            immediate_size: 0,
-        });
-        let pipeline = self.device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("quad-pipeline"),
-            layout: Some(&pipeline_layout),
-            vertex: wgpu::VertexState {
-                module: &shader,
-                entry_point: Some("vs_main"),
-                compilation_options: Default::default(),
-                buffers: &[],
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: &shader,
-                entry_point: Some("fs_main"),
-                compilation_options: Default::default(),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format: wgpu::TextureFormat::Rgba8Unorm,
-                    blend: None,
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-            }),
-            primitive: wgpu::PrimitiveState::default(),
-            depth_stencil: None,
-            multisample: wgpu::MultisampleState::default(),
-            cache: None,
-            multiview_mask: None,
-        });
+        let pipeline_layout = self
+            .device
+            .create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("quad-pipeline-layout"),
+                bind_group_layouts: &[Some(&bind_group_layout), Some(&post_layout)],
+                immediate_size: 0,
+            });
+        let pipeline = self
+            .device
+            .create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some("quad-pipeline"),
+                layout: Some(&pipeline_layout),
+                vertex: wgpu::VertexState {
+                    module: &shader,
+                    entry_point: Some("vs_main"),
+                    compilation_options: Default::default(),
+                    buffers: &[],
+                },
+                fragment: Some(wgpu::FragmentState {
+                    module: &shader,
+                    entry_point: Some("fs_main"),
+                    compilation_options: Default::default(),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format: wgpu::TextureFormat::Rgba8Unorm,
+                        blend: None,
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
+                }),
+                primitive: wgpu::PrimitiveState::default(),
+                depth_stencil: None,
+                multisample: wgpu::MultisampleState::default(),
+                cache: None,
+                multiview_mask: None,
+            });
         let target = self.device.create_texture(&wgpu::TextureDescriptor {
             label: Some("target"),
-            size: wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
+            size: wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
             mip_level_count: 1,
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
@@ -299,7 +323,9 @@ impl GpuContext {
         let target_view = target.create_view(&wgpu::TextureViewDescriptor::default());
         let mut encoder = self
             .device
-            .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("present") });
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("present"),
+            });
         {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("present-pass"),
@@ -345,7 +371,11 @@ impl GpuContext {
                     rows_per_image: Some(height),
                 },
             },
-            wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
+            wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
         );
         self.queue.submit(Some(encoder.finish()));
         let slice = readback.slice(..);
@@ -382,7 +412,6 @@ fn fs_main() -> @location(0) vec4<f32> {
     return vec4<f32>(1.0, 0.3, 0.2, 1.0);
 }
 "#;
-
 
 #[cfg(test)]
 mod tests {
@@ -441,7 +470,10 @@ mod tests {
             ),
         );
         let (r, g, b) = (warm[0] as i32, warm[1] as i32, warm[2] as i32);
-        assert!(r > b, "el grade cálido debe subir el rojo: r {r} g {g} b {b}");
+        assert!(
+            r > b,
+            "el grade cálido debe subir el rojo: r {r} g {g} b {b}"
+        );
     }
 }
 
@@ -769,7 +801,11 @@ impl GpuContext {
         hwnd: isize,
         width: u32,
         height: u32,
-    ) -> Option<(GpuContext, wgpu::Surface<'static>, wgpu::SurfaceConfiguration)> {
+    ) -> Option<(
+        GpuContext,
+        wgpu::Surface<'static>,
+        wgpu::SurfaceConfiguration,
+    )> {
         let instance = wgpu::Instance::default();
         let display = wgpu::rwh::RawDisplayHandle::Windows(wgpu::rwh::WindowsDisplayHandle::new());
         let window = wgpu::rwh::RawWindowHandle::Win32(wgpu::rwh::Win32WindowHandle::new(
@@ -787,16 +823,14 @@ impl GpuContext {
             ..Default::default()
         }))
         .ok()?;
-        let (device, queue) = pollster::block_on(adapter.request_device(
-            &wgpu::DeviceDescriptor {
-                label: Some("rustball-window"),
-                required_features: wgpu::Features::empty(),
-                required_limits: wgpu::Limits::downlevel_defaults(),
-                memory_hints: wgpu::MemoryHints::Performance,
-                trace: wgpu::Trace::Off,
-                ..Default::default()
-            },
-        ))
+        let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+            label: Some("rustball-window"),
+            required_features: wgpu::Features::empty(),
+            required_limits: wgpu::Limits::downlevel_defaults(),
+            memory_hints: wgpu::MemoryHints::Performance,
+            trace: wgpu::Trace::Off,
+            ..Default::default()
+        }))
         .ok()?;
         let adapter_info = adapter.get_info();
         let caps = surface.get_capabilities(&adapter);
@@ -804,7 +838,12 @@ impl GpuContext {
             .formats
             .iter()
             .copied()
-            .find(|f| matches!(f, wgpu::TextureFormat::Bgra8UnormSrgb | wgpu::TextureFormat::Rgba8UnormSrgb))
+            .find(|f| {
+                matches!(
+                    f,
+                    wgpu::TextureFormat::Bgra8UnormSrgb | wgpu::TextureFormat::Rgba8UnormSrgb
+                )
+            })
             .unwrap_or(caps.formats[0]);
         let config = wgpu::SurfaceConfiguration {
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
@@ -842,7 +881,11 @@ impl GpuContext {
     ) -> bool {
         let source_texture = self.device.create_texture(&wgpu::TextureDescriptor {
             label: Some("frame-source"),
-            size: wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
+            size: wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
             mip_level_count: 1,
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
@@ -864,7 +907,11 @@ impl GpuContext {
                 bytes_per_row: Some(width * 4),
                 rows_per_image: Some(height),
             },
-            wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
+            wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
         );
         let source_view = source_texture.create_view(&wgpu::TextureViewDescriptor::default());
         let sampler = self.device.create_sampler(&wgpu::SamplerDescriptor {
@@ -872,27 +919,29 @@ impl GpuContext {
             min_filter: wgpu::FilterMode::Linear,
             ..Default::default()
         });
-        let bind_group_layout = self.device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("surface-bind-layout"),
-            entries: &[
-                wgpu::BindGroupLayoutEntry {
-                    binding: 0,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                        view_dimension: wgpu::TextureViewDimension::D2,
-                        multisampled: false,
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 1,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
-                    count: None,
-                },
-            ],
-        });
+        let bind_group_layout =
+            self.device
+                .create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                    label: Some("surface-bind-layout"),
+                    entries: &[
+                        wgpu::BindGroupLayoutEntry {
+                            binding: 0,
+                            visibility: wgpu::ShaderStages::FRAGMENT,
+                            ty: wgpu::BindingType::Texture {
+                                sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                                view_dimension: wgpu::TextureViewDimension::D2,
+                                multisampled: false,
+                            },
+                            count: None,
+                        },
+                        wgpu::BindGroupLayoutEntry {
+                            binding: 1,
+                            visibility: wgpu::ShaderStages::FRAGMENT,
+                            ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                            count: None,
+                        },
+                    ],
+                });
         let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("surface-bind-group"),
             layout: &bind_group_layout,
@@ -907,10 +956,12 @@ impl GpuContext {
                 },
             ],
         });
-        let shader = self.device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("surface-shader"),
-            source: wgpu::ShaderSource::Wgsl(quad_shader().into()),
-        });
+        let shader = self
+            .device
+            .create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some("surface-shader"),
+                source: wgpu::ShaderSource::Wgsl(quad_shader().into()),
+            });
         let post_layout = post_bind_group_layout(&self.device);
         let (post_buffer, post_bind_group) = create_post_uniforms(&self.device, &post_layout);
         write_post_uniforms(
@@ -918,36 +969,40 @@ impl GpuContext {
             &post_buffer,
             &PostUniforms::new(&GpuPostParams::NEUTRAL, (width, height)),
         );
-        let pipeline_layout = self.device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("surface-pipeline-layout"),
-            bind_group_layouts: &[Some(&bind_group_layout), Some(&post_layout)],
-            immediate_size: 0,
-        });
-        let pipeline = self.device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("surface-pipeline"),
-            layout: Some(&pipeline_layout),
-            vertex: wgpu::VertexState {
-                module: &shader,
-                entry_point: Some("vs_main"),
-                compilation_options: Default::default(),
-                buffers: &[],
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: &shader,
-                entry_point: Some("fs_main"),
-                compilation_options: Default::default(),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format: config.format,
-                    blend: None,
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-            }),
-            primitive: wgpu::PrimitiveState::default(),
-            depth_stencil: None,
-            multisample: wgpu::MultisampleState::default(),
-            cache: None,
-            multiview_mask: None,
-        });
+        let pipeline_layout = self
+            .device
+            .create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("surface-pipeline-layout"),
+                bind_group_layouts: &[Some(&bind_group_layout), Some(&post_layout)],
+                immediate_size: 0,
+            });
+        let pipeline = self
+            .device
+            .create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some("surface-pipeline"),
+                layout: Some(&pipeline_layout),
+                vertex: wgpu::VertexState {
+                    module: &shader,
+                    entry_point: Some("vs_main"),
+                    compilation_options: Default::default(),
+                    buffers: &[],
+                },
+                fragment: Some(wgpu::FragmentState {
+                    module: &shader,
+                    entry_point: Some("fs_main"),
+                    compilation_options: Default::default(),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format: config.format,
+                        blend: None,
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
+                }),
+                primitive: wgpu::PrimitiveState::default(),
+                depth_stencil: None,
+                multisample: wgpu::MultisampleState::default(),
+                cache: None,
+                multiview_mask: None,
+            });
         let frame = match surface.get_current_texture() {
             wgpu::CurrentSurfaceTexture::Success(frame)
             | wgpu::CurrentSurfaceTexture::Suboptimal(frame) => frame,
@@ -956,13 +1011,13 @@ impl GpuContext {
         let frame_view = frame
             .texture
             .create_view(&wgpu::TextureViewDescriptor::default());
-        let viewport = crate::scale::fit_rect(
-            (width, height),
-            (config.width.max(1), config.height.max(1)),
-        );
+        let viewport =
+            crate::scale::fit_rect((width, height), (config.width.max(1), config.height.max(1)));
         let mut encoder = self
             .device
-            .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("surface") });
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("surface"),
+            });
         {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("surface-pass"),
@@ -1097,21 +1152,19 @@ impl GpuPresenter {
                 cache: None,
                 multiview_mask: None,
             });
-        let mesh_shader =
-            context
-                .device
-                .create_shader_module(wgpu::ShaderModuleDescriptor {
-                    label: Some("presenter-mesh-shader"),
-                    source: wgpu::ShaderSource::Wgsl(mesh_shader().into()),
-                });
-        let mesh_layout =
-            context
-                .device
-                .create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-                    label: Some("presenter-mesh-layout"),
-                    bind_group_layouts: &[None, Some(&post_layout)],
-                    immediate_size: 0,
-                });
+        let mesh_shader = context
+            .device
+            .create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some("presenter-mesh-shader"),
+                source: wgpu::ShaderSource::Wgsl(mesh_shader().into()),
+            });
+        let mesh_layout = context
+            .device
+            .create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("presenter-mesh-layout"),
+                bind_group_layouts: &[None, Some(&post_layout)],
+                immediate_size: 0,
+            });
         let mesh_pipeline =
             context
                 .device
@@ -1130,7 +1183,9 @@ impl GpuPresenter {
                         compilation_options: Default::default(),
                         targets: &[Some(wgpu::ColorTargetState {
                             format: config.format,
-                            blend: None,
+                            // Mezcla alfa: el fundido de LOD superpone la malla
+                            // liviana sobre la completa con opacidad.
+                            blend: Some(wgpu::BlendState::ALPHA_BLENDING),
                             write_mask: wgpu::ColorWrites::ALL,
                         })],
                     }),
@@ -1138,7 +1193,9 @@ impl GpuPresenter {
                     depth_stencil: Some(wgpu::DepthStencilState {
                         format: wgpu::TextureFormat::Depth32Float,
                         depth_write_enabled: Some(true),
-                        depth_compare: Some(wgpu::CompareFunction::Less),
+                        // Menor o igual: dos mallas del mismo cuerpo pueden
+                        // compartir profundidad en el cruce de LOD.
+                        depth_compare: Some(wgpu::CompareFunction::LessEqual),
                         stencil: wgpu::StencilState::default(),
                         bias: wgpu::DepthBiasState::default(),
                     }),
@@ -1146,8 +1203,7 @@ impl GpuPresenter {
                     cache: None,
                     multiview_mask: None,
                 });
-        let (post_buffer, post_bind_group) =
-            create_post_uniforms(&context.device, &post_layout);
+        let (post_buffer, post_bind_group) = create_post_uniforms(&context.device, &post_layout);
         Some(GpuPresenter {
             context,
             rgba: Vec::new(),
@@ -1343,6 +1399,9 @@ impl GpuPresenter {
         }
         self.context.queue.submit(Some(encoder.finish()));
         self.context.queue.present(frame);
+        // El post es por cuadro: la escena siguiente arranca sin ajustes
+        // heredados (los menús siguen con su post de CPU).
+        self.post = GpuPostParams::NEUTRAL;
         true
     }
 
@@ -1592,6 +1651,8 @@ impl GpuPresenter {
         }
         self.context.queue.submit(Some(encoder.finish()));
         self.context.queue.present(frame);
+        // El post es por cuadro: no se hereda a la escena siguiente.
+        self.post = GpuPostParams::NEUTRAL;
         true
     }
 }
@@ -1672,7 +1733,6 @@ fn subtract_rect(region: OverlayRect, hole: OverlayRect) -> Vec<OverlayRect> {
     }
     out
 }
-
 
 /// `true` si la surface necesita reconfigurarse para el tamaño pedido.
 ///
@@ -1778,7 +1838,6 @@ fn mesh_shader() -> String {
     format!("{POST_WGSL}\n{MESH_BODY}")
 }
 
-
 impl GpuContext {
     /// Renderiza un lote de vertices (triangulos) a una textura y devuelve
     /// los pixeles RGBA leidos de vuelta.
@@ -1821,20 +1880,18 @@ impl GpuContext {
             usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        self.queue.write_buffer(
-            &vertex_buffer,
-            0,
-            unsafe {
-                std::slice::from_raw_parts(
-                    vertices.as_ptr() as *const u8,
-                    vertices.len() * std::mem::size_of::<GpuVertex>(),
-                )
-            },
-        );
-        let shader = self.device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("mesh-shader"),
-            source: wgpu::ShaderSource::Wgsl(mesh_shader().into()),
+        self.queue.write_buffer(&vertex_buffer, 0, unsafe {
+            std::slice::from_raw_parts(
+                vertices.as_ptr() as *const u8,
+                vertices.len() * std::mem::size_of::<GpuVertex>(),
+            )
         });
+        let shader = self
+            .device
+            .create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some("mesh-shader"),
+                source: wgpu::ShaderSource::Wgsl(mesh_shader().into()),
+            });
         let post_layout = post_bind_group_layout(&self.device);
         let (post_buffer, post_bind_group) = create_post_uniforms(&self.device, &post_layout);
         write_post_uniforms(
@@ -1842,15 +1899,15 @@ impl GpuContext {
             &post_buffer,
             &PostUniforms::new(&GpuPostParams::NEUTRAL, (width, height)),
         );
-        let pipeline_layout =
-            self.device
-                .create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-                    label: Some("mesh-pipeline-layout"),
-                    // El grupo 0 no tiene bindings en el pipeline de mallas: el
-                    // post vive en el grupo 1, igual que en el shader compartido.
-                    bind_group_layouts: &[None, Some(&post_layout)],
-                    immediate_size: 0,
-                });
+        let pipeline_layout = self
+            .device
+            .create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("mesh-pipeline-layout"),
+                // El grupo 0 no tiene bindings en el pipeline de mallas: el
+                // post vive en el grupo 1, igual que en el shader compartido.
+                bind_group_layouts: &[None, Some(&post_layout)],
+                immediate_size: 0,
+            });
         let pipeline = self
             .device
             .create_render_pipeline(&wgpu::RenderPipelineDescriptor {
@@ -1884,11 +1941,11 @@ impl GpuContext {
                 cache: None,
                 multiview_mask: None,
             });
-        let mut encoder =
-            self.device
-                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                    label: Some("mesh-encoder"),
-                });
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("mesh-encoder"),
+            });
         {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("mesh-pass"),
@@ -1965,11 +2022,8 @@ impl GpuContext {
     }
 }
 
-
 use crate::pitch::{Camera, Vec3};
-use crate::raster3d::{
-    corner_color, rotate_normal, Lighting, Mesh3, Transform3,
-};
+use crate::raster3d::{corner_color, rotate_normal, Lighting, Mesh3, Transform3};
 
 /// Convierte una malla 3D transformada a vértices listos para el pipeline GPU.
 pub fn mesh_to_gpu_vertices(
@@ -1979,6 +2033,25 @@ pub fn mesh_to_gpu_vertices(
     viewport: (u32, u32),
     lighting: &Lighting,
 ) -> Vec<GpuVertex> {
+    mesh_to_gpu_vertices_with_alpha(mesh, transform, camera, viewport, lighting, 1.0)
+}
+
+/// Igual que [`mesh_to_gpu_vertices`] pero con opacidad: el canal alfa de cada
+/// vértice queda en `alpha` y el pipeline de mallas (con mezcla alfa) lo usa
+/// para superponer una malla sobre otra. `alpha` se acota a `0..=1`.
+pub fn mesh_to_gpu_vertices_with_alpha(
+    mesh: &Mesh3,
+    transform: &Transform3,
+    camera: &Camera,
+    viewport: (u32, u32),
+    lighting: &Lighting,
+    alpha: f32,
+) -> Vec<GpuVertex> {
+    let alpha = if alpha.is_finite() {
+        alpha.clamp(0.0, 1.0)
+    } else {
+        1.0
+    };
     let (width, height) = (viewport.0 as f32, viewport.1 as f32);
     let mut out = Vec::new();
     // Normales suavizadas cacheadas en la malla (mismo criterio que el
@@ -2026,7 +2099,7 @@ pub fn mesh_to_gpu_vertices(
                 shaded[0] / 255.0,
                 shaded[1] / 255.0,
                 shaded[2] / 255.0,
-                1.0,
+                alpha,
             ];
             let ndc_x = (point.x as f32 / width) * 2.0 - 1.0;
             let ndc_y = 1.0 - (point.y as f32 / height) * 2.0;
@@ -2036,7 +2109,6 @@ pub fn mesh_to_gpu_vertices(
     }
     out
 }
-
 
 #[cfg(test)]
 mod projection_tests {
@@ -2065,11 +2137,57 @@ mod projection_tests {
     }
 
     #[test]
+    fn gpu_vertices_carry_alpha_for_the_lod_fade() {
+        // El fundido de LOD superpone la malla liviana sobre la completa: los
+        // vértices de la segunda pasada llevan la opacidad en el canal alfa.
+        let camera = Camera::broadcast(rb_core::math::Vec2::new(52.5, 34.0));
+        let mesh = Mesh3::cuboid(Vec3::new(2.0, 2.0, 2.0), crate::color::Color::RED);
+        let transform = Transform3::at(Vec3::new(52.5, 34.0, 1.0));
+        let opaque = mesh_to_gpu_vertices(
+            &mesh,
+            &transform,
+            &camera,
+            (1280, 720),
+            &Lighting::default(),
+        );
+        let faded = mesh_to_gpu_vertices_with_alpha(
+            &mesh,
+            &transform,
+            &camera,
+            (1280, 720),
+            &Lighting::default(),
+            0.4,
+        );
+        assert_eq!(opaque.len(), faded.len());
+        assert!(opaque.iter().all(|vertex| vertex.color[3] == 1.0));
+        assert!(faded
+            .iter()
+            .all(|vertex| (vertex.color[3] - 0.4).abs() < 1e-6));
+        // Fuera de rango se acota y un valor no finito cae a opaco.
+        for (alpha, expected) in [(9.0f32, 1.0f32), (-2.0, 0.0), (f32::NAN, 1.0)] {
+            let vertices = mesh_to_gpu_vertices_with_alpha(
+                &mesh,
+                &transform,
+                &camera,
+                (1280, 720),
+                &Lighting::default(),
+                alpha,
+            );
+            assert!(vertices
+                .iter()
+                .all(|vertex| (vertex.color[3] - expected).abs() < 1e-6));
+        }
+    }
+
+    #[test]
     fn gpu_vertices_follow_the_shared_lighting_and_fog() {
         // El camino GPU consume la misma `Lighting` que el rasterizador por
         // software: si cambia el ambiente o la niebla, los colores cambian.
         let camera = Camera::broadcast(rb_core::math::Vec2::new(52.5, 34.0));
-        let mesh = Mesh3::cuboid(Vec3::new(2.0, 2.0, 2.0), crate::color::Color::rgb(120, 120, 120));
+        let mesh = Mesh3::cuboid(
+            Vec3::new(2.0, 2.0, 2.0),
+            crate::color::Color::rgb(120, 120, 120),
+        );
         let transform = Transform3::at(Vec3::new(52.5, 34.0, 1.0));
         let brightness = |vertices: &[GpuVertex]| {
             vertices
@@ -2094,7 +2212,10 @@ mod projection_tests {
                 ..Lighting::default()
             },
         );
-        assert!(brightness(&brighter) > brightness(&base), "más ambiente debe aclarar");
+        assert!(
+            brightness(&brighter) > brightness(&base),
+            "más ambiente debe aclarar"
+        );
 
         let fogged = mesh_to_gpu_vertices(
             &mesh,
@@ -2118,34 +2239,36 @@ mod projection_tests {
     }
 }
 
-
-    #[test]
-    fn mesh_batch_respects_depth() {
-        let Some(gpu) = GpuContext::new_headless() else {
-            return;
-        };
-        let mut vertices = Vec::new();
-        // Triángulo lejano (azul, z alto).
-        for (p, c) in [
-            ([-0.8, -0.8, 0.9, 1.0], [0.0, 0.0, 1.0, 1.0]),
-            ([0.8, -0.8, 0.9, 1.0], [0.0, 0.0, 1.0, 1.0]),
-            ([0.0, 0.8, 0.9, 1.0], [0.0, 0.0, 1.0, 1.0]),
-        ] {
-            vertices.push(GpuVertex::new(p, c));
-        }
-        // Triángulo cercano (rojo, z bajo) encima.
-        for (p, c) in [
-            ([-0.8, -0.8, 0.1, 1.0], [1.0, 0.0, 0.0, 1.0]),
-            ([0.8, -0.8, 0.1, 1.0], [1.0, 0.0, 0.0, 1.0]),
-            ([0.0, 0.8, 0.1, 1.0], [1.0, 0.0, 0.0, 1.0]),
-        ] {
-            vertices.push(GpuVertex::new(p, c));
-        }
-        let pixels = gpu.render_mesh_batch(&vertices, 32, 32);
-        let center = ((16 * 32 + 16) * 4) as usize;
-        assert!(pixels[center] > 200, "el rojo cercano debe tapar al azul");
-        assert!(pixels[center + 2] < 50, "el azul lejano no debe verse en el centro");
+#[test]
+fn mesh_batch_respects_depth() {
+    let Some(gpu) = GpuContext::new_headless() else {
+        return;
+    };
+    let mut vertices = Vec::new();
+    // Triángulo lejano (azul, z alto).
+    for (p, c) in [
+        ([-0.8, -0.8, 0.9, 1.0], [0.0, 0.0, 1.0, 1.0]),
+        ([0.8, -0.8, 0.9, 1.0], [0.0, 0.0, 1.0, 1.0]),
+        ([0.0, 0.8, 0.9, 1.0], [0.0, 0.0, 1.0, 1.0]),
+    ] {
+        vertices.push(GpuVertex::new(p, c));
     }
+    // Triángulo cercano (rojo, z bajo) encima.
+    for (p, c) in [
+        ([-0.8, -0.8, 0.1, 1.0], [1.0, 0.0, 0.0, 1.0]),
+        ([0.8, -0.8, 0.1, 1.0], [1.0, 0.0, 0.0, 1.0]),
+        ([0.0, 0.8, 0.1, 1.0], [1.0, 0.0, 0.0, 1.0]),
+    ] {
+        vertices.push(GpuVertex::new(p, c));
+    }
+    let pixels = gpu.render_mesh_batch(&vertices, 32, 32);
+    let center = ((16 * 32 + 16) * 4) as usize;
+    assert!(pixels[center] > 200, "el rojo cercano debe tapar al azul");
+    assert!(
+        pixels[center + 2] < 50,
+        "el azul lejano no debe verse en el centro"
+    );
+}
 
 #[cfg(test)]
 mod overlay_clip_tests {
@@ -2173,18 +2296,16 @@ mod overlay_clip_tests {
         let mut frame = Framebuffer::new(width, height);
         for y in 0..height {
             for x in 0..width {
-                let color = crate::color::Color::rgb(
-                    (x * 5) as u8,
-                    (y * 9) as u8,
-                    ((x + y) * 3) as u8,
-                );
+                let color =
+                    crate::color::Color::rgb((x * 5) as u8, (y * 9) as u8, ((x + y) * 3) as u8);
                 frame.put_pixel(x as i32, y as i32, color);
             }
         }
         frame.fill_rect(20, 10, 8, 6, crate::color::Color::WHITE);
         let viewport = (width as u32, height as u32);
         for style in [PostStyle::default(), PostStyle::graded()] {
-            let params = GpuPostParams::for_scene(style, (crate::color::Color::BLACK, 0.0), 0.0, 0.0);
+            let params =
+                GpuPostParams::for_scene(style, (crate::color::Color::BLACK, 0.0), 0.0, 0.0);
             let mut cpu = frame.clone();
             apply_post(&mut cpu, &style);
             // Se compara en los centros de bloque del post de CPU: ahí la
@@ -2193,13 +2314,12 @@ mod overlay_clip_tests {
                 for x in (2..width - 1).step_by(4) {
                     let expected = cpu.get_pixel(x as i32, y as i32).unwrap();
                     let source = frame.get_pixel(x as i32, y as i32).unwrap();
-                    let uv = ((x as f32 + 0.5) / width as f32, (y as f32 + 0.5) / height as f32);
-                    let got = params.apply_pixel(
-                        [source.r(), source.g(), source.b()],
-                        uv,
-                        viewport,
-                        0.0,
+                    let uv = (
+                        (x as f32 + 0.5) / width as f32,
+                        (y as f32 + 0.5) / height as f32,
                     );
+                    let got =
+                        params.apply_pixel([source.r(), source.g(), source.b()], uv, viewport, 0.0);
                     for (channel, (a, b)) in [
                         (expected.r(), got[0]),
                         (expected.g(), got[1]),
@@ -2229,7 +2349,10 @@ mod overlay_clip_tests {
             fade: 1.0,
             ..GpuPostParams::NEUTRAL
         };
-        assert_eq!(faded.apply_pixel(pixel, (0.4, 0.6), viewport, 0.0), [0, 0, 0]);
+        assert_eq!(
+            faded.apply_pixel(pixel, (0.4, 0.6), viewport, 0.0),
+            [0, 0, 0]
+        );
         // Atenuación de malla total: negro.
         let attenuated = GpuPostParams::NEUTRAL.apply_pixel(pixel, (0.4, 0.6), viewport, 1.0);
         assert_eq!(attenuated, [0, 0, 0]);
@@ -2250,7 +2373,10 @@ mod overlay_clip_tests {
         };
         let corner = vignetted.apply_pixel([255, 255, 255], (0.0, 0.0), viewport, 0.0);
         let center = vignetted.apply_pixel([255, 255, 255], (0.5, 0.5), viewport, 0.0);
-        assert!(corner[0] < center[0], "esquina {corner:?} centro {center:?}");
+        assert!(
+            corner[0] < center[0],
+            "esquina {corner:?} centro {center:?}"
+        );
     }
 
     fn area_of(regions: &[OverlayRect]) -> i32 {

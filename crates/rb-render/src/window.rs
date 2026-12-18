@@ -12,6 +12,7 @@ use std::io;
 
 use crate::framebuffer::Framebuffer;
 use crate::gamepad::{self, GamepadState, MAX_GAMEPADS};
+use crate::gpu::GpuPostParams;
 
 /// Teclas reconocidas por la ventana.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -256,6 +257,16 @@ impl Window {
         self.platform.gpu_active()
     }
 
+    /// Ajustes de post-proceso que aplica el shader de la GPU en la próxima
+    /// presentación.
+    ///
+    /// Con GPU activa el camino correcto es no hacer post en CPU (se aplicaría
+    /// dos veces) y pasar los parámetros acá antes de presentar. Sin GPU el
+    /// valor se descarta: el post lo hace el código de software.
+    pub fn set_post(&mut self, params: GpuPostParams) {
+        self.platform.set_post(params);
+    }
+
     /// `false` cuando se pidió cerrar la ventana.
     pub fn is_open(&self) -> bool {
         self.platform.is_open()
@@ -381,7 +392,6 @@ mod platform {
     const ERROR_CLASS_ALREADY_EXISTS: i32 = 1410;
     const SM_CXSCREEN: i32 = 0;
     const SM_CYSCREEN: i32 = 1;
-
 
     // Los campos de estas estructuras existen por layout de FFI: varios no se
     // leen en Rust pero deben estar para que el tamaño sea el correcto.
@@ -1024,11 +1034,8 @@ mod platform {
         pub fn enable_gpu(&mut self) {
             if self.gpu.is_none() && !self.hwnd.is_null() {
                 let (width, height) = self.size();
-                self.gpu = crate::gpu::GpuPresenter::new(
-                    self.hwnd as isize,
-                    width as u32,
-                    height as u32,
-                );
+                self.gpu =
+                    crate::gpu::GpuPresenter::new(self.hwnd as isize, width as u32, height as u32);
                 if let Some(presenter) = &self.gpu {
                     eprintln!("GPU activa: {}", presenter.adapter_name());
                 }
@@ -1038,6 +1045,14 @@ mod platform {
         /// `true` si la presentación por GPU está activa.
         pub fn gpu_active(&self) -> bool {
             self.gpu.is_some()
+        }
+
+        /// Post-proceso del shader para la próxima presentación (sin GPU se
+        /// descarta: el post lo hace el camino de software).
+        pub fn set_post(&mut self, params: crate::gpu::GpuPostParams) {
+            if let Some(gpu) = &mut self.gpu {
+                gpu.set_post(params);
+            }
         }
 
         /// Resoluciones que reporta el monitor principal.
@@ -1122,8 +1137,7 @@ mod platform {
                     SetWindowLongW(
                         self.hwnd,
                         GWL_EXSTYLE,
-                        (ex_style
-                            & !(WS_EX_WINDOWEDGE | WS_EX_CLIENTEDGE | WS_EX_DLGMODALFRAME))
+                        (ex_style & !(WS_EX_WINDOWEDGE | WS_EX_CLIENTEDGE | WS_EX_DLGMODALFRAME))
                             as i32,
                     );
                     SetWindowPos(
@@ -1263,11 +1277,7 @@ mod platform {
         }
 
         /// Presenta el framebuffer junto a un lote de mallas 3D.
-        pub fn present_scene(
-            &mut self,
-            fb: &Framebuffer,
-            vertices: &[crate::gpu::GpuVertex],
-        ) {
+        pub fn present_scene(&mut self, fb: &Framebuffer, vertices: &[crate::gpu::GpuVertex]) {
             self.present_scene_with_overlays(fb, vertices, &[]);
         }
 
@@ -1415,12 +1425,10 @@ mod platform {
             false
         }
 
-        pub fn present_scene(
-            &mut self,
-            _fb: &Framebuffer,
-            _vertices: &[crate::gpu::GpuVertex],
-        ) {
-        }
+        /// Sin GPU no hay post en shader: el camino de software lo hace.
+        pub fn set_post(&mut self, _params: crate::gpu::GpuPostParams) {}
+
+        pub fn present_scene(&mut self, _fb: &Framebuffer, _vertices: &[crate::gpu::GpuVertex]) {}
 
         pub fn present_scene_with_overlays(
             &mut self,

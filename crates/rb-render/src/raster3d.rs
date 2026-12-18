@@ -149,11 +149,7 @@ pub(crate) fn corner_color(
     let shaded = lighting
         .shade_with_specular(corner_normal, view, base)
         .lerp(lighting.fog_color, fog);
-    [
-        shaded.r() as f32,
-        shaded.g() as f32,
-        shaded.b() as f32,
-    ]
+    [shaded.r() as f32, shaded.g() as f32, shaded.b() as f32]
 }
 
 // ---------------------------------------------------------------------------
@@ -445,13 +441,8 @@ impl Mesh3 {
         for (index, triangle) in other.triangles.iter().enumerate() {
             self.triangles
                 .push([triangle[0] + base, triangle[1] + base, triangle[2] + base]);
-            self.colors.push(
-                other
-                    .colors
-                    .get(index)
-                    .copied()
-                    .unwrap_or(Color::WHITE),
-            );
+            self.colors
+                .push(other.colors.get(index).copied().unwrap_or(Color::WHITE));
         }
     }
 
@@ -543,6 +534,34 @@ impl DepthBuffer {
             false
         }
     }
+
+    /// Como [`DepthBuffer::test_and_set`] pero tolera una diferencia relativa
+    /// `tolerance`: una superficie que coincide con la ya dibujada (fundido de
+    /// LOD entre dos mallas del mismo cuerpo) gana el test en vez de perderse
+    /// por z-fighting. Guarda siempre la profundidad más cercana.
+    fn test_and_set_tolerant(&mut self, x: i32, y: i32, depth: f32, tolerance: f32) -> bool {
+        if !depth.is_finite() || depth <= 0.0 {
+            return false;
+        }
+        if x < 0 || y < 0 || x as usize >= self.width || y as usize >= self.height {
+            return false;
+        }
+        let index = y as usize * self.width + x as usize;
+        let stored = self.data[index];
+        let tolerance = if tolerance.is_finite() {
+            tolerance.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        if depth <= stored * (1.0 + tolerance) {
+            if depth < stored {
+                self.data[index] = depth;
+            }
+            true
+        } else {
+            false
+        }
+    }
 }
 
 impl Default for DepthBuffer {
@@ -592,7 +611,11 @@ impl Transform3 {
 
     pub fn apply(&self, point: Vec3) -> Vec3 {
         let (sin, cos) = self.yaw.sin_cos();
-        let scaled = Vec3::new(point.x * self.scale, point.y * self.scale, point.z * self.scale);
+        let scaled = Vec3::new(
+            point.x * self.scale,
+            point.y * self.scale,
+            point.z * self.scale,
+        );
         Vec3::new(
             scaled.x * cos - scaled.y * sin + self.translation.x,
             scaled.x * sin + scaled.y * cos + self.translation.y,
@@ -670,10 +693,7 @@ impl Lighting {
         let lit = self.shade(normal, base);
         let view = normalize(view);
         let half = normalize(normalize(self.direction) + view);
-        let specular = dot(normal, half)
-            .max(0.0)
-            .powf(SPECULAR_SHININESS)
-            * SPECULAR_STRENGTH;
+        let specular = dot(normal, half).max(0.0).powf(SPECULAR_SHININESS) * SPECULAR_STRENGTH;
         // Aro: máximo donde la normal es perpendicular a la mirada.
         let rim = (1.0 - dot(normal, view).abs()).clamp(0.0, 1.0).powi(3) * RIM_STRENGTH;
         let boost = (specular + rim) * 255.0;
@@ -792,7 +812,6 @@ impl ClippedPolygon {
             self.len += 1;
         }
     }
-
 }
 
 /// Recorta un polígono convexo en espacio de cámara contra el plano cercano
@@ -848,6 +867,7 @@ fn raster_triangle(
     focal: f32,
     points: [Vec3; 3],
     colors: [[f32; 3]; 3],
+    alpha: f32,
 ) -> Option<(i32, i32, i32, i32)> {
     // La focal se calcula una vez por malla y se reusa en cada triángulo.
     let projected =
@@ -904,7 +924,14 @@ fn raster_triangle(
                 continue;
             }
             let z = 1.0 / inv;
-            if depth.test_and_set(x, y, z) {
+            // Una malla semitransparente (fundido de LOD) tolera coincidir con
+            // la superficie ya dibujada y se mezcla en vez de reemplazarla.
+            let won = if alpha >= 1.0 {
+                depth.test_and_set(x, y, z)
+            } else {
+                depth.test_and_set_tolerant(x, y, z, 0.0012)
+            };
+            if won {
                 let color = if flat {
                     flat_color
                 } else {
@@ -918,7 +945,11 @@ fn raster_triangle(
                     }
                     color_from_rgb(rgb)
                 };
-                fb.put_pixel(x, y, color);
+                if alpha >= 1.0 {
+                    fb.put_pixel(x, y, color);
+                } else {
+                    fb.blend_pixel(x, y, color, alpha);
+                }
                 painted = true;
             }
         }
@@ -929,7 +960,6 @@ fn raster_triangle(
         None
     }
 }
-
 
 /// Dibuja una malla 3D con test de profundidad.
 ///
@@ -948,6 +978,46 @@ pub fn draw_mesh(
     mesh: &Mesh3,
     transform: &Transform3,
     lighting: &Lighting,
+) -> MeshDrawStats {
+    draw_mesh_with_alpha(fb, depth, camera, mesh, transform, lighting, 1.0)
+}
+
+/// Dibuja una malla semitransparente encima de lo ya rasterizado.
+///
+/// Cada píxel que gana el test de profundidad se mezcla con el color previo en
+/// vez de reemplazarlo. Es la segunda pasada del fundido de LOD: primero se
+/// dibuja la malla completa y encima la liviana con opacidad decreciente.
+/// `alpha` se acota a `0..=1`; con `alpha <= 0` no se toca nada.
+#[allow(clippy::too_many_arguments)]
+pub fn draw_mesh_blended(
+    fb: &mut Framebuffer,
+    depth: &mut DepthBuffer,
+    camera: &Camera,
+    mesh: &Mesh3,
+    transform: &Transform3,
+    lighting: &Lighting,
+    alpha: f32,
+) -> MeshDrawStats {
+    let alpha = if alpha.is_finite() {
+        alpha.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    if alpha <= 0.0 {
+        return MeshDrawStats::default();
+    }
+    draw_mesh_with_alpha(fb, depth, camera, mesh, transform, lighting, alpha)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_mesh_with_alpha(
+    fb: &mut Framebuffer,
+    depth: &mut DepthBuffer,
+    camera: &Camera,
+    mesh: &Mesh3,
+    transform: &Transform3,
+    lighting: &Lighting,
+    alpha: f32,
 ) -> MeshDrawStats {
     let mut stats = MeshDrawStats::default();
     let viewport = (fb.width() as u32, fb.height() as u32);
@@ -1070,6 +1140,7 @@ pub fn draw_mesh(
                     polygon.points[i].color,
                     polygon.points[i + 1].color,
                 ],
+                alpha,
             );
             triangle_bounds = union_bounds(triangle_bounds, bounds);
         }
@@ -1108,6 +1179,52 @@ mod tests {
     }
 
     #[test]
+    fn blended_mesh_mixes_with_what_is_already_drawn() {
+        let camera = camera();
+        let transform = Transform3::at(Vec3::new(52.5, 34.0, 0.8));
+        let mut fb = Framebuffer::new(320, 180);
+        let mut depth = DepthBuffer::new(320, 180);
+        let red = Mesh3::cuboid(Vec3::new(1.0, 1.0, 1.6), Color::RED);
+        let opaque = draw_mesh(
+            &mut fb,
+            &mut depth,
+            &camera,
+            &red,
+            &transform,
+            &Lighting::default(),
+        );
+        assert!(opaque.drawn > 0 && opaque.bounds.is_some());
+        let before = fb.pixels().to_vec();
+        // La misma malla azul al 50% se mezcla con lo dibujado: ninguna cara
+        // reemplaza el píxel previo (sin opacidad plena no hay corte).
+        let blue = Mesh3::cuboid(Vec3::new(1.0, 1.0, 1.6), Color::BLUE);
+        let blended = draw_mesh_blended(
+            &mut fb,
+            &mut depth,
+            &camera,
+            &blue,
+            &transform,
+            &Lighting::default(),
+            0.5,
+        );
+        assert!(blended.drawn > 0, "el fundido no dibujó nada");
+        assert!(fb.pixels().iter().zip(&before).any(|(a, b)| a != b));
+        // Opacidad nula: no toca nada.
+        let snapshot = fb.pixels().to_vec();
+        let none = draw_mesh_blended(
+            &mut fb,
+            &mut depth,
+            &camera,
+            &blue,
+            &transform,
+            &Lighting::default(),
+            0.0,
+        );
+        assert_eq!(none.drawn, 0);
+        assert_eq!(fb.pixels(), snapshot);
+    }
+
+    #[test]
     fn primitives_are_valid() {
         let meshes = [
             Mesh3::cuboid(Vec3::new(1.0, 1.0, 1.8), Color::RED),
@@ -1118,7 +1235,10 @@ mod tests {
             assert!(!mesh.is_empty());
             assert!(mesh.is_valid());
         }
-        assert_eq!(Mesh3::cuboid(Vec3::new(1.0, 1.0, 1.0), Color::RED).triangle_count(), 12);
+        assert_eq!(
+            Mesh3::cuboid(Vec3::new(1.0, 1.0, 1.0), Color::RED).triangle_count(),
+            12
+        );
     }
 
     #[test]
@@ -1160,9 +1280,9 @@ mod tests {
             let [a, b, c] = (*triangle).map(|index| mesh.vertices[index as usize]);
             let normal = (b - a).cross(c - a);
             let centroid = (a + b + c) * (1.0 / 3.0);
-            let is_cap = triangle
-                .iter()
-                .any(|index| mesh.vertices[*index as usize] == from || mesh.vertices[*index as usize] == to);
+            let is_cap = triangle.iter().any(|index| {
+                mesh.vertices[*index as usize] == from || mesh.vertices[*index as usize] == to
+            });
             if is_cap {
                 caps += 1;
                 let at_start = triangle
@@ -1232,8 +1352,22 @@ mod tests {
         let mut depth = DepthBuffer::new(320, 180);
         let light = Lighting::default();
         // El lejano primero, el cercano después: el blanco debe taparlo.
-        draw_mesh(&mut fb, &mut depth, &camera(), &near, &Transform3::at(Vec3::new(52.5, 34.0, 1.0)), &light);
-        draw_mesh(&mut fb, &mut depth, &camera(), &far, &Transform3::at(Vec3::new(52.5, 34.0, 1.0)), &light);
+        draw_mesh(
+            &mut fb,
+            &mut depth,
+            &camera(),
+            &near,
+            &Transform3::at(Vec3::new(52.5, 34.0, 1.0)),
+            &light,
+        );
+        draw_mesh(
+            &mut fb,
+            &mut depth,
+            &camera(),
+            &far,
+            &Transform3::at(Vec3::new(52.5, 34.0, 1.0)),
+            &light,
+        );
         let whites = fb.pixels().iter().filter(|p| **p == Color::WHITE.0).count();
         let blues = fb.pixels().iter().filter(|p| **p == Color::BLUE.0).count();
         assert!(whites > 0, "el cercano debe verse");
@@ -1394,7 +1528,10 @@ mod tests {
     fn extend_translated_offsets_vertices() {
         let mut base = Mesh3::cuboid(Vec3::new(1.0, 1.0, 1.0), Color::RED);
         let before = base.vertices.len();
-        base.extend_translated(&Mesh3::cuboid(Vec3::new(1.0, 1.0, 1.0), Color::BLUE), Vec3::new(0.0, 0.0, 2.0));
+        base.extend_translated(
+            &Mesh3::cuboid(Vec3::new(1.0, 1.0, 1.0), Color::BLUE),
+            Vec3::new(0.0, 0.0, 2.0),
+        );
         assert_eq!(base.vertices.len(), before * 2);
         assert!(base.is_valid());
         assert!(base.vertices.iter().any(|v| (v.z - 2.5).abs() < 1e-5));

@@ -111,6 +111,9 @@ pub fn run(world: World, max_frames: Option<u32>) -> io::Result<()> {
     let music_enabled = world.settings.music_enabled;
     let mut state = AppState::new(world);
     state.lineups = rb_ui::LineupBook::load(&state.save_dir);
+    // Perfil local único: se carga al iniciar y se guarda al cerrar o después
+    // de cada actividad que lo modifique.
+    state.load_profile();
     // Modo y resolución de pantalla: archivo propio de la app. Sin archivo
     // arranca a pantalla completa en 720p (el juego está pensado para jugarse
     // así; F11 lo devuelve a ventana).
@@ -167,7 +170,7 @@ pub fn run(world: World, max_frames: Option<u32>) -> io::Result<()> {
         let ids: Vec<TeamId> = state.world.teams.keys().copied().collect();
         if ids.len() >= 2 {
             let rules = CompetitionRules::standard();
-            let _ = play_match(
+            let score = play_match(
                 &mut window,
                 &mut fb,
                 &state.world,
@@ -182,7 +185,9 @@ pub fn run(world: World, max_frames: Option<u32>) -> io::Result<()> {
                 state.coach.enabled(CoachMode::Friendly),
                 &MatchNarrative::friendly(),
                 &mut audio,
-            );
+            )?;
+            state.record_friendly_result(score.home_goals, score.away_goals);
+            state.flush_profile();
             return Ok(());
         }
     }
@@ -192,7 +197,7 @@ pub fn run(world: World, max_frames: Option<u32>) -> io::Result<()> {
         if let Some(team) = state.world.teams.keys().next().copied() {
             let player_color = kit_color(&state.world, team, false);
             let gk_color = kit_color(&state.world, team, true);
-            let _ = run_training_window(
+            let engine = run_training_window(
                 &mut window,
                 &mut fb,
                 &state.world,
@@ -203,7 +208,13 @@ pub fn run(world: World, max_frames: Option<u32>) -> io::Result<()> {
                 &mut audio,
                 player_color,
                 gk_color,
+            )?;
+            state.record_training_result(
+                engine.drill.label(),
+                engine.score,
+                engine.successes > 0,
             );
+            state.flush_profile();
             return Ok(());
         }
     }
@@ -403,6 +414,9 @@ pub fn run(world: World, max_frames: Option<u32>) -> io::Result<()> {
                 _ => {}
             }
         }
+        // El perfil se persiste apenas cambia: entrenamiento, partido,
+        // escenario, escalera o serie.
+        state.flush_profile();
         if !window.is_open() || state.quit_requested {
             break;
         }
@@ -559,6 +573,7 @@ pub fn run(world: World, max_frames: Option<u32>) -> io::Result<()> {
         window.present(&fb);
         std::thread::sleep(Duration::from_millis(16));
     }
+    state.flush_profile();
     Ok(())
 }
 
@@ -987,6 +1002,7 @@ fn launch_friendly(
         from_sim: true,
         seed,
     });
+    state.record_friendly_result(score.home_goals, score.away_goals);
     state.navigate(Screen::MatchResult);
     state.message = Some(Message::info("amistoso jugado"));
     Ok(())
@@ -1368,6 +1384,47 @@ pub fn snapshot(world: World, dir: &str) -> io::Result<()> {
         rb_render::Motion::settled(),
     );
     write_bmp(&fb, &format!("{dir}/settings_coach.bmp"))?;
+
+    // Progreso: perfil local con medallas, récords, estadísticas y barras.
+    {
+        let mut profile_state = AppState::new(world.clone());
+        for (goals_for, goals_against) in [(3u8, 0u8), (1, 1), (0, 2), (2, 1), (4, 3)] {
+            profile_state.record_friendly_result(goals_for, goals_against);
+        }
+        for (drill, points, success) in [
+            ("Remate", 46u32, true),
+            ("Remate", 18, false),
+            ("Pases", 38, true),
+            ("Gambeta", 27, true),
+        ] {
+            profile_state.record_training_result(drill, points, success);
+        }
+        profile_state.record_scenario_result("Liga Nacional de Ejemplo", 20, true);
+        profile_state.record_scenario_result("Copa de Ejemplo", 12, true);
+        profile_state.record_ladder_result(2, 2, 1, false);
+        profile_state.record_series_result(2, 24, 15, 1);
+        profile_state.navigate(Screen::Profile);
+        let _ = render_screen(
+            &mut fb,
+            &profile_state,
+            &theme,
+            "",
+            LaunchOptions::default(),
+            rb_render::Motion::settled(),
+        );
+        write_bmp(&fb, &format!("{dir}/profile.bmp"))?;
+        // Confirmación del borrado del progreso (prompt de texto).
+        let _ = profile_state.begin_prompt(rb_ui::PromptTarget::ProfileReset);
+        let _ = render_screen(
+            &mut fb,
+            &profile_state,
+            &theme,
+            "",
+            LaunchOptions::default(),
+            rb_render::Motion::settled(),
+        );
+        write_bmp(&fb, &format!("{dir}/profile_prompt.bmp"))?;
+    }
 
     // Editor visual de formación: tres contextos, con "con pelota" editado
     // para que la captura muestre la pestaña marcada y el token movido.
@@ -2745,6 +2802,86 @@ pub fn snapshot(world: World, dir: &str) -> io::Result<()> {
                 }
             }
             write_bmp(&faces_fb, &format!("{dir}/faces3d.bmp"))?;
+
+            // Hoja de expresiones: la misma cara con cada estado del partido
+            // (neutro, error, gol, cansancio) para comparar cejas, párpados y
+            // boca sin que cambie la contextura.
+            let mut expressions_fb = Framebuffer::new(1280, 720);
+            let mut expressions_depth = rb_render::DepthBuffer::new(1280, 720);
+            let expressions_center_x = PITCH_LENGTH * 0.5;
+            let expressions_camera = Camera::new(
+                rb_render::Vec3::new(expressions_center_x, 32.60, 1.55),
+                rb_render::Vec3::new(expressions_center_x, 34.0, 1.55),
+                34f32.to_radians(),
+            );
+            rb_render::draw_match_view_at(
+                &mut expressions_fb,
+                &expressions_camera,
+                &StadiumStyle::default(),
+                0.0,
+            );
+            let expressions_viewport =
+                (expressions_fb.width() as u32, expressions_fb.height() as u32);
+            let mut expression_labels = Vec::new();
+            for (index, expression) in
+                crate::player_model::Expression::ALL.into_iter().enumerate()
+            {
+                let px = expressions_center_x - 0.45 + index as f32 * 0.30;
+                let py = 34.0;
+                let build = crate::player_model::PlayerBuild {
+                    expression,
+                    beard: 2,
+                    ..crate::player_model::PlayerBuild::for_player(5, 68, 76, false)
+                };
+                let rig = crate::player_rig::rig_for(
+                    rb_sim::PlayerPose::Idle,
+                    &crate::player_rig::GaitInput {
+                        speed: 0.2,
+                        time: index as f32 * 0.9,
+                        ..crate::player_rig::GaitInput::default()
+                    },
+                );
+                let mesh = crate::player_model::player_mesh(
+                    &rig,
+                    home_color,
+                    crate::player_model::skin_tone(5, index as u32),
+                    &build,
+                    crate::player_model::PlayerDetail::High,
+                );
+                let transform = rb_render::Transform3::new(
+                    rb_render::Vec3::new(px, py, 0.0),
+                    -std::f32::consts::FRAC_PI_2,
+                    1.0,
+                );
+                rb_render::draw_mesh(
+                    &mut expressions_fb,
+                    &mut expressions_depth,
+                    &expressions_camera,
+                    &mesh,
+                    &transform,
+                    &rb_render::Lighting::default(),
+                );
+                expression_labels.push((expression.label(), px, py));
+            }
+            apply_edge_aa(&mut expressions_fb, EDGE_AA);
+            let label_y = expressions_fb.height() as i32 - 20;
+            for (label, px, py) in expression_labels {
+                // Rótulo abajo: la cara ocupa el centro y el cuerpo tapa el
+                // borde inferior de la figura, no la franja del pie.
+                if let Some(projected) =
+                    expressions_camera.project(Vec2::new(px, py), expressions_viewport)
+                {
+                    text::draw_text(
+                        &mut expressions_fb,
+                        projected.x as i32 - text::text_width(label, 1) / 2,
+                        label_y,
+                        label,
+                        Color::rgb(240, 240, 220),
+                        1,
+                    );
+                }
+            }
+            write_bmp(&expressions_fb, &format!("{dir}/expressions3d.bmp"))?;
 
             // Primer plano de manos: la mano colgada (relajada), corriendo,
             // rematando, con los brazos arriba (cabezazo), en guante de arquero
@@ -5733,6 +5870,43 @@ fn hero_team(state: &AppState) -> Option<TeamId> {
     candidate.filter(|team| state.world.team(*team).is_some())
 }
 
+/// Panel del perfil de progreso: todas las líneas de medallas, récords,
+/// estadísticas y barras, sin el emblema grande del héroe genérico.
+fn draw_profile_hero(
+    fb: &mut Framebuffer,
+    theme: &Theme,
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    view: &rb_ui::ScreenView,
+) {
+    vmenu::draw_glass_panel(
+        fb,
+        x,
+        y,
+        w,
+        h,
+        12,
+        theme.panel,
+        theme.panel_border,
+        0.6,
+    );
+    text::draw_text(fb, x + 24, y + 20, "PROGRESO LOCAL", theme.accent, 2);
+    text::draw_text(
+        fb,
+        x + 24,
+        y + 44,
+        "Medallas por actividad · récords · estadísticas acumuladas",
+        theme.dim,
+        1,
+    );
+    let line_height = text::text_height(1) + 5;
+    let max_lines = (((h - 76) / line_height).max(1) as usize).min(view.lines.len());
+    let lines: Vec<String> = view.lines.iter().take(max_lines).cloned().collect();
+    draw_lines(fb, theme, x + 24, y + 68, w - 48, &lines, 1);
+}
+
 /// Panel derecho del menú genérico: arte contextual y datos reales.
 #[allow(clippy::too_many_arguments)]
 fn draw_hero_panel(
@@ -5752,6 +5926,12 @@ fn draw_hero_panel(
     }
     let entry = motion.entry();
     let x = x + ((1.0 - entry) * 36.0) as i32;
+    // El perfil de progreso usa todo el panel: medallas, récords, estadísticas
+    // y barras no entran en el resumen de cinco líneas del héroe genérico.
+    if state.screen == Screen::Profile {
+        draw_profile_hero(fb, theme, x, y, w, h, view);
+        return;
+    }
     vmenu::draw_glass_panel(
         fb,
         x,
@@ -12473,8 +12653,16 @@ fn play_match(
             // recortan fuera de los paneles de UI para que no los tapen.
             let overlays =
                 match_overlay_rects(fb, &engine, pause.as_ref(), profile, controls);
+            // El post del cuadro (grade, viñeta y tinte del clima) viaja por
+            // shader: la CPU no lo aplica cuando la GPU está activa.
+            window.set_post(gpu_post_for_match(&engine));
             window.present_scene_with_overlays(fb, &gpu_meshes, &overlays);
         } else {
+            if collect_gpu {
+                // Sin mallas 3D igual hay que aplicar el post en el shader:
+                // el camino de CPU se salteó.
+                window.set_post(gpu_post_for_match(&engine));
+            }
             window.present(fb);
         }
         // Vibración del mando: avanza el patrón en curso aunque el partido
@@ -12990,6 +13178,7 @@ fn replay_referee_figure(
         crate::player_model::referee_build(),
         rig,
     )
+    .with_referee(true)
 }
 
 /// Figura 3D del árbitro trotando para festejos y tandas: la misma malla y el
@@ -13018,6 +13207,7 @@ fn running_referee_figure(
         crate::player_model::referee_build(),
         rig,
     )
+    .with_referee(true)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -13071,6 +13261,8 @@ fn render_replay_framed(
     let Some(frame) = state.frames.get(state.index) else {
         return;
     };
+    // Con GPU activa el post y el AA van por shader y pipeline de mallas.
+    let gpu_active = gpu_meshes.is_some();
     // Interpolación entre cuadros: la repetición se reproduce a 30 cuadros por
     // segundo sobre una pantalla de 60, así que mezclar el cuadro actual con el
     // siguiente da movimiento continuo en vez de saltos.
@@ -13226,7 +13418,8 @@ fn render_replay_framed(
     ));
     let scene_bounds = {
         let mut scene = Scene3D::new(fb, camera, gpu_meshes.as_deref_mut())
-            .with_lighting(rb_render::Lighting::for_weather(engine.weather()));
+            .with_lighting(rb_render::Lighting::for_weather(engine.weather()))
+            .with_surface_wetness(rb_render::surface_for_weather(engine.weather()).wetness());
         scene.figures(&figures);
         // Arcos, red y banderines con el mismo modelo que el partido: las
         // escalas de la repetición coinciden con la escena en vivo.
@@ -13235,13 +13428,17 @@ fn render_replay_framed(
         scene.screen_bounds()
     };
     // Anti-aliasing de borde sólo sobre la escena; el HUD se dibuja después.
-    if let Some((x0, y0, x1, y1)) = scene_bounds {
-        apply_edge_aa_in(fb, EDGE_AA, Some((x0 - 2, y0 - 2, x1 + 2, y1 + 2)));
+    if !gpu_active {
+        if let Some((x0, y0, x1, y1)) = scene_bounds {
+            apply_edge_aa_in(fb, EDGE_AA, Some((x0 - 2, y0 - 2, x1 + 2, y1 + 2)));
+        }
     }
     draw_weather(fb, engine.weather(), &WeatherStyle::default(), time);
 
     // Post-proceso de la escena (antes del HUD para no tocar texto ni paneles).
-    apply_post(fb, &PostStyle::default());
+    if !gpu_active {
+        apply_post(fb, &PostStyle::default());
+    }
 
     let mut hud = HudState::new(home_name.to_string(), away_name.to_string());
     hud.home_color = home_color;
@@ -13293,6 +13490,8 @@ fn render_celebration(
     time: f32,
     mut gpu_meshes: Option<&mut Vec<rb_render::gpu::GpuVertex>>,
 ) {
+    // Con GPU activa el post y el AA van por shader y pipeline de mallas.
+    let gpu_active = gpu_meshes.is_some();
     fb.clear(Color::rgb(18, 70, 34));
     let elapsed = celebration.elapsed();
     // La cámara de transmisión se funde con la del festejo en medio segundo.
@@ -13324,11 +13523,17 @@ fn render_celebration(
                 (_, false) => away_color,
             };
             let context = PoseContext::from_player(player, engine.ball.pos);
-            let build = crate::player_model::PlayerBuild::for_player(
+            let mut build = crate::player_model::PlayerBuild::for_player(
                 player.number,
                 player.attributes.physical,
                 player.attributes.pace,
                 player.is_goalkeeper(),
+            );
+            // El equipo que festeja sonríe; el rival queda con la cara del
+            // estado del partido.
+            build.expression = crate::player_model::Expression::for_player(
+                player.stamina,
+                team_index == celebration.team_index,
             );
             let (position, facing, rig) = if team_index == celebration.team_index {
                 let pose = rb_render::celebration_pose(
@@ -13405,18 +13610,23 @@ fn render_celebration(
     ));
     let scene_bounds = {
         let mut scene = Scene3D::new(fb, camera, gpu_meshes.as_deref_mut())
-            .with_lighting(rb_render::Lighting::for_weather(engine.weather()));
+            .with_lighting(rb_render::Lighting::for_weather(engine.weather()))
+            .with_surface_wetness(rb_render::surface_for_weather(engine.weather()).wetness());
         scene.figures(&figures);
         // Arcos y banderines con el mismo modelo y escala que el partido.
         add_static_pitch_meshes(&mut scene);
         scene.ball(engine.ball.pos, engine.ball.height);
         scene.screen_bounds()
     };
-    if let Some((x0, y0, x1, y1)) = scene_bounds {
-        apply_edge_aa_in(fb, EDGE_AA, Some((x0 - 2, y0 - 2, x1 + 2, y1 + 2)));
+    if !gpu_active {
+        if let Some((x0, y0, x1, y1)) = scene_bounds {
+            apply_edge_aa_in(fb, EDGE_AA, Some((x0 - 2, y0 - 2, x1 + 2, y1 + 2)));
+        }
     }
     draw_weather(fb, engine.weather(), &WeatherStyle::default(), time);
-    apply_post(fb, &PostStyle::default());
+    if !gpu_active {
+        apply_post(fb, &PostStyle::default());
+    }
 
     rb_render::draw_celebration_overlay(
         fb,
@@ -14058,6 +14268,8 @@ fn render_shootout(
     dt: f32,
     mut gpu_meshes: Option<&mut Vec<rb_render::gpu::GpuVertex>>,
 ) {
+    // Con GPU activa el post y el AA van por shader y pipeline de mallas.
+    let gpu_active = gpu_meshes.is_some();
     fb.clear(Color::rgb(18, 70, 34));
     // Cámara baja detrás del pateador: entran el jugador completo, el arco y el
     // arquero en un plano de penal de transmisión.
@@ -14167,8 +14379,10 @@ fn render_shootout(
         scene.ball(Vec2::new(94.6, 34.0), 0.0);
         scene.screen_bounds()
     };
-    if let Some((x0, y0, x1, y1)) = scene_bounds {
-        apply_edge_aa_in(fb, EDGE_AA, Some((x0 - 2, y0 - 2, x1 + 2, y1 + 2)));
+    if !gpu_active {
+        if let Some((x0, y0, x1, y1)) = scene_bounds {
+            apply_edge_aa_in(fb, EDGE_AA, Some((x0 - 2, y0 - 2, x1 + 2, y1 + 2)));
+        }
     }
 
     // Mira sobre el arco.
@@ -14182,8 +14396,11 @@ fn render_shootout(
         fb.draw_line(px, py - 20, px, py + 20, color);
     }
 
-    // Post-proceso de la escena, antes del marcador en texto.
-    apply_post(fb, &PostStyle::default());
+    // Post-proceso de la escena, antes del marcador en texto. Con GPU lo hace
+    // el shader al presentar.
+    if !gpu_active {
+        apply_post(fb, &PostStyle::default());
+    }
 
     let score = format!(
         "{}  {} - {}  {}",
@@ -14486,6 +14703,15 @@ fn add_static_pitch_meshes(scene: &mut Scene3D<'_>) {
 }
 
 #[allow(clippy::too_many_arguments)]
+/// Post que el shader de la GPU aplica al cuadro del partido.
+///
+/// Reemplaza al post y al tinte del clima que antes se pintaban en CPU: mismo
+/// grade y viñeta por defecto, y el tinte del clima como color de atmósfera.
+fn gpu_post_for_match(engine: &MatchEngine) -> rb_render::gpu::GpuPostParams {
+    let mood = rb_render::WeatherMood::for_weather(engine.weather());
+    rb_render::gpu::GpuPostParams::for_scene(PostStyle::default(), mood.tint(), 0.0, 0.0)
+}
+
 fn render_match(
     fb: &mut Framebuffer,
     engine: &MatchEngine,
@@ -14511,6 +14737,9 @@ fn render_match(
     hud_power: f32,
     mut gpu_meshes: Option<&mut Vec<rb_render::gpu::GpuVertex>>,
 ) {
+    // Con GPU activa el post, el tinte del clima y el AA se hacen en el shader
+    // o en el pipeline de mallas: aplicarlos también en CPU los duplicaría.
+    let gpu_active = gpu_meshes.is_some();
     let camera_shot: CameraShot = camera_mode.into();
     let attack_direction = if engine.teams[0].attacking_dir > 0.0 {
         1
@@ -14593,12 +14822,16 @@ fn render_match(
                 sprites.push(sprite);
                 poses.push(pose);
                 rigs.push(rig);
-                builds.push(crate::player_model::PlayerBuild::for_player(
+                let mut build = crate::player_model::PlayerBuild::for_player(
                     player.number,
                     player.attributes.physical,
                     player.attributes.pace,
                     player.is_goalkeeper(),
-                ));
+                );
+                // La cara sigue el estado: se le cae con el cansancio.
+                build.expression =
+                    crate::player_model::Expression::for_player(player.stamina, false);
+                builds.push(build);
             }
         }
         if t == 0 {
@@ -14649,21 +14882,26 @@ fn render_match(
         crate::player_model::REFEREE_SKIN,
         crate::player_model::referee_build(),
         referee_rig,
-    ));
+    )
+    .with_referee(true));
 
     draw_ball_trail(fb, &camera, trail, &BallTrailStyle::default());
     let scene_bounds = {
         let mut scene = Scene3D::new(fb, camera, gpu_meshes.as_deref_mut())
-            .with_lighting(rb_render::Lighting::for_weather(engine.weather()));
+            .with_lighting(rb_render::Lighting::for_weather(engine.weather()))
+            .with_surface_wetness(rb_render::surface_for_weather(engine.weather()).wetness());
         scene.figures(&figures);
         // Arcos, red y banderines en 3D sobre las líneas de fondo y esquinas.
         add_static_pitch_meshes(&mut scene);
         scene.ball_rotated(engine.ball.pos, engine.ball.height, engine.ball.rotation);
         scene.screen_bounds()
     };
-    // Anti-aliasing de borde sobre la escena 3D, antes de rótulos y HUD.
-    if let Some((x0, y0, x1, y1)) = scene_bounds {
-        apply_edge_aa_in(fb, EDGE_AA, Some((x0 - 2, y0 - 2, x1 + 2, y1 + 2)));
+    // Anti-aliasing de borde sobre la escena 3D, antes de rótulos y HUD. Con
+    // GPU el suavizado lo hace el pipeline de mallas.
+    if !gpu_active {
+        if let Some((x0, y0, x1, y1)) = scene_bounds {
+            apply_edge_aa_in(fb, EDGE_AA, Some((x0 - 2, y0 - 2, x1 + 2, y1 + 2)));
+        }
     }
     let weather_label = engine.weather().label();
     let weather_width = text::text_width(weather_label, 1);
@@ -14676,8 +14914,11 @@ fn render_match(
         1,
     );
     // Carácter del clima sobre la escena (cálido despejado / frío lluvioso),
-    // antes de las capas de UI para no teñir el HUD.
-    rb_render::draw_weather_mood(fb, weather, time);
+    // antes de las capas de UI para no teñir el HUD. Con GPU el tinte va en el
+    // shader (GpuPostParams) y no se pinta acá.
+    if !gpu_active {
+        rb_render::draw_weather_mood(fb, weather, time);
+    }
 
     // Cursor de los jugadores controlados: triángulo del color del equipo con
     // el nombre flotante, aro direccional y barra de potencia. Un cursor por
@@ -14740,8 +14981,11 @@ fn render_match(
         -1
     };
     crate::hud_rules::fill_hud(&mut hud, engine);
-    // Post-proceso de la escena, antes del HUD.
-    apply_post(fb, &PostStyle::default());
+    // Post-proceso de la escena, antes del HUD. Con GPU lo aplica el shader
+    // sobre la imagen completa (fondo y mallas) al presentar.
+    if !gpu_active {
+        apply_post(fb, &PostStyle::default());
+    }
     draw_hud_modern(fb, &hud, &sprites, Some(engine.ball.pos), trail, home_count);
     // Panel de la pelota parada: temporizador, zona elegida, potencia y teclas.
     draw_set_piece_hud_with_devices(
@@ -16821,6 +17065,7 @@ fn training_mode(
         points: engine.score,
         text: engine.summary().join(" · "),
     });
+    state.record_training_result(engine.drill.label(), engine.score, engine.successes > 0);
     state.message = Some(Message::ok(format!(
         "Entrenamiento {}: {} puntos",
         engine.drill.label(),
@@ -16937,6 +17182,13 @@ fn run_training_window(
         audio.update();
         let mut gpu_meshes: Vec<rb_render::gpu::GpuVertex> = Vec::new();
         let collect_gpu = window.gpu_active();
+        // Post del cuadro: con GPU lo aplica el shader (sin GPU no hace nada).
+        window.set_post(rb_render::gpu::GpuPostParams::for_scene(
+            PostStyle::default(),
+            (Color::BLACK, 0.0),
+            0.0,
+            0.0,
+        ));
         render_training(
             fb,
             &engine,
@@ -17132,8 +17384,11 @@ fn render_training(
         apply_edge_aa_in(fb, EDGE_AA, Some((x0 - 2, y0 - 2, x1 + 2, y1 + 2)));
     }
 
-    // Post-proceso de la escena, antes del HUD del ejercicio.
-    apply_post(fb, &PostStyle::default());
+    // Post-proceso de la escena, antes del HUD del ejercicio. Con GPU lo
+    // aplica el shader de la ventana al presentar.
+    if gpu_meshes.is_none() {
+        apply_post(fb, &PostStyle::default());
+    }
 
     // HUD.
     text::draw_text(

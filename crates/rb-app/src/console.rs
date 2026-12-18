@@ -13,6 +13,9 @@ pub fn run_interactive(
     input: &mut impl BufRead,
     output: &mut impl Write,
 ) -> std::io::Result<()> {
+    // Perfil local: se carga al iniciar la sesión de consola y se persiste al
+    // salir (solo si hubo actividades que lo cambiaron).
+    state.load_profile();
     loop {
         let view = state.view();
         write_view(output, &view)?;
@@ -28,6 +31,7 @@ pub fn run_interactive(
             if let Err(error) = state.submit_prompt(&line) {
                 writeln!(output, "error: {error}")?;
             }
+            state.flush_profile();
             continue;
         }
         write!(output, "> ")?;
@@ -36,10 +40,12 @@ pub fn run_interactive(
             break;
         };
         handle_command(state, line.trim());
+        state.flush_profile();
         if state.quit_requested {
             break;
         }
     }
+    state.flush_profile();
     Ok(())
 }
 
