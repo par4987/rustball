@@ -3326,10 +3326,29 @@ pub fn snapshot(world: World, dir: &str) -> io::Result<()> {
         snapshot_commentary(dir, &world, &engine, &mut match_fb)?;
         // HUD híbrido moderno, cámara del último tercio y sus costos.
         snapshot_hud_modern(dir, &world, &engine, &mut match_fb, home_color, away_color)?;
+        // Overlay de equipaciones (F4) encima del HUD: muestra que es un panel
+        // que se abre sobre el partido y no una pantalla aparte.
+        let (home, away) = friendly_teams(&state);
+        let mut kit_state = crate::kit_setup::KitSetupState::new(
+            KitPreferences::default(),
+            home,
+            away,
+        );
+        kit_state.set_cursor(KitRow::HomeField);
+        let _ = crate::kit_setup::draw(
+            &mut match_fb,
+            &theme,
+            &world,
+            &kit_state,
+            (&team_name(&state.world, home), &team_name(&state.world, away)),
+        );
+        write_bmp(&match_fb, &format!("{dir}/kits_overlay.bmp"))?;
     }
     // Ola 5 UI: una captura por tipo de pelota parada con el panel nuevo.
     snapshot_set_piece_ui(dir, &world, &ids)?;
     snapshot_playbook(dir, &world, &ids)?;
+    // Vistas de carrera armadas con una carrera de ejemplo sobre el mismo mundo.
+    snapshot_career(dir, &world, &theme)?;
     Ok(())
 }
 
@@ -4543,6 +4562,102 @@ fn snapshot_playbook(dir: &str, world: &World, ids: &[TeamId]) -> io::Result<()>
     matrix.matrix_button = 0;
     render(&mut fb, matrix);
     write_bmp(&fb, &format!("{dir}/playbook_assignment.bmp"))?;
+    Ok(())
+}
+
+/// Semilla fija de la carrera de ejemplo usada por las capturas de QA.
+const CAREER_SNAPSHOT_SEED: u64 = 0x2017_CAFE;
+
+/// Estado de carrera determinista para las capturas de QA.
+///
+/// Elige el primer equipo de club (por id) que puede iniciar carrera, le asigna
+/// una selección nacional y le carga actividad de mercado y contratos. No lee
+/// nada del disco ni de la ventana: el mismo mundo produce siempre el mismo
+/// estado.
+fn career_snapshot_state(world: &World) -> Option<AppState> {
+    let mut state = AppState::new(world.clone());
+    // Las capturas no deben depender de los guardados que haya en la máquina.
+    state.saves.clear();
+    state.career_saves.clear();
+    let mut teams: Vec<TeamId> = world.teams.keys().copied().collect();
+    teams.sort();
+    let is_club = |team: TeamId| !rb_data::international::is_national_team(world, team);
+    let team = teams
+        .iter()
+        .copied()
+        .find(|team| is_club(*team) && rb_ui::Career::new(world, *team, CAREER_SNAPSHOT_SEED).is_ok())?;
+    let mut career = rb_ui::Career::new(world, team, CAREER_SNAPSHOT_SEED).ok()?;
+
+    // Selección asignada: la pantalla de convocatoria muestra el plantel y los
+    // elegibles en vez del aviso de "todavía no dirigís ninguna selección".
+    if let Some(national) = rb_data::international::national_teams(world).first() {
+        career.national_team = Some(national.team);
+    }
+
+    // Mercado con una oferta entrante, una renovación pedida y noticias.
+    let squad = career.squad_players(world);
+    if let Some(player) = squad.first().copied() {
+        if let Some(footballer) = world.player(player) {
+            if let Some(club) = teams
+                .iter()
+                .copied()
+                .find(|club| *club != team && is_club(*club))
+            {
+                let fee = rb_ui::player_value(footballer).saturating_mul(3) / 2;
+                career.market.incoming.push(rb_ui::MarketOffer {
+                    player,
+                    club,
+                    fee: fee.max(1),
+                    wage: rb_ui::player_wage(footballer),
+                    years: 3,
+                    kind: rb_ui::OfferKind::Transfer,
+                    status: rb_ui::OfferStatus::Pending,
+                    counter_fee: 0,
+                });
+                career.market.push_news(format!(
+                    "{} preguntó por {}",
+                    rb_ui::text::team_name(world, club),
+                    footballer.name
+                ));
+            }
+            career.market.pending_renewals.push(rb_ui::PendingRenewal {
+                player,
+                demand: rb_ui::ContractDemand::for_player(footballer, team, world, 1),
+                round: 0,
+            });
+        }
+    }
+
+    state.career_team = Some(team);
+    state.selected_team = Some(team);
+    state.career = Some(career);
+    Some(state)
+}
+
+/// Capturas de QA de las vistas de carrera que no dependen de jugar partidos:
+/// cantera, selección nacional, mercado y contratos.
+fn snapshot_career(dir: &str, world: &World, theme: &Theme) -> io::Result<()> {
+    let Some(mut state) = career_snapshot_state(world) else {
+        return Ok(());
+    };
+    let mut fb = Framebuffer::new(1280, 720);
+    for (name, screen) in [
+        ("career_academy", Screen::CareerAcademy),
+        ("career_national", Screen::CareerNational),
+        ("career_market", Screen::CareerMarket),
+        ("career_contracts", Screen::CareerContracts),
+    ] {
+        state.navigate(screen);
+        let _ = render_screen(
+            &mut fb,
+            &state,
+            theme,
+            "",
+            LaunchOptions::default(),
+            rb_render::Motion::settled(),
+        );
+        write_bmp(&fb, &format!("{dir}/{name}.bmp"))?;
+    }
     Ok(())
 }
 
@@ -24668,5 +24783,53 @@ mod tests {
         assert!((right - 1.0).abs() < 1e-6);
         // Fuera de la cancha se acota al rango.
         assert_eq!(pitch_fraction(pitch, -500, 900), (0.0, 0.0));
+    }
+
+    #[test]
+    fn career_snapshot_renders_the_documented_screens() {
+        // El estado de captura arma una carrera de ejemplo con selección y
+        // mercado, y cada pantalla se puede dibujar sin ventana ni panics.
+        let world = World::sample();
+        let mut state =
+            career_snapshot_state(&world).expect("el mundo de ejemplo permite una carrera");
+        let career = state.career.as_ref().expect("carrera cargada");
+        assert!(career.national_team.is_some(), "hay selección asignada");
+        assert!(
+            !career.market.pending_offers().is_empty(),
+            "hay ofertas entrantes"
+        );
+
+        let theme = menu_theme();
+        let mut fb = Framebuffer::new(1280, 720);
+        let screens = [
+            Screen::CareerAcademy,
+            Screen::CareerNational,
+            Screen::CareerMarket,
+            Screen::CareerContracts,
+        ];
+        let mut views = Vec::new();
+        for screen in screens {
+            state.navigate(screen);
+            let view = state.view();
+            assert_eq!(view.title, screen.title());
+            assert!(!view.lines.is_empty(), "{} no tiene detalle", view.title);
+            let _ = render_screen(
+                &mut fb,
+                &state,
+                &theme,
+                "",
+                LaunchOptions::default(),
+                rb_render::Motion::settled(),
+            );
+            views.push(view.to_text());
+        }
+
+        // Determinista: el mismo mundo arma otra vez las mismas vistas.
+        let mut again =
+            career_snapshot_state(&world).expect("el mundo de ejemplo permite una carrera");
+        for (screen, expected) in screens.into_iter().zip(&views) {
+            again.navigate(screen);
+            assert_eq!(&again.view().to_text(), expected);
+        }
     }
 }
