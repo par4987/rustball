@@ -3,6 +3,7 @@
 use std::fmt;
 
 use crate::formation::FormationContexts;
+use crate::kit::TeamKits;
 use crate::stadium::Stadium;
 
 macro_rules! define_id {
@@ -623,6 +624,9 @@ pub struct Team {
     /// Modelo completo del estadio: capacidad, instalaciones y economía.
     pub venue: Stadium,
     pub colors: TeamColors,
+    /// Kits editados. `None` = se derivan de `colors` al vuelo
+    /// ([`Team::kits`]); en JSON el campo es opcional por compatibilidad.
+    pub kits: Option<TeamKits>,
     pub tactics: Tactics,
     pub squad: Vec<PlayerId>,
     /// Presupuesto en miles de moneda del juego.
@@ -632,7 +636,7 @@ pub struct Team {
 
 impl crate::jsonable::Jsonable for Team {
     fn to_json(&self) -> crate::jsonable::Json {
-        crate::jsonable::Json::Obj(vec![
+        let mut fields = vec![
             ("id".into(), self.id.to_json()),
             ("name".into(), self.name.to_json()),
             ("short_name".into(), self.short_name.to_json()),
@@ -641,12 +645,21 @@ impl crate::jsonable::Jsonable for Team {
             ("city".into(), self.city.to_json()),
             ("stadium".into(), self.stadium.to_json()),
             ("colors".into(), self.colors.to_json()),
+        ];
+        // Campo opcional: sólo se escribe si el equipo tiene kits editados.
+        // Sin kits el JSON queda idéntico al de siempre y los guardados viejos
+        // siguen siendo válidos en ambos sentidos.
+        if let Some(kits) = &self.kits {
+            fields.push(("kits".into(), kits.to_json()));
+        }
+        fields.extend([
             ("tactics".into(), self.tactics.to_json()),
             ("squad".into(), self.squad.to_json()),
             ("budget".into(), self.budget.to_json()),
             ("reputation".into(), self.reputation.to_json()),
             ("venue".into(), self.venue.to_json()),
-        ])
+        ]);
+        crate::jsonable::Json::Obj(fields)
     }
 
     fn from_json(j: &crate::jsonable::Json) -> Result<Self, String> {
@@ -671,6 +684,11 @@ impl crate::jsonable::Jsonable for Team {
             stadium,
             venue,
             colors: TeamColors::from_json(field(j, "colors")?)?,
+            // Compatibilidad: un guardado viejo no trae kits y se derivan.
+            kits: match j.get("kits") {
+                Some(value) => Some(TeamKits::from_json(value)?),
+                None => None,
+            },
             tactics: Tactics::from_json(field(j, "tactics")?)?,
             squad: Vec::<PlayerId>::from_json(field(j, "squad")?)?,
             budget: u32::from_json(field(j, "budget")?)?,
@@ -691,6 +709,7 @@ impl Team {
             stadium: String::new(),
             venue: Stadium::default(),
             colors: TeamColors::default(),
+            kits: None,
             tactics: Tactics::default(),
             squad: Vec::new(),
             budget: 10_000,

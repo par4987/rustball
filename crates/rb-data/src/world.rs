@@ -605,6 +605,9 @@ impl World {
             if team.id != *id {
                 problems.push(format!("equipo {id}: id interno {} no coincide", team.id));
             }
+            for problem in team.kits_validation() {
+                problems.push(format!("equipo {id}: kit: {problem}"));
+            }
             for player in &team.squad {
                 match self.players.get(player) {
                     None => problems.push(format!("equipo {id}: jugador {player} inexistente")),

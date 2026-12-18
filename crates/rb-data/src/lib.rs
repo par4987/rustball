@@ -6,6 +6,7 @@
 pub mod import;
 pub mod international;
 pub mod jsonable;
+pub mod kit;
 mod league_data;
 pub mod formation;
 pub mod lifecycle;
@@ -19,6 +20,7 @@ pub mod stadium;
 pub mod world;
 
 pub use import::*;
+pub use kit::*;
 pub use model::*;
 pub use formation::*;
 pub use positions::*;
