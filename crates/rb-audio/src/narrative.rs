@@ -21,7 +21,8 @@
 
 use std::collections::VecDeque;
 
-use crate::commentary::{phrase, CommentaryLine, COMMENTARY_VARIANTS};
+use crate::commentary::{phrase, CommentaryLine};
+use crate::lines::{self, ContextKey};
 use crate::numbers::{
     counted, number_to_words, ordinal_to_words, percent_from_fraction, percent_number_to_words,
     SPOKEN_PERCENT_MAX,
@@ -822,7 +823,8 @@ impl NarrativeEngine {
 
         // Hechos puntuales: siempre se relatan (rotando variantes).
         for event in &context.events {
-            let variant = (self.event_counter as usize) % COMMENTARY_VARIANTS;
+            let variant =
+                (self.event_counter as usize) % lines::event_variants(*event).len().max(1);
             self.event_counter = self.event_counter.wrapping_add(1);
             candidates.push(Candidate {
                 category: NarrativeCategory::Event,
@@ -946,12 +948,10 @@ impl NarrativeEngine {
             if round.is_empty() {
                 return None;
             }
-            let variants = vec![
-                format!("Se juega {round}: ¡no se puede aflojar!"),
-                format!("{round}: cada punto pesa doble."),
-                format!("¡Ojo con {round}! Se viene un partido bravo."),
-            ];
-            return self.pick_text(&variants);
+            return self.pick_text(&context_texts(
+                ContextKey::TournamentRound,
+                &[("round", round)],
+            ));
         }
         let side = match (home_has, away_has) {
             (true, true) => Side::ALL[self.rng.below(Side::ALL.len())],
@@ -960,68 +960,43 @@ impl NarrativeEngine {
             (false, false) => unreachable!("ya se resolvió arriba"),
         };
         let team = context.team(side);
-        let name = &team.name;
-        let mut variants: Vec<String> = Vec::new();
-        let table_clause = match (team.position, team.points) {
-            (Some(position), Some(points)) => Some(format!(
-                "{name} marcha {} con {} puntos",
-                ordinal_to_words(position as u32),
-                number_to_words(points as u32)
-            )),
-            (Some(position), None) => Some(format!(
-                "{name} está {} en la tabla",
-                ordinal_to_words(position as u32)
-            )),
-            (None, Some(points)) => Some(format!(
-                "{name} suma {} puntos",
-                number_to_words(points as u32)
-            )),
-            (None, None) => None,
-        };
-        if let Some(clause) = table_clause {
-            if round.is_empty() {
-                variants.push(format!("¡{clause}!"));
-            } else {
-                variants.push(format!("En {round}, {clause}."));
-            }
-        }
+        let name = team.name.as_str();
         let round_prefix = if round.is_empty() {
             String::new()
         } else {
             format!("En {round}, ")
         };
-        if !team.recent_results.is_empty() {
-            let window = if team.recent_results.len() == 1 {
-                "su último partido".to_string()
-            } else {
-                format!(
-                    "sus últimos {} partidos",
-                    number_to_words(team.recent_results.len() as u32)
-                )
-            };
-            variants.push(format!(
-                "{round_prefix}{name} llega con {} en {window}.",
-                form_words(&team.recent_results),
+        let mut variants: Vec<String> = Vec::new();
+        if let Some(table_clause) = table_clause(team) {
+            variants.extend(context_texts(
+                ContextKey::TournamentTable,
+                &[
+                    ("round_prefix", &round_prefix),
+                    ("name", name),
+                    ("table_clause", &table_clause),
+                ],
             ));
         }
-        if team.streak > 0 {
-            let streak = if team.streak == 1 {
-                "una victoria seguida".to_string()
-            } else {
-                format!("{} victorias seguidas", number_to_words(team.streak as u32))
-            };
-            variants.push(format!("{round_prefix}{name} viene en racha: {streak}."));
-        } else if team.streak < 0 {
-            let streak = if team.streak == -1 {
-                "una derrota".to_string()
-            } else {
-                format!(
-                    "{} derrotas",
-                    number_to_words(team.streak.unsigned_abs() as u32)
-                )
-            };
-            variants.push(format!(
-                "{round_prefix}{name} necesita cortar la mala: {streak} al hilo."
+        if !team.recent_results.is_empty() {
+            let form = form_words(&team.recent_results);
+            variants.extend(context_texts(
+                ContextKey::TournamentForm,
+                &[
+                    ("round_prefix", &round_prefix),
+                    ("name", name),
+                    ("form", &form),
+                ],
+            ));
+        }
+        if team.streak != 0 {
+            let streak_clause = streak_clause(team.streak);
+            variants.extend(context_texts(
+                ContextKey::TournamentStreak,
+                &[
+                    ("round_prefix", &round_prefix),
+                    ("name", name),
+                    ("streak_clause", &streak_clause),
+                ],
             ));
         }
         self.pick_text(&variants)
@@ -1033,15 +1008,13 @@ impl NarrativeEngine {
             return None;
         }
         let side = if swing > 0.0 { Side::Home } else { Side::Away };
-        let name = &context.team(side).name;
-        let other = &context.team(side.other()).name;
+        let name = context.team(side).name.as_str();
+        let other = context.team(side.other()).name.as_str();
         let share = percent_number_to_words(context.possession_percent(side));
-        let variants = vec![
-            format!("¡Cambia la inercia! {name} se hace de la pelota: {share} de posesión."),
-            format!("¡Momentum para {name}! {other} retrocede y la tribuna se despierta."),
-            format!("¡Se inclina la cancha! {name} con {share} de posesión."),
-            format!("¡{name} muerde arriba y el partido cambia de dueño!"),
-        ];
+        let variants = context_texts(
+            ContextKey::Momentum,
+            &[("name", name), ("rival", other), ("pct", &share)],
+        );
         self.pick_text(&variants)
     }
 
@@ -1060,22 +1033,20 @@ impl NarrativeEngine {
         let fouls_words = counted(fouls, "una falta", "faltas");
         let home_fouls = counted(context.fouls[Side::Home.index()], "una falta", "faltas");
         let away_fouls = counted(context.fouls[Side::Away.index()], "una falta", "faltas");
-        let cards_clause = if cards == 0 {
-            "sin tarjetas todavía".to_string()
-        } else {
-            counted(cards, "una tarjeta", "tarjetas")
-        };
-        let minute = context.minute();
-        let variants = vec![
-            format!("Partido cortado: {fouls_words} y {cards_clause}."),
-            format!("Se juega duro: {home} {home_fouls}, {away} {away_fouls}."),
-            format!(
-                "El árbitro no para de silbar: {fouls_words} en el minuto {}.",
-                number_to_words(minute)
-            ),
-            format!("Cada pelota dividida es una falta: {fouls_words} en total."),
-            format!("¡Ojo con esto! Se reparten: {fouls_words} y {cards_clause}."),
-        ];
+        let cards_clause = counted(cards, "una tarjeta", "tarjetas");
+        let minute = number_to_words(context.minute());
+        let variants = context_texts(
+            ContextKey::Roughness,
+            &[
+                ("home", home),
+                ("away", away),
+                ("fouls", &fouls_words),
+                ("cards", &cards_clause),
+                ("home_fouls", &home_fouls),
+                ("away_fouls", &away_fouls),
+                ("minute", &minute),
+            ],
+        );
         self.pick_text(&variants)
     }
 
@@ -1107,16 +1078,17 @@ impl NarrativeEngine {
             let completed = context.passes_completed[worst_side.index()];
             let tries = context.passes_attempted[worst_side.index()];
             let pct = percent_number_to_words(worst_pct);
-            let variants = vec![
-                format!("¡{name} pierde la pelota! {pct} de pases completados."),
-                format!(
-                    "¡Impreciso {name}! {} de {}.",
-                    counted(completed, "un pase", "pases"),
-                    counted(tries, "un intento", "intentos")
-                ),
-                format!("¡{name} no encuentra socio! {pct} de precisión."),
-                format!("¡Ufa, {name}! La pelota pasa de largo: {pct}."),
-            ];
+            let completed_words = counted(completed, "un pase", "pases");
+            let attempt_words = counted(tries, "un intento", "intentos");
+            let variants = context_texts(
+                ContextKey::PassingLow,
+                &[
+                    ("name", name),
+                    ("pct", &pct),
+                    ("completed", &completed_words),
+                    ("attempts", &attempt_words),
+                ],
+            );
             return self.pick_text(&variants);
         }
         if reliable.len() == 2
@@ -1131,13 +1103,7 @@ impl NarrativeEngine {
                 .max_by(|a, b| a.1.total_cmp(&b.1).then(a.2.cmp(&b.2)))?;
             let name = &context.team(best_side).name;
             let pct = percent_number_to_words(best_pct);
-            let variants = vec![
-                format!("¡Circulación de lujo! {name} completa {pct} de sus pases."),
-                format!("¡{name} mueve la pelota con paciencia! {pct} de precisión."),
-                format!("¡Qué sociedad! {name} encuentra socio casi siempre."),
-                "¡Se combina con precisión! La pelota no se pierde.".to_string(),
-                format!("¡{name} toca y toca! {pct} de pases bien dados."),
-            ];
+            let variants = context_texts(ContextKey::PassingHigh, &[("name", name), ("pct", &pct)]);
             return self.pick_text(&variants);
         }
         None
@@ -1155,14 +1121,9 @@ impl NarrativeEngine {
         }
         let name = &context.team(side).name;
         let pct = percent_number_to_words(context.possession_percent(side));
-        // La frase de posesión nombra solo al que domina: nombrar a los dos
-        // (con dos porcentajes) fue justamente lo que sonó imposible.
-        let variants = vec![
-            format!("¡{name} domina la pelota! {pct} de posesión."),
-            format!("¡El partido pasa por los pies de {name}! {pct}."),
-            format!("¡{pct} para {name}! La pelota tiene dueño."),
-            format!("¡{name} maneja la pelota: {pct}!"),
-        ];
+        // El pool de posesión nombra solo al que domina: nunca mete dos
+        // porcentajes en la misma frase (sería imposible que sumen bien).
+        let variants = context_texts(ContextKey::Possession, &[("name", name), ("pct", &pct)]);
         self.pick_text(&variants)
     }
 
@@ -1178,33 +1139,15 @@ impl NarrativeEngine {
             return None;
         }
         let side = sides[self.rng.below(sides.len())];
-        let name = &context.team(side).name;
-        let variants = match context.team(side).style {
-            TeamStyle::Presion => vec![
-                format!("¡{name} presiona alto! No deja salir limpio al rival."),
-                format!("¡{name} ahoga la salida! Recupera arriba y ataca rápido."),
-                format!("¡Presión de {name}! El rival no tiene tiempo para pensar."),
-                format!("¡Muerde {name}! Cada salida del rival es una carrera."),
-            ],
-            TeamStyle::Posesion => vec![
-                format!("¡{name} quiere la pelota! Toca y espera el hueco."),
-                format!("¡{name} manda en la circulación! Pide paciencia."),
-                format!("¡Posesión para {name}! El rival corre detrás del balón."),
-                format!("¡La pelota es de {name}! Un toque y otro toque."),
-            ],
-            TeamStyle::Pelotazo => vec![
-                format!("¡{name} juega directo! Pelotazo y pelea la segunda."),
-                format!("¡{name} va de largo! Se saltea el medio campo."),
-                format!("¡Sin vueltas para {name}! Pelotazo y a pelear arriba."),
-                format!("¡A la olla, {name}! La pelota viaja y la tribuna se para."),
-            ],
-            TeamStyle::Contraataque => vec![
-                format!("¡{name} se repliega y sale de contra con peligro!"),
-                format!("¡{name} espera y castiga! Contra rápida."),
-                format!("¡{name} cede la pelota, pero muerde en cada contra!"),
-                format!("¡Cuidado con {name}! Se defiende y sale como un rayo."),
-            ],
+        let name = context.team(side).name.as_str();
+        let rival = context.team(side.other()).name.as_str();
+        let key = match context.team(side).style {
+            TeamStyle::Presion => ContextKey::StylePresion,
+            TeamStyle::Posesion => ContextKey::StylePosesion,
+            TeamStyle::Pelotazo => ContextKey::StylePelotazo,
+            TeamStyle::Contraataque => ContextKey::StyleContraataque,
         };
+        let variants = context_texts(key, &[("name", name), ("rival", rival)]);
         self.pick_text(&variants)
     }
 
@@ -1220,13 +1163,10 @@ impl NarrativeEngine {
         let minute = context.minute();
         let shots_words = counted(shots, "un remate", "remates");
         let minute_words = number_to_words(minute);
-        let variants = vec![
-            format!("Juego trabado: {shots_words} en {minute_words} minutos."),
-            "Sin ocasiones: la pelota circula y no pasa nada.".to_string(),
-            "El partido se enfría: no hay ritmo ni profundidad.".to_string(),
-            "Mucho medio campo y poco área: se juega sin profundidad.".to_string(),
-            format!("{shots_words} en {minute_words} minutos: ¡hace falta un gol urgente!"),
-        ];
+        let variants = context_texts(
+            ContextKey::Boredom,
+            &[("shots", &shots_words), ("minute", &minute_words)],
+        );
         self.pick_text(&variants)
     }
 }
@@ -1264,14 +1204,54 @@ fn sanitize_stat(value: f32) -> f32 {
     }
 }
 
-/// Últimos resultados en palabras ("victoria, empate y derrota").
+/// Textos de un pool de contexto con sus placeholders ya completados.
+fn context_texts(key: ContextKey, fields: &[(&str, &str)]) -> Vec<String> {
+    lines::context_variants(key)
+        .iter()
+        .map(|template| lines::render(template, fields))
+        .collect()
+}
+
+/// Cláusula de tabla sin el nombre del equipo ("marcha tercero con diez puntos").
+fn table_clause(team: &TeamNarrative) -> Option<String> {
+    match (team.position, team.points) {
+        (Some(position), Some(points)) => Some(format!(
+            "marcha {} con {} puntos",
+            ordinal_to_words(position as u32),
+            number_to_words(points as u32)
+        )),
+        (Some(position), None) => Some(format!(
+            "está {} en la tabla",
+            ordinal_to_words(position as u32)
+        )),
+        (None, Some(points)) => Some(format!("suma {} puntos", number_to_words(points as u32))),
+        (None, None) => None,
+    }
+}
+
+/// Cláusula verbal de racha ("viene de tres victorias seguidas").
+fn streak_clause(streak: i8) -> String {
+    match streak {
+        0 => String::new(),
+        1 => "viene de una victoria seguida".to_string(),
+        n if n > 1 => format!("viene de {} victorias seguidas", number_to_words(n as u32)),
+        -1 => "carga con una derrota al hilo".to_string(),
+        n => format!(
+            "carga con {} derrotas al hilo",
+            number_to_words(n.unsigned_abs() as u32)
+        ),
+    }
+}
+
+/// Últimos resultados en palabras con artículo ("una victoria, un empate y una
+/// derrota").
 fn form_words(results: &[MatchOutcome]) -> String {
     let words: Vec<&str> = results
         .iter()
         .map(|result| match result {
-            MatchOutcome::Win => "victoria",
-            MatchOutcome::Draw => "empate",
-            MatchOutcome::Loss => "derrota",
+            MatchOutcome::Win => "una victoria",
+            MatchOutcome::Draw => "un empate",
+            MatchOutcome::Loss => "una derrota",
         })
         .collect();
     match words.split_last() {
@@ -1631,14 +1611,125 @@ mod tests {
     #[test]
     fn form_is_spelled_out_in_words() {
         assert_eq!(form_words(&[]), "");
-        assert_eq!(form_words(&[MatchOutcome::Win]), "victoria");
+        assert_eq!(form_words(&[MatchOutcome::Win]), "una victoria");
         assert_eq!(
             form_words(&[MatchOutcome::Win, MatchOutcome::Draw]),
-            "victoria y empate"
+            "una victoria y un empate"
         );
         assert_eq!(
             form_words(&[MatchOutcome::Win, MatchOutcome::Draw, MatchOutcome::Loss]),
-            "victoria, empate y derrota"
+            "una victoria, un empate y una derrota"
+        );
+    }
+
+    #[test]
+    fn every_narrative_category_has_at_least_one_variant() {
+        let keys_for = |category: NarrativeCategory| -> Vec<ContextKey> {
+            let mut keys = Vec::new();
+            if category == NarrativeCategory::Tournament {
+                keys.extend([
+                    ContextKey::TournamentRound,
+                    ContextKey::TournamentTable,
+                    ContextKey::TournamentForm,
+                    ContextKey::TournamentStreak,
+                ]);
+                return keys;
+            }
+            if category == NarrativeCategory::Passing {
+                keys.extend([ContextKey::PassingLow, ContextKey::PassingHigh]);
+                return keys;
+            }
+            if category == NarrativeCategory::Style {
+                keys.extend([
+                    ContextKey::StylePresion,
+                    ContextKey::StylePosesion,
+                    ContextKey::StylePelotazo,
+                    ContextKey::StyleContraataque,
+                ]);
+                return keys;
+            }
+            keys.push(match category {
+                NarrativeCategory::Momentum => ContextKey::Momentum,
+                NarrativeCategory::Roughness => ContextKey::Roughness,
+                NarrativeCategory::Possession => ContextKey::Possession,
+                NarrativeCategory::Boredom => ContextKey::Boredom,
+                NarrativeCategory::Event => unreachable!("los eventos usan StadiumEvent"),
+                NarrativeCategory::Tournament
+                | NarrativeCategory::Passing
+                | NarrativeCategory::Style => unreachable!("ya se resolvieron"),
+            });
+            keys
+        };
+        for category in NarrativeCategory::ALL {
+            if category == NarrativeCategory::Event {
+                // Los hechos puntuales salen de los pools de StadiumEvent.
+                for event in StadiumEvent::ALL {
+                    assert!(!lines::event_variants(event).is_empty(), "{event:?}");
+                }
+                continue;
+            }
+            let keys = keys_for(category);
+            assert!(
+                keys.iter()
+                    .any(|key| !lines::context_variants(*key).is_empty()),
+                "{category:?} no tiene ninguna variante"
+            );
+        }
+    }
+
+    #[test]
+    fn context_lines_render_every_placeholder() {
+        let home = TeamNarrative::new("Río Plate")
+            .with_position(3)
+            .with_points(17)
+            .with_recent_results([MatchOutcome::Win, MatchOutcome::Draw, MatchOutcome::Loss])
+            .with_streak(2)
+            .with_style(TeamStyle::Presion);
+        let away = TeamNarrative::new("Boca del Sur")
+            .with_position(12)
+            .with_points(8)
+            .with_recent_results([MatchOutcome::Loss, MatchOutcome::Loss])
+            .with_streak(-2)
+            .with_style(TeamStyle::Contraataque);
+        let context = context(1500.0)
+            .with_possession(0.68, 0.32)
+            .with_fouls(8, 6)
+            .with_cards([3, 1], [1, 0])
+            .with_passes([60, 60], [30, 55])
+            .with_tempo(0.2)
+            .with_home_team(home)
+            .with_away_team(away)
+            .with_tournament(TournamentNarrative::new("Semifinal"));
+        let mut engine = NarrativeEngine::new();
+        engine.set_max_lines(8);
+        let lines = engine.observe(&context);
+        assert!(!lines.is_empty());
+        for line in lines {
+            assert!(
+                !line.text.contains('{') && !line.text.contains('}'),
+                "placeholder sin completar: {}",
+                line.text
+            );
+        }
+    }
+
+    #[test]
+    fn tournament_form_line_uses_articles() {
+        let mut engine = NarrativeEngine::new();
+        let team = TeamNarrative::new("Río Plate").with_recent_results([
+            MatchOutcome::Win,
+            MatchOutcome::Draw,
+            MatchOutcome::Loss,
+        ]);
+        let context = context(600.0)
+            .with_home_team(team)
+            .with_tournament(TournamentNarrative::new(""));
+        let line = engine
+            .tournament_line(&context)
+            .expect("hay últimos resultados para contar");
+        assert!(
+            line.contains("una victoria") && line.contains("un empate"),
+            "{line}"
         );
     }
 

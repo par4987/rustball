@@ -13,6 +13,9 @@
 //!   largo según el resultado.
 //! - [`Commentary`] y [`CommentaryLine`]: relato del partido como cola de
 //!   líneas de texto con timestamp (la app las muestra en el HUD).
+//! - [`LinePack`], [`LinePool`], [`ContextKey`] y [`ExtendedEvent`]: contenido
+//!   de relato incrustado desde `contenido/relatos/`, tipado y validado; el
+//!   relato extendido de jugadas que [`StadiumEvent`] no representa.
 //! - [`VoiceEngine`], [`VoiceBackend`], [`VoiceCache`] y [`VoiceQueue`]: voz
 //!   sintetizada del relato (Piper TTS neuronal local, SAPI de Windows o
 //!   texto) con caché por frase, cola por prioridad, prefijo dinámico y
@@ -61,6 +64,7 @@
 mod backend;
 mod commentary;
 mod crowd;
+mod lines;
 mod mixer;
 mod narrative;
 mod numbers;
@@ -79,6 +83,12 @@ pub use commentary::{
 pub use crowd::{
     clamp_crowd_scale, clamp_crowd_tension, crowd_scale_for_capacity, DEFAULT_CROWD_SCALE,
     REFERENCE_STADIUM_CAPACITY,
+};
+pub use lines::{
+    context_variants, event_variants, event_variants_for, extended_phrase, extended_variants, pack,
+    placeholders, render, validate, ContextKey, ExtendedEvent, LineCast, LinePack, LinePool,
+    CONTEXT_VARIANTS_MIN, EVENT_VARIANTS_MAX, EVENT_VARIANTS_MIN, EXTENDED_VARIANTS_MIN,
+    KNOWN_PLACEHOLDERS,
 };
 pub use narrative::{
     MatchOutcome, NarrativeCategory, NarrativeContext, NarrativeEngine, TeamNarrative, TeamStyle,
