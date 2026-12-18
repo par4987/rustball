@@ -552,6 +552,10 @@ fn detail_lines(state: &AppState) -> Vec<String> {
             Some(career) => career.academy_lines(&state.world),
             None => vec!["No hay carrera activa.".into()],
         },
+        crate::screen::Screen::CareerWeek => match &state.career {
+            Some(career) => career.week_lines(&state.world),
+            None => vec!["No hay carrera activa.".into()],
+        },
         crate::screen::Screen::CareerJobs => match &state.career {
             Some(career) => {
                 let mut lines = vec![
@@ -734,10 +738,141 @@ fn detail_lines(state: &AppState) -> Vec<String> {
             format!("Directorio: {}", state.save_dir.display()),
             format!("{} partidas encontradas.", state.saves.len()),
         ],
+        crate::screen::Screen::Profile => profile_lines(state),
         crate::screen::Screen::TeamPicker | crate::screen::Screen::PlayerPicker => {
             picker_lines(state)
         }
     }
+}
+
+/// Detalle del perfil local: estadísticas, medallas por actividad, récords y
+/// barras de progreso hacia la próxima medalla.
+fn profile_lines(state: &AppState) -> Vec<String> {
+    use crate::profile::{
+        activity_label, Medal, ACTIVITIES, ACTIVITY_COMPETITION, ACTIVITY_TRAINING,
+    };
+
+    let profile = &state.profile;
+    let stats = &profile.stats;
+    let mut lines = vec![
+        format!(
+            "Partidos: {} PJ · {} G · {} E · {} P · {} GF · {} GC · diferencia {:+}",
+            stats.matches_played,
+            stats.matches_won,
+            stats.matches_drawn,
+            stats.matches_lost,
+            stats.goals_for,
+            stats.goals_against,
+            stats.goal_difference()
+        ),
+        format!(
+            "Victorias {}% · entrenamientos {} · desafíos completados {}",
+            stats.win_rate(),
+            stats.trainings,
+            stats.challenges_completed
+        ),
+        format!(
+            "Medallas: {} oro · {} plata · {} bronce",
+            profile.medal_count(Medal::Gold),
+            profile.medal_count(Medal::Silver),
+            profile.medal_count(Medal::Bronze)
+        ),
+        format!(
+            "Perfil guardado en {}",
+            crate::profile::LocalProfile::path(&state.save_dir).display()
+        ),
+        "MEDALLAS POR ACTIVIDAD".into(),
+    ];
+    for activity in ACTIVITIES {
+        let progress = profile.activity_progress(activity);
+        let medal = progress
+            .medal
+            .map(Medal::label)
+            .unwrap_or("sin medalla");
+        lines.push(format!(
+            "· {}: {}  {}",
+            activity_label(activity),
+            medal,
+            progress.ascii_bar(10)
+        ));
+    }
+
+    lines.push("RÉCORDS DE ENTRENAMIENTO".into());
+    if profile.drill_records.is_empty() {
+        lines.push("· Todavía no entrenaste.".into());
+    } else {
+        for (drill, record) in &profile.drill_records {
+            lines.push(format!(
+                "· {drill}: mejor {} pts · {} intentos · {}% acierto",
+                record.best,
+                record.attempts,
+                record.accuracy()
+            ));
+        }
+    }
+    let progress = profile.activity_progress(ACTIVITY_TRAINING);
+    lines.push(format!(
+        "  Progreso de entrenamiento: {}",
+        progress.ascii_bar(12)
+    ));
+
+    lines.push("ESCENARIOS".into());
+    if profile.scenario_records.is_empty() {
+        lines.push("· Todavía no jugaste competiciones.".into());
+    } else {
+        for (scenario, record) in &profile.scenario_records {
+            let name: String = if scenario.chars().count() > 22 {
+                format!("{}…", scenario.chars().take(21).collect::<String>())
+            } else {
+                scenario.clone()
+            };
+            lines.push(format!(
+                "· {name}: {}J · {}C · récord {} partidos",
+                record.plays, record.completions, record.best_score
+            ));
+        }
+        let progress = profile.activity_progress(ACTIVITY_COMPETITION);
+        lines.push(format!(
+            "  Progreso de competiciones: {}",
+            progress.ascii_bar(12)
+        ));
+    }
+
+    lines.push("ESCALERA DE CARRERA".into());
+    match profile.ladder() {
+        Some(ladder) => {
+            lines.push(format!(
+                "· {} fecha{} · {} G · {} P · mejor puesto {} · {} título{}",
+                ladder.rounds,
+                if ladder.rounds == 1 { "" } else { "s" },
+                ladder.wins,
+                ladder.losses,
+                if ladder.best_position == 0 {
+                    "-".to_string()
+                } else {
+                    ladder.best_position.to_string()
+                },
+                ladder.titles,
+                if ladder.titles == 1 { "" } else { "s" }
+            ));
+        }
+        None => lines.push("· Todavía no jugaste una carrera.".into()),
+    }
+
+    lines.push("SERIE DE LEYENDA".into());
+    match profile.series() {
+        Some(series) => lines.push(format!(
+            "· {} temporada{} · {} partidos · {} goles · {} título{}",
+            series.seasons,
+            if series.seasons == 1 { "" } else { "s" },
+            series.matches,
+            series.goals,
+            series.titles,
+            if series.titles == 1 { "" } else { "s" }
+        )),
+        None => lines.push("· Todavía no empezaste una leyenda.".into()),
+    }
+    lines
 }
 
 /// Detalle de los selectores: objetivo, resultados, filtro activo y atajos.

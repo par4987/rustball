@@ -67,6 +67,12 @@ use rb_data::lifecycle::{
 use rb_sim::quick_simulate;
 
 use crate::awards::{league_awards, SeasonAwards};
+use crate::career_events::{
+    adjust_board_confidence, board_confidence_for_result, board_confidence_for_review,
+    board_confidence_label, developable_players, generate_national_offers, talk_effect, talk_text,
+    CoachingStaff, MatchMood, NationalOffer, TalkOutcome, TalkVenue, TeamTalkTone, TrainingFocus,
+    BOARD_CONFIDENCE_MAX, BOARD_CONFIDENCE_MIN, BOARD_CONFIDENCE_START,
+};
 use crate::coach::{CoachMode, CoachSettings};
 use crate::contracts::{
     availability_penalty, player_wage, renewal_wage, Contract, ContractBook, Injury, SquadStatus,
@@ -369,6 +375,22 @@ pub struct Career {
     pub last_intake: Option<YouthIntake>,
     /// Retiros del club del usuario en la última temporada cerrada.
     pub last_retirements: Vec<RetirementRecord>,
+    /// Enfoque de entrenamiento semanal; `None` en guardados viejos (sin plan).
+    pub training_focus: Option<TrainingFocus>,
+    /// Moral del plantel (-10..10).
+    pub morale: i16,
+    /// Confianza de la dirigencia en el proyecto (0..100).
+    pub board_confidence: i16,
+    /// Cuerpo técnico y su familiaridad con el club.
+    pub staff: CoachingStaff,
+    /// Ofertas para dirigir selecciones nacionales.
+    pub national_offers: Vec<NationalOffer>,
+    /// Selección nacional que dirige el técnico, si aceptó una oferta.
+    pub national_team: Option<TeamId>,
+    /// Última charla dada.
+    pub last_talk: Option<TalkOutcome>,
+    /// Jornada de la última charla: se permite una por jornada.
+    pub last_talk_round: Option<usize>,
     season_state: Season,
     seed: u64,
 }
@@ -442,6 +464,15 @@ impl Career {
             lifecycle,
             last_intake: None,
             last_retirements: Vec::new(),
+            // El plan físico es el más neutro de los cinco para arrancar.
+            training_focus: Some(TrainingFocus::Physical),
+            morale: 0,
+            board_confidence: BOARD_CONFIDENCE_START,
+            staff: CoachingStaff::sample(seed, team),
+            national_offers: Vec::new(),
+            national_team: None,
+            last_talk: None,
+            last_talk_round: None,
             season_state,
             seed,
         })
@@ -730,6 +761,22 @@ impl Career {
         if team_played {
             news.extend(self.roll_squad_events(world, seed));
             self.register_appearances(world);
+            // La semana de trabajo: el cuerpo técnico suma partidos, el
+            // enfoque entrena al plantel y el resultado mueve a la dirigencia.
+            self.staff.on_match();
+            self.apply_weekly_training(world);
+            if let Some(own) = played
+                .iter()
+                .find(|played| played.home == self.team || played.away == self.team)
+                .copied()
+            {
+                self.update_board_confidence(own);
+                news.push(format!(
+                    "dirigencia: confianza {} ({})",
+                    self.board_confidence,
+                    board_confidence_label(self.board_confidence)
+                ));
+            }
         }
         self.last_news = news;
         self.finished = self.season_finished();
@@ -808,7 +855,14 @@ impl Career {
                     footballer.name, left
                 ));
             }
-            let risk = if footballer.age >= 32 { 0.022 } else { 0.012 };
+            let base_risk = if footballer.age >= 32 { 0.022 } else { 0.012 };
+            // La recuperación semanal baja el riesgo de lesión.
+            let relief = self
+                .training_focus
+                .map(|focus| focus.effect().injury_relief)
+                .unwrap_or(0) as f32
+                / 100.0;
+            let risk = base_risk * (1.0 - relief);
             if let Some(injury) = Injury::roll(&mut rng, risk) {
                 self.status.injuries.insert(player, injury);
                 news.push(format!("{} lesionado: {}", footballer.name, injury.label()));
@@ -830,6 +884,328 @@ impl Career {
             total += played.len();
         }
         Ok(total)
+    }
+
+    // -- entrenamiento, charlas, cuerpo técnico y dirigencia --------------
+
+    /// Cambia el enfoque de entrenamiento semanal (`None` = sin plan).
+    pub fn set_training_focus(&mut self, focus: Option<TrainingFocus>) -> Option<TrainingFocus> {
+        self.training_focus = focus;
+        focus
+    }
+
+    /// Pasa al enfoque siguiente (menú) y lo devuelve.
+    pub fn cycle_training_focus(&mut self) -> Option<TrainingFocus> {
+        let next = self
+            .training_focus
+            .map(TrainingFocus::next)
+            .unwrap_or(crate::career_events::TRAINING_FOCUSES[0]);
+        self.training_focus = Some(next);
+        Some(next)
+    }
+
+    /// Líneas del plan semanal para la UI.
+    pub fn training_lines(&self) -> Vec<String> {
+        match self.training_focus {
+            Some(focus) => vec![focus.line()],
+            None => vec!["Sin enfoque semanal: el plantel no entrena entre fechas.".into()],
+        }
+    }
+
+    /// Último resultado del equipo propio en la carrera (liga o copa).
+    pub fn last_result(&self) -> Option<CareerMatch> {
+        self.results
+            .iter()
+            .rev()
+            .find(|played| played.home == self.team || played.away == self.team)
+            .copied()
+    }
+
+    /// Goles a favor y en contra del último partido propio.
+    pub fn last_score(&self) -> Option<(u8, u8)> {
+        let played = self.last_result()?;
+        if played.home == self.team {
+            Some((played.home_goals, played.away_goals))
+        } else {
+            Some((played.away_goals, played.home_goals))
+        }
+    }
+
+    /// Ánimo del equipo para la charla: sale del último resultado.
+    pub fn match_mood(&self) -> MatchMood {
+        self.last_score()
+            .map(|(for_goals, against)| MatchMood::from_goals(for_goals, against))
+            .unwrap_or_else(MatchMood::default_for_empty)
+    }
+
+    /// Da la charla de la jornada (una sola por jornada).
+    ///
+    /// Aplica el efecto determinista de [`talk_effect`] a la forma de cada
+    /// jugador del plantel, a la moral de la carrera y a la confianza de la
+    /// dirigencia; el liderazgo del cuerpo técnico suma a la moral.
+    pub fn hold_talk(
+        &mut self,
+        world: &mut World,
+        tone: TeamTalkTone,
+        venue: TalkVenue,
+    ) -> Result<TalkOutcome, String> {
+        if self.last_talk_round == Some(self.round) {
+            return Err("ya diste la charla de esta jornada".into());
+        }
+        let mood = self.match_mood();
+        let mut effect = talk_effect(tone, mood, venue);
+        effect.morale =
+            (effect.morale as i16 + self.staff.talk_bonus() as i16).clamp(-10, 10) as i8;
+        self.morale = (self.morale + effect.morale as i16).clamp(-10, 10);
+        self.board_confidence = adjust_board_confidence(
+            self.board_confidence,
+            effect.board as i16 + (self.staff.board_bonus() / 2) as i16,
+        );
+        for player in self.squad_players(world) {
+            if let Some(footballer) = world.player_mut(player) {
+                footballer.form = (footballer.form as i16 + effect.form as i16).clamp(-5, 5) as i8;
+            }
+        }
+        let text = talk_text(tone, mood, venue, effect, self.morale);
+        let outcome = TalkOutcome {
+            tone,
+            venue,
+            mood,
+            effect,
+            text,
+        };
+        self.last_talk = Some(outcome.clone());
+        self.last_talk_round = Some(self.round);
+        Ok(outcome)
+    }
+
+    /// Etiqueta cualitativa de la confianza de la dirigencia.
+    pub fn board_confidence_label(&self) -> &'static str {
+        board_confidence_label(self.board_confidence)
+    }
+
+    /// Líneas del proyecto: confianza, moral, condición y contrato.
+    pub fn project_lines(&self, world: &World) -> Vec<String> {
+        let squad = self.squad_players(world);
+        let mut condition_total = 0u32;
+        let mut form_total = 0i32;
+        let mut count = 0u32;
+        for player in &squad {
+            if let Some(footballer) = world.player(*player) {
+                condition_total += footballer.condition as u32;
+                form_total += footballer.form as i32;
+                count += 1;
+            }
+        }
+        let (condition, form) = if count == 0 {
+            (0u8, 0i8)
+        } else {
+            (
+                (condition_total / count) as u8,
+                (form_total / count as i32) as i8,
+            )
+        };
+        let mut lines = vec![
+            format!(
+                "Dirigencia: confianza {} ({})",
+                self.board_confidence,
+                self.board_confidence_label()
+            ),
+            format!(
+                "Moral del plantel: {:+} · condición media {} · forma media {:+}",
+                self.morale, condition, form
+            ),
+            format!(
+                "Reputación {} · sueldo {} · contrato {} año(s)",
+                self.reputation, self.manager_wage, self.manager_years
+            ),
+        ];
+        if let Some(national) = self.national_team {
+            lines.push(format!(
+                "Selección: {}",
+                crate::text::team_name(world, national)
+            ));
+        }
+        lines
+    }
+
+    /// Líneas del cuerpo técnico y sus aportes.
+    pub fn staff_lines(&self) -> Vec<String> {
+        vec![
+            self.staff.summary(),
+            format!(
+                "Aportes: desarrollo +{} · charla {:+} · dirigencia {:+}",
+                self.staff.development_bonus(),
+                self.staff.talk_bonus(),
+                self.staff.board_bonus()
+            ),
+        ]
+    }
+
+    /// Líneas de selecciones: la que dirigís y las ofertas pendientes.
+    pub fn national_offer_lines(&self, world: &World) -> Vec<String> {
+        let mut lines = Vec::new();
+        if let Some(national) = self.national_team {
+            lines.push(format!(
+                "Dirigís la selección de {}",
+                crate::text::team_name(world, national)
+            ));
+        }
+        if self.national_offers.is_empty() {
+            lines.push("Selecciones: sin ofertas (hace falta reputación y logros).".into());
+        } else {
+            lines.push("Ofertas para dirigir selecciones:".into());
+            for offer in &self.national_offers {
+                lines.push(format!("· {}", offer.label()));
+            }
+        }
+        lines
+    }
+
+    /// Recalcula las ofertas de selección con el estado actual.
+    ///
+    /// Se llama en la pretemporada; si ya dirigís una selección no hay
+    /// ofertas nuevas. Devuelve cuántas quedaron.
+    pub fn refresh_national_offers(&mut self, world: &World) -> usize {
+        self.national_offers = if self.national_team.is_some() {
+            Vec::new()
+        } else {
+            generate_national_offers(
+                world,
+                self.reputation,
+                self.trophies.len(),
+                self.history.len(),
+                self.seed ^ 0x5E1E_C7E0,
+            )
+        };
+        self.national_offers.len()
+    }
+
+    /// Acepta una oferta de selección (solo en pretemporada).
+    ///
+    /// La carrera sigue en el club: la selección se dirige en paralelo, como
+    /// permiten los juegos de gestión. Suma la mitad del sueldo de la
+    /// selección al contrato del técnico, reputación y confianza.
+    pub fn accept_national_offer(&mut self, index: usize) -> Result<String, String> {
+        if self.round != 0 || !self.results.is_empty() {
+            return Err("solo se puede aceptar en la pretemporada".into());
+        }
+        if self.national_team.is_some() {
+            return Err("ya dirigís una selección".into());
+        }
+        let offer = self
+            .national_offers
+            .get(index)
+            .cloned()
+            .ok_or("oferta de selección inexistente")?;
+        self.national_team = Some(offer.team);
+        self.manager_wage = self.manager_wage.saturating_add(offer.wage / 2);
+        self.reputation = self.reputation.saturating_add(2).min(99);
+        self.board_confidence = adjust_board_confidence(self.board_confidence, 5);
+        self.national_offers.clear();
+        Ok(format!(
+            "dirigís la selección de {} · sueldo extra {}",
+            offer.country,
+            offer.wage / 2
+        ))
+    }
+
+    /// Descarta las ofertas de selección.
+    pub fn decline_national_offers(&mut self) {
+        self.national_offers.clear();
+    }
+
+    /// Texto de la pantalla de la semana de trabajo.
+    pub fn week_lines(&self, world: &World) -> Vec<String> {
+        let mut lines = vec!["Entrenamiento semanal".to_string()];
+        lines.extend(self.training_lines());
+        lines.push(String::new());
+        lines.push("Charla de la jornada".into());
+        match &self.last_talk {
+            Some(talk) => lines.push(talk.text.clone()),
+            None => lines.push("Todavía no hablaste con el plantel.".into()),
+        }
+        lines.push(format!(
+            "Opciones: {}",
+            crate::career_events::TEAM_TALK_TONES
+                .iter()
+                .map(|tone| tone.label())
+                .collect::<Vec<_>>()
+                .join(" · ")
+        ));
+        lines.push(String::new());
+        lines.push("Cuerpo técnico".into());
+        lines.extend(self.staff_lines());
+        lines.push(String::new());
+        lines.extend(self.project_lines(world));
+        lines.push(String::new());
+        lines.extend(self.national_offer_lines(world));
+        lines
+    }
+
+    /// Aplica una semana de entrenamiento al plantel (condición, forma y
+    /// desarrollo) según el enfoque elegido.
+    ///
+    /// Determinista: la misma carrera con el mismo enfoque produce
+    /// exactamente el mismo desarrollo. Los cupos de desarrollo salen del
+    /// enfoque, del cuerpo técnico y de la moral, y se reparten entre los
+    /// jugadores de hasta 25 años que no llegaron a su techo de potencial.
+    fn apply_weekly_training(&mut self, world: &mut World) {
+        let Some(focus) = self.training_focus else {
+            return;
+        };
+        let effect = focus.effect();
+        let squad = self.squad_players(world);
+        for player in &squad {
+            if let Some(footballer) = world.player_mut(*player) {
+                footballer.condition =
+                    (footballer.condition as i16 + effect.condition as i16).clamp(1, 100) as u8;
+                footballer.form =
+                    (footballer.form as i16 + (effect.morale / 2) as i16).clamp(-5, 5) as i8;
+            }
+        }
+        let slots = (effect.development
+            + effect.youth
+            + self.staff.development_bonus() as i8
+            + (self.morale / 4) as i8)
+            .max(0) as usize;
+        if slots == 0 {
+            return;
+        }
+        let mut rng = Rng::from_parts(
+            self.seed ^ 0x7A41_2017,
+            ((self.season as u64) << 32) ^ (self.round as u64),
+        );
+        let mut candidates = developable_players(world, &squad);
+        rng.shuffle(&mut candidates);
+        let attributes = focus.attributes();
+        for player in candidates.into_iter().take(slots) {
+            let potential = self.lifecycle.potential(player).unwrap_or(99);
+            let Some(footballer) = world.player_mut(player) else {
+                continue;
+            };
+            if footballer.overall() >= potential {
+                continue;
+            }
+            let attribute = attributes[rng.range_usize(0, attributes.len() - 1)];
+            let current = attribute.get(&footballer.attributes);
+            if current < 99 {
+                attribute.set(&mut footballer.attributes, current + 1);
+            }
+        }
+    }
+
+    /// Mueve la confianza de la dirigencia con el resultado del partido.
+    fn update_board_confidence(&mut self, own: CareerMatch) {
+        let (for_goals, against) = if own.home == self.team {
+            (own.home_goals, own.away_goals)
+        } else {
+            (own.away_goals, own.home_goals)
+        };
+        self.board_confidence = adjust_board_confidence(
+            self.board_confidence,
+            board_confidence_for_result(for_goals, against),
+        );
     }
 
     /// Cierra la temporada y arranca la siguiente.
@@ -956,6 +1332,18 @@ impl Career {
         }
         self.qualified_for_cup = cup_qualified;
         self.reviews.push(review);
+        // La confianza de la dirigencia acompaña la evaluación del proyecto:
+        // objetivos cumplidos, ascenso o copa la suben; descenso la hunde.
+        self.board_confidence = adjust_board_confidence(
+            self.board_confidence,
+            board_confidence_for_review(
+                met_count,
+                self.objectives.len(),
+                promoted,
+                relegated,
+                cup_won,
+            ) + self.staff.board_bonus() as i16,
+        );
 
         // Contabilidad de la temporada y movimientos del resto del mercado.
         self.market.ledger.wages = wage_bill;
@@ -1071,8 +1459,12 @@ impl Career {
             .map(|competition| competition.id);
 
         // Ofertas de trabajo para la pretemporada (se pueden aceptar antes de
-        // jugar la primera fecha).
+        // jugar la primera fecha) y ofertas de selecciones según reputación.
         self.job_offers = self.generate_job_offers(world, position, met_count);
+        self.refresh_national_offers(world);
+        self.last_talk_round = None;
+        // La moral se enfría entre temporadas.
+        self.morale /= 2;
 
         let config = SeasonConfig {
             start: GameDate::new(self.season, 7, 1),
@@ -1300,6 +1692,9 @@ impl Career {
         self.competition = offer.competition;
         self.manager_years = offer.years;
         self.manager_wage = offer.wage;
+        // El cuerpo técnico cambia de club: cae su familiaridad.
+        let lost_familiarity = self.staff.change_club(offer.club);
+        self.last_talk_round = None;
         self.contracts = initial_contracts(world, self.team, self.seed ^ offer.club.0 as u64);
         self.appearances.clear();
         self.market.pending_transfers.clear();
@@ -1320,9 +1715,10 @@ impl Career {
         let config = self.season_state.config.clone();
         self.season_state = Season::from_world(world, self.season, config)?;
         Ok(format!(
-            "fichado como técnico de {} · sueldo {}",
+            "fichado como técnico de {} · sueldo {} · familiaridad del cuerpo técnico -{}",
             crate::text::team_name(world, self.team),
-            self.manager_wage
+            self.manager_wage,
+            lost_familiarity
         ))
     }
 
@@ -2338,6 +2734,43 @@ impl Career {
                         .collect(),
                 ),
             ),
+            (
+                "training_focus",
+                self.training_focus
+                    .map(|focus| jstr(focus.key()))
+                    .unwrap_or(Json::Null),
+            ),
+            ("morale", jnum(self.morale as f64)),
+            ("board_confidence", jnum(self.board_confidence as f64)),
+            ("staff", self.staff.to_json()),
+            (
+                "national_offers",
+                jarr(
+                    self.national_offers
+                        .iter()
+                        .map(NationalOffer::to_json)
+                        .collect(),
+                ),
+            ),
+            (
+                "national_team",
+                self.national_team
+                    .map(|team| jnum(team.0 as f64))
+                    .unwrap_or(Json::Null),
+            ),
+            (
+                "last_talk",
+                self.last_talk
+                    .as_ref()
+                    .map(TalkOutcome::to_json)
+                    .unwrap_or(Json::Null),
+            ),
+            (
+                "last_talk_round",
+                self.last_talk_round
+                    .map(|round| jnum(round as f64))
+                    .unwrap_or(Json::Null),
+            ),
             ("seed", jstr(self.seed.to_string())),
             ("season_state", self.season_state.to_json()),
         ])
@@ -2441,6 +2874,44 @@ impl Career {
                 None | Some(Json::Null) => Vec::new(),
                 Some(value) => Vec::<RetirementRecord>::from_json(value)?,
             },
+            // Campos nuevos de la profundidad de carrera: los guardados viejos
+            // no los tienen y vuelven a sus valores por defecto.
+            training_focus: j
+                .get("training_focus")
+                .and_then(|value| value.as_str())
+                .and_then(TrainingFocus::from_key),
+            morale: j
+                .get("morale")
+                .and_then(|value| value.as_f64())
+                .map(|value| (value as i16).clamp(-10, 10))
+                .unwrap_or(0),
+            board_confidence: j
+                .get("board_confidence")
+                .and_then(|value| value.as_f64())
+                .map(|value| (value as i16).clamp(BOARD_CONFIDENCE_MIN, BOARD_CONFIDENCE_MAX))
+                .unwrap_or(BOARD_CONFIDENCE_START),
+            staff: match j.get("staff") {
+                None | Some(Json::Null) => CoachingStaff::default(),
+                Some(value) => CoachingStaff::from_json(value)?,
+            },
+            national_offers: match j.get("national_offers") {
+                None | Some(Json::Null) => Vec::new(),
+                Some(value) => value
+                    .as_arr()
+                    .ok_or("'national_offers' no es una lista")?
+                    .iter()
+                    .map(NationalOffer::from_json)
+                    .collect::<Result<_, _>>()?,
+            },
+            national_team: opt_u32(j, "national_team")?.map(TeamId),
+            last_talk: match j.get("last_talk") {
+                None | Some(Json::Null) => None,
+                Some(value) => Some(TalkOutcome::from_json(value)?),
+            },
+            last_talk_round: j
+                .get("last_talk_round")
+                .and_then(|value| value.as_f64())
+                .map(|value| value as usize),
             seed: u64_text(j, "seed")?,
             season_state: Season::from_json(jfield(j, "season_state")?)?,
         })
@@ -4046,5 +4517,290 @@ mod tests {
         let old = Career::from_json(&Json::Obj(career_fields)).unwrap();
         assert!(old.market.incoming.is_empty());
         assert!(old.appearances.is_empty());
+    }
+
+    // -- profundidad de carrera ------------------------------------------
+
+    /// Guardado anterior a la profundidad de carrera: sin los campos nuevos.
+    fn career_without_depth_fields(career: &Career) -> Json {
+        const NEW_KEYS: [&str; 8] = [
+            "training_focus",
+            "morale",
+            "board_confidence",
+            "staff",
+            "national_offers",
+            "national_team",
+            "last_talk",
+            "last_talk_round",
+        ];
+        let Json::Obj(mut fields) = career.to_json() else {
+            panic!("la carrera no es un objeto");
+        };
+        fields.retain(|(key, _)| !NEW_KEYS.contains(&key.as_str()));
+        Json::Obj(fields)
+    }
+
+    #[test]
+    fn old_saves_without_career_depth_fields_use_defaults() {
+        let (mut world, career) = career_for_sample();
+        let json = career_without_depth_fields(&career);
+        let mut old = Career::from_json(&json).unwrap();
+        assert_eq!(old.team, career.team);
+        assert_eq!(old.training_focus, None);
+        assert_eq!(old.morale, 0);
+        assert_eq!(old.board_confidence, BOARD_CONFIDENCE_START);
+        assert_eq!(old.staff, CoachingStaff::default());
+        assert!(old.national_offers.is_empty());
+        assert_eq!(old.national_team, None);
+        assert_eq!(old.last_talk, None);
+        assert_eq!(old.last_talk_round, None);
+        // El guardado viejo se puede seguir jugando.
+        old.play_next_round(&mut world, 5).unwrap();
+        assert_eq!(old.round, 1);
+    }
+
+    #[test]
+    fn depth_fields_persist_in_the_save() {
+        let (mut world, mut career) = career_for_sample();
+        career.set_training_focus(Some(TrainingFocus::Youth));
+        career.morale = 3;
+        career.board_confidence = 67;
+        career.staff = CoachingStaff::sample(11, career.team);
+        career.staff.matches = 12;
+        career.hold_talk(&mut world, TeamTalkTone::Calm, TalkVenue::LockerRoom).unwrap();
+        career.reputation = 90;
+        career.trophies.push(CareerTrophy {
+            season: career.season,
+            competition: career.competition,
+            name: "Liga".into(),
+        });
+        career.refresh_national_offers(&world);
+        assert!(!career.national_offers.is_empty());
+
+        let loaded = Career::from_json(&career.to_json()).unwrap();
+        assert_eq!(loaded.training_focus, career.training_focus);
+        assert_eq!(loaded.morale, career.morale);
+        assert_eq!(loaded.board_confidence, career.board_confidence);
+        assert_eq!(loaded.staff, career.staff);
+        assert_eq!(loaded.national_offers, career.national_offers);
+        assert_eq!(loaded.last_talk, career.last_talk);
+        assert_eq!(loaded.last_talk_round, career.last_talk_round);
+    }
+
+    fn attribute_total(
+        world: &World,
+        squad: &[PlayerId],
+        attributes: &[crate::editor::AttributeKind],
+    ) -> u32 {
+        squad
+            .iter()
+            .filter_map(|player| world.player(*player))
+            .flat_map(|player| {
+                attributes
+                    .iter()
+                    .map(move |attribute| attribute.get(&player.attributes) as u32)
+            })
+            .sum()
+    }
+
+    fn average_condition(world: &World, squad: &[PlayerId]) -> u32 {
+        let total: u32 = squad
+            .iter()
+            .filter_map(|player| world.player(*player))
+            .map(|player| player.condition as u32)
+            .sum();
+        total / squad.len().max(1) as u32
+    }
+
+    #[test]
+    fn weekly_training_is_deterministic_and_focus_changes_development() {
+        let mut world_a = World::sample();
+        let mut world_b = world_a.clone();
+        let mut world_twin = world_a.clone();
+        let team = *world_a.teams.keys().next().unwrap();
+        let mut attack = Career::new(&world_a, team, 2017).unwrap();
+        let mut defense = Career::new(&world_b, team, 2017).unwrap();
+        let mut twin = Career::new(&world_twin, team, 2017).unwrap();
+        attack.set_training_focus(Some(TrainingFocus::Attack));
+        defense.set_training_focus(Some(TrainingFocus::Defense));
+        twin.set_training_focus(Some(TrainingFocus::Attack));
+
+        for round in 0..8u64 {
+            attack.play_next_round(&mut world_a, 100 + round).unwrap();
+            defense.play_next_round(&mut world_b, 100 + round).unwrap();
+            twin.play_next_round(&mut world_twin, 100 + round).unwrap();
+        }
+
+        // Misma semilla y mismo enfoque => mismo desarrollo, exactamente.
+        assert_eq!(
+            attack.to_json().to_string_pretty(),
+            twin.to_json().to_string_pretty(),
+            "el entrenamiento tiene que ser determinista"
+        );
+
+        let squad = attack.squad_players(&world_a);
+        let attack_attributes = TrainingFocus::Attack.attributes();
+        let defense_attributes = TrainingFocus::Defense.attributes();
+        let attack_sum_a = attribute_total(&world_a, &squad, attack_attributes);
+        let attack_sum_b = attribute_total(&world_b, &squad, attack_attributes);
+        let defense_sum_a = attribute_total(&world_a, &squad, defense_attributes);
+        let defense_sum_b = attribute_total(&world_b, &squad, defense_attributes);
+        assert!(
+            attack_sum_a > attack_sum_b,
+            "el enfoque de ataque desarrolla más el ataque: {attack_sum_a} vs {attack_sum_b}"
+        );
+        assert!(
+            defense_sum_b > defense_sum_a,
+            "el enfoque de defensa desarrolla más la defensa: {defense_sum_b} vs {defense_sum_a}"
+        );
+        // Atacar cansa; defender mantiene la condición.
+        assert!(
+            average_condition(&world_a, &squad) < average_condition(&world_b, &squad),
+            "el enfoque de ataque baja la condición"
+        );
+    }
+
+    #[test]
+    fn board_confidence_reacts_to_results() {
+        let (mut world, mut career) = career_for_sample();
+        let start = career.board_confidence;
+        let (competition, index, scheduled) = career.next_match_fixture().unwrap();
+        let team_home = scheduled.home == career.team;
+        let win = MatchResult::new(if team_home { 4 } else { 0 }, if team_home { 0 } else { 4 });
+        career
+            .play_next_round_with_plans_and_result(
+                &mut world,
+                31,
+                &GamePlanBook::new(),
+                CoachSettings::default(),
+                Some((competition, index, win)),
+            )
+            .unwrap();
+        assert!(
+            career.board_confidence > start,
+            "una goleada tiene que subir la confianza: {start} -> {}",
+            career.board_confidence
+        );
+        assert_ne!(career.board_confidence_label(), "crítica");
+
+        let (mut world, mut career) = career_for_sample();
+        let start = career.board_confidence;
+        let (competition, index, scheduled) = career.next_match_fixture().unwrap();
+        let team_home = scheduled.home == career.team;
+        let loss = MatchResult::new(if team_home { 0 } else { 4 }, if team_home { 4 } else { 0 });
+        career
+            .play_next_round_with_plans_and_result(
+                &mut world,
+                31,
+                &GamePlanBook::new(),
+                CoachSettings::default(),
+                Some((competition, index, loss)),
+            )
+            .unwrap();
+        assert!(
+            career.board_confidence < start,
+            "una derrota tiene que bajar la confianza: {start} -> {}",
+            career.board_confidence
+        );
+    }
+
+    #[test]
+    fn team_talk_is_once_per_round_and_moves_form_morale_and_board() {
+        let (mut world, mut career) = career_for_sample();
+        let form_before: i32 = career
+            .squad_players(&world)
+            .iter()
+            .filter_map(|player| world.player(*player))
+            .map(|player| player.form as i32)
+            .sum();
+        let morale_before = career.morale;
+        let outcome = career
+            .hold_talk(&mut world, TeamTalkTone::Motivate, TalkVenue::LockerRoom)
+            .unwrap();
+        assert_eq!(outcome.mood, MatchMood::Draw);
+        assert!(career.morale > morale_before);
+        let form_after: i32 = career
+            .squad_players(&world)
+            .iter()
+            .filter_map(|player| world.player(*player))
+            .map(|player| player.form as i32)
+            .sum();
+        assert!(form_after > form_before, "la charla mueve la forma");
+        // Una por jornada.
+        assert!(career
+            .hold_talk(&mut world, TeamTalkTone::Praise, TalkVenue::LockerRoom)
+            .is_err());
+
+        // Nueva jornada: exigir en la prensa suma a la dirigencia.
+        career.play_next_round(&mut world, 3).unwrap();
+        let board_before = career.board_confidence;
+        career
+            .hold_talk(&mut world, TeamTalkTone::Demand, TalkVenue::PressRoom)
+            .unwrap();
+        assert!(career.board_confidence > board_before);
+        assert!(career.week_lines(&world).iter().any(|line| line.contains("Charla")));
+    }
+
+    #[test]
+    fn staff_familiarity_grows_and_drops_when_changing_club() {
+        let (mut world, mut career) = career_for_sample();
+        let start = career.staff.familiarity();
+        career.play_next_round(&mut world, 5).unwrap();
+        assert_eq!(career.staff.matches, 1);
+        for round in 0..4u64 {
+            career.play_next_round(&mut world, 6 + round).unwrap();
+        }
+        let grown = career.staff.familiarity();
+        assert!(grown > start, "{start} -> {grown}");
+        assert_eq!(career.staff.club, Some(career.team));
+
+        // Cambio de club: la familiaridad cae.
+        let rival = world
+            .teams
+            .values()
+            .find(|club| club.id != career.team)
+            .unwrap()
+            .id;
+        let competition = career.competition;
+        career.round = 0;
+        career.results.clear();
+        career.job_offers.push(JobOffer {
+            club: rival,
+            competition,
+            wage: 600,
+            years: 2,
+            prestige: 75,
+        });
+        let message = career.accept_job_offer(&mut world, 0).unwrap();
+        assert!(career.staff.familiarity() < grown);
+        assert_eq!(career.staff.club, Some(rival));
+        assert!(message.contains("familiaridad"));
+        assert!(!career.staff_lines().is_empty());
+    }
+
+    #[test]
+    fn national_offers_need_reputation_and_achievements() {
+        let (world, mut career) = career_for_sample();
+        career.reputation = 20;
+        career.trophies.clear();
+        career.history.clear();
+        assert_eq!(career.refresh_national_offers(&world), 0);
+        assert!(career.national_offers.is_empty());
+
+        career.reputation = 90;
+        career.trophies.push(CareerTrophy {
+            season: career.season,
+            competition: career.competition,
+            name: "Liga".into(),
+        });
+        assert!(career.refresh_national_offers(&world) > 0);
+        let offer = career.national_offers[0].clone();
+        let message = career.accept_national_offer(0).unwrap();
+        assert!(message.contains(&offer.country));
+        assert_eq!(career.national_team, Some(offer.team));
+        assert!(career.national_offers.is_empty());
+        // Con una selección ya dirigida no hay ofertas nuevas.
+        assert_eq!(career.refresh_national_offers(&world), 0);
+        assert!(!career.national_offer_lines(&world).is_empty());
     }
 }

@@ -6,6 +6,7 @@
 
 pub mod awards;
 pub mod career;
+pub mod career_events;
 pub mod coach;
 pub mod competition_editor;
 pub mod competition_mode;
@@ -25,6 +26,7 @@ pub mod multiplayer;
 pub mod picker;
 pub mod playbook;
 pub mod prematch;
+pub mod profile;
 pub mod save;
 pub mod screen;
 pub mod setpiece;
@@ -43,6 +45,14 @@ pub use career::{
     initial_contracts, player_value, signing_cost, BoardAward, BoardObjective, BoardReview, Career,
     CareerMatch, CareerRecords, CareerSave, CareerSeasonSummary, CareerTrophy, JobOffer,
     MarketEntry, CAREER_MARKET_LIMIT, CAREER_MIN_SQUAD, CAREER_SAVE_SUBDIR,
+};
+pub use career_events::{
+    adjust_board_confidence, board_confidence_for_result, board_confidence_for_review,
+    board_confidence_label, developable, developable_players, generate_national_offers,
+    talk_effect, talk_text, CoachingStaff, MatchMood, NationalOffer, StaffAttributes, TalkEffect,
+    TalkOutcome, TalkVenue, TeamTalkTone, TrainingEffect, TrainingFocus, BOARD_CONFIDENCE_MAX,
+    BOARD_CONFIDENCE_MIN, BOARD_CONFIDENCE_START, NATIONAL_OFFER_LIMIT,
+    NATIONAL_OFFER_MIN_REPUTATION, TEAM_TALK_TONES, TRAINING_FOCUSES,
 };
 pub use coach::{
     attach_coach, attach_coach_to_opponents, closest_preset, coach_change_text,
@@ -117,6 +127,12 @@ pub use save::{
 pub use prematch::{
     apply_match_plans, apply_plan, assign_rival_plan, estimate_pressure, plan_for,
     pressure_label, preview_lines, rival_plan, PlanSource, TacticalBrief,
+};
+pub use profile::{
+    activity_label, activity_thresholds, ActivityProgress, DrillRecord, LadderRecord,
+    LocalProfile, Medal, ProfileStats, ScenarioRecord, SeriesRecord, ACTIVITIES,
+    ACTIVITY_CAREER, ACTIVITY_CHALLENGES, ACTIVITY_COMPETITION, ACTIVITY_FRIENDLY,
+    ACTIVITY_LEGEND, ACTIVITY_TRAINING, PROFILE_FILE,
 };
 pub use screen::{
     Action, AppState, Command, MenuItem, Message, Mode, Outcome, PickTarget, Prompt, PromptTarget,

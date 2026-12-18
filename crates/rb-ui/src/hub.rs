@@ -157,12 +157,14 @@ pub fn kind_for_screen(screen: Screen) -> CardKind {
         | Screen::CareerContracts
         | Screen::CareerHistory
         | Screen::CareerJobs
-        | Screen::CareerAcademy => CardKind::Career,
+        | Screen::CareerAcademy
+        | Screen::CareerWeek => CardKind::Career,
         Screen::LegendSetup
         | Screen::LegendHub
         | Screen::LegendStats
         | Screen::LegendMarket => CardKind::Legend,
         Screen::TrainingMenu | Screen::TrainingSession => CardKind::Training,
+        Screen::Profile => CardKind::Stats,
         Screen::EditorMenu
         | Screen::TeamList
         | Screen::TeamEditor
@@ -211,6 +213,10 @@ pub fn kind_for_command(command: &Command) -> CardKind {
         | Command::RenewManagerContract
         | Command::AcceptCareerJob(_)
         | Command::DeclineCareerJobs
+        | Command::CycleCareerTraining
+        | Command::CareerTalk(_, _)
+        | Command::AcceptNationalOffer(_)
+        | Command::DeclineNationalOffers
         | Command::EndCareer
         | Command::LoadCareer(_) => CardKind::Career,
         Command::StartLegend
@@ -281,12 +287,14 @@ pub fn hint_for_screen(screen: Screen) -> &'static str {
         Screen::CareerHistory => "Palmarés e historial",
         Screen::CareerJobs => "Ofertas de trabajo",
         Screen::CareerAcademy => "Cantera y desarrollo",
+        Screen::CareerWeek => "Semana de trabajo",
         Screen::LegendSetup => "Creá tu jugador",
         Screen::LegendHub => "Tu carrera como jugador",
         Screen::LegendStats => "Estadísticas de la leyenda",
         Screen::LegendMarket => "Mercado de pases",
         Screen::TrainingMenu => "Elegí un ejercicio",
         Screen::TrainingSession => "Sesión de entrenamiento",
+        Screen::Profile => "Medallas, récords y estadísticas",
         Screen::EditorMenu => "Editá equipos, jugadores y torneos",
         Screen::TeamList => "Todos los clubes",
         Screen::TeamEditor => "Datos del club",
@@ -339,6 +347,10 @@ pub fn hint_for_command(command: &Command) -> &'static str {
         Command::RenewManagerContract => "Renová tu contrato",
         Command::AcceptCareerJob(_) => "Aceptá la oferta",
         Command::DeclineCareerJobs => "Rechazá las ofertas",
+        Command::CycleCareerTraining => "Cambiá el enfoque semanal",
+        Command::CareerTalk(_, _) => "Hablá con el plantel",
+        Command::AcceptNationalOffer(_) => "Aceptá la selección",
+        Command::DeclineNationalOffers => "Rechazá las selecciones",
         Command::EndCareer => "Terminá la carrera",
         Command::StartLegend => "Arrancá la leyenda",
         Command::AdvanceLegendRound => "Jugá la fecha",
@@ -671,16 +683,17 @@ mod tests {
     #[test]
     fn main_menu_cards_are_visual_and_indexed() {
         let cards = main_cards();
-        assert!(cards.len() >= 9);
+        assert!(cards.len() >= 10);
         let kinds: Vec<CardKind> = cards.iter().map(|card| card.kind).collect();
         assert_eq!(
-            &kinds[..9],
+            &kinds[..10],
             &[
                 CardKind::Play,
                 CardKind::Competition,
                 CardKind::Career,
                 CardKind::Legend,
                 CardKind::Training,
+                CardKind::Stats,
                 CardKind::Editor,
                 CardKind::Settings,
                 CardKind::Save,

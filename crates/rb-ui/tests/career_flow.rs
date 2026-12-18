@@ -180,3 +180,50 @@ fn career_consecutive_seasons_run_the_lifecycle_without_panics() {
         assert!(state.world.validate().is_empty(), "{:?}", state.world.validate());
     }
 }
+
+#[test]
+fn career_week_trains_talks_and_accepts_a_national_offer() {
+    let mut state = AppState::sample();
+    state.navigate(Screen::CareerSetup);
+    activate_label(&mut state, "Iniciar carrera");
+    state.navigate(Screen::CareerWeek);
+
+    // Enfoque semanal: el ítem rota el plan.
+    let focus = state.career.as_ref().unwrap().training_focus;
+    activate_label(&mut state, "Enfoque semanal");
+    assert_ne!(state.career.as_ref().unwrap().training_focus, focus);
+
+    // Charla de vestuario: queda registrada y no se puede repetir en la jornada.
+    activate_label(&mut state, "Vestuario · Motivar");
+    assert!(state.career.as_ref().unwrap().last_talk.is_some());
+    assert!(state.message.as_ref().map(|m| !m.error).unwrap_or(false));
+
+    // Oferta de selección: con reputación y un título, se acepta.
+    {
+        let career = state.career.as_mut().unwrap();
+        career.reputation = 90;
+        career.trophies.push(rb_ui::CareerTrophy {
+            season: career.season,
+            competition: career.competition,
+            name: "Liga".into(),
+        });
+        assert!(career.refresh_national_offers(&state.world) > 0);
+    }
+    activate_label(&mut state, "Aceptar Selección");
+    assert!(state.career.as_ref().unwrap().national_team.is_some());
+
+    // Se juega la fecha y vuelve la semana: la charla se habilita de nuevo.
+    state.navigate(Screen::CareerHub);
+    activate_label(&mut state, "Jugar siguiente jornada");
+    state.navigate(Screen::CareerWeek);
+    activate_label(&mut state, "Prensa · Exigir");
+    assert_eq!(
+        state.career.as_ref().unwrap().last_talk_round,
+        Some(1),
+        "la charla de la jornada 1 quedó registrada"
+    );
+    let text = state.view().to_text();
+    assert!(text.contains("Cuerpo técnico"), "{text}");
+    assert!(text.contains("Dirigencia"), "{text}");
+    assert!(text.contains("Selección"), "{text}");
+}

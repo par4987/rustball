@@ -10,6 +10,7 @@ use std::path::PathBuf;
 use rb_data::{CompetitionId, CompetitionKind, CompetitionRules, PlayerId, TeamId, World};
 
 use crate::career::{Career, CareerSave};
+use crate::career_events::{TalkVenue, TeamTalkTone, TEAM_TALK_TONES};
 use crate::coach::{CoachMode, CoachSettings};
 use crate::competition_editor::{CustomCompetitionDraft, CustomField, CUSTOM_FIELDS};
 use crate::competition_mode::{play_competition, CompetitionOutcome};
@@ -25,6 +26,7 @@ use crate::lineup::{player_by_number, Lineup, LineupBook};
 use crate::match_mode::{simulate_match, MatchReport};
 use crate::multiplayer::MultiplayerSetup;
 use crate::picker::{self, PickerFilter, PickerScope, PickerSort, PickerStage, TeamPickerPath};
+use crate::profile::LocalProfile;
 use crate::save::{self, SaveSlot};
 use crate::settings::{SettingsField, SETTINGS_FIELDS};
 use crate::training::{TrainingDrill, TrainingSession, TRAINING_DRILLS};
@@ -38,6 +40,7 @@ use crate::view::{self, ScreenView};
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Mode {
     Menu,
+    Profile,
     Friendly,
     Competition,
     Career,
@@ -52,6 +55,7 @@ impl Mode {
     pub fn label(self) -> &'static str {
         match self {
             Mode::Menu => "Menú",
+            Mode::Profile => "Progreso",
             Mode::Friendly => "Amistoso",
             Mode::Competition => "Competición",
             Mode::Career => "Carrera",
@@ -69,6 +73,8 @@ impl Mode {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Screen {
     MainMenu,
+    /// Perfil local único de progreso: medallas, récords y estadísticas.
+    Profile,
     FriendlySetup,
     /// Asignación de controles por ranura del partido multijugador.
     ControlsSetup,
@@ -88,6 +94,8 @@ pub enum Screen {
     CareerHistory,
     CareerJobs,
     CareerAcademy,
+    /// Semana de trabajo: entrenamiento, charla, cuerpo técnico y selecciones.
+    CareerWeek,
     LegendSetup,
     LegendHub,
     LegendStats,
@@ -112,6 +120,7 @@ impl Screen {
     pub fn title(self) -> &'static str {
         match self {
             Screen::MainMenu => "Rustball · Menú principal",
+            Screen::Profile => "Progreso · Perfil local",
             Screen::FriendlySetup => "Amistoso",
             Screen::ControlsSetup => "Amistoso · Controles",
             Screen::MatchResult => "Resultado del partido",
@@ -130,6 +139,7 @@ impl Screen {
             Screen::CareerHistory => "Carrera · Historial y palmarés",
             Screen::CareerJobs => "Carrera · Ofertas de trabajo",
             Screen::CareerAcademy => "Carrera · Cantera y desarrollo",
+            Screen::CareerWeek => "Carrera · Semana de trabajo",
             Screen::LegendSetup => "Ser leyenda · Crear jugador",
             Screen::LegendHub => "Ser leyenda",
             Screen::LegendStats => "Ser leyenda · Estadísticas",
@@ -154,6 +164,7 @@ impl Screen {
     pub fn mode(self) -> Mode {
         match self {
             Screen::MainMenu => Mode::Menu,
+            Screen::Profile => Mode::Profile,
             Screen::FriendlySetup | Screen::ControlsSetup | Screen::MatchResult => Mode::Friendly,
             Screen::CompetitionMenu
             | Screen::CompetitionDetail
@@ -169,7 +180,8 @@ impl Screen {
             | Screen::CareerContracts
             | Screen::CareerHistory
             | Screen::CareerJobs
-            | Screen::CareerAcademy => Mode::Career,
+            | Screen::CareerAcademy
+            | Screen::CareerWeek => Mode::Career,
             Screen::LegendSetup
             | Screen::LegendHub
             | Screen::LegendStats
@@ -193,6 +205,9 @@ impl Screen {
     pub fn help(self) -> &'static str {
         match self {
             Screen::MainMenu => "Elegí un modo offline para empezar.",
+            Screen::Profile => {
+                "Medallas por actividad, récords y estadísticas acumuladas de este perfil."
+            }
             Screen::FriendlySetup => "Elegí dos equipos, ajustá la formación y jugá un amistoso.",
             Screen::ControlsSetup => {
                 "Elegí el modo y qué dispositivo controla cada ranura humana (hasta 4)."
@@ -213,6 +228,9 @@ impl Screen {
             Screen::CareerHistory => "Títulos, campeones por temporada y récords.",
             Screen::CareerJobs => "Ofertas para cambiar de club en la pretemporada.",
             Screen::CareerAcademy => "Juveniles de la última camada, promociones y retiros.",
+            Screen::CareerWeek => {
+                "Entrenamiento semanal, charla de equipo, cuerpo técnico y selecciones."
+            }
             Screen::LegendSetup => "Creá tu jugador, elegí posición, edad y club inicial.",
             Screen::LegendHub => "Jugá temporadas, mirá estadísticas, mercado y retirate.",
             Screen::LegendStats => "Atributos, historial, selección y resumen de carrera.",
@@ -236,8 +254,9 @@ impl Screen {
 }
 
 /// Todas las pantallas (para tests y para el mapa de navegación de la ventana).
-pub const ALL_SCREENS: [Screen; 37] = [
+pub const ALL_SCREENS: [Screen; 39] = [
     Screen::MainMenu,
+    Screen::Profile,
     Screen::FriendlySetup,
     Screen::ControlsSetup,
     Screen::MatchResult,
@@ -256,6 +275,7 @@ pub const ALL_SCREENS: [Screen; 37] = [
     Screen::CareerHistory,
     Screen::CareerJobs,
     Screen::CareerAcademy,
+    Screen::CareerWeek,
     Screen::LegendSetup,
     Screen::LegendHub,
     Screen::LegendStats,
@@ -334,6 +354,8 @@ pub enum PromptTarget {
     /// Alineación de un equipo: la ventana abre el editor visual y la consola
     /// acepta `auto`, `cap <dorsal>` o una lista de dorsales.
     Lineup(TeamId),
+    /// Confirmación del borrado del perfil local (texto «borrar»).
+    ProfileReset,
 }
 
 impl PromptTarget {
@@ -354,6 +376,7 @@ impl PromptTarget {
             PromptTarget::PickerSearch => "Buscar en la lista".into(),
             PromptTarget::Save => "Nombre del guardado".into(),
             PromptTarget::Lineup(_) => "Alineación".into(),
+            PromptTarget::ProfileReset => "Borrar el progreso local (escribí «borrar»)".into(),
         }
     }
 
@@ -373,6 +396,7 @@ impl PromptTarget {
             | PromptTarget::CareerSave
             | PromptTarget::PickerSearch
             | PromptTarget::Lineup(_)
+            | PromptTarget::ProfileReset
             | PromptTarget::Save => ValueKind::Text,
         }
     }
@@ -395,6 +419,7 @@ impl PromptTarget {
             | PromptTarget::CareerSave
             | PromptTarget::PickerSearch
             | PromptTarget::Lineup(_)
+            | PromptTarget::ProfileReset
             | PromptTarget::Save => String::new(),
         }
     }
@@ -481,6 +506,14 @@ pub enum Command {
     RenewManagerContract,
     AcceptCareerJob(usize),
     DeclineCareerJobs,
+    /// Rota el enfoque de entrenamiento semanal.
+    CycleCareerTraining,
+    /// Da la charla de la jornada (tono y lugar).
+    CareerTalk(TeamTalkTone, TalkVenue),
+    /// Acepta una oferta para dirigir una selección.
+    AcceptNationalOffer(usize),
+    /// Descarta las ofertas de selección.
+    DeclineNationalOffers,
     EndCareer,
     StartLegend,
     AdvanceLegendRound,
@@ -604,6 +637,10 @@ pub struct AppState {
     pub training: TrainingSession,
     pub saves: Vec<SaveSlot>,
     pub save_dir: PathBuf,
+    /// Perfil local de progreso (medallas, récords y estadísticas).
+    pub profile: LocalProfile,
+    /// Hay cambios del perfil sin guardar en disco.
+    pub profile_dirty: bool,
     pub quit_requested: bool,
     seed: u64,
 }
@@ -641,6 +678,8 @@ impl AppState {
             training: TrainingSession::default(),
             saves: Vec::new(),
             save_dir: save::saves_dir(),
+            profile: LocalProfile::new(),
+            profile_dirty: false,
             quit_requested: false,
             seed: 0x2017_0001,
         };
@@ -674,6 +713,82 @@ impl AppState {
 
     pub fn refresh_career_saves(&mut self) {
         self.career_saves = save::list_saves(&crate::career::careers_dir(&self.save_dir));
+    }
+
+    // -- perfil local ------------------------------------------------------
+
+    /// Carga `saves/profile.json` (tolerante: ausente o corrupto = perfil vacío).
+    pub fn load_profile(&mut self) {
+        self.profile = LocalProfile::load(&self.save_dir);
+        self.profile_dirty = false;
+    }
+
+    /// Guarda el perfil en disco y limpia la marca de cambios.
+    pub fn save_profile(&mut self) -> Result<PathBuf, String> {
+        let result = self.profile.save(&self.save_dir);
+        if result.is_ok() {
+            self.profile_dirty = false;
+        }
+        result
+    }
+
+    /// Guarda el perfil solo si hubo cambios (los frontends lo llaman al cerrar
+    /// y después de cada actividad).
+    pub fn flush_profile(&mut self) {
+        if self.profile_dirty {
+            let _ = self.save_profile();
+        }
+    }
+
+    /// Marca el perfil como modificado para que el frontend lo persista.
+    pub fn mark_profile_dirty(&mut self) {
+        self.profile_dirty = true;
+    }
+
+    /// Borra el progreso local (la pantalla lo confirma antes con un prompt).
+    pub fn reset_profile(&mut self) {
+        self.profile = LocalProfile::new();
+        self.profile_dirty = true;
+    }
+
+    /// Registra un partido del equipo propio (el local del amistoso).
+    pub fn record_friendly_result(&mut self, goals_for: u8, goals_against: u8) {
+        self.profile.record_match(goals_for, goals_against);
+        self.profile_dirty = true;
+    }
+
+    /// Registra un intento de entrenamiento en el perfil.
+    pub fn record_training_result(&mut self, drill: &str, points: u32, success: bool) {
+        self.profile.record_training_result(drill, points, success);
+        self.profile_dirty = true;
+    }
+
+    /// Registra una competición o escenario jugado.
+    pub fn record_scenario_result(&mut self, scenario: &str, score: u32, completed: bool) {
+        self.profile
+            .record_scenario_result(scenario, score, completed);
+        self.profile_dirty = true;
+    }
+
+    /// Registra una fecha de carrera en la escalera. `title` premia el título
+    /// de liga (solo al cerrar la temporada en el primer puesto).
+    pub fn record_ladder_result(
+        &mut self,
+        position: u32,
+        goals_for: u8,
+        goals_against: u8,
+        title: bool,
+    ) {
+        self.profile.stats.record_match(goals_for, goals_against);
+        self.profile
+            .update_ladder(position, goals_for > goals_against, title);
+        self.profile_dirty = true;
+    }
+
+    /// Registra el avance de la leyenda en su serie de temporadas.
+    pub fn record_series_result(&mut self, season: u32, matches: u32, goals: u32, titles: u32) {
+        self.profile.update_series(season, matches, goals, titles);
+        self.profile_dirty = true;
     }
 
     // -- navegación --------------------------------------------------------
@@ -801,10 +916,18 @@ impl AppState {
                 item("Carrera offline", Action::Navigate(Screen::CareerSetup)),
                 item("Ser leyenda", Action::Navigate(Screen::LegendSetup)),
                 item("Entrenamiento", Action::Navigate(Screen::TrainingMenu)),
+                item("Progreso", Action::Navigate(Screen::Profile)),
                 item("Editor", Action::Navigate(Screen::EditorMenu)),
                 item("Ajustes", Action::Navigate(Screen::Settings)),
                 item("Guardar / Cargar", Action::Navigate(Screen::SaveLoad)),
                 item("Salir", Action::Quit),
+            ],
+            Screen::Profile => vec![
+                item(
+                    "Borrar progreso local...",
+                    Action::Prompt(PromptTarget::ProfileReset),
+                ),
+                item("Volver", Action::Back),
             ],
             Screen::FriendlySetup => {
                 let home = self.friendly_home.map(|t| text_name(&self.world, t));
@@ -1081,6 +1204,10 @@ impl AppState {
                         "Cantera y desarrollo",
                         Action::Navigate(Screen::CareerAcademy),
                     ));
+                    items.push(item(
+                        "Semana de trabajo",
+                        Action::Navigate(Screen::CareerWeek),
+                    ));
                     if !career.job_offers.is_empty() {
                         items.push(item(
                             format!("Ofertas de trabajo ({})", career.job_offers.len()),
@@ -1099,6 +1226,48 @@ impl AppState {
             }
             Screen::CareerTable => vec![item("Volver", Action::Back)],
             Screen::CareerAcademy => vec![item("Volver", Action::Back)],
+            Screen::CareerWeek => {
+                let mut items = Vec::new();
+                if let Some(career) = &self.career {
+                    let focus = career
+                        .training_focus
+                        .map(|focus| focus.label().to_string())
+                        .unwrap_or_else(|| "sin plan".into());
+                    items.push(item(
+                        format!("Enfoque semanal: {focus} (cambiar)"),
+                        Action::Run(Command::CycleCareerTraining),
+                    ));
+                    items.push(item("Charla de equipo", Action::Heading));
+                    for tone in TEAM_TALK_TONES {
+                        items.push(item(
+                            format!("Vestuario · {}", tone.label()),
+                            Action::Run(Command::CareerTalk(tone, TalkVenue::LockerRoom)),
+                        ));
+                    }
+                    items.push(item("Conferencia de prensa", Action::Heading));
+                    for tone in TEAM_TALK_TONES {
+                        items.push(item(
+                            format!("Prensa · {}", tone.label()),
+                            Action::Run(Command::CareerTalk(tone, TalkVenue::PressRoom)),
+                        ));
+                    }
+                    if !career.national_offers.is_empty() {
+                        items.push(item("Ofertas de selecciones", Action::Heading));
+                        for (index, offer) in career.national_offers.iter().enumerate() {
+                            items.push(item(
+                                format!("Aceptar {}", offer.label()),
+                                Action::Run(Command::AcceptNationalOffer(index)),
+                            ));
+                        }
+                        items.push(item(
+                            "Rechazar ofertas de selección",
+                            Action::Run(Command::DeclineNationalOffers),
+                        ));
+                    }
+                }
+                items.push(item("Volver", Action::Back));
+                items
+            }
             Screen::CareerSquad => {
                 let mut items = Vec::new();
                 if let Some(career) = &self.career {
@@ -2480,6 +2649,14 @@ impl AppState {
                 ))
             }
             PromptTarget::Lineup(team) => self.apply_lineup_prompt(*team, raw),
+            PromptTarget::ProfileReset => {
+                if raw.trim().eq_ignore_ascii_case("borrar") {
+                    self.reset_profile();
+                    Ok("progreso local borrado".into())
+                } else {
+                    Err("escribí «borrar» para confirmar".into())
+                }
+            }
             PromptTarget::Save => {
                 let path = save::save_world(&self.world, &self.save_dir, raw)?;
                 self.refresh_saves();
@@ -2525,6 +2702,7 @@ impl AppState {
                 rules.match_minutes = self.world.settings.half_minutes.saturating_mul(2).max(2);
                 let seed = self.next_seed();
                 let report = simulate_match(&self.world, home, away, &rules, seed);
+                self.record_friendly_result(report.home_goals, report.away_goals);
                 self.last_match = Some(report);
                 self.navigate(Screen::MatchResult);
                 self.info("amistoso jugado")
@@ -2534,8 +2712,15 @@ impl AppState {
                 match play_competition(&self.world, competition, seed) {
                     Ok(outcome) => {
                         let champion = outcome.champion_name(&self.world);
+                        let name = self
+                            .world
+                            .competition(competition)
+                            .map(|c| c.name.clone())
+                            .unwrap_or_else(|| format!("Competición #{}", competition.0));
+                        let matches = outcome.matches_played as u32;
                         self.last_competition = Some(outcome);
                         self.selected_competition = Some(competition);
+                        self.record_scenario_result(&name, matches, true);
                         self.navigate(Screen::CompetitionResult);
                         self.info(format!("campeón: {champion}"))
                     }
@@ -2810,6 +2995,38 @@ impl AppState {
                 }
                 self.info("seguís en el club")
             }
+            Command::CycleCareerTraining => {
+                let Some(career) = &mut self.career else {
+                    return self.error("no hay carrera activa");
+                };
+                match career.cycle_training_focus() {
+                    Some(focus) => self.info(format!("enfoque semanal: {}", focus.label())),
+                    None => self.info("enfoque semanal desactivado"),
+                }
+            }
+            Command::CareerTalk(tone, venue) => {
+                match self.run_career(|career, world| career.hold_talk(world, tone, venue)) {
+                    Ok(outcome) => self.info(outcome.text),
+                    Err(error) => self.error(error),
+                }
+            }
+            Command::AcceptNationalOffer(index) => {
+                let Some(mut career) = self.career.take() else {
+                    return self.error("no hay carrera activa");
+                };
+                let result = career.accept_national_offer(index);
+                self.career = Some(career);
+                match result {
+                    Ok(message) => self.info(message),
+                    Err(error) => self.error(error),
+                }
+            }
+            Command::DeclineNationalOffers => {
+                if let Some(career) = &mut self.career {
+                    career.decline_national_offers();
+                }
+                self.info("ofertas de selección descartadas")
+            }
             Command::EndCareer => {
                 self.career = None;
                 self.home();
@@ -2905,7 +3122,9 @@ impl AppState {
                     .training
                     .player
                     .and_then(|id| self.world.player(id).cloned());
+                let drill = self.training.drill.label().to_string();
                 let attempt = self.training.attempt(player.as_ref());
+                self.record_training_result(&drill, attempt.points, attempt.success);
                 self.info(format!(
                     "{} +{} pts (total {})",
                     attempt.text, attempt.points, self.training.score
@@ -2993,6 +3212,23 @@ impl AppState {
             injected,
         ) {
             Ok(matches) => {
+                let position = career.position(&self.world) as u32;
+                if let Some(played) = matches
+                    .iter()
+                    .find(|m| m.home == career.team || m.away == career.team)
+                {
+                    let (goals_for, goals_against) = if played.home == career.team {
+                        (played.home_goals, played.away_goals)
+                    } else {
+                        (played.away_goals, played.home_goals)
+                    };
+                    self.record_ladder_result(
+                        position,
+                        goals_for,
+                        goals_against,
+                        career.finished && position == 1,
+                    );
+                }
                 let summary = matches
                     .iter()
                     .find(|m| m.home == career.team || m.away == career.team)
@@ -3005,7 +3241,6 @@ impl AppState {
                         )
                     })
                     .unwrap_or_else(|| format!("{} partidos jugados", matches.len()));
-                let position = career.position(&self.world);
                 if career.finished {
                     format!("{summary} · temporada terminada · puesto {position}")
                 } else {
@@ -3080,7 +3315,14 @@ impl AppState {
                 }
             }
         }
+        let series = (
+            legend.season.max(0) as u32,
+            legend.stats.matches,
+            legend.stats.goals,
+            legend.trophies.len() as u32,
+        );
         self.legend = Some(legend);
+        self.record_series_result(series.0, series.1, series.2, series.3);
         self.info(message)
     }
 
@@ -4111,5 +4353,63 @@ mod tests {
         assert!(labels
             .iter()
             .any(|label| label == &format!("Entrenador rival (amistoso): {expected}")));
+    }
+
+    #[test]
+    fn profile_screen_shows_medals_records_and_stats() {
+        let mut state = AppState::sample();
+        state.record_friendly_result(2, 0);
+        state.record_training_result("Remate", 40, true);
+        state.record_scenario_result("Liga de prueba", 12, true);
+        state.record_ladder_result(2, 1, 1, false);
+        state.record_series_result(1, 8, 5, 0);
+        state.navigate(Screen::Profile);
+        let view = state.view();
+        let text = view.lines.join("\n");
+        assert!(text.contains("MEDALLAS POR ACTIVIDAD"), "{text}");
+        assert!(text.contains("Entrenamiento"), "{text}");
+        assert!(text.contains("RÉCORDS DE ENTRENAMIENTO"), "{text}");
+        assert!(text.contains("Remate"), "{text}");
+        assert!(text.contains("ESCALERA DE CARRERA"), "{text}");
+        assert!(text.contains("SERIE DE LEYENDA"), "{text}");
+        assert!(text.contains('%'), "las barras muestran porcentaje: {text}");
+        assert!(state
+            .menu_items()
+            .iter()
+            .any(|item| matches!(item.action, Action::Prompt(PromptTarget::ProfileReset))));
+    }
+
+    #[test]
+    fn profile_reset_requires_confirmation() {
+        let mut state = AppState::sample();
+        state.record_friendly_result(3, 1);
+        assert_eq!(state.profile.stats.matches_played, 1);
+        state.begin_prompt(PromptTarget::ProfileReset);
+        assert!(state.submit_prompt("no").is_err());
+        assert_eq!(state.profile.stats.matches_played, 1, "no borra sin confirmar");
+        state.submit_prompt("borrar").unwrap();
+        assert_eq!(state.profile, LocalProfile::new());
+        assert!(state.profile_dirty);
+    }
+
+    #[test]
+    fn profile_persists_between_app_states() {
+        let dir = temp_dir("profile");
+        let mut first = AppState::sample();
+        first.set_save_dir(dir.clone());
+        first.load_profile();
+        first.record_friendly_result(4, 2);
+        first.record_training_result("Pases", 33, true);
+        first.flush_profile();
+        assert!(!first.profile_dirty);
+
+        let mut second = AppState::sample();
+        second.set_save_dir(dir.clone());
+        second.load_profile();
+        assert_eq!(second.profile, first.profile);
+        assert_eq!(second.profile.stats.matches_played, 1);
+        assert_eq!(second.profile.stats.matches_won, 1);
+        assert_eq!(second.profile.drill_record("Pases").unwrap().best, 33);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
