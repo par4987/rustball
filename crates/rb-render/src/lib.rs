@@ -8,7 +8,7 @@
 //! - [`color`]: representación de color 0x00RRGGBB.
 //! - [`crest`]: escudos de club procedurales y deterministas.
 //! - [`framebuffer`]: buffer de píxeles y primitivas 2D.
-//! - [`gamepad`]: entrada de mando XInput (carga dinámica de la DLL).
+//! - [`gamepad`]: entrada de mando (XInput en Windows, evdev en Linux).
 //! - [`text`]: fuente bitmap 5x7 propia.
 //! - [`pitch`]: cámara, cancha, jugadores, balón y HUD.
 //! - [`presentation`]: festejo de gol, tarjetas, sustitución y transiciones.
