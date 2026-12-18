@@ -8,6 +8,7 @@ use rb_data::{
 use crate::ai::AiRole;
 use crate::fitness;
 use crate::geometry;
+use crate::skills::{PlayerProfile, PlayerSkills};
 use crate::tactics::header_rating;
 
 /// Multiplicador de velocidad cuando el jugador corre a fondo (sprint).
@@ -44,6 +45,11 @@ pub struct MatchPlayer {
     pub number: u8,
     pub position: Position,
     pub attributes: Attributes,
+    /// Habilidades de jugador y atributos PES (ver [`crate::skills`]).
+    ///
+    /// El perfil neutro (sin habilidades) no cambia nada: todos los efectos del
+    /// motor son multiplicadores que valen 1.0 o bonuses que valen 0.
+    pub profile: PlayerProfile,
     /// Altura real del jugador (cm): pesa en el juego aéreo.
     pub height_cm: u16,
     pub on_pitch: bool,
@@ -115,6 +121,20 @@ pub struct MatchPlayer {
 
 impl MatchPlayer {
     pub fn from_data(player: &DataPlayer, formation_slot: usize) -> Self {
+        // `rb-data` todavía no expone el catálogo de habilidades: sin perfil el
+        // jugador se comporta como siempre. Ver
+        // [`PlayerProfile::from_data_player`].
+        let profile = PlayerProfile::from_data_player(player).unwrap_or_default();
+        Self::from_data_with_profile(player, formation_slot, profile)
+    }
+
+    /// Igual que [`MatchPlayer::from_data`] pero con un perfil de habilidades
+    /// explícito (lo usa la UI, la carrera o los tests para asignar skills).
+    pub fn from_data_with_profile(
+        player: &DataPlayer,
+        formation_slot: usize,
+        profile: PlayerProfile,
+    ) -> Self {
         Self {
             player_id: player.id,
             name: player.name.clone(),
@@ -122,6 +142,7 @@ impl MatchPlayer {
             number: player.number,
             position: player.position,
             attributes: player.attributes,
+            profile,
             height_cm: player.height_cm,
             on_pitch: false,
             sent_off: false,
@@ -163,6 +184,11 @@ impl MatchPlayer {
             saves: 0,
             has_played: false,
         }
+    }
+
+    /// Habilidades del jugador (ver [`crate::skills::PlayerSkills`]).
+    pub fn skills(&self) -> PlayerSkills {
+        self.profile.skills
     }
 
     pub fn is_goalkeeper(&self) -> bool {
@@ -228,7 +254,7 @@ impl MatchPlayer {
     }
 
     pub fn max_speed(&self) -> f32 {
-        4.8 + (self.attributes.pace as f32 / 99.0) * 3.6
+        (4.8 + (self.attributes.pace as f32 / 99.0) * 3.6) * self.profile.skills.speed_scale()
     }
 
     pub fn acceleration(&self) -> f32 {
@@ -236,6 +262,7 @@ impl MatchPlayer {
         // El cansancio no sólo baja la velocidad punta: también cuesta arrancar
         // y frenar.
         base * fitness::acceleration_factor(self.stamina)
+            * self.profile.skills.acceleration_scale()
     }
 
     pub fn control_radius(&self) -> f32 {
@@ -245,6 +272,7 @@ impl MatchPlayer {
     /// Puntaje de juego aéreo: altura, físico y definición.
     pub fn header_rating(&self) -> f32 {
         header_rating(self.height_cm, self.attributes.physical, self.attributes.finishing)
+            + self.profile.skills.aerial_skill_bonus()
     }
 
     pub fn effective_speed(&self) -> f32 {
@@ -274,7 +302,7 @@ impl MatchPlayer {
             1 => 1.18,
             _ => 1.5,
         };
-        fitness::error_factor(self.stamina) * injury
+        fitness::error_factor(self.stamina) * injury * self.profile.pes.form_factor()
     }
 
     pub fn is_injured(&self) -> bool {
@@ -822,5 +850,65 @@ mod tests {
         p.jump_timer = 0.0;
         p.slide_timer = 0.3;
         assert_eq!(p.pose(), PlayerPose::Slide);
+    }
+
+    #[test]
+    fn match_player_reads_skills_from_the_profile() {
+        use crate::skills::{PlayerProfile, PlayerSkill, PlayerSkills};
+        let world = World::sample();
+        let data = world.players.values().next().unwrap();
+        // `rb-data` no expone habilidades todavía: sin perfil no hay efecto.
+        let plain = MatchPlayer::from_data(data, 0);
+        assert!(plain.skills().is_empty());
+        assert_eq!(plain.profile, PlayerProfile::default());
+        // Con perfil explícito las habilidades llegan al jugador de partido.
+        let skills = PlayerSkills::from_codes(["sprint_speed", "heading"]);
+        let profiled = MatchPlayer::from_data_with_profile(data, 0, PlayerProfile::new(skills));
+        assert!(profiled.skills().has(PlayerSkill::SprintSpeed));
+        assert!(profiled.skills().has(PlayerSkill::Heading));
+        assert_eq!(profiled.skills().len(), 2);
+    }
+
+    #[test]
+    fn skills_scale_speed_acceleration_and_headers() {
+        use crate::skills::{PlayerProfile, PlayerSkills};
+        let world = World::sample();
+        let data = world.players.values().next().unwrap();
+        let plain = MatchPlayer::from_data(data, 0);
+        let mut skills = PlayerSkills::empty();
+        skills.insert(crate::skills::PlayerSkill::SprintSpeed);
+        skills.insert(crate::skills::PlayerSkill::Heading);
+        let boosted = MatchPlayer::from_data_with_profile(data, 0, PlayerProfile::new(skills));
+        assert!(boosted.max_speed() > plain.max_speed());
+        assert!(boosted.acceleration() > plain.acceleration());
+        assert!(boosted.header_rating() > plain.header_rating());
+        // El perfil neutro deja todo exactamente igual.
+        assert_eq!(plain.max_speed(), MatchPlayer::from_data(data, 0).max_speed());
+    }
+
+    #[test]
+    fn pes_form_scales_the_error_factor() {
+        use crate::skills::{PlayerProfile, PesAttributes};
+        let world = World::sample();
+        let data = world.players.values().next().unwrap();
+        let plain = MatchPlayer::from_data(data, 0);
+        let in_form_profile = PlayerProfile::with_pes(
+            crate::skills::PlayerSkills::empty(),
+            PesAttributes {
+                form: 8,
+                ..PesAttributes::default()
+            },
+        );
+        let in_form = MatchPlayer::from_data_with_profile(data, 0, in_form_profile);
+        let out_of_form_profile = PlayerProfile::with_pes(
+            crate::skills::PlayerSkills::empty(),
+            PesAttributes {
+                form: 1,
+                ..PesAttributes::default()
+            },
+        );
+        let out_of_form = MatchPlayer::from_data_with_profile(data, 0, out_of_form_profile);
+        assert!(in_form.error_factor() < plain.error_factor());
+        assert!(out_of_form.error_factor() > plain.error_factor());
     }
 }

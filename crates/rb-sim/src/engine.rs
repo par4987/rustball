@@ -35,6 +35,7 @@ use crate::playbook::{
     PlayPhase, PlayRole, PlayTransition, SetPlay, MAX_PLAY_BUTTONS,
 };
 use crate::setpiece::{SetPieceAction, SetPieceOption, SetPieceSkill, SetPieceTaker};
+use crate::skills::{PlayerSkill, PlayerSkills, SkillUsage};
 use crate::spatial;
 use crate::tactics::{
     corner_box_runners, support_joiners, MarkingScheme, MatchPlan, PlayerDuty, PlayingStyle,
@@ -144,6 +145,16 @@ const REARM_HARD_WINDOW: f32 = 20.0;
 /// Energía mínima para sumarse a la contra-presión: el que está fundido no
 /// tiene piernas para salir a recuperar, así que cubre y repliega.
 const COUNTER_PRESS_MIN_STAMINA: f32 = 0.30;
+
+/// Intención de un toque con el pie: el motor aplica las habilidades del
+/// jugador según el tipo de pase (ver [`crate::skills`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum KickIntent {
+    /// Pase, centro o despeje común.
+    Normal,
+    /// Pase filtrado entre líneas: lo mejora `PlayerSkill::IncisivePass`.
+    Through,
+}
 
 #[derive(Debug, Clone)]
 pub struct MatchConfig {
@@ -492,6 +503,9 @@ pub struct MatchStats {
     /// tiempo de rearme del bloque y goles recibidos en contraataque (ver
     /// [`crate::transition::TransitionMetrics`]).
     pub defensive_transitions: [crate::transition::TransitionMetrics; 2],
+    /// Activaciones de habilidades de jugador por equipo (ver
+    /// [`crate::skills::SkillUsage`]): mide qué habilidades tuvieron efecto.
+    pub skill_usage: [SkillUsage; 2],
 }
 
 impl MatchStats {
@@ -5213,13 +5227,18 @@ impl MatchEngine {
                     save_checked: false,
                 });
                 let distance = pos.distance(goal);
+                let penalty_scale =
+                    self.teams[team].players[taker].skills().penalty_spread_scale();
+                if penalty_scale < 1.0 {
+                    self.stats.skill_usage[team].record(PlayerSkill::PenaltySpecialist);
+                }
                 self.shoot_aimed_kind(
                     owner,
                     distance,
                     power,
                     aim.y.clamp(-1.0, 1.0),
                     ShotKind::Normal,
-                    0.5,
+                    0.5 * penalty_scale,
                 );
             }
             RestartKind::Corner => {
@@ -6162,7 +6181,40 @@ impl MatchEngine {
     /// Efectos de comportamiento sin balón derivados de los atributos de un
     /// jugador (ver [`crate::offball::AttributeEffects`]).
     fn off_ball_effects(&self, team: usize, index: usize) -> AttributeEffects {
-        AttributeEffects::from_attributes(&self.teams[team].players[index].attributes)
+        let player = &self.teams[team].players[index];
+        let mut effects = AttributeEffects::from_attributes(&player.attributes);
+        // Habilidades del jugador: se suman a los rasgos derivados de atributos.
+        let skills = player.skills();
+        effects.anticipation = (effects.anticipation + skills.anticipation_bonus()).clamp(0.0, 1.0);
+        effects.mark_reaction =
+            (effects.mark_reaction + skills.mark_reaction_bonus()).clamp(0.0, 1.0);
+        effects.intercept_reach += skills.intercept_reach_bonus();
+        effects.mark_gap *= skills.mark_gap_scale();
+        // Aura de líder: los compañeros cercanos con `Leader` mejoran la lectura,
+        // la cobertura y la sincronía de línea.
+        let aura = self.leader_aura(team, index);
+        if aura > 0.0 {
+            effects.anticipation = (effects.anticipation + aura * 0.06).clamp(0.0, 1.0);
+            effects.cover_quality = (effects.cover_quality + aura * 0.05).clamp(0.0, 1.0);
+            effects.line_coordination =
+                (effects.line_coordination + aura * 0.08).clamp(0.0, 1.0);
+        }
+        effects
+    }
+
+    /// Aura de liderazgo (0..1) que recibe un jugador de sus compañeros en
+    /// cancha: la más fuerte de las que estén a [`crate::skills::LEADER_RADIUS_M`].
+    fn leader_aura(&self, team: usize, index: usize) -> f32 {
+        let me = &self.teams[team].players[index];
+        let mut aura: f32 = 0.0;
+        for (i, mate) in self.teams[team].players.iter().enumerate() {
+            if i == index || !mate.on_pitch || mate.sent_off {
+                continue;
+            }
+            let distance = me.pos.distance(mate.pos);
+            aura = aura.max(mate.skills().leader_aura(distance));
+        }
+        aura
     }
 
     /// Sincronía media de la línea defensiva de un equipo (0..1): trabajo en
@@ -8596,9 +8648,24 @@ impl MatchEngine {
         power: f32,
         lift: f32,
         is_pass: bool,
+        receiver: Option<usize>,
+    ) {
+        self.kick_ball_with_intent(owner, target, power, lift, is_pass, receiver, KickIntent::Normal);
+    }
+
+    /// [`MatchEngine::kick_ball`] con una intención explícita: el pase filtrado
+    /// aprovecha `PlayerSkill::IncisivePass` y sufre menos error de puntería.
+    fn kick_ball_with_intent(
+        &mut self,
+        owner: PlayerRef,
+        target: Vec2,
+        power: f32,
+        lift: f32,
+        is_pass: bool,
         // El receptor elegido por la IA ya no decide el offside: se juzga con
         // la foto de todos los compañeros adelantados al momento del toque.
         receiver: Option<usize>,
+        intent: KickIntent,
     ) {
         // Un ejecutor de reinicio que vuelve a patear antes que otro jugador
         // comete doble toque (Leyes 13 a 17).
@@ -8612,14 +8679,21 @@ impl MatchEngine {
         let passing = self.teams[owner.team].players[owner.player].attributes.passing as f32;
         // El cansancio (y la lesión) agrandan el error: el pase del fatigado se
         // va más largo.
-        let fatigue = self.teams[owner.team].players[owner.player].error_factor();
+        let kicker = &self.teams[owner.team].players[owner.player];
+        let fatigue = kicker.error_factor();
+        let skills = kicker.skills();
+        let skill_error_scale = skills.pass_error_scale(intent == KickIntent::Through);
         let error = (1.0 - passing / 99.0)
             * 0.18
             * (1.2 - self.ai_skill(owner.team) * 0.5)
             * self.difficulty_params(owner.team).pass_error
             * self.weather.pass_error_factor()
             * (1.0 - self.momentum(owner.team) * 0.12)
-            * fatigue;
+            * fatigue
+            * skill_error_scale;
+        if skill_error_scale < 1.0 {
+            self.stats.skill_usage[owner.team].record(PlayerSkill::IncisivePass);
+        }
         let angle_error = self.rng.range_f32(-error, error);
         let velocity = dir.rotate(angle_error) * power;
         self.ball.kick(velocity, lift, owner);
@@ -8779,8 +8853,10 @@ impl MatchEngine {
             self.advantage = None;
         }
         let goal = self.attacking_goal(team);
-        let finishing = self.teams[team].players[owner.player].attributes.finishing as f32;
-        let shooting = self.teams[team].players[owner.player].attributes.shooting as f32;
+        let shooter = &self.teams[team].players[owner.player];
+        let finishing = shooter.attributes.finishing as f32;
+        let shooting = shooter.attributes.shooting as f32;
+        let skills = shooter.skills();
         let power = power.clamp(0.1, 1.0);
         let (lift, speed) = self.shot_lift_and_speed(distance, power, kind);
         let aim_scale = match kind {
@@ -8794,13 +8870,22 @@ impl MatchEngine {
             * self.difficulty_params(team).shot_error
             * (1.0 - self.momentum(team) * 0.12)
             * self.teams[team].players[owner.player].error_factor()
-            * spread_scale.clamp(0.1, 2.0);
+            * spread_scale.clamp(0.1, 2.0)
+            * skills.shot_spread_scale();
+        if skills.shot_spread_scale() < 1.0 {
+            self.stats.skill_usage[team].record(PlayerSkill::FinesseShot);
+        }
         let aim_y = (goal.y
             + aim_offset.clamp(-1.0, 1.0) * (geometry::GOAL_WIDTH / 2.0 - 0.25) * aim_scale
             + self.rng.range_f32(-spread, spread))
             .clamp(goal.y - 14.0, goal.y + 14.0);
         let aim = Vec2::new(goal.x, aim_y);
-        let spin = -aim_offset * (4.0 + power * 6.0) + self.rng.range_f32(-1.0, 1.0);
+        let trivela = skills.trivela_spin(aim_offset, power);
+        if trivela != 0.0 {
+            self.stats.skill_usage[team].record(PlayerSkill::Trivela);
+        }
+        let spin =
+            -aim_offset * (4.0 + power * 6.0) + self.rng.range_f32(-1.0, 1.0) + trivela;
         let on_target = (aim_y - goal.y).abs() <= geometry::GOAL_WIDTH / 2.0;
         self.stats.shots[team] += 1;
         // Métrica: el remate tiene vuelo real si su pico supera medio metro.
@@ -8976,7 +9061,14 @@ impl MatchEngine {
         self.start_cross_flight(team, owner.player, target);
         self.arc_kick(owner, target, apex, true, receiver);
         // Centro con comba: el balón se cierra hacia el arco desde la banda.
-        self.ball.spin = if pos.y < target.y { 5.5 } else { -5.5 };
+        let side = if pos.y < target.y { 1.0 } else { -1.0 };
+        let trivela = self.teams[team].players[owner.player]
+            .skills()
+            .trivela_spin(side, 0.6);
+        if trivela != 0.0 {
+            self.stats.skill_usage[team].record(PlayerSkill::Trivela);
+        }
+        self.ball.spin = side * 5.5 + trivela;
     }
 
     /// Duelo aéreo: cabezazo ofensivo o defensivo, o control orientado con el
@@ -9031,7 +9123,7 @@ impl MatchEngine {
                     p.attributes.acceleration,
                     p.attributes.finishing,
                     p.attributes.ball_control,
-                );
+                ) + p.skills().aerial_skill_bonus();
                 let arrival = d / p.effective_speed().max(1.0);
                 let candidate = crate::tactics::AerialCandidate::new(skill, d, arrival);
                 // Mejor del equipo: la habilidad manda y estar cerca suma.
@@ -9208,6 +9300,9 @@ impl MatchEngine {
         self.teams[team].players[index].touches += 1;
         self.teams[team].players[index].jump_timer = 0.35;
         self.teams[team].players[index].kick_timer = 0.25;
+        if self.teams[team].players[index].skills().aerial_skill_bonus() > 0.0 {
+            self.stats.skill_usage[team].record(PlayerSkill::Heading);
+        }
         self.record_offside_snapshot(owner);
 
         if is_shot {
@@ -9356,11 +9451,27 @@ impl MatchEngine {
                 let feet = geometry::clamp_to_pitch(mate_pos + mate_vel * 0.4);
                 let distance = pos.distance(feet);
                 let power = (12.0 + distance * 0.6).clamp(12.0, 28.0);
-                self.kick_ball(owner, feet, power, 0.0, true, Some(receiver));
+                self.kick_ball_with_intent(
+                    owner,
+                    feet,
+                    power,
+                    0.0,
+                    true,
+                    Some(receiver),
+                    KickIntent::Through,
+                );
             } else if lane {
                 let distance = pos.distance(target);
                 let power = (10.0 + distance * 0.55).clamp(10.0, 26.0);
-                self.kick_ball(owner, target, power, 0.0, true, Some(receiver));
+                self.kick_ball_with_intent(
+                    owner,
+                    target,
+                    power,
+                    0.0,
+                    true,
+                    Some(receiver),
+                    KickIntent::Through,
+                );
             } else {
                 self.arc_kick(owner, target, 3.2, true, Some(receiver));
             }
@@ -9473,14 +9584,18 @@ impl MatchEngine {
         // pelota, la carga es falta (ver `crate::spatial::shielding`).
         let shield = {
             let carrier = &self.teams[owner.team].players[owner.player];
+            let carrier_skills = carrier.skills();
             let balance = (carrier.attributes.physical as f32 * 0.55
                 + carrier.attributes.ball_control as f32 * 0.45)
-                / 99.0;
-            let radius = 0.42 + carrier.attributes.physical as f32 / 99.0 * 0.22;
+                / 99.0
+                + carrier_skills.shield_balance_bonus();
+            let radius = 0.42
+                + carrier.attributes.physical as f32 / 99.0 * 0.22
+                + carrier_skills.shield_radius_bonus();
             crate::spatial::shielding(&crate::spatial::ShieldInput {
                 carrier_pos: owner_pos,
                 carrier_facing: carrier.facing,
-                carrier_balance: balance,
+                carrier_balance: balance.clamp(0.0, 1.0),
                 carrier_radius: radius,
                 defender_pos: tackler_pos,
                 defender_vel: self.teams[team].players[tackler].vel,
@@ -9488,6 +9603,14 @@ impl MatchEngine {
             })
         };
         let shielding = shield.shielded;
+        if shielding
+            && self.teams[owner.team].players[owner.player]
+                .skills()
+                .shield_balance_bonus()
+                > 0.0
+        {
+            self.stats.skill_usage[owner.team].record(PlayerSkill::Strength);
+        }
         let approach = self.teams[team].players[tackler].vel
             .dot((owner_pos - tackler_pos).normalized_or(Vec2::X))
             .max(0.0);
@@ -10991,9 +11114,13 @@ impl MatchEngine {
                     receiver.attributes.dribbling,
                     receiver.attributes.physical,
                 ),
+                touch_skill: receiver.skills().first_touch_skill(),
                 mode,
                 pressure: self.nearest_opponent_distance(t, self.ball.pos),
             });
+            if self.teams[t].players[i].skills().first_touch_skill() > 0.0 {
+                self.stats.skill_usage[t].record(PlayerSkill::FirstTouch);
+            }
             let keep = touch.keep;
             // El error desvía el toque hacia el lado del que vino el balón.
             let signed_error = if torso.cross(incoming) >= 0.0 {
@@ -11440,7 +11567,9 @@ impl MatchEngine {
                 let gk_in_box = geometry::in_penalty_area(gk_pos, self.defending_goal_side(t));
                 let distance = gk_pos.distance(rival_pos);
                 if in_box && gk_in_box && distance < 2.6 {
-                    let reflexes = self.teams[t].players[gk].attributes.gk_reflexes as f32;
+                    let keeper_skills = self.teams[t].players[gk].skills();
+                    let reflexes = self.teams[t].players[gk].attributes.gk_reflexes as f32
+                        + keeper_skills.keeper_reflex_bonus();
                     let keeper = self.difficulty_params(t).keeper;
                     // A un metro del arquero la pelota es suya (la tiene en las
                     // manos); más lejos achica el ángulo con menos certeza.
@@ -11509,13 +11638,15 @@ impl MatchEngine {
                 continue;
             }
             let distance = gk_pos.distance(self.ball.pos);
-            let reflexes = self.teams[t].players[gk].attributes.gk_reflexes as f32;
+            let keeper_skills = self.teams[t].players[gk].skills();
+            let reflexes = self.teams[t].players[gk].attributes.gk_reflexes as f32
+                + keeper_skills.keeper_reflex_bonus();
             // Alcance con las manos: parado cubre buena parte del arco chico;
             // estirándose suma medio cuerpo hacia el palo. El rango de estirada
             // depende de los reflejos: la reacción siempre es una estirada.
             let base_reach = 1.7 + reflexes / 99.0 * 0.5;
             let dive_reach = (reflexes / 99.0).clamp(0.35, 1.0) * 1.15;
-            let reach = base_reach + dive_reach;
+            let reach = base_reach + dive_reach + keeper_skills.keeper_reach_bonus();
             // Distancia mínima a la que el balón va a pasar del arquero en su
             // trayectoria actual: no se estira por una pelota que se va lejos.
             let relative = self.ball.pos - gk_pos;
@@ -11555,6 +11686,9 @@ impl MatchEngine {
                 .map(|read| read.closest)
                 .unwrap_or(self.ball.pos + self.ball.velocity * closest_t);
             self.commit_keeper_dive(t, gk, closest_point);
+            if keeper_skills.keeper_reach_bonus() > 0.0 {
+                self.stats.skill_usage[t].record(PlayerSkill::GkReflexes);
+            }
             // Timing: un balón muy rápido llega antes de que reaccione.
             let keeper = self.difficulty_params(t).keeper;
             let time_factor = (1.0 - speed / 90.0).clamp(0.35, 1.0);
@@ -11708,9 +11842,15 @@ impl MatchEngine {
         // El palo ayuda, pero no tanto como para que la estirada pese más que la
         // potencia y la puntería del remate.
         let dive_bonus = shootout_dive_bonus(self.penalty_keeper_dive, Vec2::new(0.0, aim_norm)) * 0.5;
-        let reflexes = self.teams[1 - pending.team].players[keeper].attributes.gk_reflexes as f32;
+        let keeper_skills = self.teams[1 - pending.team].players[keeper].skills();
+        let reflexes = self.teams[1 - pending.team].players[keeper].attributes.gk_reflexes as f32
+            + keeper_skills.keeper_reflex_bonus();
         let power = (speed / 40.0).clamp(0.2, 1.0);
         let mut save_p = penalty_save_chance(gap, power, reflexes, dive_bonus);
+        if keeper_skills.keeper_penalty_bonus() > 0.0 {
+            save_p += keeper_skills.keeper_penalty_bonus();
+            self.stats.skill_usage[1 - pending.team].record(PlayerSkill::GkReflexes);
+        }
         if cross_height > 2.3 {
             // Por arriba del arquero: sólo un manotazo con suerte.
             save_p *= 0.25;
@@ -12558,8 +12698,21 @@ impl MatchEngine {
         let finishing = self.teams[team].players[shooter].attributes.finishing as f32;
         let shooting = self.teams[team].players[shooter].attributes.shooting as f32;
         let reflexes = self.teams[1 - team].players[keeper].attributes.gk_reflexes as f32;
-        let p_goal = (0.76 + (finishing + shooting - reflexes * 1.5) / 500.0)
-            .clamp(0.55, 0.93);
+        let taker_skills = self.teams[team].players[shooter].skills();
+        let keeper_skills = self.teams[1 - team].players[keeper].skills();
+        let p_goal = penalty_goal_probability(
+            finishing,
+            shooting,
+            reflexes,
+            taker_skills,
+            keeper_skills,
+        );
+        if taker_skills.penalty_goal_bonus() > 0.0 {
+            self.stats.skill_usage[team].record(PlayerSkill::PenaltySpecialist);
+        }
+        if keeper_skills.keeper_penalty_bonus() > 0.0 {
+            self.stats.skill_usage[1 - team].record(PlayerSkill::GkReflexes);
+        }
         let scored = self.rng.chance(p_goal);
         let outcome = situation.outcome(scored);
         self.resolve_penalty(team, scored, outcome);
@@ -12592,12 +12745,9 @@ impl MatchEngine {
     pub fn shootout_info(&self) -> Option<ShootoutInfo> {
         let s = self.shootout.as_ref()?;
         let turn = s.team_turn;
-        let shooter_name = self.teams[turn]
-            .players
-            .iter()
-            .filter(|p| p.on_pitch && !p.sent_off && !p.is_goalkeeper())
-            .max_by_key(|p| p.attributes.finishing)
-            .map(|p| p.name.clone())
+        let shooter_name = self
+            .penalty_shooter(turn)
+            .map(|i| self.teams[turn].players[i].name.clone())
             .unwrap_or_default();
         let goalkeeper_name = self.teams[1 - turn]
             .goalkeeper_index()
@@ -12753,15 +12903,34 @@ impl MatchEngine {
         let turn = s.team_turn;
         let shooter_skill = self.team_finishing(turn);
         let keeper_skill = self.team_goalkeeping(1 - turn);
+        let shooter_skills = self
+            .penalty_shooter(turn)
+            .map(|i| self.teams[turn].players[i].skills())
+            .unwrap_or_default();
+        let keeper_skills = self.teams[1 - turn]
+            .goalkeeper_index()
+            .map(|i| self.teams[1 - turn].players[i].skills())
+            .unwrap_or_default();
         let placement = aim.length().clamp(0.0, 1.5);
-        let on_target_chance =
-            (0.78 + power * 0.12 + (shooter_skill - 60.0) / 500.0).clamp(0.5, 0.97);
+        let on_target_chance = (0.78
+            + power * 0.12
+            + (shooter_skill - 60.0) / 500.0
+            + shooter_skills.penalty_on_target_bonus())
+        .clamp(0.5, 0.97);
         let on_target = placement <= 1.05 && self.rng.chance(on_target_chance);
         let mut save_p = (0.30 + keeper_skill / 350.0
             - placement * 0.15
             - power * 0.08
-            - (shooter_skill - 60.0) / 800.0)
+            - (shooter_skill - 60.0) / 800.0
+            - shooter_skills.penalty_goal_bonus() * 0.6
+            + keeper_skills.keeper_penalty_bonus())
             .clamp(0.08, 0.7);
+        if shooter_skills.penalty_on_target_bonus() > 0.0 {
+            self.stats.skill_usage[turn].record(PlayerSkill::PenaltySpecialist);
+        }
+        if keeper_skills.keeper_penalty_bonus() > 0.0 {
+            self.stats.skill_usage[1 - turn].record(PlayerSkill::GkReflexes);
+        }
         if let Some(dive) = s.dive {
             save_p = (save_p + shootout_dive_bonus(dive, aim)).clamp(0.08, 0.9);
         }
@@ -12803,6 +12972,19 @@ impl MatchEngine {
         }
     }
 
+    /// Pateador designado de un penal: el mejor de campo en cancha por remate.
+    /// Es el mismo criterio que usan el HUD de la tanda y las habilidades de
+    /// penal, así el especialista que patea es el que se muestra.
+    fn penalty_shooter(&self, team: usize) -> Option<usize> {
+        self.teams[team]
+            .players
+            .iter()
+            .enumerate()
+            .filter(|(_, p)| p.on_pitch && !p.sent_off && !p.is_goalkeeper())
+            .max_by_key(|(_, p)| p.attributes.finishing)
+            .map(|(i, _)| i)
+    }
+
     fn team_goalkeeping(&self, team: usize) -> f32 {
         self.teams[team]
             .goalkeeper_index()
@@ -12826,6 +13008,25 @@ pub fn shootout_dive_bonus(dive: Vec2, aim: Vec2) -> f32 {
 /// potencia, menos chance; mejor arquero, más chance.
 pub fn penalty_save_chance(gap: f32, power: f32, reflexes: f32, dive_bonus: f32) -> f32 {
     (0.30 - gap * 0.12 - power * 0.12 + reflexes / 500.0 + dive_bonus).clamp(0.03, 0.85)
+}
+
+/// Probabilidad de gol de un penal pateado por la IA.
+///
+/// Parte de la fórmula clásica (definición y remate del pateador contra los
+/// reflejos del arquero) y le suma el efecto de las habilidades: el
+/// especialista en penales convierte más y el arquero con reflejos ataja más.
+/// Sin habilidades el resultado es exactamente el de siempre.
+pub fn penalty_goal_probability(
+    finishing: f32,
+    shooting: f32,
+    reflexes: f32,
+    taker: PlayerSkills,
+    keeper: PlayerSkills,
+) -> f32 {
+    (0.76 + (finishing + shooting - reflexes * 1.5) / 500.0
+        + taker.penalty_goal_bonus()
+        - keeper.keeper_penalty_bonus())
+    .clamp(0.55, 0.93)
 }
 
 /// Ganador de una tanda de penales, si ya está definida.
@@ -22454,6 +22655,294 @@ mod tests {
         assert_eq!(e.team_momentum(0), -1.0);
         // Un equipo inválido no rompe nada.
         e.apply_team_talk(9, 0.5);
+    }
+
+    // -----------------------------------------------------------------
+    // Habilidades de jugador (ver `crate::skills`)
+    // -----------------------------------------------------------------
+
+    /// Escena mínima de pase filtrado: pasador con el balón y un receptor
+    /// delante, sin rivales en el carril.
+    fn through_pass_scene(seed: u64) -> (MatchEngine, PlayerRef) {
+        let mut e = engine(CompetitionRules::standard(), seed);
+        e.phase = MatchPhase::Playing;
+        for t in 0..2 {
+            for p in e.teams[t].players.iter_mut() {
+                p.on_pitch = false;
+            }
+        }
+        for i in 0..2 {
+            let p = &mut e.teams[0].players[i];
+            p.on_pitch = true;
+            p.sent_off = false;
+            p.pos = Vec2::new(30.0 + i as f32 * 12.0, 34.0);
+            p.target = p.pos;
+            p.facing = Vec2::X;
+        }
+        let owner = PlayerRef { team: 0, player: 0 };
+        e.ball.pos = e.teams[0].players[0].pos;
+        e.ball.owner = Some(owner);
+        e.ball.velocity = Vec2::ZERO;
+        (e, owner)
+    }
+
+    #[test]
+    fn incisive_pass_reduces_the_through_pass_error() {
+        let (mut base, owner) = through_pass_scene(21);
+        let (mut skilled, _) = through_pass_scene(21);
+        skilled.teams[0].players[owner.player]
+            .profile
+            .skills
+            .insert(PlayerSkill::IncisivePass);
+        base.through_pass_aimed(owner, Some(Vec2::X));
+        skilled.through_pass_aimed(owner, Some(Vec2::X));
+        // El ángulo de error es el mismo sorteo en ambos motores, escalado por
+        // la habilidad: la desviación del pase incisivo es estrictamente menor.
+        let aim = Vec2::X;
+        let deviation = |e: &MatchEngine| {
+            e.ball
+                .velocity
+                .normalized_or(aim)
+                .dot(aim)
+                .clamp(-1.0, 1.0)
+                .acos()
+        };
+        assert!(
+            deviation(&skilled) < deviation(&base),
+            "con habilidad {} vs sin habilidad {}",
+            deviation(&skilled),
+            deviation(&base)
+        );
+        assert_eq!(
+            skilled.stats.skill_usage[0].count(PlayerSkill::IncisivePass),
+            1
+        );
+        assert_eq!(base.stats.skill_usage[0].total(), 0);
+    }
+
+    /// Remate desde el mismo punto y semilla con y sin una habilidad dada.
+    /// Devuelve el motor y la posición del tirador.
+    fn shot_scene(seed: u64, skills: PlayerSkills) -> (MatchEngine, usize) {
+        let mut e = engine(CompetitionRules::standard(), seed);
+        e.phase = MatchPhase::Playing;
+        let shooter = e.teams[0].on_pitch_indices()[0];
+        let p = &mut e.teams[0].players[shooter];
+        p.pos = Vec2::new(60.0, 34.0);
+        // Sin error de pase: el ángulo del remate mide sólo la dispersión.
+        p.attributes.passing = 99;
+        p.profile.skills = skills;
+        e.ball.pos = p.pos;
+        let owner = PlayerRef { team: 0, player: shooter };
+        e.ball.owner = Some(owner);
+        e.shoot_aimed_kind(owner, 20.0, 0.8, 0.0, ShotKind::Normal, 1.0);
+        (e, shooter)
+    }
+
+    /// Lateral del punto apuntado por el remate medido sobre la línea del arco.
+    fn aimed_lateral(e: &MatchEngine, shooter: usize) -> f32 {
+        let from = e.teams[0].players[shooter].pos;
+        let goal = e.attacking_goal(0);
+        let v = e.ball.velocity;
+        let aim_y = from.y + (v.y / v.x) * (goal.x - from.x);
+        (aim_y - goal.y).abs()
+    }
+
+    #[test]
+    fn finesse_shot_reduces_the_shot_spread() {
+        // Misma escena y misma semilla: el único cambio es la habilidad, así
+        // que el sorteo es idéntico y sólo se achica el lateral apuntado.
+        let (base, shooter) = shot_scene(23, PlayerSkills::empty());
+        let (skilled, _) = shot_scene(23, PlayerSkills::from_codes(["finesse_shot"]));
+        assert_eq!(
+            skilled.stats.skill_usage[0].count(PlayerSkill::FinesseShot),
+            1
+        );
+        assert!(
+            aimed_lateral(&skilled, shooter) < aimed_lateral(&base, shooter),
+            "con habilidad {} vs sin habilidad {}",
+            aimed_lateral(&skilled, shooter),
+            aimed_lateral(&base, shooter)
+        );
+    }
+
+    #[test]
+    fn trivela_adds_curve_to_a_cross() {
+        let cross_scene = |skills: PlayerSkills| {
+            let mut e = engine(CompetitionRules::standard(), 24);
+            e.phase = MatchPhase::Playing;
+            let owner_index = e.teams[0].on_pitch_indices()[0];
+            let p = &mut e.teams[0].players[owner_index];
+            p.pos = Vec2::new(100.0, 10.0);
+            p.profile.skills = skills;
+            e.ball.pos = p.pos;
+            let owner = PlayerRef { team: 0, player: owner_index };
+            e.ball.owner = Some(owner);
+            e.cross(owner);
+            e
+        };
+        let base = cross_scene(PlayerSkills::empty());
+        let skilled = cross_scene(PlayerSkills::from_codes(["trivela"]));
+        assert!(base.ball.spin.abs() > 0.0);
+        assert!(
+            skilled.ball.spin.abs() > base.ball.spin.abs() + 3.0,
+            "trivela {} vs base {}",
+            skilled.ball.spin,
+            base.ball.spin
+        );
+        assert_eq!(skilled.stats.skill_usage[0].count(PlayerSkill::Trivela), 1);
+    }
+
+    #[test]
+    fn marking_skills_tighten_the_mark_and_sharpen_anticipation() {
+        let mut e = engine(CompetitionRules::standard(), 25);
+        let index = e.teams[0].on_pitch_indices()[0];
+        let base = e.off_ball_effects(0, index);
+        e.teams[0].players[index]
+            .profile
+            .skills
+            .insert(PlayerSkill::ManMarking);
+        e.teams[0].players[index]
+            .profile
+            .skills
+            .insert(PlayerSkill::Anticipation);
+        let skilled = e.off_ball_effects(0, index);
+        assert!(skilled.mark_gap < base.mark_gap, "marca más pegada");
+        assert!(skilled.mark_reaction > base.mark_reaction);
+        assert!(skilled.anticipation > base.anticipation);
+        assert!(skilled.intercept_reach > base.intercept_reach);
+    }
+
+    #[test]
+    fn a_nearby_leader_lifts_his_team_mates() {
+        let mut e = engine(CompetitionRules::standard(), 26);
+        let ids = e.teams[0].on_pitch_indices();
+        let (mate, leader) = (ids[0], ids[1]);
+        let mate_pos = e.teams[0].players[mate].pos;
+        // Lejos: el líder no llega.
+        e.teams[0].players[leader].pos = mate_pos + Vec2::new(60.0, 0.0);
+        let alone = e.off_ball_effects(0, mate);
+        e.teams[0].players[leader]
+            .profile
+            .skills
+            .insert(PlayerSkill::Leader);
+        let far = e.off_ball_effects(0, mate);
+        assert_eq!(far.line_coordination, alone.line_coordination);
+        assert_eq!(far.anticipation, alone.anticipation);
+        // Cerca: mejora leve.
+        e.teams[0].players[leader].pos = mate_pos + Vec2::new(3.0, 0.0);
+        let near = e.off_ball_effects(0, mate);
+        assert!(near.line_coordination > alone.line_coordination);
+        assert!(near.anticipation > alone.anticipation);
+        assert!(near.cover_quality > alone.cover_quality);
+    }
+
+    #[test]
+    fn heading_skill_wins_more_aerial_duels() {
+        use crate::tactics::{AerialCandidate, AerialDuel};
+        let skills = PlayerSkills::from_codes(["heading"]);
+        let rival = AerialCandidate::new(60.0, 1.0, 0.25);
+        let base = AerialDuel::resolve(AerialCandidate::new(60.0, 0.8, 0.2), rival, 1.2);
+        let skilled = AerialDuel::resolve(
+            AerialCandidate::new(60.0 + skills.aerial_skill_bonus(), 0.8, 0.2),
+            rival,
+            1.2,
+        );
+        assert!(skilled.first_win > base.first_win);
+    }
+
+    #[test]
+    fn strength_skill_improves_ball_shielding() {
+        use crate::spatial::{shielding, ShieldInput};
+        let skills = PlayerSkills::from_codes(["strength"]);
+        let base = ShieldInput {
+            carrier_pos: Vec2::ZERO,
+            carrier_facing: Vec2::new(-1.0, 0.0),
+            carrier_balance: 0.5,
+            carrier_radius: 0.6,
+            defender_pos: Vec2::new(1.0, 0.0),
+            ball_pos: Vec2::new(-0.4, 0.0),
+            ..ShieldInput::default()
+        };
+        let skilled = ShieldInput {
+            carrier_balance: (base.carrier_balance + skills.shield_balance_bonus()).clamp(0.0, 1.0),
+            carrier_radius: base.carrier_radius + skills.shield_radius_bonus(),
+            ..base
+        };
+        assert!(shielding(&skilled).quality > shielding(&base).quality);
+    }
+
+    #[test]
+    fn gk_reflexes_extends_the_keeper_reach() {
+        // Escena: balón cruzando el área del arquero a 3.15 m de su cuerpo,
+        // justo entre el alcance normal y el alcance con la habilidad.
+        let scene = |skills: PlayerSkills| {
+            let mut e = engine(CompetitionRules::standard(), 27);
+            e.phase = MatchPhase::Playing;
+            let gk = e.teams[1].goalkeeper_index().unwrap();
+            let p = &mut e.teams[1].players[gk];
+            p.pos = Vec2::new(100.0, 34.0);
+            p.attributes.gk_reflexes = 80;
+            p.profile.skills = skills;
+            e.ball.pos = Vec2::new(96.85, 34.0);
+            e.ball.velocity = Vec2::new(0.0, 10.0);
+            e.ball.height = 0.0;
+            e.ball.owner = None;
+            e.ball.last_touch = None;
+            e.keeper_save_cooldown = [0.0; 2];
+            e.check_goalkeeper_save(1.0 / 60.0);
+            (e, gk)
+        };
+        let (base, gk) = scene(PlayerSkills::empty());
+        let (skilled, _) = scene(PlayerSkills::from_codes(["gk_reflexes"]));
+        assert_eq!(base.teams[1].players[gk].dive_timer, 0.0, "sin habilidad no llega");
+        assert!(skilled.teams[1].players[gk].dive_timer > 0.0, "con habilidad se estira");
+    }
+
+    #[test]
+    fn penalty_skills_shift_the_odds() {
+        let taker = PlayerSkills::from_codes(["penalty_specialist"]);
+        let keeper = PlayerSkills::from_codes(["gk_reflexes"]);
+        let base =
+            penalty_goal_probability(80.0, 80.0, 80.0, PlayerSkills::empty(), PlayerSkills::empty());
+        let specialist = penalty_goal_probability(80.0, 80.0, 80.0, taker, PlayerSkills::empty());
+        let wall = penalty_goal_probability(80.0, 80.0, 80.0, PlayerSkills::empty(), keeper);
+        assert!(specialist > base);
+        assert!(wall < base);
+        // Sin habilidades la fórmula es exactamente la de siempre.
+        let classic = (0.76f32 + (80.0 + 80.0 - 80.0 * 1.5) / 500.0).clamp(0.55, 0.93);
+        assert!((base - classic).abs() < 1e-6);
+        // Un especialista patea con menos dispersión.
+        assert!(taker.penalty_spread_scale() < 1.0);
+    }
+
+    #[test]
+    fn skills_change_a_full_match_and_leave_usage_metrics() {
+        let all = PlayerSkills::from_codes([
+            "incisive_pass", "finesse_shot", "trivela", "anticipation", "first_touch",
+            "man_marking", "heading", "sprint_speed", "strength", "leader",
+            "penalty_specialist", "gk_reflexes",
+        ]);
+        let mut base = engine(CompetitionRules::standard(), 77);
+        base.simulate_to_end();
+        let mut skilled = engine(CompetitionRules::standard(), 77);
+        for p in skilled.teams[0].players.iter_mut() {
+            p.profile.skills = all;
+        }
+        skilled.simulate_to_end();
+        assert!(
+            skilled.stats.skill_usage[0].total() > 0,
+            "alguna habilidad debe activarse en el partido"
+        );
+        // El partido con habilidades no es el mismo: diverge en al menos una
+        // métrica agregada (el RNG se comparte hasta el primer efecto).
+        assert!(
+            skilled.result() != base.result()
+                || skilled.events().len() != base.events().len()
+                || skilled.stats.passes_completed != base.stats.passes_completed
+                || skilled.stats.shots != base.stats.shots
+                || skilled.stats.saves != base.stats.saves
+                || skilled.stats.aerial_won != base.stats.aerial_won
+        );
     }
 
 }

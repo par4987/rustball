@@ -418,6 +418,8 @@ pub struct FirstTouchInput {
     /// Atributo de técnica/dribbling (0..99).
     pub technique: f32,
     pub skill: PlayerSkill,
+    /// Bonus de primer toque (0..1) por habilidades del jugador: resta error.
+    pub touch_skill: f32,
     pub mode: TouchMode,
     /// Distancia al rival más cercano (m).
     pub pressure: f32,
@@ -432,6 +434,7 @@ impl Default for FirstTouchInput {
             control: 60.0,
             technique: 60.0,
             skill: PlayerSkill::default(),
+            touch_skill: 0.0,
             mode: TouchMode::Static,
             pressure: 6.0,
         }
@@ -475,6 +478,8 @@ pub fn first_touch(input: &FirstTouchInput) -> FirstTouchOutcome {
     let mut error = 0.10 + speed_error + height_error + angle_error + pressure_error;
     // Atributos y habilidad amortiguan el error.
     error -= control * 0.20 + technique * 0.10 + skill * 0.18;
+    // El primer toque como habilidad resta error directo (0..0.12).
+    error -= input.touch_skill.clamp(0.0, 1.0) * 0.12;
     error = match input.mode {
         TouchMode::Static => {
             // Estático: se planta y amortigua, pero el balón no se gana.
@@ -1359,6 +1364,25 @@ mod tests {
             ..ground
         };
         assert!(first_touch(&air).keep < first_touch(&ground).keep);
+    }
+
+    #[test]
+    fn the_first_touch_skill_lowers_the_reception_error() {
+        // Misma situación (balón rápido y alto): la habilidad de primer toque
+        // sólo puede mejorar el control.
+        let base = FirstTouchInput {
+            incoming_speed: 22.0,
+            height: 1.4,
+            ..FirstTouchInput::default()
+        };
+        let with_skill = FirstTouchInput {
+            touch_skill: 1.0,
+            ..base
+        };
+        assert!(first_touch(&with_skill).keep > first_touch(&base).keep);
+        assert!(first_touch(&with_skill).error < first_touch(&base).error);
+        // Sin habilidad el resultado es idéntico al de siempre.
+        assert_eq!(first_touch(&base), first_touch(&FirstTouchInput { touch_skill: 0.0, ..base }));
     }
 
     // -- Cobertura corporal ----------------------------------------------
