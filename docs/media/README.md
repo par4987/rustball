@@ -38,11 +38,13 @@ con Pillow.
   `social/celebration.gif` — clips de 480×270 que alternan capturas relacionadas.
 - `social/evolution_1.gif` — la secuencia de partido en 480×270.
 
-## Vistas que el comando `snapshot` no emite
+## Vistas de carrera
 
 El comando `snapshot` cubre menús, previa, partido, HUD, tácticas, playbook,
-pelota parada, resumen, festejos, equipaciones y 3D. **No** genera capturas de las
-pantallas de carrera (cantera, selección nacional, mercado): están documentadas en
-[MODOS_Y_PROGRESO.md](../MODOS_Y_PROGRESO.md) y cubiertas por tests, pero no hay
-PNG de ellas en `media/`. Si se agregan al snapshot en el futuro, conviene
-sumarlas a esta tabla y a `README.md`.
+pelota parada, resumen, festejos, equipaciones, 3D y, desde la última ola, las
+pantallas de carrera: `career_academy.png` (cantera y desarrollo),
+`career_national.png` (selección nacional), `career_market.png` (mercado de
+pases) y `career_contracts.png` (contratos), además de `kits_overlay.png` con el
+panel de equipaciones sobre un cuadro de partido. Se arman con un estado de
+carrera determinista sobre el mundo de ejemplo (ver `snapshot_career` en
+`crates/rb-app/src/window_ui.rs`), así que se regeneran con el mismo comando.
