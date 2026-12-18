@@ -81,7 +81,7 @@ Las demás capturas de `shots\` son duplicados o pantallas de menú equivalentes
 `match_late.png`, `moments.png`, `celebration.png`, `setpiece.png`,
 `shootout.png`, `replay.png`, `training.png` (todas 1280×720).
 Además `snapshots/players3d.png` (plano general con jugadores 3D) y
-`capturas/replay.png`, `capturas/match.png` (versiones chicas de las mismas
+`docs/media/replay.png`, `capturas/match.png` (versiones chicas de las mismas
 vistas).
 
 ### 1.3 Método

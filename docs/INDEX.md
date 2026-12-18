@@ -1,6 +1,7 @@
 # Índice de documentos
 
-Todo lo que vive en `docs/`. Las capturas y GIFs están en `media/`.
+Todo lo que vive en `docs/`. Las capturas y GIFs están en `media/` (GIFs
+cortos para redes en `media/social/`). Estado revisado: 18/12/2026.
 
 ## Arquitectura y motor
 
@@ -9,6 +10,7 @@ Todo lo que vive en `docs/`. Las capturas y GIFs están en `media/`.
 
 ## Juego y presentación
 
+- [MODOS_Y_PROGRESO.md](MODOS_Y_PROGRESO.md) — amistoso y reglas party, multijugador 1-4, torneo local, competiciones, carrera, leyenda, academia, escenarios y perfil con medallas.
 - [COMPETENCIA.md](COMPETENCIA.md) — qué presentamos en la Contextmaxxing Competition (cierre 18/12/2026), pitch y hashtags.
 - [PUBLICACION.md](PUBLICACION.md) — checklist de publicación en la competencia.
 - [REGLAS_Y_REFERENCIAS.md](REGLAS_Y_REFERENCIAS.md) — reglamento FIFA/IFAB (las 17 leyes) traducido al motor, con checklist priorizado.
@@ -18,6 +20,7 @@ Todo lo que vive en `docs/`. Las capturas y GIFs están en `media/`.
 
 - [DATOS_REALES.md](DATOS_REALES.md) — fuentes, licencias y riesgos de usar datos reales de clubes, ligas y planteles.
 - [IMPORTADORES.md](IMPORTADORES.md) — qué importadores de datos reales se publican y cómo usarlos con responsabilidad.
+- [PROPUESTA_SELECCIONES_Y_LIBRES.md](PROPUESTA_SELECCIONES_Y_LIBRES.md) — propuesta de implementación para competiciones de selecciones, convocatoria estilo PES y agentes libres en la IA.
 
 ## Investigación de referencia (PES 2017)
 
@@ -35,4 +38,7 @@ Todo lo que vive en `docs/`. Las capturas y GIFs están en `media/`.
 
 ## Media
 
-`media/` guarda las capturas del juego y los GIFs de demostración que usa el README.
+`media/` guarda las capturas PNG del juego, `demo.gif` (secuencia de partido) y
+`social/` con los GIFs cortos de menú, táctica, pelota parada y festejo. Todos se
+generan desde `cargo run -p rb-app -- snapshot <dir>` y se convierten a PNG/GIF
+con Pillow; no hay assets de terceros.

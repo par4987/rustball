@@ -9,16 +9,17 @@ Notas de preparación para la competición de Subquadratic
 **Rustball**: un juego de fútbol completo escrito en Rust, sin motor externo,
 con partido jugable (física, IA, reglas, set pieces, tanda de penales),
 playbook de pelota parada, competiciones (temporada, draft, series y escalera),
-carrera con cantera, desarrollo y retiro, ser leyenda, entrenamiento y editor
-completo.
+carrera con cantera, desarrollo y retiro, decisiones semanales, cuerpo técnico y
+selecciones, ser leyenda, entrenamiento, academia, escenarios, torneo local y
+editor completo.
 Multijugador local de 1 a 4 humanos y estadios con economía y mejoras.
 Render propio por software con ventana Win32 y migración a GPU (wgpu) opcional.
 Contenido 100% propio: equipos, jugadores, escudos y ligas generados por código.
 
 - Repo: https://github.com/par4987/rustball
 - Crates: `rb-core`, `rb-data`, `rb-comp`, `rb-sim`, `rb-render`, `rb-audio`, `rb-ui`, `rb-app`.
-- Capturas: `docs/media/` (partido, ataque, pelota parada, tanda, festejo, resumen, entrenamiento).
-- Demo animada: `docs/media/demo.gif`.
+- Capturas: `docs/media/` (partido, ataque, pelota parada, tanda, festejo, resumen, entrenamiento, perfil, playbook, multijugador).
+- Demo animada: `docs/media/demo.gif`; clips cortos en `docs/media/social/`.
 
 ## Por qué encaja en "uso de contexto largo"
 
@@ -45,7 +46,7 @@ El punto demostrable: decisiones que cruzan crates y archivos completos
 4. Entrenamiento jugable.
 5. Editor: crear un equipo o una competición personalizada.
 6. Mostrar `docs/media/` o correr `snapshot` para enseñar las vistas renderizadas.
-7. Cierre: repo público + tests (`cargo test --workspace`).
+7. Cierre: repo público + tests (`cargo test --workspace`, 2.493 tests).
 
 ## Borrador del post (X)
 

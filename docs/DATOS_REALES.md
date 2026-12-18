@@ -345,7 +345,7 @@ datos reales, aunque localmente sirva para jugar. Nunca debe publicarse en el re
 
 ### 3.3 Riesgos concretos detectados en este repo
 
-1. `README.md` documenta `import_pes_db` con «501 equipos, 12.139 jugadores y 16 ligas
+1. `../README.md` documenta `import_pes_db` con «501 equipos, 12.139 jugadores y 16 ligas
    reales» a partir de la base de PES 2017, e `import_modern` «desde los CSV de
    Transfermarkt». El código no distribuye los datos, pero el README deja por escrito
    que el proyecto usa fuentes propietarias. Conviene reformularlo como importadores
@@ -393,7 +393,7 @@ datos reales, aunque localmente sirva para jugar. Nunca debe publicarse en el re
 
 Requisitos (verificados en Wikipedia:Reusing_Wikipedia_content) aplicados a este repo:
 
-1. Archivo `NOTICE` (o `docs/ATRIBUCIONES.md`) con: obra original, URL de la página,
+1. Archivo `NOTICE` (o un archivo de atribuciones dentro de `docs/`) con: obra original, URL de la página,
    autores (o enlace al historial), licencia (CC BY-SA 4.0) y URL de la licencia.
 2. Indicar si hubo modificaciones («adaptado de…», «datos normalizados y traducidos»).
 3. Las adaptaciones del material CC BY-SA deben quedar licenciadas bajo CC BY-SA 4.0.

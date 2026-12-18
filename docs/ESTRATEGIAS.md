@@ -383,6 +383,10 @@ Todo lo de esta sección es **[V]** sobre el árbol de trabajo al 2026-12-14
 (HEAD = `be0b010`, con `crates/rb-sim/src/tactics.rs` modificado por otro
 agente en curso).
 
+> **Foto histórica.** Las subsecciones 6.1 a 6.6 describen el estado del
+> 14/12/2026 y varias afirmaciones ya quedaron viejas. El estado vigente está
+> resumido en [6.7](#67-actualización-18122026), al final de la sección.
+
 ### 6.1 Datos
 
 `rb_data::Tactics` (`crates/rb-data/src/model.rs`):
@@ -460,6 +464,28 @@ HEAD **no existen** todavía; son parte de task-53.
 5. La UI de pausa no expone todos los campos; no hay pantalla de estrategia
    completa.
 6. No hay cambio automático de plan según marcador/minuto.
+
+### 6.7 Actualización 18/12/2026
+
+Estado vigente del sistema táctico, verificado en el árbol de trabajo:
+
+- **Instrucciones de equipo completas**: `TeamInstructions` tiene los 10 campos
+  (presión, línea, amplitud, ritmo, estilo, marcaje, trampa de offside,
+  agresividad, apoyo al ataque y fluidez) y 5 presets.
+- **Órdenes por jugador**: `TeamOrders`, `PlayerDuty`, `corner_role` y
+  `free_kick_role` existen y se serializan.
+- **Formaciones contextuales**: `FormationContext::ALL` con inicio, con pelota y
+  sin pelota, cada una editable y validada por separado.
+- **Balón parado**: roles de córner/tiro libre y playbook con biblioteca de
+  jugadas, asignación por tipo, zona y botón, y cambio de ejecutor en la ventana
+  de decisión (ver [PARTIDO.md](PARTIDO.md) §5.7–5.8).
+- **UI**: pantalla de Estrategia completa (Game Plan + playbook) además del
+  panel rápido de pausa y del editor de formación.
+- **Rival**: el entrenador IA reacciona al marcador y al desarrollo del partido.
+
+Las brechas 1, 2, 3 y 5 de 6.6 están cubiertas; siguen abiertas la separación
+entre zona de ataque y estilo (4) y el cambio automático de plan del equipo
+humano por marcador/minuto (6, el rival IA sí lo hace).
 
 ---
 

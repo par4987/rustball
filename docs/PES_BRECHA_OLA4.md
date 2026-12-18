@@ -99,7 +99,7 @@ Los offsets de `S`/`E` se calcularon en esta sesión con un script de lectura
 - Documentos leídos: `REGLAS_Y_REFERENCIAS.md`, `PES_INTELIGENCIA.md`,
   `PES_INTELIGENCIA_2.md`, `PES_HABILIDADES_IA.md`,
   `PES_FORMACIONES_TRANSICIONES.md`, `PES_GESTION_PLANTEL.md`,
-  `ESTRATEGIAS.md`, más `STATUS.md`/`DESIGN.md`.
+  `ESTRATEGIAS.md`, más `../STATUS.md`/`../DESIGN.md`.
 - Código: `crates/rb-sim` (motor, reglas, tácticas, IA sin balón, arquero,
   entrenamiento), `crates/rb-data` (modelo), `crates/rb-ui` (Game Plan,
   contratos, carrera, leyenda), `crates/rb-app` (controles, animación).

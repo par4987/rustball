@@ -1,13 +1,13 @@
 # Rustball · Estado del proyecto
 
 Resumen verificable del juego de fútbol en Rust con contenido propio.
-Última verificación: **17/12/2026**.
+Última verificación: **18/12/2026**.
 
 ## Verificación
 
 | Comprobación | Resultado |
 |---|---|
-| `cargo test --workspace --offline -- --list` | 2.316 tests listados (el conteo crece con cada ola) |
+| `cargo test --workspace --offline -- --list` | 2.493 tests listados (el conteo crece con cada ola) |
 | `cargo run -p rb-app -- demo` | `Temporada 2026 · 734 equipos · 13212 jugadores · 70 competiciones` · Validación: OK |
 
 La suite completa se corre con `cargo test --workspace --offline`.
@@ -18,31 +18,48 @@ La suite completa se corre con `cargo test --workspace --offline`.
 |---|---|
 | `rb-core` | matemática 2D, RNG determinista, JSON y fechas propios, clima |
 | `rb-data` | modelo editable, persistencia, formaciones de 3 contextos, estadios, importadores, pirámide, selecciones y presets |
-| `rb-comp` | fixtures, tablas, llaves, temporada completa y formatos personalizados |
-| `rb-sim` | motor de partido: física, IA, reglas, set pieces, tanda, entrenamiento, Game Plan |
-| `rb-render` | framebuffer, cancha/estadio, sprites, HUD moderno, escudos, clima, ventana Win32, presentación GPU y gamepad |
+| `rb-comp` | fixtures, tablas, llaves, temporada completa, formatos personalizados, draft, series, escalera y torneo local |
+| `rb-sim` | motor de partido: física, IA, reglas, set pieces, playbook, tanda, entrenamiento/academia, Game Plan, habilidades y moral de equipo |
+| `rb-render` | framebuffer, cancha/estadio, sprites, HUD moderno, escudos, clima, post-proceso, ventana Win32, presentación GPU y gamepad |
 | `rb-audio` | síntesis, mezcla, ambiente de clima/tribuna, relato y salida waveOut |
-| `rb-ui` | pantallas, modos offline, editor, carrera, leyenda y multijugador local |
-| `rb-app` | bucle de juego en ventana, CLI y consola interactiva |
+| `rb-ui` | pantallas, modos offline, editor, carrera, leyenda, multijugador local, torneo local, academia, escenarios, reglas party y perfil |
+| `rb-app` | bucle de juego en ventana, CLI, consola interactiva, LOD humano y animación en capas |
 
 ## Capacidades
 
-- **Modos offline**: amistoso, competición con progreso guardado, carrera de
-  técnico, ser leyenda, entrenamiento jugable y editor completo (equipos,
-  jugadores, competiciones, reglas, formaciones).
+- **Modos offline**: amistoso (con reglas party), competición con progreso
+  guardado, torneo local de 2 a 4 humanos, carrera de técnico, ser leyenda,
+  entrenamiento jugable, academia con medallas y estrellas, escenarios de
+  práctica, y editor completo (equipos, jugadores, competiciones, reglas,
+  formaciones).
 - **Modos de competición**: además de temporada y formatos personalizados, el
   motor resuelve draft, series al mejor de X y escalera por divisiones.
 - **Multijugador local de 1 a 4 humanos** (`MAX_HUMAN_SLOTS = 4`): cinco modos
   (1P vs PC, 1v1, co-op, 2v1 y 2v2) con dos bloques de teclado y dos gamepads.
+- **Perfil local**: medallas por actividad (bronce/plata/oro), récords y
+  estadísticas acumuladas, guardado en `saves/profile.json`.
+- **Reglas party**: serie al mejor de 1/3/5/7, sorteo de equipos, sin offside,
+  faltas o tarjetas opcionales, primero a N goles, gol de oro y preset de balón.
+- **Escenarios y academia**: 10 escenarios del catálogo con objetivos y
+  estrellas (más escenarios pegados por código compartible) y sesiones de
+  academia con dificultad, duración y medalla.
+- **Carrera profunda**: decisiones semanales, charla al plantel, cuerpo técnico
+  con bonificaciones, confianza de la dirigencia y ofertas para dirigir
+  selecciones nacionales.
 - **Formaciones con 3 contextos** (`FormationContext::ALL`): inicio, con pelota y
   sin pelota, editables por separado y validadas.
 - **Posiciones secundarias**: rendimiento pleno en el puesto natural y reducido
   por afinidad en los alternativos declarados.
 - **Playbook de pelota parada**: biblioteca de hasta cinco jugadas por equipo,
-  asignación por tipo de jugada, zona y botón, y transición de salida con
-  histéresis y tope de tiempo.
+  asignación por tipo de jugada, zona y botón, cambio de ejecutor en la ventana
+  de decisión, y transición de salida con histéresis y tope de tiempo.
 - **Cambios y convocatoria configurables**: cambios, ventanas, banco, convocados,
   ventanas extra en alargue y cambios de emergencia.
+- **Habilidades de jugador con efecto real**: pase incisivo, tiro colocado,
+  trivela, anticipación, primer toque, marcaje, cabezazo, velocidad, físico,
+  líder, especialista en penales y reflejos de arquero.
+- **Moral de equipo**: sube y baja con los eventos del partido, decae con el
+  reloj, se resetea a medias en el entretiempo y afecta decisiones acotadas.
 - **Estrategia avanzada**: Game Plan con instrucciones de equipo (10 campos),
   órdenes por jugador (rol, deberes, funciones en pelota parada) y 5 presets.
 - **Ciclo de vida del plantel**: desarrollo por edad con pico 24-28, retiro
@@ -53,7 +70,8 @@ La suite completa se corre con `cargo test --workspace --offline`.
 - **Presentación**: HUD por widgets (cursor, anillo de dirección con potencia,
   radar translúcido, tarjetas y panel de datos con estadísticas, fatiga y
   momentum), 13 cámaras, animación en capas, repeticiones, intro y resumen con
-  MVP, y vibración del gamepad.
+  MVP, vibración del gamepad, post-proceso en shaders (GPU y software) y LOD
+  humano con fundido.
 - **Pantalla completa con resolución**: `F10` abre el menú de resoluciones del
   monitor, `F11`/`Alt+Enter` alterna; arranca en fullscreen 720p y se guarda en
   `saves/display.json`.
@@ -72,7 +90,7 @@ validación OK, según `cargo run -p rb-app -- demo`.
 
 ## Pendientes conocidos
 
-- HUD por encima de las mallas 3D y medición GPU vs software en partido completo.
+- Medición GPU vs software en partido completo.
 - Animaciones más ricas (más poses, transiciones y festejos en cancha).
 - IA de compañeros más profunda (triangulaciones, rupturas coordinadas).
 - Más contenido de ligas y competiciones con datos propios o abiertos.

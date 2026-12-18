@@ -10,7 +10,7 @@ Convenciones:
 - Rutas relativas a `rustball/`.
 - `archivo:línea` remite al código que respalda cada afirmación.
 - Los números de línea son una foto del código leído al escribir este documento
-  (17/12/2026). `crates/rb-sim/src/engine.rs` está en edición concurrente, así
+  (18/12/2026). `crates/rb-sim/src/engine.rs` está en edición concurrente, así
   que una línea puede correrse: el nombre de la función o del módulo citado al
   lado es la referencia estable.
 - Lo que no se pudo determinar con el código se marca como **desconocido** al
@@ -287,6 +287,68 @@ repeticiones por reinicio (`:4355-4357`) y `MAX_PENALTY_RETAKES = 3`
 en cada reinicio (`:2728`), y en una pelota parada humana `update_ai` vuelve a
 mantener a los rivales a 9.15 m (`:4852-4872`).
 
+### 5.7 Playbook de pelota parada
+
+Una jugada preparada (`SetPlay`, `crates/rb-sim/src/playbook.rs`) es un guion de
+córner, tiro libre o lateral: qué rol cumple cada jugador en el área
+(`PlayRole`), con qué demora se mueve, quién es el destinatario preferido del
+centro y con qué id numérico se guarda. La `PlayLibrary` colecciona hasta cinco
+jugadas activas por equipo y `PlayAssignments` decide cuál sale según:
+
+- el tipo de jugada (`PlayKind`: córner, tiro libre o lateral),
+- la zona (`PlayZone`: lado izquierdo/derecho visto por el atacante y sector
+  defensivo/medio/ofensivo; `classify_zone` normaliza el córner a zona
+  ofensiva), y
+- el botón que se aprieta, sin mezclarse con los botones de remate o pase.
+
+La ejecución arma los movimientos y los señuelos de la jugada y busca al
+destinatario con el centro. Después del remate, `PlayTransition` mantiene la
+fase extendida mientras el equipo atacante conserve la pelota en zona de
+ataque, con histéresis para que un microtoque no desarme la jugada (0,35 s de
+posesión sostenida, 0,8 s de gracia por pérdida) y un tope de tiempo de 12 s
+(`PLAY_EXTENDED_MAX`). Si pierde la pelota, sale por la línea o el fondo, o se
+agota el tope, se rearma la formación habitual.
+
+La capa de UI (`crates/rb-ui/src/playbook.rs`) comparte el editor entre la
+pantalla de Estrategia y el HUD: `PlaybookEditor` para la biblioteca y la matriz
+de asignación, `PlaybookLayout` para dibujo e hit-test, `PlaybookBook` para
+persistir por equipo en `saves/playbooks.txt` y `PlaybookHud` para mostrar la
+jugada activa y sus botones durante el partido.
+
+### 5.8 Cambio de ejecutor
+
+En la ventana de decisión de pelota parada se puede cambiar quién ejecuta:
+`eligible_set_piece_takers` arma la lista de elegibles,
+`select_set_piece_taker` elige uno y `rotate_set_piece_taker` avanza/retrocede.
+Las entradas son `taker_next`/`taker_prev`; sólo una ranura humana ejecuta y
+sólo una elige la estirada del arquero en un penal.
+
+La ventana dura **10 segundos reales** por defecto
+(`SET_PIECE_SECONDS_DEFAULT`), se configura por partido
+(`configure_set_piece_decision`) y al vencer `auto_take_set_piece` la resuelve
+la IA. El saque inicial conserva su ventana corta de 3 s.
+
+### 5.9 Ventanas de cambio y convocatoria
+
+Las reglas de partido (`CompetitionRules`, `crates/rb-data/src/model.rs`) cuentan
+los cambios dos veces: por cantidad (`substitutions`, 5 por defecto) y por
+**ventanas** (`substitution_windows`, 3 por defecto). Las reglas configurables
+son:
+
+| campo | efecto |
+|---|---|
+| `substitutions` | cambios máximos por equipo |
+| `bench_size` | jugadores en el banco (12 por defecto) |
+| `substitution_windows` | interrupciones en las que se pueden hacer cambios |
+| `extra_time_sub_windows` | ventanas extra cuando hay alargue (1 por defecto) |
+| `half_time_window` | el entretiempo no consume ventana |
+| `emergency_substitutions` | lesión o arquero expulsado no consumen ventana |
+| `max_matchday_squad` | convocados por partido; `0` = 11 titulares + banco |
+
+Todos los cambios hechos en la misma interrupción comparten ventana, y
+`SubstitutionReason` distingue el cambio táctico del de emergencia (lesión o
+arquero expulsado).
+
 ---
 
 ## 6. Reglas implementadas
@@ -524,6 +586,28 @@ además ante un gol, una expulsión o el descanso (`crates/rb-sim/src/coach.rs:9
   fijado ("Ser leyenda": `lock_human_player`, `:1870`).
 - Tras un pase, el control acompaña al receptor durante `AUTO_CHASE_SECONDS`
   (`:626-628`, `:2152-2169`).
+
+### 7.6 Habilidades de jugador
+
+El catálogo es `PlayerSkill` (`crates/rb-sim/src/skills.rs`), un bitmask de 12
+habilidades que el motor consulta en la jugada concreta: pase incisivo (menos
+error entre líneas), tiro colocado, trivela (más comba en remates y centros),
+anticipación, primer toque, marcaje, cabezazo, velocidad, físico, líder
+(mejora leve a los compañeros cercanos), especialista en penales y reflejos de
+arquero. Cada uso se registra en `stats.skill_usage` por equipo, así que el
+efecto es medible en el resumen del partido.
+
+### 7.7 Moral de equipo
+
+`TeamEmotion` (`crates/rb-sim/src/emotion.rs`) acumula una moral acotada a
+`-1..=1` por equipo. Los eventos del partido la mueven con magnitudes fijas:
+gol propio `+0.20`, gol en contra `-0.20`, atajada `+0.05`, palo `+0.03`,
+amarilla `-0.05`, roja `-0.15`, penal convertido `+0.15`, penal errado `-0.10`,
+entre otros. La moral decae hacia 0 con el reloj, se resetea a medias en el
+entretiempo y también la mueve la charla técnica. No reemplaza al `momentum`:
+se suman sin duplicar la misma fuente y su efecto es un factor multiplicativo
+leve acotado a `0.97..=1.03` sobre agresividad, precisión de pase, sprint y
+anticipación.
 
 ---
 

@@ -1,0 +1,134 @@
+# Modos y progreso
+
+Mapa de los modos offline, el multijugador local y lo que se guarda entre
+partidas. Es la vista de juego; la arquitectura de los crates está en
+[ARQUITECTURA.md](ARQUITECTURA.md) y el motor en [PARTIDO.md](PARTIDO.md).
+
+## 1. Amistoso y reglas party
+
+El amistoso arma el partido desde la previa (`prematch`) y el Game Plan. Antes
+de jugar se eligen los controles y, si se quiere, las **reglas party**
+(`crates/rb-ui/src/party.rs`):
+
+| Opción | Valores |
+|---|---|
+| Serie | al mejor de 1, 3, 5 o 7 partidos |
+| Equipos | elegidos a mano o sorteados |
+| Offside / faltas / tarjetas / laterales | se pueden desactivar por separado |
+| Primero a N goles | sin límite (tiempo completo), 1, 2, 3 o 5 |
+| Gol de oro | alargue que termina con el primer gol |
+| Balón | preset de física del balón |
+
+La serie lleva la cuenta de victorias con `SeriesState` de `rb-comp` y termina
+cuando un lado llega a las victorias necesarias. Las mismas reglas alimentan los
+`MatchModifiers` que recibe el motor de `rb-sim`.
+
+## 2. Multijugador local (1 a 4 humanos)
+
+`MAX_HUMAN_SLOTS = 4`. Cada ranura tiene su dispositivo (dos bloques de teclado
+y hasta dos gamepads) y su color. Los modos son:
+
+- **1P vs PC**.
+- **1v1**.
+- **Co-op (2 vs PC)**: dos humanos en el mismo equipo.
+- **2v1**: dos humanos juntos contra uno.
+- **2v2**: dos humanos por equipo.
+
+La asignación de controles se hace en `ControlsSetup` y se valida contra los
+dispositivos disponibles (un 2v2 pide cuatro dispositivos).
+
+## 3. Torneo local
+
+Un torneo entre amigos en la misma máquina (`crates/rb-comp/src/local.rs`):
+
+- De **2 a 4 humanos**, cada uno con su equipo; la grilla se completa hasta
+  **8 equipos** con IA si se pide `ai_fill`.
+- Formatos: **liga**, **eliminación directa** o **grupos + eliminación**.
+- Una o dos ruedas (ida y vuelta) en liga, grupos y llave.
+- Si una serie de la llave queda empatada se define con penales.
+- Se puede guardar y reanudar: el JSON guarda especificación, participantes y
+  la temporada interna; tablas y llave se reconstruyen al cargar.
+- Mismo mundo + misma semilla ⇒ mismo sorteo y mismo calendario.
+
+## 4. Competiciones
+
+Además de la temporada y de las competiciones personalizadas, el motor resuelve:
+
+- **Draft** (`rb-comp/src/draft.rs`): draft serpentina entre dos mánagers.
+- **Series** (`rb-comp/src/series.rs`): al mejor de X.
+- **Escalera** (`rb-comp/src/ladder.rs`): ascenso y descenso por divisiones.
+
+## 5. Carrera
+
+Carrera de técnico multi-temporada (`crates/rb-ui/src/career.rs`): una jornada
+es una fecha del calendario, el mercado usa el presupuesto del club, el plantel
+respeta mínimos y máximos, y la dirigencia fija objetivos con premios.
+
+La **semana de trabajo** (`CareerWeek`, `career_events`) agrega:
+
+- **Decisiones semanales** y charla al plantel con tono y efecto (moral,
+  confianza de la dirigencia).
+- **Cuerpo técnico** (`CoachingStaff`): bonificaciones de desarrollo, de charla
+  y de confianza.
+- **Confianza de la dirigencia** acotada, que sube o baja con resultados y
+  decisiones.
+- **Ofertas de selecciones nacionales**: se aceptan en pretemporada y se
+  dirigen en paralelo al club.
+
+Las carreras se guardan en `saves/careers/`.
+
+## 6. Ser leyenda
+
+Modo de carrera de un jugador creado por el usuario (`crates/rb-ui/src/legend.rs`):
+progresión, estadísticas, mercado y premios del personaje, con la misma base de
+temporadas que la carrera de técnico.
+
+## 7. Entrenamiento y academia
+
+El entrenamiento jugable usa la misma física del partido. La **academia**
+(`crates/rb-ui/src/academy.rs` + `rb_sim::TrainingAcademy`) elige:
+
+| Campo | Opciones |
+|---|---|
+| Ejercicio | Remate, Tiro libre, Pases, Gambeta, Velocidad, Arquero, Penal, Definición con presión y Arena libre |
+| Dificultad | Beginner, Amateur, Regular, Professional, Top Player, Superstar |
+| Duración | 30, 60, 90 o 120 segundos (la arena libre no tiene reloj) |
+
+Cada ejercicio tiene umbrales de medalla (bronce/plata/oro) y estrellas. El
+resultado se guarda en el perfil local.
+
+## 8. Escenarios
+
+Un escenario es un partido que arranca en un minuto y marcador a medida con un
+objetivo (`rb-sim/src/scenario.rs`). El catálogo inicial tiene **10 desafíos**
+(`SCENARIO_CATALOG`) con tres criterios de estrellas cada uno, desde remontadas
+hasta mantener el arco en cero. Un escenario se puede compartir con un código
+corto y pegar en el navegador de escenarios.
+
+## 9. Perfil local
+
+El perfil es único por instalación y vive en `saves/profile.json`
+(`crates/rb-ui/src/profile.rs`). Guarda medallas, récords y estadísticas de:
+
+| Actividad | Medallas (bronce/plata/oro) |
+|---|---|
+| Entrenamiento | 30 / 90 / 200 |
+| Amistoso | 1 / 5 / 15 |
+| Competición | 1 / 3 / 8 |
+| Carrera | 2 / 5 / 12 |
+| Leyenda | 2 / 5 / 12 |
+| Desafíos | 1 / 5 / 15 |
+
+Además lleva récords por ejercicio, escenario, academia, escalera y series. La carga
+es tolerante: si el archivo falta o está corrupto se arranca con un perfil vacío,
+y el guardado es atómico (`.tmp` + rename).
+
+## 10. Archivos guardados
+
+Todos cuelgan de `saves/`:
+
+- Mundos y partidas de competición: `<nombre>.json`.
+- Carreras: `careers/<nombre>.json`.
+- Perfil local: `profile.json`.
+- Libro de playbook por equipo: `playbooks.txt`.
+- Preferencia de pantalla: `display.json`.

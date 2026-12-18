@@ -52,7 +52,7 @@ Más capturas y la demo animada: github.com/par4987/rustball/tree/main/docs/medi
 ## Descripción para el formulario (≤500 caracteres)
 
 ```
-Rustball is a complete offline football game written in Rust: own match engine (physics, AI, full rulebook), software + wgpu renderer, tactics system, commentary, local multiplayer up to 2v2, career, legend mode, competitions and editor. Built end-to-end with SubQ Savant inside DeepSeek Harness, working over the entire workspace at once without chunking the codebase.
+Rustball is a complete offline football game in Rust: own match engine (physics, AI, full rulebook), software + wgpu renderer with shader post-processing, tactics and set-piece playbook, Argentine TTS commentary, local multiplayer up to 2v2, local tournaments, career with staff and national teams, academy, scenarios, profile medals, competitions and editor. Built with SubQ Savant in DeepSeek Harness over the whole workspace without chunking.
 ```
 
 ## Datos que pide el formulario
@@ -115,6 +115,18 @@ Repo: github.com/par4987/rustball
 ```
 
 Adjuntar `menu_main.png` o `intro.png`.
+
+### 6. Modos y progreso
+
+```
+More ways to play: local tournaments for 2-4 humans, party rules (best-of series, no-offside, first to N, golden goal), practice scenarios, a training academy with medals, and a local profile with records.
+
+Career got deeper too: weekly decisions, coaching staff, board confidence and national-team offers.
+
+#BuiltWithSavant
+```
+
+Adjuntar `menu.gif`, `tactics.gif`, `setpiece.gif` o `celebration.gif` de `docs/media/social/`.
 
 ## Antes de publicar
 

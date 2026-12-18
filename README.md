@@ -7,13 +7,21 @@ sin motor externo. Equipos, jugadores, escudos y ligas se generan por código.
 ## Lo que hay
 
 **Modos offline**
-- Amistoso, competición (con progreso guardado), carrera de técnico, ser leyenda,
-  entrenamiento jugable y editor completo de equipos, jugadores, competiciones,
-  reglas y formaciones.
+- Amistoso (con **reglas party**: serie al mejor de 1/3/5/7, sorteo de equipos,
+  sin offside/faltas/tarjetas opcionales, primero a N goles, gol de oro y preset
+  de balón), competición (con progreso guardado), **torneo local de 2 a 4
+  humanos**, carrera de técnico, ser leyenda, entrenamiento jugable,
+  **academia con medallas y estrellas**, **escenarios de práctica** y editor
+  completo de equipos, jugadores, competiciones, reglas y formaciones.
 - El motor de competiciones además resuelve **draft**, **series al mejor de X** y
   **escalera por divisiones** (`rb-comp`).
 - **Multijugador local de 1 a 4 humanos** (dos bloques de teclado y dos gamepads):
   1P vs PC, 1v1, co-op, 2v1 y 2v2, con controles asignables por jugador.
+- **Perfil local de progreso**: medallas por actividad (bronce, plata, oro),
+  récords y estadísticas acumuladas en `saves/profile.json`.
+- **Carrera profunda**: decisiones semanales, charla al plantel, cuerpo técnico
+  con bonificaciones, confianza de la dirigencia y ofertas para dirigir
+  selecciones nacionales.
 
 **Partido**
 - Reglas de juego (IFAB): offside, faltas, tarjetas, expulsiones, penales y tanda
@@ -25,11 +33,17 @@ sin motor externo. Equipos, jugadores, escudos y ligas se generan por código.
   13 cámaras, repeticiones, intro y resumen con MVP.
 - **Playbook de pelota parada**: hasta cinco jugadas por equipo (córner, tiro
   libre y lateral) con roles por jugador, asignación por tipo de jugada, zona y
-  botón, y transición que mantiene al equipo en el área mientras conserve la
-  pelota.
+  botón, **cambio de ejecutor** en la ventana de decisión y transición que
+  mantiene al equipo en el área mientras conserve la pelota.
 - **Cambios y convocatoria configurables**: cantidad de cambios, ventanas,
   banco, convocados por partido, ventanas extra en alargue y cambios de
   emergencia por lesión o arquero expulsado.
+- **Habilidades de jugador con efecto real**: pase incisivo, tiro colocado,
+  trivela, anticipación, primer toque, marcaje, cabezazo, velocidad, físico,
+  líder, especialista en penales y reflejos de arquero.
+- **Moral de equipo**: reacciona a los eventos del partido (goles, atajadas,
+  palos, tarjetas, penales), decae con el reloj, se resetea a medias en el
+  entretiempo y afecta decisiones con un factor acotado.
 - **HUD moderno por widgets**: cursor del jugador controlado, anillo direccional
   con barra de potencia, radar translúcido, tarjetas y panel de datos con
   estadísticas, fatiga y momentum de cada equipo.
@@ -57,6 +71,9 @@ sin motor externo. Equipos, jugadores, escudos y ligas se generan por código.
   mantenimiento y factor de hinchada.
 - **Animación en capas**: locomoción, fintas y acciones mezcladas por parte del
   cuerpo, sin que una capa pise las articulaciones de otra.
+- **Post-proceso en shaders** (corrección de color, viñeta y bloom) tanto en GPU
+  como en software, y **LOD humano** con fundido entre malla de detalle alto y
+  bajo según el tamaño en pantalla.
 
 ## Compilar y probar
 
@@ -120,7 +137,8 @@ En multijugador el segundo bloque de teclado usa el numérico (`Num0` pasar,
 Más detalle en [DESIGN.md](DESIGN.md) y [STATUS.md](STATUS.md). La arquitectura
 real del código (crates, dependencias y flujo de datos de un frame y de un
 partido) está en [docs/ARQUITECTURA.md](docs/ARQUITECTURA.md), y el motor de
-partido paso a paso en [docs/PARTIDO.md](docs/PARTIDO.md).
+partido paso a paso en [docs/PARTIDO.md](docs/PARTIDO.md). Los modos offline y
+el progreso guardado están en [docs/MODOS_Y_PROGRESO.md](docs/MODOS_Y_PROGRESO.md).
 
 ## Contenido y datos
 
@@ -163,7 +181,14 @@ estadios, con verificación continua contra la suite de tests del workspace.
 
 ![Partido jugable](docs/media/match_play.png)
 
+![Perfil local con medallas](docs/media/profile.png)
+
+![Asignación del playbook de pelota parada](docs/media/playbook_assignment.png)
+
 ![Demo animada](docs/media/demo.gif)
+
+Más capturas en `docs/media/` y GIFs cortos en `docs/media/social/` (menú,
+táctica, pelota parada y festejo).
 
 ## Licencia
 
