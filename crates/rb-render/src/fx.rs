@@ -16,7 +16,10 @@ use rb_core::math::Vec2;
 
 use crate::color::Color;
 use crate::framebuffer::Framebuffer;
-use crate::pitch::{Camera, Vec3, PITCH_LENGTH, PITCH_WIDTH};
+use crate::pitch::{
+    corner_flags, Camera, Vec3, GOAL_NET_DEPTH, GOAL_POST_HEIGHT, GOAL_WIDTH, PITCH_LENGTH,
+    PITCH_WIDTH,
+};
 use crate::raster3d::Lighting;
 
 // ---------------------------------------------------------------------------
@@ -257,7 +260,175 @@ pub fn draw_wet_sheen(fb: &mut Framebuffer, camera: &Camera, style: &SurfaceStyl
     for puddle in puddle_layout(style) {
         draw_puddle(fb, camera, vp, puddle, wetness);
     }
+    draw_structure_reflections(fb, camera, style);
     draw_glints(fb, camera, vp, wetness, style.seed, style.specular());
+}
+
+/// Reflejos de las estructuras del campo (arcos, red y banderines) sobre el
+/// césped húmedo y los charcos.
+///
+/// Cada punto de la estructura se refleja respecto del plano del césped
+/// (`z -> -z`) y se proyecta con la misma cámara: el reflejo cae exactamente
+/// debajo del objeto, se estira con la perspectiva y se desvanece con la
+/// altura reflejada. Sobre un charco el reflejo se refuerza (el agua es un
+/// espejo); sobre césped sólo húmedo queda una insinuación.
+pub fn draw_structure_reflections(fb: &mut Framebuffer, camera: &Camera, style: &SurfaceStyle) {
+    let wetness = style.wetness();
+    if wetness <= 0.15 {
+        return;
+    }
+    let vp = viewport(fb);
+    // Contornos de charco: se calculan una vez y se reusan por cada reflejo.
+    let puddles: Vec<Vec<(i32, i32)>> = puddle_layout(style)
+        .iter()
+        .filter_map(|puddle| {
+            puddle_polygon(
+                camera,
+                vp,
+                puddle.center,
+                puddle.radius,
+                puddle.phase,
+                1.0,
+                Vec2::ZERO,
+            )
+        })
+        .collect();
+    let inside_puddle =
+        |x: i32, y: i32| puddles.iter().any(|poly| point_in_polygon((x, y), poly));
+
+    let post_color = Color::rgb(226, 234, 228);
+    let net_color = Color::rgb(188, 202, 196);
+    for (line_x, inward) in [(0.0f32, 1.0f32), (PITCH_LENGTH, -1.0)] {
+        let y0 = (PITCH_WIDTH - GOAL_WIDTH) * 0.5;
+        let y1 = (PITCH_WIDTH + GOAL_WIDTH) * 0.5;
+        // Postes y travesaño.
+        for y in [y0, y1] {
+            reflect_segment(
+                fb,
+                camera,
+                vp,
+                Vec3::new(line_x, y, 0.0),
+                Vec3::new(line_x, y, GOAL_POST_HEIGHT),
+                post_color,
+                wetness,
+                &inside_puddle,
+            );
+        }
+        reflect_segment(
+            fb,
+            camera,
+            vp,
+            Vec3::new(line_x, y0, GOAL_POST_HEIGHT),
+            Vec3::new(line_x, y1, GOAL_POST_HEIGHT),
+            post_color,
+            wetness,
+            &inside_puddle,
+        );
+        // Red: verticales del fondo y una horizontal, más tenues.
+        for k in 1..6 {
+            let t = k as f32 / 6.0;
+            let y = y0 + (y1 - y0) * t;
+            reflect_segment(
+                fb,
+                camera,
+                vp,
+                Vec3::new(line_x + inward * GOAL_NET_DEPTH, y, 0.0),
+                Vec3::new(line_x + inward * GOAL_NET_DEPTH, y, GOAL_POST_HEIGHT - 0.44),
+                net_color,
+                wetness * 0.75,
+                &inside_puddle,
+            );
+        }
+    }
+    // Banderines de córner: palo y triángulo de tela.
+    for flag in corner_flags() {
+        reflect_segment(
+            fb,
+            camera,
+            vp,
+            flag.base,
+            flag.pole_top,
+            Color::rgb(232, 232, 224),
+            wetness * 0.9,
+            &inside_puddle,
+        );
+        for edge in 0..3 {
+            reflect_segment(
+                fb,
+                camera,
+                vp,
+                flag.cloth[edge],
+                flag.cloth[(edge + 1) % 3],
+                Color::rgb(230, 198, 52),
+                wetness * 0.8,
+                &inside_puddle,
+            );
+        }
+    }
+}
+
+/// Refleja un segmento del mundo respecto del césped y lo dibuja partido en
+/// tramos, con más intensidad donde cae sobre un charco.
+#[allow(clippy::too_many_arguments)]
+fn reflect_segment(
+    fb: &mut Framebuffer,
+    camera: &Camera,
+    vp: (u32, u32),
+    base: Vec3,
+    top: Vec3,
+    color: Color,
+    wetness: f32,
+    inside_puddle: &impl Fn(i32, i32) -> bool,
+) {
+    // El plano del césped es z = 0: reflejar es negar la altura.
+    let Some(a) = camera.project_point(Vec3::new(base.x, base.y, -base.z), vp) else {
+        return;
+    };
+    let Some(b) = camera.project_point(Vec3::new(top.x, top.y, -top.z), vp) else {
+        return;
+    };
+    if !a.x.is_finite() || !a.y.is_finite() || !b.x.is_finite() || !b.y.is_finite() {
+        return;
+    }
+    let length = ((a.x - b.x).powi(2) + (a.y - b.y).powi(2)).sqrt();
+    let steps = (length / 6.0).clamp(1.0, 8.0) as usize;
+    for step in 0..steps {
+        let t0 = step as f32 / steps as f32;
+        let t1 = (step + 1) as f32 / steps as f32;
+        let x0 = a.x + (b.x - a.x) * t0;
+        let y0 = a.y + (b.y - a.y) * t0;
+        let x1 = a.x + (b.x - a.x) * t1;
+        let y1 = a.y + (b.y - a.y) * t1;
+        let mid_x = ((x0 + x1) * 0.5) as i32;
+        let mid_y = ((y0 + y1) * 0.5) as i32;
+        let on_puddle = inside_puddle(mid_x, mid_y);
+        // El reflejo pierde fuerza a medida que se aleja del punto de apoyo.
+        let height_fade = 1.0 - (t0 + t1) * 0.5 * 0.55;
+        let alpha = wetness * if on_puddle { 0.32 } else { 0.10 } * height_fade;
+        if alpha < 0.01 {
+            continue;
+        }
+        fb.blend_line_aa(x0, y0, x1, y1, color, alpha);
+    }
+}
+
+/// Punto dentro de un polígono (ray casting): para recortar reflejos a charcos.
+fn point_in_polygon(point: (i32, i32), polygon: &[(i32, i32)]) -> bool {
+    if polygon.len() < 3 {
+        return false;
+    }
+    let (px, py) = (point.0 as f32 + 0.5, point.1 as f32 + 0.5);
+    let mut inside = false;
+    let mut j = polygon.len() - 1;
+    for i in 0..polygon.len() {
+        let (xi, yi) = (polygon[i].0 as f32, polygon[i].1 as f32);
+        let (xj, yj) = (polygon[j].0 as f32, polygon[j].1 as f32);
+        if (yi > py) != (yj > py) && px < (xj - xi) * (py - yi) / (yj - yi) + xi {
+            inside = !inside;
+        }
+        j = i;
+    }
+    inside
 }
 
 /// Reflejo de la tribuna/césped lejano: banda que se oscurece hacia el
@@ -294,7 +465,7 @@ fn draw_far_reflection(fb: &mut Framebuffer, camera: &Camera, vp: (u32, u32), we
 ///
 /// `scale` encoge el contorno (para la capa de brillo interior) y `offset`
 /// corre el centro en metros.
-fn puddle_polygon(
+pub(crate) fn puddle_polygon(
     camera: &Camera,
     vp: (u32, u32),
     center: Vec2,
@@ -1368,5 +1539,58 @@ mod tests {
         }
         let per_frame = start.elapsed().as_secs_f64() * 1000.0 / frames as f64;
         println!("23 sombras por cuadro (1280x720): {per_frame:.3} ms/cuadro");
+    }
+
+    #[test]
+    fn structure_reflections_appear_only_on_wet_ground_and_are_deterministic() {
+        // Cámara cerca del arco izquierdo: el arco y los banderines entran en
+        // cuadro, que es cuando el reflejo tiene sentido.
+        let camera = Camera::broadcast(Vec2::new(4.0, PITCH_WIDTH * 0.5));
+        let mut dry = grass_frame(640, 360);
+        let before = dry.clone();
+        draw_structure_reflections(&mut dry, &camera, &SurfaceStyle::default());
+        assert_eq!(dry.pixels(), before.pixels(), "cancha seca: sin reflejos");
+
+        let wet = SurfaceStyle::wet(0.9);
+        let mut a = grass_frame(640, 360);
+        let mut b = grass_frame(640, 360);
+        draw_structure_reflections(&mut a, &camera, &wet);
+        draw_structure_reflections(&mut b, &camera, &wet);
+        assert_eq!(a.pixels(), b.pixels(), "debe ser determinista");
+        let painted = diff_count(&a, &before);
+        assert!(
+            painted > 40,
+            "el reflejo de arco/banderín debe verse: {painted} px"
+        );
+        // Más agua, reflejo más marcado.
+        let brightness = |fb: &Framebuffer| -> u64 {
+            fb.pixels()
+                .iter()
+                .map(|p| (((p >> 16) & 0xFF) + ((p >> 8) & 0xFF) + (p & 0xFF)) as u64)
+                .sum()
+        };
+        let mut wetter = grass_frame(640, 360);
+        draw_structure_reflections(&mut wetter, &camera, &SurfaceStyle::wet(1.0));
+        assert!(brightness(&wetter) >= brightness(&a));
+        // Framebuffers chicos no rompen.
+        let mut tiny = Framebuffer::new(3, 3);
+        draw_structure_reflections(&mut tiny, &camera, &wet);
+    }
+
+    /// Test de costo, a demanda: `cargo test -p rb-render --offline
+    /// wet_structure_reflection_cost_report -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn wet_structure_reflection_cost_report() {
+        let camera = camera();
+        let style = SurfaceStyle::wet(0.8);
+        let mut fb = grass_frame(1280, 720);
+        let frames = 200;
+        let start = std::time::Instant::now();
+        for _ in 0..frames {
+            draw_structure_reflections(std::hint::black_box(&mut fb), &camera, &style);
+        }
+        let per_frame = start.elapsed().as_secs_f64() * 1e6 / frames as f64;
+        println!("Reflejos de estructuras por cuadro (1280x720): {per_frame:.1} μs");
     }
 }

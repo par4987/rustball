@@ -78,6 +78,9 @@ pub struct StadiumStyle {
     /// Intensidad extra de flashes de cámara 0..1 (0 = los destellos normales,
     /// 1 = ráfaga de fotógrafos en el momento del gol).
     pub camera_flash: f32,
+    /// Densidad de niebla 0..1: bruma sobre las tribunas y el haz de las torres.
+    /// Con 0 no se dibuja nada (el costo es cero cuando el clima es despejado).
+    pub fog: f32,
     /// Marcador del jumbotrón; `None` no lo dibuja.
     pub scoreboard: Option<Scoreboard>,
 }
@@ -148,6 +151,7 @@ impl Default for StadiumStyle {
             end_tier_rise: 2.0,
             wind: 0.32,
             camera_flash: 0.0,
+            fog: 0.0,
             scoreboard: None,
         }
     }
@@ -170,6 +174,7 @@ impl StadiumStyle {
                 halo_strength: 0.38,
                 ground: Color::rgb(34, 72, 34),
                 wind: 0.20,
+                fog: 0.10,
                 ..base
             },
             // Lluvia fría: cielo plomizo y luces más azules y débiles.
@@ -180,6 +185,7 @@ impl StadiumStyle {
                 halo_strength: 0.20,
                 ground: Color::rgb(18, 46, 30),
                 wind: 0.70,
+                fog: 0.62,
                 ..base
             },
             // Nieve: aire gris claro, sin halo marcado.
@@ -190,6 +196,7 @@ impl StadiumStyle {
                 halo_strength: 0.26,
                 ground: Color::rgb(30, 58, 38),
                 wind: 0.45,
+                fog: 0.46,
                 ..base
             },
         }
@@ -931,31 +938,100 @@ fn draw_crowd_face(
                         }
                     }
                 }
-                // Primeras filas (las más cercanas a cámara): la persona se
-                // dibuja como silueta entera -cabeza, hombros y brazos- en vez
-                // de un puñado de píxeles sueltos. El color se oscurece hacia
-                // la tribuna para que se lea como público a contraluz.
-                // El recorte es el mismo de la franja de presentación: la
-                // silueta no puede pisar la cancha ni salirse del cuadro.
-                if p.scale > 7.0 && row < 3 && py + 1 < cutoff && px > 0 && px + 2 < vp.0 as i32 {
-                    let silhouette = color.shade(0.50).lerp(style.stand_front, 0.30);
-                    let bob = i32::from(wave > 0.7);
-                    for shoulder in -1..=2 {
-                        fb.put_pixel(px + shoulder, py + 1, silhouette);
-                    }
-                    // Brazos levantados: suben con la ola de la tribuna.
-                    let arm = 2 + (wave * 3.0) as i32;
-                    for step in 1..=arm {
-                        let shade = 0.82 + 0.05 * step as f32;
-                        fb.put_pixel(px - 1, py - step - bob, silhouette.shade(shade));
-                        fb.put_pixel(px + 2, py - step - bob, silhouette.shade(shade));
-                    }
-                    // Cabeza un píxel más arriba que los hombros.
-                    fb.put_pixel(px, py - 1 - bob, head.shade(0.95));
-                    fb.put_pixel(px + 1, py - 1 - bob, head.shade(0.85));
+                // Primeras filas (las más cercanas a cámara): silueta orgánica
+                // completa -cabeza, cuello, hombros, brazos y bufanda- en vez de
+                // un puñado de píxeles sueltos.
+                if p.scale > 7.0 && row < 3 {
+                    draw_near_fan(fb, px, py, color, head, h, wave, time, wind, style, cutoff, vp);
                 }
             }
         }
+    }
+}
+
+/// Silueta de un hincha de las primeras filas.
+///
+/// Sólo se llama para asientos que proyectan grandes (primeras filas), así que
+/// el costo extra está acotado a unas pocas decenas de personas por cuadro. La
+/// forma sale de hashes estables del asiento: contextura, brazos levantados,
+/// bufanda, gorro y salto. El viento mueve la bufanda y el brillo de la ola
+/// levanta los brazos, sin estado ni RNG.
+#[allow(clippy::too_many_arguments)]
+fn draw_near_fan(
+    fb: &mut Framebuffer,
+    px: i32,
+    py: i32,
+    color: Color,
+    head: Color,
+    h: u32,
+    wave: f32,
+    time: f32,
+    wind: f32,
+    style: &StadiumStyle,
+    cutoff: i32,
+    vp: (u32, u32),
+) {
+    // El recorte es el mismo de la franja de presentación: la silueta no puede
+    // pisar la cancha ni salirse del cuadro.
+    // Envolvente de la silueta: hasta 3 px a los costados, 5 px abajo (hombros
+    // y bufanda) y 7 arriba (brazos levantados). Se exige que toda la silueta
+    // caiga dentro de la franja de presentación y del cuadro.
+    if px < 3 || px + 3 >= vp.0 as i32 || py + 5 >= cutoff || py - 7 < 0 {
+        return;
+    }
+    let jump = i32::from(wave > 0.82);
+    let bob = i32::from(wave > 0.55);
+    let base = py + 1 - jump;
+    // Torso a contraluz, fundido con la tribuna.
+    let silhouette = color.shade(0.46).lerp(style.stand_front, 0.32);
+    let wide: i32 = if h & 4 == 0 { 1 } else { 0 };
+    for dx in -2..=2 + wide {
+        let shoulder_drop = (dx.abs() - 1).max(0);
+        let shade = 0.94 + 0.03 * (2 - dx.abs()) as f32;
+        fb.put_pixel(px + dx, base + shoulder_drop, silhouette.shade(shade));
+    }
+    // Cuello y cabeza: dos píxeles de cara y uno de pelo/gorro.
+    fb.put_pixel(px, base - 1, head.shade(0.80));
+    fb.put_pixel(px + 1, base - 1 - bob, head.shade(0.92));
+    fb.put_pixel(px, base - 2 - bob, head.shade(0.86));
+    fb.put_pixel(px + 1, base - 2 - bob, head.shade(0.74));
+    let hair = if h & 8 == 0 {
+        Color::rgb(28, 24, 22)
+    } else {
+        style.crowd_colors[((h >> 6) as usize) % style.crowd_colors.len()].shade(0.55)
+    };
+    fb.put_pixel(px, base - 3 - bob, hair);
+    fb.put_pixel(px + 1, base - 3 - bob, hair.shade(0.8));
+    // Brazos: suben con la ola; los dos, uno o ninguno.
+    let both = h & 3 != 0;
+    let arm = 2 + (wave * 3.0) as i32;
+    for side in [-1, 2] {
+        if !both && side > 0 {
+            continue;
+        }
+        for step in 1..=arm {
+            let shade = 0.76 + 0.06 * step as f32;
+            fb.put_pixel(px + side, base - step - bob, silhouette.shade(shade));
+        }
+        // Mano un píxel más clara al final del brazo.
+        fb.put_pixel(px + side, base - arm - 1 - bob, head.shade(0.78));
+    }
+    // Bufanda: banda corta que ondea con el viento y el tiempo.
+    if h & 16 == 0 {
+        let scarf = style.crowd_colors[((h >> 9) as usize) % style.crowd_colors.len()].shade(1.25);
+        fb.put_pixel(px, base, scarf);
+        fb.put_pixel(px + 1, base, scarf.shade(0.9));
+        let sway = ((time * (1.8 + 2.6 * wind) + (h & 0xFF) as f32 * 0.11).sin()
+            * (0.8 + 1.6 * wind)) as i32;
+        fb.put_pixel(px - 1, base + 1 + sway.abs().min(1), scarf.shade(0.8));
+        if wind > 0.5 {
+            fb.put_pixel(px - 2, base + sway.clamp(0, 2), scarf.shade(0.7));
+        }
+    }
+    // Banderín ocasional en las manos levantadas.
+    if h & 0x60 == 0 {
+        let flag = style.crowd_colors[((h >> 13) as usize) % style.crowd_colors.len()].shade(1.3);
+        fb.fill_rect(px + 2, base - arm - 3, 2, 2, flag);
     }
 }
 
@@ -1718,9 +1794,79 @@ fn draw_banners(
 // Carteles publicitarios
 // ---------------------------------------------------------------------------
 
-const AD_LABELS: [&str; 6] = [
-    "RUSTBALL", "RB-SIM", "OFFLINE", "RB CORE", "RUSTBALL", "SUPERSUB",
+/// Marcas ficticias de los carteles LED: nombre, color de marca y forma del
+/// emblema (0 círculo, 1 triángulo, 2 barras, 3 rombo).
+const AD_BRANDS: [(&str, Color, u8); 8] = [
+    ("RUSTBALL", Color::rgb(232, 74, 58), 0),
+    ("SUBQ AIR", Color::rgb(86, 170, 238), 1),
+    ("VOLT MOTORS", Color::rgb(240, 192, 48), 2),
+    ("NOVA BANK", Color::rgb(96, 208, 152), 3),
+    ("KICK COLA", Color::rgb(232, 92, 132), 1),
+    ("TITAN TEL", Color::rgb(156, 132, 240), 2),
+    ("AURORA TV", Color::rgb(120, 204, 232), 0),
+    ("PAMPA OIL", Color::rgb(214, 152, 72), 3),
 ];
+
+/// Segundos que cada marca permanece en un cartel antes de rotar.
+const AD_CYCLE: f32 = 5.5;
+/// Fracción del ciclo en la que empieza la transición a la marca siguiente.
+const AD_TRANSITION: f32 = 0.82;
+
+/// Marca que muestra un cartel en el tiempo dado: actual, siguiente (si está
+/// en transición) y mezcla 0..1 de la transición.
+///
+/// Determinista: el desfase por cartel sale de su índice y la semilla del
+/// estadio, así dos carteles vecinos no cambian de marca al mismo tiempo.
+fn ad_brand_phase(seed: u32, index: u32, time: f32) -> (usize, Option<usize>, f32) {
+    let brands = AD_BRANDS.len();
+    let time = if time.is_finite() { time.max(0.0) } else { 0.0 };
+    let offset = hash_unit(seed, index, 7, 3) * brands as f32;
+    let t = time / AD_CYCLE + offset;
+    let slot = t.floor();
+    let frac = t - slot;
+    let current = (slot as i64).rem_euclid(brands as i64) as usize;
+    if frac < AD_TRANSITION {
+        (current, None, 0.0)
+    } else {
+        let mix = ((frac - AD_TRANSITION) / (1.0 - AD_TRANSITION)).clamp(0.0, 1.0);
+        (current, Some((current + 1) % brands), mix)
+    }
+}
+
+/// Matriz de LEDs del cartel: puntos encendidos siguiendo el cuadrilátero
+/// proyectado (perspectiva) con el color de la marca.
+fn draw_ad_matrix(fb: &mut Framebuffer, poly: &[(i32, i32); 4], color: Color, seed: u32) {
+    let width = ((poly[1].0 - poly[0].0).abs() + (poly[2].0 - poly[3].0).abs()) / 2;
+    let height = ((poly[3].1 - poly[0].1).abs() + (poly[2].1 - poly[1].1).abs()) / 2;
+    let cols = (width / 3).clamp(1, 40) as u32;
+    let rows = (height / 2).clamp(1, 8) as u32;
+    if width < 8 || height < 2 {
+        return;
+    }
+    for row in 0..rows {
+        let v = (row as f32 + 0.5) / rows as f32;
+        let edge_t = (
+            poly[0].0 as f32 + (poly[3].0 - poly[0].0) as f32 * v,
+            poly[0].1 as f32 + (poly[3].1 - poly[0].1) as f32 * v,
+        );
+        let edge_b = (
+            poly[1].0 as f32 + (poly[2].0 - poly[1].0) as f32 * v,
+            poly[1].1 as f32 + (poly[2].1 - poly[1].1) as f32 * v,
+        );
+        for col in 0..cols {
+            let u = (col as f32 + 0.5) / cols as f32;
+            let x = edge_t.0 + (edge_b.0 - edge_t.0) * u;
+            let y = edge_t.1 + (edge_b.1 - edge_t.1) * u;
+            let dot = hash_unit(seed, col, row, 57);
+            // Grilla LED: casi todos los puntos encendidos, algunos apagados.
+            if dot < 0.18 {
+                continue;
+            }
+            let level = 0.55 + 0.45 * dot;
+            fb.put_pixel(x.round() as i32, y.round() as i32, color.shade(level));
+        }
+    }
+}
 
 fn draw_ad_boards(
     fb: &mut Framebuffer,
@@ -1754,8 +1900,20 @@ fn draw_ad_boards(
         let Some(poly) = project_quad_px(camera, quad, vp, max_y) else {
             continue;
         };
-        let color = style.ad_colors[i as usize % palette];
-        fb.fill_polygon(&poly, color);
+        // Marca del sector: rota cada pocos segundos con una transición LED.
+        // El desfase por cartel hace que la banda no cambie toda a la vez.
+        let (brand, next_brand, mix) = ad_brand_phase(style.seed, i, time);
+        let accent = style.ad_colors[i as usize % palette];
+        let brand_color = AD_BRANDS[brand].1.lerp(accent, 0.22);
+        let next = next_brand.map(|index| AD_BRANDS[index]);
+        let color = match next {
+            Some((_, next_color, _)) => brand_color.lerp(next_color, mix * 0.85),
+            None => brand_color,
+        };
+        // Panel LED apagado: el fondo oscuro hace resaltar los puntos, pero
+        // conserva el color de la marca para que la banda siga leyéndose.
+        fb.fill_polygon(&poly, color.shade(0.38));
+        draw_ad_matrix(fb, &poly, color, style.seed ^ i.wrapping_mul(0x9E37_79B9));
         // Sombra al pie del cartel: la cara inferior queda en penumbra.
         let foot = [
             (poly[0].0, poly[0].1),
@@ -1824,29 +1982,97 @@ fn draw_ad_boards(
             fb.blend_line(a.0, a.1, b.0, b.1, Color::WHITE, 0.16);
             fb.blend_line(a.0 - 1, a.1, b.0 - 1, b.1, color.shade(1.7), 0.12);
         }
-        draw_ad_label(fb, &poly, i, color);
+        // Barrido de transición: una columna brillante cruza el cartel hacia la
+        // marca siguiente, como el wipe de un panel LED real.
+        if let Some((_, next_color, _)) = next {
+            let wipe_x = x0 + (x1 - x0) * mix;
+            if let (Some(a), Some(b)) = (
+                project_px(camera, Vec3::new(wipe_x, board_y, 0.0), vp, max_y),
+                project_px(camera, Vec3::new(wipe_x, board_y, board_h), vp, max_y),
+            ) {
+                fb.blend_line(a.0, a.1, b.0, b.1, next_color.shade(2.0), 0.55);
+                fb.blend_line(a.0 + 1, a.1, b.0 + 1, b.1, next_color, 0.28);
+            }
+        }
+        draw_ad_label(fb, &poly, brand, next_brand, mix, color);
     }
 }
 
-fn draw_ad_label(fb: &mut Framebuffer, poly: &[(i32, i32); 4], index: u32, color: Color) {
+/// Rótulo de la marca sobre el cartel con su emblema.
+///
+/// Durante la transición el rótulo actual sale hacia la izquierda y el
+/// siguiente entra desde la derecha, recortados al ancho útil del cartel.
+fn draw_ad_label(
+    fb: &mut Framebuffer,
+    poly: &[(i32, i32); 4],
+    brand: usize,
+    next_brand: Option<usize>,
+    mix: f32,
+    color: Color,
+) {
     let min_x = poly.iter().map(|p| p.0).min().unwrap_or(0);
     let max_x = poly.iter().map(|p| p.0).max().unwrap_or(0);
     let min_y = poly.iter().map(|p| p.1).min().unwrap_or(0);
     let max_y = poly.iter().map(|p| p.1).max().unwrap_or(0);
-    let label = AD_LABELS[index as usize % AD_LABELS.len()];
-    let text_w = text::text_width(label, 1);
+    let span = max_x - min_x;
     let text_h = text::text_height(1);
-    if max_x - min_x < text_w + 4 || max_y - min_y < text_h + 2 || min_y < 0 {
+    if span < 12 || max_y - min_y < text_h + 2 || min_y < 0 {
         return;
     }
-    text::draw_text(
-        fb,
-        (min_x + max_x) / 2 - text_w / 2,
-        (min_y + max_y) / 2 - text_h / 2,
-        label,
-        color.shade(1.9),
-        1,
-    );
+    let y = (min_y + max_y) / 2 - text_h / 2;
+    // Emblema a la izquierda del rótulo: una forma simple por marca.
+    let emblem_x = min_x + 5;
+    let emblem_y = (min_y + max_y) / 2;
+    let emblem_color = AD_BRANDS[brand].1.shade(1.5);
+    match AD_BRANDS[brand].2 {
+        0 => fb.fill_circle(emblem_x, emblem_y, 2, emblem_color),
+        1 => fb.fill_polygon(
+            &[
+                (emblem_x, emblem_y - 3),
+                (emblem_x + 3, emblem_y + 2),
+                (emblem_x - 3, emblem_y + 2),
+            ],
+            emblem_color,
+        ),
+        2 => {
+            fb.fill_rect(emblem_x - 3, emblem_y - 2, 2, 5, emblem_color);
+            fb.fill_rect(emblem_x, emblem_y - 1, 2, 3, emblem_color.shade(0.8));
+        }
+        _ => fb.fill_polygon(
+            &[
+                (emblem_x, emblem_y - 3),
+                (emblem_x + 3, emblem_y),
+                (emblem_x, emblem_y + 3),
+                (emblem_x - 3, emblem_y),
+            ],
+            emblem_color,
+        ),
+    }
+    let text_x = emblem_x + 6;
+    let available = span - (text_x - min_x) - 3;
+    if available < 6 {
+        return;
+    }
+    // Rótulo actual: se corre a la izquierda durante la transición.
+    let current = AD_BRANDS[brand].0;
+    let slide = (mix * available as f32) as i32;
+    let current = text::truncate(current, available, 1);
+    text::draw_text(fb, text_x - slide, y, &current, color.shade(1.9), 1);
+    // Rótulo siguiente: entra desde la derecha.
+    if let Some(next) = next_brand {
+        let next_label = text::truncate(AD_BRANDS[next].0, available, 1);
+        let next_x = text_x + available - slide;
+        if next_x < max_x - 2 {
+            text::draw_text(
+                fb,
+                next_x,
+                y,
+                &next_label,
+                AD_BRANDS[next].1.shade(1.9),
+                1,
+            );
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1881,6 +2107,7 @@ fn draw_floodlights(
     vp: (u32, u32),
     cutoff: i32,
     style: &StadiumStyle,
+    time: f32,
 ) {
     if !style.floodlights {
         return;
@@ -2016,6 +2243,42 @@ fn draw_floodlights(
                 halo * 0.04,
             );
         }
+        // Niebla sobre el haz: con lluvia o aire húmedo el cono de luz se ve
+        // como una bruma tenue. Se dibuja con dithering (filas alternas y
+        // columnas salteadas) dentro de un cono que se ensancha hacia la cancha:
+        // el volumen se insinúa sin rellenar el cono entero.
+        let fog = if style.fog.is_finite() {
+            style.fog.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        if fog > 0.02 {
+            let bottom = (top.1 + (fb.height() as f32 * 0.34) as i32).min(max_y);
+            let height = (bottom - top.1).max(1);
+            let mist = style.light_color.lerp(style.sky_horizon, 0.35);
+            let mut step = 0;
+            while step < height {
+                let t = step as f32 / height as f32;
+                let half = (panel_w as f32 * (0.6 + 2.4 * t)) as i32;
+                let alpha = fog
+                    * 0.10
+                    * (1.0 - t)
+                    * (0.55 + 0.45 * hash_unit(style.seed, i, step as u32, 61));
+                // Deriva lateral lenta de la bruma con el tiempo.
+                let drift =
+                    ((time * 0.35 + step as f32 * 0.11 + i as f32).sin() * 2.0) as i32;
+                let mut dx = -half;
+                while dx <= half {
+                    let falloff = 1.0 - (dx.abs() as f32 / half.max(1) as f32) * 0.55;
+                    let a = alpha * falloff;
+                    if a > 0.004 && (dx + step as i32).rem_euclid(3) == 0 {
+                        fb.blend_pixel(top.0 + dx + drift, top.1 + step, mist, a);
+                    }
+                    dx += 1;
+                }
+                step += 2;
+            }
+        }
         // Panel: marco oscuro, cara metálica y grilla de lámparas con núcleo
         // cálido. El tamaño se mantiene chico para no comerse el cielo.
         let px = top.0 - panel_w / 2;
@@ -2052,6 +2315,44 @@ fn draw_floodlights(
             style.light_color,
             0.45,
         );
+    }
+}
+
+/// Bruma de ambiente sobre la tribuna: bandas horizontales muy tenues que
+/// derivan con el tiempo. Con `fog = 0` no pinta nada (clima despejado).
+fn draw_stadium_fog(
+    fb: &mut Framebuffer,
+    horizon: i32,
+    cutoff: i32,
+    style: &StadiumStyle,
+    time: f32,
+) {
+    let fog = if style.fog.is_finite() {
+        style.fog.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    if fog <= 0.02 {
+        return;
+    }
+    let top = horizon.max(0);
+    let bottom = cutoff.max(top);
+    if bottom - top < 4 {
+        return;
+    }
+    let color = style.sky_horizon.lerp(Color::rgb(150, 164, 188), 0.55);
+    let time = if time.is_finite() { time.max(0.0) } else { 0.0 };
+    let mut y = top;
+    let mut row = 0u32;
+    while y < bottom {
+        let t = (y - top) as f32 / (bottom - top) as f32;
+        // La bruma se apoya más abajo (sobre el público) que arriba (cielo).
+        let alpha = fog * 0.085 * (0.35 + 0.65 * t);
+        fb.blend_row_dithered(y, color, alpha);
+        // Deriva vertical lenta: la banda se mece con el viento.
+        let drift = ((time * 0.4 + row as f32 * 0.37).sin() * 1.5) as i32;
+        y += 3 + drift.max(0) as i32;
+        row += 1;
     }
 }
 
@@ -2161,7 +2462,8 @@ pub fn draw_stadium_at(
     draw_stand_backdrop(fb, horizon, cutoff, style);
     draw_stand_groups(fb, camera, vp, cutoff, style, time);
     draw_ad_boards(fb, camera, vp, cutoff, style, time);
-    draw_floodlights(fb, camera, vp, cutoff, style);
+    draw_floodlights(fb, camera, vp, cutoff, style, time);
+    draw_stadium_fog(fb, horizon, cutoff, style, time);
     // Guardar la franja cuesta una copia de ~1 MB: sólo se hace cuando la
     // escena se repite (cámara y estilo quietos). Con la cámara en movimiento
     // el cuadro nunca se reusaría y la copia sería puro costo.
@@ -2405,7 +2707,7 @@ fn draw_match_view_layers(
     crate::pitch::draw_pitch_field_styled(fb, camera, surface);
     match referee {
         Some(referee) => crate::pitch::draw_pitch_details_with(fb, camera, referee),
-        None => crate::pitch::draw_pitch_details_without_referee(fb, camera),
+        None => crate::pitch::draw_pitch_details_without_referee_at(fb, camera, time_seconds),
     }
     draw_weather(fb, weather, weather_style, time_seconds);
 }
@@ -3273,6 +3575,76 @@ mod tests {
                 full,
                 "el parámetro {label} no cambia el cuadro"
             );
+        }
+    }
+
+    #[test]
+    fn led_brands_rotate_with_time_and_vary_by_sector() {
+        // Determinista: misma semilla, índice y tiempo dan la misma fase.
+        let phase = ad_brand_phase(7, 4, 12.0);
+        assert_eq!(phase, ad_brand_phase(7, 4, 12.0));
+        // Con el tiempo la marca cambia (ciclo completo de AD_CYCLE).
+        let brands: Vec<usize> = (0..12)
+            .map(|step| ad_brand_phase(7, 4, step as f32 * AD_CYCLE).0)
+            .collect();
+        assert!(
+            brands.windows(2).any(|pair| pair[0] != pair[1]),
+            "la marca no rota con el tiempo"
+        );
+        // Carteles vecinos no muestran todos la misma marca a la vez.
+        let sectors: Vec<usize> = (0..8).map(|index| ad_brand_phase(7, index, 3.0).0).collect();
+        assert!(sectors.windows(2).any(|pair| pair[0] != pair[1]));
+        // En algún momento del ciclo hay transición: marca siguiente y mezcla
+        // parcial 0..1.
+        let transition = (0..60)
+            .map(|step| ad_brand_phase(7, 4, step as f32 * AD_CYCLE / 60.0))
+            .find(|(_, next, _)| next.is_some());
+        let (_, next, mix) = transition.expect("el ciclo debe tener transición");
+        assert!(next.is_some());
+        assert!((0.0..=1.0).contains(&mix));
+        // Tiempo no finito o negativo: se trata como cero.
+        assert_eq!(ad_brand_phase(7, 4, f32::NAN), ad_brand_phase(7, 4, 0.0));
+        assert_eq!(ad_brand_phase(7, 4, -3.0), ad_brand_phase(7, 4, 0.0));
+    }
+
+    #[test]
+    fn fog_veils_the_scene_only_when_it_is_set_and_stays_off_the_pitch() {
+        let camera = test_camera();
+        let style = |fog: f32| StadiumStyle {
+            fog,
+            ..StadiumStyle::default()
+        };
+        let render = |fog: f32| {
+            let mut fb = Framebuffer::new(320, 180);
+            draw_stadium_at(&mut fb, &camera, &style(fog), 4.0);
+            fb.pixels().to_vec()
+        };
+        let clear = render(0.0);
+        let misty = render(0.7);
+        assert_ne!(clear, misty, "la niebla debe cambiar el cuadro");
+        assert_eq!(misty, render(0.7), "la niebla debe ser determinista");
+        // El clima lluvioso/nevado trae más niebla que el despejado.
+        assert!(
+            StadiumStyle::for_weather(Weather::Rain).fog
+                > StadiumStyle::for_weather(Weather::Clear).fog
+        );
+        // La niebla no invade la cancha: mismo recorte que el resto.
+        let vp = (320u32, 180u32);
+        let far = camera
+            .project(Vec2::new(PITCH_LENGTH * 0.5, PITCH_WIDTH), vp)
+            .expect("línea de banda visible");
+        let cutoff = (far.y.round() as i32).clamp(0, vp.1 as i32);
+        let mut fb = Framebuffer::new(vp.0 as usize, vp.1 as usize);
+        fb.clear(SENTINEL);
+        draw_stadium_at(&mut fb, &camera, &style(1.0), 4.0);
+        for y in cutoff..vp.1 as i32 {
+            for x in 0..vp.0 as i32 {
+                assert_eq!(
+                    fb.get_pixel(x, y),
+                    Some(SENTINEL),
+                    "la niebla invadió la cancha en ({x}, {y})"
+                );
+            }
         }
     }
 }

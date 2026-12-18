@@ -1011,8 +1011,11 @@ pub fn draw_match_intro(fb: &mut Framebuffer, intro: &MatchIntro, progress: f32)
 // Repetición del gol
 // ---------------------------------------------------------------------------
 
-/// Cantidad de ángulos de cámara que recorre una repetición.
-pub const REPLAY_ANGLES: usize = 3;
+/// Cantidad de planos de cámara que recorre una repetición.
+///
+/// Son planos con corte seco entre ellos (no un paneo continuo): detrás del
+/// arco, plano corto del goleador, lateral de transmisión y plano de tribuna.
+pub const REPLAY_ANGLES: usize = 4;
 
 /// Velocidad de reproducción según el avance `0..1`.
 ///
@@ -1031,8 +1034,9 @@ pub fn replay_angle_index(progress: f32) -> usize {
 pub fn replay_angle_label(index: usize) -> &'static str {
     match index % REPLAY_ANGLES {
         0 => "ÁNGULO 1 · ARCO",
-        1 => "ÁNGULO 2 · LATERAL",
-        _ => "ÁNGULO 3 · CERCA",
+        1 => "ÁNGULO 2 · CERCA",
+        2 => "ÁNGULO 3 · LATERAL",
+        _ => "ÁNGULO 4 · TRIBUNA",
     }
 }
 
@@ -1091,7 +1095,12 @@ fn framing_camera(focus: Vec2, swing: f32, radius: f32, height: f32, fov_deg: f3
     )
 }
 
-/// Cámara de repetición: sigue al autor del gol (o al balón) y se va cerrando.
+/// Cámara de repetición: sigue al autor del gol (o al balón) con planos de
+/// transmisión y **corte seco** entre ellos.
+///
+/// El plano cambia con [`replay_angle_index`]: cada corte reinicia el progreso
+/// local del plano, así el ojo salta de una posición a otra como en un montaje
+/// de TV en vez de paneo continuo.
 pub fn replay_camera(ball: Vec2, scorer: Option<Vec2>, progress: f32) -> Camera {
     let p = unit(progress);
     let ball = pitch_point(ball);
@@ -1102,10 +1111,35 @@ pub fn replay_camera(ball: Vec2, scorer: Option<Vec2>, progress: f32) -> Camera 
         }
         _ => ball,
     };
-    // Cada ángulo gira el encuadre alrededor de la mirada al centro.
-    let swing = [0.55, -0.35, 0.95][replay_angle_index(p)] + 0.08 * (p * 6.0).sin();
-    // Se cierra hacia el gol: el último ángulo es un plano cercano del autor.
-    framing_camera(focus, swing, 13.5 - 5.5 * p, 4.6 - 1.5 * p, 38.0)
+    let shot = replay_angle_index(p);
+    // Progreso dentro del plano 0..1: cada corte arranca de cero.
+    let local = (p * REPLAY_ANGLES as f32 - shot as f32).clamp(0.0, 1.0);
+    match shot {
+        // Detrás del arco: cámara baja sobre la línea de fondo del lado del
+        // que se ataca, mirando la jugada de frente (plano de gol).
+        0 => {
+            let behind_goal = if focus.x < PITCH_LENGTH * 0.5 {
+                -5.5
+            } else {
+                PITCH_LENGTH + 5.5
+            };
+            let eye = Vec3::new(
+                behind_goal,
+                focus.y.clamp(6.0, PITCH_WIDTH - 6.0),
+                3.2 + local * 1.0,
+            );
+            Camera::new(eye, Vec3::new(focus.x, focus.y, 1.0), 32f32.to_radians())
+        }
+        // Plano corto del autor del gol, cerrando hacia el final.
+        1 => framing_camera(focus, -0.35 - local * 0.08, 8.0 - local * 1.0, 2.6, 32.0),
+        // Lateral de transmisión, un poco más abierto.
+        2 => framing_camera(focus, 0.55 + local * 0.10, 15.0 - local * 2.0, 5.2, 40.0),
+        // Plano de tribuna con teleobjetivo: la jugada vista desde la platea.
+        _ => {
+            let eye = Vec3::new(focus.x + local * 2.0 - 1.0, -26.0, 13.0);
+            Camera::new(eye, Vec3::new(focus.x, focus.y, 1.0), 22f32.to_radians())
+        }
+    }
 }
 
 /// Cámara de repetición que además encuadra el tamaño del grupo.
@@ -2131,6 +2165,31 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn replay_camera_cuts_between_plans_instead_of_panning() {
+        let ball = Vec2::new(30.0, 20.0);
+        let scorer = Some(Vec2::new(31.0, 21.0));
+        // Justo a cada lado de un corte el ojo salta: es un corte seco.
+        for shot in 1..REPLAY_ANGLES {
+            let boundary = shot as f32 / REPLAY_ANGLES as f32;
+            let before = replay_camera(ball, scorer, boundary - 0.001);
+            let after = replay_camera(ball, scorer, boundary + 0.001);
+            assert!(
+                (before.eye - after.eye).length() > 1.0,
+                "el plano {shot} no corta: {:?} vs {:?}",
+                before.eye,
+                after.eye
+            );
+        }
+        // Dentro de un mismo plano la cámara se mueve suave.
+        let a = replay_camera(ball, scorer, 0.05);
+        let b = replay_camera(ball, scorer, 0.10);
+        assert!((a.eye - b.eye).length() < 3.0);
+        // El plano de arco pone la cámara detrás de la línea de fondo.
+        let behind = replay_camera(Vec2::new(100.0, 34.0), None, 0.02);
+        assert!(behind.eye.x > PITCH_LENGTH, "detrás del arco derecho: {:?}", behind.eye);
     }
 
     #[test]

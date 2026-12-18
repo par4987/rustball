@@ -1667,9 +1667,9 @@ pub fn draw_pitch_field_styled_with(
 }
 
 /// Ancho reglamentario del arco (metros).
-const GOAL_WIDTH: f32 = 7.32;
+pub const GOAL_WIDTH: f32 = 7.32;
 /// Altura de los postes (metros).
-const GOAL_POST_HEIGHT: f32 = 2.44;
+pub const GOAL_POST_HEIGHT: f32 = 2.44;
 /// Profundidad de la red detrás de la línea de gol (metros).
 pub const GOAL_NET_DEPTH: f32 = 2.0;
 /// Altura del fondo de la red (metros): algo menos que el travesaño para que
@@ -2118,6 +2118,7 @@ fn draw_dugout(
     x1: f32,
     y_front: f32,
     y_back: f32,
+    time: f32,
 ) {
     const ROOF_Z: f32 = 2.4;
     const BENCH_Z: f32 = 0.45;
@@ -2219,13 +2220,29 @@ fn draw_dugout(
         );
     }
 
-    // Cuerpo técnico: torso y cabeza, con un entrenador de pie en el medio.
+    // Cuerpo técnico: torso y cabeza, con un entrenador de pie en el medio que
+    // se mueve y gesticula. El ciclo sale del reloj, sin RNG: el mismo tiempo
+    // da el mismo cuadro (y el banco de los dos lados se anima distinto por
+    // la posición de cada figura).
+    let time = if time.is_finite() { time.max(0.0) } else { 0.0 };
     for (i, color) in DUGOUT_PEOPLE.iter().enumerate() {
         let t = (i as f32 + 0.5) / DUGOUT_PEOPLE.len() as f32;
-        let x = x0 + (x1 - x0) * t;
+        // El entrenador principal camina por delante del banco; el resto se
+        // mece en su asiento.
+        let pace = if i == 2 {
+            (time * 0.55).sin() * (x1 - x0) * 0.06
+        } else {
+            0.0
+        };
+        let x = x0 + (x1 - x0) * t + pace;
         let y = (bench_y0 + bench_y1) * 0.5;
         let standing = i == 2;
-        let torso = if standing { 1.15 } else { 0.75 };
+        let bob = if standing {
+            ((time * 2.2 + i as f32).sin() * 0.06).max(0.0)
+        } else {
+            ((time * 1.4 + i as f32 * 1.7).sin() * 0.04).max(0.0)
+        };
+        let torso = if standing { 1.15 } else { 0.75 } + bob;
         line(
             fb,
             Vec3::new(x, y, BENCH_Z),
@@ -2233,6 +2250,22 @@ fn draw_dugout(
             *color,
             2,
         );
+        // Brazos: el de pie levanta uno para dar indicaciones; los sentados
+        // cruzan los brazos o se agarran la cabeza según el momento.
+        if standing {
+            let raise = ((time * 1.7).sin() * 0.5 + 0.5).clamp(0.0, 1.0);
+            let hand = Vec3::new(x + 0.35, y, BENCH_Z + torso + 0.12 + raise * 0.35);
+            line(fb, Vec3::new(x, y, BENCH_Z + torso - 0.12), hand, *color, 1);
+        } else {
+            let lean = ((time * 1.1 + i as f32 * 2.0).sin() * 0.10) as f32;
+            line(
+                fb,
+                Vec3::new(x, y, BENCH_Z + torso * 0.55),
+                Vec3::new(x + 0.18, y, BENCH_Z + torso * 0.55 + lean),
+                color.shade(0.85),
+                1,
+            );
+        }
         let head = Vec3::new(x, y, BENCH_Z + torso + 0.20);
         if !point_over_pitch(head) {
             if let Some(p) = camera.project_point(head, vp) {
@@ -2305,6 +2338,12 @@ fn draw_dugout(
 
 /// Área técnica: dos refugios detrás de la línea de banda cercana.
 pub fn draw_technical_area(fb: &mut Framebuffer, camera: &Camera) {
+    draw_technical_area_at(fb, camera, 0.0);
+}
+
+/// Área técnica animada: igual que [`draw_technical_area`] con un tiempo para
+/// el movimiento del cuerpo técnico en el banco.
+pub fn draw_technical_area_at(fb: &mut Framebuffer, camera: &Camera, time: f32) {
     let vp = viewport(fb);
     // Silueta de la cancha: nada del banco puede dibujarse encima.
     let pitch = pitch_screen_polygon(camera, vp);
@@ -2319,6 +2358,7 @@ pub fn draw_technical_area(fb: &mut Framebuffer, camera: &Camera) {
         44.0,
         y_front,
         y_back,
+        time,
     );
     draw_dugout(
         fb,
@@ -2329,6 +2369,7 @@ pub fn draw_technical_area(fb: &mut Framebuffer, camera: &Camera) {
         70.0,
         y_front,
         y_back,
+        time,
     );
 }
 
@@ -2425,8 +2466,7 @@ pub fn draw_pitch_details(fb: &mut Framebuffer, camera: &Camera) {
 /// Detalles de presentación sin árbitro: el llamador lo dibuja por su cuenta
 /// (por ejemplo el partido, que lo pone en 3D con la malla del jugador).
 pub fn draw_pitch_details_without_referee(fb: &mut Framebuffer, camera: &Camera) {
-    draw_technical_area(fb, camera);
-    draw_corner_flags(fb, camera);
+    draw_pitch_details_at(fb, camera, None, 0.0);
 }
 
 /// Igual que [`draw_pitch_details`], pero permite ubicar al árbitro según el
@@ -2437,12 +2477,211 @@ pub fn draw_pitch_details_with(
     camera: &Camera,
     referee: Option<RefereeLook>,
 ) {
-    draw_pitch_details_without_referee(fb, camera);
-    draw_referee_look(
+    draw_pitch_details_at(
         fb,
         camera,
-        referee.unwrap_or_else(RefereeLook::presentation),
+        Some(referee.unwrap_or_else(RefereeLook::presentation)),
+        0.0,
     );
+}
+
+/// Detalles de presentación sin árbitro, con el tiempo para animar el banco y
+/// la periferia (cuarto árbitro, fotógrafos, recogepelotas).
+pub fn draw_pitch_details_without_referee_at(
+    fb: &mut Framebuffer,
+    camera: &Camera,
+    time: f32,
+) {
+    draw_pitch_details_at(fb, camera, None, time);
+}
+
+/// Capas comunes de los detalles de presentación. `referee` en `None` deja al
+/// árbitro afuera para que lo dibuje el llamador.
+fn draw_pitch_details_at(
+    fb: &mut Framebuffer,
+    camera: &Camera,
+    referee: Option<RefereeLook>,
+    time: f32,
+) {
+    draw_technical_area_at(fb, camera, time);
+    draw_corner_flags(fb, camera);
+    draw_stadium_periphery(fb, camera, time);
+    if let Some(look) = referee {
+        draw_referee_look(fb, camera, look);
+    }
+}
+
+/// Hash estable 0..1 para la periferia (mismo criterio que el público).
+fn periphery_hash(a: u32, b: u32) -> f32 {
+    (mix32(a.wrapping_mul(0x9E37_79B9) ^ mix32(b)) >> 8) as f32 / 16_777_216.0
+}
+
+/// Figura humana mínima en el mundo: piernas, torso y cabeza proyectados.
+///
+/// Se dimensiona con la proyección real de la altura (no con un radio fijo),
+/// así el mismo código sirve para un fotógrafo agachado junto al arco y para
+/// el cuarto árbitro de la banda.
+#[allow(clippy::too_many_arguments)]
+fn draw_peripheral_figure(
+    fb: &mut Framebuffer,
+    camera: &Camera,
+    vp: (u32, u32),
+    base: Vec3,
+    height: f32,
+    shirt: Color,
+    skin: Color,
+    stride: f32,
+) {
+    let Some(p) = camera.project_point(base, vp) else {
+        return;
+    };
+    let Some(top) = camera.project_point(Vec3::new(base.x, base.y, base.z + height), vp) else {
+        return;
+    };
+    if !p.x.is_finite() || !p.y.is_finite() || !top.y.is_finite() {
+        return;
+    }
+    let px = p.x.round() as i32;
+    let py = p.y.round() as i32;
+    let ty = top.y.round() as i32;
+    let tall = (py - ty).max(1);
+    if px < -4 || px > vp.0 as i32 + 4 || py < 0 || py >= vp.1 as i32 {
+        return;
+    }
+    let hip = py - (tall as f32 * 0.45).round() as i32;
+    let shoulder = ty + (tall as f32 * 0.16).round() as i32;
+    let leg = (tall as f32 * 0.18).round() as i32;
+    let step = (stride * leg as f32) as i32;
+    // Piernas en zancada (o quietas).
+    fb.draw_line(px - 1, hip, px - 1 - step, py, shirt.shade(0.45));
+    fb.draw_line(px + 1, hip, px + 1 + step, py, shirt.shade(0.45));
+    // Torso.
+    fb.draw_line_thick(px, hip, px, shoulder, (tall / 6).clamp(1, 3), shirt);
+    // Cabeza.
+    let radius = (tall / 7).clamp(1, 3);
+    fb.fill_circle(px, ty + radius, radius, skin);
+}
+
+/// Periferia del estadio: cuarto árbitro con tablero, fotógrafos detrás de los
+/// arcos y recogepelotas junto a las esquinas y las bandas.
+///
+/// Todo es determinista a partir del tiempo: no hay RNG con estado y el costo
+/// es de unas decenas de líneas por cuadro.
+pub fn draw_stadium_periphery(fb: &mut Framebuffer, camera: &Camera, time: f32) {
+    let vp = viewport(fb);
+    let time = if time.is_finite() { time.max(0.0) } else { 0.0 };
+    let tick = (time * 5.0) as u32;
+    let referee_shirt = Color::rgb(30, 34, 40);
+    let skin = DEFAULT_SKIN_TONE;
+
+    // Cuarto árbitro en la banda lejana, cerca del medio campo: levanta el
+    // tablero cada tanto y lo baja enseguida.
+    let fourth = Vec3::new(PITCH_LENGTH * 0.5 - 4.0, PITCH_WIDTH + 2.4, 0.0);
+    draw_peripheral_figure(fb, camera, vp, fourth, 1.85, referee_shirt, skin, 0.0);
+    let raise = ((time * 0.22).rem_euclid(1.0) - 0.55).max(0.0) * 4.0;
+    if raise > 0.08 {
+        let z0 = 1.15;
+        let corners = [
+            Vec3::new(fourth.x + 0.35, fourth.y, z0),
+            Vec3::new(fourth.x + 0.97, fourth.y, z0),
+            Vec3::new(fourth.x + 0.97, fourth.y, z0 + 0.72),
+            Vec3::new(fourth.x + 0.35, fourth.y, z0 + 0.72),
+        ];
+        let mut screen = [(0i32, 0i32); 4];
+        let mut visible = true;
+        for (slot, corner) in corners.iter().enumerate() {
+            match camera.project_point(*corner, vp) {
+                Some(p) if p.x.is_finite() && p.y.is_finite() => {
+                    screen[slot] = (p.x.round() as i32, p.y.round() as i32);
+                }
+                _ => visible = false,
+            }
+        }
+        if visible {
+            fb.fill_polygon(&screen, Color::rgb(8, 18, 12));
+            // Dígitos LED simplificados: dos bloques de siete segmentos.
+            let out = ((tick / 3) % 90 + 1) as u32;
+            for (slot, digit) in [out / 10 % 10, out % 10].into_iter().enumerate() {
+                let x = screen[0].0 + 6 + slot as i32 * 12;
+                let y = screen[0].1 - 10;
+                fb.fill_rect(x, y, 6, 2, Color::rgb(240, 190, 40));
+                fb.fill_rect(x, y + 5, 6, 2, Color::rgb(240, 190, 40));
+                if digit & 1 != 0 {
+                    fb.fill_rect(x, y, 2, 7, Color::rgb(240, 190, 40));
+                }
+                if digit & 2 != 0 {
+                    fb.fill_rect(x + 4, y, 2, 7, Color::rgb(240, 190, 40));
+                }
+            }
+        }
+    }
+
+    // Fotógrafos detrás de cada arco: agachados, con el flash disparando por
+    // hash del índice y del tick (ráfagas cortas, no un parpadeo uniforme).
+    for side in 0..2u32 {
+        let x = if side == 0 {
+            -2.2
+        } else {
+            PITCH_LENGTH + 2.2
+        };
+        for i in 0..7u32 {
+            let y = 18.0 + i as f32 * 5.2 + periphery_hash(i, side) * 2.4;
+            let base = Vec3::new(x, y, 0.0);
+            draw_peripheral_figure(
+                fb,
+                camera,
+                vp,
+                base,
+                1.05,
+                Color::rgb(56, 58, 66),
+                skin,
+                0.0,
+            );
+            // Cámara con lente y flash ocasional a la altura de la cabeza.
+            if let Some(head) = camera.project_point(Vec3::new(x, y, 1.0), vp) {
+                let hx = head.x.round() as i32;
+                let hy = head.y.round() as i32;
+                let size = ((head.scale * 0.02) as i32).clamp(1, 3);
+                fb.fill_rect(hx, hy, size * 2, size, Color::rgb(20, 22, 26));
+                let flash = mix32(i ^ side.wrapping_mul(13) ^ tick.wrapping_mul(0x9E37_79B9));
+                if flash & 0x1F == 0 {
+                    fb.fill_rect(hx - 2, hy - 2, 5, 2, Color::rgb(255, 252, 232));
+                    fb.fill_rect(hx - 1, hy, 3, 1, Color::rgb(220, 228, 240));
+                }
+            }
+        }
+    }
+
+    // Recogepelotas: chicos sentados sobre el balón junto a las esquinas y las
+    // bandas.
+    let spots = [
+        Vec3::new(2.0, -2.0, 0.0),
+        Vec3::new(PITCH_LENGTH - 2.0, -2.0, 0.0),
+        Vec3::new(2.0, PITCH_WIDTH + 2.0, 0.0),
+        Vec3::new(PITCH_LENGTH - 2.0, PITCH_WIDTH + 2.0, 0.0),
+        Vec3::new(PITCH_LENGTH * 0.5, PITCH_WIDTH + 2.6, 0.0),
+        Vec3::new(PITCH_LENGTH * 0.5, -2.6, 0.0),
+    ];
+    for (index, spot) in spots.iter().enumerate() {
+        let Some(p) = camera.project_point(*spot, vp) else {
+            continue;
+        };
+        if !p.x.is_finite() || !p.y.is_finite() {
+            continue;
+        }
+        let px = p.x.round() as i32;
+        let py = p.y.round() as i32;
+        let radius = ((p.scale * 0.012) as i32).clamp(1, 3);
+        // Balón y chico sentado encima, con el torso derecho.
+        fb.fill_circle(px, py, radius, Color::rgb(228, 228, 220));
+        let shirt = if index % 2 == 0 {
+            Color::rgb(240, 196, 52)
+        } else {
+            Color::rgb(220, 90, 64)
+        };
+        fb.fill_rect(px - radius, py - radius * 4, radius * 2 + 1, radius * 3, shirt);
+        fb.fill_circle(px, py - radius * 4, radius.max(1), skin);
+    }
 }
 
 /// Tono de piel por defecto de los jugadores.
@@ -3533,6 +3772,23 @@ mod tests {
         assert!(fb.pixels().contains(&CORNER_FLAG_POLE_COLOR.0));
         assert!(fb.pixels().contains(&DUGOUT_BENCH.0));
         assert!(fb.pixels().contains(&REFEREE_CLASSIC_SHIRT.0));
+    }
+
+    #[test]
+    fn periphery_animates_with_time_and_is_deterministic() {
+        let camera = Camera::broadcast(Vec2::new(PITCH_LENGTH * 0.5, PITCH_WIDTH * 0.5));
+        let render = |time: f32| {
+            let mut fb = Framebuffer::new(640, 360);
+            draw_pitch_details_without_referee_at(&mut fb, &camera, time);
+            fb.pixels().to_vec()
+        };
+        let first = render(0.0);
+        assert_eq!(first, render(0.0), "mismo tiempo, mismos píxeles");
+        assert_ne!(first, render(2.5), "el banco y la periferia deben animarse");
+        // La periferia pinta algo (aunque no haya árbitro en esta variante).
+        assert!(first.iter().any(|pixel| *pixel != 0));
+        // Tiempo no finito: se trata como cero.
+        assert_eq!(render(f32::NAN), first);
     }
 
     /// Pinta sólo el área técnica sobre un fondo centinela y cuenta cuántos

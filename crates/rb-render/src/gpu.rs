@@ -504,6 +504,8 @@ pub struct GpuPostParams {
     /// sale de las zonas claras del cuadro que ya se presentó: torres de luz,
     /// charcos y reflejos sangran sin una pasada extra de blur.
     pub bloom: f32,
+    /// DOF suave y estela de movimiento por toma (ver [`crate::post::CameraFx`]).
+    pub camera_fx: crate::post::CameraFx,
 }
 
 impl GpuPostParams {
@@ -515,6 +517,7 @@ impl GpuPostParams {
         fade: 0.0,
         mesh_attenuation: 0.0,
         bloom: 0.0,
+        camera_fx: crate::post::CameraFx::OFF,
     };
 
     /// Ajustes para un cuadro de partido a partir del estilo de post y el
@@ -532,6 +535,7 @@ impl GpuPostParams {
             fade,
             mesh_attenuation,
             bloom: 0.0,
+            camera_fx: crate::post::CameraFx::OFF,
         }
     }
 
@@ -546,6 +550,12 @@ impl GpuPostParams {
         } else {
             0.0
         };
+        self
+    }
+
+    /// Ajusta el DOF y la estela de movimiento del cuadro (0 = apagados).
+    pub fn with_camera_fx(mut self, fx: crate::post::CameraFx) -> GpuPostParams {
+        self.camera_fx = fx.sane();
         self
     }
 
@@ -630,7 +640,11 @@ struct PostUniforms {
     fade: f32,
     mesh_attenuation: f32,
     bloom: f32,
-    _padding: [f32; 2],
+    dof: f32,
+    focus: f32,
+    band: f32,
+    motion: f32,
+    motion_dir: [f32; 2],
     weather_tint: [f32; 4],
 }
 
@@ -655,7 +669,11 @@ impl PostUniforms {
             fade: unit(params.fade),
             mesh_attenuation: unit(params.mesh_attenuation),
             bloom: unit(params.bloom),
-            _padding: [0.0; 2],
+            dof: params.camera_fx.sane().dof,
+            focus: params.camera_fx.sane().focus_y,
+            band: params.camera_fx.sane().focus_band,
+            motion: params.camera_fx.sane().motion,
+            motion_dir: params.camera_fx.sane().motion_dir,
             weather_tint: [
                 params.weather_tint.r() as f32 / 255.0,
                 params.weather_tint.g() as f32 / 255.0,
@@ -737,6 +755,11 @@ struct PostUniforms {
     fade: f32,
     mesh_attenuation: f32,
     bloom: f32,
+    dof: f32,
+    focus: f32,
+    band: f32,
+    motion: f32,
+    motion_dir: vec2<f32>,
     weather_tint: vec4<f32>,
 };
 
@@ -825,6 +848,29 @@ fn bloom_glow(uv: vec2<f32>) -> vec3<f32> {
 fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     let sampled = textureSample(source, source_sampler, in.uv);
     var color = sampled.rgb;
+    // DOF suave (fuera de la banda de foco) y estela de movimiento (dentro de
+    // la banda de figuras). Sin efecto no se hace ninguna muestra extra: la
+    // rama depende sólo de uniformes, no de uv.
+    if (post.dof > 0.0 || post.motion > 0.0) {
+        let texel = vec2<f32>(1.0) / max(post.viewport, vec2<f32>(1.0));
+        let distance = abs(in.uv.y - post.focus);
+        // Sólo el fondo por encima de la banda de foco: el césped de adelante
+        // es liso y desenfocarlo no aporta.
+        let above = post.focus - post.band - in.uv.y;
+        let outside = clamp(above / max(post.focus - post.band, 0.01), 0.0, 1.0);
+        let dof_weight = post.dof * outside;
+        let motion_weight = post.motion * select(0.0, 1.0, distance <= post.band);
+        let dof_offset = vec2<f32>(dof_weight * 6.0, 0.0) * texel;
+        let motion_offset = post.motion_dir * motion_weight * 4.0 * texel;
+        let blur = (
+            sampled.rgb * 2.0
+            + textureSample(source, source_sampler, in.uv - dof_offset).rgb
+            + textureSample(source, source_sampler, in.uv + dof_offset).rgb
+            + textureSample(source, source_sampler, in.uv - motion_offset).rgb
+            + textureSample(source, source_sampler, in.uv + motion_offset).rgb
+        ) / 6.0;
+        color = mix(color, blur, max(dof_weight, motion_weight));
+    }
     if (post.bloom > 0.0) {
         color = color + bloom_glow(in.uv) * post.bloom;
     }
@@ -2382,14 +2428,40 @@ mod overlay_clip_tests {
         // `repr(C)` + relleno explícito: `weather_tint` (vec4 en WGSL) debe caer
         // en el offset 48 que exige la alineación de 16 bytes.
         let uniforms = PostUniforms::new(&GpuPostParams::NEUTRAL, (1280, 720));
-        assert_eq!(std::mem::size_of::<PostUniforms>(), 64);
+        assert_eq!(std::mem::size_of::<PostUniforms>(), 80);
         let base = &uniforms as *const PostUniforms as usize;
         let tint = &uniforms.weather_tint as *const [f32; 4] as usize;
-        assert_eq!(tint - base, 48);
-        // El bloom ocupa el hueco que dejaba el relleno: el layout no crece.
+        assert_eq!(tint - base, 64);
+        // El bloom conserva su lugar; el DOF y la estela ocupan el bloque
+        // siguiente, alineado a 16 bytes para el vec4 del tinte del clima.
         let bloom = &uniforms.bloom as *const f32 as usize;
         assert_eq!(bloom - base, 36);
+        let dof = &uniforms.dof as *const f32 as usize;
+        assert_eq!(dof - base, 40);
         assert_eq!(uniforms.viewport, [1280.0, 720.0]);
+    }
+
+    #[test]
+    fn camera_fx_is_packed_for_the_shader() {
+        let fx = crate::post::CameraFx::dof(0.5, 0.4, 0.2).with_motion(0.3, 1.0, 0.0);
+        let params = GpuPostParams::NEUTRAL.with_camera_fx(fx);
+        assert_eq!(params.camera_fx, fx.sane());
+        let uniforms = PostUniforms::new(&params, (640, 360));
+        assert_eq!(uniforms.dof, 0.5);
+        assert_eq!(uniforms.focus, 0.4);
+        assert_eq!(uniforms.band, 0.2);
+        assert_eq!(uniforms.motion, 0.3);
+        assert_eq!(uniforms.motion_dir, [1.0, 0.0]);
+        // Fuera de rango o no finito: se acota en vez de romper el shader.
+        let clamped = GpuPostParams::NEUTRAL.with_camera_fx(
+            crate::post::CameraFx::dof(9.0, -1.0, 9.0).with_motion(-2.0, f32::NAN, 1.0),
+        );
+        assert_eq!(clamped.camera_fx.dof, 1.0);
+        assert_eq!(clamped.camera_fx.focus_y, 0.0);
+        assert_eq!(clamped.camera_fx.focus_band, 0.5);
+        assert_eq!(clamped.camera_fx.motion, 0.0);
+        // El post neutro no trae efectos de cámara.
+        assert!(GpuPostParams::NEUTRAL.camera_fx.is_off());
     }
 
     #[test]
