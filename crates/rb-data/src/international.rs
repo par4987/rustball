@@ -13,6 +13,9 @@
 //!   (2 clasificados por grupo, cantidad de grupos acotada a 8) y si no, copa
 //!   directa. Es idempotente: las competiciones se buscan por nombre y se
 //!   actualizan, nunca se duplican.
+//! - Si una confederación tiene más selecciones que cupos (`InternationalConfig`),
+//!   se arma "Eliminatorias [Confederación]" como liga. La fase final de cada
+//!   torneo se recorta a los clasificados en `rb-comp::Season`.
 //! - Reglas internacionales: 3 cambios, banco de 12, alargue y penales en las
 //!   competiciones eliminatorias (en amistosos no tienen sentido), puntos 3/1/0.
 //! - La siembra es determinista (`random_draw = false`) y los equipos se
@@ -20,7 +23,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::jsonable::{as_array, field, field_or, Json, Jsonable};
+use crate::jsonable::{as_array, as_object, field, field_or, Json, Jsonable};
 use crate::model::{
     Competition, CompetitionFormat, CompetitionId, CompetitionKind, CompetitionRules, PlayerId,
     TeamId,
@@ -33,13 +36,16 @@ pub const WORLD_CUP_NAME: &str = "Mundial";
 pub const FRIENDLY_NAME: &str = "Amistosos Internacionales";
 /// Prefijo de nombre de las eliminatorias ("Eliminatorias Mundial", ...).
 ///
-/// Todavía no se generan (Fase 3): el ciclo ya las contempla para que una
-/// eliminatoria existente se juegue sólo en sus años.
+/// Las eliminatorias se generan cuando una confederación tiene más selecciones
+/// que cupos: ver [`build_international`].
 pub const QUALIFIERS_PREFIX: &str = "Eliminatorias";
 /// Mínimo de selecciones para armar un torneo continental.
 pub const MIN_CONTINENTAL_TEAMS: usize = 4;
 /// Mínimo de selecciones para armar cualquier competición.
 pub const MIN_TEAMS: usize = 2;
+/// Con esta cantidad de selecciones o menos no se arman eliminatorias: juegan
+/// todas (ver [`build_international`]).
+pub const MAX_TEAMS_WITHOUT_QUALIFIERS: usize = 8;
 /// Máximo de grupos que se generan en un torneo de selecciones.
 pub const MAX_GROUPS: usize = 8;
 /// Tope de jugadores en una convocatoria de selección: 11 titulares + 12 de
@@ -102,6 +108,28 @@ impl Confederation {
             Confederation::Afc => "Copa Asiática",
             Confederation::Ofc => "Copa de Oceanía",
         }
+    }
+
+    /// Nombre de la competición de eliminatorias de la confederación.
+    pub fn qualifiers_name(self) -> String {
+        format!("{QUALIFIERS_PREFIX} {}", self.code())
+    }
+}
+
+impl Jsonable for Confederation {
+    fn to_json(&self) -> Json {
+        Json::Str(self.code().to_string())
+    }
+
+    fn from_json(j: &Json) -> Result<Self, String> {
+        let code = j
+            .as_str()
+            .ok_or_else(|| "se esperaba string para Confederation".to_string())?;
+        Self::ALL
+            .iter()
+            .copied()
+            .find(|confederation| confederation.code().eq_ignore_ascii_case(code))
+            .ok_or_else(|| format!("confederación desconocida '{code}'"))
     }
 }
 
@@ -503,6 +531,8 @@ pub fn national_country(world: &World, team: TeamId) -> Option<Country> {
 pub struct InternationalReport {
     pub world_cup: Option<CompetitionId>,
     pub continental: BTreeMap<Confederation, CompetitionId>,
+    /// Eliminatorias por confederación, si hubo más selecciones que cupos.
+    pub qualifiers: BTreeMap<Confederation, CompetitionId>,
     pub friendlies: Option<CompetitionId>,
     /// Selecciones usadas (una por país, ordenadas).
     pub teams: Vec<TeamId>,
@@ -656,11 +686,19 @@ pub fn build_international(world: &mut World) -> InternationalReport {
     let all_teams: Vec<TeamId> = selections.iter().map(|(_, _, team)| *team).collect();
     report.teams = all_teams.clone();
 
-    // --- Mundial: todas las selecciones ---
-    // TODO(Fase 3): si `world_cup_slots > 0` y hay más selecciones que cupos,
-    // armar "Eliminatorias ..." y jugar el Mundial con los clasificados. En la
-    // Fase 1 juegan todas para no crear torneos vacíos: con 8 selecciones,
-    // juegan las 8.
+    // Selecciones agrupadas por confederación (orden ya determinista).
+    let mut by_confederation: BTreeMap<Confederation, Vec<TeamId>> = BTreeMap::new();
+    for (confederation, _, team) in &selections {
+        by_confederation
+            .entry(*confederation)
+            .or_default()
+            .push(*team);
+    }
+
+    // --- Mundial: todas las selecciones inscriptas ---
+    //
+    // La fase final recorta los participantes a los clasificados en la temporada
+    // (ver `rb-comp::Season`): acá se registra el universo de selecciones.
     let world_cup = world.upsert_competition(WORLD_CUP_NAME, |competition| {
         configure_tournament(
             competition,
@@ -679,11 +717,10 @@ pub fn build_international(world: &mut World) -> InternationalReport {
 
     // --- Torneos continentales: solo con suficientes selecciones ---
     for confederation in Confederation::ALL {
-        let teams: Vec<TeamId> = selections
-            .iter()
-            .filter(|(conf, _, _)| *conf == confederation)
-            .map(|(_, _, team)| *team)
-            .collect();
+        let teams = by_confederation
+            .get(&confederation)
+            .cloned()
+            .unwrap_or_default();
         if teams.len() < MIN_CONTINENTAL_TEAMS {
             report.warnings.push(format!(
                 "{}: {} selecciones, no alcanza para {}",
@@ -733,6 +770,79 @@ pub fn build_international(world: &mut World) -> InternationalReport {
         .insert(friendlies, InternationalSlot::Friendlies);
     report.friendlies = Some(friendlies);
 
+    // --- Eliminatorias: sólo si sobran selecciones ---
+    //
+    // Una eliminatoria por confederación cuando hay más selecciones que cupos
+    // (del Mundial o del continental) y el mundo tiene más de
+    // [`MAX_TEAMS_WITHOUT_QUALIFIERS`] selecciones. La temporada decide a qué
+    // fase final clasifica cada año (ver `rb-comp::Season`).
+    let mut wanted: BTreeSet<CompetitionId> = BTreeSet::new();
+    if selections.len() > MAX_TEAMS_WITHOUT_QUALIFIERS {
+        for confederation in Confederation::ALL {
+            let teams = by_confederation
+                .get(&confederation)
+                .cloned()
+                .unwrap_or_default();
+            if teams.len() < MIN_TEAMS {
+                continue;
+            }
+            let world_cup_needs = world
+                .international
+                .config
+                .world_cup_slots_for(confederation)
+                .is_some_and(|slots| teams.len() > slots as usize);
+            let has_continental = teams.len() >= MIN_CONTINENTAL_TEAMS;
+            let continental_needs = has_continental
+                && world
+                    .international
+                    .config
+                    .continental_slots_for(confederation)
+                    .is_some_and(|slots| teams.len() > slots as usize);
+            if !world_cup_needs && !continental_needs {
+                continue;
+            }
+            let name = confederation.qualifiers_name();
+            let id = world.upsert_competition(&name, |competition| {
+                competition.short_name = confederation.code().to_string();
+                competition.kind = CompetitionKind::League;
+                competition.country = confederation.region_label().to_string();
+                competition.teams = teams.clone();
+                competition.rules = international_rules(false);
+                competition.format = CompetitionFormat {
+                    legs: 1,
+                    random_draw: false,
+                    neutral_final: false,
+                    ..CompetitionFormat::default()
+                };
+                competition.level = 0;
+                competition.reputation = 75;
+            });
+            world
+                .international
+                .calendar
+                .insert(id, InternationalSlot::Qualifiers);
+            report.qualifiers.insert(confederation, id);
+            wanted.insert(id);
+        }
+    }
+
+    // Limpia eliminatorias que dejaron de corresponder (por ejemplo, si se
+    // quitaron selecciones o se subieron los cupos). Se borran también sus
+    // ediciones para no dejar referencias colgadas.
+    let stale: Vec<CompetitionId> = world
+        .competitions
+        .values()
+        .filter(|competition| {
+            competition.name.starts_with(QUALIFIERS_PREFIX) && !wanted.contains(&competition.id)
+        })
+        .map(|competition| competition.id)
+        .collect();
+    for id in stale {
+        world.international.calendar.remove(&id);
+        world.international.editions.remove(&id);
+        world.remove_competition(id);
+    }
+
     report
 }
 
@@ -744,22 +854,115 @@ pub fn build_international(world: &mut World) -> InternationalReport {
 ///
 /// Los valores son deterministas y editables a mano en el JSON: la interfaz
 /// para tocarlos desde el juego llega en una fase posterior.
+///
+/// Los cupos son opcionales: `world_cup_slots = 0` (o un cupo de confederación
+/// en `0`) significa "sin límite" y no genera eliminatorias. Si hay más
+/// selecciones que cupos, [`build_international`] arma una competición de
+/// eliminatorias por confederación.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InternationalConfig {
     /// Temporadas que dura un ciclo (Mundial y continentales cada 4).
     pub cycle_seasons: u8,
-    /// Cupos del Mundial. `0` = automático (todas las selecciones disponibles).
+    /// Cupos totales del Mundial. `0` = sin límite (juegan todas).
     pub world_cup_slots: u16,
+    /// Cupos del Mundial por confederación. La suma se recorta contra
+    /// [`Self::world_cup_slots`] en el orden fijo de [`Confederation::ALL`]
+    /// (ver [`Self::world_cup_allocation`]).
+    pub confederation_slots: BTreeMap<Confederation, u16>,
+    /// Cupos de cada torneo continental por confederación. `0` o ausente =
+    /// sin límite.
+    pub continental_slots: BTreeMap<Confederation, u16>,
     /// Tamaño objetivo de convocatoria (`1..=`[`MAX_CALLUP`]).
     pub callup_size: u8,
+}
+
+/// Cupos por defecto al Mundial: reparten los 32 cupos entre las
+/// confederaciones (deterministas, editables en el JSON).
+fn default_confederation_slots() -> BTreeMap<Confederation, u16> {
+    [
+        (Confederation::Uefa, 14),
+        (Confederation::Conmebol, 4),
+        (Confederation::Concacaf, 4),
+        (Confederation::Caf, 5),
+        (Confederation::Afc, 4),
+        (Confederation::Ofc, 1),
+    ]
+    .into_iter()
+    .collect()
+}
+
+/// Cupos por defecto de los torneos continentales (amplios: casi siempre
+/// entran todas para mundos chicos).
+fn default_continental_slots() -> BTreeMap<Confederation, u16> {
+    [
+        (Confederation::Uefa, 16),
+        (Confederation::Conmebol, 10),
+        (Confederation::Concacaf, 8),
+        (Confederation::Caf, 12),
+        (Confederation::Afc, 8),
+        (Confederation::Ofc, 4),
+    ]
+    .into_iter()
+    .collect()
 }
 
 impl Default for InternationalConfig {
     fn default() -> Self {
         Self {
             cycle_seasons: 4,
-            world_cup_slots: 0,
+            world_cup_slots: 32,
+            confederation_slots: default_confederation_slots(),
+            continental_slots: default_continental_slots(),
             callup_size: MAX_CALLUP as u8,
+        }
+    }
+}
+
+impl InternationalConfig {
+    /// Cupos efectivos del Mundial por confederación.
+    ///
+    /// Vacío = sin límite (cuando [`Self::world_cup_slots`] es `0`). Si la suma
+    /// de los cupos configurados supera el total, se recorta en el orden fijo
+    /// de [`Confederation::ALL`]: primeras confederaciones primero.
+    pub fn world_cup_allocation(&self) -> BTreeMap<Confederation, u16> {
+        let mut allocation = BTreeMap::new();
+        if self.world_cup_slots == 0 {
+            return allocation;
+        }
+        let mut remaining = self.world_cup_slots;
+        for confederation in Confederation::ALL {
+            let wanted = self
+                .confederation_slots
+                .get(&confederation)
+                .copied()
+                .unwrap_or(0);
+            let granted = wanted.min(remaining);
+            remaining -= granted;
+            allocation.insert(confederation, granted);
+        }
+        allocation
+    }
+
+    /// Cupos del Mundial de una confederación; `None` = sin límite.
+    pub fn world_cup_slots_for(&self, confederation: Confederation) -> Option<u16> {
+        if self.world_cup_slots == 0 {
+            return None;
+        }
+        self.world_cup_allocation()
+            .get(&confederation)
+            .copied()
+    }
+
+    /// Cupos del continental de una confederación; `None` = sin límite.
+    pub fn continental_slots_for(&self, confederation: Confederation) -> Option<u16> {
+        match self
+            .continental_slots
+            .get(&confederation)
+            .copied()
+            .unwrap_or(0)
+        {
+            0 => None,
+            slots => Some(slots),
         }
     }
 }
@@ -769,6 +972,14 @@ impl Jsonable for InternationalConfig {
         Json::Obj(vec![
             ("cycle_seasons".into(), self.cycle_seasons.to_json()),
             ("world_cup_slots".into(), self.world_cup_slots.to_json()),
+            (
+                "confederation_slots".into(),
+                slots_to_json(&self.confederation_slots),
+            ),
+            (
+                "continental_slots".into(),
+                slots_to_json(&self.continental_slots),
+            ),
             ("callup_size".into(), self.callup_size.to_json()),
         ])
     }
@@ -778,8 +989,51 @@ impl Jsonable for InternationalConfig {
         Ok(Self {
             cycle_seasons: field_or(j, "cycle_seasons", defaults.cycle_seasons)?,
             world_cup_slots: field_or(j, "world_cup_slots", defaults.world_cup_slots)?,
+            confederation_slots: slots_field(
+                j,
+                "confederation_slots",
+                &defaults.confederation_slots,
+            )?,
+            continental_slots: slots_field(j, "continental_slots", &defaults.continental_slots)?,
             callup_size: field_or(j, "callup_size", defaults.callup_size)?,
         })
+    }
+}
+
+/// Serializa cupos por confederación como objeto JSON (`{"UEFA": 14, ...}`).
+fn slots_to_json(slots: &BTreeMap<Confederation, u16>) -> Json {
+    Json::Obj(
+        slots
+            .iter()
+            .map(|(confederation, count)| (confederation.code().to_string(), count.to_json()))
+            .collect(),
+    )
+}
+
+fn slots_from_json(j: &Json) -> Result<BTreeMap<Confederation, u16>, String> {
+    if j.is_null() {
+        return Ok(BTreeMap::new());
+    }
+    let mut slots = BTreeMap::new();
+    for (name, value) in as_object(j)? {
+        let confederation = Confederation::from_json(&Json::Str(name.clone()))?;
+        let count = u16::from_json(value)?;
+        if slots.insert(confederation, count).is_some() {
+            return Err(format!("cupos duplicados para {}", confederation.code()));
+        }
+    }
+    Ok(slots)
+}
+
+/// Lee un mapa de cupos opcional: si falta en el JSON usa el default.
+fn slots_field(
+    j: &Json,
+    key: &str,
+    fallback: &BTreeMap<Confederation, u16>,
+) -> Result<BTreeMap<Confederation, u16>, String> {
+    match j.get(key) {
+        Some(value) => slots_from_json(value),
+        None => Ok(fallback.clone()),
     }
 }
 
@@ -2056,12 +2310,181 @@ mod tests {
                 .competitions
                 .values()
                 .all(|competition| !competition.name.starts_with(QUALIFIERS_PREFIX)),
-            "no se crean eliminatorias vacías en la Fase 1"
+            "con 8 selecciones no se crean eliminatorias"
         );
         // El calendario del ciclo queda armado e idempotente.
         let calendar = world.international.calendar.clone();
         assert_eq!(calendar.get(&world_cup.id), Some(&InternationalSlot::WorldCup));
         world.ensure_international();
         assert_eq!(world.international.calendar, calendar);
+    }
+
+    // ---------------------------------------------------------------------
+    // Eliminatorias y cupos (Fase 3)
+    // ---------------------------------------------------------------------
+
+    /// Mundo con 10 sudamericanas (más que sus 4 cupos) y 8 europeas (menos
+    /// que sus 14 cupos): sólo CONMEBOL necesita eliminatorias.
+    fn many_selections_world() -> World {
+        test_world(&[
+            "ARGENTINA",
+            "BRAZIL",
+            "URUGUAY",
+            "CHILE",
+            "PERU",
+            "BOLIVIA",
+            "ECUADOR",
+            "COLOMBIA",
+            "VENEZUELA",
+            "PARAGUAY",
+            "SPAIN",
+            "FRANCE",
+            "ITALY",
+            "GERMANY",
+            "PORTUGAL",
+            "ENGLAND",
+            "NETHERLANDS",
+            "BELGIUM",
+        ])
+    }
+
+    #[test]
+    fn international_config_defaults_are_deterministic_and_roundtrip() {
+        let config = InternationalConfig::default();
+        assert_eq!(config.world_cup_slots, 32);
+        let allocation = config.world_cup_allocation();
+        assert_eq!(
+            allocation.values().map(|slots| *slots as u32).sum::<u32>(),
+            config.world_cup_slots as u32,
+            "los cupos por confederación reparten el total"
+        );
+        assert!(allocation.values().all(|slots| *slots > 0));
+
+        // Roundtrip JSON del config completo.
+        let text = config.to_json().to_string_pretty();
+        let parsed = rb_core::json::parse(&text).unwrap();
+        assert_eq!(InternationalConfig::from_json(&parsed).unwrap(), config);
+
+        // Un guardado viejo (sin los mapas nuevos) carga con los defaults.
+        let mut old = config.to_json();
+        if let Json::Obj(fields) = &mut old {
+            fields.retain(|(key, _)| key != "confederation_slots" && key != "continental_slots");
+        }
+        assert_eq!(InternationalConfig::from_json(&old).unwrap(), config);
+    }
+
+    #[test]
+    fn world_cup_allocation_respects_the_total_slots() {
+        let config = InternationalConfig {
+            world_cup_slots: 10,
+            ..InternationalConfig::default()
+        };
+        let allocation = config.world_cup_allocation();
+        assert_eq!(allocation.values().map(|slots| *slots as u32).sum::<u32>(), 10);
+        // Se reparte en el orden fijo: UEFA primero (14 pedidos, 10 dados).
+        assert_eq!(allocation[&Confederation::Uefa], 10);
+        assert_eq!(allocation[&Confederation::Conmebol], 0);
+
+        // 0 = sin límite.
+        let config = InternationalConfig {
+            world_cup_slots: 0,
+            ..config
+        };
+        assert!(config.world_cup_allocation().is_empty());
+        assert_eq!(config.world_cup_slots_for(Confederation::Uefa), None);
+    }
+
+    #[test]
+    fn qualifiers_are_built_when_a_confederation_exceeds_its_slots() {
+        let mut world = many_selections_world();
+        let report = world.ensure_international();
+
+        let qualifiers = *report
+            .qualifiers
+            .get(&Confederation::Conmebol)
+            .expect("CONMEBOL tiene 10 selecciones y 4 cupos");
+        let competition = world.competition(qualifiers).unwrap();
+        assert_eq!(competition.name, "Eliminatorias CONMEBOL");
+        assert_eq!(competition.kind, CompetitionKind::League);
+        assert_eq!(competition.country, Confederation::Conmebol.region_label());
+        assert_eq!(competition.teams.len(), 10);
+        assert_eq!(
+            world.international.slot(qualifiers),
+            Some(InternationalSlot::Qualifiers)
+        );
+
+        // UEFA: 8 selecciones entran en 14 cupos.
+        assert!(!report.qualifiers.contains_key(&Confederation::Uefa));
+
+        // El Mundial sigue inscribiendo a todas: la temporada recorta la fase final.
+        let world_cup = world.competition(report.world_cup.unwrap()).unwrap();
+        assert_eq!(world_cup.teams.len(), 18);
+        assert!(world.validate().is_empty(), "{:?}", world.validate());
+    }
+
+    #[test]
+    fn nine_selections_with_room_slots_have_no_qualifiers() {
+        let mut world = test_world(&[
+            "SPAIN", "FRANCE", "ITALY", "GERMANY", "PORTUGAL", "ENGLAND", "NETHERLANDS",
+            "BELGIUM", "CROATIA",
+        ]);
+        let report = world.ensure_international();
+        assert!(
+            report.qualifiers.is_empty(),
+            "9 europeas entran en los 14 cupos de UEFA"
+        );
+    }
+
+    #[test]
+    fn eight_selections_never_have_qualifiers_even_with_small_slots() {
+        let mut world = test_world(&[
+            "ARGENTINA", "BRAZIL", "URUGUAY", "CHILE", "PERU", "BOLIVIA", "ECUADOR", "COLOMBIA",
+        ]);
+        world.international.config.world_cup_slots = 4;
+        world
+            .international
+            .config
+            .confederation_slots
+            .insert(Confederation::Conmebol, 2);
+        world
+            .international
+            .config
+            .continental_slots
+            .insert(Confederation::Conmebol, 2);
+        let report = world.ensure_international();
+        assert!(
+            report.qualifiers.is_empty(),
+            "con 8 selecciones o menos no hay eliminatorias"
+        );
+    }
+
+    #[test]
+    fn zero_world_cup_slots_means_no_limit() {
+        let mut world = many_selections_world();
+        world.international.config.world_cup_slots = 0;
+        let report = world.ensure_international();
+        assert!(!report.qualifiers.contains_key(&Confederation::Conmebol));
+    }
+
+    #[test]
+    fn stale_qualifiers_are_removed_when_slots_grow() {
+        let mut world = many_selections_world();
+        world.ensure_international();
+        assert!(world.competition_by_name("Eliminatorias CONMEBOL").is_some());
+
+        // Con 10 cupos para CONMEBOL ya entran todas.
+        world
+            .international
+            .config
+            .confederation_slots
+            .insert(Confederation::Conmebol, 10);
+        let report = world.ensure_international();
+        assert!(report.qualifiers.is_empty());
+        assert!(world.competition_by_name("Eliminatorias CONMEBOL").is_none());
+        assert!(world
+            .international
+            .calendar
+            .values()
+            .all(|slot| *slot != InternationalSlot::Qualifiers));
     }
 }

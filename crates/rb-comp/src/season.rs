@@ -26,7 +26,9 @@
 use std::collections::BTreeSet;
 
 use rb_core::json::Json;
-use rb_data::international::InternationalSlot;
+use rb_data::international::{
+    confederation_of_label, Confederation, InternationalSlot, WORLD_CUP_NAME,
+};
 use rb_data::jsonable::Jsonable;
 use rb_data::{Competition, CompetitionKind, CompetitionRules, World};
 
@@ -256,6 +258,14 @@ pub struct CompetitionSeason {
     /// Equipos que entraron a la llave (o participantes, en copa directa).
     pub qualifiers: Vec<TeamId>,
     pub champion: Option<TeamId>,
+    /// Eliminatorias: competición a la que clasifica esta competencia.
+    ///
+    /// `None` en torneos finales y en competiciones que no clasifican a nada.
+    /// Lo resuelve [`Season::from_world`] según el año del ciclo.
+    pub qualifies_to: Option<CompetitionId>,
+    /// Eliminatorias: cupos que clasifican. Fase final: máximo de
+    /// participantes (`0` = sin límite), usado al armar el campo clasificado.
+    pub international_slots: u16,
 }
 
 impl CompetitionSeason {
@@ -307,6 +317,9 @@ pub struct CompetitionChampion {
 /// Resultado del cierre de temporada.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct SeasonReport {
+    /// Temporada jugada que produjo el reporte (la usan las ediciones
+    /// internacionales para saber a qué año pertenecen).
+    pub year: i32,
     pub champions: Vec<CompetitionChampion>,
     pub promoted: Vec<TeamId>,
     pub relegated: Vec<TeamId>,
@@ -339,13 +352,22 @@ impl Season {
     /// Se omiten los amistosos y las competiciones con menos de 2 equipos
     /// (no se pueden jugar). El orden de alta es el orden del `BTreeMap` de
     /// competiciones, así que el calendario es determinista.
+    ///
+    /// Para las competiciones internacionales:
+    /// - La fase final (Mundial y continentales) usa los clasificados guardados
+    ///   en [`rb_data::international::InternationalState::editions`] por la
+    ///   temporada de eliminatorias anterior; si no hay edición, juegan todas.
+    /// - Las eliminatorias resuelven a qué fase final clasifican en este año
+    ///   del ciclo y cuántos cupos hay. Si entran todas, la eliminatoria no se
+    ///   juega (queda inactiva) y la fase final recibe a todas.
     pub fn from_world(world: &World, year: i32, config: SeasonConfig) -> Result<Self, String> {
         let mut season = Self::new(year, config);
         let ids: Vec<CompetitionId> = world.competitions.keys().copied().collect();
         for id in ids {
-            let competition = world
+            let mut competition = world
                 .competition(id)
-                .ok_or_else(|| format!("competición {id} inexistente"))?;
+                .ok_or_else(|| format!("competición {id} inexistente"))?
+                .clone();
             if competition.kind == CompetitionKind::Friendly {
                 continue;
             }
@@ -355,8 +377,82 @@ impl Season {
             // El ciclo internacional sólo decide si se juega; la competición
             // se agrega igual (inactiva) para no mover los índices.
             let international = world.international_slot(id);
-            let active = world.international_active(id, year);
-            season.add_competition_entry(world, id, international, active)?;
+            let cycle_active = world.international_active(id, year);
+            let mut active = cycle_active;
+            let mut teams = competition.teams.clone();
+            let mut qualifies_to = None;
+            let mut international_slots = 0;
+            let confederation = confederation_of_label(&competition.country);
+
+            match international {
+                Some(InternationalSlot::WorldCup) => {
+                    international_slots = world.international.config.world_cup_slots;
+                    if active {
+                        teams = edition_teams(world, id, year).unwrap_or(teams);
+                    }
+                }
+                Some(InternationalSlot::Continental) => {
+                    if let Some(confederation) = confederation {
+                        international_slots = world
+                            .international
+                            .config
+                            .continental_slots
+                            .get(&confederation)
+                            .copied()
+                            .unwrap_or(0);
+                    }
+                    if active {
+                        teams = edition_teams(world, id, year).unwrap_or(teams);
+                    }
+                }
+                Some(InternationalSlot::Qualifiers) if cycle_active => {
+                    let target =
+                        confederation.and_then(|confederation| {
+                            qualifier_target(world, confederation, year)
+                        });
+                    match (confederation, target) {
+                        (Some(confederation), Some((target, target_slot))) => {
+                            let slots = match target_slot {
+                                InternationalSlot::WorldCup => world
+                                    .international
+                                    .config
+                                    .world_cup_slots_for(confederation),
+                                InternationalSlot::Continental => world
+                                    .international
+                                    .config
+                                    .continental_slots_for(confederation),
+                                _ => None,
+                            };
+                            match slots {
+                                // Sin cupos: no se juega, pero la confederación
+                                // queda fuera de la fase final.
+                                Some(0) => {
+                                    qualifies_to = Some(target);
+                                    active = false;
+                                }
+                                Some(slots) if unique_teams(&teams).len() > slots as usize => {
+                                    qualifies_to = Some(target);
+                                    international_slots = slots;
+                                }
+                                // Entran todas: no hace falta eliminatoria.
+                                _ => active = false,
+                            }
+                        }
+                        _ => active = false,
+                    }
+                }
+                _ => {}
+            }
+
+            competition.teams = teams;
+            season.add_competition_state(
+                &competition,
+                None,
+                international,
+                active,
+                qualifies_to,
+                international_slots,
+            )?;
         }
         Ok(season)
     }
@@ -380,7 +476,7 @@ impl Season {
             .competition(id)
             .ok_or_else(|| format!("competición {id} inexistente"))?
             .clone();
-        self.add_competition_state(&competition, None, international, active)
+        self.add_competition_state(&competition, None, international, active, None, 0)
     }
 
     /// Agrega una competición personalizada definida por el usuario.
@@ -405,7 +501,7 @@ impl Season {
         } else {
             None
         };
-        self.add_competition_state(&competition, groups, None, true)
+        self.add_competition_state(&competition, groups, None, true, None, 0)
     }
 
     fn add_competition_state(
@@ -414,6 +510,8 @@ impl Season {
         groups_override: Option<Vec<Vec<TeamId>>>,
         international: Option<InternationalSlot>,
         active: bool,
+        qualifies_to: Option<CompetitionId>,
+        international_slots: u16,
     ) -> Result<usize, String> {
         if self.competitions.iter().any(|c| c.id == competition.id) {
             return Err(format!(
@@ -502,6 +600,8 @@ impl Season {
             matches: Vec::new(),
             qualifiers: Vec::new(),
             champion: None,
+            qualifies_to,
+            international_slots,
         });
         let index = self.competitions.len() - 1;
 
@@ -1013,6 +1113,38 @@ impl Season {
             .unwrap_or_default()
     }
 
+    /// Orden de mérito de una eliminatoria para repartir sus cupos.
+    ///
+    /// En liga es la tabla ordenada. Con grupos (y eventual llave) van primero
+    /// los equipos que entraron a la llave y después el resto por posición de
+    /// grupo. Es determinista: desempata la propia [`LeagueTable`].
+    fn qualifier_order(&self, competition: &CompetitionSeason) -> Vec<TeamId> {
+        let mut order: Vec<TeamId> = Vec::new();
+        if competition.knockout.is_some() {
+            for team in &competition.qualifiers {
+                if !order.contains(team) {
+                    order.push(*team);
+                }
+            }
+        }
+        let max_position = competition
+            .tables
+            .iter()
+            .map(|table| table.entries().len())
+            .max()
+            .unwrap_or(0);
+        for position in 0..max_position {
+            for table in &competition.tables {
+                if let Some(entry) = table.sorted().get(position) {
+                    if !order.contains(&entry.team) {
+                        order.push(entry.team);
+                    }
+                }
+            }
+        }
+        order
+    }
+
     pub fn champion(&self, competition: CompetitionId) -> Option<TeamId> {
         self.competition(competition).and_then(|c| c.champion)
     }
@@ -1065,6 +1197,11 @@ impl Season {
         }
         let mut champions = Vec::new();
         for competition in &self.competitions {
+            // Una eliminatoria no reparte título: su "campeón" es el líder de
+            // la tabla y no cuenta como trofeo internacional.
+            if competition.international == Some(InternationalSlot::Qualifiers) {
+                continue;
+            }
             if let Some(team) = competition.champion {
                 champions.push(CompetitionChampion {
                     competition: competition.id,
@@ -1108,12 +1245,18 @@ impl Season {
             }
         }
 
-        // Edición internacional jugada: participantes de cada torneo activo.
-        // TODO(Fase 3): con eliminatorias, `qualified` del torneo final debe
-        // llevar sólo a los clasificados (por cupos), no a todos los inscriptos.
-        let mut qualified = std::collections::BTreeMap::new();
+        // Edición internacional jugada: participantes reales de cada fase
+        // final activa (ya recortados a los clasificados por `from_world`).
+        let mut qualified: std::collections::BTreeMap<CompetitionId, Vec<TeamId>> =
+            std::collections::BTreeMap::new();
         for competition in &self.competitions {
-            if competition.international.is_none() || !competition.active {
+            if !competition.active {
+                continue;
+            }
+            if !matches!(
+                competition.international,
+                Some(InternationalSlot::WorldCup | InternationalSlot::Continental)
+            ) {
                 continue;
             }
             let mut teams: Vec<TeamId> =
@@ -1125,7 +1268,89 @@ impl Season {
             }
         }
 
+        // Eliminatorias: arma el campo de la próxima fase final con los
+        // clasificados reales (mejores posiciones de cada confederación).
+        //
+        // El campo es el de la fase final menos las selecciones que jugaron
+        // eliminatorias, más los cupos clasificados. Las confederaciones donde
+        // entran todas no tienen eliminatoria y conservan a todos sus equipos.
+        let mut by_target: std::collections::BTreeMap<
+            CompetitionId,
+            Vec<&CompetitionSeason>,
+        > = std::collections::BTreeMap::new();
+        for competition in &self.competitions {
+            if let Some(target) = competition.qualifies_to {
+                by_target.entry(target).or_default().push(competition);
+            }
+        }
+        for (target, qualifiers) in by_target {
+            // Si la fase final se juega en esta misma temporada, el campo real
+            // ya está en `qualified` y no se toca.
+            if self.competition(target).is_some_and(|c| c.active) {
+                continue;
+            }
+            let Some(final_pool) = self
+                .competition(target)
+                .map(|c| unique_teams(&c.groups.iter().flatten().copied().collect::<Vec<_>>()))
+            else {
+                continue;
+            };
+            if final_pool.is_empty() {
+                continue;
+            }
+            let mut excluded = BTreeSet::new();
+            let mut classified: Vec<TeamId> = Vec::new();
+            for qualifier in &qualifiers {
+                let pool = unique_teams(
+                    &qualifier
+                        .groups
+                        .iter()
+                        .flatten()
+                        .copied()
+                        .collect::<Vec<_>>(),
+                );
+                excluded.extend(pool.iter().copied());
+                if !qualifier.active {
+                    continue;
+                }
+                for team in self
+                    .qualifier_order(qualifier)
+                    .into_iter()
+                    .take(qualifier.international_slots as usize)
+                {
+                    if !classified.contains(&team) {
+                        classified.push(team);
+                    }
+                }
+            }
+            let mut included: BTreeSet<TeamId> = final_pool
+                .iter()
+                .copied()
+                .filter(|team| !excluded.contains(team))
+                .collect();
+            included.extend(classified);
+            let mut field: Vec<TeamId> = final_pool
+                .into_iter()
+                .filter(|team| included.contains(team))
+                .collect();
+            // Sólo se recorta si hubo eliminatorias (cupos gestionados): con 8
+            // selecciones o menos juegan todas aunque los cupos sean menores.
+            if !qualifiers.is_empty() {
+                if let Some(capacity) = self
+                    .competition(target)
+                    .map(|c| c.international_slots as usize)
+                    .filter(|capacity| *capacity > 0)
+                {
+                    field.truncate(capacity);
+                }
+            }
+            if !field.is_empty() {
+                qualified.insert(target, field);
+            }
+        }
+
         Ok(SeasonReport {
+            year: self.year,
             champions,
             promoted,
             relegated,
@@ -1147,7 +1372,14 @@ impl Season {
 /// apply_division_changes(world, &report);
 /// ```
 pub fn apply_international_changes(world: &mut World, report: &SeasonReport) {
-    let season = world.meta.season;
+    // La temporada del reporte manda sobre `meta.season` (que puede estar
+    // desfasado en un test o una carga vieja). El fallback conserva el
+    // comportamiento anterior para reportes armados a mano.
+    let season = if report.year == 0 {
+        world.meta.season
+    } else {
+        report.year
+    };
     let champions: std::collections::BTreeMap<CompetitionId, TeamId> = report
         .champions
         .iter()
@@ -1331,6 +1563,16 @@ impl CompetitionSeason {
                     .unwrap_or(Json::Null),
             ),
             ("active".into(), Json::Bool(self.active)),
+            (
+                "qualifies_to".into(),
+                self.qualifies_to
+                    .map(|id| Json::Num(id.0 as f64))
+                    .unwrap_or(Json::Null),
+            ),
+            (
+                "international_slots".into(),
+                Json::Num(self.international_slots as f64),
+            ),
         ])
     }
 
@@ -1370,6 +1612,14 @@ impl CompetitionSeason {
         let active = match j.get("active") {
             Some(value) => json_bool(value)?,
             None => true,
+        };
+        let qualifies_to = match j.get("qualifies_to") {
+            Some(value) if !value.is_null() => Some(CompetitionId(json_u32(value)?)),
+            _ => None,
+        };
+        let international_slots = match j.get("international_slots") {
+            Some(value) => json_u16(value)?,
+            None => 0,
         };
 
         // Reconstrucción de tablas: se re-juegan los resultados de liga/grupos.
@@ -1449,6 +1699,8 @@ impl CompetitionSeason {
             matches,
             qualifiers,
             champion,
+            qualifies_to,
+            international_slots,
         })
     }
 }
@@ -1642,6 +1894,10 @@ fn json_u8(j: &Json) -> Result<u8, String> {
     Ok(json_num(j)? as u8)
 }
 
+fn json_u16(j: &Json) -> Result<u16, String> {
+    Ok(json_num(j)? as u16)
+}
+
 fn json_u32(j: &Json) -> Result<u32, String> {
     Ok(json_num(j)? as u32)
 }
@@ -1677,6 +1933,66 @@ fn json_opt_usize(j: &Json) -> Result<Option<usize>, String> {
 // ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
+
+/// Equipos de la edición internacional guardada, si sirve como campo final.
+///
+/// Sólo vale la edición de la temporada anterior: es la que dejan las
+/// eliminatorias recién jugadas. Una edición vieja (o de otra fase) se ignora y
+/// la fase final juega con todas las selecciones inscriptas. Además filtra
+/// equipos borrados, quita duplicados y exige al menos 2.
+fn edition_teams(world: &World, competition: CompetitionId, year: i32) -> Option<Vec<TeamId>> {
+    let edition = world.international.edition(competition)?;
+    if edition.season != year - 1 {
+        return None;
+    }
+    let teams: Vec<TeamId> = unique_teams(&edition.teams)
+        .into_iter()
+        .filter(|team| world.team(*team).is_some())
+        .collect();
+    (teams.len() >= 2).then_some(teams)
+}
+
+/// Próximo torneo final del ciclo después de `year` (Mundial o continental).
+fn next_final_slot(cycle_seasons: u8, year: i32) -> Option<InternationalSlot> {
+    let cycle = cycle_seasons.max(1);
+    for step in 1..=cycle as i32 {
+        let candidate = year + step;
+        if InternationalSlot::WorldCup.active(candidate, cycle) {
+            return Some(InternationalSlot::WorldCup);
+        }
+        if InternationalSlot::Continental.active(candidate, cycle) {
+            return Some(InternationalSlot::Continental);
+        }
+    }
+    None
+}
+
+/// Fase final a la que clasifican las eliminatorias de una confederación en
+/// `year`, con su id en el mundo.
+///
+/// `None` si no hay torneo destino, si la fase final se juega en la misma
+/// temporada (ciclos cortos: no tiene sentido jugar eliminatorias y final a la
+/// vez) o si la confederación no tiene continental.
+fn qualifier_target(
+    world: &World,
+    confederation: Confederation,
+    year: i32,
+) -> Option<(CompetitionId, InternationalSlot)> {
+    let cycle = world.international.config.cycle_seasons;
+    let slot = next_final_slot(cycle, year)?;
+    if slot.active(year, cycle) {
+        return None;
+    }
+    match slot {
+        InternationalSlot::WorldCup => world
+            .competition_by_name(WORLD_CUP_NAME)
+            .map(|id| (id, slot)),
+        InternationalSlot::Continental => world
+            .competition_by_name(confederation.continental_cup_name())
+            .map(|id| (id, slot)),
+        _ => None,
+    }
+}
 
 fn unique_teams(teams: &[TeamId]) -> Vec<TeamId> {
     let mut seen = BTreeSet::new();
@@ -2633,9 +2949,200 @@ mod tests {
 
         apply_international_changes(&mut world, &report);
         let edition = world.international.edition(world_cup).unwrap();
-        assert_eq!(edition.season, world.meta.season);
+        assert_eq!(edition.season, season.year);
         assert_eq!(edition.teams, *qualified);
         assert_eq!(edition.champion, Some(champion));
         assert!(world.validate().is_empty(), "{:?}", world.validate());
+    }
+
+    // --- eliminatorias y fase final (Fase 3) ---------------------------------
+
+    /// 10 sudamericanas (más que sus 4 cupos) y 8 europeas (entran todas).
+    fn many_selections_world() -> World {
+        selections_world(&[
+            "ARGENTINA",
+            "BRAZIL",
+            "URUGUAY",
+            "CHILE",
+            "PERU",
+            "BOLIVIA",
+            "ECUADOR",
+            "COLOMBIA",
+            "VENEZUELA",
+            "PARAGUAY",
+            "SPAIN",
+            "FRANCE",
+            "ITALY",
+            "GERMANY",
+            "PORTUGAL",
+            "ENGLAND",
+            "NETHERLANDS",
+            "BELGIUM",
+        ])
+    }
+
+    fn sorted(mut teams: Vec<TeamId>) -> Vec<TeamId> {
+        teams.sort();
+        teams.dedup();
+        teams
+    }
+
+    #[test]
+    fn world_cup_qualifiers_classify_the_configured_slots() {
+        let mut world = many_selections_world();
+        world.ensure_international();
+        let world_cup = world.competition_by_name("Mundial").unwrap();
+        let qualifier = world.competition_by_name("Eliminatorias CONMEBOL").unwrap();
+
+        // 2029 % 4 == 1: eliminatorias al Mundial.
+        let mut season = Season::from_world(&world, 2029, SeasonConfig::default()).unwrap();
+        {
+            let entry = season.competition(qualifier).expect("eliminatoria en temporada");
+            assert!(entry.active);
+            assert_eq!(entry.qualifies_to, Some(world_cup));
+            assert_eq!(entry.international_slots, 4);
+            // La fase final descansa en el año de eliminatorias.
+            assert!(!season.competition(world_cup).unwrap().active);
+        }
+
+        play_all(&mut season);
+        let expected: Vec<TeamId> = season
+            .standings(qualifier, 0)
+            .unwrap()
+            .iter()
+            .take(4)
+            .map(|entry| entry.team)
+            .collect();
+        let report = season.finish().unwrap();
+        let qualified = report
+            .qualified
+            .get(&world_cup)
+            .expect("el Mundial recibe clasificados")
+            .clone();
+        assert_eq!(
+            qualified.len(),
+            12,
+            "4 sudamericanos clasificados + 8 europeos que entran todos"
+        );
+        for team in &expected {
+            assert!(qualified.contains(team), "{team} clasificó");
+        }
+        // Una eliminatoria no reparte título.
+        assert!(!report
+            .champions
+            .iter()
+            .any(|champion| champion.competition == qualifier));
+
+        // La carrera aplica el reporte al cerrar la temporada de eliminatorias.
+        apply_international_changes(&mut world, &report);
+        assert_eq!(
+            world.international.edition(world_cup).unwrap().teams,
+            qualified
+        );
+        // La temporada del Mundial usa sólo a los clasificados.
+        let mut season_2030 = Season::from_world(&world, 2030, SeasonConfig::default()).unwrap();
+        let cup = season_2030.competition(world_cup).unwrap();
+        assert!(cup.active);
+        let teams: Vec<TeamId> = cup.groups.iter().flatten().copied().collect();
+        assert_eq!(sorted(teams), sorted(qualified.clone()));
+        play_all(&mut season_2030);
+        let report_2030 = season_2030.finish().unwrap();
+        assert!(report_2030
+            .champions
+            .iter()
+            .any(|champion| champion.competition == world_cup));
+    }
+
+    #[test]
+    fn continental_qualifiers_feed_the_continental_cup() {
+        let mut world = many_selections_world();
+        world
+            .international
+            .config
+            .continental_slots
+            .insert(Confederation::Conmebol, 4);
+        world.ensure_international();
+        let copa = world.competition_by_name("Copa América").unwrap();
+        let qualifier = world.competition_by_name("Eliminatorias CONMEBOL").unwrap();
+
+        // 2027 % 4 == 3: eliminatorias al continental.
+        let mut season = Season::from_world(&world, 2027, SeasonConfig::default()).unwrap();
+        {
+            let entry = season.competition(qualifier).unwrap();
+            assert!(entry.active);
+            assert_eq!(entry.qualifies_to, Some(copa));
+            assert_eq!(entry.international_slots, 4);
+        }
+        play_all(&mut season);
+        let expected: Vec<TeamId> = season
+            .standings(qualifier, 0)
+            .unwrap()
+            .iter()
+            .take(4)
+            .map(|entry| entry.team)
+            .collect();
+        let report = season.finish().unwrap();
+        let qualified = report
+            .qualified
+            .get(&copa)
+            .expect("la Copa recibe clasificados")
+            .clone();
+        assert_eq!(qualified.len(), 4);
+        for team in expected {
+            assert!(qualified.contains(&team));
+        }
+
+        apply_international_changes(&mut world, &report);
+        let season_2028 = Season::from_world(&world, 2028, SeasonConfig::default()).unwrap();        let copa_season = season_2028.competition(copa).unwrap();
+        assert!(copa_season.active);
+        let teams: Vec<TeamId> = copa_season.groups.iter().flatten().copied().collect();
+        assert_eq!(sorted(teams), sorted(qualified));
+    }
+
+    #[test]
+    fn eight_selections_have_no_qualifiers_and_play_the_world_cup() {
+        let mut world = eight_selections();
+        world.ensure_international();
+        assert!(world.competition_by_name("Eliminatorias CONMEBOL").is_none());
+
+        // Año de eliminatorias: no hay eliminatorias que jugar.
+        let season = Season::from_world(&world, 2029, SeasonConfig::default()).unwrap();
+        assert!(season
+            .competitions
+            .iter()
+            .all(|competition| competition.international != Some(InternationalSlot::Qualifiers)));
+
+        // Año de Mundial: juegan las 8.
+        let season_2026 = Season::from_world(&world, 2026, SeasonConfig::default()).unwrap();
+        let world_cup = world.competition_by_name("Mundial").unwrap();
+        let teams: Vec<TeamId> = season_2026
+            .competition(world_cup)
+            .unwrap()
+            .groups
+            .iter()
+            .flatten()
+            .copied()
+            .collect();
+        assert_eq!(sorted(teams).len(), 8);
+    }
+
+    #[test]
+    fn qualifier_season_is_deterministic_and_roundtrips_json() {
+        let mut world = many_selections_world();
+        world.ensure_international();
+
+        let a = Season::from_world(&world, 2029, SeasonConfig::default()).unwrap();
+        let b = Season::from_world(&world, 2029, SeasonConfig::default()).unwrap();
+        assert_eq!(a, b, "el calendario con eliminatorias es determinista");
+        let back = Season::from_json(&a.to_json()).unwrap();
+        assert_eq!(a, back, "las eliminatorias sobreviven al JSON");
+
+        let mut a = a;
+        let mut b = b;
+        play_all(&mut a);
+        play_all(&mut b);
+        assert_eq!(a.finish().unwrap(), b.finish().unwrap());
+        let back = Season::from_json(&a.to_json()).unwrap();
+        assert_eq!(a, back, "la temporada jugada sobrevive al JSON");
     }
 }

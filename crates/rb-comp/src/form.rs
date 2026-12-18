@@ -664,6 +664,8 @@ mod tests {
             matches: Vec::new(),
             qualifiers: Vec::new(),
             champion: None,
+            qualifies_to: None,
+            international_slots: 0,
         };
         let start = GameDate::new(2026, 8, 1);
         for (i, (home, away, home_goals, away_goals)) in results.iter().enumerate() {
