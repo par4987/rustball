@@ -29,6 +29,7 @@ con Pillow.
 | Festejos | `celebration.png`, `celebration_stands.png` |
 | Equipaciones | `kits_auto.png`, `kits_clash.png`, `kits_swatches.png`, `kits_referee_manual.png` |
 | 3D | `players3d.png` |
+| Modos nuevos | `friendly_rush.png` (amistoso 4v4), `draft_setup.png`, `draft_board.png`, `draft_board_mid.png`, `draft_tournament.png` (draft), `ladder_hub.png`, `ladder_history.png` (escalera), `local_setup.png`, `local_table.png` (torneo local) |
 
 ## GIFs
 
@@ -37,6 +38,8 @@ con Pillow.
 - `social/menu.gif`, `social/tactics.gif`, `social/setpiece.gif`,
   `social/celebration.gif` — clips de 480×270 que alternan capturas relacionadas.
 - `social/evolution_1.gif` — la secuencia de partido en 480×270.
+- `social/draft.gif` — el draft en 480×270: configuración, tablero vacío, tablero a
+  medio armar y torneo posterior.
 
 ## Vistas de carrera
 
@@ -47,4 +50,6 @@ pantallas de carrera: `career_academy.png` (cantera y desarrollo),
 pases) y `career_contracts.png` (contratos), además de `kits_overlay.png` con el
 panel de equipaciones sobre un cuadro de partido. Se arman con un estado de
 carrera determinista sobre el mundo de ejemplo (ver `snapshot_career` en
-`crates/rb-app/src/window_ui.rs`), así que se regeneran con el mismo comando.
+`crates/rb-app/src/window_ui.rs`), así que se regeneran con el mismo comando. Los
+modos nuevos (amistoso 4v4, draft, escalera y torneo local) salen del mismo
+`snapshot` y viven en la tabla de capturas.
