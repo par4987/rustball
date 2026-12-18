@@ -12,6 +12,7 @@
 //! - [`text`]: fuente bitmap 5x7 propia.
 //! - [`pitch`]: cámara, cancha, jugadores, balón y HUD.
 //! - [`presentation`]: festejo de gol, tarjetas, sustitución y transiciones.
+//! - [`celebration`]: festejo de gol realista (contexto, compañeros y cámara).
 //! - [`weather`]: partículas de lluvia y nieve sobre la escena.
 //! - [`window`]: ventana Win32 nativa y eventos de entrada.
 
@@ -24,6 +25,7 @@ pub mod raster3d;
 pub mod model3d;
 pub use model3d::*;
 pub use raster3d::*;
+pub mod celebration;
 pub mod fx;
 pub mod gamepad;
 pub mod hud;
@@ -41,6 +43,7 @@ pub mod ui;
 pub mod weather;
 pub mod window;
 
+pub use celebration::*;
 pub use color::*;
 pub use crest::*;
 pub use display::*;

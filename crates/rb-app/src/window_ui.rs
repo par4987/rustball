@@ -16,16 +16,17 @@ use rb_core::math::Vec2;
 use rb_core::time::GameDate;
 use rb_core::weather::Weather;
 use rb_data::{CompetitionId, CompetitionKind, CompetitionRules, PlayerId, TeamId, World};
+use rb_render::menu as vmenu;
 use rb_render::model3d::{corner_flag_mesh, goal_frame_mesh, goal_net_mesh, PLAYER_HEIGHT};
 use rb_render::{
     apply_edge_aa, apply_edge_aa_in, apply_post, draw_background, draw_ball_trail, draw_footer,
     draw_header, draw_hud, draw_hud_modern, draw_lines, draw_match_view, draw_match_view_at,
     draw_match_view_full_without_referee, draw_menu, draw_message, draw_overlay, draw_panel,
-    draw_prompt, draw_weather, text, BallTrailStyle, Camera,
-    CelebrationStyle, Color, Framebuffer, GamepadButtons, HudState, InputEvent, Key, MouseButton,
-    PlayerSprite, PostStyle, RefereeLook, StadiumStyle, Theme, WeatherStyle, Window,
+    draw_prompt, draw_weather, text, BallTrailStyle, Camera, CelebrationAnim, CelebrationPlan,
+    CelebrationShot, Color, Framebuffer, GamepadButtons, GoalFacts, GoalSituation, HudState,
+    InputEvent, Key, MouseButton, PlayerSprite, PostStyle, RefereeLook, StadiumStyle, Theme,
+    WeatherStyle, Window,
 };
-use rb_render::menu as vmenu;
 use rb_sim::geometry::{PITCH_LENGTH, PITCH_WIDTH};
 use rb_sim::{
     KeeperAction, MatchConfig, MatchEngine, MatchEvent, MatchEventKind, MatchPlayer, MatchScore,
@@ -33,18 +34,16 @@ use rb_sim::{
 };
 // La tarjeta del partido no es la tarjeta de los menús (`rb_ui::hub::CardKind`).
 use rb_sim::{CardKind as MatchCardKind, CardReason};
-use rb_ui::{
-    Action, AppState, CoachMode, CoachWatcher, Command, FormationHit, FormationInput,
-    FormationOutcome, GamePlanBook,
-    GamePlanLayout, GamePlanState, MatchReport, MenuItem, Message, PlanField, PlanHit, PlanInput,
-    PlanMenu, PlanOutcome, PlanRow, PlanSource, PlayField, PlaybookBook, PlaybookEditor,
-    PlaybookInput, PlaybookOutcome, PlaybookPage, PlaybookRow, PromptTarget, RoleField, Screen,
-    TeamField,
-};
 use rb_ui::hub::{CardKind, MenuCard};
 use rb_ui::main_menu::{
-    ControlProfile as MenuControlProfile, Device, HintGroup, MainMenuLayout, ScreenInfo,
-    StatusTone,
+    ControlProfile as MenuControlProfile, Device, HintGroup, MainMenuLayout, ScreenInfo, StatusTone,
+};
+use rb_ui::{
+    Action, AppState, CoachMode, CoachWatcher, Command, FormationHit, FormationInput,
+    FormationOutcome, GamePlanBook, GamePlanLayout, GamePlanState, MatchReport, MenuItem, Message,
+    PlanField, PlanHit, PlanInput, PlanMenu, PlanOutcome, PlanRow, PlanSource, PlayField,
+    PlaybookBook, PlaybookEditor, PlaybookInput, PlaybookOutcome, PlaybookPage, PlaybookRow,
+    PromptTarget, RoleField, Screen, TeamField,
 };
 
 use crate::assist::AssistSettings;
@@ -56,19 +55,18 @@ use crate::controls::{
     MoveAxes, PadState, TapTracker, NUMPAD_PASS, NUMPAD_SHOOT, NUMPAD_SPRINT,
 };
 use crate::display::{DisplayConfig, DisplayMenu, DisplayOption};
-use crate::kit_setup::{KitPreferences, KitRow};
 use crate::hud_rules::{
     added_time_banner, clock_added_time, draw_event_banner, draw_event_feed,
     draw_keeper_hold_warning, draw_penalty_execution, draw_penalty_result,
     draw_set_piece_hud_with_devices, goal_disallowed_reason_label, set_piece_hint, FEED_LIFETIME,
     FEED_LINES,
 };
+use crate::kit_setup::{KitPreferences, KitRow};
 use crate::match_wire::{
-    apply_commentary_audio, classify_restart, draw_kit_swatches, draw_restart_card,
-    draw_subtitles, draw_voice_badge, narrative_context, outcome_for, render_color,
-    restart_stadium_event, round_label, sync_referee_kits, CommentarySettings, MatchKitColors,
-    MatchNarrative, NarrativeSession, RestartCards, RestartNotice, SubtitleFeed, TeamForm,
-    VoiceStatus,
+    apply_commentary_audio, classify_restart, draw_kit_swatches, draw_restart_card, draw_subtitles,
+    draw_voice_badge, narrative_context, outcome_for, render_color, restart_stadium_event,
+    round_label, sync_referee_kits, CommentarySettings, MatchKitColors, MatchNarrative,
+    NarrativeSession, RestartCards, RestartNotice, SubtitleFeed, TeamForm, VoiceStatus,
 };
 use crate::player_anim::{apply_pose, PoseAnimator, PoseContext};
 use crate::player_rig::{celebration_rig, rig_from_context, CelebrationGait};
@@ -210,11 +208,7 @@ pub fn run(world: World, max_frames: Option<u32>) -> io::Result<()> {
                 player_color,
                 gk_color,
             )?;
-            state.record_training_result(
-                engine.drill.label(),
-                engine.score,
-                engine.successes > 0,
-            );
+            state.record_training_result(engine.drill.label(), engine.score, engine.successes > 0);
             state.flush_profile();
             return Ok(());
         }
@@ -1315,8 +1309,16 @@ pub fn snapshot(world: World, dir: &str) -> io::Result<()> {
         // El once inicial unificado en modo formación: pestañas de contexto,
         // puesto elegido y ficha del jugador debajo de la cancha.
         for (name, context, slot) in [
-            ("lineup_formation", rb_data::FormationContext::WithBall, 6usize),
-            ("lineup_formation_defense", rb_data::FormationContext::WithoutBall, 4),
+            (
+                "lineup_formation",
+                rb_data::FormationContext::WithBall,
+                6usize,
+            ),
+            (
+                "lineup_formation_defense",
+                rb_data::FormationContext::WithoutBall,
+                4,
+            ),
         ] {
             let mut display = formation.clone();
             let context_slots = display.context_slots(context).to_vec();
@@ -1602,7 +1604,10 @@ pub fn snapshot(world: World, dir: &str) -> io::Result<()> {
                 0.0,
                 None,
             );
-            write_bmp(&match_fb, &format!("{dir}/bench_camera_{}.bmp", mode.slug()))?;
+            write_bmp(
+                &match_fb,
+                &format!("{dir}/bench_camera_{}.bmp", mode.slug()),
+            )?;
         }
 
         // Primer plano del árbitro: mismo cuadro del partido con la cámara
@@ -1648,12 +1653,7 @@ pub fn snapshot(world: World, dir: &str) -> io::Result<()> {
         // Primer plano del árbitro: indumentaria y postura de cerca.
         let mut closeup_animator = PoseAnimator::new();
         warm_up_referee(&mut closeup_animator, &engine, 45);
-        render_referee_closeup(
-            &mut match_fb,
-            &engine,
-            &mut closeup_animator,
-            1.0 / 60.0,
-        );
+        render_referee_closeup(&mut match_fb, &engine, &mut closeup_animator, 1.0 / 60.0);
         write_bmp(&match_fb, &format!("{dir}/referee_closeup.bmp"))?;
 
         // Pantalla de estrategia: panel rápido de pausa y Game Plan completo
@@ -2125,11 +2125,8 @@ pub fn snapshot(world: World, dir: &str) -> io::Result<()> {
             rb_render::Moment::new(rb_render::MomentKind::Foul, "NORTE"),
             rb_render::Moment::new(rb_render::MomentKind::Offside, "J. Díaz"),
         ];
-        let moments_banner = Banner::moment(
-            Some(rb_render::MomentKind::Save),
-            "ATAJADA · R. Gómez",
-            0.5,
-        );
+        let moments_banner =
+            Banner::moment(Some(rb_render::MomentKind::Save), "ATAJADA · R. Gómez", 0.5);
         rb_render::draw_moment_banner(
             &mut match_fb,
             rb_render::MomentKind::Save,
@@ -2171,50 +2168,69 @@ pub fn snapshot(world: World, dir: &str) -> io::Result<()> {
         rb_render::draw_match_intro(&mut match_fb, &intro, 0.35);
         write_bmp(&match_fb, &format!("{dir}/intro_entrance.bmp"))?;
 
-        // Festejo de gol: cámara cercana al goleador, jugadores festejando y
-        // cartel con goleador y minuto.
+        // Festejos de gol: un cuadro por situación en dos momentos (primer
+        // plano del goleador y plano del grupo) para comparar animaciones,
+        // compañeros que se acercan y cámara.
+        let teammates: Vec<(u8, Vec2)> = engine.teams[0]
+            .players
+            .iter()
+            .filter(|player| player.on_pitch && !player.sent_off && !player.is_goalkeeper())
+            .map(|player| (player.number, player.pos))
+            .collect();
         let scorer = engine.teams[0]
             .players
             .iter()
             .find(|player| player.on_pitch && !player.sent_off && !player.is_goalkeeper())
             .map(|player| (player.name.clone(), player.number, player.pos))
             .unwrap_or_else(|| ("Julián Pérez".to_string(), 10, engine.ball.pos));
-        let celebration = Celebration {
+        let play_frame = capture_frame(&engine);
+        let celebration_shot = |plan: CelebrationPlan, fraction: f32| Celebration {
             team_name: engine.teams[0].name.clone(),
             color: home_color,
             scorer: scorer.0.clone(),
             minute: 63.0,
-            timer: CELEBRATION_SECONDS - 1.2,
-            duration: CELEBRATION_SECONDS,
+            timer: plan.duration * (1.0 - fraction),
+            duration: plan.duration,
             team_index: 0,
             scorer_pos: scorer.2,
             scorer_number: Some(scorer.1),
-            style: CelebrationStyle::ArmsUp,
+            plan,
+            frame: play_frame.clone(),
         };
+        for situation in GoalSituation::ALL {
+            let plan = CelebrationPlan::for_goal(situation.example_facts(), scorer.2, &teammates);
+            for (moment, fraction) in [("close", 0.15f32), ("group", 0.42)] {
         render_celebration(
             &mut match_fb,
             &engine,
-            &celebration,
+                    &celebration_shot(plan.clone(), fraction),
             kit_colors,
             world.settings.camera_height,
             6.0,
             None,
         );
-        write_bmp(&match_fb, &format!("{dir}/celebration.bmp"))?;
-        let late_celebration = Celebration {
-            timer: CELEBRATION_SECONDS - 2.4,
-            ..celebration
-        };
+                write_bmp(
+                    &match_fb,
+                    &format!("{dir}/celebration_{}_{}.bmp", situation.slug(), moment),
+                )?;
+            }
+        }
+        // Plano de tribuna: la cámara deja la cancha y muestra al público.
+        let stands_plan = CelebrationPlan::for_goal(
+            GoalSituation::LateWinner.example_facts(),
+            scorer.2,
+            &teammates,
+        );
         render_celebration(
             &mut match_fb,
             &engine,
-            &late_celebration,
+            &celebration_shot(stands_plan, 0.65),
             kit_colors,
             world.settings.camera_height,
             9.0,
             None,
         );
-        write_bmp(&match_fb, &format!("{dir}/celebration_late.bmp"))?;
+        write_bmp(&match_fb, &format!("{dir}/celebration_stands.bmp"))?;
 
         // Repetición del gol: cámara cercana al autor, ángulo, velocidad y REP.
         // Motor propio en juego activo: el del partido ya está en el descuento y
@@ -2245,10 +2261,7 @@ pub fn snapshot(world: World, dir: &str) -> io::Result<()> {
             .map(|player| (player.name.clone(), player.number));
         let replay = ReplayState {
             // Dos cuadros iguales con índice 1: progreso 0.5 para la captura.
-            frames: vec![
-                capture_frame(&replay_engine),
-                capture_frame(&replay_engine),
-            ],
+            frames: vec![capture_frame(&replay_engine), capture_frame(&replay_engine)],
             index: 1,
             timer: 0.0,
             scorer: replay_scorer
@@ -2307,11 +2320,7 @@ pub fn snapshot(world: World, dir: &str) -> io::Result<()> {
         let carded_number = carded.map(|player| player.number);
         for (card, reason, slug) in [
             (MatchCardKind::Yellow, CardReason::Foul, "yellow"),
-            (
-                MatchCardKind::Red,
-                CardReason::SeriousFoulPlay,
-                "red",
-            ),
+            (MatchCardKind::Red, CardReason::SeriousFoulPlay, "red"),
         ] {
             let mut card_replay = replay.clone();
             card_replay.kind = ReplayKind::Card {
@@ -2803,11 +2812,12 @@ pub fn snapshot(world: World, dir: &str) -> io::Result<()> {
                 &StadiumStyle::default(),
                 0.0,
             );
-            let expressions_viewport =
-                (expressions_fb.width() as u32, expressions_fb.height() as u32);
+            let expressions_viewport = (
+                expressions_fb.width() as u32,
+                expressions_fb.height() as u32,
+            );
             let mut expression_labels = Vec::new();
-            for (index, expression) in
-                crate::player_model::Expression::ALL.into_iter().enumerate()
+            for (index, expression) in crate::player_model::Expression::ALL.into_iter().enumerate()
             {
                 let px = expressions_center_x - 0.45 + index as f32 * 0.30;
                 let py = 34.0;
@@ -2933,8 +2943,11 @@ pub fn snapshot(world: World, dir: &str) -> io::Result<()> {
                     &build,
                     crate::player_model::PlayerDetail::High,
                 );
-                let transform =
-                    rb_render::Transform3::new(rb_render::Vec3::new(px, py, 0.0), -std::f32::consts::FRAC_PI_2, 1.0);
+                let transform = rb_render::Transform3::new(
+                    rb_render::Vec3::new(px, py, 0.0),
+                    -std::f32::consts::FRAC_PI_2,
+                    1.0,
+                );
                 rb_render::draw_mesh(
                     &mut hands_fb,
                     &mut hands_depth,
@@ -3308,25 +3321,11 @@ pub fn snapshot(world: World, dir: &str) -> io::Result<()> {
         write_bmp(&mut slide_fb, &format!("{dir}/action_slide_phases.bmp"))?;
 
         // Ola 3: HUD por widgets, cámaras y animación en capas, con costos.
-        snapshot_wave3(
-            dir,
-            &world,
-            &engine,
-            &mut match_fb,
-            home_color,
-            away_color,
-        )?;
+        snapshot_wave3(dir, &world, &engine, &mut match_fb, home_color, away_color)?;
         // Relato en pantalla, carteles de reglamento y kits sin choque.
         snapshot_commentary(dir, &world, &engine, &mut match_fb)?;
         // HUD híbrido moderno, cámara del último tercio y sus costos.
-        snapshot_hud_modern(
-            dir,
-            &world,
-            &engine,
-            &mut match_fb,
-            home_color,
-            away_color,
-        )?;
+        snapshot_hud_modern(dir, &world, &engine, &mut match_fb, home_color, away_color)?;
     }
     // Ola 5 UI: una captura por tipo de pelota parada con el panel nuevo.
     snapshot_set_piece_ui(dir, &world, &ids)?;
@@ -3397,10 +3396,7 @@ fn snapshot_wave3(
     };
 
     // ---- HUD: antes (marcador y reloj) vs después (widgets ricos) ----
-    let mut legacy = HudState::new(
-        engine.teams[0].name.clone(),
-        engine.teams[1].name.clone(),
-    );
+    let mut legacy = HudState::new(engine.teams[0].name.clone(), engine.teams[1].name.clone());
     legacy.home_color = home_color;
     legacy.away_color = away_color;
     legacy.home_score = engine.teams[0].score;
@@ -3419,11 +3415,7 @@ fn snapshot_wave3(
             .iter()
             .flat_map(|squad| squad.players.iter())
             .filter(|player| player.on_pitch && !player.sent_off)
-            .min_by(|a, b| {
-                a.pos
-                    .distance_sq(ball)
-                    .total_cmp(&b.pos.distance_sq(ball))
-            });
+            .min_by(|a, b| a.pos.distance_sq(ball).total_cmp(&b.pos.distance_sq(ball)));
         if let Some(player) = nearest {
             rich.controlled = Some(rb_render::ControlledPlayer {
                 number: player.number,
@@ -3549,8 +3541,16 @@ fn snapshot_wave3(
         }
     };
     for (slug, title, figures) in [
-        ("anim_matrix_before", "Locomoción 4×2 · antes (marcha)", &matrix_before),
-        ("anim_matrix_after", "Locomoción 4×2 · después (capas)", &matrix_after),
+        (
+            "anim_matrix_before",
+            "Locomoción 4×2 · antes (marcha)",
+            &matrix_before,
+        ),
+        (
+            "anim_matrix_after",
+            "Locomoción 4×2 · después (capas)",
+            &matrix_after,
+        ),
     ] {
         let mut row = rig_strip_background(title);
         draw_rig_row_at(&mut row, &rig_strip_camera(), figures, 0.0, 1.15, 10.0);
@@ -3590,8 +3590,10 @@ fn snapshot_wave3(
     let base = layered_rig(SimPose::Run, &dribble_gait, None);
     let feint = FeintMotion::at(FeintKind::StepOver, 1.0, 0.5);
     let target = crate::player_layers::feint_rig(&base, &feint);
-    let mut layers: Vec<(String, RigFigure)> =
-        vec![("base".to_string(), (base, home_color, figure_build(0, false)))];
+    let mut layers: Vec<(String, RigFigure)> = vec![(
+        "base".to_string(),
+        (base, home_color, figure_build(0, false)),
+    )];
     let mut weights = LayerWeights::all(0.0);
     for (part, weight, half) in [
         (BodyPart::Arms, 0.5, true),
@@ -3881,10 +3883,7 @@ fn snapshot_hud_modern(
         .iter()
         .filter(|player| player.on_pitch && !player.sent_off)
         .count();
-    let mut hud = HudState::new(
-        engine.teams[0].name.clone(),
-        engine.teams[1].name.clone(),
-    );
+    let mut hud = HudState::new(engine.teams[0].name.clone(), engine.teams[1].name.clone());
     hud.home_color = home_color;
     hud.away_color = away_color;
     hud.home_score = engine.teams[0].score;
@@ -3988,9 +3987,7 @@ fn snapshot_hud_modern(
     }
 
     let camera = match_camera(CameraMode::Broadcast, ball, camera_height);
-    let (cursor_pos, cursor_facing, cursor_number) = match engine
-        .human_team()
-        .and_then(|team| {
+    let (cursor_pos, cursor_facing, cursor_number) = match engine.human_team().and_then(|team| {
             engine
                 .controlled_index()
                 .map(|index| &engine.teams[team].players[index])
@@ -4010,18 +4007,12 @@ fn snapshot_hud_modern(
     let modern_hud = measure(60, || {
         draw_hud_modern(fb, &hud, &sprites, Some(ball), &trail, home_count)
     });
-    let cursor = measure(60, || {
-        rb_render::draw_player_cursor(fb, &camera, &marker)
-    });
+    let cursor = measure(60, || rb_render::draw_player_cursor(fb, &camera, &marker));
     let mowing = measure(60, || {
         rb_render::draw_mowing_modulation(fb, &camera, &rb_render::MowingStyle::default());
     });
-    let mood_clear = measure(60, || {
-        rb_render::draw_weather_mood(fb, Weather::Clear, 2.0)
-    });
-    let mood_rain = measure(60, || {
-        rb_render::draw_weather_mood(fb, Weather::Rain, 2.0)
-    });
+    let mood_clear = measure(60, || rb_render::draw_weather_mood(fb, Weather::Clear, 2.0));
+    let mood_rain = measure(60, || rb_render::draw_weather_mood(fb, Weather::Rain, 2.0));
     let frame = measure(20, || shot(fb, &engine, &mut animator, 0.5, ball));
 
     let percent = |before: f64, after: f64| {
@@ -4124,15 +4115,17 @@ fn snapshot_commentary(
     // Relato: contexto de torneo y estadísticas del partido pasados por el
     // mismo motor que en juego.
     let narrative = MatchNarrative {
-        tournament: Some(
-            TournamentNarrative::new("Fecha 7").with_name("Liga Nacional de Ejemplo"),
-        ),
+        tournament: Some(TournamentNarrative::new("Fecha 7").with_name("Liga Nacional de Ejemplo")),
         home_form: TeamForm::from_played(
             Some(3),
             Some(14),
             [MatchOutcome::Win, MatchOutcome::Win, MatchOutcome::Draw],
         ),
-        away_form: TeamForm::from_played(Some(8), Some(9), [MatchOutcome::Loss, MatchOutcome::Draw]),
+        away_form: TeamForm::from_played(
+            Some(8),
+            Some(9),
+            [MatchOutcome::Loss, MatchOutcome::Draw],
+        ),
     };
     let mut audio = AudioEngine::silent();
     let settings = CommentarySettings::default();
@@ -4480,9 +4473,7 @@ fn seed_playbook(engine: &mut MatchEngine, team: usize) {
         let instructions: Vec<PlayInstruction> = roles
             .into_iter()
             .enumerate()
-            .map(|(index, role)| {
-                PlayInstruction::new(role).with_delay(index as f32 * 0.15)
-            })
+            .map(|(index, role)| PlayInstruction::new(role).with_delay(index as f32 * 0.15))
             .collect();
         let _ = engine.add_play(
             team,
@@ -5138,7 +5129,8 @@ fn render_generic_screen(
     let width = fb.width() as i32;
     let height = fb.height() as i32;
     let context = view.mode.label().to_uppercase();
-    let header_y = draw_pes_header_motion(fb, theme, &view.title, &view.breadcrumb, &context, motion);
+    let header_y =
+        draw_pes_header_motion(fb, theme, &view.title, &view.breadcrumb, &context, motion);
     let panel_x = 40;
     let panel_y = header_y;
     let panel_w = (width - 80).max(160);
@@ -5180,7 +5172,11 @@ fn render_generic_screen(
     let start = menu_window_start(cards.len(), state.cursor, max_visible);
     for (row, rect) in layout.hits.into_iter().enumerate() {
         let index = start + row;
-        if cards.get(index).map(|card| card.is_heading()).unwrap_or(true) {
+        if cards
+            .get(index)
+            .map(|card| card.is_heading())
+            .unwrap_or(true)
+        {
             continue;
         }
         menu_hits.push(MenuHit { index, rect });
@@ -5320,7 +5316,12 @@ fn draw_main_header(
     fb.fill_rect(0, height - 2, width, 2, theme.panel_border);
 
     let wide = width >= 720;
-    vmenu::draw_brand(fb, theme, if wide { 36 } else { 12 }, if wide { 20 } else { 8 });
+    vmenu::draw_brand(
+        fb,
+        theme,
+        if wide { 36 } else { 12 },
+        if wide { 20 } else { 8 },
+    );
     if wide {
         fb.fill_rect(232, 22, 1, 52, theme.panel_border);
     }
@@ -5449,16 +5450,7 @@ fn draw_main_cards(
             0.0
         };
         if focused {
-            vmenu::blend_rounded_rect(
-                fb,
-                x - 3,
-                y - 3,
-                rect.w + 6,
-                rect.h + 6,
-                11,
-                accent,
-                0.12,
-            );
+            vmenu::blend_rounded_rect(fb, x - 3, y - 3, rect.w + 6, rect.h + 6, 11, accent, 0.12);
         }
         vmenu::draw_menu_card(
             fb,
@@ -5549,12 +5541,7 @@ fn draw_main_cards(
 }
 
 /// Esquinas en L del foco: refuerzan la tarjeta activa sin recargar el cuadro.
-fn draw_focus_corners(
-    fb: &mut Framebuffer,
-    rect: (i32, i32, i32, i32),
-    color: Color,
-    len: i32,
-) {
+fn draw_focus_corners(fb: &mut Framebuffer, rect: (i32, i32, i32, i32), color: Color, len: i32) {
     // Se dibujan por dentro del borde redondeado para no quedar flotando.
     let (x, y, w, h) = (rect.0 + 3, rect.1 + 3, rect.2 - 6, rect.3 - 6);
     let len = len.min(w / 3).min(h / 3).max(2);
@@ -5623,14 +5610,7 @@ fn draw_main_status(
         text::draw_text_centered(fb, cx, cy + emblem_r + 32, &hint, theme.dim, 1);
     }
     let divider_y = cy + emblem_r + 46;
-    vmenu::draw_divider(
-        fb,
-        x + 16,
-        divider_y,
-        w - 32,
-        theme.panel_border,
-        accent,
-    );
+    vmenu::draw_divider(fb, x + 16, divider_y, w - 32, theme.panel_border, accent);
 
     // Club activo con escudo.
     let mut row_y = divider_y + 12;
@@ -5754,9 +5734,7 @@ fn draw_main_footer(
             y += 24;
         }
     } else {
-        let keyboard = groups
-            .iter()
-            .find(|group| group.device == Device::Keyboard);
+        let keyboard = groups.iter().find(|group| group.device == Device::Keyboard);
         let pad = groups.iter().find(|group| group.device == Device::Pad);
         let pad_w = pad.map(hint_group_width).unwrap_or(0);
         if let Some(group) = keyboard {
@@ -5805,8 +5783,7 @@ fn draw_hint_group(
         theme.panel.lerp(accent, 0.25),
     ) + 10;
     for (key, label) in &group.hints {
-        let item_w =
-            text::text_width(key, 1) + 12 + 6 + text::text_width(label, 1) + 20;
+        let item_w = text::text_width(key, 1) + 12 + 6 + text::text_width(label, 1) + 20;
         if cx + item_w > x + max_w {
             break;
         }
@@ -5820,7 +5797,9 @@ fn draw_hint_group(
 /// Equipo que conviene mostrar en el héroe según la pantalla actual.
 fn hero_team(state: &AppState) -> Option<TeamId> {
     let candidate = match state.screen {
-        Screen::FriendlySetup | Screen::ControlsSetup => state.friendly_home.or(state.friendly_away),
+        Screen::FriendlySetup | Screen::ControlsSetup => {
+            state.friendly_home.or(state.friendly_away)
+        }
         // La pantalla de selección muestra a la selección dirigida.
         Screen::CareerNational => state
             .career
@@ -5859,17 +5838,7 @@ fn draw_profile_hero(
     h: i32,
     view: &rb_ui::ScreenView,
 ) {
-    vmenu::draw_glass_panel(
-        fb,
-        x,
-        y,
-        w,
-        h,
-        12,
-        theme.panel,
-        theme.panel_border,
-        0.6,
-    );
+    vmenu::draw_glass_panel(fb, x, y, w, h, 12, theme.panel, theme.panel_border, 0.6);
     text::draw_text(fb, x + 24, y + 20, "PROGRESO LOCAL", theme.accent, 2);
     text::draw_text(
         fb,
@@ -5941,7 +5910,9 @@ fn draw_hero_panel(
     if let Some(team) = team {
         draw_team_hero(fb, theme, x, y, w, h, state, team, accent, motion);
     } else {
-        draw_mode_hero(fb, theme, x, y, w, h, state, view, focused, kind, accent, motion);
+        draw_mode_hero(
+            fb, theme, x, y, w, h, state, view, focused, kind, accent, motion,
+        );
         draw_menu_dock(
             fb,
             theme,
@@ -5964,7 +5935,16 @@ fn draw_hero_panel(
             theme.dim,
             1,
         );
-        vmenu::draw_meter(fb, x + 24, y + h - 28, w - 48, 5, value, GOLD, theme.panel_border);
+        vmenu::draw_meter(
+            fb,
+            x + 24,
+            y + h - 28,
+            w - 48,
+            5,
+            value,
+            GOLD,
+            theme.panel_border,
+        );
     }
 }
 
@@ -6091,14 +6071,7 @@ fn draw_team_hero(
             .map(|slot| (slot.y, slot.x))
             .collect();
         vmenu::draw_formation_vertical(
-            fb,
-            pitch_x,
-            pitch_y,
-            pitch_w,
-            pitch_h,
-            &dots,
-            primary,
-            GOLD,
+            fb, pitch_x, pitch_y, pitch_w, pitch_h, &dots, primary, GOLD,
         );
         text::draw_text(
             fb,
@@ -6194,7 +6167,11 @@ fn draw_mode_hero(
         format!(
             "{} TORNEO{}",
             world.competitions.len(),
-            if world.competitions.len() == 1 { "" } else { "S" }
+            if world.competitions.len() == 1 {
+                ""
+            } else {
+                "S"
+            }
         ),
         format!("TEMP {}", world.meta.season),
     ];
@@ -6206,9 +6183,14 @@ fn draw_mode_hero(
         + (chips.len() as i32 - 1) * 8;
     let mut chip_x = cx - total / 2;
     for chip in &chips {
-        chip_x +=
-            vmenu::draw_chip(fb, chip_x, chips_y, chip, theme.text, theme.panel.lerp(accent, 0.20))
-                + 8;
+        chip_x += vmenu::draw_chip(
+            fb,
+            chip_x,
+            chips_y,
+            chip,
+            theme.text,
+            theme.panel.lerp(accent, 0.20),
+        ) + 8;
     }
 
     // Detalle textual compacto: solo unas líneas, en un panel tenue.
@@ -6400,16 +6382,7 @@ fn draw_team_card(
 
     // Estrellas de nivel (1..5) a partir del overall.
     let stars = ((overall.max(40) - 40) / 12).min(5) as usize;
-    vmenu::draw_stars(
-        fb,
-        x + 18,
-        y + 116,
-        12,
-        5,
-        stars,
-        GOLD,
-        theme.panel_border,
-    );
+    vmenu::draw_stars(fb, x + 18, y + 116, 12, 5, stars, GOLD, theme.panel_border);
     text::draw_text(fb, x + 116, y + 118, "NIVEL", theme.dim, 1);
 
     // Mini cancha con la formación.
@@ -6720,7 +6693,15 @@ fn render_friendly_setup(
     let team_button_y = card_y + card_h + 8;
     let general_y = team_button_y + 28 + 14;
     let general_h = 84;
-    draw_pes_panel(fb, theme, 40, general_y, width - 80, general_h, Some("PARTIDO"));
+    draw_pes_panel(
+        fb,
+        theme,
+        40,
+        general_y,
+        width - 80,
+        general_h,
+        Some("PARTIDO"),
+    );
     let general_buttons = 3;
     let general_button_w = ((width - 80) - 32 - (general_buttons - 1) * 16) / general_buttons;
     for (prefix, column) in [("Modo de partido", 0), ("Controles", 1)] {
@@ -7084,7 +7065,9 @@ fn team_name(world: &World, team: TeamId) -> String {
 enum PauseView {
     Main,
     SubsOut,
-    SubsIn { out: usize },
+    SubsIn {
+        out: usize,
+    },
     Lineup,
     Tactics,
     GamePlan,
@@ -7411,9 +7394,10 @@ impl PauseMenu {
                             }
                         }
                         None => {
-                            self.message =
-                                Some("El banco entra sólo por un titular (elegí primero el titular)."
-                                    .into());
+                            self.message = Some(
+                                "El banco entra sólo por un titular (elegí primero el titular)."
+                                    .into(),
+                            );
                         }
                     },
                 }
@@ -7883,9 +7867,7 @@ fn auto_lineup(engine: &mut MatchEngine, team: usize) {
             .get(player.formation_slot)
             .map(|slot| (slot.x, slot.y))
             .unwrap_or((0.5, 0.5));
-        let best = (0..slots.len())
-            .filter(|slot| !used[*slot])
-            .min_by(|a, b| {
+        let best = (0..slots.len()).filter(|slot| !used[*slot]).min_by(|a, b| {
                 let cost = |slot: usize| {
                     let target = &slots[slot];
                     let gk = if target.position.is_goalkeeper() != player.is_goalkeeper() {
@@ -7893,8 +7875,8 @@ fn auto_lineup(engine: &mut MatchEngine, team: usize) {
                     } else {
                         0
                     };
-                    let line =
-                        (position_line_rank(target.position) - position_line_rank(player.position))
+                let line = (position_line_rank(target.position)
+                    - position_line_rank(player.position))
                             .abs();
                     let exact = if target.position == player.position {
                         0
@@ -7905,10 +7887,7 @@ fn auto_lineup(engine: &mut MatchEngine, team: usize) {
                     let dy = target.y - old_slot.1;
                     // El costo entero manda; la distancia desempata sin
                     // superar nunca un escalón de posición (1 unidad).
-                    gk * 100
-                        + line * 10
-                        + exact * 2
-                        + if dx * dx + dy * dy > 0.5 { 1 } else { 0 }
+                gk * 100 + line * 10 + exact * 2 + if dx * dx + dy * dy > 0.5 { 1 } else { 0 }
                 };
                 cost(*a).cmp(&cost(*b))
             });
@@ -8260,14 +8239,7 @@ fn draw_pause_menu(
             let mut row_y = content_y + 6;
             for row in &data.rows {
                 summary_stat_row(
-                    fb,
-                    theme,
-                    content_x,
-                    row_y,
-                    row_w,
-                    row.label,
-                    &row.home,
-                    &row.away,
+                    fb, theme, content_x, row_y, row_w, row.label, &row.home, &row.away,
                 );
                 row_y += 24;
             }
@@ -8312,14 +8284,7 @@ fn draw_pause_menu(
             let mut row_y = content_y + 20;
             for row in &data.rows {
                 summary_stat_row(
-                    fb,
-                    theme,
-                    content_x,
-                    row_y,
-                    column_w,
-                    row.label,
-                    &row.home,
-                    &row.away,
+                    fb, theme, content_x, row_y, column_w, row.label, &row.home, &row.away,
                 );
                 row_y += 22;
             }
@@ -8510,7 +8475,12 @@ fn draw_pause_menu(
 fn pause_panel_rect(fb: &Framebuffer) -> (i32, i32, i32, i32) {
     let w = (fb.width() as i32 * 7) / 10;
     let h = (fb.height() as i32 * 7) / 10;
-    ((fb.width() as i32 - w) / 2, (fb.height() as i32 - h) / 2, w, h)
+    (
+        (fb.width() as i32 - w) / 2,
+        (fb.height() as i32 - h) / 2,
+        w,
+        h,
+    )
 }
 
 /// Carteles del HUD que se dibujan sobre la escena 3D.
@@ -8903,10 +8873,7 @@ fn draw_playbook(fb: &mut Framebuffer, menu: &PauseMenu, theme: &Theme) {
     let height = fb.height() as i32;
     let layout = rb_ui::PlaybookLayout::new(width, height, editor);
     draw_menu_background(fb, theme);
-    let breadcrumb = format!(
-        "PAUSA · ESTRATEGIA · JUGADAS · {}",
-        editor.team_name
-    );
+    let breadcrumb = format!("PAUSA · ESTRATEGIA · JUGADAS · {}", editor.team_name);
     let context = if editor.dirty {
         format!("{} · SIN GUARDAR", editor.page.label())
     } else {
@@ -9095,7 +9062,10 @@ fn draw_playbook_library(
     // Movimientos repartidos en la cancha.
     let tokens = rb_ui::pitch_tokens(editor);
     for token in &tokens {
-        let Some((_, rect)) = layout.tokens.iter().find(|(index, _)| *index == token.instruction)
+        let Some((_, rect)) = layout
+            .tokens
+            .iter()
+            .find(|(index, _)| *index == token.instruction)
         else {
             continue;
         };
@@ -9128,9 +9098,10 @@ fn draw_playbook_library(
             color,
             1,
         );
-        if let Some(player) = token.player.and_then(|index| {
-            editor.players.iter().find(|player| player.index == index)
-        }) {
+        if let Some(player) = token
+            .player
+            .and_then(|index| editor.players.iter().find(|player| player.index == index))
+        {
             let number = player.number.to_string();
             text::draw_text(fb, cx - 4, cy - 3, &number, Color::BLACK, 1);
         }
@@ -9224,10 +9195,7 @@ fn draw_playbook_library(
         );
     }
     for (index, instruction) in play.instructions.iter().enumerate() {
-        let Some(rect) = layout
-            .detail_rows
-            .get(PlayField::ALL.len() + index)
-        else {
+        let Some(rect) = layout.detail_rows.get(PlayField::ALL.len() + index) else {
             continue;
         };
         let focused = matches!(
@@ -9345,21 +9313,29 @@ fn draw_playbook_matrix(
         );
         text::draw_text(fb, x + 8, y + 6, &context.label(), theme.text, 1);
         for (button, play) in editor.row_assignments(row) {
-            let cell = layout.matrix_cells[row * rb_sim::MAX_PLAY_BUTTONS as usize
-                + (button - 1) as usize];
+            let cell = layout.matrix_cells
+                [row * rb_sim::MAX_PLAY_BUTTONS as usize + (button - 1) as usize];
             let (cx, cy) = (cell.min.x as i32, cell.min.y as i32);
             let (cw, ch) = (cell.width() as i32, cell.height() as i32);
             let focused = focused_row && editor.matrix_button == (button - 1) as usize;
             let (bg, border, color, label) = match play {
                 Some(play) => (
                     Color::rgb(20, 58, 40),
-                    if focused { GOLD } else { Color::rgb(70, 170, 110) },
+                    if focused {
+                        GOLD
+                    } else {
+                        Color::rgb(70, 170, 110)
+                    },
                     Color::rgb(150, 240, 180),
                     format!("{play}"),
                 ),
                 None => (
                     Color::rgb(14, 20, 26),
-                    if focused { GOLD } else { Color::rgb(42, 54, 64) },
+                    if focused {
+                        GOLD
+                    } else {
+                        Color::rgb(42, 54, 64)
+                    },
                     theme.dim,
                     "--".to_string(),
                 ),
@@ -9407,12 +9383,10 @@ fn draw_playbook_matrix(
 /// Indicador breve del HUD del partido: contexto de pelota parada, botones
 /// disparadores asignados y jugada activa.
 fn draw_playbook_hud(fb: &mut Framebuffer, engine: &MatchEngine) {
-    let Some(team) = engine.human_team().or_else(|| {
-        engine
-            .human_slots()
-            .first()
-            .map(|slot| slot.team)
-    }) else {
+    let Some(team) = engine
+        .human_team()
+        .or_else(|| engine.human_slots().first().map(|slot| slot.team))
+    else {
         return;
     };
     let Some(hud) = rb_ui::PlaybookHud::from_engine(engine, team) else {
@@ -10222,13 +10196,7 @@ fn run_playbook_overlay(
                     x,
                     y,
                 } => {
-                    menu.playbook_click(
-                        engine,
-                        fb.width() as i32,
-                        fb.height() as i32,
-                        x,
-                        y,
-                    );
+                    menu.playbook_click(engine, fb.width() as i32, fb.height() as i32, x, y);
                 }
                 _ => {}
             }
@@ -10951,11 +10919,7 @@ fn start_rumble(states: &mut [rb_render::RumbleState], event: rb_render::RumbleE
 }
 
 /// Avanza las vibraciones en curso y aplica los motores a cada mando.
-fn tick_rumble(
-    states: &mut [rb_render::RumbleState],
-    active: &mut [bool],
-    dt: Duration,
-) {
+fn tick_rumble(states: &mut [rb_render::RumbleState], active: &mut [bool], dt: Duration) {
     for (index, state) in states.iter_mut().enumerate() {
         match state.tick(dt) {
             Some((left, right)) => {
@@ -11149,7 +11113,8 @@ fn handle_set_piece_inputs(
         ) else {
             continue;
         };
-        let actions: Vec<SetPieceAction> = view.options.iter().map(|option| option.action).collect();
+        let actions: Vec<SetPieceAction> =
+            view.options.iter().map(|option| option.action).collect();
         let layout = setpiece_ui::layout_with_takers(
             viewport.0,
             viewport.1,
@@ -11713,10 +11678,14 @@ fn play_match(
                                 // Editor de formación modal: edita los tres
                                 // contextos y reubica al once en el motor.
                                 if let Some(menu) = pause.as_ref() {
-                                    let team =
-                                        engine.human_team_slot(menu.team_slot).unwrap_or(0);
+                                    let team = engine.human_team_slot(menu.team_slot).unwrap_or(0);
                                     match_formation_editor(
-                                        window, fb, &mut engine, team, &theme, &mut *audio,
+                                        window,
+                                        fb,
+                                        &mut engine,
+                                        team,
+                                        &theme,
+                                        &mut *audio,
                                     )?;
                                 }
                             }
@@ -12023,9 +11992,7 @@ fn play_match(
                             .as_ref()
                             .map(|menu| engine.human_team_slot(menu.team_slot).unwrap_or(0))
                             .unwrap_or(0);
-                        match_formation_editor(
-                            window, fb, &mut engine, team, &theme, &mut *audio,
-                        )?;
+                        match_formation_editor(window, fb, &mut engine, team, &theme, &mut *audio)?;
                     }
                     PauseAction::Quit => break 'match_loop engine.result().unwrap_or_default(),
                     PauseAction::Redraw => {}
@@ -12439,7 +12406,11 @@ fn play_match(
                         }
                     }
                     MatchEventKind::FullTime => audio.play(Sound::FinalWhistle),
-                    MatchEventKind::Goal { team, scorer, .. } => {
+                    MatchEventKind::Goal {
+                        team,
+                        scorer,
+                        own_goal,
+                    } => {
                         audio.play(Sound::Goal);
                         audio.play(Sound::GoalHorn);
                         start_rumble(&mut pad_rumble, rb_render::RumbleEvent::Goal);
@@ -12455,6 +12426,8 @@ fn play_match(
                             *team,
                             scorer.as_ref(),
                             event.minute,
+                            *own_goal,
+                            false,
                             home_color,
                             away_color,
                             &mut celebration,
@@ -12479,6 +12452,8 @@ fn play_match(
                             *team,
                             None,
                             event.minute,
+                            false,
+                            true,
                             home_color,
                             away_color,
                             &mut celebration,
@@ -12967,7 +12942,11 @@ fn play_match(
         }
         // Vibración del mando: avanza el patrón en curso aunque el partido
         // esté en pausa o festejo, para que los motores no queden prendidos.
-        tick_rumble(&mut pad_rumble, &mut pad_rumble_on, Duration::from_millis(16));
+        tick_rumble(
+            &mut pad_rumble,
+            &mut pad_rumble_on,
+            Duration::from_millis(16),
+        );
         // Cierra el cuadro durmiendo sólo el resto del período; un cuadro
         // largo no acumula atraso ni encadena una ráfaga de catch-up.
         pacer.pace(pacer_start.elapsed());
@@ -12985,8 +12964,6 @@ fn play_match(
     Ok(final_score)
 }
 
-/// Duración del festejo de gol antes de la repetición, en segundos.
-const CELEBRATION_SECONDS: f32 = 3.4;
 /// Duración del cartel de presentación antes del partido, en segundos.
 const MATCH_INTRO_SECONDS: f32 = 2.5;
 
@@ -13066,6 +13043,10 @@ impl ReplayState {
 }
 
 /// Festejo de gol antes de la repetición.
+///
+/// El plan de `rb-render` decide la animación según el contexto del gol, qué
+/// compañeros se acercan y qué cámara se ve en cada tramo; acá sólo se guarda
+/// el estado de la escena (reloj, equipo, goleador) y se dibuja.
 #[derive(Debug, Clone)]
 struct Celebration {
     team_name: String,
@@ -13077,7 +13058,14 @@ struct Celebration {
     team_index: usize,
     scorer_pos: Vec2,
     scorer_number: Option<u8>,
-    style: CelebrationStyle,
+    plan: CelebrationPlan,
+    /// Cuadro de la jugada al momento del gol.
+    ///
+    /// El motor reacomoda a los jugadores para el saque de centro antes de que
+    /// la UI vea el evento, así que el festejo se arma con este cuadro
+    /// guardado: las posiciones reales de la jugada, no la formación del
+    /// reinicio.
+    frame: ReplayFrame,
 }
 
 impl Celebration {
@@ -13137,11 +13125,7 @@ impl Banner {
 /// que si la descripción ya empieza con esa palabra se quita para no leer
 /// "OFFSIDE Offside: GUTI" dos veces.
 fn moment_chip_text(kind: rb_render::MomentKind, description: &str) -> String {
-    let label_word = kind
-        .label()
-        .split_whitespace()
-        .next()
-        .unwrap_or_default();
+    let label_word = kind.label().split_whitespace().next().unwrap_or_default();
     let mut parts = description.splitn(2, char::is_whitespace);
     let first = parts.next().unwrap_or_default();
     let rest = parts
@@ -13195,12 +13179,19 @@ fn moments_for_bar(
 }
 
 /// Prepara el festejo y la repetición de un gol.
+///
+/// `own_goal` y `penalty` vienen del evento del motor; el resto del contexto
+/// (primer gol, empate, victoria agónica, arquero) se deduce del marcador y del
+/// autor. El plan que arma `rb-render` es determinista: el mismo gol festeja
+/// siempre igual.
 #[allow(clippy::too_many_arguments)]
 fn start_celebration(
     engine: &MatchEngine,
     team: TeamId,
     scorer: Option<&PlayerId>,
     minute: f32,
+    own_goal: bool,
+    penalty: bool,
     home_color: Color,
     away_color: Color,
     celebration: &mut Option<Celebration>,
@@ -13219,36 +13210,84 @@ fn start_celebration(
     } else {
         away_color
     };
+    // Foto de la jugada: el último cuadro guardado es el estado previo al gol.
+    let frame = history
+        .back()
+        .cloned()
+        .unwrap_or_else(|| capture_frame(engine));
     let scorer_player = scorer.and_then(|id| {
-        engine
-            .teams
+        engine.teams[team_index]
+            .players
             .iter()
-            .flat_map(|team| team.players.iter())
             .find(|player| player.player_id == *id)
     });
-    let scorer_name = scorer_player
+    // Protagonista: el autor si es del equipo que festeja; en un gol en contra
+    // o en un penal sin autor identificado, el jugador del equipo más cercano
+    // a la jugada (el que la provocó o el que la ejecutó).
+    let protagonist = scorer_player.or_else(|| {
+        engine.teams[team_index]
+            .players
+            .iter()
+            .filter(|player| player.on_pitch && !player.sent_off)
+            .min_by(|a, b| {
+                a.pos
+                    .distance(frame.ball)
+                    .partial_cmp(&b.pos.distance(frame.ball))
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            })
+    });
+    let scorer_name = protagonist
         .map(|player| player.name.clone())
         .unwrap_or_default();
-    let scorer_pos = scorer_player
-        .map(|player| player.pos)
-        .unwrap_or(engine.ball.pos);
-    let scorer_number = scorer_player.map(|player| player.number);
-    // Alterna el estilo por dorsal para que el grupo no festeje como un bloque.
-    let style = match scorer_number {
-        Some(number) if number % 2 == 1 => CelebrationStyle::RunInCircle,
-        _ => CelebrationStyle::ArmsUp,
+    let scorer_number = protagonist.map(|player| player.number);
+    // Posición real en la jugada (no la del saque de centro posterior).
+    let scorer_pos = scorer_number
+        .and_then(|number| {
+            frame
+                .players
+                .iter()
+                .find(|spot| spot.team == team_index && spot.number == number)
+                .map(|spot| spot.pos)
+        })
+        .or_else(|| protagonist.map(|player| player.pos))
+        .unwrap_or(frame.ball);
+    // Marcador ya actualizado por el motor cuando llega el evento.
+    let scored = engine.teams[team_index].score;
+    let conceded = engine.teams[1 - team_index].score;
+    let total = scored + conceded;
+    let facts = GoalFacts {
+        own_goal,
+        goalkeeper: scorer_player
+            .map(|player| player.is_goalkeeper())
+            .unwrap_or(false),
+        penalty,
+        first_goal: total == 1,
+        equalizer: total > 0 && scored == conceded,
+        late_winner: minute >= 85.0 && scored > conceded,
     };
+    // Sólo los que estaban cerca en la jugada: el resto sigue en su puesto.
+    // Se usan las posiciones del cuadro guardado, no las del reinicio.
+    let teammates: Vec<(u8, Vec2)> = frame
+        .players
+        .iter()
+        .filter(|spot| spot.team == team_index)
+        .filter(|spot| Some(spot.number) != scorer_number)
+        .map(|spot| (spot.number, spot.pos))
+        .collect();
+    let plan = CelebrationPlan::for_goal(facts, scorer_pos, &teammates);
+    let duration = plan.duration;
     *celebration = Some(Celebration {
         team_name,
         color,
         scorer: scorer_name,
         minute,
-        timer: CELEBRATION_SECONDS,
-        duration: CELEBRATION_SECONDS,
+        timer: duration,
+        duration,
         team_index,
         scorer_pos,
         scorer_number,
-        style,
+        plan,
+        frame,
     });
 }
 
@@ -13705,7 +13744,12 @@ fn render_replay_framed(
                 .map(|other| player.pos.lerp(other.pos, mix))
                 .unwrap_or(player.pos);
             let facing = following
-                .map(|other| player.facing.lerp(other.facing, mix).normalized_or(player.facing))
+                .map(|other| {
+                    player
+                        .facing
+                        .lerp(other.facing, mix)
+                        .normalized_or(player.facing)
+                })
                 .unwrap_or(player.facing);
             let context = following
                 .map(|other| PoseContext {
@@ -13847,7 +13891,23 @@ fn render_replay_framed(
     );
 }
 
-/// Festejo de gol: cámara cercana al goleador, jugadores festejando y cartel.
+/// Animación de un festejo traducida al rig 3D del jugador.
+fn celebration_gait(anim: &CelebrationAnim, phase: f32, time: f32) -> CelebrationGait {
+    CelebrationGait {
+        arm_raise: anim.pose.arm_raise,
+        arms_wide: anim.arms_wide,
+        arms_forward: anim.arms_forward,
+        hop: anim.pose.hop,
+        lean: anim.pose.lean,
+        stride: anim.pose.stride,
+        crouch: anim.crouch,
+        phase,
+        time,
+    }
+}
+
+/// Festejo de gol: cámara broadcast, goleador en primer plano, compañeros
+/// cercanos que se acercan y el resto quieto en su puesto.
 #[allow(clippy::too_many_arguments)]
 fn render_celebration(
     fb: &mut Framebuffer,
@@ -13866,23 +13926,34 @@ fn render_celebration(
     let gpu_active = gpu_meshes.is_some();
     fb.clear(Color::rgb(18, 70, 34));
     let elapsed = celebration.elapsed();
-    // La cámara de transmisión se funde con la del festejo en medio segundo.
+    let plan = &celebration.plan;
+    let scorer_number = celebration.scorer_number.unwrap_or(0);
+    // Animación del goleador: puede correrse al banderín o deslizarse.
+    let scorer_anim = plan.scorer_animation(elapsed, scorer_number);
+    let scorer_now = celebration.scorer_pos + scorer_anim.pose.offset;
+    let scorer_now = Vec2::new(
+        scorer_now.x.clamp(0.0, PITCH_LENGTH),
+        scorer_now.y.clamp(0.0, PITCH_WIDTH),
+    );
+    // Los abrazos acompañan al goleador animado (si se corre al banderín o se
+    // desliza, el grupo lo sigue en vez de quedarse en el lugar original).
+    let companion_positions = plan.companion_positions_around(elapsed, scorer_now);
+    let group = rb_render::group_center(scorer_now, &companion_positions);
+    // La cámara de transmisión se funde con la dirigida en medio segundo.
     let base = match_camera(CameraMode::Broadcast, celebration.scorer_pos, camera_height);
-    let close = rb_render::celebration_camera(celebration.scorer_pos, elapsed);
-    let blend = rb_render::smoothstep(elapsed / 0.5);
-    let camera = base.lerp(&close, blend);
+    let directed = plan.camera_at(elapsed, scorer_now, group);
+    let blend = rb_render::smoothstep(elapsed / 0.45);
+    let camera = base.lerp(&directed, blend);
+    let shot = plan.shot_at(elapsed).shot;
     // El árbitro va en 3D como en el partido, no como figura 2D.
     draw_match_view_at(fb, &camera, &StadiumStyle::default(), time);
 
-    // Misma malla 3D que el partido: el festejo no cambia de modelo. El equipo
-    // que festeja usa el rig de festejo (brazos arriba o carrera en círculo) y
-    // el rival sigue con su pose de juego.
+    // Misma malla 3D que el partido: el festejo no cambia de modelo. El
+    // goleador hace su animación, los compañeros cercanos corren a abrazarlo
+    // y el resto del equipo sigue en su puesto; el rival queda con la pose de
+    // la jugada.
     let mut figures: Vec<Figure3D> = Vec::with_capacity(22);
     let mut index = 0usize;
-    let mut celebrating = 0usize;
-    // Los compañeros corren hacia el goleador durante el primer segundo: el
-    // festejo se lee como un grupo, no como jugadores dispersos por la cancha.
-    let gather = rb_render::smoothstep(elapsed / 0.9);
     for (team_index, team) in engine.teams.iter().enumerate() {
         for player in team.players.iter() {
             if !player.on_pitch || player.sent_off {
@@ -13895,7 +13966,19 @@ fn render_celebration(
                 (_, false) => away_color,
             };
             let wear = kits.wear(team_index, player.is_goalkeeper());
-            let context = PoseContext::from_player(player, engine.ball.pos);
+            // Posición y pose reales en la jugada (el cuadro guardado antes de
+            // que el motor reacomode para el saque de centro).
+            let play_spot = celebration
+                .frame
+                .players
+                .iter()
+                .find(|spot| spot.team == team_index && spot.number == player.number);
+            let play_pos = play_spot.map(|spot| spot.pos).unwrap_or(player.pos);
+            let play_facing = play_spot.map(|spot| spot.facing).unwrap_or(player.facing);
+            let play_pose = play_spot
+                .map(|spot| spot.pose)
+                .unwrap_or_else(|| player.pose());
+            let context = PoseContext::from_player(player, celebration.frame.ball);
             let mut build = crate::player_model::PlayerBuild::for_player(
                 player.number,
                 player.attributes.physical,
@@ -13916,44 +13999,46 @@ fn render_celebration(
                 player.number as u32 + team_index as u32 * 101,
             );
             let (position, facing, rig) = if team_index == celebration.team_index {
-                let pose = rb_render::celebration_pose(
-                    celebration.style,
-                    elapsed,
-                    player.number as u32,
-                );
-                let is_scorer = celebration.scorer_number == Some(player.number);
-                let anchor = if is_scorer {
-                    celebration.scorer_pos
+                let companion = plan
+                    .companions
+                    .iter()
+                    .position(|run| run.number == player.number);
+                let is_scorer =
+                    companion.is_none() && celebration.scorer_number == Some(player.number);
+                let (position, anim) = if is_scorer {
+                    (scorer_now, scorer_anim)
+                } else if let Some(slot) = companion {
+                    let run = plan.companions[slot];
+                    (
+                        run.position_toward(elapsed, scorer_now, plan.scorer),
+                        rb_render::companion_animation(&run, elapsed, slot as u32),
+                    )
                 } else {
-                    let angle = celebrating as f32 * 2.399;
-                    let radius = 1.7 + 0.45 * (celebrating % 3) as f32;
-                    celebration.scorer_pos + Vec2::from_angle(angle) * radius
+                    // No estaba cerca: se queda en su puesto y acompaña de lejos.
+                    (
+                        play_pos,
+                        rb_render::idle_animation(elapsed, player.number as u32),
+                    )
                 };
-                // El goleador se queda en el lugar; el resto converge hacia él.
-                let position = if is_scorer {
-                    anchor
+                // En el primer plano el goleador mira a cámara; el resto mira
+                // al goleador.
+                let facing = if is_scorer && shot == CelebrationShot::ScorerCloseUp {
+                    Vec2::new(camera.eye.x - position.x, camera.eye.y - position.y)
+                        .normalized_or(anim.pose.facing)
+                } else if is_scorer || companion.is_some() {
+                    anim.pose.facing
                 } else {
-                    player.pos.lerp(anchor, gather * 0.9)
+                    (celebration.scorer_pos - position).normalized_or(play_facing)
                 };
-                celebrating += 1;
                 // El ciclo de piernas avanza con el reloj y el dorsal desfasa
                 // a cada jugador: el grupo no corre al unísono.
                 let phase = elapsed * 9.0 + player.number as f32 * 0.9;
-                let motion = CelebrationGait {
-                    arm_raise: pose.arm_raise,
-                    hop: pose.hop,
-                    lean: pose.lean,
-                    stride: pose.stride,
-                    phase,
-                    time: elapsed + player.number as f32 * 0.17,
-                };
+                let motion = celebration_gait(&anim, phase, elapsed + player.number as f32 * 0.17);
                 let rig = celebration_rig(&motion, player.is_goalkeeper());
-                // Pequeño vaivén propio de cada festejo alrededor del ancla.
-                let position = position + pose.offset * 0.55;
-                (position, pose.facing, rig)
+                (position, facing, rig)
             } else {
                 let action_weight = if matches!(
-                    player.pose(),
+                    play_pose,
                     rb_sim::PlayerPose::Kick
                         | rb_sim::PlayerPose::Header
                         | rb_sim::PlayerPose::Slide
@@ -13963,10 +14048,9 @@ fn render_celebration(
                 } else {
                     0.0
                 };
-                let phase = (time * 8.0 + player.number as f32 * 0.7)
-                    % std::f32::consts::TAU;
-                let rig = rig_from_context(player.pose(), &context, phase, action_weight);
-                (player.pos, player.facing, rig)
+                let phase = (time * 8.0 + player.number as f32 * 0.7) % std::f32::consts::TAU;
+                let rig = rig_from_context(play_pose, &context, phase, action_weight);
+                (play_pos, play_facing, rig)
             };
             figures.push(
                 Figure3D::new(
@@ -13983,11 +14067,14 @@ fn render_celebration(
         }
     }
     // Árbitro con la misma malla 3D que el partido, trotando cerca de la jugada.
-    let (referee_pos, referee_facing) = engine.referee_position();
+    let (referee_pos, referee_facing) = (
+        celebration.frame.referee.pos,
+        celebration.frame.referee.facing,
+    );
     figures.push(running_referee_figure(
         referee_pos,
         referee_facing,
-        engine.ball.pos,
+        celebration.frame.ball,
         referee_shirt_color(engine),
         elapsed * 6.0,
     ));
@@ -13999,7 +14086,7 @@ fn render_celebration(
         // Arcos y banderines con el mismo modelo y escala que el partido, y la
         // red del arco donde entró el gol oscilando con el festejo: la misma
         // reacción elástica del dibujo 2D aplicada a los vértices de la malla 3D.
-        let net_side = if engine.ball.pos.x < PITCH_LENGTH * 0.5 {
+        let net_side = if celebration.frame.ball.x < PITCH_LENGTH * 0.5 {
             0
         } else {
             1
@@ -14008,7 +14095,7 @@ fn render_celebration(
             &mut scene,
             Some((net_side, rb_render::pitch::NetReaction::new(1.0, elapsed))),
         );
-        scene.ball(engine.ball.pos, engine.ball.height);
+        scene.ball(celebration.frame.ball, celebration.frame.ball_height);
         scene.screen_bounds()
     };
     if !gpu_active {
@@ -14029,8 +14116,23 @@ fn render_celebration(
         celebration.minute,
         elapsed,
     );
+    // Etiqueta de la situación: primer gol, empate, agónico, en contra,
+    // arquero o penal.
+    rb_render::draw_celebration_tag(fb, plan.label(), celebration.color, elapsed);
     // Flash de gol al entrar el festejo.
     rb_render::draw_goal_flash(fb, elapsed, 0.5, Color::WHITE);
+    // Fundido de entrada y salida: el festejo aparece y se va sin cortes.
+    let fade = plan.fade(elapsed);
+    if fade > 0.001 {
+        fb.blend_rect(
+            0,
+            0,
+            fb.width() as i32,
+            fb.height() as i32,
+            Color::BLACK,
+            fade,
+        );
+    }
 }
 
 /// Pestañas del resumen final del partido.
@@ -14144,9 +14246,7 @@ fn draw_match_summary(
     let top = tab_y + 40;
     let bottom = panel_y + panel_h - 44;
     match tab {
-        0 => draw_summary_general(
-            fb, engine, theme, x, top, w, bottom, home_color, away_color,
-        ),
+        0 => draw_summary_general(fb, engine, theme, x, top, w, bottom, home_color, away_color),
         1 => draw_summary_ratings(
             fb, engine, theme, x, top, w, bottom, home_name, away_name, home_color, away_color,
         ),
@@ -14314,7 +14414,11 @@ fn draw_summary_general(
         if let Some(best) = best {
             let line = format!(
                 "MVP {}: #{} {} · {:.1} · {} goles · {} asistencias",
-                if team_index == 0 { "local" } else { "visitante" },
+                if team_index == 0 {
+                    "local"
+                } else {
+                    "visitante"
+                },
                 best.number,
                 best.name,
                 best.rating,
@@ -14477,9 +14581,7 @@ fn draw_summary_goals(
                     rating.assists
                 }
             };
-            value(b)
-                .cmp(&value(a))
-                .then(a.number.cmp(&b.number))
+            value(b).cmp(&value(a)).then(a.number.cmp(&b.number))
         });
         row_y += 8;
         if row_y + 14 > bottom {
@@ -14491,11 +14593,7 @@ fn draw_summary_goals(
             if row_y + 12 > bottom {
                 break;
             }
-            let count = if goals {
-                rating.goals
-            } else {
-                rating.assists
-            };
+            let count = if goals { rating.goals } else { rating.assists };
             let line = format!(
                 "#{:>2} {} {}  {}",
                 rating.number,
@@ -14530,7 +14628,15 @@ fn draw_summary_stats(
     away_color: Color,
 ) {
     let stats = engine.stats();
-    summary_line(fb, x, y, w / 2 - 20, &home_name.to_uppercase(), home_color, 1);
+    summary_line(
+        fb,
+        x,
+        y,
+        w / 2 - 20,
+        &home_name.to_uppercase(),
+        home_color,
+        1,
+    );
     let away = away_name.to_uppercase();
     summary_line(
         fb,
@@ -15015,17 +15121,11 @@ fn render_referee_closeup(
     let facing = facing.normalized_or(Vec2::X);
     let rig = animator.sample_referee(position, facing, engine.ball.pos, dt, 1.0);
     let shirt = referee_shirt_color(engine);
-    let mesh = crate::player_model::referee_mesh(&rig, shirt, crate::player_model::PlayerDetail::High);
+    let mesh =
+        crate::player_model::referee_mesh(&rig, shirt, crate::player_model::PlayerDetail::High);
     let mut depth = rb_render::DepthBuffer::new(fb.width(), fb.height());
     let lighting = rb_render::Lighting::default();
-    rb_render::draw_projected_shadow(
-        fb,
-        &camera,
-        position,
-        PLAYER_HEIGHT * 0.9,
-        0.40,
-        &lighting,
-    );
+    rb_render::draw_projected_shadow(fb, &camera, position, PLAYER_HEIGHT * 0.9, 0.40, &lighting);
     let yaw = facing.y.atan2(facing.x);
     let transform =
         rb_render::Transform3::new(rb_render::Vec3::new(position.x, position.y, 0.0), yaw, 1.0);
@@ -15050,10 +15150,9 @@ fn draw_referee_card(
 ) {
     let (position, _) = engine.referee_position();
     let viewport = (fb.width() as u32, fb.height() as u32);
-    let Some(shoulder) = camera.project_point(
-        rb_render::Vec3::new(position.x, position.y, 1.45),
-        viewport,
-    ) else {
+    let Some(shoulder) =
+        camera.project_point(rb_render::Vec3::new(position.x, position.y, 1.45), viewport)
+    else {
         return;
     };
     if !shoulder.x.is_finite() || !shoulder.y.is_finite() {
@@ -15098,8 +15197,7 @@ fn add_static_pitch_meshes_with_net(
         } else {
             -std::f32::consts::FRAC_PI_2
         };
-        let transform =
-            rb_render::Transform3::new(rb_render::Vec3::new(gx, goal_y, 0.0), yaw, 1.0);
+        let transform = rb_render::Transform3::new(rb_render::Vec3::new(gx, goal_y, 0.0), yaw, 1.0);
         scene.mesh_untracked(&goal_frame, &transform);
         let net_mesh = match net {
             Some((side, reaction)) if side == index => {
@@ -15198,16 +15296,14 @@ fn render_match(
     // En pelota parada, encuadre dedicado (se mezcla con la cámara normal).
     let camera = match engine.set_piece_kind() {
         Some(kind) => {
-            let base =
-                camera_shot.camera_with_attack(view_focus, camera_height, attack_direction);
+            let base = camera_shot.camera_with_attack(view_focus, camera_height, attack_direction);
             let close = set_piece_camera(set_piece_kind(kind));
             base.lerp(&close, 0.85)
         }
         // El penal rematado conserva el encuadre cercano mientras la pelota
         // está en juego: el resultado se ve en escena, no sólo en el marcador.
         None if engine.penalty_in_play() => {
-            let base =
-                camera_shot.camera_with_attack(view_focus, camera_height, attack_direction);
+            let base = camera_shot.camera_with_attack(view_focus, camera_height, attack_direction);
             let close = set_piece_camera(rb_render::SetPieceKind::Penalty);
             base.lerp(&close, 0.85)
         }
@@ -15321,7 +15417,8 @@ fn render_match(
     // El quinto color lo resuelve el motor contra los cuatro kits en cancha
     // (con ΔE00, no con distancia RGB): la app sólo lo convierte al render.
     let referee_shirt = referee_shirt_color(engine);
-    figures.push(Figure3D::new(
+    figures.push(
+        Figure3D::new(
         referee_pos,
         referee_facing,
         referee_shirt,
@@ -15329,7 +15426,8 @@ fn render_match(
         crate::player_model::referee_build(),
         referee_rig,
     )
-    .with_referee(true));
+        .with_referee(true),
+    );
 
     draw_ball_trail(fb, &camera, trail, &BallTrailStyle::default());
     let scene_bounds = {
@@ -15414,8 +15512,7 @@ fn render_match(
                 rb_sim::PassPreviewKind::Ground => rb_render::PassTargetKind::Ground,
                 rb_sim::PassPreviewKind::Through => rb_render::PassTargetKind::Through,
             };
-            let marker =
-                rb_render::PassTargetMarker::new(receiver.pos, preview.number, target);
+            let marker = rb_render::PassTargetMarker::new(receiver.pos, preview.number, target);
             rb_render::draw_pass_target_marker(fb, &camera, &marker);
         }
     }
@@ -15427,12 +15524,7 @@ fn render_match(
     // retícula en el objetivo y destinos numerados (al arquero humano no se le
     // muestra la dirección del pateador: sería regalar el remate).
     if let Some(view) = &set_piece_view {
-        setpiece_ui::draw_pitch_overlay(
-            fb,
-            &camera,
-            (fb.width() as u32, fb.height() as u32),
-            view,
-        );
+        setpiece_ui::draw_pitch_overlay(fb, &camera, (fb.width() as u32, fb.height() as u32), view);
     }
 
     // Marcador: abreviaturas cortas y únicas por equipo (ver el mismo criterio
@@ -15751,9 +15843,7 @@ fn formation_editor_screen(
                     window.close();
                     return Ok(None);
                 }
-                InputEvent::Resize { width, height } => {
-                    screen.resize(width as i32, height as i32)
-                }
+                InputEvent::Resize { width, height } => screen.resize(width as i32, height as i32),
                 InputEvent::MouseMove { x, y } => {
                     // Arrastre de tokens: el editor decide si hay uno en curso.
                     screen.mouse_move(x, y);
@@ -15894,8 +15984,7 @@ fn formation_editor(
     };
     let team_name = team_data.name.clone();
     let kit = Color::from_hex(&team_data.colors.primary).unwrap_or(theme.accent);
-    let mut screen =
-        FormationScreen::for_team(world, team, fb.width() as i32, fb.height() as i32);
+    let mut screen = FormationScreen::for_team(world, team, fb.width() as i32, fb.height() as i32);
     let Some(formation) =
         formation_editor_screen(window, fb, &mut screen, &team_name, kit, theme, audio)?
     else {
@@ -15967,9 +16056,7 @@ fn apply_formation_to_engine(engine: &mut MatchEngine, team: usize, formation: r
     let mut used = vec![false; slots.len()];
     for (index, position, old) in previous {
         let goalkeeper = position.is_goalkeeper();
-        let best = (0..slots.len())
-            .filter(|slot| !used[*slot])
-            .min_by(|a, b| {
+        let best = (0..slots.len()).filter(|slot| !used[*slot]).min_by(|a, b| {
                 let score = |slot: usize| {
                     let slot = &slots[slot];
                     // Un arquero nunca cae en un puesto de campo si hay arco libre.
@@ -16100,11 +16187,7 @@ fn render_formation_editor(
             px - text::text_width(label, 1) / 2,
             py - 3,
             &label,
-            if selected {
-                Color::BLACK
-            } else {
-                Color::WHITE
-            },
+            if selected { Color::BLACK } else { Color::WHITE },
             1,
         );
     }
@@ -16183,14 +16266,7 @@ fn render_formation_editor(
         .map(|(_, rect)| rect.max.y as i32)
         .unwrap_or(panel_y + 140)
         + 3;
-    text::draw_text(
-        fb,
-        panel_x + 16,
-        summary_y,
-        &editor.summary(),
-        theme.dim,
-        1,
-    );
+    text::draw_text(fb, panel_x + 16, summary_y, &editor.summary(), theme.dim, 1);
 
     let info_y = layout
         .presets
@@ -16721,8 +16797,7 @@ fn lineup_editor(
                             audio.play(Sound::UiMove);
                         }
                     },
-                    Key::Left | Key::A => {
-                        match focus {
+                    Key::Left | Key::A => match focus {
                             LineupFocus::Pitch => {
                                 pitch_cursor = step_pitch_slot(&formation, pitch_cursor, -1, 0);
                                 audio.play(Sound::UiMove);
@@ -16732,10 +16807,8 @@ fn lineup_editor(
                                 audio.play(Sound::UiMove);
                             }
                             LineupFocus::List => {}
-                        }
-                    }
-                    Key::Right | Key::D => {
-                        match focus {
+                    },
+                    Key::Right | Key::D => match focus {
                             LineupFocus::Pitch => {
                                 pitch_cursor = step_pitch_slot(&formation, pitch_cursor, 1, 0);
                                 audio.play(Sound::UiMove);
@@ -16745,8 +16818,7 @@ fn lineup_editor(
                                 audio.play(Sound::UiMove);
                             }
                             LineupFocus::List => {}
-                        }
-                    }
+                    },
                     Key::Space | Key::X => {
                         match focus {
                             LineupFocus::Formation => {
@@ -16795,8 +16867,7 @@ fn lineup_editor(
                     }
                     // En formación: Q/E cambian de contexto y P rota el puesto.
                     Key::Q | Key::E if focus == LineupFocus::Formation => {
-                        formation_editor
-                            .cycle_context(if key == Key::Q { -1 } else { 1 });
+                        formation_editor.cycle_context(if key == Key::Q { -1 } else { 1 });
                         audio.play(Sound::UiMove);
                     }
                     Key::P if focus == LineupFocus::Formation => {
@@ -16888,11 +16959,15 @@ fn lineup_editor(
             if edge(buttons.a, pad_buttons.a) {
                 if focus == LineupFocus::Formation {
                     formation_editor.cycle_position(1);
-                } else if let Some(id) =
-                    lineup_current(&lineup, focus, pitch_cursor, list_cursor)
-                {
-                    let _ =
-                        lineup_pick_or_swap(&mut lineup, world, team_id, &formation, &mut picked, id);
+                } else if let Some(id) = lineup_current(&lineup, focus, pitch_cursor, list_cursor) {
+                    let _ = lineup_pick_or_swap(
+                        &mut lineup,
+                        world,
+                        team_id,
+                        &formation,
+                        &mut picked,
+                        id,
+                    );
                 }
             }
             if edge(buttons.x, pad_buttons.x) {
@@ -17014,8 +17089,8 @@ fn render_lineup_editor(
         let id = lineup.starters.get(index).copied();
         let player = id.and_then(|id| world.player(id));
         // El puesto elegido se resalta tanto en modo alineación como formación.
-        let selected = matches!(focus, LineupFocus::Pitch | LineupFocus::Formation)
-            && pitch_cursor == index;
+        let selected =
+            matches!(focus, LineupFocus::Pitch | LineupFocus::Formation) && pitch_cursor == index;
         let hovered = hover == Some(LineupTarget::Pitch(index));
         let is_picked = picked.is_some() && picked == id;
         let is_captain = lineup.captain.is_some() && lineup.captain == id;
@@ -17391,8 +17466,8 @@ fn render_lineup_editor(
     text::draw_text(fb, 40, actions_y + 42, &picked_text, theme.dim, 1);
     // Ficha del jugador bajo el cursor: posiciones, físico, estado y encaje en
     // su puesto actual. Es el detalle que faltaba para decidir cambios.
-    if let Some(player) = lineup_current(lineup, focus, pitch_cursor, list_cursor)
-        .and_then(|id| world.player(id))
+    if let Some(player) =
+        lineup_current(lineup, focus, pitch_cursor, list_cursor).and_then(|id| world.player(id))
     {
         let slot = formation
             .slots
@@ -17408,7 +17483,13 @@ fn render_lineup_editor(
             .cloned();
         let fit = slot
             .as_ref()
-            .map(|slot| format!(" · en {} OVR {}", slot.position.short(), rb_ui::position_fit(player, slot.position)))
+            .map(|slot| {
+                format!(
+                    " · en {} OVR {}",
+                    slot.position.short(),
+                    rb_ui::position_fit(player, slot.position)
+                )
+            })
             .unwrap_or_default();
         let detail = format!(
             "#{} {} · {} años · {} · pie {} · {}cm/{}kg · {} · OVR {} · condición {}% · forma {:+}{}",
@@ -18149,21 +18230,13 @@ impl CameraShot {
 
     /// Como [`Self::camera`] pero con el zoom dinámico del último tercio según
     /// el sentido de ataque (`1` a la derecha, `-1` a la izquierda).
-    fn camera_with_attack(
-        &self,
-        focus: Vec2,
-        camera_height: f32,
-        attack_direction: i8,
-    ) -> Camera {
+    fn camera_with_attack(&self, focus: Vec2, camera_height: f32, attack_direction: i8) -> Camera {
         let target = match_camera_with_attack(self.mode, focus, camera_height, attack_direction);
         match self.from {
-            Some(from) if self.blend < 1.0 => match_camera_with_attack(
-                from,
-                focus,
-                camera_height,
-                attack_direction,
-            )
-            .lerp(&target, self.eased()),
+            Some(from) if self.blend < 1.0 => {
+                match_camera_with_attack(from, focus, camera_height, attack_direction)
+                    .lerp(&target, self.eased())
+            }
             _ => target,
         }
     }
@@ -19421,7 +19494,14 @@ fn render_team_picker_screen(
         let row_w = list_w - 34;
         match &item.action {
             Action::Heading => {
-                vmenu::draw_section_title(fb, theme, row_x + 4, row_y + 14, &item.label, theme.accent);
+                vmenu::draw_section_title(
+                    fb,
+                    theme,
+                    row_x + 4,
+                    row_y + 14,
+                    &item.label,
+                    theme.accent,
+                );
             }
             Action::PickTeam(team_id) => {
                 let selected = index == state.cursor;
@@ -20223,7 +20303,10 @@ mod tests {
         assert_eq!(editor.slots().len(), 11);
         assert!(editor.selected() < editor.slots().len());
         assert!(!editor.apply_preset("9-9-9"));
-        assert!(editor.message().is_some(), "el preset inválido deja el motivo");
+        assert!(
+            editor.message().is_some(),
+            "el preset inválido deja el motivo"
+        );
     }
 
     #[test]
@@ -20534,7 +20617,8 @@ mod tests {
         // cuadros, la zancada cambia (no es una figura fija).
         let mut moving = frame.clone();
         moving.referee.pos = frame.referee.pos + Vec2::new(0.5, 0.0);
-        let running = replay_referee_figure(&frame, Some(&moving), 0.5, engine.ball.pos, shirt, 0.5);
+        let running =
+            replay_referee_figure(&frame, Some(&moving), 0.5, engine.ball.pos, shirt, 0.5);
         assert_ne!(figure.rig.feet, running.rig.feet);
     }
 
@@ -20557,19 +20641,14 @@ mod tests {
             let mut fb = Framebuffer::new(320, 180);
             fb.clear(Color::BLACK);
             let mut scene = Scene3D::new(&mut fb, camera, None);
-            let figure =
-                replay_referee_figure(&frame, None, 0.0, engine.ball.pos, shirt, 0.7);
+            let figure = replay_referee_figure(&frame, None, 0.0, engine.ball.pos, shirt, 0.7);
             scene.figures(&[figure]);
             drop(scene);
             fb.pixels().to_vec()
         };
         let red = render(Color::rgb(220, 30, 30));
         let blue = render(Color::rgb(30, 60, 220));
-        let changed = red
-            .iter()
-            .zip(blue.iter())
-            .filter(|(a, b)| a != b)
-            .count();
+        let changed = red.iter().zip(blue.iter()).filter(|(a, b)| a != b).count();
         assert!(
             changed > 100,
             "el árbitro de la repetición no se dibuja como malla 3D: {changed} píxeles"
@@ -20725,8 +20804,7 @@ mod tests {
         );
         // Con otra escena en curso el plan se descarta (el gol manda).
         let mut pending = Some(plan.clone());
-        assert!(
-            take_card_replay(
+        assert!(take_card_replay(
                 &mut pending,
                 &engine,
                 &history,
@@ -20734,13 +20812,11 @@ mod tests {
                 Color::BLUE,
                 true
             )
-            .is_none()
-        );
+        .is_none());
         assert!(pending.is_none(), "el plan se consume una sola vez");
         // Sin otra escena arranca la repetición.
         let mut pending = Some(plan);
-        assert!(
-            take_card_replay(
+        assert!(take_card_replay(
                 &mut pending,
                 &engine,
                 &history,
@@ -20748,8 +20824,7 @@ mod tests {
                 Color::BLUE,
                 false
             )
-            .is_some()
-        );
+        .is_some());
         assert!(pending.is_none());
     }
 
@@ -21444,7 +21519,12 @@ mod tests {
             &engine,
             &engine.teams[0].name,
             &engine.teams[1].name,
-            MatchKitColors::from_colors(Color::rgb(200, 48, 48), Color::rgb(48, 96, 200), Color::rgb(0, 170, 0), Color::rgb(255, 136, 0)),
+            MatchKitColors::from_colors(
+                Color::rgb(200, 48, 48),
+                Color::rgb(48, 96, 200),
+                Color::rgb(0, 170, 0),
+                Color::rgb(255, 136, 0),
+            ),
             CameraMode::Broadcast,
             world.settings.camera_height,
             engine.ball.pos,
@@ -21493,7 +21573,10 @@ mod tests {
         engine.set_human_team(Some(0));
         let controls = rb_ui::MultiplayerSetup::default();
         let hint = match_hud_hint(&engine, ControlProfile::default(), &controls);
-        assert!(!hint.contains('\n'), "el HUD del partido no es multilínea: {hint}");
+        assert!(
+            !hint.contains('\n'),
+            "el HUD del partido no es multilínea: {hint}"
+        );
         assert!(hint.len() <= 120, "ayuda del HUD demasiado larga: {hint}");
         // La lista larga de combinaciones ya no se dibuja en el partido.
         for family in [
@@ -21572,8 +21655,7 @@ mod tests {
         sync_referee_kits(&mut engine, &kit_sets[1]);
         let other = referee_shirt_color(&engine);
         assert!(
-            crate::match_wire::engine_rgb(shirt)
-                .delta_e2000(crate::match_wire::engine_rgb(other))
+            crate::match_wire::engine_rgb(shirt).delta_e2000(crate::match_wire::engine_rgb(other))
                 > 20.0,
             "los dos kits de prueba deberían dar camisetas distintas: {shirt:?} vs {other:?}"
         );
@@ -21706,7 +21788,11 @@ mod tests {
         let world = World::sample();
         let engine = engine_pair(&world);
         let look = referee_look(&engine);
-        let camera = match_camera(CameraMode::Close, look.position, world.settings.camera_height);
+        let camera = match_camera(
+            CameraMode::Close,
+            look.position,
+            world.settings.camera_height,
+        );
         let draw = |referee: Option<RefereeLook>| {
             let mut fb = Framebuffer::new(640, 360);
             rb_render::draw_match_view_at_with_referee(
@@ -21793,7 +21879,10 @@ mod tests {
                 checked += 1;
             }
         }
-        assert!(checked >= 50, "se esperaban decenas de pares, hubo {checked}");
+        assert!(
+            checked >= 50,
+            "se esperaban decenas de pares, hubo {checked}"
+        );
         assert!(
             worst >= rb_sim::kits::MIN_REFEREE_CONTRAST,
             "peor contraste: {worst} ({worst_case})"
@@ -21823,8 +21912,12 @@ mod tests {
         // Activado se engancha sólo al equipo de la IA.
         let on = rb_ui::CoachSettings::default();
         assert!(on.enabled(CoachMode::Competition));
-        let watchers =
-            attach_match_coaches(&mut engine, &world, &human, on.enabled(CoachMode::Competition));
+        let watchers = attach_match_coaches(
+            &mut engine,
+            &world,
+            &human,
+            on.enabled(CoachMode::Competition),
+        );
         assert_eq!(watchers.len(), 1);
         assert_eq!(watchers[0].0, 1);
         assert!(engine.has_ai_coach(1));
@@ -21898,7 +21991,10 @@ mod tests {
         );
         assert_eq!(hits.len(), 4);
         let first = fb.pixels()[0];
-        assert!(fb.pixels().iter().any(|pixel| *pixel != first), "dibuja algo");
+        assert!(
+            fb.pixels().iter().any(|pixel| *pixel != first),
+            "dibuja algo"
+        );
     }
 
     #[test]
@@ -22244,7 +22340,11 @@ mod tests {
         shot.update(CameraShot::DURATION * 0.5);
         assert!((shot.eased() - 0.5).abs() < 1e-3, "{}", shot.eased());
         let mid = shot.camera(focus, 20.0);
-        assert!(mid.eye.z > a.eye.z && mid.eye.z < b.eye.z, "{:?}", mid.eye.z);
+        assert!(
+            mid.eye.z > a.eye.z && mid.eye.z < b.eye.z,
+            "{:?}",
+            mid.eye.z
+        );
         // Terminada la transición es exactamente la cámara destino.
         shot.update(CameraShot::DURATION);
         assert_eq!(shot.camera(focus, 20.0), b);
@@ -22366,7 +22466,11 @@ mod tests {
         assert!((mirrored.fov_y - deep.fov_y).abs() < 1e-5);
 
         // Las cámaras elevadas ya ven toda la cancha: no se tocan.
-        for mode in CameraMode::ALL.iter().copied().filter(|mode| mode.is_elevated()) {
+        for mode in CameraMode::ALL
+            .iter()
+            .copied()
+            .filter(|mode| mode.is_elevated())
+        {
             let with = match_camera_with_attack(mode, Vec2::new(100.0, 34.0), 20.0, 1);
             let without = match_camera(mode, Vec2::new(100.0, 34.0), 20.0);
             assert_eq!(with.fov_y, without.fov_y, "{mode:?}");
@@ -22477,7 +22581,10 @@ mod tests {
         // Con el cursor en la última opción, esa opción entra en la ventana.
         menu.cursor = menu.options.len() - 1;
         let hits = draw_display_overlay(&mut fb, &theme, &menu, &display, &audio, None);
-        assert_eq!(hits.last().map(|hit| hit.index), Some(menu.options.len() - 1));
+        assert_eq!(
+            hits.last().map(|hit| hit.index),
+            Some(menu.options.len() - 1)
+        );
     }
 
     #[test]
@@ -22535,10 +22642,7 @@ mod tests {
         );
         // Cada ítem del menú principal tiene su tarjeta clickeable, en orden.
         let items = state.menu_items();
-        let item_hits: Vec<&MenuHit> = hits
-            .iter()
-            .filter(|hit| hit.index < items.len())
-            .collect();
+        let item_hits: Vec<&MenuHit> = hits.iter().filter(|hit| hit.index < items.len()).collect();
         assert_eq!(item_hits.len(), items.len());
         assert_eq!(
             item_hits.iter().map(|hit| hit.index).collect::<Vec<_>>(),
@@ -22926,13 +23030,7 @@ mod tests {
         let mut fb = Framebuffer::new(1280, 720);
         let theme = menu_theme();
         let screen = FormationScreen::for_team(&world, team, 1280, 720);
-        render_formation_editor(
-            &mut fb,
-            &screen,
-            "Equipo",
-            Color::rgb(200, 40, 40),
-            &theme,
-        );
+        render_formation_editor(&mut fb, &screen, "Equipo", Color::rgb(200, 40, 40), &theme);
 
         // El dibujo usa el mismo layout que el hit-test del mouse: cada zona
         // interactiva se encuentra en su centro.
@@ -22966,10 +23064,7 @@ mod tests {
             (layout.cancel, FormationHit::Cancel),
         ] {
             let center = rect.center();
-            assert_eq!(
-                layout.hit(center.x as i32, center.y as i32),
-                Some(expected)
-            );
+            assert_eq!(layout.hit(center.x as i32, center.y as i32), Some(expected));
         }
         // La cancha se dibujó con los tokens adentro.
         for token in &layout.tokens {
@@ -23211,6 +23306,8 @@ mod tests {
             engine.teams[0].team_id,
             Some(&scorer),
             63.0,
+            false,
+            false,
             Color::RED,
             Color::BLUE,
             &mut celebration,
@@ -23221,9 +23318,15 @@ mod tests {
         assert_eq!(festejo.scorer, engine.teams[0].players[0].name);
         assert_eq!(festejo.minute, 63.0);
         assert_eq!(festejo.team_index, 0);
-        assert_eq!(festejo.duration, CELEBRATION_SECONDS);
+        assert!((2.0..=4.0).contains(&festejo.duration));
+        assert_eq!(festejo.duration, festejo.plan.duration);
         assert_eq!(festejo.elapsed(), 0.0);
         assert_eq!(festejo.scorer_pos, engine.teams[0].players[0].pos);
+        // Sólo los compañeros cercanos entran en el festejo.
+        assert!(festejo.plan.companions.len() <= rb_render::MAX_COMPANIONS);
+        for run in &festejo.plan.companions {
+            assert!(run.distance <= rb_render::NEARBY_RADIUS);
+        }
         assert_eq!(pending.expect("hay repetición").len(), 12);
 
         // Un segundo gol no pisa el festejo en curso.
@@ -23234,6 +23337,8 @@ mod tests {
             engine.teams[0].team_id,
             Some(&scorer),
             70.0,
+            false,
+            false,
             Color::RED,
             Color::BLUE,
             &mut current,
@@ -23252,6 +23357,8 @@ mod tests {
             engine.teams[0].team_id,
             Some(&scorer),
             80.0,
+            false,
+            false,
             Color::RED,
             Color::BLUE,
             &mut third,
@@ -23260,6 +23367,168 @@ mod tests {
         );
         assert!(third.is_none());
         assert!(fourth.is_none());
+    }
+
+    #[test]
+    fn celebration_context_varies_with_score_and_kind() {
+        fn situation_of(
+            engine: &MatchEngine,
+            scorer: Option<&PlayerId>,
+            minute: f32,
+            own_goal: bool,
+            penalty: bool,
+            history: &VecDeque<ReplayFrame>,
+        ) -> GoalSituation {
+            let mut celebration = None;
+            let mut pending = None;
+            start_celebration(
+                engine,
+                engine.teams[0].team_id,
+                scorer,
+                minute,
+                own_goal,
+                penalty,
+                Color::RED,
+                Color::BLUE,
+                &mut celebration,
+                &mut pending,
+                history,
+            );
+            celebration.expect("hay festejo").plan.situation
+        }
+
+        let world = World::sample();
+        let ids: Vec<TeamId> = world.teams.keys().copied().collect();
+        let mut engine = MatchEngine::new(
+            &world,
+            MatchConfig {
+                home: ids[0],
+                away: ids[1],
+                rules: CompetitionRules::standard(),
+                physics: world.physics,
+                seed: 5,
+            },
+        );
+        let mut history = VecDeque::new();
+        for _ in 0..12 {
+            history.push_back(capture_frame(&engine));
+        }
+        let mate = engine.teams[0]
+            .players
+            .iter()
+            .find(|player| !player.is_goalkeeper())
+            .map(|player| player.player_id)
+            .expect("hay jugador de campo");
+        let keeper = engine.teams[0]
+            .players
+            .iter()
+            .find(|player| player.is_goalkeeper())
+            .map(|player| player.player_id)
+            .expect("hay arquero");
+        let rival = engine.teams[1].players[0].player_id;
+
+        // Primer gol (1-0).
+        engine.teams[0].score = 1;
+        assert_eq!(
+            situation_of(&engine, Some(&mate), 10.0, false, false, &history),
+            GoalSituation::Opener
+        );
+        // Empate (1-1).
+        engine.teams[1].score = 1;
+        assert_eq!(
+            situation_of(&engine, Some(&mate), 55.0, false, false, &history),
+            GoalSituation::Equalizer
+        );
+        // Victoria agónica (2-1 al 89').
+        engine.teams[0].score = 2;
+        assert_eq!(
+            situation_of(&engine, Some(&mate), 89.0, false, false, &history),
+            GoalSituation::LateWinner
+        );
+        // Penal: manda sobre el agónico.
+        assert_eq!(
+            situation_of(&engine, None, 89.0, false, true, &history),
+            GoalSituation::Penalty
+        );
+        // Gol del arquero.
+        assert_eq!(
+            situation_of(&engine, Some(&keeper), 30.0, false, false, &history),
+            GoalSituation::Goalkeeper
+        );
+        // Gol en contra: manda sobre todo.
+        assert_eq!(
+            situation_of(&engine, Some(&rival), 90.0, true, true, &history),
+            GoalSituation::OwnGoal
+        );
+        // Determinista: el mismo gol festeja igual.
+        engine.teams[0].score = 1;
+        engine.teams[1].score = 1;
+        assert_eq!(
+            situation_of(&engine, Some(&mate), 55.0, false, false, &history),
+            situation_of(&engine, Some(&mate), 55.0, false, false, &history)
+        );
+    }
+
+    #[test]
+    fn celebration_uses_the_play_frame_not_the_kickoff_reset() {
+        let world = World::sample();
+        let ids: Vec<TeamId> = world.teams.keys().copied().collect();
+        let mut engine = MatchEngine::new(
+            &world,
+            MatchConfig {
+                home: ids[0],
+                away: ids[1],
+                rules: CompetitionRules::standard(),
+                physics: world.physics,
+                seed: 11,
+            },
+        );
+        let mut history = VecDeque::new();
+        for _ in 0..8 {
+            history.push_back(capture_frame(&engine));
+        }
+        let index = engine.teams[0]
+            .players
+            .iter()
+            .position(|player| player.on_pitch && !player.is_goalkeeper())
+            .expect("hay jugador de campo");
+        let scorer = engine.teams[0].players[index].player_id;
+        let play_pos = engine.teams[0].players[index].pos;
+        // El motor ya reacomodó para el saque de centro cuando la UI ve el gol.
+        for team in engine.teams.iter_mut() {
+            for player in team.players.iter_mut() {
+                player.pos = Vec2::new(PITCH_LENGTH * 0.5, PITCH_WIDTH * 0.5);
+            }
+        }
+        let mut celebration = None;
+        let mut pending = None;
+        start_celebration(
+            &engine,
+            engine.teams[0].team_id,
+            Some(&scorer),
+            20.0,
+            false,
+            false,
+            Color::RED,
+            Color::BLUE,
+            &mut celebration,
+            &mut pending,
+            &history,
+        );
+        let festejo = celebration.expect("hay festejo");
+        // El festejo se arma con la jugada, no con la formación del reinicio.
+        assert_eq!(festejo.scorer_pos, play_pos);
+        assert_ne!(festejo.scorer_pos, engine.teams[0].players[index].pos);
+        let frame = history.back().expect("hay cuadro");
+        assert_eq!(festejo.frame.ball, frame.ball);
+        assert_eq!(festejo.frame.referee, frame.referee);
+        // Los compañeros salen de las posiciones del cuadro.
+        for run in &festejo.plan.companions {
+            assert!(frame
+                .players
+                .iter()
+                .any(|spot| spot.number == run.number && spot.pos == run.start));
+        }
     }
 
     #[test]
@@ -23289,7 +23558,9 @@ mod tests {
         let banner = Banner::moment(Some(rb_render::MomentKind::Save), "ATAJADA · R. Gómez", 2.0);
         let bar = moments_for_bar(&moments, Some(&banner));
         assert_eq!(bar.len(), 3);
-        assert!(bar.iter().all(|moment| moment.kind != rb_render::MomentKind::Save));
+        assert!(bar
+            .iter()
+            .all(|moment| moment.kind != rb_render::MomentKind::Save));
         assert_eq!(bar[0].text, "63' J. Pérez");
         // Un cartel que no es de un momento (cámara, perfil) no oculta nada.
         let notice = Banner::new("Cámara: Broadcast", 1.2);
@@ -23299,12 +23570,18 @@ mod tests {
     #[test]
     fn moment_chip_text_drops_a_repeated_label() {
         use rb_render::MomentKind;
-        assert_eq!(moment_chip_text(MomentKind::Goal, "GOL SUR GUTI"), "SUR GUTI");
+        assert_eq!(
+            moment_chip_text(MomentKind::Goal, "GOL SUR GUTI"),
+            "SUR GUTI"
+        );
         assert_eq!(
             moment_chip_text(MomentKind::Offside, "Offside: GUTIERREZ"),
             "GUTIERREZ"
         );
-        assert_eq!(moment_chip_text(MomentKind::Save, "Atajada: R. Gómez"), "R. Gómez");
+        assert_eq!(
+            moment_chip_text(MomentKind::Save, "Atajada: R. Gómez"),
+            "R. Gómez"
+        );
         // Etiquetas con acento también se reconocen.
         assert_eq!(
             moment_chip_text(MomentKind::Injury, "Lesión grave: Molina"),
@@ -23375,7 +23652,10 @@ mod tests {
         // La ventana de decisión la define el motor (configurable): el reloj
         // del penal corre dentro de ella.
         let window = engine.set_piece_decision_seconds();
-        assert!(timer > 0.0 && timer < window, "timer {timer} fuera de {window}");
+        assert!(
+            timer > 0.0 && timer < window,
+            "timer {timer} fuera de {window}"
+        );
         // Sin ejes el apuntado se conserva.
         let before = engine.set_piece_state().unwrap().1;
         run_set_piece_frame(
@@ -23414,12 +23694,8 @@ mod tests {
         // Pateador: click en la zona derecha del arco.
         let mut engine = penalty_engine(0);
         let mut controls = SetPieceControls::default();
-        let view = SetPieceView::from_engine(
-            &engine,
-            Some(0),
-            0.0,
-            SetPieceDevices::keyboard_and_mouse(),
-        )
+        let view =
+            SetPieceView::from_engine(&engine, Some(0), 0.0, SetPieceDevices::keyboard_and_mouse())
         .expect("penal");
         let actions: Vec<SetPieceAction> =
             view.options.iter().map(|option| option.action).collect();
@@ -23430,9 +23706,7 @@ mod tests {
             &actions,
             view.targets.len(),
             view.takers.len(),
-            view.devices
-                .lines(ControlProfile::Classic, view.role)
-                .len(),
+            view.devices.lines(ControlProfile::Classic, view.role).len(),
         );
         let right = layout.zone(2);
         run_set_piece_frame(
@@ -23524,12 +23798,8 @@ mod tests {
     fn set_piece_mouse_click_on_target_chip_aims_there() {
         let mut engine = penalty_engine(0);
         let mut controls = SetPieceControls::default();
-        let view = SetPieceView::from_engine(
-            &engine,
-            Some(0),
-            0.0,
-            SetPieceDevices::keyboard_and_mouse(),
-        )
+        let view =
+            SetPieceView::from_engine(&engine, Some(0), 0.0, SetPieceDevices::keyboard_and_mouse())
         .expect("penal");
         let actions: Vec<SetPieceAction> =
             view.options.iter().map(|option| option.action).collect();
@@ -23540,9 +23810,7 @@ mod tests {
             &actions,
             view.targets.len(),
             view.takers.len(),
-            view.devices
-                .lines(ControlProfile::Classic, view.role)
-                .len(),
+            view.devices.lines(ControlProfile::Classic, view.role).len(),
         );
         let chip = layout.targets[0].center();
         run_set_piece_frame(
@@ -23607,12 +23875,8 @@ mod tests {
     #[test]
     fn set_piece_mouse_click_on_taker_chip_selects_him() {
         let mut engine = penalty_engine(0);
-        let view = SetPieceView::from_engine(
-            &engine,
-            Some(0),
-            0.0,
-            SetPieceDevices::keyboard_and_mouse(),
-        )
+        let view =
+            SetPieceView::from_engine(&engine, Some(0), 0.0, SetPieceDevices::keyboard_and_mouse())
         .expect("penal");
         let actions: Vec<SetPieceAction> =
             view.options.iter().map(|option| option.action).collect();
@@ -23623,9 +23887,7 @@ mod tests {
             &actions,
             view.targets.len(),
             view.takers.len(),
-            view.devices
-                .lines(ControlProfile::Classic, view.role)
-                .len(),
+            view.devices.lines(ControlProfile::Classic, view.role).len(),
         );
         let index = view
             .takers
@@ -23718,10 +23980,9 @@ mod tests {
         menu.playbook_input(&mut engine, PlaybookInput::Confirm);
         assert_eq!(engine.play_assignments(0).len(), 1);
         assert_eq!(
-            engine.play_assignments(0).get(PlayKey::corner(
-                rb_sim::PlaySide::Left,
-                1
-            )),
+            engine
+                .play_assignments(0)
+                .get(PlayKey::corner(rb_sim::PlaySide::Left, 1)),
             Some(id)
         );
         // Guardar y cargar desde un directorio temporal.
@@ -24004,8 +24265,14 @@ mod tests {
         assert_eq!(menu.lineup_pick, Some(1));
         menu.cursor = 2;
         menu.activate(&mut engine);
-        assert_eq!(engine.teams[0].players[ordered[1]].formation_slot, slot_second);
-        assert_eq!(engine.teams[0].players[ordered[2]].formation_slot, slot_first);
+        assert_eq!(
+            engine.teams[0].players[ordered[1]].formation_slot,
+            slot_second
+        );
+        assert_eq!(
+            engine.teams[0].players[ordered[2]].formation_slot,
+            slot_first
+        );
     }
 
     #[test]
@@ -24017,7 +24284,10 @@ mod tests {
             .position(|row| matches!(row, LineupRow::Bench(_)))
             .expect("hay banco");
         assert_eq!(rows.last(), Some(&LineupRow::Auto));
-        assert_eq!(rows.len(), on_pitch_ordered(&engine, 0).len() + engine.teams[0].bench_indices().len() + 1);
+        assert_eq!(
+            rows.len(),
+            on_pitch_ordered(&engine, 0).len() + engine.teams[0].bench_indices().len() + 1
+        );
 
         let mut menu = PauseMenu::new();
         menu.view = PauseView::Lineup;
@@ -24094,7 +24364,10 @@ mod tests {
             &rb_ui::MultiplayerSetup::default(),
         );
         let first = fb.pixels()[0];
-        assert!(fb.pixels().iter().any(|pixel| *pixel != first), "dibuja algo");
+        assert!(
+            fb.pixels().iter().any(|pixel| *pixel != first),
+            "dibuja algo"
+        );
         // Layout: las doce filas visibles entran en el panel de pausa.
         let (_, panel_y, _, panel_h) = pause_panel_rect(&fb);
         let line_height = text::text_height(2) + 12;
@@ -24126,7 +24399,11 @@ mod tests {
         let mut unique = slots.clone();
         unique.sort_unstable();
         unique.dedup();
-        assert_eq!(unique.len(), slots.len(), "dos jugadores en el mismo puesto");
+        assert_eq!(
+            unique.len(),
+            slots.len(),
+            "dos jugadores en el mismo puesto"
+        );
         assert!(unique.iter().all(|slot| *slot < 11));
         // El arquero sigue siendo arquero.
         assert_eq!(engine.teams[0].goalkeepers_on_pitch(), 1);
@@ -24256,8 +24533,15 @@ mod tests {
         // Los carteles transitorios (reinicio, penal, subtítulos, feed) suman
         // sus propias zonas de recorte.
         let extra = [(10, 20, 30, 40), (100, 200, 300, 40)];
-        let with_extra =
-            match_overlay_rects(&fb, &engine, None, HudNotices::default(), &extra, profile, &controls);
+        let with_extra = match_overlay_rects(
+            &fb,
+            &engine,
+            None,
+            HudNotices::default(),
+            &extra,
+            profile,
+            &controls,
+        );
         assert_eq!(with_extra, extra.to_vec());
 
         // Resumen final: también ocupa toda la pantalla.
@@ -24341,8 +24625,8 @@ mod tests {
 
     #[test]
     fn summary_ratings_hide_short_cameos_unless_decisive() {
-        let rating = |minutes: f32, goals: u8, assists: u8, saves: u16, rating: f32| {
-            rb_sim::PlayerRating {
+        let rating =
+            |minutes: f32, goals: u8, assists: u8, saves: u16, rating: f32| rb_sim::PlayerRating {
                 team: TeamId(0),
                 player: PlayerId(0),
                 name: "X".into(),
@@ -24355,7 +24639,6 @@ mod tests {
                 passes: 0,
                 minutes,
                 rating,
-            }
         };
         // Titular o cambio con minutos: entra.
         assert!(summary_rating_relevant(&rating(90.0, 0, 0, 0, 6.0)));
