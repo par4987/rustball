@@ -1671,7 +1671,7 @@ const GOAL_WIDTH: f32 = 7.32;
 /// Altura de los postes (metros).
 const GOAL_POST_HEIGHT: f32 = 2.44;
 /// Profundidad de la red detrás de la línea de gol (metros).
-const GOAL_NET_DEPTH: f32 = 2.0;
+pub const GOAL_NET_DEPTH: f32 = 2.0;
 /// Altura del fondo de la red (metros): algo menos que el travesaño para que
 /// el techo de la malla quede en pendiente.
 const GOAL_NET_BACK_HEIGHT: f32 = 2.0;
@@ -1820,6 +1820,28 @@ impl NetReaction {
     pub fn is_resting(self) -> bool {
         self.displacement().abs() < 1e-5
     }
+
+    /// Deformación de un punto de la red a fracción de profundidad `t`
+    /// (0 en la línea de gol, 1 en el fondo): empuje hacia atrás, levantamiento
+    /// y apertura lateral, en metros.
+    ///
+    /// Es la única fórmula de la reacción: el dibujo 2D de la red y la malla
+    /// 3D del arco la comparten, así el golpe se ve igual en los dos caminos.
+    /// El desplazamiento crece desde el frente (donde la red está fija a los
+    /// postes) hacia el fondo, con un ripple vertical que viaja y se apaga.
+    pub fn deform(self, t: f32) -> (f32, f32, f32) {
+        let displacement = self.displacement();
+        let t = if t.is_finite() { t.clamp(0.0, 1.0) } else { 0.0 };
+        if displacement.abs() < 1e-5 {
+            return (0.0, 0.0, 0.0);
+        }
+        let bulge = t * t;
+        let ripple = (t * 3.0 - self.age * 7.0).sin() * 0.22;
+        let push = displacement * bulge * (1.0 + ripple);
+        let lift = displacement.abs() * 0.18 * bulge * (t * PI).sin();
+        let lateral = displacement.abs() * 0.10 * bulge * (t * PI).sin();
+        (push, lift, lateral)
+    }
 }
 
 /// Segmentos de la malla con la deformación de un gol.
@@ -1843,16 +1865,10 @@ pub fn goal_net_segments_reacting(
         for point in [a, b] {
             // 0 en la línea de gol, 1 en el fondo de la red.
             let t = ((line_x - point.x) / (inward * depth)).clamp(0.0, 1.0);
-            let bulge = t * t;
-            // Ondulación que viaja por la malla: el golpe no empuja la red
-            // entera a la vez, la membrana ondula y se apaga.
-            let ripple = (t * 3.0 - reaction.age * 7.0).sin() * 0.22;
-            point.x -= inward * displacement * bulge * (1.0 + ripple);
-            point.z += displacement.abs() * 0.18 * bulge * (t * PI).sin();
-            // Apertura lateral: las cuerdas laterales se separan del centro,
-            // como cuando el balón entra y la red se abre en abanico.
-            let lateral = displacement.abs() * 0.10 * bulge * (t * PI).sin();
             let side = if point.y >= center_y { 1.0 } else { -1.0 };
+            let (push, lift, lateral) = reaction.deform(t);
+            point.x -= inward * push;
+            point.z += lift;
             point.y += side * lateral;
         }
     }

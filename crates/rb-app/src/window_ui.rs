@@ -1515,10 +1515,7 @@ pub fn snapshot(world: World, dir: &str) -> io::Result<()> {
                 &engine,
                 &engine.teams[0].name,
                 &engine.teams[1].name,
-                home_color,
-                away_color,
-                home_gk,
-                away_gk,
+                kit_colors,
                 CameraMode::Broadcast,
                 world.settings.camera_height,
                 engine.ball.pos,
@@ -1562,10 +1559,7 @@ pub fn snapshot(world: World, dir: &str) -> io::Result<()> {
                 &engine,
                 &engine.teams[0].name,
                 &engine.teams[1].name,
-                home_color,
-                away_color,
-                home_gk,
-                away_gk,
+                kit_colors,
                 shot,
                 world.settings.camera_height,
                 engine.ball.pos,
@@ -1594,10 +1588,7 @@ pub fn snapshot(world: World, dir: &str) -> io::Result<()> {
                 &engine,
                 &engine.teams[0].name,
                 &engine.teams[1].name,
-                home_color,
-                away_color,
-                home_gk,
-                away_gk,
+                kit_colors,
                 mode,
                 6.0,
                 Vec2::new(39.5, PITCH_WIDTH * 0.5),
@@ -1623,10 +1614,7 @@ pub fn snapshot(world: World, dir: &str) -> io::Result<()> {
             &engine,
             &engine.teams[0].name,
             &engine.teams[1].name,
-            home_color,
-            away_color,
-            home_gk,
-            away_gk,
+            kit_colors,
             CameraMode::Close,
             world.settings.camera_height,
             engine.referee_position().0,
@@ -1723,10 +1711,7 @@ pub fn snapshot(world: World, dir: &str) -> io::Result<()> {
                 &engine,
                 &engine.teams[0].name,
                 &engine.teams[1].name,
-                home_color,
-                away_color,
-                home_gk,
-                away_gk,
+                kit_colors,
                 CameraMode::Broadcast,
                 world.settings.camera_height,
                 engine.ball.pos,
@@ -1894,10 +1879,7 @@ pub fn snapshot(world: World, dir: &str) -> io::Result<()> {
                 &preview_engine,
                 &preview_engine.teams[0].name,
                 &preview_engine.teams[1].name,
-                home_color,
-                away_color,
-                home_gk,
-                away_gk,
+                kit_colors,
                 CameraMode::Broadcast,
                 world.settings.camera_height,
                 preview_engine.ball.pos,
@@ -1948,10 +1930,7 @@ pub fn snapshot(world: World, dir: &str) -> io::Result<()> {
             &multi_engine,
             &multi_engine.teams[0].name,
             &multi_engine.teams[1].name,
-            home_color,
-            away_color,
-            home_gk,
-            away_gk,
+            kit_colors,
             CameraMode::Broadcast,
             world.settings.camera_height,
             multi_engine.ball.pos,
@@ -1983,10 +1962,7 @@ pub fn snapshot(world: World, dir: &str) -> io::Result<()> {
                 &engine,
                 &engine.teams[0].name,
                 &engine.teams[1].name,
-                home_color,
-                away_color,
-                home_gk,
-                away_gk,
+                kit_colors,
                 CameraMode::Broadcast,
                 world.settings.camera_height,
                 engine.ball.pos,
@@ -2019,10 +1995,7 @@ pub fn snapshot(world: World, dir: &str) -> io::Result<()> {
             &engine,
             &engine.teams[0].name,
             &engine.teams[1].name,
-            home_color,
-            away_color,
-            home_gk,
-            away_gk,
+            kit_colors,
             CameraMode::Broadcast,
             world.settings.camera_height,
             engine.ball.pos,
@@ -2124,10 +2097,7 @@ pub fn snapshot(world: World, dir: &str) -> io::Result<()> {
                 &phase_engine,
                 &phase_engine.teams[0].name,
                 &phase_engine.teams[1].name,
-                home_color,
-                away_color,
-                home_gk,
-                away_gk,
+                kit_colors,
                 CameraMode::Broadcast,
                 world.settings.camera_height,
                 phase_engine.ball.pos,
@@ -2225,10 +2195,7 @@ pub fn snapshot(world: World, dir: &str) -> io::Result<()> {
             &mut match_fb,
             &engine,
             &celebration,
-            home_color,
-            away_color,
-            home_gk,
-            away_gk,
+            kit_colors,
             world.settings.camera_height,
             6.0,
             None,
@@ -2242,10 +2209,7 @@ pub fn snapshot(world: World, dir: &str) -> io::Result<()> {
             &mut match_fb,
             &engine,
             &late_celebration,
-            home_color,
-            away_color,
-            home_gk,
-            away_gk,
+            kit_colors,
             world.settings.camera_height,
             9.0,
             None,
@@ -2489,10 +2453,7 @@ pub fn snapshot(world: World, dir: &str) -> io::Result<()> {
                 &set_piece_engine,
                 &engine.teams[0].name,
                 &engine.teams[1].name,
-                home_color,
-                away_color,
-                home_gk,
-                away_gk,
+                kit_colors,
                 CameraMode::Broadcast,
                 world.settings.camera_height,
                 set_piece_engine.ball.pos,
@@ -3037,10 +2998,7 @@ pub fn snapshot(world: World, dir: &str) -> io::Result<()> {
                 engine,
                 &engine.teams[0].name,
                 &engine.teams[1].name,
-                home_color,
-                away_color,
-                home_gk,
-                away_gk,
+                kit_colors,
                 CameraMode::Broadcast,
                 world.settings.camera_height,
                 engine.ball.pos,
@@ -3968,10 +3926,7 @@ fn snapshot_hud_modern(
             engine,
             &engine.teams[0].name,
             &engine.teams[1].name,
-            kits.home,
-            kits.away,
-            kits.home_goalkeeper,
-            kits.away_goalkeeper,
+            kits,
             CameraMode::Broadcast,
             camera_height,
             focus,
@@ -4150,10 +4105,7 @@ fn snapshot_commentary(
         engine,
         &engine.teams[0].name,
         &engine.teams[1].name,
-        kit_colors.home,
-        kit_colors.away,
-        kit_colors.home_goalkeeper,
-        kit_colors.away_goalkeeper,
+        kit_colors,
         CameraMode::Broadcast,
         world.settings.camera_height,
         engine.ball.pos,
@@ -4312,10 +4264,7 @@ fn snapshot_set_piece_ui(dir: &str, world: &World, ids: &[TeamId]) -> io::Result
             engine,
             &engine.teams[0].name,
             &engine.teams[1].name,
-            kit.home,
-            kit.away,
-            kit.home_goalkeeper,
-            kit.away_goalkeeper,
+            kit,
             CameraMode::Broadcast,
             world.settings.camera_height,
             engine.ball.pos,
@@ -12749,10 +12698,7 @@ fn play_match(
                 fb,
                 &engine,
                 current,
-                home_color,
-                away_color,
-                home_gk,
-                away_gk,
+                kit_colors,
                 world.settings.camera_height,
                 visual_time,
                 if collect_gpu {
@@ -12799,10 +12745,7 @@ fn play_match(
                 &engine,
                 &home_name,
                 &away_name,
-                home_color,
-                away_color,
-                home_gk,
-                away_gk,
+                kit_colors,
                 camera_shot,
                 world.settings.camera_height,
                 view_focus,
@@ -13910,14 +13853,15 @@ fn render_celebration(
     fb: &mut Framebuffer,
     engine: &MatchEngine,
     celebration: &Celebration,
-    home_color: Color,
-    away_color: Color,
-    home_gk: Color,
-    away_gk: Color,
+    kits: MatchKitColors,
     camera_height: f32,
     time: f32,
     mut gpu_meshes: Option<&mut Vec<rb_render::gpu::GpuVertex>>,
 ) {
+    let home_color = kits.home;
+    let away_color = kits.away;
+    let home_gk = kits.home_goalkeeper;
+    let away_gk = kits.away_goalkeeper;
     // Con GPU activa el post y el AA van por shader y pipeline de mallas.
     let gpu_active = gpu_meshes.is_some();
     fb.clear(Color::rgb(18, 70, 34));
@@ -13950,6 +13894,7 @@ fn render_celebration(
                 (_, true) => away_gk,
                 (_, false) => away_color,
             };
+            let wear = kits.wear(team_index, player.is_goalkeeper());
             let context = PoseContext::from_player(player, engine.ball.pos);
             let mut build = crate::player_model::PlayerBuild::for_player(
                 player.number,
@@ -13957,11 +13902,18 @@ fn render_celebration(
                 player.attributes.pace,
                 player.is_goalkeeper(),
             );
-            // El equipo que festeja sonríe; el rival queda con la cara del
-            // estado del partido.
-            build.expression = crate::player_model::Expression::for_player(
-                player.stamina,
-                team_index == celebration.team_index,
+            // El equipo que festeja sonríe; el rival que acaba de recibir el gol
+            // muestra el gesto de la derrota (ceño fruncido, boca apretada) en
+            // vez de la cara de cansancio.
+            build.expression = if team_index == celebration.team_index {
+                crate::player_model::Expression::Goal
+            } else {
+                crate::player_model::Expression::Error
+            };
+            // Parpadeo determinista: mismo reloj y dorsal dan el mismo cuadro.
+            build.blink = crate::player_model::blink_at(
+                elapsed + player.number as f32 * 0.11,
+                player.number as u32 + team_index as u32 * 101,
             );
             let (position, facing, rig) = if team_index == celebration.team_index {
                 let pose = rb_render::celebration_pose(
@@ -14016,14 +13968,17 @@ fn render_celebration(
                 let rig = rig_from_context(player.pose(), &context, phase, action_weight);
                 (player.pos, player.facing, rig)
             };
-            figures.push(Figure3D::new(
-                position,
-                facing,
-                kit,
-                crate::player_model::skin_tone(player.number, index as u32),
-                build,
-                rig,
-            ));
+            figures.push(
+                Figure3D::new(
+                    position,
+                    facing,
+                    kit,
+                    crate::player_model::skin_tone(player.number, index as u32),
+                    build,
+                    rig,
+                )
+                .with_wear(wear),
+            );
             index += 1;
         }
     }
@@ -14041,8 +13996,18 @@ fn render_celebration(
             .with_lighting(rb_render::Lighting::for_weather(engine.weather()))
             .with_surface_wetness(rb_render::surface_for_weather(engine.weather()).wetness());
         scene.figures(&figures);
-        // Arcos y banderines con el mismo modelo y escala que el partido.
-        add_static_pitch_meshes(&mut scene);
+        // Arcos y banderines con el mismo modelo y escala que el partido, y la
+        // red del arco donde entró el gol oscilando con el festejo: la misma
+        // reacción elástica del dibujo 2D aplicada a los vértices de la malla 3D.
+        let net_side = if engine.ball.pos.x < PITCH_LENGTH * 0.5 {
+            0
+        } else {
+            1
+        };
+        add_static_pitch_meshes_with_net(
+            &mut scene,
+            Some((net_side, rb_render::pitch::NetReaction::new(1.0, elapsed))),
+        );
         scene.ball(engine.ball.pos, engine.ball.height);
         scene.screen_bounds()
     };
@@ -15108,15 +15073,41 @@ fn draw_referee_card(
 /// Es el mismo modelo y la misma escala en el partido, el festejo y la
 /// repetición: así los elementos no humanos de la escena coinciden entre sí.
 fn add_static_pitch_meshes(scene: &mut Scene3D<'_>) {
+    add_static_pitch_meshes_with_net(scene, None);
+}
+
+/// Igual que [`add_static_pitch_meshes`] pero con la red de un arco reaccionando
+/// al gol: `(lado, reacción)`, con `0` el arco de la izquierda del marcador.
+///
+/// La deformación es la misma [`rb_render::pitch::NetReaction`] del dibujo 2D:
+/// la malla 3D hunde sus vértices con la fórmula compartida en vez de tener su
+/// propia animación.
+fn add_static_pitch_meshes_with_net(
+    scene: &mut Scene3D<'_>,
+    net: Option<(usize, rb_render::pitch::NetReaction)>,
+) {
     let goal_frame = goal_frame_mesh();
-    let goal_net = goal_net_mesh();
+    let rest_net = goal_net_mesh();
     let goal_y = PITCH_WIDTH / 2.0;
-    let yaw = std::f32::consts::FRAC_PI_2;
-    for gx in [0.0, PITCH_LENGTH] {
+    for (index, gx) in [0.0, PITCH_LENGTH].into_iter().enumerate() {
+        // La red cuelga detrás de la línea: el arco izquierdo la extiende hacia
+        // -x y el derecho hacia +x (el marco es simétrico, así que el giro no
+        // lo cambia).
+        let yaw = if index == 0 {
+            std::f32::consts::FRAC_PI_2
+        } else {
+            -std::f32::consts::FRAC_PI_2
+        };
         let transform =
             rb_render::Transform3::new(rb_render::Vec3::new(gx, goal_y, 0.0), yaw, 1.0);
         scene.mesh_untracked(&goal_frame, &transform);
-        scene.mesh_untracked(&goal_net, &transform);
+        let net_mesh = match net {
+            Some((side, reaction)) if side == index => {
+                rb_render::model3d::goal_net_mesh_reacting(reaction)
+            }
+            _ => rest_net.clone(),
+        };
+        scene.mesh_untracked(&net_mesh, &transform);
     }
     let corner_flag = corner_flag_mesh();
     for (cx, cy) in [
@@ -15137,7 +15128,11 @@ fn add_static_pitch_meshes(scene: &mut Scene3D<'_>) {
 /// grade y viñeta por defecto, y el tinte del clima como color de atmósfera.
 fn gpu_post_for_match(engine: &MatchEngine) -> rb_render::gpu::GpuPostParams {
     let mood = rb_render::WeatherMood::for_weather(engine.weather());
+    // Bloom suave: los brillos de torres, charcos y reflejos sangran un poco
+    // en vez de quedar recortados a un píxel. Es una pasada de 8 muestras
+    // sobre la textura ya presentada, sin textura intermedia.
     rb_render::gpu::GpuPostParams::for_scene(PostStyle::default(), mood.tint(), 0.0, 0.0)
+        .with_bloom(0.35)
 }
 
 fn render_match(
@@ -15145,10 +15140,7 @@ fn render_match(
     engine: &MatchEngine,
     home_name: &str,
     away_name: &str,
-    home_color: Color,
-    away_color: Color,
-    home_gk: Color,
-    away_gk: Color,
+    kits: MatchKitColors,
     // Un modo suelto o un plano con transición en curso (`CameraShot`).
     camera_mode: impl Into<CameraShot>,
     camera_height: f32,
@@ -15165,6 +15157,13 @@ fn render_match(
     hud_power: f32,
     mut gpu_meshes: Option<&mut Vec<rb_render::gpu::GpuVertex>>,
 ) {
+    // Los cuatro colores de camiseta y la indumentaria completa de cada uno
+    // salen del mismo conjunto resuelto: el cuerpo usa kit, short, medias y
+    // patrón reales; el HUD y los carteles siguen usando los colores.
+    let home_color = kits.home;
+    let away_color = kits.away;
+    let home_gk = kits.home_goalkeeper;
+    let away_gk = kits.away_goalkeeper;
     // Con GPU activa el post, el tinte del clima y el AA se hacen en el shader
     // o en el pipeline de mallas: aplicarlos también en CPU los duplicaría.
     let gpu_active = gpu_meshes.is_some();
@@ -15232,6 +15231,7 @@ fn render_match(
     let mut poses = Vec::with_capacity(22);
     let mut rigs = Vec::with_capacity(22);
     let mut builds = Vec::with_capacity(22);
+    let mut wears = Vec::with_capacity(22);
     for t in 0..2 {
         let kit = if t == 0 { home_color } else { away_color };
         let gk_kit = if t == 0 { home_gk } else { away_gk };
@@ -15256,10 +15256,28 @@ fn render_match(
                     player.attributes.pace,
                     player.is_goalkeeper(),
                 );
-                // La cara sigue el estado: se le cae con el cansancio.
-                build.expression =
-                    crate::player_model::Expression::for_player(player.stamina, false);
+                // La cara sigue el estado: reacción a lo último que pasó
+                // (remate desviado, gol en contra, falta...) y, si no hay
+                // nada reciente, se le cae con el cansancio.
+                let reaction = crate::match_wire::reaction_expression(
+                    engine.events(),
+                    engine.clock.elapsed,
+                    engine.teams[t].team_id,
+                    player.player_id,
+                    6.0,
+                );
+                build.expression = reaction.unwrap_or_else(|| {
+                    crate::player_model::Expression::for_player(player.stamina, false)
+                });
+                // Parpadeo determinista por jugador y reloj.
+                build.blink = crate::player_model::blink_at(
+                    time + player.number as f32 * 0.13,
+                    player.number as u32 + t as u32 * 101,
+                );
                 builds.push(build);
+                // Indumentaria real del club (secundario, short, medias y
+                // patrón) según sea jugador de campo o arquero.
+                wears.push(kits.wear(t, player.is_goalkeeper()));
             }
         }
         if t == 0 {
@@ -15286,7 +15304,7 @@ fn render_match(
         );
         // La sombra acompaña el salto/estirada de la pose suavizada.
         figure.lift = pose.lift;
-        figures.push(figure);
+        figures.push(figure.with_wear(wears[index]));
     }
     // Árbitro: la misma malla y el mismo rig que un jugador, con camiseta
     // contrastante, short y medias negros. Su posición y orientación son las de
@@ -20564,6 +20582,25 @@ mod tests {
         add_static_pitch_meshes(&mut scene);
         drop(scene);
         assert!(fb.pixels().iter().any(|pixel| *pixel != 0));
+        // La red reacciona al gol también en la escena 3D.
+        let net_frame = |net: Option<(usize, rb_render::pitch::NetReaction)>| {
+            let mut fb = Framebuffer::new(320, 180);
+            fb.clear(Color::BLACK);
+            // Cámara cerca del arco izquierdo: la malla ocupa píxeles suficientes.
+            let camera = Camera::broadcast(Vec2::new(10.0, PITCH_WIDTH * 0.5));
+            let mut scene = Scene3D::new(&mut fb, camera, None);
+            add_static_pitch_meshes_with_net(&mut scene, net);
+            drop(scene);
+            fb.pixels().to_vec()
+        };
+        let rest = net_frame(None);
+        let hit = net_frame(Some((0, rb_render::pitch::NetReaction::new(1.0, 0.10))));
+        assert_ne!(rest, hit, "la red no reacciona en la escena 3D");
+        // Determinista: misma reacción, mismo cuadro.
+        assert_eq!(
+            hit,
+            net_frame(Some((0, rb_render::pitch::NetReaction::new(1.0, 0.10))))
+        );
     }
 
     #[test]
@@ -21407,10 +21444,7 @@ mod tests {
             &engine,
             &engine.teams[0].name,
             &engine.teams[1].name,
-            Color::rgb(200, 48, 48),
-            Color::rgb(48, 96, 200),
-            Color::rgb(0, 170, 0),
-            Color::rgb(255, 136, 0),
+            MatchKitColors::from_colors(Color::rgb(200, 48, 48), Color::rgb(48, 96, 200), Color::rgb(0, 170, 0), Color::rgb(255, 136, 0)),
             CameraMode::Broadcast,
             world.settings.camera_height,
             engine.ball.pos,
@@ -21485,18 +21519,18 @@ mod tests {
     /// para aislar la figura del árbitro por diferencia de cuadros.
     fn contrasting_kit_sets() -> [MatchKitColors; 2] {
         [
-            MatchKitColors {
-                home: Color::rgb(200, 48, 48),
-                away: Color::rgb(48, 96, 200),
-                home_goalkeeper: Color::rgb(0, 170, 0),
-                away_goalkeeper: Color::rgb(255, 136, 0),
-            },
-            MatchKitColors {
-                home: Color::rgb(242, 210, 52),
-                away: Color::rgb(40, 208, 220),
-                home_goalkeeper: Color::rgb(232, 64, 160),
-                away_goalkeeper: Color::rgb(18, 18, 22),
-            },
+            MatchKitColors::from_colors(
+                Color::rgb(200, 48, 48),
+                Color::rgb(48, 96, 200),
+                Color::rgb(0, 170, 0),
+                Color::rgb(255, 136, 0),
+            ),
+            MatchKitColors::from_colors(
+                Color::rgb(242, 210, 52),
+                Color::rgb(40, 208, 220),
+                Color::rgb(232, 64, 160),
+                Color::rgb(18, 18, 22),
+            ),
         ]
     }
 
@@ -21596,10 +21630,7 @@ mod tests {
                 engine,
                 &engine.teams[0].name,
                 &engine.teams[1].name,
-                drawn[0],
-                drawn[1],
-                drawn[2],
-                drawn[3],
+                MatchKitColors::from_colors(drawn[0], drawn[1], drawn[2], drawn[3]),
                 CameraMode::Close,
                 world.settings.camera_height,
                 position,

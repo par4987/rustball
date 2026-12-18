@@ -860,6 +860,29 @@ fn draw_crowd_face(
                         }
                     }
                 }
+                // Primeras filas (las más cercanas a cámara): la persona se
+                // dibuja como silueta entera -cabeza, hombros y brazos- en vez
+                // de un puñado de píxeles sueltos. El color se oscurece hacia
+                // la tribuna para que se lea como público a contraluz.
+                // El recorte es el mismo de la franja de presentación: la
+                // silueta no puede pisar la cancha ni salirse del cuadro.
+                if p.scale > 7.0 && row < 3 && py + 1 < cutoff && px > 0 && px + 2 < vp.0 as i32 {
+                    let silhouette = color.shade(0.50).lerp(style.stand_front, 0.30);
+                    let bob = i32::from(wave > 0.7);
+                    for shoulder in -1..=2 {
+                        fb.put_pixel(px + shoulder, py + 1, silhouette);
+                    }
+                    // Brazos levantados: suben con la ola de la tribuna.
+                    let arm = 2 + (wave * 3.0) as i32;
+                    for step in 1..=arm {
+                        let shade = 0.82 + 0.05 * step as f32;
+                        fb.put_pixel(px - 1, py - step - bob, silhouette.shade(shade));
+                        fb.put_pixel(px + 2, py - step - bob, silhouette.shade(shade));
+                    }
+                    // Cabeza un píxel más arriba que los hombros.
+                    fb.put_pixel(px, py - 1 - bob, head.shade(0.95));
+                    fb.put_pixel(px + 1, py - 1 - bob, head.shade(0.85));
+                }
             }
         }
     }

@@ -3,7 +3,7 @@
 //! Z hacia arriba, origen entre los pies, medidas en metros.
 
 use crate::color::Color;
-use crate::pitch::Vec3;
+use crate::pitch::{NetReaction, Vec3, GOAL_NET_DEPTH};
 use crate::raster3d::Mesh3;
 use std::sync::OnceLock;
 
@@ -360,32 +360,116 @@ pub fn corner_flag_mesh() -> Mesh3 {
         .clone()
 }
 
-/// Red del arco: planos simples entre postes y travesaño.
+/// Grosor de cada hilo de la red (metros): fino para que de cerca se lea como
+/// malla y no como barrotes.
+pub const NET_THREAD: f32 = 0.018;
+
+/// Agrega un tramo de red como un cuboide fino alineado a los ejes.
+fn net_thread(mesh: &mut Mesh3, a: Vec3, b: Vec3, color: Color) {
+    let center = (a + b) * 0.5;
+    let delta = b - a;
+    let size = Vec3::new(
+        delta.x.abs() + NET_THREAD,
+        delta.y.abs() + NET_THREAD,
+        delta.z.abs() + NET_THREAD,
+    );
+    mesh.extend_translated(&Mesh3::cuboid(size, color), center);
+}
+
+/// Malla base de la red: fondo, techo y laterales entre los postes, el
+/// travesaño y el fondo a [`GOAL_NET_DEPTH`] metros de la línea.
+fn build_goal_net() -> Mesh3 {
+    let mut mesh = Mesh3::default();
+    let color = Color::WHITE.shade(0.95);
+    let half = 3.66;
+    let front_top = 2.44;
+    let back_top = 2.0;
+    let depth = GOAL_NET_DEPTH;
+
+    // Fondo: parrilla vertical y horizontal, más densa que antes para que un
+    // primer plano no muestre cuatro hilos flotando.
+    const BACK_COLS: usize = 12;
+    const BACK_ROWS: usize = 5;
+    for i in 0..=BACK_COLS {
+        let x = -half + 2.0 * half * i as f32 / BACK_COLS as f32;
+        net_thread(
+            &mut mesh,
+            Vec3::new(x, depth, 0.0),
+            Vec3::new(x, depth, back_top),
+            color,
+        );
+    }
+    for j in 0..=BACK_ROWS {
+        let z = back_top * j as f32 / BACK_ROWS as f32;
+        net_thread(
+            &mut mesh,
+            Vec3::new(-half, depth, z),
+            Vec3::new(half, depth, z),
+            color,
+        );
+    }
+
+    // Techo en pendiente: cruces horizontales desde el travesaño hasta el fondo.
+    const TOP_ROWS: usize = 5;
+    for j in 0..=TOP_ROWS {
+        let t = j as f32 / TOP_ROWS as f32;
+        let y = depth * t;
+        let z = front_top + (back_top - front_top) * t;
+        net_thread(
+            &mut mesh,
+            Vec3::new(-half, y, z),
+            Vec3::new(half, y, z),
+            color,
+        );
+    }
+
+    // Laterales: verticales a distintas profundidades (siguiendo el techo) y
+    // horizontales a distintas alturas.
+    const SIDE_ROWS: usize = 5;
+    const SIDE_COLS: usize = 4;
+    for side in [-1.0f32, 1.0] {
+        let x = side * half;
+        for j in 0..=SIDE_ROWS {
+            let t = j as f32 / SIDE_ROWS as f32;
+            let y = depth * t;
+            let z_top = front_top + (back_top - front_top) * t;
+            net_thread(&mut mesh, Vec3::new(x, y, 0.0), Vec3::new(x, y, z_top), color);
+        }
+        for j in 0..=SIDE_COLS {
+            let z = back_top * j as f32 / SIDE_COLS as f32;
+            net_thread(&mut mesh, Vec3::new(x, 0.0, z), Vec3::new(x, depth, z), color);
+        }
+    }
+
+    mesh
+}
+
+/// Red del arco: malla 3D entre postes, travesaño y fondo.
 pub fn goal_net_mesh() -> Mesh3 {
     static CACHE: OnceLock<Mesh3> = OnceLock::new();
-    CACHE
-        .get_or_init(|| {
-            let mut mesh = Mesh3::default();
-            let color = Color::WHITE.shade(0.95);
+    CACHE.get_or_init(build_goal_net).clone()
+}
 
-            // Planos verticales cada metro y medio entre postes.
-            for x in [-3.66f32, -1.83, 0.0, 1.83, 3.66] {
-                mesh.extend_translated(
-                    &Mesh3::cuboid(Vec3::new(0.03, 0.05, 2.44), color),
-                    Vec3::new(x, 0.03, 1.22),
-                );
-            }
-            // Planos horizontales cada metro entre travesaño y suelo.
-            for z in [0.4f32, 0.8, 1.2, 1.6, 2.0] {
-                mesh.extend_translated(
-                    &Mesh3::cuboid(Vec3::new(7.32, 0.05, 0.03), color),
-                    Vec3::new(-3.63, 0.03, z),
-                );
-            }
-
-            mesh
-        })
-        .clone()
+/// Red del arco deformada por la reacción de un gol.
+///
+/// Los vértices se hunden hacia el fondo con la misma fórmula que el dibujo 2D
+/// ([`NetReaction::deform`]): el empuje crece con la profundidad y la malla
+/// ondula y se abre en abanico mientras la reacción se apaga. Con la red en
+/// reposo devuelve exactamente [`goal_net_mesh`].
+pub fn goal_net_mesh_reacting(reaction: NetReaction) -> Mesh3 {
+    let mut mesh = goal_net_mesh();
+    if reaction.is_resting() {
+        return mesh;
+    }
+    for vertex in &mut mesh.vertices {
+        let t = (vertex.y / GOAL_NET_DEPTH).clamp(0.0, 1.0);
+        let side = if vertex.x >= 0.0 { 1.0 } else { -1.0 };
+        let (push, lift, lateral) = reaction.deform(t);
+        vertex.y += push;
+        vertex.z += lift;
+        vertex.x += side * lateral;
+    }
+    mesh
 }
 
 /// Direcciones de los 12 vértices de un icosaedro: base del patrón de paneles
@@ -490,10 +574,53 @@ mod tests {
         assert!(!mesh.is_empty());
         assert!(mesh.is_valid());
         let (min, max) = bounds(&mesh);
-        // Debe cubrir el ancho y alto del arco con algo de profundidad.
+        // Debe cubrir el ancho y alto del arco con profundidad real detrás.
         assert!((max.x - min.x) > 6.0, "ancho {:?}", max.x - min.x);
         assert!((max.z - min.z) > 2.0, "alto {:?}", max.z - min.z);
-        assert!(min.y >= -0.1 && max.y <= 0.2, "profundidad {:?} {:?}", min.y, max.y);
+        assert!(
+            (max.y - min.y) > GOAL_NET_DEPTH * 0.9,
+            "profundidad {:?} {:?}",
+            min.y,
+            max.y
+        );
+        // La malla fina no puede comerse el presupuesto de triángulos.
+        assert!(
+            mesh.triangle_count() <= 700,
+            "red demasiado pesada: {}",
+            mesh.triangle_count()
+        );
+    }
+
+    /// La red reacciona al gol: quieta es idéntica a la base; con el golpe el
+    /// fondo se hunde y después vuelve.
+    #[test]
+    fn goal_net_mesh_reacts_to_the_goal_and_returns() {
+        let base = goal_net_mesh();
+        assert_eq!(goal_net_mesh_reacting(NetReaction::REST), base);
+        let hit = goal_net_mesh_reacting(NetReaction::new(1.0, 0.10));
+        let back_of = |mesh: &Mesh3| {
+            mesh.vertices
+                .iter()
+                .map(|v| v.y)
+                .fold(f32::NEG_INFINITY, f32::max)
+        };
+        assert!(
+            back_of(&hit) > back_of(&base) + 0.05,
+            "el fondo de la red no se hundió: {} vs {}",
+            back_of(&hit),
+            back_of(&base)
+        );
+        let later = goal_net_mesh_reacting(NetReaction::new(1.0, 2.5));
+        assert!(
+            (back_of(&later) - back_of(&base)).abs() < 0.02,
+            "la red no volvió: {} vs {}",
+            back_of(&later),
+            back_of(&base)
+        );
+        // Determinista y sin valores no finitos con entradas rotas.
+        assert_eq!(hit, goal_net_mesh_reacting(NetReaction::new(1.0, 0.10)));
+        let odd = goal_net_mesh_reacting(NetReaction::new(f32::NAN, f32::INFINITY));
+        assert!(odd.vertices.iter().all(|v| v.x.is_finite() && v.y.is_finite() && v.z.is_finite()));
     }
 
     #[test]

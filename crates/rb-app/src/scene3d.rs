@@ -18,7 +18,8 @@ use rb_render::{
 };
 
 use crate::player_model::{
-    ball_mesh_radius, player_mesh, referee_mesh, LodFade, PlayerBuild, PlayerDetail,
+    ball_mesh_radius, player_mesh_with_kit, referee_mesh, LodFade, PlayerBuild, PlayerDetail,
+    PlayerKit,
 };
 use crate::player_rig::PlayerRig;
 
@@ -38,6 +39,9 @@ pub struct Figure3D {
     pub facing: Vec2,
     /// Color de camiseta.
     pub kit: Color,
+    /// Indumentaria completa (camiseta, short, medias, cuello, patrón y
+    /// vivos): el color de `kit` es sólo la camiseta, esto es lo que se dibuja.
+    pub wear: PlayerKit,
     /// Tono de piel.
     pub skin: Color,
     /// Contextura y detalles del modelo.
@@ -64,12 +68,20 @@ impl Figure3D {
             position,
             facing,
             kit,
+            wear: PlayerKit::for_team(kit),
             skin,
             build,
             rig,
             lift: rig.lift,
             referee: false,
         }
+    }
+
+    /// Reemplaza la indumentaria derivada del color por la del equipo real.
+    pub fn with_wear(mut self, wear: PlayerKit) -> Self {
+        self.kit = wear.shirt;
+        self.wear = wear;
+        self
     }
 
     /// Marca la figura como árbitro (malla e indumentaria propias).
@@ -344,7 +356,7 @@ impl<'a> Scene3D<'a> {
                 if figure.referee {
                     referee_mesh(&figure.rig, figure.kit, detail)
                 } else {
-                    player_mesh(&figure.rig, figure.kit, figure.skin, &figure.build, detail)
+                    player_mesh_with_kit(&figure.rig, &figure.wear, figure.skin, &figure.build, detail)
                 }
             };
             if fade.is_transition() {

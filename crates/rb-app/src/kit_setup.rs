@@ -23,7 +23,7 @@ use rb_ui::{
     SAFETY_COLORS,
 };
 
-use crate::match_wire::{engine_rgb, MatchKitColors};
+use crate::match_wire::{engine_rgb, player_kit, MatchKitColors};
 
 // ---------------------------------------------------------------------------
 // Preferencias
@@ -209,6 +209,19 @@ pub fn resolve_kits(
     }
     if let Some(color) = preferences.away_goalkeeper {
         colors.away_goalkeeper = render_rgb(color);
+    }
+    // Indumentaria completa desde rb-data: el club aporta secundario, short,
+    // medias y patrón. El color de camiseta ya resuelto (choque de colores o
+    // preferencia manual) manda sobre el declarado, pero el resto se conserva.
+    if let Some(team) = world.team(home) {
+        let team_kits = team.kits();
+        colors.home_wear = player_kit(colors.home, &team_kits.home);
+        colors.home_goalkeeper_wear = player_kit(colors.home_goalkeeper, team_kits.keeper());
+    }
+    if let Some(team) = world.team(away) {
+        let team_kits = team.kits();
+        colors.away_wear = player_kit(colors.away, &team_kits.away);
+        colors.away_goalkeeper_wear = player_kit(colors.away_goalkeeper, team_kits.keeper());
     }
     colors
 }
@@ -957,7 +970,30 @@ mod tests {
             &team_colors(&world, home),
             &team_colors(&world, away),
         ));
-        assert_eq!(resolved, auto);
+        // Los cuatro colores de camiseta son los mismos que la selección
+        // automática; la indumentaria completa (short, medias, patrón) sale de
+        // rb-data y por eso no coincide con la derivada sólo del color.
+        assert_eq!(
+            (
+                resolved.home,
+                resolved.away,
+                resolved.home_goalkeeper,
+                resolved.away_goalkeeper
+            ),
+            (
+                auto.home,
+                auto.away,
+                auto.home_goalkeeper,
+                auto.away_goalkeeper
+            )
+        );
+        assert_eq!(resolved.home_wear.shirt, resolved.home);
+        assert_eq!(resolved.away_wear.shirt, resolved.away);
+        // El short viene del club, no de un derivado del color de camiseta.
+        assert_eq!(
+            resolved.home_wear.shorts,
+            Color::from_hex(&world.team(home).unwrap().kits().home.shorts).unwrap()
+        );
     }
 
     #[test]

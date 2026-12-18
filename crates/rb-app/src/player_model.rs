@@ -23,7 +23,7 @@ use crate::player_rig::PlayerRig;
 
 /// Colores de la indumentaria de una figura: camiseta, short, medias, cuello,
 /// banda de la media y si lleva dorsal en la espalda.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PlayerKit {
     pub shirt: Color,
     pub shorts: Color,
@@ -137,12 +137,10 @@ impl KitPattern {
         match self {
             Self::Plain => base,
             Self::Stripes => {
-                let stripe = ((lateral * 3.0).floor() as i32).rem_euclid(2);
-                if stripe == 0 {
-                    base
-                } else {
-                    trim
-                }
+                // Franjas verticales alternadas: se decide por el índice del
+                // segmento, así se ven igual con 6 lados (LOD bajo) que con 12
+                // (LOD alto) en vez de depender de la resolución del torso.
+                if segment % 2 == 0 { base } else { trim }
             }
             Self::Hoops => {
                 if band % 2 == 0 {
@@ -378,6 +376,26 @@ impl Expression {
     }
 }
 
+/// Parpadeo determinista 0..1 (1 = ojos cerrados) de un jugador en un instante.
+///
+/// Cada dorsal tiene su propio período y desfase, así los 22 jugadores no
+/// parpadean al unísono, pero con el mismo tiempo y la misma semilla el
+/// resultado es idéntico: las capturas y los tests son reproducibles. El ojo se
+/// cierra y se abre con una joroba suave en una ventana corta.
+pub fn blink_at(time: f32, seed: u32) -> f32 {
+    if !time.is_finite() {
+        return 0.0;
+    }
+    const BLINK_SECONDS: f32 = 0.16;
+    let period = 3.1 + (seed % 5) as f32 * 0.37;
+    let offset = (seed % 17) as f32 * 0.23;
+    let phase = (time + offset).rem_euclid(period);
+    if phase >= BLINK_SECONDS {
+        return 0.0;
+    }
+    (phase / BLINK_SECONDS * std::f32::consts::PI).sin()
+}
+
 /// Contextura y kit de un jugador, derivados de sus datos.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct PlayerBuild {
@@ -412,6 +430,9 @@ pub struct PlayerBuild {
     pub physique: Physique,
     /// Expresión facial del momento (cambia con el estado del partido).
     pub expression: Expression,
+    /// Parpadeo 0..1 (1 = ojos cerrados): lo anima la presentación con un
+    /// reloj determinista por jugador, no la simulación.
+    pub blink: f32,
     /// Color de los guantes (arquero).
     pub glove: Color,
     /// Color de los botines.
@@ -444,6 +465,7 @@ impl PlayerBuild {
             beard: 0,
             physique: Physique::Mesomorph,
             expression: Expression::Neutral,
+            blink: 0.0,
             glove: Color::rgb(232, 232, 238),
             boot: Color::rgb(24, 24, 28),
             dorsal: 0,
@@ -516,6 +538,7 @@ impl PlayerBuild {
             beard: ((hash >> 21) % 7) as u8,
             physique,
             expression: Expression::Neutral,
+            blink: 0.0,
             glove: glove_palette[((hash >> 15) % glove_palette.len() as u32) as usize],
             boot: boot_palette[((hash >> 18) % boot_palette.len() as u32) as usize],
             dorsal: number,
@@ -1080,25 +1103,35 @@ pub fn player_mesh_with_kit(
         let face_x = panel_center.x - 0.006;
         let digit_color = rb_render::contrast_color(shirt);
         let dorsal = b.dorsal;
-        if high && dorsal > 0 {
+        // El dorsal se dibuja en los dos niveles: la cámara de transmisión usa
+        // el LOD bajo y ahí el número es lo único que identifica al jugador.
+        // El costo es de pocos triángulos por dígito (cada segmento es un
+        // cuadrilátero plano) y el panel ya se dibujaba igual.
+        if dorsal > 0 {
             let tens = dorsal / 10;
             let units = dorsal % 10;
+            let (half_width, half_height) = if high {
+                (0.011, 0.024)
+            } else {
+                // Un poco más grande en el LOD bajo para que se lea a lo lejos.
+                (0.012, 0.026)
+            };
             if tens > 0 {
                 // Vistos desde atrás, +y queda a la izquierda de la pantalla:
                 // las decenas van en +y para leerse "27" y no "72".
                 draw_dorsal_digit(
                     &mut mesh,
                     Vec3::new(face_x, panel_center.y + 0.023, panel_center.z),
-                    0.011,
-                    0.024,
+                    half_width,
+                    half_height,
                     tens,
                     digit_color,
                 );
                 draw_dorsal_digit(
                     &mut mesh,
                     Vec3::new(face_x, panel_center.y - 0.023, panel_center.z),
-                    0.011,
-                    0.024,
+                    half_width,
+                    half_height,
                     units,
                     digit_color,
                 );
@@ -1106,8 +1139,8 @@ pub fn player_mesh_with_kit(
                 draw_dorsal_digit(
                     &mut mesh,
                     Vec3::new(face_x, panel_center.y, panel_center.z),
-                    0.013,
-                    0.027,
+                    half_width * 1.18,
+                    half_height * 1.12,
                     units,
                     digit_color,
                 );
@@ -1137,7 +1170,9 @@ pub fn player_mesh_with_kit(
         |segment, _| {
             // Franja lateral del short en el color del ribete del kit.
             let lateral = (std::f32::consts::TAU * segment as f32 / torso_seg as f32).sin();
-            if high && lateral.abs() > 0.9 {
+            // El vivo lateral del short es sólo color: se pinta igual en los
+            // dos niveles de detalle, sin sumar triángulos.
+            if lateral.abs() > 0.9 {
                 kit.trim
             } else {
                 shorts
@@ -1311,18 +1346,26 @@ pub fn player_mesh_with_kit(
             head_seg,
         );
     } else {
-        // A lo lejos alcanza con ojos oscuros.
+        // A lo lejos alcanza con ojos oscuros, pero el parpadeo también se ve:
+        // el ojo se achata y se aclara hacia la piel.
+        let blink = if b.blink.is_finite() {
+            b.blink.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let half = 0.006 * h * (1.0 - blink * 0.9);
+        let eye_color = Color::rgb(32, 26, 24).lerp(skin, blink * 0.8);
         for side in [-1.0f32, 1.0] {
             let y = side * 0.030 * h;
             let x = head.x + 0.084 * h;
             let z = head.z + 0.002 * h;
             quad(
                 &mut mesh,
-                Vec3::new(x, head.y + y - 0.012 * h, z - 0.006 * h),
-                Vec3::new(x, head.y + y + 0.012 * h, z - 0.006 * h),
-                Vec3::new(x, head.y + y + 0.012 * h, z + 0.006 * h),
-                Vec3::new(x, head.y + y - 0.012 * h, z + 0.006 * h),
-                Color::rgb(32, 26, 24),
+                Vec3::new(x, head.y + y - 0.012 * h, z - half),
+                Vec3::new(x, head.y + y + 0.012 * h, z - half),
+                Vec3::new(x, head.y + y + 0.012 * h, z + half),
+                Vec3::new(x, head.y + y - 0.012 * h, z + half),
+                eye_color,
             );
         }
     }
@@ -1670,7 +1713,7 @@ pub fn player_mesh_with_kit(
             |_, band| {
                 if band < sock_band_start {
                     skin_leg
-                } else if high && band == sock_band_start {
+                } else if band == sock_band_start {
                     kit.sock_band
                 } else {
                     sock
@@ -1752,6 +1795,7 @@ pub fn referee_build() -> PlayerBuild {
         beard: 0,
         physique: Physique::Ectomorph,
         expression: Expression::Neutral,
+        blink: 0.0,
         glove: Color::rgb(232, 232, 238),
         boot: Color::rgb(18, 18, 22),
         dorsal: 0,
@@ -1898,6 +1942,8 @@ struct FaceParams {
     asymmetry: f32,
     /// Expresión del momento: modula ceja, párpado y boca.
     expression: Expression,
+    /// Parpadeo 0..1 (1 = ojos cerrados).
+    blink: f32,
     /// Color del iris.
     iris: Color,
 }
@@ -1934,6 +1980,11 @@ impl FaceParams {
             ear_size: (0.9 + 0.3 * unit(12)) * build.head,
             asymmetry: unit(14) * 2.0 - 1.0,
             expression,
+            blink: if build.blink.is_finite() {
+                build.blink.clamp(0.0, 1.0)
+            } else {
+                0.0
+            },
             iris: iris_palette[(hash >> 3) as usize % iris_palette.len()],
         }
     }
@@ -2040,6 +2091,11 @@ fn face_features(
         // La asimetría abre un ojo un poco más que el otro, siempre la misma
         // en cada jugador.
         let ht = p.eye_height * (1.0 + side * 0.08 * p.asymmetry);
+        // Parpadeo: el ojo se cierra sin cambiar la cantidad de parches (el
+        // mismo presupuesto de triángulos), encogiendo el alto y llevando los
+        // colores al del párpado.
+        let open = (1.0 - p.blink).clamp(0.0, 1.0);
+        let slit = 0.10 * (1.0 - open);
         // Cuenca: mancha más oscura que hunde el ojo.
         patch(
             mesh,
@@ -2055,38 +2111,38 @@ fn face_features(
             mesh,
             y - w,
             y + w,
-            eye_z - ht * 0.65,
-            eye_z + ht * 0.75,
+            eye_z - ht * (0.65 * open + slit),
+            eye_z + ht * (0.75 * open + slit),
             0.0012,
-            sclera,
+            sclera.lerp(lid, p.blink),
         );
         // Iris, pupila y brillo: la mirada.
         patch(
             mesh,
             y - w * 0.48,
             y + w * 0.48,
-            eye_z - ht * 0.55,
-            eye_z + ht * 0.65,
+            eye_z - ht * 0.55 * open,
+            eye_z + ht * 0.65 * open,
             0.0018,
-            p.iris,
+            p.iris.lerp(lid, p.blink),
         );
         patch(
             mesh,
             y - w * 0.20,
             y + w * 0.20,
-            eye_z - ht * 0.30,
-            eye_z + ht * 0.40,
+            eye_z - ht * 0.30 * open,
+            eye_z + ht * 0.40 * open,
             0.0024,
-            Color::rgb(14, 11, 9),
+            Color::rgb(14, 11, 9).lerp(lid, p.blink),
         );
         patch(
             mesh,
             y - w * 0.34,
             y - w * 0.06,
-            eye_z + ht * 0.22,
-            eye_z + ht * 0.52,
+            eye_z + ht * 0.22 * open,
+            eye_z + ht * 0.52 * open,
             0.0030,
-            Color::rgb(250, 250, 250),
+            Color::rgb(250, 250, 250).lerp(lid, p.blink),
         );
         // Pestañas: línea oscura sobre la esclerótica que define el ojo a
         // cualquier distancia.
@@ -2104,7 +2160,7 @@ fn face_features(
             mesh,
             y - w * 1.02,
             y + w * 1.02,
-            eye_z + ht * 0.95,
+            eye_z + ht * (0.95 - p.blink * 1.15),
             eye_z + ht * 1.55,
             0.0014,
             lid,
@@ -3505,6 +3561,132 @@ mod tests {
         assert_eq!(Expression::for_player(0.10, false), Expression::Tired);
         assert_eq!(Expression::for_player(0.10, true), Expression::Goal);
         assert_eq!(Expression::for_player(f32::NAN, false), Expression::Neutral);
+    }
+
+    /// El LOD bajo conserva el dorsal (la cámara de transmisión usa ese nivel)
+    /// y la silueta de pelo y barba, con el mismo techo de triángulos.
+    #[test]
+    fn low_detail_keeps_dorsal_and_hair_silhouette() {
+        let rig = rig_for(
+            SimPose::Run,
+            &GaitInput {
+                speed: 6.0,
+                phase: 0.9,
+                ..GaitInput::default()
+            },
+        );
+        let plain = PlayerBuild::neutral();
+        for detail in DETAILS {
+            let without = player_mesh(&rig, Color::RED, SKIN, &plain, detail);
+            let numbered = player_mesh(
+                &rig,
+                Color::RED,
+                SKIN,
+                &PlayerBuild {
+                    dorsal: 23,
+                    ..plain
+                },
+                detail,
+            );
+            assert!(
+                numbered.triangle_count() > without.triangle_count(),
+                "{detail:?}: el dorsal no se dibuja"
+            );
+        }
+        // Pelo con volumen y barba completa suman geometría también en Low.
+        let hairy = PlayerBuild {
+            hair_style: 5,
+            beard: 2,
+            ..plain
+        };
+        let bald = PlayerBuild {
+            hair_style: 6,
+            beard: 0,
+            ..plain
+        };
+        let low_hairy = player_mesh(&rig, Color::RED, SKIN, &hairy, PlayerDetail::Low);
+        let low_bald = player_mesh(&rig, Color::RED, SKIN, &bald, PlayerDetail::Low);
+        assert!(
+            low_hairy.triangle_count() > low_bald.triangle_count(),
+            "la silueta de pelo/barba se pierde en el LOD bajo: {} vs {}",
+            low_hairy.triangle_count(),
+            low_bald.triangle_count()
+        );
+        assert!(low_hairy.triangle_count() <= 620);
+    }
+
+    /// El parpadeo es determinista, se desfasa por jugador y cierra el ojo sin
+    /// cambiar el presupuesto de triángulos.
+    #[test]
+    fn blink_is_deterministic_and_closes_the_eye() {
+        // Mismo tiempo y semilla: mismo valor.
+        assert_eq!(blink_at(1.234, 7), blink_at(1.234, 7));
+        // Se mantiene en 0..1 y los tiempos rotos no parpadean.
+        for step in 0..400 {
+            let value = blink_at(step as f32 * 0.05, step as u32 % 11);
+            assert!((0.0..=1.0).contains(&value), "{value}");
+        }
+        assert_eq!(blink_at(f32::NAN, 3), 0.0);
+        // En algún momento cierra el ojo, pero la mayor parte del tiempo está
+        // abierto (un parpadeo breve cada pocos segundos).
+        let samples: Vec<f32> = (0..2000).map(|i| blink_at(i as f32 * 0.01, 3)).collect();
+        let peak = samples.iter().copied().fold(0.0f32, f32::max);
+        assert!(peak > 0.9, "nunca cierra el ojo: {peak}");
+        let open = samples.iter().filter(|value| **value == 0.0).count();
+        assert!(open > 1500, "parpadea demasiado: {open} de 2000 abiertos");
+        // Dos jugadores distintos no parpadean al unísono.
+        let a: Vec<f32> = (0..200).map(|i| blink_at(i as f32 * 0.02, 1)).collect();
+        let b: Vec<f32> = (0..200).map(|i| blink_at(i as f32 * 0.02, 2)).collect();
+        assert_ne!(a, b);
+        // La malla parpadeando conserva la cantidad de triángulos: mismos
+        // parches, sólo se encogen y cambian de color.
+        let rig = rig_for(SimPose::Idle, &GaitInput::default());
+        let open = player_mesh(
+            &rig,
+            Color::RED,
+            SKIN,
+            &PlayerBuild::neutral(),
+            PlayerDetail::High,
+        );
+        let shut = player_mesh(
+            &rig,
+            Color::RED,
+            SKIN,
+            &PlayerBuild {
+                blink: 1.0,
+                ..PlayerBuild::neutral()
+            },
+            PlayerDetail::High,
+        );
+        assert_eq!(open.triangle_count(), shut.triangle_count());
+        assert_ne!(open, shut, "el parpadeo no cambia la cara");
+    }
+
+    /// Peor caso del LOD bajo: pelo con volumen, barba completa y dorsal de
+    /// dos dígitos (el más caro). La cámara de transmisión dibuja 22 de estos
+    /// por cuadro, así que el techo se documenta acá.
+    #[test]
+    fn worst_case_low_detail_stays_cheap() {
+        let rig = rig_for(
+            SimPose::Run,
+            &GaitInput {
+                speed: 6.0,
+                phase: 0.4,
+                ..GaitInput::default()
+            },
+        );
+        let build = PlayerBuild {
+            hair_style: 5,
+            beard: 2,
+            dorsal: 88,
+            ..PlayerBuild::neutral()
+        };
+        let mesh = player_mesh(&rig, Color::RED, SKIN, &build, PlayerDetail::Low);
+        assert!(
+            mesh.triangle_count() <= 700,
+            "peor caso del LOD bajo: {} triángulos",
+            mesh.triangle_count()
+        );
     }
 
     #[test]

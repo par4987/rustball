@@ -500,6 +500,10 @@ pub struct GpuPostParams {
     pub fade: f32,
     /// Atenuación extra de las mallas 3D (pausa): 0 = intactas, 1 = negras.
     pub mesh_attenuation: f32,
+    /// Fuerza del bloom del quad de presentación (0 = apagado). El resplandor
+    /// sale de las zonas claras del cuadro que ya se presentó: torres de luz,
+    /// charcos y reflejos sangran sin una pasada extra de blur.
+    pub bloom: f32,
 }
 
 impl GpuPostParams {
@@ -510,6 +514,7 @@ impl GpuPostParams {
         weather_strength: 0.0,
         fade: 0.0,
         mesh_attenuation: 0.0,
+        bloom: 0.0,
     };
 
     /// Ajustes para un cuadro de partido a partir del estilo de post y el
@@ -526,13 +531,28 @@ impl GpuPostParams {
             weather_strength: weather_tint.1,
             fade,
             mesh_attenuation,
+            bloom: 0.0,
         }
+    }
+
+    /// Enciende el bloom del quad de presentación con la fuerza dada (0..1).
+    ///
+    /// Es una sola pasada de 8 muestras sobre la textura ya presentada, así el
+    /// costo es bajo; se apaga por defecto para que el camino de CPU y los
+    /// tests de paridad sigan idénticos.
+    pub fn with_bloom(mut self, bloom: f32) -> GpuPostParams {
+        self.bloom = if bloom.is_finite() {
+            bloom.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        self
     }
 
     /// Referencia en CPU del cálculo del shader, con la misma matemática en
     /// coma flotante. Sirve para verificar sin GPU que el shader reproduce a
-    /// [`crate::post::apply_post`] (con bloom apagado) y que la malla recibe el
-    /// mismo grade que el fondo.
+    /// [`crate::post::apply_post`] (con bloom apagado: el resplandor necesita
+    /// los píxeles vecinos) y que la malla recibe el mismo grade que el fondo.
     pub fn apply_pixel(
         &self,
         rgb: [u8; 3],
@@ -609,7 +629,8 @@ struct PostUniforms {
     vignette: f32,
     fade: f32,
     mesh_attenuation: f32,
-    _padding: [f32; 3],
+    bloom: f32,
+    _padding: [f32; 2],
     weather_tint: [f32; 4],
 }
 
@@ -633,7 +654,8 @@ impl PostUniforms {
             vignette: style.vignette,
             fade: unit(params.fade),
             mesh_attenuation: unit(params.mesh_attenuation),
-            _padding: [0.0; 3],
+            bloom: unit(params.bloom),
+            _padding: [0.0; 2],
             weather_tint: [
                 params.weather_tint.r() as f32 / 255.0,
                 params.weather_tint.g() as f32 / 255.0,
@@ -714,6 +736,7 @@ struct PostUniforms {
     vignette: f32,
     fade: f32,
     mesh_attenuation: f32,
+    bloom: f32,
     weather_tint: vec4<f32>,
 };
 
@@ -782,11 +805,31 @@ fn vs_main(@builtin(vertex_index) index: u32) -> VertexOutput {
 @group(0) @binding(0) var source: texture_2d<f32>;
 @group(0) @binding(1) var source_sampler: sampler;
 
+/// Resplandor barato: anillo de 8 muestras de la textura presentada, con paso
+/// de brillo alto, sumado sobre el color base. Una sola pasada, sin blur
+/// separable ni textura intermedia.
+fn bloom_glow(uv: vec2<f32>) -> vec3<f32> {
+    let texel = vec2<f32>(2.0) / max(post.viewport, vec2<f32>(1.0));
+    var glow = vec3<f32>(0.0);
+    for (var i = 0; i < 8; i = i + 1) {
+        let angle = f32(i) * 0.7853982;
+        let offset = vec2<f32>(cos(angle), sin(angle)) * texel;
+        let sample_rgb = textureSample(source, source_sampler, uv + offset).rgb;
+        // Paso de brillo: sólo lo que ya está cerca de saturar aporta.
+        glow = glow + max(sample_rgb - vec3<f32>(0.55), vec3<f32>(0.0));
+    }
+    return glow * 0.125;
+}
+
 @fragment
 fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     let sampled = textureSample(source, source_sampler, in.uv);
+    var color = sampled.rgb;
+    if (post.bloom > 0.0) {
+        color = color + bloom_glow(in.uv) * post.bloom;
+    }
     // El quad de fondo no es una malla: sin atenuación extra.
-    return vec4<f32>(post_apply(sampled.rgb, in.uv, 0.0), sampled.a);
+    return vec4<f32>(post_apply(color, in.uv, 0.0), sampled.a);
 }
 "#;
 
@@ -2283,7 +2326,32 @@ mod overlay_clip_tests {
         let base = &uniforms as *const PostUniforms as usize;
         let tint = &uniforms.weather_tint as *const [f32; 4] as usize;
         assert_eq!(tint - base, 48);
+        // El bloom ocupa el hueco que dejaba el relleno: el layout no crece.
+        let bloom = &uniforms.bloom as *const f32 as usize;
+        assert_eq!(bloom - base, 36);
         assert_eq!(uniforms.viewport, [1280.0, 720.0]);
+    }
+
+    #[test]
+    fn bloom_is_clamped_and_packed_for_the_shader() {
+        let params = GpuPostParams::NEUTRAL.with_bloom(0.4);
+        assert_eq!(params.bloom, 0.4);
+        let uniforms = PostUniforms::new(&params, (640, 360));
+        assert_eq!(uniforms.bloom, 0.4);
+        // Fuera de rango o no finito: se acota en vez de romper el shader.
+        assert_eq!(GpuPostParams::NEUTRAL.with_bloom(9.0).bloom, 1.0);
+        assert_eq!(GpuPostParams::NEUTRAL.with_bloom(-2.0).bloom, 0.0);
+        assert_eq!(GpuPostParams::NEUTRAL.with_bloom(f32::NAN).bloom, 0.0);
+        // El resplandor es del shader (necesita vecinos): la referencia CPU lo
+        // ignora y con bloom apagado el píxel no cambia.
+        let viewport = (1280, 720);
+        let pixel = [200u8, 120, 40];
+        assert_eq!(
+            params.apply_pixel(pixel, (0.4, 0.6), viewport, 0.0),
+            GpuPostParams::NEUTRAL
+                .with_bloom(0.0)
+                .apply_pixel(pixel, (0.4, 0.6), viewport, 0.0)
+        );
     }
 
     #[test]

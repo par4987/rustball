@@ -43,6 +43,8 @@ use rb_sim::{
 };
 use rb_ui::{Rgb, TeamSide};
 
+use crate::player_model::{Expression, KitPattern, PlayerKit};
+
 // ---------------------------------------------------------------------------
 // Kits sin choque
 // ---------------------------------------------------------------------------
@@ -62,17 +64,56 @@ pub struct MatchKitColors {
     pub home_goalkeeper: Color,
     /// Camiseta de arquero del visitante.
     pub away_goalkeeper: Color,
+    /// Indumentaria completa del local (camiseta, short, medias, patrón y
+    /// vivos) tal como la deriva rb-data de [`rb_data::TeamKits`].
+    pub home_wear: PlayerKit,
+    /// Indumentaria completa del visitante.
+    pub away_wear: PlayerKit,
+    /// Indumentaria del arquero local.
+    pub home_goalkeeper_wear: PlayerKit,
+    /// Indumentaria del arquero visitante.
+    pub away_goalkeeper_wear: PlayerKit,
 }
 
 impl MatchKitColors {
     /// Convierte los kits ya resueltos a colores del render.
     pub fn from_kits(kits: &rb_ui::MatchKits) -> Self {
         let convert = |rgb: Rgb| Color::rgb(rgb.r, rgb.g, rgb.b);
+        Self::from_colors(
+            convert(kits.outfield(TeamSide::Home)),
+            convert(kits.outfield(TeamSide::Away)),
+            convert(kits.goalkeeper(TeamSide::Home)),
+            convert(kits.goalkeeper(TeamSide::Away)),
+        )
+    }
+
+    /// Arma los cuatro kits con la indumentaria derivada sólo del color de la
+    /// camiseta: el punto de partida cuando no hay mundo a mano.
+    pub fn from_colors(
+        home: Color,
+        away: Color,
+        home_goalkeeper: Color,
+        away_goalkeeper: Color,
+    ) -> Self {
         Self {
-            home: convert(kits.outfield(TeamSide::Home)),
-            away: convert(kits.outfield(TeamSide::Away)),
-            home_goalkeeper: convert(kits.goalkeeper(TeamSide::Home)),
-            away_goalkeeper: convert(kits.goalkeeper(TeamSide::Away)),
+            home,
+            away,
+            home_goalkeeper,
+            away_goalkeeper,
+            home_wear: PlayerKit::for_team(home),
+            away_wear: PlayerKit::for_team(away),
+            home_goalkeeper_wear: PlayerKit::for_team(home_goalkeeper),
+            away_goalkeeper_wear: PlayerKit::for_team(away_goalkeeper),
+        }
+    }
+
+    /// Indumentaria del lado indicado (`0` local, `1` visitante).
+    pub fn wear(&self, side: usize, goalkeeper: bool) -> PlayerKit {
+        match (side == 0, goalkeeper) {
+            (true, true) => self.home_goalkeeper_wear,
+            (true, false) => self.home_wear,
+            (false, true) => self.away_goalkeeper_wear,
+            (false, false) => self.away_wear,
         }
     }
 
@@ -113,6 +154,125 @@ impl MatchKitColors {
             TeamSide::Away => self.away_goalkeeper,
         }
     }
+}
+
+/// Indumentaria del render a partir de un [`rb_data::KitSpec`]: primario,
+/// secundario, short, medias, patrón y color de texto del club.
+///
+/// El primario se pasa aparte porque el color de camiseta ya resuelto del
+/// partido manda: puede ser la alternativa por choque de colores o una
+/// preferencia fijada a mano en la pantalla de equipaciones, mientras que el
+/// resto de la indumentaria (vivos, short, medias, patrón) sigue siendo del
+/// club.
+pub fn player_kit(primary: Color, spec: &rb_data::KitSpec) -> PlayerKit {
+    let parse = |hex: &str, fallback: Color| Color::from_hex(hex).unwrap_or(fallback);
+    let secondary = parse(&spec.secondary, rb_render::contrast_color(primary));
+    let pattern = match spec.pattern {
+        rb_data::KitPattern::Solid => KitPattern::Plain,
+        rb_data::KitPattern::VerticalStripes => KitPattern::Stripes,
+        rb_data::KitPattern::Hoops => KitPattern::Hoops,
+        rb_data::KitPattern::DiagonalSash => KitPattern::Sash,
+        rb_data::KitPattern::Halves => KitPattern::Halves,
+        rb_data::KitPattern::Yoke => KitPattern::Shoulders,
+    };
+    PlayerKit {
+        shirt: primary,
+        shorts: parse(&spec.shorts, primary.shade(0.60)),
+        socks: parse(&spec.socks, primary.shade(1.02)),
+        collar: secondary.lerp(primary, 0.30),
+        sock_band: secondary.lerp(Color::WHITE, 0.20),
+        number: true,
+        pattern,
+        trim: secondary,
+    }
+}
+
+/// Expresión facial de reacción a lo último que pasó en el partido.
+///
+/// `None` cuando no hay nada reciente: la cara vuelve al estado normal
+/// (cansancio o neutro). Es la forma en que [`Expression::Error`] se usa de
+/// verdad en el flujo del partido: remate desviado, palo, penal errado, falta
+/// propia, tarjeta, gol anulado o gol en contra. `window` son los segundos que
+/// dura la reacción.
+pub fn reaction_expression(
+    events: &[MatchEvent],
+    elapsed: f32,
+    team: rb_data::TeamId,
+    player: rb_data::PlayerId,
+    window: f32,
+) -> Option<Expression> {
+    let elapsed = if elapsed.is_finite() {
+        elapsed.max(0.0)
+    } else {
+        0.0
+    };
+    let window = if window.is_finite() {
+        window.max(0.0)
+    } else {
+        0.0
+    };
+    for event in events.iter().rev() {
+        let at = event.minute * 60.0;
+        if !at.is_finite() || elapsed - at > window {
+            break;
+        }
+        // Sólo el evento relevante más reciente decide la cara: lo que pasó
+        // antes ya no se ve.
+        match &event.kind {
+            MatchEventKind::Goal {
+                team: credited,
+                scorer,
+                own_goal,
+            } => {
+                return Some(if *credited == team {
+                    if *own_goal && *scorer == Some(player) {
+                        Expression::Error
+                    } else {
+                        Expression::Goal
+                    }
+                } else {
+                    // Gol en contra: el rival que lo recibió aprieta la boca.
+                    Expression::Error
+                });
+            }
+            MatchEventKind::Shot {
+                player: shooter,
+                on_target,
+                ..
+            } if *shooter == player => {
+                return if *on_target {
+                    None
+                } else {
+                    Some(Expression::Error)
+                };
+            }
+            MatchEventKind::Save { goalkeeper, .. } if *goalkeeper == player => {
+                return Some(Expression::Goal);
+            }
+            MatchEventKind::Woodwork { team: hit } if *hit == team => {
+                return Some(Expression::Error);
+            }
+            MatchEventKind::PenaltyMiss { team: missed } if *missed == team => {
+                return Some(Expression::Error);
+            }
+            MatchEventKind::Foul {
+                player: offender, ..
+            } if *offender == player => return Some(Expression::Error),
+            MatchEventKind::YellowCard { player: booked, .. }
+            | MatchEventKind::RedCard { player: booked, .. }
+                if *booked == player =>
+            {
+                return Some(Expression::Error);
+            }
+            MatchEventKind::GoalDisallowed { team: disallowed, .. }
+                if *disallowed == team =>
+            {
+                return Some(Expression::Error);
+            }
+            _ => {}
+        }
+    }
+    None
 }
 
 /// Los kits resueltos del partido, con el origen de cada color.
@@ -2391,5 +2551,171 @@ mod tests {
 
     fn kit_color_at(fb: &Framebuffer, x: i32, y: i32) -> Color {
         fb.get_pixel(x, y).unwrap_or(Color::BLACK)
+    }
+
+    /// La indumentaria completa sale de rb-data: secundario, patrón, short y
+    /// medias del club, con el color de camiseta ya resuelto.
+    #[test]
+    fn player_kit_takes_secondary_pattern_and_garments_from_team_kits() {
+        let spec = rb_data::KitSpec {
+            primary: "#AA0000".into(),
+            secondary: "#FFFFFF".into(),
+            text: "#FFFFFF".into(),
+            shorts: "#101010".into(),
+            socks: "#CC2020".into(),
+            pattern: rb_data::KitPattern::VerticalStripes,
+        };
+        let wear = player_kit(Color::rgb(170, 0, 0), &spec);
+        assert_eq!(wear.shirt, Color::rgb(170, 0, 0));
+        assert_eq!(wear.trim, Color::WHITE);
+        assert_eq!(wear.pattern, KitPattern::Stripes);
+        assert_eq!(wear.shorts, Color::rgb(16, 16, 16));
+        assert_eq!(wear.socks, Color::rgb(204, 32, 32));
+        // Colores rotos: cae a los derivados del primario, nunca a negro.
+        let broken = rb_data::KitSpec {
+            secondary: "no-es-color".into(),
+            shorts: "".into(),
+            socks: "".into(),
+            ..spec
+        };
+        let wear = player_kit(Color::rgb(20, 80, 190), &broken);
+        assert_eq!(wear.shirt, Color::rgb(20, 80, 190));
+        assert_ne!(wear.shorts, Color::BLACK);
+        assert_ne!(wear.socks, Color::BLACK);
+    }
+
+    /// Los kits resueltos del partido eligen la indumentaria del lado y del
+    /// arquero correctos.
+    #[test]
+    fn match_kits_pick_wear_by_side_and_goalkeeper() {
+        let kits = MatchKitColors::from_colors(
+            Color::rgb(200, 48, 48),
+            Color::rgb(48, 96, 200),
+            Color::rgb(0, 170, 0),
+            Color::rgb(255, 136, 0),
+        );
+        assert_eq!(kits.wear(0, false).shirt, kits.home);
+        assert_eq!(kits.wear(1, false).shirt, kits.away);
+        assert_eq!(kits.wear(0, true).shirt, kits.home_goalkeeper);
+        assert_eq!(kits.wear(1, true).shirt, kits.away_goalkeeper);
+    }
+
+    /// El adapter de punta a punta: los kits resueltos del partido llevan la
+    /// indumentaria real de rb-data (short, medias y patrón del club), no sólo
+    /// colores derivados de la camiseta.
+    #[test]
+    fn resolved_match_kits_carry_team_wear_from_rb_data() {
+        let world = sample_world();
+        let ids = sample_ids(&world);
+        let kits = MatchKitColors::for_match(&world, ids[0], ids[1]);
+        let home = world.team(ids[0]).unwrap().kits();
+        let away = world.team(ids[1]).unwrap().kits();
+        assert_eq!(kits.home_wear.shirt, kits.home);
+        assert_eq!(kits.away_wear.shirt, kits.away);
+        assert_eq!(kits.home_goalkeeper_wear.shirt, kits.home_goalkeeper);
+        assert_eq!(kits.away_goalkeeper_wear.shirt, kits.away_goalkeeper);
+        // Los colores del club llegan al short y a las medias.
+        assert_eq!(
+            kits.home_wear.shorts,
+            Color::from_hex(&home.home.shorts).unwrap()
+        );
+        assert_eq!(
+            kits.away_wear.socks,
+            Color::from_hex(&away.away.socks).unwrap()
+        );
+        assert_eq!(
+            kits.home_wear.trim,
+            Color::from_hex(&home.home.secondary).unwrap()
+        );
+        // Y el arquero usa la indumentaria de arquero del club.
+        assert_eq!(
+            kits.home_goalkeeper_wear.shorts,
+            Color::from_hex(&home.goalkeeper.shorts).unwrap()
+        );
+    }
+
+    /// La reacción a un evento reciente usa de verdad `Error`: remate
+    /// desviado, gol en contra, palo, tarjeta. Sin eventos recientes no hay
+    /// reacción y la cara queda en el estado normal.
+    #[test]
+    fn reaction_expression_uses_error_for_recent_mistakes() {
+        let team = TeamId(1);
+        let player = PlayerId(7);
+        let at = |minute: f32, kind: MatchEventKind| MatchEvent { minute, kind };
+        // Remate desviado del jugador: error durante la ventana.
+        let miss = [at(
+            10.0,
+            MatchEventKind::Shot {
+                team,
+                player,
+                on_target: false,
+            },
+        )];
+        assert_eq!(
+            reaction_expression(&miss, 10.0 * 60.0 + 2.0, team, player, 6.0),
+            Some(Expression::Error)
+        );
+        // Pasada la ventana ya no hay reacción.
+        assert_eq!(
+            reaction_expression(&miss, 10.0 * 60.0 + 9.0, team, player, 6.0),
+            None
+        );
+        // Gol en contra: el rival que lo recibió también aprieta la boca.
+        let goal = [at(
+            20.0,
+            MatchEventKind::Goal {
+                team: TeamId(2),
+                scorer: Some(PlayerId(3)),
+                own_goal: false,
+            },
+        )];
+        assert_eq!(
+            reaction_expression(&goal, 20.0 * 60.0 + 1.0, team, player, 6.0),
+            Some(Expression::Error)
+        );
+        // El equipo que convirtió sonríe.
+        assert_eq!(
+            reaction_expression(&goal, 20.0 * 60.0 + 1.0, TeamId(2), player, 6.0),
+            Some(Expression::Goal)
+        );
+        // Remate al arco: sin gesto de error.
+        let on_target = [at(
+            40.0,
+            MatchEventKind::Shot {
+                team,
+                player,
+                on_target: true,
+            },
+        )];
+        assert_eq!(
+            reaction_expression(&on_target, 40.0 * 60.0 + 1.0, team, player, 6.0),
+            None
+        );
+        // Palo y tarjeta del equipo también son error.
+        let woodwork = [at(50.0, MatchEventKind::Woodwork { team })];
+        assert_eq!(
+            reaction_expression(&woodwork, 50.0 * 60.0, team, player, 6.0),
+            Some(Expression::Error)
+        );
+        let card = [at(
+            60.0,
+            MatchEventKind::YellowCard { team, player },
+        )];
+        assert_eq!(
+            reaction_expression(&card, 60.0 * 60.0, team, player, 6.0),
+            Some(Expression::Error)
+        );
+        // Entradas rotas: no entra en pánico.
+        assert_eq!(reaction_expression(&[], f32::NAN, team, player, 6.0), None);
+        assert_eq!(
+            reaction_expression(
+                &[at(f32::NAN, MatchEventKind::Woodwork { team })],
+                0.0,
+                team,
+                player,
+                6.0
+            ),
+            None
+        );
     }
 }
