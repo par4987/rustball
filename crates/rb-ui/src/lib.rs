@@ -180,11 +180,13 @@ pub use training::{
     attempt_lines, TrainingAttempt, TrainingDrill, TrainingSession, TRAINING_DRILLS,
 };
 pub use transfers::{
-    ai_transfer_round, asking_price, generate_incoming_offers, negotiate_contract, negotiate_fee,
-    performance_index, ContractDemand, ContractOffer, FeeReply, FinanceLedger, LoanDeal,
-    NegotiationReply, OfferKind, OfferStatus, PendingRenewal, PendingTransfer, TransferMarket,
-    TransferOffer as MarketOffer, TransferWindow, LOAN_FEE_PERCENT, LOAN_WAGE_SHARE,
-    MAX_AI_DEALS, MAX_INCOMING_OFFERS, MAX_NEGOTIATION_ROUNDS, MAX_SQUAD_TARGET,
-    WINDOW_EDGE_ROUNDS,
+    ai_free_agent_round, ai_release_surplus, ai_transfer_round, asking_price,
+    generate_incoming_offers, negotiate_contract, negotiate_fee, performance_index,
+    ContractDemand, ContractOffer, FeeReply, FinanceLedger, LoanDeal, NegotiationReply,
+    OfferKind, OfferStatus, PendingRenewal, PendingTransfer, TransferMarket,
+    TransferOffer as MarketOffer, TransferWindow, AI_SQUAD_TARGET_MAX, AI_SQUAD_TARGET_MIN,
+    LOAN_FEE_PERCENT, LOAN_WAGE_SHARE, MAX_AI_DEALS, MAX_FREE_AGENT_DEALS,
+    MAX_FREE_AGENT_SIGNINGS_PER_CLUB, MAX_INCOMING_OFFERS, MAX_NEGOTIATION_ROUNDS,
+    MAX_RELEASES, MAX_RELEASES_PER_CLUB, MAX_SQUAD_TARGET, WINDOW_EDGE_ROUNDS,
 };
 pub use view::{build as build_view, PromptView, ScreenView};

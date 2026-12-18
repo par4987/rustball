@@ -18,9 +18,9 @@
 
 use rb_core::json::Json;
 use rb_core::rng::Rng;
-use rb_data::{Player, PlayerId, TeamId, World};
+use rb_data::{Player, PlayerId, Position, Team, TeamId, World};
 
-use crate::career::player_value;
+use crate::career::{player_value, signing_cost, CAREER_MIN_SQUAD};
 use crate::contracts::{player_wage, ContractBook, CONTRACT_MAX_YEARS};
 
 /// Rondas de negociación antes de que la otra parte se levante de la mesa.
@@ -37,6 +37,24 @@ pub const LOAN_FEE_PERCENT: u32 = 10;
 pub const LOAN_WAGE_SHARE: u8 = 50;
 /// Tope de plantel blando del mercado (las reglas de la liga mandan si es menor).
 pub const MAX_SQUAD_TARGET: usize = 30;
+/// Objetivo blando de plantel de un club de IA (el prestigio sube el objetivo).
+pub const AI_SQUAD_TARGET_MIN: usize = 20;
+/// Tope del objetivo blando de plantel de un club de IA.
+pub const AI_SQUAD_TARGET_MAX: usize = 23;
+/// Fichajes de agentes libres que puede hacer un club en una ronda.
+pub const MAX_FREE_AGENT_SIGNINGS_PER_CLUB: usize = 2;
+/// Fichajes de agentes libres totales de una ronda.
+pub const MAX_FREE_AGENT_DEALS: usize = 16;
+/// Liberaciones que puede hacer un club en una ronda.
+pub const MAX_RELEASES_PER_CLUB: usize = 2;
+/// Liberaciones totales de una ronda de excedentes.
+pub const MAX_RELEASES: usize = 16;
+/// Arqueros que un club nunca pierde al liberar jugadores.
+pub const MIN_GOALKEEPERS: usize = 1;
+/// Edad a partir de la cual un jugador de bajo nivel cuenta como veterano.
+pub const VETERAN_AGE: u8 = 33;
+/// Overall por debajo del cual un veterano es liberable.
+pub const VETERAN_MAX_OVERALL: u8 = 58;
 
 // ---------------------------------------------------------------------------
 // Ventana de pases
@@ -950,6 +968,278 @@ pub fn ai_transfer_round(
     news
 }
 
+// ---------------------------------------------------------------------------
+// IA de agentes libres
+// ---------------------------------------------------------------------------
+
+/// Objetivo blando de plantel de `team`: 20 jugadores y uno más cada 30 puntos
+/// de prestigio, sin pasar de [`AI_SQUAD_TARGET_MAX`].
+fn ai_squad_target(team: &Team) -> usize {
+    (AI_SQUAD_TARGET_MIN + team.reputation as usize / 30).min(AI_SQUAD_TARGET_MAX)
+}
+
+/// Línea de una posición: 0 arqueros, 1 defensores, 2 mediocampistas, 3 delanteros.
+fn line_index(position: Position) -> usize {
+    if position.is_goalkeeper() {
+        0
+    } else if position.is_defender() {
+        1
+    } else if position.is_midfielder() {
+        2
+    } else {
+        3
+    }
+}
+
+/// Jugadores por línea que la IA intenta cubrir como mínimo.
+fn line_minimum(index: usize) -> usize {
+    [2, 5, 5, 3][index.min(3)]
+}
+
+fn squad_line_counts(world: &World, club: &Team) -> [usize; 4] {
+    let mut counts = [0usize; 4];
+    for id in &club.squad {
+        if let Some(player) = world.player(*id) {
+            counts[line_index(player.position)] += 1;
+        }
+    }
+    counts
+}
+
+/// Puesto que le falta al club (portería primero), si le falta alguno.
+fn squad_position_need(world: &World, team: TeamId) -> Option<Position> {
+    let club = world.team(team)?;
+    let counts = squad_line_counts(world, club);
+    let positions = [Position::Gk, Position::Cb, Position::Cmf, Position::Cf];
+    (0..4).find(|index| counts[*index] < line_minimum(*index)).map(|index| positions[index])
+}
+
+/// Puntaje de un agente libre para un club: nivel, edad y encaje en la necesidad.
+fn free_agent_score(player: &Player, need: Option<Position>) -> i32 {
+    let mut score = player.overall() as i32 * 4;
+    score += match player.age {
+        0..=21 => 24,
+        22..=25 => 20,
+        26..=28 => 10,
+        29..=31 => 0,
+        32..=34 => -10,
+        _ => -24,
+    };
+    if let Some(position) = need {
+        if player.position == position {
+            score += 30;
+        } else if player.can_play(position) {
+            score += 15;
+        }
+        // Rendimiento real en el puesto pedido, no sólo el overall natural.
+        score += (player.overall_at(position) as i32 - player.overall() as i32) / 2;
+    }
+    score
+}
+
+/// Clubes que la IA puede administrar: todos menos `excluded` y las selecciones.
+fn ai_clubs(world: &World, excluded: TeamId) -> Vec<TeamId> {
+    world
+        .teams
+        .values()
+        .filter(|club| {
+            club.id != excluded && !rb_data::international::is_national_team(world, club.id)
+        })
+        .map(|club| club.id)
+        .collect()
+}
+
+/// ¿Se puede liberar a `player` de `club` sin romper el plantel?
+///
+/// Nunca baja del mínimo de la carrera ni deja al club sin arquero.
+fn can_release(world: &World, club: TeamId, player: PlayerId) -> bool {
+    let Some(team) = world.team(club) else {
+        return false;
+    };
+    if team.squad.len() <= CAREER_MIN_SQUAD {
+        return false;
+    }
+    let Some(target) = world.player(player) else {
+        return false;
+    };
+    if !target.position.is_goalkeeper() {
+        return true;
+    }
+    let keepers = team
+        .squad
+        .iter()
+        .filter(|id| {
+            world
+                .player(**id)
+                .map(|keeper| keeper.position.is_goalkeeper())
+                .unwrap_or(false)
+        })
+        .count();
+    keepers > MIN_GOALKEEPERS
+}
+
+/// Clubes con excedente de plantel o veteranos de bajo nivel liberan jugadores
+/// al cerrar la temporada, generando un pool real de agentes libres.
+///
+/// Nunca toca `excluded` (tu equipo) ni las selecciones, no deja a un club por
+/// debajo del mínimo de la carrera ni sin arquero, y hace como máximo
+/// [`MAX_RELEASES_PER_CLUB`] liberaciones por club y [`MAX_RELEASES`] en total.
+/// Es determinista: la misma semilla reparte lo mismo.
+pub fn ai_release_surplus(world: &mut World, excluded: TeamId, seed: u64) -> Vec<String> {
+    let mut rng = Rng::from_parts(seed, 0x5E1E_2017);
+    let mut clubs = ai_clubs(world, excluded);
+    clubs.sort();
+    // La semilla decide a quién le toca primero cuando hay más candidatos que
+    // liberaciones, sin romper el determinismo.
+    rng.shuffle(&mut clubs);
+    let mut news = Vec::new();
+    for club_id in clubs {
+        if news.len() >= MAX_RELEASES {
+            break;
+        }
+        let mut released_here = 0;
+        while released_here < MAX_RELEASES_PER_CLUB && news.len() < MAX_RELEASES {
+            let Some(club) = world.team(club_id) else {
+                break;
+            };
+            if club.squad.len() <= CAREER_MIN_SQUAD {
+                break;
+            }
+            let target = ai_squad_target(club);
+            let surplus = club.squad.len() > target;
+            // El peor jugador liberable: bajo overall, veterano y con desempate
+            // por id para que el orden no dependa del hash del mapa.
+            let mut candidates: Vec<(u8, std::cmp::Reverse<u8>, PlayerId)> = club
+                .squad
+                .iter()
+                .filter_map(|id| {
+                    let player = world.player(*id)?;
+                    let veteran = player.age >= VETERAN_AGE
+                        && player.overall() < VETERAN_MAX_OVERALL;
+                    if !(surplus || veteran) || !can_release(world, club_id, *id) {
+                        return None;
+                    }
+                    Some((player.overall(), std::cmp::Reverse(player.age), *id))
+                })
+                .collect();
+            candidates.sort();
+            if candidates.is_empty() {
+                break;
+            }
+            let pool = candidates.len().min(2);
+            let (_, _, player) = candidates[rng.range_usize(0, pool - 1)];
+            let name = world
+                .player(player)
+                .map(|footballer| footballer.name.clone())
+                .unwrap_or_default();
+            if world.transfer_player(player, None).is_err() {
+                break;
+            }
+            news.push(format!("{name} quedó libre"));
+            released_here += 1;
+        }
+    }
+    news
+}
+
+/// Clubes de IA con plantel corto o con un puesto descubierto fichan agentes
+/// libres, pagando su costo con su presupuesto.
+///
+/// Prioriza el puesto que falta (portería primero) y después el mejor conjunto
+/// de overall, edad y encaje. Nunca toca `excluded` (tu equipo) ni las
+/// selecciones, respeta el presupuesto de cada club y hace como máximo
+/// [`MAX_FREE_AGENT_SIGNINGS_PER_CLUB`] fichajes por club y
+/// [`MAX_FREE_AGENT_DEALS`] en total. Devuelve las noticias del mercado.
+pub fn ai_free_agent_round(world: &mut World, excluded: TeamId, seed: u64) -> Vec<String> {
+    let mut rng = Rng::from_parts(seed, 0xF4EE_2017);
+    let mut clubs = ai_clubs(world, excluded);
+    // Los clubes más cortos primero: son los que más necesitan refuerzos.
+    clubs.sort_by_key(|id| {
+        let club = world.team(*id);
+        (
+            club.map(|club| club.squad.len()).unwrap_or(0),
+            std::cmp::Reverse(club.map(|club| club.reputation).unwrap_or(0)),
+            *id,
+        )
+    });
+    let mut news = Vec::new();
+    for club_id in clubs {
+        if news.len() >= MAX_FREE_AGENT_DEALS {
+            break;
+        }
+        let mut signed_here = 0;
+        while signed_here < MAX_FREE_AGENT_SIGNINGS_PER_CLUB
+            && news.len() < MAX_FREE_AGENT_DEALS
+        {
+            let Some(club) = world.team(club_id) else {
+                break;
+            };
+            let target = ai_squad_target(club);
+            let need = squad_position_need(world, club_id);
+            if club.squad.len() >= target && need.is_none() {
+                break;
+            }
+            if club.squad.len() >= MAX_SQUAD_TARGET {
+                break;
+            }
+            let budget = club.budget;
+            let mut candidates: Vec<(i32, PlayerId)> = world
+                .players
+                .values()
+                .filter(|player| player.team.is_none())
+                .filter_map(|player| {
+                    if signing_cost(player) > budget {
+                        return None;
+                    }
+                    Some((free_agent_score(player, need), player.id))
+                })
+                .collect();
+            if candidates.is_empty() {
+                break;
+            }
+            // Si hay un puesto descubierto y agentes que juegan ahí, se elige
+            // entre ellos: la necesidad manda sobre el mejor overall suelto.
+            if let Some(position) = need {
+                let fitting: Vec<(i32, PlayerId)> = candidates
+                    .iter()
+                    .copied()
+                    .filter(|(_, id)| {
+                        world
+                            .player(*id)
+                            .map(|player| player.can_play(position))
+                            .unwrap_or(false)
+                    })
+                    .collect();
+                if !fitting.is_empty() {
+                    candidates = fitting;
+                }
+            }
+            candidates.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+            // Entre los mejores hay margen para que la semilla varíe la ronda.
+            let pool = candidates.len().min(3);
+            let (_, player_id) = candidates[rng.range_usize(0, pool - 1)];
+            let Some(player) = world.player(player_id).cloned() else {
+                break;
+            };
+            let cost = signing_cost(&player);
+            if world.transfer_player(player_id, Some(club_id)).is_err() {
+                break;
+            }
+            if let Some(club) = world.team_mut(club_id) {
+                club.budget = club.budget.saturating_sub(cost);
+            }
+            news.push(format!(
+                "{} (libre) firmó con {} por {}",
+                player.name,
+                team_name(world, club_id),
+                cost
+            ));
+            signed_here += 1;
+        }
+    }
+    news
+}
+
 fn team_name(world: &World, team: TeamId) -> String {
     world
         .team(team)
@@ -1236,5 +1526,211 @@ mod tests {
         market.close_window();
         assert!(market.incoming.is_empty());
         assert!(market.pending_transfers.is_empty());
+    }
+
+    /// Clubes del mundo (sin selecciones), ordenados por id.
+    fn sample_clubs(world: &World) -> Vec<TeamId> {
+        let mut clubs: Vec<TeamId> = world
+            .teams
+            .values()
+            .filter(|team| !rb_data::international::is_national_team(world, team.id))
+            .map(|team| team.id)
+            .collect();
+        clubs.sort();
+        clubs
+    }
+
+    #[test]
+    fn free_agent_round_is_deterministic_and_skips_your_club() {
+        let mut world = World::sample();
+        let clubs = sample_clubs(&world);
+        let excluded = clubs[0];
+        // Pool inicial: dos jugadores liberados de varios clubes.
+        for club in clubs.iter().skip(4).take(8) {
+            let squad = world.team(*club).unwrap().squad.clone();
+            for player in squad.into_iter().take(2) {
+                world.transfer_player(player, None).unwrap();
+            }
+        }
+        let mut twin = world.clone();
+        let excluded_squad = world.team(excluded).unwrap().squad.clone();
+        let excluded_budget = world.team(excluded).unwrap().budget;
+        let news = ai_free_agent_round(&mut world, excluded, 42);
+        let twin_news = ai_free_agent_round(&mut twin, excluded, 42);
+        assert_eq!(news, twin_news);
+        assert!(!news.is_empty());
+        // Tu equipo no ficha ni vende en la ronda.
+        assert_eq!(world.team(excluded).unwrap().squad, excluded_squad);
+        assert_eq!(world.team(excluded).unwrap().budget, excluded_budget);
+        for team in clubs {
+            assert_eq!(
+                world.team(team).unwrap().squad,
+                twin.team(team).unwrap().squad,
+                "la ronda no es determinista para {team:?}"
+            );
+            assert_eq!(
+                world.team(team).unwrap().budget,
+                twin.team(team).unwrap().budget
+            );
+        }
+    }
+
+    #[test]
+    fn free_agent_signings_respect_budget_and_position_need() {
+        let mut world = World::sample();
+        let clubs = sample_clubs(&world);
+        let excluded = clubs[0];
+        let target = clubs[1];
+        // El club objetivo se queda sin arqueros: la necesidad manda.
+        let keepers: Vec<PlayerId> = world
+            .team(target)
+            .unwrap()
+            .squad
+            .iter()
+            .filter(|id| world.player(**id).unwrap().position.is_goalkeeper())
+            .copied()
+            .collect();
+        assert!(keepers.len() >= 2);
+        for keeper in keepers {
+            world.transfer_player(keeper, None).unwrap();
+        }
+        for club in &clubs {
+            world.team_mut(*club).unwrap().budget = 0;
+        }
+        world.team_mut(target).unwrap().budget = 100_000;
+        let budget = world.team(target).unwrap().budget;
+        let news = ai_free_agent_round(&mut world, excluded, 7);
+        assert!(news.iter().any(|line| line.contains("(libre) firmó con")));
+        let keepers_after = world
+            .team(target)
+            .unwrap()
+            .squad
+            .iter()
+            .filter(|id| world.player(**id).unwrap().position.is_goalkeeper())
+            .count();
+        assert!(keepers_after >= 2, "fichó para cubrir la portería");
+        assert!(world.team(target).unwrap().budget < budget);
+
+        // Con agentes libres pero sin presupuesto no se ficha a nadie.
+        let mut poor = World::sample();
+        let victim = poor.team(clubs[3]).unwrap().squad[0];
+        poor.transfer_player(victim, None).unwrap();
+        for club in sample_clubs(&poor) {
+            poor.team_mut(club).unwrap().budget = 0;
+        }
+        let news = ai_free_agent_round(&mut poor, excluded, 7);
+        assert!(news.is_empty());
+        assert_eq!(poor.player(victim).unwrap().team, None);
+    }
+
+    #[test]
+    fn release_surplus_frees_players_without_breaking_squads() {
+        let mut world = World::sample();
+        let clubs = sample_clubs(&world);
+        let excluded = clubs[0];
+        let target = clubs[1];
+        // Plantel inflado con veteranos flojos clonados del peor jugador.
+        let template = world
+            .players
+            .values()
+            .min_by_key(|player| player.overall())
+            .unwrap()
+            .clone();
+        let mut added = Vec::new();
+        for index in 0..8u8 {
+            let mut player = template.clone();
+            player.id = PlayerId(0);
+            player.team = Some(target);
+            player.age = 34;
+            player.number = 40 + index;
+            added.push(world.add_player(player));
+        }
+        let before = world.team(target).unwrap().squad.len();
+        let free_before = world.players.values().filter(|player| player.team.is_none()).count();
+        // Sólo el club objetivo tiene excedente o veteranos: el resto queda
+        // joven para que la ronda no gaste el cupo en otros clubes.
+        let target_squad = world.team(target).unwrap().squad.clone();
+        for player in world.players.values_mut() {
+            if !target_squad.contains(&player.id) {
+                player.age = 25;
+            }
+        }
+        let mut twin = world.clone();
+        let news = ai_release_surplus(&mut world, excluded, 3);
+        let twin_news = ai_release_surplus(&mut twin, excluded, 3);
+        assert_eq!(news, twin_news);
+        assert!(!news.is_empty());
+        let after = world.team(target).unwrap().squad.len();
+        assert!(after < before);
+        assert!(after >= CAREER_MIN_SQUAD);
+        // Nunca se queda sin arquero ni rompe el mundo.
+        assert!(world
+            .team(target)
+            .unwrap()
+            .squad
+            .iter()
+            .any(|id| world.player(*id).unwrap().position.is_goalkeeper()));
+        assert!(world.validate().is_empty());
+        assert!(
+            world.players.values().filter(|player| player.team.is_none()).count() > free_before
+        );
+        // Los liberados vuelven al pool y se pueden fichar otra vez.
+        let released: Vec<PlayerId> = added
+            .iter()
+            .copied()
+            .filter(|id| world.player(*id).unwrap().team.is_none())
+            .collect();
+        assert!(!released.is_empty());
+        assert!(world.transfer_player(released[0], Some(clubs[2])).is_ok());
+    }
+
+    #[test]
+    fn free_agents_stay_callup_eligible_and_never_join_a_selection() {
+        let mut world = World::sample();
+        let clubs = sample_clubs(&world);
+        let excluded = clubs[0];
+        let selection = world
+            .teams
+            .values()
+            .find(|team| rb_data::international::is_national_team(&world, team.id))
+            .unwrap()
+            .id;
+        // Un jugador elegible por nacionalidad que queda libre.
+        let eligible = world
+            .players
+            .values()
+            .find(|player| {
+                player
+                    .team
+                    .map(|team| team != excluded && !rb_data::international::is_national_team(&world, team))
+                    .unwrap_or(false)
+                    && rb_data::international::player_eligible(&world, selection, player.id)
+            })
+            .map(|player| player.id)
+            .unwrap();
+        world.transfer_player(eligible, None).unwrap();
+        assert!(rb_data::international::player_eligible(
+            &world,
+            selection,
+            eligible
+        ));
+        // Nunca se puede fichar a una selección.
+        assert!(world.transfer_player(eligible, Some(selection)).is_err());
+
+        let national_squads: Vec<(TeamId, Vec<PlayerId>)> = world
+            .teams
+            .values()
+            .filter(|team| rb_data::international::is_national_team(&world, team.id))
+            .map(|team| (team.id, team.squad.clone()))
+            .collect();
+        ai_release_surplus(&mut world, excluded, 11);
+        ai_free_agent_round(&mut world, excluded, 12);
+        for (team, squad) in national_squads {
+            assert_eq!(
+                world.team(team).unwrap().squad,
+                squad,
+                "la selección {team:?} no ficha en el mercado"
+            );
+        }
     }
 }

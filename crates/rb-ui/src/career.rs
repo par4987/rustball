@@ -88,10 +88,11 @@ use crate::match_mode::{shootout, simulate_match_with_plans};
 use crate::national::{self, InjectedResult, NationalRecord};
 use crate::save::sanitize_name;
 use crate::transfers::{
-    ai_transfer_round, asking_price, generate_incoming_offers, negotiate_contract, negotiate_fee,
-    performance_index, ContractDemand, ContractOffer, FeeReply, LoanDeal, NegotiationReply,
-    OfferKind, OfferStatus, PendingRenewal, PendingTransfer, TransferMarket, TransferOffer,
-    TransferWindow, LOAN_FEE_PERCENT, LOAN_WAGE_SHARE, MAX_AI_DEALS, MAX_INCOMING_OFFERS,
+    ai_free_agent_round, ai_release_surplus, ai_transfer_round, asking_price,
+    generate_incoming_offers, negotiate_contract, negotiate_fee, performance_index,
+    ContractDemand, ContractOffer, FeeReply, LoanDeal, NegotiationReply, OfferKind, OfferStatus,
+    PendingRenewal, PendingTransfer, TransferMarket, TransferOffer, TransferWindow,
+    LOAN_FEE_PERCENT, LOAN_WAGE_SHARE, MAX_AI_DEALS, MAX_INCOMING_OFFERS,
 };
 
 // ---------------------------------------------------------------------------
@@ -1649,12 +1650,24 @@ impl Career {
         self.market.ledger.wages = wage_bill;
         self.market.ledger.season_income = season_income;
         self.market.ledger.prize = award.budget;
-        let ai_news = ai_transfer_round(
+        let mut ai_news = ai_transfer_round(
             world,
             self.team,
             self.seed ^ self.season as u64,
             MAX_AI_DEALS,
         );
+        // Mercado de agentes libres: los clubes de IA sueltan excedentes y
+        // veteranos y después fichan lo que necesitan, sin tocar tu equipo.
+        ai_news.extend(ai_release_surplus(
+            world,
+            self.team,
+            self.seed ^ (self.season as u64) ^ 0x5E1E_2017,
+        ));
+        ai_news.extend(ai_free_agent_round(
+            world,
+            self.team,
+            self.seed ^ (self.season as u64) ^ 0xF4EE_2017,
+        ));
 
         // Contratos: pasa una temporada. Los que vencen se van si el plantel
         // tiene margen; si no, la dirigencia renueva para no romper el mínimo.

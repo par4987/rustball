@@ -441,6 +441,12 @@ fn detail_lines(state: &AppState) -> Vec<String> {
                 for loan in &career.market.loans {
                     lines.push(format!("· cesión: {}", loan.label(&state.world)));
                 }
+                if !career.market.news.is_empty() {
+                    lines.push("Últimas noticias del mercado:".into());
+                    for item in career.market.news.iter().rev().take(4) {
+                        lines.push(format!("· {item}"));
+                    }
+                }
                 lines.push(
                     "Fichar es directo; negociar puede bajar el precio y pedir una cesión cuesta menos."
                         .into(),
