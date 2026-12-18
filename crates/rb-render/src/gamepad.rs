@@ -1,9 +1,10 @@
-//! Entrada de gamepad: XInput cargado dinámicamente en tiempo de ejecución.
+//! Entrada de gamepad: XInput en Windows y evdev en Linux.
 //!
 //! En Windows se resuelve `XInputGetState` con `LoadLibraryW`/`GetProcAddress`
 //! sobre `xinput1_4.dll` (con `xinput1_3.dll` como respaldo), así que no hace
-//! falta enlazar contra la import library. En otras plataformas el módulo
-//! compila igual y [`poll_gamepads`] devuelve siempre `None`.
+//! falta enlazar contra la import library. En Linux se leen los dispositivos
+//! `/dev/input/event*` (requiere permiso: grupo `input` o regla udev) y en el
+//! resto de las plataformas [`poll_gamepads`] devuelve siempre `None`.
 //!
 //! Convenciones: sticks en -1..=1 con deadzone radial, X a la derecha e Y hacia
 //! arriba (igual que XInput); gatillos en 0..=1; hasta [`MAX_GAMEPADS`] mandos.
@@ -435,7 +436,12 @@ fn read_raw_gamepad(index: usize) -> Option<RawGamepadState> {
     platform::read_raw_gamepad(index)
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "linux")]
+fn read_raw_gamepad(index: usize) -> Option<RawGamepadState> {
+    platform_linux::read_raw_gamepad(index)
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
 fn read_raw_gamepad(_index: usize) -> Option<RawGamepadState> {
     None
 }
@@ -614,6 +620,560 @@ mod platform {
     }
 }
 
+#[cfg(target_os = "linux")]
+mod platform_linux {
+    //! Entrada de gamepad en Linux por evdev (`/dev/input/event*`), sin crates.
+    //!
+    //! Los dispositivos se abren en modo no bloqueante y se traducen los
+    //! eventos crudos a [`RawGamepadState`] (la misma estructura que llena
+    //! XInput en Windows); el mapeo a `GamepadState` y las deadzones son código
+    //! compartido.
+    //!
+    //! Requiere permiso de lectura sobre los dispositivos: el usuario debe
+    //! pertenecer al grupo `input` (o existir una regla udev/uaccess que lo
+    //! permita). Sin permiso simplemente no se detecta ningún mando.
+
+    use std::cell::RefCell;
+    use std::ffi::{c_int, c_ulong};
+    use std::fs::{File, OpenOptions};
+    use std::io::{ErrorKind, Read};
+    use std::os::unix::fs::OpenOptionsExt;
+    use std::os::unix::io::AsRawFd;
+    use std::path::{Path, PathBuf};
+
+    use super::{
+        RawGamepadState, BUTTON_A, BUTTON_B, BUTTON_BACK, BUTTON_DPAD_DOWN, BUTTON_DPAD_LEFT,
+        BUTTON_DPAD_RIGHT, BUTTON_DPAD_UP, BUTTON_LEFT_SHOULDER, BUTTON_LEFT_THUMB,
+        BUTTON_RIGHT_SHOULDER, BUTTON_RIGHT_THUMB, BUTTON_START, BUTTON_X, BUTTON_Y, MAX_GAMEPADS,
+    };
+
+    /// `O_NONBLOCK`: las lecturas no frenan el bucle del juego.
+    const O_NONBLOCK: i32 = 0o4000;
+
+    // Tipos y códigos de evento de Linux (`input-event-codes.h`).
+    const EV_KEY: u16 = 0x01;
+    const EV_ABS: u16 = 0x03;
+
+    const ABS_X: u16 = 0x00;
+    const ABS_Y: u16 = 0x01;
+    const ABS_Z: u16 = 0x02;
+    const ABS_RX: u16 = 0x03;
+    const ABS_RY: u16 = 0x04;
+    const ABS_RZ: u16 = 0x05;
+    const ABS_HAT0X: u16 = 0x10;
+    const ABS_HAT0Y: u16 = 0x11;
+
+    const BTN_TRIGGER: u16 = 0x120;
+    const BTN_SOUTH: u16 = 0x130;
+    const BTN_EAST: u16 = 0x131;
+    const BTN_NORTH: u16 = 0x133;
+    const BTN_WEST: u16 = 0x134;
+    const BTN_TL: u16 = 0x136;
+    const BTN_TR: u16 = 0x137;
+    const BTN_SELECT: u16 = 0x13a;
+    const BTN_START: u16 = 0x13b;
+    const BTN_THUMBL: u16 = 0x13d;
+    const BTN_THUMBR: u16 = 0x13e;
+    const BTN_DPAD_UP: u16 = 0x220;
+    const BTN_DPAD_DOWN: u16 = 0x221;
+    const BTN_DPAD_LEFT: u16 = 0x222;
+    const BTN_DPAD_RIGHT: u16 = 0x223;
+
+    extern "C" {
+        fn ioctl(fd: c_int, request: c_ulong, ...) -> c_int;
+    }
+
+    /// `_IOC` de Linux: arma el número de un ioctl.
+    const fn ioc(direction: u64, kind: u8, number: u8, size: usize) -> c_ulong {
+        ((direction << 30) | ((size as u64) << 16) | ((kind as u64) << 8) | number as u64) as c_ulong
+    }
+
+    const IOC_READ: u64 = 2;
+
+    /// `EVIOCGBIT(ev, len)`: bitset de códigos soportados por tipo de evento.
+    const fn eviocgbit(event: u16, len: usize) -> c_ulong {
+        ioc(IOC_READ, b'E', 0x20 + event as u8, len)
+    }
+
+    /// `EVIOCGABS(abs)`: rango del eje (`struct input_absinfo`, 6 enteros).
+    const fn eviocgabs(axis: u16) -> c_ulong {
+        ioc(IOC_READ, b'E', 0x40 + axis as u8, std::mem::size_of::<AbsInfo>())
+    }
+
+    /// `struct input_absinfo` de Linux.
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    #[allow(dead_code)]
+    struct AbsInfo {
+        value: i32,
+        minimum: i32,
+        maximum: i32,
+        fuzz: i32,
+        flat: i32,
+        resolution: i32,
+    }
+
+    /// Llama un ioctl que escribe una estructura en `out`.
+    fn ioctl_get<T>(file: &File, request: c_ulong, out: &mut T) -> bool {
+        // SAFETY: `out` es válido y el request corresponde a su tipo y tamaño.
+        unsafe { ioctl(file.as_raw_fd(), request, out as *mut T) >= 0 }
+    }
+
+    const TIMEVAL_BYTES: usize = 2 * std::mem::size_of::<usize>();
+
+    /// `struct input_event` de Linux (24 bytes en 64-bit, 16 en 32-bit).
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct InputEvent {
+        #[allow(dead_code)]
+        time: [u8; TIMEVAL_BYTES],
+        kind: u16,
+        code: u16,
+        value: i32,
+    }
+
+    /// Itera los `input_event` completos de un buffer leído.
+    fn events(buffer: &[u8]) -> impl Iterator<Item = InputEvent> + '_ {
+        let size = std::mem::size_of::<InputEvent>();
+        buffer.chunks_exact(size).map(move |chunk| {
+            // SAFETY: `chunk` tiene exactamente el tamaño de `InputEvent`; el
+            // origen puede no estar alineado, así que se copia sin alineación.
+            unsafe { std::ptr::read_unaligned(chunk.as_ptr() as *const InputEvent) }
+        })
+    }
+
+    /// `true` si el bit `index` está prendido en un bitset estilo evdev.
+    fn has_bit(bits: &[u8], index: u16) -> bool {
+        bits.get(index as usize / 8)
+            .is_some_and(|byte| byte & (1 << (index % 8)) != 0)
+    }
+
+    /// Rango de un eje reportado por el dispositivo.
+    #[derive(Clone, Copy)]
+    struct AxisRange {
+        minimum: i32,
+        maximum: i32,
+    }
+
+    impl AxisRange {
+        const STICK: AxisRange = AxisRange {
+            minimum: -32768,
+            maximum: 32767,
+        };
+        const TRIGGER: AxisRange = AxisRange {
+            minimum: 0,
+            maximum: 255,
+        };
+    }
+
+    /// Rangos de los ejes del mando.
+    #[derive(Clone, Copy)]
+    struct AxisRanges {
+        x: AxisRange,
+        y: AxisRange,
+        rx: AxisRange,
+        ry: AxisRange,
+        z: AxisRange,
+        rz: AxisRange,
+    }
+
+    impl Default for AxisRanges {
+        fn default() -> Self {
+            Self {
+                x: AxisRange::STICK,
+                y: AxisRange::STICK,
+                rx: AxisRange::STICK,
+                ry: AxisRange::STICK,
+                z: AxisRange::TRIGGER,
+                rz: AxisRange::TRIGGER,
+            }
+        }
+    }
+
+    impl AxisRanges {
+        /// Consulta los rangos reales con `EVIOCGABS` (si el eje no existe
+        /// queda el valor por defecto).
+        fn query(file: &File) -> Self {
+            let axis = |code: u16, default: AxisRange| {
+                let mut info = AbsInfo::default();
+                if ioctl_get(file, eviocgabs(code), &mut info) && info.maximum > info.minimum {
+                    AxisRange {
+                        minimum: info.minimum,
+                        maximum: info.maximum,
+                    }
+                } else {
+                    default
+                }
+            };
+            Self {
+                x: axis(ABS_X, AxisRange::STICK),
+                y: axis(ABS_Y, AxisRange::STICK),
+                rx: axis(ABS_RX, AxisRange::STICK),
+                ry: axis(ABS_RY, AxisRange::STICK),
+                z: axis(ABS_Z, AxisRange::TRIGGER),
+                rz: axis(ABS_RZ, AxisRange::TRIGGER),
+            }
+        }
+    }
+
+    /// Eje crudo a la escala de XInput (-32768..=32767).
+    fn scale_axis(value: i32, range: AxisRange) -> i16 {
+        let span = range.maximum.saturating_sub(range.minimum) as i64;
+        if span <= 0 {
+            return value.clamp(i16::MIN as i32, i16::MAX as i32) as i16;
+        }
+        ((value - range.minimum) as i64 * 65535 / span - 32768).clamp(-32768, 32767) as i16
+    }
+
+    /// Gatillo crudo (cualquier rango) a 0..=255.
+    fn scale_trigger(value: i32, range: AxisRange) -> u8 {
+        let span = range.maximum.saturating_sub(range.minimum) as i64;
+        if span <= 0 {
+            return value.clamp(0, 255) as u8;
+        }
+        ((value - range.minimum) as i64 * 255 / span).clamp(0, 255) as u8
+    }
+
+    /// Estado de un mando: eventos evdev traducidos a XInput.
+    ///
+    /// No toca archivos: se testea con eventos sintéticos.
+    struct PadState {
+        raw: RawGamepadState,
+        hat: (i32, i32),
+        ranges: AxisRanges,
+    }
+
+    impl Default for PadState {
+        fn default() -> Self {
+            Self {
+                raw: RawGamepadState::default(),
+                hat: (0, 0),
+                ranges: AxisRanges::default(),
+            }
+        }
+    }
+
+    impl PadState {
+        /// Aplica un evento `EV_KEY`.
+        fn on_key(&mut self, code: u16, pressed: bool) {
+            let bit = match code {
+                BTN_SOUTH => BUTTON_A,
+                BTN_EAST => BUTTON_B,
+                BTN_WEST => BUTTON_X,
+                BTN_NORTH => BUTTON_Y,
+                BTN_TL => BUTTON_LEFT_SHOULDER,
+                BTN_TR => BUTTON_RIGHT_SHOULDER,
+                BTN_SELECT => BUTTON_BACK,
+                BTN_START => BUTTON_START,
+                BTN_THUMBL => BUTTON_LEFT_THUMB,
+                BTN_THUMBR => BUTTON_RIGHT_THUMB,
+                BTN_DPAD_UP => BUTTON_DPAD_UP,
+                BTN_DPAD_DOWN => BUTTON_DPAD_DOWN,
+                BTN_DPAD_LEFT => BUTTON_DPAD_LEFT,
+                BTN_DPAD_RIGHT => BUTTON_DPAD_RIGHT,
+                _ => return,
+            };
+            set_bit(&mut self.raw.buttons, bit, pressed);
+        }
+
+        /// Aplica un evento `EV_ABS`.
+        fn on_abs(&mut self, code: u16, value: i32) {
+            match code {
+                ABS_X => self.raw.left_thumb_x = scale_axis(value, self.ranges.x),
+                // evdev: Y crece hacia abajo; XInput: Y positivo hacia arriba.
+                ABS_Y => self.raw.left_thumb_y = scale_axis(value, self.ranges.y).saturating_neg(),
+                ABS_RX => self.raw.right_thumb_x = scale_axis(value, self.ranges.rx),
+                ABS_RY => self.raw.right_thumb_y = scale_axis(value, self.ranges.ry).saturating_neg(),
+                ABS_Z => self.raw.left_trigger = scale_trigger(value, self.ranges.z),
+                ABS_RZ => self.raw.right_trigger = scale_trigger(value, self.ranges.rz),
+                ABS_HAT0X => {
+                    self.hat.0 = value;
+                    self.apply_hat();
+                }
+                ABS_HAT0Y => {
+                    self.hat.1 = value;
+                    self.apply_hat();
+                }
+                _ => {}
+            }
+        }
+
+        /// Refleja la cruz (hat) en los bits de D-pad.
+        fn apply_hat(&mut self) {
+            let (x, y) = self.hat;
+            for (bit, pressed) in [
+                (BUTTON_DPAD_UP, y < 0),
+                (BUTTON_DPAD_DOWN, y > 0),
+                (BUTTON_DPAD_LEFT, x < 0),
+                (BUTTON_DPAD_RIGHT, x > 0),
+            ] {
+                set_bit(&mut self.raw.buttons, bit, pressed);
+            }
+        }
+    }
+
+    /// Prende o apaga un bit de botón.
+    fn set_bit(bits: &mut u16, bit: u16, pressed: bool) {
+        if pressed {
+            *bits |= bit;
+        } else {
+            *bits &= !bit;
+        }
+    }
+
+    /// Dispositivo abierto y su estado.
+    struct Pad {
+        path: PathBuf,
+        file: File,
+        state: PadState,
+    }
+
+    impl Pad {
+        /// Abre el dispositivo si se puede leer y es un mando.
+        fn open(path: &Path) -> Option<Pad> {
+            let file = OpenOptions::new()
+                .read(true)
+                .custom_flags(O_NONBLOCK)
+                .open(path)
+                .ok()?;
+            if !is_gamepad(&file) {
+                return None;
+            }
+            Some(Pad {
+                path: path.to_path_buf(),
+                state: PadState {
+                    ranges: AxisRanges::query(&file),
+                    ..PadState::default()
+                },
+                file,
+            })
+        }
+
+        /// Drena los eventos pendientes y devuelve el estado actual.
+        /// `None` si el dispositivo desapareció.
+        fn poll(&mut self) -> Option<RawGamepadState> {
+            let mut buffer = [0u8; std::mem::size_of::<InputEvent>() * 64];
+            loop {
+                match self.file.read(&mut buffer) {
+                    Ok(0) => return None,
+                    Ok(read) => {
+                        for event in events(&buffer[..read]) {
+                            match event.kind {
+                                EV_KEY => self.state.on_key(event.code, event.value != 0),
+                                EV_ABS => self.state.on_abs(event.code, event.value),
+                                _ => {}
+                            }
+                        }
+                    }
+                    Err(error) if error.kind() == ErrorKind::WouldBlock => break,
+                    Err(_) => return None,
+                }
+            }
+            Some(self.state.raw)
+        }
+    }
+
+    /// `true` si el dispositivo expone sticks y botones de mando.
+    fn is_gamepad(file: &File) -> bool {
+        let mut types = [0u8; 8];
+        if !ioctl_get(file, eviocgbit(0, types.len()), &mut types) {
+            return false;
+        }
+        if !has_bit(&types, EV_ABS) || !has_bit(&types, EV_KEY) {
+            return false;
+        }
+        let mut axes = [0u8; 8];
+        if !ioctl_get(file, eviocgbit(EV_ABS, axes.len()), &mut axes)
+            || !has_bit(&axes, ABS_X)
+            || !has_bit(&axes, ABS_Y)
+        {
+            return false;
+        }
+        let mut keys = [0u8; 96];
+        if !ioctl_get(file, eviocgbit(EV_KEY, keys.len()), &mut keys) {
+            return false;
+        }
+        has_bit(&keys, BTN_SOUTH) || has_bit(&keys, BTN_TRIGGER)
+    }
+
+    thread_local! {
+        /// Mandos abiertos de este hilo (la API es polling desde el bucle).
+        static PADS: RefCell<PadSet> = const { RefCell::new(PadSet::new()) };
+    }
+
+    /// Mandos detectados, con re-escaneo para hot-plug.
+    struct PadSet {
+        pads: Vec<Pad>,
+        scans: u32,
+        scanned: bool,
+    }
+
+    impl PadSet {
+        const fn new() -> PadSet {
+            PadSet {
+                pads: Vec::new(),
+                scans: 0,
+                scanned: false,
+            }
+        }
+
+        /// Reescanea `/dev/input` al arrancar y cada ~2 s si faltan mandos.
+        fn refresh(&mut self) {
+            let rescan =
+                !self.scanned || (self.pads.len() < MAX_GAMEPADS && self.scans % 120 == 0);
+            self.scans = self.scans.wrapping_add(1);
+            if !rescan {
+                return;
+            }
+            self.scanned = true;
+            for path in event_devices() {
+                if self.pads.len() >= MAX_GAMEPADS {
+                    break;
+                }
+                if self.pads.iter().any(|pad| pad.path == path) {
+                    continue;
+                }
+                if let Some(pad) = Pad::open(&path) {
+                    self.pads.push(pad);
+                }
+            }
+        }
+    }
+
+    /// Rutas `/dev/input/event*` ordenadas.
+    fn event_devices() -> Vec<PathBuf> {
+        let Ok(entries) = std::fs::read_dir("/dev/input") else {
+            return Vec::new();
+        };
+        let mut paths: Vec<PathBuf> = entries
+            .flatten()
+            .map(|entry| entry.path())
+            .filter(|path| {
+                path.file_name()
+                    .is_some_and(|name| name.to_string_lossy().starts_with("event"))
+            })
+            .collect();
+        paths.sort();
+        paths
+    }
+
+    /// Estado crudo del mando `index`, si hay uno conectado.
+    pub(super) fn read_raw_gamepad(index: usize) -> Option<RawGamepadState> {
+        PADS.with(|pads| {
+            let mut pads = pads.borrow_mut();
+            pads.refresh();
+            let state = pads.pads.get_mut(index)?.poll();
+            if state.is_none() {
+                // Desconectado: se libera el lugar para el próximo refresh.
+                pads.pads.remove(index);
+            }
+            state
+        })
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn input_event_layout_matches_the_kernel() {
+            let expected = if std::mem::size_of::<usize>() == 8 {
+                24
+            } else {
+                16
+            };
+            assert_eq!(std::mem::size_of::<InputEvent>(), expected);
+        }
+
+        #[test]
+        fn button_events_fill_the_xinput_bits() {
+            let mut state = PadState::default();
+            state.on_key(BTN_SOUTH, true);
+            state.on_key(BTN_TL, true);
+            assert_eq!(state.raw.buttons & BUTTON_A, BUTTON_A);
+            assert_eq!(
+                state.raw.buttons & BUTTON_LEFT_SHOULDER,
+                BUTTON_LEFT_SHOULDER
+            );
+            state.on_key(BTN_SOUTH, false);
+            assert_eq!(state.raw.buttons & BUTTON_A, 0);
+        }
+
+        #[test]
+        fn hat_becomes_dpad_bits() {
+            let mut state = PadState::default();
+            state.on_abs(ABS_HAT0X, -1);
+            assert_eq!(state.raw.buttons & BUTTON_DPAD_LEFT, BUTTON_DPAD_LEFT);
+            state.on_abs(ABS_HAT0X, 0);
+            assert_eq!(state.raw.buttons & BUTTON_DPAD_LEFT, 0);
+            state.on_abs(ABS_HAT0Y, 1);
+            assert_eq!(state.raw.buttons & BUTTON_DPAD_DOWN, BUTTON_DPAD_DOWN);
+        }
+
+        #[test]
+        fn sticks_map_to_the_full_xinput_range() {
+            let mut state = PadState::default();
+            state.on_abs(ABS_X, 32767);
+            assert_eq!(state.raw.left_thumb_x, 32767);
+            state.on_abs(ABS_X, -32768);
+            assert_eq!(state.raw.left_thumb_x, -32768);
+        }
+
+        #[test]
+        fn y_axis_is_inverted_to_xinput_convention() {
+            let mut state = PadState::default();
+            // En evdev Y crece hacia abajo; XInput espera positivo hacia arriba.
+            state.on_abs(ABS_Y, 32767);
+            assert_eq!(state.raw.left_thumb_y, -32767);
+        }
+
+        #[test]
+        fn unusual_axis_ranges_are_rescaled() {
+            let mut state = PadState::default();
+            state.ranges.x = AxisRange {
+                minimum: 0,
+                maximum: 1023,
+            };
+            state.on_abs(ABS_X, 1023);
+            assert_eq!(state.raw.left_thumb_x, 32767);
+            state.on_abs(ABS_X, 0);
+            assert_eq!(state.raw.left_thumb_x, -32768);
+            state.on_abs(ABS_X, 511);
+            assert!(state.raw.left_thumb_x.abs() < 64);
+        }
+
+        #[test]
+        fn triggers_use_0_to_255() {
+            let mut state = PadState::default();
+            state.on_abs(ABS_Z, 255);
+            assert_eq!(state.raw.left_trigger, 255);
+            state.on_abs(ABS_RZ, 0);
+            assert_eq!(state.raw.right_trigger, 0);
+        }
+
+        #[test]
+        fn event_buffer_parses_complete_records_only() {
+            let event = InputEvent {
+                time: [0; TIMEVAL_BYTES],
+                kind: EV_KEY,
+                code: BTN_SOUTH,
+                value: 1,
+            };
+            // SAFETY: `event` es válido y su tamaño es el del struct.
+            let bytes = unsafe {
+                std::slice::from_raw_parts(
+                    &event as *const InputEvent as *const u8,
+                    std::mem::size_of::<InputEvent>(),
+                )
+            };
+            let mut buffer = bytes.to_vec();
+            buffer.extend_from_slice(&[0xAA, 0xBB]); // resto incompleto: se ignora
+            let parsed: Vec<InputEvent> = events(&buffer).collect();
+            assert_eq!(parsed.len(), 1);
+            assert_eq!(parsed[0].code, BTN_SOUTH);
+        }
+    }
+}
 #[cfg(test)]
 mod tests {
     use super::*;
