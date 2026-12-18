@@ -382,7 +382,7 @@ fn build_sample_world_raw() -> World {
     world.add_competition(ascenso);
 
     // --- Torneos de selecciones (Mundial, Copa América y amistosos) ---
-    crate::international::build_international(&mut world);
+    world.ensure_international();
 
     // --- Ligas nacionales inspiradas en Argentina, Brasil y Europa ---
     // Van al final a propósito: así el RNG del resto del mundo no cambia y todo

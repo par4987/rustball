@@ -5,7 +5,8 @@ use std::path::Path;
 
 use rb_core::json::Json;
 
-use crate::jsonable::{field, as_array, Jsonable};
+use crate::international::InternationalState;
+use crate::jsonable::{as_array, field, Jsonable};
 use crate::model::*;
 
 pub const WORLD_VERSION: u32 = 1;
@@ -46,6 +47,11 @@ pub struct World {
     pub teams: BTreeMap<TeamId, Team>,
     pub players: BTreeMap<PlayerId, Player>,
     pub competitions: BTreeMap<CompetitionId, Competition>,
+    /// Estado internacional (selecciones, convocatorias y ediciones).
+    ///
+    /// En el JSON es un campo **opcional**: los guardados viejos no lo tienen y
+    /// arrancan con el estado vacío por defecto.
+    pub international: InternationalState,
     pub next_team_id: u32,
     pub next_player_id: u32,
     pub next_competition_id: u32,
@@ -66,6 +72,7 @@ impl World {
             teams: BTreeMap::new(),
             players: BTreeMap::new(),
             competitions: BTreeMap::new(),
+            international: InternationalState::default(),
             next_team_id: 1,
             next_player_id: 1,
             next_competition_id: 1,
@@ -108,6 +115,30 @@ impl World {
             .collect();
         out.sort_by_key(|p| p.number);
         out
+    }
+
+    /// Jugadores que representan a `team` en un partido.
+    ///
+    /// Para un club (o una selección sin convocatoria válida) es
+    /// [`Self::players_of`], es decir, los jugadores que pertenecen al equipo.
+    /// Para una selección con convocatoria válida son los convocados, que
+    /// pueden pertenecer a clubes distintos o estar libres: ver
+    /// [`crate::international::NationalSquad::is_ready`].
+    ///
+    /// El orden es el de la convocatoria (por id) o el de `players_of` (por
+    /// dorsal) según el caso.
+    pub fn match_squad(&self, team: TeamId) -> Vec<PlayerId> {
+        if crate::international::is_national_team(self, team) {
+            if let Some(squad) = self.international.squad(team) {
+                if squad.is_ready(self) {
+                    return squad.players.clone();
+                }
+            }
+        }
+        self.players_of(team)
+            .iter()
+            .map(|player| player.id)
+            .collect()
     }
 
     pub fn teams_of(&self, competition: CompetitionId) -> Vec<&Team> {
@@ -226,6 +257,7 @@ impl World {
         for competition in self.competitions.values_mut() {
             competition.teams.retain(|t| *t != id);
         }
+        self.international.remove_team(id);
         self.teams.remove(&id)
     }
 
@@ -255,6 +287,7 @@ impl World {
                     team.squad.retain(|p| *p != id);
                 }
             }
+            self.international.remove_player(id);
             Some(player)
         } else {
             None
@@ -262,12 +295,22 @@ impl World {
     }
 
     /// Transfiere un jugador (o lo deja libre con `to = None`).
+    ///
+    /// Una selección nacional nunca es destino: no ficha ni compra jugadores,
+    /// se arma con la convocatoria (`World::call_up`). El editor de la interfaz
+    /// (`rb-ui`) tiene que rechazar la misma operación.
     pub fn transfer_player(&mut self, player: PlayerId, to: Option<TeamId>) -> Result<(), String> {
-        let from = self
-            .players
-            .get(&player)
-            .ok_or("jugador inexistente")?
-            .team;
+        let from = self.players.get(&player).ok_or("jugador inexistente")?.team;
+        if let Some(team) = to {
+            if crate::international::is_national_team(self, team) {
+                return Err(
+                    "una selección nacional no ficha jugadores: usá la convocatoria".into(),
+                );
+            }
+            if !self.teams.contains_key(&team) {
+                return Err("equipo destino inexistente".into());
+            }
+        }
         if let Some(team) = from {
             if let Some(t) = self.teams.get_mut(&team) {
                 t.squad.retain(|p| *p != player);
@@ -606,6 +649,8 @@ impl World {
             }
         }
 
+        problems.extend(self.international.validate(self));
+
         problems
     }
 
@@ -639,6 +684,7 @@ impl World {
                 "next_competition_id".into(),
                 Json::Num(self.next_competition_id as f64),
             ),
+            ("international".into(), self.international.to_json()),
         ])
     }
 
@@ -662,6 +708,11 @@ impl World {
             teams: teams.into_iter().map(|t| (t.id, t)).collect(),
             players: players.into_iter().map(|p| (p.id, p)).collect(),
             competitions: competitions.into_iter().map(|c| (c.id, c)).collect(),
+            // Campo opcional: un guardado viejo no lo tiene y arranca vacío.
+            international: match j.get("international") {
+                Some(value) => InternationalState::from_json(value)?,
+                None => InternationalState::default(),
+            },
             next_team_id: 1,
             next_player_id: 1,
             next_competition_id: 1,

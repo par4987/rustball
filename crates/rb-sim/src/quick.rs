@@ -30,7 +30,13 @@ impl TeamStrength {
 
 /// Fuerza del equipo a partir de sus 11 mejores jugadores.
 pub fn team_strength(world: &World, team: TeamId) -> TeamStrength {
-    let mut squad: Vec<&rb_data::Player> = world.players_of(team);
+    // `match_squad` resuelve la convocatoria de una selección y, para clubes,
+    // sigue devolviendo el plantel del club.
+    let mut squad: Vec<&rb_data::Player> = world
+        .match_squad(team)
+        .into_iter()
+        .filter_map(|id| world.player(id))
+        .collect();
     if squad.is_empty() {
         let rep = world.team(team).map(|t| t.reputation as f32).unwrap_or(55.0);
         return TeamStrength::from_ratings(rep);
@@ -261,5 +267,32 @@ mod tests {
             }
         }
         assert!(strong_wins > weak_wins, "{strong_wins} vs {weak_wins}");
+    }
+
+    #[test]
+    fn team_strength_uses_national_callups() {
+        let mut world = World::empty();
+        let selection = world.create_team("Argentina");
+        world.team_mut(selection).unwrap().reputation = 1;
+        let club = world.create_team("Club");
+        // Sin plantel propio ni convocatoria cae a la reputación.
+        assert_eq!(team_strength(&world, selection).overall, 1.0);
+
+        for number in 1..=11 {
+            let mut player = rb_data::generate_player(
+                club,
+                rb_data::Position::Cmf,
+                number,
+                &format!("Jugador {number}"),
+            );
+            player.nationality = "Argentina".into();
+            let id = world.add_player(player);
+            world.call_up(selection, id).unwrap();
+        }
+        let strength = team_strength(&world, selection);
+        assert!(
+            strength.overall > 40.0,
+            "debería usar la convocatoria: {strength:?}"
+        );
     }
 }

@@ -521,7 +521,13 @@ pub fn build_match_team(
         Formation::preset("4-3-3").expect("preset válido")
     };
 
-    let mut squad: Vec<&DataPlayer> = world.players_of(team_id);
+    // La convocatoria de una selección puede traer jugadores de otros clubes
+    // (o libres); para clubes `match_squad` devuelve el plantel del club.
+    let mut squad: Vec<&DataPlayer> = world
+        .match_squad(team_id)
+        .into_iter()
+        .filter_map(|id| world.player(id))
+        .collect();
     squad.sort_by(|a, b| b.overall().cmp(&a.overall()).then(a.id.cmp(&b.id)));
 
     let slots = &formation.slots;
@@ -910,5 +916,46 @@ mod tests {
         let out_of_form = MatchPlayer::from_data_with_profile(data, 0, out_of_form_profile);
         assert!(in_form.error_factor() < plain.error_factor());
         assert!(out_of_form.error_factor() > plain.error_factor());
+    }
+
+    #[test]
+    fn match_team_uses_national_callups() {
+        use rb_data::international::{is_national_team, national_teams};
+
+        let mut world = World::sample();
+        let selection = national_teams(&world)
+            .into_iter()
+            .find(|national| national.country.name == "Argentina")
+            .expect("el mundo de ejemplo tiene Argentina")
+            .team;
+        let club = world
+            .teams
+            .values()
+            .map(|team| team.id)
+            .find(|id| !is_national_team(&world, *id))
+            .unwrap();
+        // 11 jugadores de club convocados: si `build_match_team` ignorara la
+        // convocatoria usaría el plantel propio de la selección y este test
+        // fallaría.
+        let picks: Vec<PlayerId> = world
+            .players_of(club)
+            .iter()
+            .take(11)
+            .map(|player| player.id)
+            .collect();
+        for player in &picks {
+            world.call_up(selection, *player).unwrap();
+        }
+
+        let team = build_match_team(&world, selection, 1.0, 7);
+        let called: std::collections::BTreeSet<PlayerId> = picks.iter().copied().collect();
+        assert_eq!(team.on_pitch_indices().len(), 11);
+        for player in &team.players {
+            assert!(
+                called.contains(&player.player_id),
+                "jugador no convocado en la selección: {}",
+                player.name
+            );
+        }
     }
 }
