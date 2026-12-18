@@ -21,8 +21,10 @@ use rb_data::GameSettings;
 use rb_render::{
     is_valid_resolution, resolution_label, resolution_options, Window,
 };
+use rb_sim::AssistAction;
 use rb_ui::CoachSettings;
 
+use crate::assist::AssistSettings;
 use crate::match_wire::{CommentarySettings, VoiceStatus};
 use crate::kit_setup::KitPreferences;
 
@@ -47,6 +49,8 @@ pub struct DisplayConfig {
     pub commentary: CommentarySettings,
     /// Equipaciones y árbitro: camisetas fijadas a mano y modo del árbitro.
     pub kits: KitPreferences,
+    /// Asistencia por tipo de acción y calibración de los sticks.
+    pub assist: AssistSettings,
 }
 
 impl Default for DisplayConfig {
@@ -62,6 +66,7 @@ impl Default for DisplayConfig {
             coach: CoachSettings::default(),
             commentary: CommentarySettings::default(),
             kits: KitPreferences::default(),
+            assist: AssistSettings::default(),
         }
     }
 }
@@ -94,6 +99,7 @@ impl DisplayConfig {
             ("coach".into(), self.coach.to_json()),
             ("commentary".into(), self.commentary.to_json()),
             ("kits".into(), self.kits.to_json()),
+            ("assist".into(), self.assist.to_json()),
         ])
     }
 
@@ -118,6 +124,11 @@ impl DisplayConfig {
             .get("kits")
             .map(KitPreferences::from_json)
             .unwrap_or_default();
+        // Config vieja sin asistencia: se usan los valores por defecto.
+        let assist = json
+            .get("assist")
+            .and_then(AssistSettings::from_json)
+            .unwrap_or_default();
         if !is_valid_resolution(width, height) {
             return None;
         }
@@ -129,6 +140,7 @@ impl DisplayConfig {
             coach,
             commentary,
             kits,
+            assist,
         })
     }
 
@@ -143,6 +155,7 @@ impl DisplayConfig {
             coach: CoachSettings::default(),
             commentary: CommentarySettings::default(),
             kits: KitPreferences::default(),
+            assist: AssistSettings::default(),
         }
     }
 
@@ -191,6 +204,12 @@ pub enum DisplayOption {
     BusVolume(AudioBus),
     /// Mute de un bus de audio.
     BusMute(AudioBus),
+    /// Nivel de asistencia de una acción humana.
+    AssistLevel(AssistAction),
+    /// Zona muerta radial de los sticks.
+    StickDeadzone,
+    /// Sensibilidad (ganancia) de los sticks.
+    StickSensitivity,
 }
 
 /// Menú de pantalla: lista de opciones y cursor.
@@ -221,6 +240,15 @@ impl DisplayMenu {
                 .filter(|bus| *bus != AudioBus::Voice)
                 .flat_map(|bus| [DisplayOption::BusVolume(bus), DisplayOption::BusMute(bus)]),
         );
+        // Asistencia del jugador: nivel por acción y calibración de los sticks.
+        options.extend(
+            AssistAction::ALL
+                .iter()
+                .copied()
+                .map(DisplayOption::AssistLevel),
+        );
+        options.push(DisplayOption::StickDeadzone);
+        options.push(DisplayOption::StickSensitivity);
         options.extend(
             resolution_options(monitor, native)
                 .into_iter()
@@ -313,6 +341,19 @@ impl DisplayMenu {
                 bus.label(),
                 if audio.muted(*bus) { "sí" } else { "no" }
             ),
+            Some(DisplayOption::AssistLevel(action)) => format!(
+                "{}: {}",
+                action.label(),
+                config.assist.level(*action).label()
+            ),
+            Some(DisplayOption::StickDeadzone) => format!(
+                "Zona muerta del stick: {}%",
+                (config.assist.stick_deadzone * 100.0).round() as i32
+            ),
+            Some(DisplayOption::StickSensitivity) => format!(
+                "Sensibilidad del stick: {}%",
+                (config.assist.stick_sensitivity * 100.0).round() as i32
+            ),
             None => String::new(),
         }
     }
@@ -361,6 +402,20 @@ impl DisplayMenu {
                 audio.set_volume(bus, ((step + 1) % 11) as f32 / 10.0);
             }
             Some(DisplayOption::BusMute(bus)) => audio.set_muted(bus, !audio.muted(bus)),
+            Some(DisplayOption::AssistLevel(action)) => {
+                config.assist.cycle_level(action)
+            }
+            Some(DisplayOption::StickDeadzone) => {
+                // Ciclo 0% → 5% → ... → 50% → 0%.
+                let step = (config.assist.stick_deadzone * 20.0).round() as i32;
+                config.assist.stick_deadzone = ((step + 1) % 11) as f32 / 20.0;
+            }
+            Some(DisplayOption::StickSensitivity) => {
+                // Ciclo 50% → 60% → ... → 200% → 50%.
+                let step =
+                    ((config.assist.stick_sensitivity * 10.0).round() as i32 - 5).rem_euclid(16);
+                config.assist.stick_sensitivity = (5 + (step + 1) % 16) as f32 / 10.0;
+            }
             None => {}
         }
         *config != before || *audio != audio_before
@@ -410,6 +465,13 @@ mod tests {
                 referee_mode: crate::kit_setup::RefereeMode::Manual,
                 ..KitPreferences::default()
             },
+            assist: AssistSettings {
+                pass: rb_sim::AssistLevel::Manual,
+                through_pass: rb_sim::AssistLevel::Automatico,
+                stick_deadzone: 0.15,
+                stick_sensitivity: 1.3,
+                ..AssistSettings::default()
+            },
         };
         assert_eq!(DisplayConfig::from_json(&config.to_json()), Some(config));
 
@@ -443,7 +505,52 @@ mod tests {
         let parsed = DisplayConfig::from_json(&legacy).unwrap();
         assert_eq!(parsed.coach, CoachSettings::default());
         assert_eq!(parsed.commentary, CommentarySettings::default());
+        assert_eq!(parsed.assist, AssistSettings::default());
         assert!(parsed.menu_animation, "una config vieja deja el fondo animado");
+    }
+
+    #[test]
+    fn assist_options_cycle_and_persist() {
+        let mut config = DisplayConfig::default();
+        let mut audio = AudioConfig::default();
+        let mut menu = DisplayMenu::new(&config, &[(1920, 1080)], (1920, 1080));
+        let index = |menu: &DisplayMenu, option: DisplayOption| {
+            menu.options.iter().position(|item| *item == option).unwrap()
+        };
+
+        // Nivel por acción: Semi → Automático → Manual → Semi.
+        menu.cursor = index(&menu, DisplayOption::AssistLevel(AssistAction::Pass));
+        assert!(menu.activate(&mut config, &mut audio));
+        assert_eq!(config.assist.pass, rb_sim::AssistLevel::Automatico);
+        assert!(menu
+            .label(menu.cursor, &config, &audio)
+            .contains("Automático"));
+        assert!(menu.activate(&mut config, &mut audio));
+        assert_eq!(config.assist.pass, rb_sim::AssistLevel::Manual);
+        assert!(menu.activate(&mut config, &mut audio));
+        assert_eq!(config.assist.pass, rb_sim::AssistLevel::Semi);
+
+        // Zona muerta: 0% → 5% → ... → 50% → 0%.
+        menu.cursor = index(&menu, DisplayOption::StickDeadzone);
+        assert!(menu.activate(&mut config, &mut audio));
+        assert!((config.assist.stick_deadzone - 0.05).abs() < 1e-6);
+        config.assist.stick_deadzone = 0.5;
+        assert!(menu.activate(&mut config, &mut audio));
+        assert_eq!(config.assist.stick_deadzone, 0.0);
+
+        // Sensibilidad: 100% → 110% → ... → 200% → 50%.
+        menu.cursor = index(&menu, DisplayOption::StickSensitivity);
+        assert!(menu.activate(&mut config, &mut audio));
+        assert!((config.assist.stick_sensitivity - 1.1).abs() < 1e-6);
+        config.assist.stick_sensitivity = 2.0;
+        assert!(menu.activate(&mut config, &mut audio));
+        assert!((config.assist.stick_sensitivity - 0.5).abs() < 1e-6);
+
+        // Persiste junto al resto de la configuración de pantalla.
+        let dir = temp_dir("assist");
+        config.save(&dir).unwrap();
+        assert_eq!(DisplayConfig::load(&dir), Some(config));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -497,6 +604,7 @@ mod tests {
                 coach: CoachSettings::default(),
                 commentary: CommentarySettings::default(),
                 kits: KitPreferences::default(),
+                assist: AssistSettings::default(),
             }
         );
     }

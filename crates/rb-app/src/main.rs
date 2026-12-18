@@ -1,6 +1,7 @@
 //! Punto de entrada del juego.
 
 mod audio_settings;
+mod assist;
 mod cli;
 mod console;
 mod controls;

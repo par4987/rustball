@@ -336,6 +336,130 @@ fn draw_power_bar(fb: &mut Framebuffer, cx: f32, cy: f32, unit: i32, power: f32)
     }
 }
 
+/// Tipo de pase del marcador de destino.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PassTargetKind {
+    /// Pase raso/contextual.
+    Ground,
+    /// Pase filtrado al espacio.
+    Through,
+}
+
+impl PassTargetKind {
+    /// Color del marcador: cian para el pase raso, ámbar para el filtrado.
+    pub fn color(self) -> Color {
+        match self {
+            PassTargetKind::Ground => Color::rgb(80, 220, 255),
+            PassTargetKind::Through => Color::rgb(255, 200, 60),
+        }
+    }
+
+    /// Etiqueta corta para el marcador.
+    pub fn label(self) -> &'static str {
+        match self {
+            PassTargetKind::Ground => "pase",
+            PassTargetKind::Through => "filtrado",
+        }
+    }
+}
+
+/// Marcador del compañero al que irá el pase del jugador controlado: anillo en
+/// el césped (continuo para el pase raso, cortado para el filtrado) y dorsal.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PassTargetMarker {
+    /// Posición del receptor en la cancha (metros).
+    pub position: Vec2,
+    /// Dorsal del receptor.
+    pub number: u8,
+    /// Tipo de pase que llegaría.
+    pub kind: PassTargetKind,
+}
+
+impl PassTargetMarker {
+    pub fn new(position: Vec2, number: u8, kind: PassTargetKind) -> Self {
+        Self {
+            position,
+            number,
+            kind,
+        }
+    }
+}
+
+/// Dibuja el marcador de destino del pase sobre el compañero elegido.
+///
+/// Si el receptor queda fuera de cámara no se dibuja nada; el tamaño sale de la
+/// escala proyectada, como el resto del HUD.
+pub fn draw_pass_target_marker(
+    fb: &mut Framebuffer,
+    camera: &Camera,
+    marker: &PassTargetMarker,
+) {
+    if !marker.position.is_finite() {
+        return;
+    }
+    let vp = (fb.width() as u32, fb.height() as u32);
+    let Some(ground) = camera.project(marker.position, vp) else {
+        return;
+    };
+    if !ground.x.is_finite() || !ground.y.is_finite() {
+        return;
+    }
+    let unit = cursor_unit(ground.scale);
+    draw_pass_target_ring(fb, camera, marker, vp);
+
+    // Dorsal junto al anillo, con contorno oscuro para leerse en el césped.
+    let scale = (unit / 3).clamp(1, 2);
+    let label = marker.number.to_string();
+    let text_w = text::text_width(&label, scale);
+    let text_h = text::text_height(scale);
+    let x = ground.x.round() as i32 - text_w / 2;
+    let y = ground.y.round() as i32 - unit * 2 - text_h;
+    text::draw_text(fb, x + 1, y + 1, &label, OUTLINE, scale);
+    text::draw_text(fb, x, y, &label, marker.kind.color(), scale);
+}
+
+/// Anillo en el césped alrededor del receptor. El pase filtrado usa un anillo
+/// más grande y cortado, para distinguirlo de un vistazo del pase raso.
+fn draw_pass_target_ring(
+    fb: &mut Framebuffer,
+    camera: &Camera,
+    marker: &PassTargetMarker,
+    vp: (u32, u32),
+) {
+    const SEGMENTS: usize = 28;
+    let radius = match marker.kind {
+        PassTargetKind::Ground => 1.15,
+        PassTargetKind::Through => 1.5,
+    };
+    let color = marker.kind.color();
+    let mut previous: Option<(i32, i32)> = None;
+    for i in 0..=SEGMENTS {
+        let angle = TAU * i as f32 / SEGMENTS as f32;
+        let world = marker.position + Vec2::new(angle.cos(), angle.sin()) * radius;
+        match camera.project(world, vp) {
+            Some(p) if p.x.is_finite() && p.y.is_finite() => {
+                let point = (p.x.round() as i32, p.y.round() as i32);
+                if let Some(prev) = previous {
+                    // Filtrado: anillo cortado (un segmento sí, uno no).
+                    let visible = marker.kind == PassTargetKind::Ground || i % 2 == 0;
+                    if visible {
+                        fb.blend_line_aa(
+                            prev.0 as f32,
+                            prev.1 as f32,
+                            point.0 as f32,
+                            point.1 as f32,
+                            color,
+                            0.85,
+                        );
+                    }
+                }
+                previous = Some(point);
+            }
+            _ => previous = None,
+        }
+    }
+}
+
 /// Datos del radar moderno.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct RadarModern<'a> {
@@ -651,6 +775,65 @@ mod tests {
             assert!((2..=9).contains(&unit));
             previous = unit;
         }
+    }
+
+    #[test]
+    fn pass_target_marker_ring_distinguishes_ground_and_through() {
+        let center = Vec2::new(PITCH_LENGTH * 0.5, PITCH_WIDTH * 0.5);
+        let render = |kind: PassTargetKind| {
+            let mut fb = Framebuffer::new(W, H);
+            draw_pass_target_marker(
+                &mut fb,
+                &camera(),
+                &PassTargetMarker::new(center, 7, kind),
+            );
+            fb.pixels().to_vec()
+        };
+        let ground = render(PassTargetKind::Ground);
+        let through = render(PassTargetKind::Through);
+        assert!(ground.iter().any(|pixel| *pixel != 0), "el anillo raso no pinta");
+        assert!(through.iter().any(|pixel| *pixel != 0), "el anillo filtrado no pinta");
+        assert_ne!(ground, through, "raso y filtrado deben verse distintos");
+        assert_ne!(
+            PassTargetKind::Ground.color(),
+            PassTargetKind::Through.color()
+        );
+    }
+
+    #[test]
+    fn pass_target_marker_is_deterministic_and_culled() {
+        let center = Vec2::new(PITCH_LENGTH * 0.5, PITCH_WIDTH * 0.5);
+        let render = || {
+            let mut fb = Framebuffer::new(W, H);
+            draw_pass_target_marker(
+                &mut fb,
+                &camera(),
+                &PassTargetMarker::new(center, 9, PassTargetKind::Through),
+            );
+            fb.pixels().to_vec()
+        };
+        assert_eq!(render(), render());
+        // Detrás del ojo no se dibuja ni entra en pánico.
+        let mut fb = Framebuffer::new(W, H);
+        draw_pass_target_marker(
+            &mut fb,
+            &camera(),
+            &PassTargetMarker::new(Vec2::new(-500.0, -500.0), 9, PassTargetKind::Ground),
+        );
+        assert!(fb.pixels().iter().all(|pixel| *pixel == 0));
+        // Datos raros: no propaga NaN.
+        draw_pass_target_marker(
+            &mut fb,
+            &camera(),
+            &PassTargetMarker::new(Vec2::new(f32::NAN, 0.0), 1, PassTargetKind::Ground),
+        );
+        // Framebuffer mínimo: tampoco rompe.
+        let mut tiny = Framebuffer::new(3, 5);
+        draw_pass_target_marker(
+            &mut tiny,
+            &camera(),
+            &PassTargetMarker::new(center, 1, PassTargetKind::Ground),
+        );
     }
 
     #[test]

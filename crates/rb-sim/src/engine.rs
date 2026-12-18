@@ -13,6 +13,9 @@ use rb_data::{
 };
 
 use crate::ai::DifficultyParams;
+use crate::assist::{
+    AssistAction, AssistConfig, AssistLevel, PassPreview, PassPreviewKind,
+};
 use crate::ball::{MatchBall, PlayerRef, BALL_RADIUS};
 use crate::coach::{AiCoach, CoachContext, CoachDecision, CoachPlayer, CoachSnapshot};
 use crate::contact::{ContactKind, PlayerContact};
@@ -906,6 +909,16 @@ enum OffsideTouchKind {
     Rebound,
 }
 
+/// Cómo se resuelve el receptor de un pase humano, según el nivel de
+/// asistencia configurado.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PassChoice {
+    /// El motor eligió un compañero.
+    Assisted(usize),
+    /// Pase apuntado a mano en la dirección del stick.
+    Manual,
+}
+
 /// Centro en vuelo: mientras el balón va al área, los atacantes atacan el
 /// punto de caída (y los palos) en vez de replegarse a su puesto.
 #[derive(Debug, Clone, Copy)]
@@ -947,6 +960,9 @@ pub struct MatchEngine {
     /// [`MatchModifiers`]). Se leen en los puntos donde el motor aplica cada
     /// regla; los valores por defecto no cambian el comportamiento clásico.
     modifiers: MatchModifiers,
+    /// Asistencia del jugador humano por tipo de acción (y calibración de
+    /// sticks). Los valores por defecto son el comportamiento clásico.
+    assist: AssistConfig,
     /// Instrucciones tácticas base de cada equipo (Game Plan).
     pub instructions: [TeamInstructions; 2],
     /// Órdenes por jugador de cada equipo (instrucciones individuales y
@@ -1170,6 +1186,7 @@ impl MatchEngine {
         let mut engine = Self {
             config,
             modifiers: MatchModifiers::standard(),
+            assist: AssistConfig::default(),
             instructions,
             orders: [TeamOrders::new(), TeamOrders::new()],
             coaches: [None, None],
@@ -1838,6 +1855,61 @@ impl MatchEngine {
         self.modifiers = modifiers;
     }
 
+    /// Asistencia del jugador humano por tipo de acción y calibración de
+    /// sticks.
+    pub fn assist(&self) -> AssistConfig {
+        self.assist
+    }
+
+    /// Reemplaza la asistencia del jugador humano. Se puede llamar antes o
+    /// durante el partido: cada acción la consulta al ejecutarse.
+    pub fn set_assist(&mut self, assist: AssistConfig) {
+        self.assist = assist;
+    }
+
+    /// Fija el nivel de asistencia de una acción.
+    pub fn set_assist_level(&mut self, action: AssistAction, level: AssistLevel) {
+        self.assist.set_level(action, level);
+    }
+
+    /// Receptor que el motor elegiría para el pase del jugador controlado de
+    /// `slot`, para dibujarlo antes de jugarlo (anillo sobre el compañero).
+    ///
+    /// Devuelve `None` si no hay jugador controlado, si no tiene la pelota o en
+    /// pelota parada (ahí manda el ejecutor).
+    pub fn pass_preview(&self, slot: usize, kind: PassPreviewKind) -> Option<PassPreview> {
+        let team = self.human_team_slot(slot)?;
+        let passer = self.controlled_index_slot(slot)?;
+        if self.ball.owner != Some(PlayerRef { team, player: passer }) {
+            return None;
+        }
+        if self.set_piece.is_some() {
+            return None;
+        }
+        let direction = self.pending_inputs.get(slot)?.move_dir;
+        let receiver = match kind {
+            PassPreviewKind::Ground => {
+                self.pass_preview_receiver(team, passer, direction)
+            }
+            PassPreviewKind::Through => self.through_receiver(
+                team,
+                passer,
+                if direction.length_sq() > 0.01 {
+                    Some(direction)
+                } else {
+                    None
+                },
+            ),
+        }?;
+        let mate = self.teams[team].players.get(receiver)?;
+        Some(PassPreview {
+            team,
+            player: receiver,
+            number: mate.number,
+            kind,
+        })
+    }
+
     /// Condición de finalización vigente.
     pub fn win_condition(&self) -> WinCondition {
         self.modifiers.win_condition
@@ -2406,14 +2478,27 @@ impl MatchEngine {
         // jugador y no puede pisar al de otro humano.
         if self.pending_inputs[slot].switch && self.fixed_human_player(slot).is_none() {
             let direction = self.pending_inputs[slot].move_dir;
-            // Cambio dirigido: con una dirección elegida se salta al compañero
-            // que está en esa dirección, no al siguiente de la lista.
-            if direction.length_sq() > 0.01 {
-                if !self.switch_controlled_towards(slot, direction) {
-                    self.switch_controlled(slot);
+            let directed = direction.length_sq() > 0.01;
+            match self.assist.switch_player {
+                // Manual: sin dirección no hay cambio; con dirección sólo se
+                // busca al compañero de esa dirección (sin vuelta cíclica).
+                AssistLevel::Manual => {
+                    if directed {
+                        self.switch_controlled_towards(slot, direction);
+                    }
                 }
-            } else {
-                self.switch_controlled(slot);
+                // Semi: el comportamiento clásico (dirigido con vuelta cíclica).
+                AssistLevel::Semi => {
+                    if directed {
+                        if !self.switch_controlled_towards(slot, direction) {
+                            self.switch_controlled(slot);
+                        }
+                    } else {
+                        self.switch_controlled(slot);
+                    }
+                }
+                // Automático: elige solo el jugador más útil.
+                AssistLevel::Automatico => self.switch_controlled(slot),
             }
             // El cambio manual manda sobre el seguimiento automático del pase.
             if let Some(human) = self.humans[slot].as_mut() {
@@ -2481,7 +2566,11 @@ impl MatchEngine {
                 self.one_two_pass(owner, input.move_dir);
             } else if input.shoot {
                 let distance = pos.distance(self.attacking_goal(team));
-                if input.manual_aim {
+                let aimed = input.move_dir.length_sq() > 0.01;
+                if input.manual_aim
+                    || (self.assist.shot == AssistLevel::Manual && aimed)
+                {
+                    // Apuntado a mano (o nivel Manual): manda el stick.
                     self.shoot_manual(
                         owner,
                         distance,
@@ -2490,7 +2579,11 @@ impl MatchEngine {
                         input.shot_kind,
                     );
                 } else {
-                    let aim = input.move_dir.y.clamp(-1.0, 1.0);
+                    // Semi: apuntado lateral clásico. Automático: al palo libre.
+                    let aim = match self.assist.shot {
+                        AssistLevel::Automatico => self.open_goal_offset(team),
+                        _ => input.move_dir.y.clamp(-1.0, 1.0),
+                    };
                     self.shoot_aimed_kind(
                         owner,
                         distance,
@@ -8358,6 +8451,85 @@ impl MatchEngine {
             .unwrap_or(point + Vec2::X)
     }
 
+    /// Receptor de un pase humano según el nivel de asistencia de pase.
+    ///
+    /// - Manual: nunca elige; el pase sale apuntado a mano.
+    /// - Semi: el comportamiento clásico (dirección fuerte, receptor libre).
+    /// - Automático: el mejor disponible, sin mirar la dirección.
+    fn pass_choice(&self, team: usize, passer: usize, direction: Vec2) -> Option<PassChoice> {
+        let aimed = direction.length_sq() > 0.01;
+        match self.assist.pass {
+            AssistLevel::Manual => Some(PassChoice::Manual),
+            AssistLevel::Semi => {
+                if aimed {
+                    let receiver = self
+                        .best_pass_option_towards(team, passer, direction, true)
+                        .filter(|index| {
+                            let delta = self.teams[team].players[*index].pos
+                                - self.teams[team].players[passer].pos;
+                            delta
+                                .normalized_or(direction)
+                                .dot(direction.normalized_or(Vec2::X))
+                                > 0.2
+                        });
+                    Some(
+                        receiver
+                            .map(PassChoice::Assisted)
+                            .unwrap_or(PassChoice::Manual),
+                    )
+                } else {
+                    self.best_pass_option(team, passer, true)
+                        .map(PassChoice::Assisted)
+                }
+            }
+            AssistLevel::Automatico => self
+                .best_pass_option(team, passer, true)
+                .map(PassChoice::Assisted)
+                .or(if aimed {
+                    Some(PassChoice::Manual)
+                } else {
+                    None
+                }),
+        }
+    }
+
+    /// Compañero al que iría un pase apuntado a mano en `aim` (misma cuenta que
+    /// usa [`MatchEngine::manual_pass`] para registrar al receptor).
+    fn manual_pass_receiver(&self, team: usize, passer: usize, aim: Vec2) -> Option<usize> {
+        let pos = self.teams[team].players[passer].pos;
+        let aim = aim.normalized_or(Vec2::new(self.teams[team].attacking_dir, 0.0));
+        self.teams[team]
+            .players
+            .iter()
+            .enumerate()
+            .filter(|(i, mate)| *i != passer && mate.on_pitch && !mate.sent_off)
+            .map(|(i, mate)| {
+                let alignment = (mate.pos - pos).normalized_or(aim).dot(aim);
+                (i, alignment - mate.pos.distance(pos) * 0.004)
+            })
+            .filter(|(_, score)| *score > 0.55)
+            .max_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal))
+            .map(|(i, _)| i)
+    }
+
+    /// Receptor que elegiría el pase raso del jugador controlado, para la vista
+    /// previa que dibuja la app.
+    fn pass_preview_receiver(
+        &self,
+        team: usize,
+        passer: usize,
+        direction: Vec2,
+    ) -> Option<usize> {
+        match self.pass_choice(team, passer, direction)? {
+            PassChoice::Assisted(index) => Some(index),
+            PassChoice::Manual => {
+                let aim = direction
+                    .normalized_or(Vec2::new(self.teams[team].attacking_dir, 0.0));
+                self.manual_pass_receiver(team, passer, aim)
+            }
+        }
+    }
+
     fn best_pass_option(&self, team: usize, passer: usize, include_backward: bool) -> Option<usize> {
         let p = &self.teams[team].players[passer];
         let dir = self.teams[team].attacking_dir;
@@ -8800,17 +8972,24 @@ impl MatchEngine {
     fn shoot_placed(&mut self, owner: PlayerRef, distance: f32) {
         let shooting = self.teams[owner.team].players[owner.player].attributes.shooting as f32;
         let power = (0.55 + shooting / 400.0).clamp(0.4, 0.9);
-        let goal = self.attacking_goal(owner.team);
-        let keeper_y = self.teams[1 - owner.team]
-            .goalkeeper_index()
-            .map(|i| self.teams[1 - owner.team].players[i].pos.y)
-            .unwrap_or(goal.y);
-        let open = ((goal.y - keeper_y) / (geometry::GOAL_WIDTH / 2.0)).clamp(-1.0, 1.0);
+        let open = self.open_goal_offset(owner.team);
         // Más error de remate = menos puntería.
         let shot_error = self.difficulty_params(owner.team).shot_error;
         let offset = open * (0.7 / shot_error.max(0.5)).clamp(0.3, 1.0)
             + self.rng.range_f32(-0.15, 0.15) * shot_error;
         self.shoot_aimed(owner, distance, power, offset);
+    }
+
+    /// Corrimiento lateral (-1..1) hacia el palo libre del arco: el opuesto al
+    /// arquero rival. Lo usan el remate de la IA y el nivel automático del
+    /// jugador humano.
+    fn open_goal_offset(&self, team: usize) -> f32 {
+        let goal = self.attacking_goal(team);
+        let keeper_y = self.teams[1 - team]
+            .goalkeeper_index()
+            .map(|i| self.teams[1 - team].players[i].pos.y)
+            .unwrap_or(goal.y);
+        ((goal.y - keeper_y) / (geometry::GOAL_WIDTH / 2.0)).clamp(-1.0, 1.0)
     }
 
     /// Remate con potencia (0..1) y dirección lateral (-1..1).
@@ -9378,15 +9557,28 @@ impl MatchEngine {
         self.through_pass_aimed(owner, None);
     }
 
-    fn through_pass_aimed(&mut self, owner: PlayerRef, aim: Option<Vec2>) {
-        let team = owner.team;
-        let pos = self.teams[team].players[owner.player].pos;
+    /// Receptor de un pase filtrado según el nivel de asistencia.
+    ///
+    /// Semi reproduce la elección clásica: la dirección filtra y suma, y el
+    /// resto del puntaje decide. Manual se queda sólo con la alineación al
+    /// stick. Automático ignora la dirección y elige el mejor disponible.
+    fn through_receiver(&self, team: usize, passer: usize, aim: Option<Vec2>) -> Option<usize> {
+        let pos = self.teams[team].players[passer].pos;
         let dir = self.teams[team].attacking_dir;
-        let aim_dir = aim.map(|direction| direction.normalized_or(Vec2::new(dir, 0.0)));
-
+        let level = self.assist.through_pass;
+        let aim_dir = match level {
+            AssistLevel::Manual => Some(
+                aim.map(|direction| direction.normalized_or(Vec2::new(dir, 0.0)))
+                    .unwrap_or(Vec2::new(dir, 0.0)),
+            ),
+            AssistLevel::Semi => {
+                aim.map(|direction| direction.normalized_or(Vec2::new(dir, 0.0)))
+            }
+            AssistLevel::Automatico => None,
+        };
         let mut best: Option<(usize, f32)> = None;
         for (i, mate) in self.teams[team].players.iter().enumerate() {
-            if i == owner.player || !mate.on_pitch || mate.sent_off {
+            if i == passer || !mate.on_pitch || mate.sent_off {
                 continue;
             }
             let ahead = (mate.pos.x - pos.x) * dir;
@@ -9397,11 +9589,24 @@ impl MatchEngine {
             if dist > 52.0 {
                 continue;
             }
+            if level == AssistLevel::Manual {
+                // Sólo la dirección: el compañero más alineado al stick.
+                let aim_dir = aim_dir.unwrap_or(Vec2::X);
+                let alignment = (mate.pos - pos).normalized_or(aim_dir).dot(aim_dir);
+                if alignment < 0.2 {
+                    continue;
+                }
+                let score = alignment * 100.0 - dist * 0.01;
+                if best.map(|(_, s)| score > s).unwrap_or(true) {
+                    best = Some((i, score));
+                }
+                continue;
+            }
             let openness = self.nearest_opponent_distance(team, mate.pos).min(15.0);
             let lane = self.pass_lane_clear(team, pos, mate.pos);
             let shadow = self.lane_shadow(team, pos, mate.pos);
-            let mut score = ahead * 0.8 + openness * 0.9 - dist * 0.05
-                + (shadow - 0.55) * 4.0;
+            let mut score =
+                ahead * 0.8 + openness * 0.9 - dist * 0.05 + (shadow - 0.55) * 4.0;
             if let Some(aim_dir) = aim_dir {
                 let alignment = (mate.pos - pos).normalized_or(aim_dir).dot(aim_dir);
                 if alignment < 0.1 {
@@ -9428,15 +9633,23 @@ impl MatchEngine {
                 } else {
                     4.0
                 };
-            }            if !lane {
+            }
+            if !lane {
                 score -= 15.0;
             }
             if best.map(|(_, s)| score > s).unwrap_or(true) {
                 best = Some((i, score));
             }
         }
+        best.map(|(i, _)| i)
+    }
 
-        if let Some((receiver, _)) = best {
+    fn through_pass_aimed(&mut self, owner: PlayerRef, aim: Option<Vec2>) {
+        let team = owner.team;
+        let pos = self.teams[team].players[owner.player].pos;
+        let dir = self.teams[team].attacking_dir;
+
+        if let Some(receiver) = self.through_receiver(team, owner.player, aim) {
             // El que arrancó sigue la jugada hasta el balón.
             if self.teams[team].players[receiver].break_timer > 0.0 {
                 self.teams[team].players[receiver].break_timer =
@@ -9491,6 +9704,23 @@ impl MatchEngine {
             } else {
                 self.arc_kick(owner, target, 3.2, true, Some(receiver));
             }
+        } else if self.assist.through_pass == AssistLevel::Manual {
+            // Manual sin compañero alineado: el balón va al espacio en la
+            // dirección pedida, sin elegir a nadie.
+            let aim = aim
+                .unwrap_or(Vec2::new(dir, 0.0))
+                .normalized_or(Vec2::new(dir, 0.0));
+            let target = geometry::clamp_to_pitch(pos + aim * 22.0);
+            let power = (8.0 + pos.distance(target) * 0.6).clamp(10.0, 26.0);
+            self.kick_ball_with_intent(
+                owner,
+                target,
+                power,
+                0.0,
+                true,
+                None,
+                KickIntent::Through,
+            );
         } else if let Some(receiver) = self.best_pass_option(team, owner.player, true) {
             let mate_pos = self.teams[team].players[receiver].pos;
             self.pass_to(owner, mate_pos, Some(receiver), true);
@@ -16076,6 +16306,235 @@ mod tests {
             e.ball.velocity.y < 0.0,
             "debe ir hacia el compañero de arriba: {:?}",
             e.ball.velocity
+        );
+    }
+
+    /// Escena de pase controlada: el jugador humano controla a `passer` con la
+    /// pelota y sólo quedan en cancha los compañeros y rivales indicados.
+    fn assist_scene(seed: u64) -> (MatchEngine, usize) {
+        let mut e = engine(CompetitionRules::standard(), seed);
+        assert!(e.set_human_team(Some(0)));
+        e.phase = MatchPhase::Playing;
+        // Portador fijo en un índice alto: los tests usan 1..3 como compañeros.
+        let passer = e.teams[0]
+            .players
+            .iter()
+            .enumerate()
+            .find(|(index, p)| *index >= 4 && p.on_pitch && !p.is_goalkeeper())
+            .map(|(index, _)| index)
+            .expect("hay jugador de campo");
+        if let Some(human) = e.humans[0].as_mut() {
+            human.controlled = Some(passer);
+        }
+        for p in e.teams[0].players.iter_mut() {
+            p.on_pitch = false;
+            p.sent_off = false;
+        }
+        for p in e.teams[1].players.iter_mut() {
+            p.on_pitch = false;
+            p.sent_off = false;
+        }
+        e.teams[0].players[passer].on_pitch = true;
+        e.teams[0].players[passer].pos = Vec2::new(40.0, 34.0);
+        e.teams[0].players[passer].target = Vec2::new(40.0, 34.0);
+        e.teams[0].players[passer].sent_off = false;
+        e.ball.pos = e.teams[0].players[passer].pos;
+        e.ball.owner = Some(PlayerRef {
+            team: 0,
+            player: passer,
+        });
+        e.ball.velocity = Vec2::ZERO;
+        (e, passer)
+    }
+
+    /// Deja a un compañero en cancha en `pos` y devuelve su índice.
+    fn put_mate(e: &mut MatchEngine, index: usize, pos: Vec2) {
+        let p = &mut e.teams[0].players[index];
+        p.on_pitch = true;
+        p.sent_off = false;
+        p.pos = pos;
+        p.target = pos;
+        p.vel = Vec2::ZERO;
+        p.break_timer = 0.0;
+    }
+
+    /// Deja a un rival en cancha en `pos`.
+    fn put_rival(e: &mut MatchEngine, index: usize, pos: Vec2, keeper: bool) {
+        let p = &mut e.teams[1].players[index];
+        p.on_pitch = true;
+        p.sent_off = false;
+        p.pos = pos;
+        p.target = pos;
+        if keeper {
+            p.position = rb_data::Position::Gk;
+        }
+    }
+
+    #[test]
+    fn assist_levels_pick_different_ground_receivers() {
+        use crate::assist::{AssistConfig, AssistLevel, PassPreviewKind};
+
+        let (mut e, _passer) = assist_scene(90);
+        // Tres compañeros: uno alineado al stick pero marcado, otro alineado y
+        // libre, y uno cercano y libre pero fuera de la dirección.
+        let (near, far, diagonal) = (1, 2, 3);
+        put_mate(&mut e, near, Vec2::new(40.0, 54.0));
+        put_mate(&mut e, far, Vec2::new(40.0, 64.0));
+        put_mate(&mut e, diagonal, Vec2::new(44.0, 36.0));
+        put_rival(&mut e, 1, Vec2::new(44.0, 54.0), false);
+        put_rival(&mut e, 0, Vec2::new(95.0, 34.0), true);
+        e.apply_input(PlayerInput::move_towards(Vec2::Y));
+
+        // Manual: sólo la dirección, el más alineado y cercano.
+        e.set_assist(AssistConfig {
+            pass: AssistLevel::Manual,
+            ..AssistConfig::default()
+        });
+        let manual = e.pass_preview(0, PassPreviewKind::Ground).map(|p| p.player);
+        // Semi: la dirección sesga fuerte, pero la calidad desempata.
+        e.set_assist(AssistConfig {
+            pass: AssistLevel::Semi,
+            ..AssistConfig::default()
+        });
+        let semi = e.pass_preview(0, PassPreviewKind::Ground).map(|p| p.player);
+        // Automático: el mejor disponible, sin mirar el stick.
+        e.set_assist(AssistConfig {
+            pass: AssistLevel::Automatico,
+            ..AssistConfig::default()
+        });
+        let auto = e.pass_preview(0, PassPreviewKind::Ground).map(|p| p.player);
+
+        assert_eq!(manual, Some(near), "Manual sigue al stick");
+        assert_eq!(semi, Some(far), "Semi prefiere al libre alineado");
+        assert_eq!(auto, Some(diagonal), "Automático elige al mejor");
+        assert!(manual != semi && semi != auto && manual != auto);
+    }
+
+    #[test]
+    fn exposed_pass_receiver_is_the_one_who_receives() {
+        use crate::assist::{AssistConfig, AssistLevel, PassPreviewKind};
+
+        for level in AssistLevel::ALL {
+            let (mut e, passer) = assist_scene(91);
+            put_mate(&mut e, 1, Vec2::new(40.0, 54.0));
+            put_mate(&mut e, 2, Vec2::new(40.0, 64.0));
+            put_mate(&mut e, 3, Vec2::new(44.0, 36.0));
+            put_rival(&mut e, 1, Vec2::new(40.0, 56.0), false);
+            put_rival(&mut e, 0, Vec2::new(95.0, 34.0), true);
+            e.set_assist(AssistConfig {
+                pass: level,
+                ..AssistConfig::default()
+            });
+            e.apply_input(PlayerInput::move_towards(Vec2::Y));
+            let exposed = e
+                .pass_preview(0, PassPreviewKind::Ground)
+                .map(|preview| preview.player);
+            let owner = PlayerRef {
+                team: 0,
+                player: passer,
+            };
+            e.human_pass(owner, Vec2::Y, crate::input::PassKind::Auto, false);
+            assert_eq!(
+                e.pass_flight.map(|pass| pass.player),
+                exposed,
+                "nivel {level:?}: la vista previa debe coincidir con el receptor"
+            );
+        }
+    }
+
+    #[test]
+    fn assist_levels_pick_different_through_receivers() {
+        use crate::assist::{AssistConfig, AssistLevel};
+
+        let (mut e, _passer) = assist_scene(92);
+        // Arriba alineado pero tapado, diagonal libre, y un compañero del otro
+        // lado que es la mejor opción por calidad.
+        put_mate(&mut e, 1, Vec2::new(50.0, 48.0));
+        put_mate(&mut e, 2, Vec2::new(50.0, 40.0));
+        put_mate(&mut e, 3, Vec2::new(60.0, 30.0));
+        put_rival(&mut e, 1, Vec2::new(50.0, 52.0), false);
+        put_rival(&mut e, 0, Vec2::new(95.0, 34.0), true);
+        e.teams[0].players[3].role = crate::ai::AiRole::Attacker;
+
+        let aim = Some(Vec2::Y);
+        e.set_assist(AssistConfig {
+            through_pass: AssistLevel::Manual,
+            ..AssistConfig::default()
+        });
+        let manual = e.through_receiver(0, e.controlled_index().unwrap(), aim);
+        e.set_assist(AssistConfig {
+            through_pass: AssistLevel::Semi,
+            ..AssistConfig::default()
+        });
+        let semi = e.through_receiver(0, e.controlled_index().unwrap(), aim);
+        e.set_assist(AssistConfig {
+            through_pass: AssistLevel::Automatico,
+            ..AssistConfig::default()
+        });
+        let auto = e.through_receiver(0, e.controlled_index().unwrap(), aim);
+
+        assert_eq!(manual, Some(1), "Manual sigue la dirección del stick");
+        assert_eq!(semi, Some(2), "Semi combina dirección y calidad");
+        assert_eq!(auto, Some(3), "Automático ignora el stick");
+        assert!(manual != semi && semi != auto && manual != auto);
+    }
+
+    #[test]
+    fn assist_levels_pick_different_switch_targets() {
+        use crate::assist::{AssistConfig, AssistLevel};
+
+        for level in AssistLevel::ALL {
+            let (mut e, current) = assist_scene(93);
+            put_mate(&mut e, 1, Vec2::new(60.0, 34.0));
+            put_mate(&mut e, 2, Vec2::new(49.0, 36.0));
+            put_mate(&mut e, 3, Vec2::new(50.0, 42.0));
+            e.ball.pos = Vec2::new(50.0, 39.0);
+            e.set_assist(AssistConfig {
+                switch_player: level,
+                ..AssistConfig::default()
+            });
+            if let Some(human) = e.humans[0].as_mut() {
+                human.controlled = Some(current);
+            }
+            assert!(e.switch_controlled_towards(0, Vec2::X));
+            let chosen = e.controlled_index().unwrap();
+            let expected = match level {
+                // El más alineado al stick.
+                AssistLevel::Manual => 1,
+                // Alineado y cerca del balón.
+                AssistLevel::Semi => 2,
+                // El más cercano al balón, sin mirar la dirección.
+                AssistLevel::Automatico => 3,
+            };
+            assert_eq!(chosen, expected, "nivel {level:?}");
+        }
+    }
+
+    #[test]
+    fn default_assist_keeps_the_classic_pass_choice() {
+        use crate::assist::{AssistConfig, PassPreviewKind};
+
+        let (mut e, passer) = assist_scene(94);
+        put_mate(&mut e, 1, Vec2::new(40.0, 54.0));
+        put_mate(&mut e, 2, Vec2::new(40.0, 64.0));
+        put_mate(&mut e, 3, Vec2::new(44.0, 36.0));
+        put_rival(&mut e, 1, Vec2::new(40.0, 56.0), false);
+        put_rival(&mut e, 0, Vec2::new(95.0, 34.0), true);
+        assert_eq!(e.assist(), AssistConfig::default());
+        e.apply_input(PlayerInput::move_towards(Vec2::Y));
+        let direction = Vec2::Y;
+        let classic = e
+            .best_pass_option_towards(0, passer, direction, true)
+            .filter(|index| {
+                let delta =
+                    e.teams[0].players[*index].pos - e.teams[0].players[passer].pos;
+                delta.normalized_or(direction).dot(direction.normalized_or(Vec2::X)) > 0.2
+            });
+        assert_eq!(
+            e.pass_preview(0, PassPreviewKind::Ground)
+                .map(|preview| preview.player),
+            classic,
+            "con la asistencia por defecto se elige igual que siempre"
         );
     }
 

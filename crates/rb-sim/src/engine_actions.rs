@@ -32,6 +32,7 @@
 //! mano y reglas del balón se siguen aplicando. El arquero que suelta la pelota
 //! no puede volver a tomarla con las manos hasta que otro jugador la toque.
 
+use crate::assist::AssistLevel;
 use crate::input::{KeeperAction, PassKind};
 
 use super::*;
@@ -257,29 +258,16 @@ impl MatchEngine {
             }
             _ => {}
         }
-        let aimed = direction.length_sq() > 0.01;
-        let receiver = if aimed {
-            self.best_pass_option_towards(team, passer, direction, true)
-        } else {
-            self.best_pass_option(team, passer, true)
-        };
-        // El pase asistido nunca debe traicionar la dirección apuntada: si el
-        // receptor elegido no está en esa dirección, el balón va al espacio.
-        let receiver = receiver.filter(|i| {
-            if !aimed {
-                return true;
-            }
-            let delta = self.teams[team].players[*i].pos - self.teams[team].players[passer].pos;
-            delta
-                .normalized_or(direction)
-                .dot(direction.normalized_or(Vec2::X))
-                > 0.2
-        });
-        let Some(receiver) = receiver else {
-            if aimed {
+        // El nivel de asistencia decide cómo se elige al receptor; en Manual
+        // (o cuando la dirección no da un receptor confiable) el pase sale
+        // apuntado a mano con el stick.
+        let receiver = match self.pass_choice(team, passer, direction) {
+            Some(PassChoice::Assisted(index)) => index,
+            Some(PassChoice::Manual) => {
                 self.manual_pass(owner, direction, kind);
+                return;
             }
-            return;
+            None => return,
         };
         let mate_pos = {
             let mate = &self.teams[team].players[receiver];
@@ -306,18 +294,7 @@ impl MatchEngine {
         let pos = self.teams[team].players[owner.player].pos;
         let aim = direction.normalized_or(Vec2::new(self.teams[team].attacking_dir, 0.0));
         let target = geometry::clamp_to_pitch(pos + aim * 22.0);
-        let receiver = self.teams[team]
-            .players
-            .iter()
-            .enumerate()
-            .filter(|(i, mate)| *i != owner.player && mate.on_pitch && !mate.sent_off)
-            .map(|(i, mate)| {
-                let alignment = (mate.pos - pos).normalized_or(aim).dot(aim);
-                (i, alignment - mate.pos.distance(pos) * 0.004)
-            })
-            .filter(|(_, score)| *score > 0.55)
-            .max_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal))
-            .map(|(i, _)| i);
+        let receiver = self.manual_pass_receiver(team, owner.player, aim);
         match kind {
             PassKind::Driven => self.driven_pass(owner, target, receiver),
             PassKind::Lofted => self.measured_lofted_pass(owner, target, receiver),
@@ -670,6 +647,7 @@ impl MatchEngine {
             .map(|i| self.teams[team].players[i].pos)
             .unwrap_or(self.ball.pos);
         let ball = self.ball.pos;
+        let level = self.assist.switch_player;
         let mut best: Option<(usize, f32)> = None;
         for (i, p) in self.teams[team].players.iter().enumerate() {
             if !p.on_pitch
@@ -681,10 +659,24 @@ impl MatchEngine {
             }
             let delta = p.pos - origin;
             let alignment = delta.normalized_or(aim).dot(aim);
-            if alignment < 0.35 {
-                continue;
-            }
-            let score = alignment * 20.0 - p.pos.distance(ball) * 0.1;
+            let score = match level {
+                // Manual: sólo manda la dirección del stick.
+                AssistLevel::Manual => {
+                    if alignment < 0.35 {
+                        continue;
+                    }
+                    alignment
+                }
+                // Semi: la dirección pesa fuerte y la cercanía al balón desempata.
+                AssistLevel::Semi => {
+                    if alignment < 0.35 {
+                        continue;
+                    }
+                    alignment * 20.0 - p.pos.distance(ball) * 0.1
+                }
+                // Automático: el más cercano al balón, sin mirar la dirección.
+                AssistLevel::Automatico => -p.pos.distance(ball),
+            };
             if best.map(|(_, s)| score > s).unwrap_or(true) {
                 best = Some((i, score));
             }

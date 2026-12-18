@@ -47,6 +47,7 @@ use rb_ui::main_menu::{
     StatusTone,
 };
 
+use crate::assist::AssistSettings;
 use crate::formation_screen::FormationScreen;
 use crate::input_buffer::{InputBuffer, IntentKind, INPUT_BUFFER_WINDOW};
 
@@ -10885,6 +10886,7 @@ fn handle_set_piece_inputs(
     mouse_held: bool,
     viewport: (i32, i32),
     controls_setup: &rb_ui::MultiplayerSetup,
+    assist: AssistSettings,
 ) {
     controls.sync(engine);
     let Some(kind) = engine.set_piece_kind() else {
@@ -10940,7 +10942,9 @@ fn handle_set_piece_inputs(
             None => MoveAxes::default(),
         };
         let mut direction = Vec2::new(axes.x as f32, axes.y as f32);
-        direction += Vec2::new(pad.left_stick.0, pad.left_stick.1);
+        // Stick del mando con la calibración configurada (zona muerta y
+        // sensibilidad); las teclas ya son digitales.
+        direction += assist.apply_stick(pad.left_stick.0, pad.left_stick.1);
         let direction = direction.clamp_length(1.0);
 
         let mut shoot_now = false;
@@ -11303,9 +11307,16 @@ fn play_match(
     let menu_music_was_playing = audio.is_menu_music_playing();
     audio.stop_menu_music();
     audio.set_commentary_teams(home_name.clone(), away_name.clone());
-    let mut commentary = DisplayConfig::load(&rb_ui::saves_dir())
+    let saved_display = DisplayConfig::load(&rb_ui::saves_dir());
+    let mut commentary = saved_display
         .map(|display| display.commentary)
         .unwrap_or_default();
+    // Asistencia del jugador (niveles y sticks) guardada con la config de
+    // pantalla: el motor la consulta en cada acción y acá se aplica al input.
+    let assist_settings = saved_display
+        .map(|display| display.assist)
+        .unwrap_or_default();
+    engine.set_assist(assist_settings.to_config());
     let mut narrative_session = NarrativeSession::new(commentary);
     narrative_session.apply_audio(audio);
     audio.set_stand_voice(match engine.human_team() {
@@ -11886,7 +11897,9 @@ fn play_match(
             let pad_dir = |slot: usize| {
                 pads[slot]
                     .as_ref()
-                    .map(|pad| Vec2::new(pad.left_stick.0, pad.left_stick.1))
+                    // Zona muerta y sensibilidad configuradas para el stick
+                    // izquierdo (las teclas ya son digitales).
+                    .map(|pad| assist_settings.apply_stick(pad.left_stick.0, pad.left_stick.1))
                     .unwrap_or(Vec2::ZERO)
             };
             if engine.phase == rb_sim::MatchPhase::Shootout {
@@ -11951,6 +11964,7 @@ fn play_match(
                     mouse_left_down,
                     (fb.width() as i32, fb.height() as i32),
                     controls,
+                    assist_settings,
                 );
             } else {
                 // Movimiento y carga de remate de cada ranura humana, según su
@@ -12043,7 +12057,11 @@ fn play_match(
                         continue;
                     };
                     let previous = pad_states[index];
-                    let now = PadState::from_gamepad(pad);
+                    let mut now = PadState::from_gamepad(pad);
+                    // Los sticks pasan por la calibración configurada antes de
+                    // disparar acciones (filigrana / cambio dirigido).
+                    now.left_stick = assist_settings.apply_stick_axes(now.left_stick);
+                    now.right_stick = assist_settings.apply_stick_axes(now.right_stick);
                     let context = key_context(&engine, slot);
                     let mut actions = profile.pad_action_set(now, previous, context);
                     actions.merge(profile.pad_stick_actions(now, previous, context));
@@ -14949,6 +14967,29 @@ fn render_match(
             })
             .with_power(if slot == 0 { hud_power } else { 0.0 });
         rb_render::draw_player_cursor(fb, &camera, &marker);
+    }
+    // Vista previa del receptor del pase: anillo de destino sobre el compañero
+    // al que iría el pase del jugador controlado. El raso y el filtrado usan
+    // colores distintos (y el filtrado, anillo cortado).
+    for slot in 0..rb_sim::MAX_HUMAN_SLOTS {
+        for kind in [
+            rb_sim::PassPreviewKind::Ground,
+            rb_sim::PassPreviewKind::Through,
+        ] {
+            let Some(preview) = engine.pass_preview(slot, kind) else {
+                continue;
+            };
+            let Some(receiver) = engine.teams[preview.team].players.get(preview.player) else {
+                continue;
+            };
+            let target = match preview.kind {
+                rb_sim::PassPreviewKind::Ground => rb_render::PassTargetKind::Ground,
+                rb_sim::PassPreviewKind::Through => rb_render::PassTargetKind::Through,
+            };
+            let marker =
+                rb_render::PassTargetMarker::new(receiver.pos, preview.number, target);
+            rb_render::draw_pass_target_marker(fb, &camera, &marker);
+        }
     }
     // Amonestados: una tarjeta sobre la cabeza de cada jugador con amarilla,
     // para que el riesgo de expulsión se lea en la cancha y no sólo en el HUD.
@@ -22819,6 +22860,7 @@ mod tests {
             mouse_held,
             (1280, 720),
             &rb_ui::MultiplayerSetup::default(),
+            AssistSettings::default(),
         );
         engine.step(1.0 / 60.0);
     }

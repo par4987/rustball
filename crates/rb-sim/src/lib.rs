@@ -7,6 +7,7 @@
 //! - `emotion`: moral de equipo por eventos, con efecto leve en la decisión.
 
 pub mod ai;
+pub mod assist;
 pub mod ball;
 pub mod coach;
 pub mod contact;
@@ -35,6 +36,7 @@ pub mod training;
 pub mod transition;
 
 pub use ball::*;
+pub use assist::*;
 pub use coach::*;
 pub use contact::*;
 pub use discipline::*;
