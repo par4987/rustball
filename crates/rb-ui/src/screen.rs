@@ -27,7 +27,7 @@ use crate::fields::ValueKind;
 use crate::gameplan::GamePlanBook;
 use crate::legend::{self, LegendCareer, LegendField, LegendSetup, LEGEND_FIELDS};
 use crate::lineup::{player_by_number, Lineup, LineupBook};
-use crate::match_mode::{simulate_match_with_modifiers, MatchReport};
+use crate::match_mode::{simulate_match_with_format, MatchReport};
 use crate::multiplayer::MultiplayerSetup;
 use crate::picker::{self, PickerFilter, PickerScope, PickerSort, PickerStage, TeamPickerPath};
 use crate::party::{PartyRule, PartyState};
@@ -128,6 +128,18 @@ pub enum Screen {
     ScenarioMatch,
     /// Resultado de un escenario.
     ScenarioResult,
+    /// Draft: configuración del pool, rondas y formación.
+    DraftSetup,
+    /// Draft: tablero de elección con la IA.
+    DraftBoard,
+    /// Draft: torneo posterior (final o mini torneo).
+    DraftTournament,
+    /// Escalera: división, calendario de la temporada e historial.
+    LadderHub,
+    /// Torneo local: configuración de humanos y equipos.
+    LocalSetup,
+    /// Torneo local: tabla, llaves y partidos.
+    LocalTable,
     EditorMenu,
     TeamList,
     TeamEditor,
@@ -182,6 +194,12 @@ impl Screen {
             Screen::ScenarioDetail => "Escenario · Detalle",
             Screen::ScenarioMatch => "Escenario · Partido",
             Screen::ScenarioResult => "Escenario · Resultado",
+            Screen::DraftSetup => "Draft · Configurar",
+            Screen::DraftBoard => "Draft · Tablero",
+            Screen::DraftTournament => "Draft · Torneo",
+            Screen::LadderHub => "Escalera",
+            Screen::LocalSetup => "Torneo local · Configurar",
+            Screen::LocalTable => "Torneo local · Tabla",
             Screen::EditorMenu => "Editor",
             Screen::TeamList => "Editor · Equipos",
             Screen::TeamEditor => "Editor · Equipo",
@@ -235,7 +253,13 @@ impl Screen {
             Screen::ScenarioCatalog
             | Screen::ScenarioDetail
             | Screen::ScenarioMatch
-            | Screen::ScenarioResult => Mode::Competition,
+            | Screen::ScenarioResult
+            | Screen::DraftSetup
+            | Screen::DraftBoard
+            | Screen::DraftTournament
+            | Screen::LadderHub
+            | Screen::LocalSetup
+            | Screen::LocalTable => Mode::Competition,
             Screen::EditorMenu
             | Screen::TeamList
             | Screen::TeamEditor
@@ -308,6 +332,22 @@ impl Screen {
             }
             Screen::ScenarioMatch => "Escenario en curso: simulación configurada desde el inicio.",
             Screen::ScenarioResult => "Estrellas conseguidas y récord del escenario.",
+            Screen::DraftSetup => {
+                "Filtrá el pool y elegí la formación; después se juega el tablero contra la IA."
+            }
+            Screen::DraftBoard => {
+                "Turno de elección: cada pick arma tu once; la IA responde y al final se juega el torneo."
+            }
+            Screen::DraftTournament => "Llave del torneo posterior al draft: juga o simulá las series.",
+            Screen::LadderHub => {
+                "Jugá los partidos de la temporada: con buenos puntos ascendés y con pocos descendés."
+            }
+            Screen::LocalSetup => {
+                "Armá un torneo local de 2 a 4 humanos con sus equipos, formato y partidos por cruce."
+            }
+            Screen::LocalTable => {
+                "Tabla y llaves del torneo: jugá los partidos pendientes y mirá al campeón."
+            }
             Screen::EditorMenu => "Editá equipos, jugadores, competiciones y reglas.",
             Screen::TeamList => "Creá un equipo o elegí uno para editar.",
             Screen::TeamEditor => "Datos, colores, táctica y plantilla del equipo.",
@@ -325,7 +365,7 @@ impl Screen {
 }
 
 /// Todas las pantallas (para tests y para el mapa de navegación de la ventana).
-pub const ALL_SCREENS: [Screen; 49] = [
+pub const ALL_SCREENS: [Screen; 55] = [
     Screen::MainMenu,
     Screen::Profile,
     Screen::FriendlySetup,
@@ -363,6 +403,12 @@ pub const ALL_SCREENS: [Screen; 49] = [
     Screen::ScenarioDetail,
     Screen::ScenarioMatch,
     Screen::ScenarioResult,
+    Screen::DraftSetup,
+    Screen::DraftBoard,
+    Screen::DraftTournament,
+    Screen::LadderHub,
+    Screen::LocalSetup,
+    Screen::LocalTable,
     Screen::EditorMenu,
     Screen::TeamList,
     Screen::TeamEditor,
@@ -399,6 +445,8 @@ pub enum PickTarget {
     CareerTrainingPlayer,
     /// Convoca un jugador a la selección `TeamId` (pool de elegibles).
     CallUpNational(TeamId),
+    /// Equipo del humano `index` del torneo local.
+    LocalTeam(usize),
 }
 
 impl PickTarget {
@@ -416,6 +464,7 @@ impl PickTarget {
             PickTarget::TrainingPlayer => "Elegir jugador para entrenar",
             PickTarget::CareerTrainingPlayer => "Elegir jugador para el plan individual",
             PickTarget::CallUpNational(_) => "Convocar jugador a la selección",
+            PickTarget::LocalTeam(_) => "Elegir equipo del humano",
         }
     }
 }
@@ -554,6 +603,8 @@ pub enum Action {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Command {
     PlayFriendly,
+    /// Rota el formato del amistoso: 11v11 reglamentario ↔ 4v4 reducido.
+    CycleFriendlyFormat,
     /// Rota el modo de partido multijugador del amistoso.
     CycleMatchMode,
     /// Rota el dispositivo asignado a una ranura humana.
@@ -666,6 +717,66 @@ pub enum Command {
     ClearPickerFilter,
     /// Activa/desactiva el entrenador dinámico del rival en un modo.
     ToggleCoach(CoachMode),
+    // -- draft -------------------------------------------------------------
+    /// Rota la liga de origen del pool (`-1` va hacia atrás, `1` avanza; el
+    /// último paso vuelve a «todo el mundo»).
+    DraftCycleCompetition(isize),
+    /// Rota el nivel mínimo (`true`) o máximo del pool.
+    DraftCycleLevel(bool, isize),
+    /// Rota el presupuesto por equipo del draft.
+    DraftCycleBudget,
+    /// Alterna la formación entre 4-4-2 y 4-3-3.
+    DraftCycleFormation,
+    /// Alterna quién elige primero: humano o IA.
+    DraftToggleHumanFirst,
+    /// Arranca un draft nuevo con la configuración elegida.
+    DraftStart,
+    /// Recupera el draft guardado en disco.
+    DraftLoad,
+    /// Elige un jugador del pool en el tablero.
+    DraftPick(PlayerId),
+    /// Elige el mejor candidato que encaje en el once.
+    DraftBestPick,
+    /// Rota el filtro de puesto del tablero.
+    DraftCyclePositionFilter,
+    /// Guarda el draft en disco.
+    DraftSave,
+    /// Arma el torneo posterior: `2` final única, `4` u `8` mini torneo.
+    DraftBuildTournament(u8),
+    /// Juega la ronda actual del torneo posterior.
+    DraftPlayTournament,
+    /// Juega el torneo posterior completo.
+    DraftSimulateTournament,
+    // -- escalera ----------------------------------------------------------
+    /// Arranca una escalera nueva.
+    LadderStart,
+    /// Juega el próximo partido de la temporada.
+    LadderPlayNext,
+    /// Cierra la temporada y aplica ascenso/descenso.
+    LadderCloseSeason,
+    /// Guarda la escalera en disco.
+    LadderSave,
+    /// Recupera la escalera guardada.
+    LadderLoad,
+    // -- torneo local ------------------------------------------------------
+    /// Rota el formato del torneo local.
+    LocalCycleFormat,
+    /// Suma (`1`) o resta (`-1`) un humano, entre 2 y 4.
+    LocalCycleHumans(isize),
+    /// Alterna completar la grilla con equipos IA.
+    LocalCycleAiFill,
+    /// Alterna una rueda o ida y vuelta.
+    LocalCycleLegs,
+    /// Arranca el torneo local configurado.
+    LocalStart,
+    /// Juega el próximo partido pendiente.
+    LocalPlayNext,
+    /// Juega la fecha completa.
+    LocalPlayRound,
+    /// Guarda el torneo local en disco.
+    LocalSave,
+    /// Recupera el torneo local guardado.
+    LocalLoad,
 }
 
 /// Ítem de menú ya resuelto para la pantalla actual.
@@ -742,6 +853,15 @@ pub struct AppState {
     pub picker_path: TeamPickerPath,
     pub friendly_home: Option<TeamId>,
     pub friendly_away: Option<TeamId>,
+    /// Formato del amistoso: 11v11 reglamentario o fútbol reducido (4v4) con
+    /// cancha escalada y reglas simplificadas.
+    pub friendly_format: rb_sim::MatchFormat,
+    /// Draft: configuración, tablero de elección y torneo posterior.
+    pub draft: crate::modes::DraftMode,
+    /// Escalera: división, temporada en curso e historial.
+    pub ladder: crate::modes::LadderMode,
+    /// Torneo local de 2 a 4 humanos.
+    pub local: crate::modes::LocalMode,
     /// Modo multijugador local y dispositivos asignados por ranura.
     pub multiplayer: MultiplayerSetup,
     /// Alineaciones elegidas por el usuario (once, banco y capitán).
@@ -800,6 +920,10 @@ impl AppState {
             picker_path: TeamPickerPath::new(),
             friendly_home: None,
             friendly_away: None,
+            friendly_format: rb_sim::MatchFormat::default(),
+            draft: crate::modes::DraftMode::new(),
+            ladder: crate::modes::LadderMode::new(),
+            local: crate::modes::LocalMode::new(),
             multiplayer: MultiplayerSetup::default(),
             lineups: LineupBook::new(),
             gameplans: GamePlanBook::new(),
@@ -836,6 +960,9 @@ impl AppState {
         state.saves = save::list_saves(&state.save_dir);
         state.legend_saves = save::list_saves(&legend::legends_dir(&state.save_dir));
         state.career_saves = save::list_saves(&crate::career::careers_dir(&state.save_dir));
+        // Los modos nuevos arrancan con una configuración coherente al mundo.
+        state.draft.sync_world(&state.world);
+        state.local.sync_world(&state.world);
         state
     }
 
@@ -1058,6 +1185,9 @@ impl AppState {
             Screen::MainMenu => vec![
                 item("Amistoso", Action::Navigate(Screen::FriendlySetup)),
                 item("Competiciones", Action::Navigate(Screen::CompetitionMenu)),
+                item("Draft", Action::Navigate(Screen::DraftSetup)),
+                item("Escalera", Action::Navigate(Screen::LadderHub)),
+                item("Torneo local", Action::Navigate(Screen::LocalSetup)),
                 item("Escenarios", Action::Navigate(Screen::ScenarioCatalog)),
                 item("Carrera offline", Action::Navigate(Screen::CareerSetup)),
                 item("Ser leyenda", Action::Navigate(Screen::LegendSetup)),
@@ -1091,6 +1221,10 @@ impl AppState {
                     item(
                         format!("Modo de partido: {}", self.multiplayer.mode().label()),
                         Action::Run(Command::CycleMatchMode),
+                    ),
+                    item(
+                        format!("Formato: {}", self.friendly_format.label()),
+                        Action::Run(Command::CycleFriendlyFormat),
                     ),
                     item(
                         format!("Controles: {}", self.multiplayer.summary()),
@@ -1989,6 +2123,214 @@ impl AppState {
                 ),
                 item("Menú principal", Action::Home),
             ],
+            Screen::DraftSetup => {
+                let spec = &self.draft.spec;
+                let mut items = vec![
+                    item(
+                        format!(
+                            "Liga de origen: {}",
+                            self.draft.competition_label(&self.world)
+                        ),
+                        Action::Run(Command::DraftCycleCompetition(1)),
+                    ),
+                    item(
+                        format!("Nivel mínimo: {}", spec.pool_filter.min_level),
+                        Action::Run(Command::DraftCycleLevel(true, 1)),
+                    ),
+                    item(
+                        format!("Nivel máximo: {}", spec.pool_filter.max_level),
+                        Action::Run(Command::DraftCycleLevel(false, 1)),
+                    ),
+                    item(
+                        format!(
+                            "Presupuesto: {}",
+                            if spec.pool_filter.budget == 0 {
+                                "sin tope".to_string()
+                            } else {
+                                spec.pool_filter.budget.to_string()
+                            }
+                        ),
+                        Action::Run(Command::DraftCycleBudget),
+                    ),
+                    item(
+                        format!("Formación: {}", formation_label(spec.formation.line_counts())),
+                        Action::Run(Command::DraftCycleFormation),
+                    ),
+                    item(
+                        format!(
+                            "Elige primero: {}",
+                            if spec.human_first { "humano" } else { "IA" }
+                        ),
+                        Action::Run(Command::DraftToggleHumanFirst),
+                    ),
+                ];
+                if self.draft.state.is_some() {
+                    items.push(item(
+                        "Ir al tablero",
+                        Action::Navigate(Screen::DraftBoard),
+                    ));
+                }
+                if crate::modes::DraftMode::has_save(&self.save_dir) {
+                    items.push(item("Reanudar draft guardado", Action::Run(Command::DraftLoad)));
+                }
+                items.push(item("Empezar draft", Action::Run(Command::DraftStart)));
+                items.push(item("Volver", Action::Back));
+                items
+            }
+            Screen::DraftBoard => {
+                let mut items = vec![item(
+                    format!("Puesto: {}", self.draft.position_filter_label()),
+                    Action::Run(Command::DraftCyclePositionFilter),
+                )];
+                if !self.draft.is_finished() {
+                    items.push(item(
+                        "Elegir el mejor disponible",
+                        Action::Run(Command::DraftBestPick),
+                    ));
+                    let shortlist = self.draft.shortlist.clone();
+                    if let Some(state) = &self.draft.state {
+                        for id in shortlist {
+                            if let Some(player) = state.player(id) {
+                                items.push(item(
+                                    format!(
+                                        "Elegir: {} · {} · media {}",
+                                        player.name,
+                                        player.primary.short(),
+                                        player.overall
+                                    ),
+                                    Action::Run(Command::DraftPick(id)),
+                                ));
+                            }
+                        }
+                    }
+                } else {
+                    items.push(item(
+                        "Jugar final única",
+                        Action::Run(Command::DraftBuildTournament(2)),
+                    ));
+                    items.push(item(
+                        "Mini torneo de 4 equipos",
+                        Action::Run(Command::DraftBuildTournament(4)),
+                    ));
+                    items.push(item(
+                        "Mini torneo de 8 equipos",
+                        Action::Run(Command::DraftBuildTournament(8)),
+                    ));
+                }
+                items.push(item("Guardar draft", Action::Run(Command::DraftSave)));
+                items.push(item("Volver", Action::Back));
+                items
+            }
+            Screen::DraftTournament => {
+                let complete = self
+                    .draft
+                    .tournament
+                    .as_ref()
+                    .map(|tournament| tournament.bracket.is_complete())
+                    .unwrap_or(true);
+                let mut items = Vec::new();
+                if !complete {
+                    items.push(item(
+                        "Jugar la ronda actual",
+                        Action::Run(Command::DraftPlayTournament),
+                    ));
+                    items.push(item(
+                        "Simular el torneo",
+                        Action::Run(Command::DraftSimulateTournament),
+                    ));
+                }
+                items.push(item(
+                    "Volver al tablero",
+                    Action::Navigate(Screen::DraftBoard),
+                ));
+                items
+            }
+            Screen::LadderHub => {
+                let mut items = Vec::new();
+                match &self.ladder.state {
+                    Some(state) if state.is_season_complete() => items.push(item(
+                        "Cerrar temporada (ascenso/descenso)",
+                        Action::Run(Command::LadderCloseSeason),
+                    )),
+                    Some(_) => items.push(item(
+                        "Jugar el próximo partido",
+                        Action::Run(Command::LadderPlayNext),
+                    )),
+                    None => {}
+                }
+                if self.ladder.state.is_some() {
+                    items.push(item("Guardar escalera", Action::Run(Command::LadderSave)));
+                }
+                if crate::modes::LadderMode::has_save(&self.save_dir) {
+                    items.push(item("Cargar escalera guardada", Action::Run(Command::LadderLoad)));
+                }
+                items.push(item("Nueva escalera", Action::Run(Command::LadderStart)));
+                items.push(item("Volver", Action::Back));
+                items
+            }
+            Screen::LocalSetup => {
+                let spec = &self.local.spec;
+                let mut items = vec![
+                    item(
+                        format!("Formato: {}", spec.format.label()),
+                        Action::Run(Command::LocalCycleFormat),
+                    ),
+                    item(
+                        format!("Humanos: {}", spec.human_count()),
+                        Action::Run(Command::LocalCycleHumans(1)),
+                    ),
+                ];
+                for (index, player) in spec.players.iter().enumerate() {
+                    items.push(item(
+                        format!(
+                            "H{} · {}: {}",
+                            index + 1,
+                            player.name,
+                            text_name(&self.world, player.team)
+                        ),
+                        Action::Pick(PickTarget::LocalTeam(index)),
+                    ));
+                }
+                items.push(item(
+                    format!(
+                        "Completar con IA: {}",
+                        if spec.ai_fill { "sí" } else { "no" }
+                    ),
+                    Action::Run(Command::LocalCycleAiFill),
+                ));
+                items.push(item(
+                    format!("Partidos por cruce: {}", spec.legs),
+                    Action::Run(Command::LocalCycleLegs),
+                ));
+                if self.local.state.is_some() {
+                    items.push(item("Ir a la tabla", Action::Navigate(Screen::LocalTable)));
+                }
+                if crate::modes::LocalMode::has_save(&self.save_dir) {
+                    items.push(item("Continuar torneo guardado", Action::Run(Command::LocalLoad)));
+                }
+                items.push(item("Empezar torneo", Action::Run(Command::LocalStart)));
+                items.push(item("Volver", Action::Back));
+                items
+            }
+            Screen::LocalTable => {
+                let mut items = Vec::new();
+                if !self.local.finished() {
+                    items.push(item(
+                        "Jugar el próximo partido",
+                        Action::Run(Command::LocalPlayNext),
+                    ));
+                    items.push(item(
+                        "Jugar la fecha completa",
+                        Action::Run(Command::LocalPlayRound),
+                    ));
+                }
+                items.push(item("Guardar torneo", Action::Run(Command::LocalSave)));
+                items.push(item(
+                    "Volver a la configuración",
+                    Action::Navigate(Screen::LocalSetup),
+                ));
+                items
+            }
             Screen::EditorMenu => vec![
                 item("Equipos", Action::Navigate(Screen::TeamList)),
                 item("Jugadores", Action::Navigate(Screen::PlayerList)),
@@ -2830,6 +3172,14 @@ impl AppState {
                 }
                 Err(error) => self.error(error),
             },
+            PickTarget::LocalTeam(index) => match self.local.spec.players.get_mut(index) {
+                Some(entry) => {
+                    entry.team = team;
+                    self.finish_team_pick();
+                    self.info(format!("H{}: {}", index + 1, text_name(&self.world, team)))
+                }
+                None => self.error("ese humano no existe en el torneo"),
+            },
             PickTarget::SignFreeAgentToTeam(_)
             | PickTarget::TrainingPlayer
             | PickTarget::CareerTrainingPlayer
@@ -3419,6 +3769,14 @@ impl AppState {
                 self.multiplayer.cycle_mode();
                 self.info(format!("modo: {}", self.multiplayer.mode().label()))
             }
+            Command::CycleFriendlyFormat => {
+                self.friendly_format = if self.friendly_format.is_small_sided() {
+                    rb_sim::MatchFormat::ElevenASide
+                } else {
+                    rb_sim::MatchFormat::rush()
+                };
+                self.info(format!("formato: {}", format_label(self.friendly_format)))
+            }
             Command::CycleSlotDevice(slot) => match self.multiplayer.cycle_device(slot) {
                 Some(device) => self.info(format!("P{}: {}", slot + 1, device.label())),
                 None => self.error("no hay otro dispositivo libre para esa ranura"),
@@ -3451,8 +3809,16 @@ impl AppState {
                 let mut rules = CompetitionRules::standard();
                 rules.match_minutes = self.world.settings.half_minutes.saturating_mul(2).max(2);
                 let modifiers = self.party.rules.modifiers();
-                let report =
-                    simulate_match_with_modifiers(&self.world, home, away, &rules, seed, modifiers);
+                let format = self.friendly_format;
+                let report = simulate_match_with_format(
+                    &self.world,
+                    home,
+                    away,
+                    &rules,
+                    seed,
+                    modifiers,
+                    format,
+                );
                 self.record_friendly_result(report.home_goals, report.away_goals);
                 if self.party.series.is_some() {
                     match self.party.record_result(report.home_goals, report.away_goals) {
@@ -3462,10 +3828,11 @@ impl AppState {
                 }
                 self.last_match = Some(report);
                 self.navigate(Screen::MatchResult);
+                let mode = format_label(format);
                 if notes.is_empty() {
-                    self.info("amistoso jugado")
+                    self.info(format!("amistoso {mode} jugado"))
                 } else {
-                    self.info(format!("amistoso jugado · {}", notes.join(" · ")))
+                    self.info(format!("amistoso {mode} jugado · {}", notes.join(" · ")))
                 }
             }
             Command::PlayCompetition(competition) => {
@@ -4089,6 +4456,176 @@ impl AppState {
                     if enabled { "activado" } else { "desactivado" }
                 ))
             }
+            Command::DraftCycleCompetition(direction) => {
+                self.draft.cycle_competition(&self.world, direction);
+                self.info(format!(
+                    "liga de origen: {}",
+                    self.draft.competition_label(&self.world)
+                ))
+            }
+            Command::DraftCycleLevel(min, direction) => {
+                self.draft.cycle_level(min, direction);
+                self.info(format!(
+                    "nivel del pool: {}..{}",
+                    self.draft.spec.pool_filter.min_level, self.draft.spec.pool_filter.max_level
+                ))
+            }
+            Command::DraftCycleBudget => {
+                self.draft.cycle_budget();
+                self.info(format!(
+                    "presupuesto por equipo: {}",
+                    match self.draft.spec.pool_filter.budget {
+                        0 => "sin tope".to_string(),
+                        budget => budget.to_string(),
+                    }
+                ))
+            }
+            Command::DraftCycleFormation => {
+                self.draft.cycle_formation();
+                self.info(format!(
+                    "formación: {}",
+                    formation_label(self.draft.spec.formation.line_counts())
+                ))
+            }
+            Command::DraftToggleHumanFirst => {
+                self.draft.spec.human_first = !self.draft.spec.human_first;
+                self.info(format!(
+                    "elige primero: {}",
+                    if self.draft.spec.human_first {
+                        "humano"
+                    } else {
+                        "IA"
+                    }
+                ))
+            }
+            Command::DraftStart => {
+                let seed = self.next_seed();
+                match self.draft.start(&self.world, seed) {
+                    Ok(message) => {
+                        self.navigate(Screen::DraftBoard);
+                        self.info(message)
+                    }
+                    Err(error) => self.error(error),
+                }
+            }
+            Command::DraftLoad => match self.draft.load(&self.save_dir) {
+                Ok(message) => {
+                    self.navigate(Screen::DraftBoard);
+                    self.info(message)
+                }
+                Err(error) => self.error(error),
+            },
+            Command::DraftPick(player) => match self.draft.pick(player) {
+                Ok(message) => self.info(message),
+                Err(error) => self.error(error),
+            },
+            Command::DraftBestPick => match self.draft.pick_best() {
+                Ok(message) => self.info(message),
+                Err(error) => self.error(error),
+            },
+            Command::DraftCyclePositionFilter => {
+                self.draft.cycle_position_filter();
+                self.info(format!("filtro: {}", self.draft.position_filter_label()))
+            }
+            Command::DraftSave => match self.draft.save(&self.save_dir) {
+                Ok(path) => self.info(format!("draft guardado en {}", path.display())),
+                Err(error) => self.error(error),
+            },
+            Command::DraftBuildTournament(teams) => match self.draft.build_tournament(teams) {
+                Ok(message) => {
+                    self.navigate(Screen::DraftTournament);
+                    self.info(message)
+                }
+                Err(error) => self.error(error),
+            },
+            Command::DraftPlayTournament => {
+                let seed = self.next_seed();
+                match self.draft.play_tournament_round(seed) {
+                    Ok(message) => self.info(message),
+                    Err(error) => self.error(error),
+                }
+            }
+            Command::DraftSimulateTournament => {
+                let seed = self.next_seed();
+                match self.draft.simulate_tournament(seed) {
+                    Ok(message) => self.info(message),
+                    Err(error) => self.error(error),
+                }
+            }
+            Command::LadderStart => {
+                let seed = self.next_seed();
+                match self.ladder.start(&self.world, self.friendly_home, seed) {
+                    Ok(message) => self.info(message),
+                    Err(error) => self.error(error),
+                }
+            }
+            Command::LadderPlayNext => match self.ladder.play_next(&self.world) {
+                Ok(message) => self.info(message),
+                Err(error) => self.error(error),
+            },
+            Command::LadderCloseSeason => match self.ladder.close_season() {
+                Ok(message) => self.info(message),
+                Err(error) => self.error(error),
+            },
+            Command::LadderSave => match self.ladder.save(&self.save_dir) {
+                Ok(path) => self.info(format!("escalera guardada en {}", path.display())),
+                Err(error) => self.error(error),
+            },
+            Command::LadderLoad => match self.ladder.load(&self.save_dir) {
+                Ok(message) => self.info(message),
+                Err(error) => self.error(error),
+            },
+            Command::LocalCycleFormat => {
+                self.local.cycle_format();
+                self.info(format!("formato: {}", self.local.spec.format.label()))
+            }
+            Command::LocalCycleHumans(delta) => {
+                self.local.cycle_humans(&self.world, delta);
+                self.info(format!("humanos: {}", self.local.spec.human_count()))
+            }
+            Command::LocalCycleAiFill => {
+                self.local.cycle_ai_fill();
+                self.info(format!(
+                    "completar con IA: {}",
+                    if self.local.spec.ai_fill { "sí" } else { "no" }
+                ))
+            }
+            Command::LocalCycleLegs => {
+                self.local.cycle_legs();
+                self.info(format!("partidos por cruce: {}", self.local.spec.legs))
+            }
+            Command::LocalStart => match self.local.start(&self.world) {
+                Ok(message) => {
+                    self.navigate(Screen::LocalTable);
+                    self.info(message)
+                }
+                Err(error) => self.error(error),
+            },
+            Command::LocalPlayNext => {
+                let seed = self.next_seed();
+                match self.local.play_next(&self.world, seed) {
+                    Ok(message) => self.info(message),
+                    Err(error) => self.error(error),
+                }
+            }
+            Command::LocalPlayRound => {
+                let seed = self.next_seed();
+                match self.local.play_round(&self.world, seed) {
+                    Ok(message) => self.info(message),
+                    Err(error) => self.error(error),
+                }
+            }
+            Command::LocalSave => match self.local.save(&self.save_dir) {
+                Ok(path) => self.info(format!("torneo guardado en {}", path.display())),
+                Err(error) => self.error(error),
+            },
+            Command::LocalLoad => match self.local.load(&self.save_dir) {
+                Ok(message) => {
+                    self.navigate(Screen::LocalTable);
+                    self.info(message)
+                }
+                Err(error) => self.error(error),
+            },
         }
     }
 
@@ -4296,6 +4833,27 @@ fn item(label: impl Into<String>, action: Action) -> MenuItem {
 
 fn text_name(world: &World, team: TeamId) -> String {
     crate::text::team_name(world, team)
+}
+
+/// Etiqueta del formato de partido para los menús: `11v11` o `4v4 · cancha
+/// 68x45` (el reducido muestra la cancha escalada).
+pub fn format_label(format: rb_sim::MatchFormat) -> String {
+    if format.is_small_sided() {
+        let pitch = format.pitch();
+        format!(
+            "{} · cancha {:.0}x{:.0}",
+            format.label(),
+            pitch.length,
+            pitch.width
+        )
+    } else {
+        format.label()
+    }
+}
+
+/// Etiqueta de una formación del draft a partir de sus líneas.
+pub fn formation_label((goalkeepers, defenders, midfielders, forwards): (u8, u8, u8, u8)) -> String {
+    format!("{defenders}-{midfielders}-{forwards} ({goalkeepers} arquero)")
 }
 
 #[cfg(test)]

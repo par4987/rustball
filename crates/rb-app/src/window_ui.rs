@@ -19,7 +19,8 @@ use rb_data::{CompetitionId, CompetitionKind, CompetitionRules, PlayerId, TeamId
 use rb_render::menu as vmenu;
 use rb_render::model3d::{goal_frame_mesh, PLAYER_HEIGHT};
 use rb_render::{
-    apply_edge_aa, apply_edge_aa_in, apply_post, draw_background, draw_ball_trail, draw_footer,
+    apply_camera_fx, apply_edge_aa, apply_edge_aa_in, apply_post, draw_background, draw_ball_trail,
+    draw_footer,
     draw_header, draw_hud, draw_hud_modern, draw_lines, draw_match_view, draw_match_view_at,
     draw_match_view_full_without_referee, draw_menu, draw_message, draw_overlay, draw_panel,
     draw_prompt, draw_weather, text, BallTrailStyle, Camera, CelebrationAnim, CelebrationPlan,
@@ -177,6 +178,7 @@ pub fn run(world: World, max_frames: Option<u32>) -> io::Result<()> {
                 ids[0],
                 ids[1],
                 &rules,
+                rb_sim::MatchFormat::default(),
                 7,
                 setup.seats(),
                 &setup,
@@ -836,6 +838,7 @@ fn play_legend_round(
         scheduled.home,
         scheduled.away,
         &rules,
+        rb_sim::MatchFormat::default(),
         seed,
         &[rb_ui::Seat::new(0, human_side)],
         &rb_ui::MultiplayerSetup::default(),
@@ -939,6 +942,7 @@ fn play_career_round(
             scheduled.home,
             scheduled.away,
             &info.rules,
+            rb_sim::MatchFormat::default(),
             seed,
             &[rb_ui::Seat::new(0, human_side)],
             &rb_ui::MultiplayerSetup::default(),
@@ -986,6 +990,7 @@ fn launch_friendly(
         home,
         away,
         &rules,
+        state.friendly_format,
         seed,
         setup.seats(),
         &setup,
@@ -1182,6 +1187,8 @@ pub fn snapshot(world: World, dir: &str) -> io::Result<()> {
         rb_render::Motion::settled(),
     );
     write_bmp(&fb, &format!("{dir}/friendly.bmp"))?;
+    // Modos conectados: amistoso 4v4, draft, escalera y torneo local.
+    snapshot_connected_modes(&mut fb, &mut state, &theme, dir)?;
 
     // Pantalla de equipaciones: automática, árbitro manual y un choque de
     // colores a propósito (la validación se ve en rojo).
@@ -4721,10 +4728,98 @@ fn career_snapshot_state(world: &World) -> Option<AppState> {
     Some(state)
 }
 
+/// Capturas de los modos conectados al hub: amistoso reducido, draft,
+/// escalera y torneo local. Cada pantalla se captura con estado real jugado
+/// (picks hechos, temporada cerrada, partidos registrados), no vacía.
+fn snapshot_connected_modes(
+    fb: &mut Framebuffer,
+    state: &mut AppState,
+    theme: &Theme,
+    dir: &str,
+) -> io::Result<()> {
+    fn shot(
+        fb: &mut Framebuffer,
+        state: &AppState,
+        theme: &Theme,
+        dir: &str,
+        name: &str,
+    ) -> io::Result<()> {
+        let _ = render_screen(
+            fb,
+            state,
+            theme,
+            "",
+            LaunchOptions::default(),
+            rb_render::Motion::settled(),
+        );
+        write_bmp(fb, &format!("{dir}/{name}.bmp"))
+    }
+
+    // Amistoso en 4v4: formato reducido con cancha escalada.
+    state.home();
+    state.navigate(Screen::FriendlySetup);
+    state.friendly_format = rb_sim::MatchFormat::rush();
+    shot(fb, state, theme, dir, "friendly_rush")?;
+    state.friendly_format = rb_sim::MatchFormat::default();
+
+    // Draft: configuración, tablero a medio armar y torneo posterior.
+    state.home();
+    state.navigate(Screen::DraftSetup);
+    shot(fb, state, theme, dir, "draft_setup")?;
+    let _ = state.draft.start(&state.world, 2017);
+    state.navigate(Screen::DraftBoard);
+    shot(fb, state, theme, dir, "draft_board")?;
+    for _ in 0..6 {
+        let _ = state.draft.pick_best();
+    }
+    shot(fb, state, theme, dir, "draft_board_mid")?;
+    while !state.draft.is_finished() {
+        if state.draft.pick_best().is_err() {
+            break;
+        }
+    }
+    let _ = state.draft.build_tournament(4);
+    state.navigate(Screen::DraftTournament);
+    shot(fb, state, theme, dir, "draft_tournament")?;
+
+    // Escalera: hub con el calendario y el historial después de cerrar la
+    // primera temporada.
+    state.home();
+    state.navigate(Screen::LadderHub);
+    let _ = state.ladder.start(&state.world, None, 2017);
+    for _ in 0..4 {
+        let _ = state.ladder.play_next(&state.world);
+    }
+    shot(fb, state, theme, dir, "ladder_hub")?;
+    while !state.ladder.season_complete() {
+        if state.ladder.play_next(&state.world).is_err() {
+            break;
+        }
+    }
+    let _ = state.ladder.close_season();
+    shot(fb, state, theme, dir, "ladder_history")?;
+
+    // Torneo local: configuración y tabla con partidos jugados.
+    state.home();
+    state.navigate(Screen::LocalSetup);
+    shot(fb, state, theme, dir, "local_setup")?;
+    let _ = state.local.start(&state.world);
+    for _ in 0..6 {
+        let _ = state.local.play_next(&state.world, 7);
+    }
+    state.navigate(Screen::LocalTable);
+    shot(fb, state, theme, dir, "local_table")?;
+    // El resto de las capturas sigue asumiendo el flujo del amistoso: se deja
+    // la navegación como estaba (si no, el siguiente `activate` elegiría una
+    // fila del torneo).
+    state.home();
+    state.navigate(Screen::FriendlySetup);
+    Ok(())
+}
+
 /// Capturas de QA de las vistas de carrera que no dependen de jugar partidos:
 /// cantera, selección nacional, mercado y contratos.
-fn snapshot_career(dir: &str, world: &World, theme: &Theme) -> io::Result<()> {
-    let Some(mut state) = career_snapshot_state(world) else {
+fn snapshot_career(dir: &str, world: &World, theme: &Theme) -> io::Result<()> {    let Some(mut state) = career_snapshot_state(world) else {
         return Ok(());
     };
     let mut fb = Framebuffer::new(1280, 720);
@@ -6081,6 +6176,18 @@ fn draw_hero_panel(
         draw_profile_hero(fb, theme, x, y, w, h, view);
         return;
     }
+    // Los modos con mucho detalle (calendario, historial, tablas, llaves) usan
+    // el panel completo en vez del resumen de cinco líneas del héroe.
+    if matches!(
+        state.screen,
+        Screen::LadderHub
+            | Screen::LocalTable
+            | Screen::DraftTournament
+            | Screen::DraftBoard
+    ) {
+        draw_mode_lines_hero(fb, theme, x, y, w, h, view);
+        return;
+    }
     vmenu::draw_glass_panel(
         fb,
         x,
@@ -6148,6 +6255,27 @@ fn draw_hero_panel(
             theme.panel_border,
         );
     }
+}
+
+/// Panel derecho para pantallas de modo con mucho detalle: muestra todas las
+/// líneas de la vista que entren en el panel (calendario, historial, tabla,
+/// llaves) en lugar de recortar a las cinco del héroe genérico.
+fn draw_mode_lines_hero(
+    fb: &mut Framebuffer,
+    theme: &Theme,
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    view: &rb_ui::ScreenView,
+) {
+    vmenu::draw_glass_panel(fb, x, y, w, h, 12, theme.panel, theme.panel_border, 0.6);
+    let title = text::truncate(&view.title.to_uppercase(), w - 48, 2);
+    text::draw_text(fb, x + 24, y + 20, &title, theme.accent, 2);
+    let line_height = text::text_height(1) + 5;
+    let max_lines = (((h - 80) / line_height).max(1) as usize).min(view.lines.len());
+    let lines: Vec<String> = view.lines.iter().take(max_lines).cloned().collect();
+    draw_lines(fb, theme, x + 24, y + 56, w - 48, &lines, 1);
 }
 
 /// Héroe de un equipo: escudo, nivel, medidores por línea y mini cancha.
@@ -6904,9 +7032,13 @@ fn render_friendly_setup(
         general_h,
         Some("PARTIDO"),
     );
-    let general_buttons = 3;
+    let general_buttons = 4;
     let general_button_w = ((width - 80) - 32 - (general_buttons - 1) * 16) / general_buttons;
-    for (prefix, column) in [("Modo de partido", 0), ("Controles", 1)] {
+    for (prefix, column) in [
+        ("Modo de partido", 0),
+        ("Formato", 1),
+        ("Controles", 2),
+    ] {
         if let Some(index) = menu_index_of(&items, prefix) {
             let bx = 40 + 16 + column * (general_button_w + 16);
             let by = general_y + 42;
@@ -6928,7 +7060,7 @@ fn render_friendly_setup(
         }
     }
     // Equipaciones: abre el editor de camisetas y árbitro (overlay propio).
-    let kits_x = 40 + 16 + 2 * (general_button_w + 16);
+    let kits_x = 40 + 16 + 3 * (general_button_w + 16);
     draw_button(
         fb,
         theme,
@@ -11533,6 +11665,7 @@ fn play_match(
     home: TeamId,
     away: TeamId,
     rules: &CompetitionRules,
+    format: rb_sim::MatchFormat,
     seed: u64,
     seats: &[rb_ui::Seat],
     controls: &rb_ui::MultiplayerSetup,
@@ -11548,12 +11681,16 @@ fn play_match(
         physics: world.physics,
         seed,
     };
-    let mut engine = MatchEngine::new(world, config);
+    let mut engine = MatchEngine::new_with_format(world, config, format);
     // La alineación elegida en los menús reemplaza la automática del motor.
-    for slot in 0..2 {
-        let team_id = engine.teams[slot].team_id;
-        if let Some(lineup) = lineups.get(team_id) {
-            apply_lineup(&mut engine, slot, world, lineup);
+    // En fútbol reducido el once lo arma el motor para la formación reducida:
+    // la alineación de once puestos no aplica.
+    if !format.is_small_sided() {
+        for slot in 0..2 {
+            let team_id = engine.teams[slot].team_id;
+            if let Some(lineup) = lineups.get(team_id) {
+                apply_lineup(&mut engine, slot, world, lineup);
+            }
         }
     }
     place_kickoff_kicker(&mut engine, 0);
@@ -13935,6 +14072,23 @@ fn render_replay_framed(
         .map(|(_, spread)| spread)
         .unwrap_or_else(|| replay_spread(&frame.players, focus));
     let camera = rb_render::replay_camera_framed(focus, None, progress, spread);
+    // Efectos de cámara de la repetición: DOF suave en el plano corto y estela
+    // leve cuando la cámara barre rápido. Se hornean en el framebuffer, así el
+    // camino software y el GPU (que sube esta misma textura) quedan iguales.
+    let previous_camera = rb_render::replay_camera_framed(
+        focus,
+        None,
+        (progress - 0.02).max(0.0),
+        spread,
+    );
+    let camera_fx = replay_camera_fx(
+        &camera,
+        &previous_camera,
+        focus,
+        spread,
+        fb.width() as u32,
+        fb.height() as u32,
+    );
     draw_match_view_at(fb, &camera, &StadiumStyle::default(), time);
 
     // La repetición usa el mismo modelo 3D que el partido: nada de figuras 2D
@@ -14058,7 +14212,10 @@ fn render_replay_framed(
     }
     draw_weather(fb, engine.weather(), &WeatherStyle::default(), time);
 
-    // Post-proceso de la escena (antes del HUD para no tocar texto ni paneles).
+    // Post-proceso de la escena (antes del HUD para no tocar texto ni paneles):
+    // primero los efectos de cámara y después el grade, el mismo orden que en
+    // el shader del camino GPU.
+    apply_camera_fx(fb, &camera_fx);
     if !gpu_active {
         apply_post(fb, &PostStyle::default());
     }
@@ -14105,6 +14262,45 @@ fn render_replay_framed(
         Color::rgb(230, 240, 235),
         1,
     );
+}
+
+/// Efectos de cámara para una repetición: DOF con el foco en el grupo y estela
+/// según cuánto se desplazó el foco en pantalla entre dos instantes.
+fn replay_camera_fx(
+    camera: &Camera,
+    previous: &Camera,
+    focus: Vec2,
+    spread: f32,
+    width: u32,
+    height: u32,
+) -> rb_render::CameraFx {
+    let viewport = (width.max(1), height.max(1));
+    let Some(center) = camera.project(focus, viewport) else {
+        return rb_render::CameraFx::OFF;
+    };
+    if !center.x.is_finite() || !center.y.is_finite() {
+        return rb_render::CameraFx::OFF;
+    }
+    let focus_y = (center.y / height.max(1) as f32).clamp(0.0, 1.0);
+    // Cuanto más desparramada la jugada, más alta la banda enfocada.
+    let band = (spread / 28.0).clamp(0.10, 0.32);
+    // Estela: desplazamiento del foco en pantalla en los últimos 2% del clip.
+    // En un corte seco el salto es enorme: ahí no se difumina (sería un
+    // fantasma duplicado en vez de una estela).
+    let motion = previous
+        .project(focus, viewport)
+        .map(|before| {
+            let dx = center.x - before.x;
+            let dy = center.y - before.y;
+            let length = (dx * dx + dy * dy).sqrt();
+            if length > 160.0 {
+                (0.0, 0.0, 0.0)
+            } else {
+                ((length / 45.0).clamp(0.0, 0.7), dx, dy)
+            }
+        })
+        .unwrap_or((0.0, 0.0, 0.0));
+    rb_render::CameraFx::dof(0.55, focus_y, band).with_motion(motion.0, motion.1, motion.2)
 }
 
 /// Animación de un festejo traducida al rig 3D del jugador.
@@ -14161,6 +14357,19 @@ fn render_celebration(
     let blend = rb_render::smoothstep(elapsed / 0.45);
     let camera = base.lerp(&directed, blend);
     let shot = plan.shot_at(elapsed).shot;
+    // Efectos de cámara del festejo: DOF corto sobre el grupo y una estela
+    // apenas perceptible del movimiento orbital.
+    let camera_fx = match camera.project(scorer_now, (fb.width() as u32, fb.height() as u32)) {
+        Some(center) if center.y.is_finite() => rb_render::CameraFx::dof(
+            0.55,
+            (center.y / fb.height().max(1) as f32).clamp(0.0, 1.0),
+            // Banda ancha: el plano es corto y el goleador ocupa media pantalla;
+            // una banda angosta lo desenfocaría a él en vez del fondo.
+            0.30,
+        )
+        .with_motion(0.22, 1.0, 0.0),
+        _ => rb_render::CameraFx::OFF,
+    };
     let captains = crate::match_wire::team_captains(engine);
     let wetness = rb_render::surface_for_weather(engine.weather()).wetness();
     let wind = rb_render::Wind::for_weather(engine.weather());
@@ -14345,6 +14554,7 @@ fn render_celebration(
         }
     }
     draw_weather(fb, engine.weather(), &WeatherStyle::default(), time);
+    apply_camera_fx(fb, &camera_fx);
     if !gpu_active {
         apply_post(fb, &PostStyle::default());
     }
@@ -19044,6 +19254,7 @@ fn play_competition_mode(
                             scheduled.home,
                             scheduled.away,
                             &rules,
+                            rb_sim::MatchFormat::default(),
                             seed,
                             &[rb_ui::Seat::new(0, human_side)],
                             &rb_ui::MultiplayerSetup::default(),

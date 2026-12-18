@@ -23,6 +23,7 @@ pub mod legend;
 pub mod lineup;
 pub mod main_menu;
 pub mod match_mode;
+pub mod modes;
 pub mod multiplayer;
 pub mod national;
 pub mod party;
@@ -117,7 +118,12 @@ pub use lineup::{
     LineupBook, LINEUP_FILE, LINEUP_SUBDIR, STARTERS,
 };
 pub use match_mode::{
-    shootout, simulate_match, simulate_match_with_penalties, team_strength, MatchReport,
+    shootout, simulate_match, simulate_match_with_format, simulate_match_with_penalties,
+    team_strength, MatchReport,
+};
+pub use modes::{
+    bracket_lines, DraftMode, LadderMode, LocalMode, DRAFT_BUDGET_STEPS, DRAFT_FILE,
+    DRAFT_SHORTLIST, LADDER_FILE, LOCAL_FILE,
 };
 pub use multiplayer::{
     slot_color, slot_label, KeyboardBlock, MatchMode, MultiplayerSetup, Seat, SlotDevice,

@@ -8,7 +8,7 @@
 use rb_comp::MatchResult;
 use rb_core::rng::Rng;
 use rb_data::{CompetitionRules, TeamId, World};
-use rb_sim::MatchModifiers;
+use rb_sim::{MatchFormat, MatchModifiers};
 
 use crate::coach::attach_coach_to_opponents;
 use crate::gameplan::GamePlanBook;
@@ -124,6 +124,39 @@ pub fn simulate_match_with_modifiers(
     };
     let engine = config.with_modifiers(modifiers).engine(world);
     report_from_engine(engine, world, home, away, seed, MAX_STEPS)
+}
+
+/// Como [`simulate_match_with_modifiers`], pero con un formato de partido:
+/// fútbol reducido (4v4) arma los equipos con [`rb_sim::build_match_team_for_format`]
+/// sobre la cancha escalada del formato y con sus reglas simplificadas.
+///
+/// Es la misma configuración que usa la ventana para jugar el amistoso, así que
+/// el resultado de la simulación rápida y el del partido jugable coinciden en
+/// formato, cancha y reglas.
+pub fn simulate_match_with_format(
+    world: &World,
+    home: TeamId,
+    away: TeamId,
+    rules: &CompetitionRules,
+    seed: u64,
+    modifiers: MatchModifiers,
+    format: MatchFormat,
+) -> MatchReport {
+    let config = rb_sim::MatchConfig {
+        home,
+        away,
+        rules: rules.clone(),
+        physics: world.physics,
+        seed,
+    };
+    let mut engine = rb_sim::MatchSetup::new(config)
+        .with_modifiers(modifiers)
+        .with_format(format)
+        .engine(world);
+    // Igual que la simulación con planes: al reloj normal para que la IA tenga
+    // pasos suficientes y el partido termine de verdad.
+    engine.set_time_scale(rb_sim::DEFAULT_TIME_SCALE);
+    report_from_engine(engine, world, home, away, seed, MAX_DETAILED_STEPS)
 }
 
 /// Como [`simulate_match`], pero aplica antes los planes tácticos guardados:
@@ -454,5 +487,57 @@ mod tests {
         let again = simulate_match_with_modifiers(&world, teams[0], teams[1], &rules, 5, modifiers);
         assert_eq!(first, again, "los modificadores también son deterministas");
         assert_eq!(first.seed, 5);
+    }
+
+    #[test]
+    fn rush_format_simulation_uses_four_a_side_and_scaled_pitch() {
+        let world = World::sample();
+        let teams: Vec<TeamId> = world.teams.keys().take(2).copied().collect();
+        let mut rules = CompetitionRules::standard();
+        rules.match_minutes = 1;
+
+        // El motor del formato arma 4 titulares por lado en la cancha escalada.
+        let config = rb_sim::MatchConfig {
+            home: teams[0],
+            away: teams[1],
+            rules: rules.clone(),
+            physics: world.physics,
+            seed: 21,
+        };
+        let engine = rb_sim::MatchSetup::new(config)
+            .with_format(MatchFormat::rush())
+            .engine(&world);
+        assert_eq!(engine.format, MatchFormat::rush());
+        assert_eq!(engine.pitch, MatchFormat::rush().pitch());
+        for slot in 0..2 {
+            let on_pitch = engine.teams[slot]
+                .players
+                .iter()
+                .filter(|player| player.on_pitch)
+                .count();
+            assert_eq!(on_pitch, 4, "el 4v4 pone 4 por lado");
+        }
+
+        let modifiers = MatchFormat::rush().default_modifiers();
+        let first = simulate_match_with_format(
+            &world,
+            teams[0],
+            teams[1],
+            &rules,
+            21,
+            modifiers.clone(),
+            MatchFormat::rush(),
+        );
+        let again = simulate_match_with_format(
+            &world,
+            teams[0],
+            teams[1],
+            &rules,
+            21,
+            modifiers,
+            MatchFormat::rush(),
+        );
+        assert_eq!(first, again, "el 4v4 también es determinista");
+        assert!(first.from_sim, "el partido reducido termina en el motor");
     }
 }

@@ -155,7 +155,13 @@ pub fn kind_for_screen(screen: Screen) -> CardKind {
         | Screen::ScenarioCatalog
         | Screen::ScenarioDetail
         | Screen::ScenarioMatch
-        | Screen::ScenarioResult => CardKind::Competition,
+        | Screen::ScenarioResult
+        | Screen::DraftSetup
+        | Screen::DraftBoard
+        | Screen::DraftTournament
+        | Screen::LadderHub
+        | Screen::LocalSetup
+        | Screen::LocalTable => CardKind::Competition,
         Screen::CareerSetup
         | Screen::CareerHub
         | Screen::CareerTable
@@ -196,6 +202,7 @@ pub fn kind_for_screen(screen: Screen) -> CardKind {
 pub fn kind_for_command(command: &Command) -> CardKind {
     match command {
         Command::PlayFriendly
+        | Command::CycleFriendlyFormat
         | Command::CycleMatchMode
         | Command::CycleSlotDevice(_)
         | Command::CyclePartyRule(_)
@@ -213,7 +220,30 @@ pub fn kind_for_command(command: &Command) -> CardKind {
         | Command::NewCup
         | Command::OpenScenario(_)
         | Command::PlayScenario
-        | Command::SimulateScenario => CardKind::Competition,
+        | Command::SimulateScenario
+        | Command::DraftCycleCompetition(_)
+        | Command::DraftCycleLevel(_, _)
+        | Command::DraftCycleBudget
+        | Command::DraftCycleFormation
+        | Command::DraftToggleHumanFirst
+        | Command::DraftStart
+        | Command::DraftLoad
+        | Command::DraftPick(_)
+        | Command::DraftBestPick
+        | Command::DraftCyclePositionFilter
+        | Command::DraftBuildTournament(_)
+        | Command::DraftPlayTournament
+        | Command::DraftSimulateTournament
+        | Command::LadderStart
+        | Command::LadderPlayNext
+        | Command::LadderCloseSeason
+        | Command::LocalCycleFormat
+        | Command::LocalCycleHumans(_)
+        | Command::LocalCycleAiFill
+        | Command::LocalCycleLegs
+        | Command::LocalStart
+        | Command::LocalPlayNext
+        | Command::LocalPlayRound => CardKind::Competition,
         Command::StartCareer
         | Command::AdvanceCareerRound
         | Command::SimulateCareerSeason
@@ -264,7 +294,14 @@ pub fn kind_for_command(command: &Command) -> CardKind {
         | Command::FinishAcademy
         | Command::RestartAcademy => CardKind::Training,
         Command::ValidateWorld => CardKind::Editor,
-        Command::LoadSave(_) | Command::DeleteSave(_) | Command::RefreshSaves => CardKind::Save,
+        Command::LoadSave(_)
+        | Command::DeleteSave(_)
+        | Command::RefreshSaves
+        | Command::DraftSave
+        | Command::LadderSave
+        | Command::LadderLoad
+        | Command::LocalSave
+        | Command::LocalLoad => CardKind::Save,
         Command::CyclePickerSort => CardKind::Sort,
         Command::ClearPickerFilter => CardKind::Search,
         Command::ToggleCoach(_) => CardKind::Settings,
@@ -335,6 +372,12 @@ pub fn hint_for_screen(screen: Screen) -> &'static str {
         Screen::ScenarioDetail => "Objetivo, estrellas y código",
         Screen::ScenarioMatch => "Escenario en curso",
         Screen::ScenarioResult => "Estrellas del escenario",
+        Screen::DraftSetup => "Configurá el draft",
+        Screen::DraftBoard => "Tablero de elección",
+        Screen::DraftTournament => "Torneo posterior al draft",
+        Screen::LadderHub => "Escalera por divisiones",
+        Screen::LocalSetup => "Armá el torneo local",
+        Screen::LocalTable => "Tabla y llaves",
         Screen::Profile => "Medallas, récords y estadísticas",
         Screen::EditorMenu => "Editá equipos, jugadores y torneos",
         Screen::TeamList => "Todos los clubes",
@@ -431,6 +474,35 @@ pub fn hint_for_command(command: &Command) -> &'static str {
         Command::ClearPickerFilter => "Limpiá el filtro",
         Command::ToggleCoach(_) => "Activá el entrenador rival",
         Command::LoadCareer(_) => "Cargá la carrera",
+        Command::CycleFriendlyFormat => "Cambiá el formato (11v11 o 4v4)",
+        Command::DraftCycleCompetition(_) => "Cambiá la liga del pool",
+        Command::DraftCycleLevel(_, _) => "Ajustá el nivel del pool",
+        Command::DraftCycleBudget => "Cambiá el presupuesto",
+        Command::DraftCycleFormation => "Cambiá la formación",
+        Command::DraftToggleHumanFirst => "Cambiá quién elige primero",
+        Command::DraftStart => "Arrancá el draft",
+        Command::DraftLoad => "Reanudá el draft guardado",
+        Command::DraftPick(_) => "Elegí este jugador",
+        Command::DraftBestPick => "Elegí el mejor disponible",
+        Command::DraftCyclePositionFilter => "Filtrá por puesto",
+        Command::DraftSave => "Guardá el draft",
+        Command::DraftBuildTournament(_) => "Armá el torneo posterior",
+        Command::DraftPlayTournament => "Jugá la ronda actual",
+        Command::DraftSimulateTournament => "Simulá el torneo",
+        Command::LadderStart => "Arrancá una escalera",
+        Command::LadderPlayNext => "Jugá el próximo partido",
+        Command::LadderCloseSeason => "Cerrá la temporada",
+        Command::LadderSave => "Guardá la escalera",
+        Command::LadderLoad => "Cargá la escalera",
+        Command::LocalCycleFormat => "Cambiá el formato",
+        Command::LocalCycleHumans(_) => "Sumá o restá humanos",
+        Command::LocalCycleAiFill => "Completá con equipos IA",
+        Command::LocalCycleLegs => "Ida y vuelta sí o no",
+        Command::LocalStart => "Arrancá el torneo",
+        Command::LocalPlayNext => "Jugá el próximo partido",
+        Command::LocalPlayRound => "Jugá la fecha",
+        Command::LocalSave => "Guardá el torneo",
+        Command::LocalLoad => "Cargá el torneo",
     }
 }
 
@@ -748,6 +820,9 @@ mod tests {
             kinds,
             &[
                 CardKind::Play,
+                CardKind::Competition,
+                CardKind::Competition,
+                CardKind::Competition,
                 CardKind::Competition,
                 CardKind::Competition,
                 CardKind::Career,

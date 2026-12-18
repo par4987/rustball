@@ -192,6 +192,16 @@ fn detail_lines(state: &AppState) -> Vec<String> {
             }
             lines.push("Reglas de amistoso: 3 cambios, banco de 7.".into());
             lines.push(format!(
+                "Formato: {} · {} por lado · cancha {}",
+                crate::screen::format_label(state.friendly_format),
+                state.friendly_format.per_side(),
+                if state.friendly_format.is_small_sided() {
+                    "escalada con reglas simplificadas (sin offside)"
+                } else {
+                    "reglamentaria"
+                }
+            ));
+            lines.push(format!(
                 "Modo: {} · {}",
                 state.multiplayer.mode().label(),
                 state.multiplayer.mode().description()
@@ -264,6 +274,10 @@ fn detail_lines(state: &AppState) -> Vec<String> {
                 ],
                 None => vec!["Todavía no jugaste ningún partido.".into()],
             };
+            lines.push(format!(
+                "Formato del amistoso: {}",
+                crate::screen::format_label(state.friendly_format)
+            ));
             if let Some(score) = state.party.score_line() {
                 lines.push(score);
             }
@@ -815,6 +829,14 @@ fn detail_lines(state: &AppState) -> Vec<String> {
             }
             None => vec!["Todavía no terminaste un escenario.".into()],
         },
+        crate::screen::Screen::DraftSetup => {
+            state.draft.setup_lines(&state.world, &state.save_dir)
+        }
+        crate::screen::Screen::DraftBoard => state.draft.board_lines(),
+        crate::screen::Screen::DraftTournament => state.draft.tournament_lines(),
+        crate::screen::Screen::LadderHub => state.ladder.lines(&state.world),
+        crate::screen::Screen::LocalSetup => state.local.setup_lines(&state.world, &state.save_dir),
+        crate::screen::Screen::LocalTable => state.local.table_lines(&state.world),
         crate::screen::Screen::PartyRules => {
             let rules = &state.party.rules;
             let modifiers = rules.modifiers();
