@@ -91,36 +91,75 @@ pub fn scale_into(dest: &mut Framebuffer, source: &Framebuffer) {
     if fit.width == 0 || fit.height == 0 {
         return;
     }
-    let sw = source.width() as f32;
-    let sh = source.height() as f32;
-    for row in 0..fit.height {
-        for column in 0..fit.width {
-            // Centro del píxel destino llevado al espacio de la fuente.
-            let fx = (column as f32 + 0.5) / fit.width as f32 * sw - 0.5;
-            let fy = (row as f32 + 0.5) / fit.height as f32 * sh - 0.5;
-            let color = sample_bilinear(source, fx, fy);
-            dest.put_pixel(fit.x + column as i32, fit.y + row as i32, color);
+    let sw = source.width();
+    let sh = source.height();
+    if sw == 0 || sh == 0 {
+        return;
+    }
+    // Bilineal separable en punto fijo de 8 bits: primero se escala en
+    // horizontal cada fila fuente que haga falta (una vez por fila, no una vez
+    // por píxel) y después se mezcla en vertical. Antes cada píxel hacía cuatro
+    // lecturas con recorte y tres mezclas en coma flotante: decenas de veces
+    // más caro que el cuadro que estaba escalando.
+    let mut columns: Vec<(usize, usize, u32)> = Vec::with_capacity(fit.width as usize);
+    for column in 0..fit.width as usize {
+        // Centro del píxel destino llevado al espacio de la fuente.
+        let fx = (column as f64 + 0.5) / fit.width as f64 * sw as f64 - 0.5;
+        let floor = fx.floor();
+        let weight = (((fx - floor) * 256.0).round() as i64).clamp(0, 256) as u32;
+        let left = (floor as i64).clamp(0, sw as i64 - 1) as usize;
+        let right = ((floor as i64) + 1).clamp(0, sw as i64 - 1) as usize;
+        columns.push((left, right, weight));
+    }
+    let source_pixels = source.pixels();
+    // Dos filas fuente ya escaladas en horizontal, con el índice de la fila
+    // que guardan para no recalcularlas cuando dos filas destino comparten
+    // la misma (al ampliar, cada fila fuente se usa más de una vez).
+    let mut top_row = vec![0u32; fit.width as usize];
+    let mut bottom_row = vec![0u32; fit.width as usize];
+    let mut top_index = usize::MAX;
+    let mut bottom_index = usize::MAX;
+    let horizontal = |out: &mut [u32], row: &[u32]| {
+        for (slot, &(left, right, weight)) in out.iter_mut().zip(columns.iter()) {
+            let a = row[left];
+            let b = row[right];
+            let keep = 256 - weight;
+            let channel = |shift: u32| {
+                ((((a >> shift) & 0xFF) * keep + ((b >> shift) & 0xFF) * weight) >> 8) & 0xFF
+            };
+            *slot = (channel(16) << 16) | (channel(8) << 8) | channel(0);
+        }
+    };
+    let dest_width = dest.width();
+    let pixels = dest.pixels_mut();
+    for row in 0..fit.height as usize {
+        let fy = (row as f64 + 0.5) / fit.height as f64 * sh as f64 - 0.5;
+        let floor = fy.floor();
+        let weight = (((fy - floor) * 256.0).round() as i64).clamp(0, 256) as u32;
+        let upper = (floor as i64).clamp(0, sh as i64 - 1) as usize;
+        let lower = ((floor as i64) + 1).clamp(0, sh as i64 - 1) as usize;
+        if top_index != upper {
+            horizontal(&mut top_row, &source_pixels[upper * sw..(upper + 1) * sw]);
+            top_index = upper;
+        }
+        if bottom_index != lower {
+            horizontal(&mut bottom_row, &source_pixels[lower * sw..(lower + 1) * sw]);
+            bottom_index = lower;
+        }
+        let offset = (fit.y as usize + row) * dest_width + fit.x as usize;
+        let keep = 256 - weight;
+        for (column, pixel) in pixels[offset..offset + fit.width as usize]
+            .iter_mut()
+            .enumerate()
+        {
+            let a = top_row[column];
+            let b = bottom_row[column];
+            let channel = |shift: u32| {
+                ((((a >> shift) & 0xFF) * keep + ((b >> shift) & 0xFF) * weight) >> 8) & 0xFF
+            };
+            *pixel = (channel(16) << 16) | (channel(8) << 8) | channel(0);
         }
     }
-}
-
-/// Muestreo bilineal con bordes repetidos (`clamp`) de la fuente.
-fn sample_bilinear(source: &Framebuffer, fx: f32, fy: f32) -> Color {
-    let max_x = source.width().saturating_sub(1) as i32;
-    let max_y = source.height().saturating_sub(1) as i32;
-    let x0 = fx.floor() as i32;
-    let y0 = fy.floor() as i32;
-    let tx = fx - fx.floor();
-    let ty = fy - fy.floor();
-    let at = |x: i32, y: i32| {
-        source
-            .get_pixel(x.clamp(0, max_x), y.clamp(0, max_y))
-            .unwrap_or(Color::BLACK)
-    };
-    let mix = |a: Color, b: Color, t: f32| a.lerp(b, t);
-    let top = mix(at(x0, y0), at(x0 + 1, y0), tx);
-    let bottom = mix(at(x0, y0 + 1), at(x0 + 1, y0 + 1), tx);
-    mix(top, bottom, ty)
 }
 
 #[cfg(test)]

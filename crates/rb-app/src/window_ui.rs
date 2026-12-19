@@ -119,6 +119,13 @@ pub fn run(world: World, max_frames: Option<u32>) -> io::Result<()> {
     // arranca a pantalla completa en 720p (el juego está pensado para jugarse
     // así; F11 lo devuelve a ventana).
     let mut display = DisplayConfig::load(&state.save_dir).unwrap_or_default();
+    // Override de QA: `RUSTBALL_RENDER_SCALE=720p` fuerza el escalado interno
+    // sin tocar la configuración guardada (el menú F10 lo cicla y lo persiste).
+    if let Ok(value) = std::env::var("RUSTBALL_RENDER_SCALE") {
+        if let Some(scale) = crate::display::RenderScale::from_key(&value) {
+            display.render_scale = scale;
+        }
+    }
     // Las equipaciones elegidas valen para todos los partidos de esta sesión.
     crate::kit_setup::set_active_preferences(display.kits);
     // El entrenador dinámico del rival se configura en Ajustes y se persiste
@@ -130,9 +137,11 @@ pub fn run(world: World, max_frames: Option<u32>) -> io::Result<()> {
         window.enable_gpu();
     }
     display.apply(&mut window);
-    // El framebuffer lógico es la resolución elegida: la ventana lo escala con
-    // aspecto preservado al maximizar o entrar a pantalla completa.
-    let mut fb = Framebuffer::new(display.width as usize, display.height as usize);
+    // El framebuffer lógico es la resolución elegida (escalada según la opción
+    // de calidad): la ventana lo escala con aspecto preservado al maximizar o
+    // entrar a pantalla completa.
+    let (render_width, render_height) = display.render_size();
+    let mut fb = Framebuffer::new(render_width as usize, render_height as usize);
     let theme = menu_theme();
     let mut prompt_buffer = String::new();
     let mut shift = false;
@@ -582,11 +591,13 @@ pub fn run(world: World, max_frames: Option<u32>) -> io::Result<()> {
             let next = DisplayConfig {
                 coach: display.coach,
                 menu_animation: display.menu_animation,
+                render_scale: display.render_scale,
                 ..DisplayConfig::from_settings(&state.world.settings)
             };
             if next != display {
                 display = next;
-                fb.resize(display.width as usize, display.height as usize);
+                let (render_width, render_height) = display.render_size();
+                fb.resize(render_width as usize, render_height as usize);
                 display.apply(&mut window);
                 let _ = display.save(&state.save_dir);
             }
@@ -7686,8 +7697,9 @@ fn apply_display_overlay(
     if audio_changed {
         let _ = crate::audio_settings::save(save_dir, audio_config);
     }
-    if fb.width() != display.width as usize || fb.height() != display.height as usize {
-        fb.resize(display.width as usize, display.height as usize);
+    let (render_width, render_height) = display.render_size();
+    if fb.width() != render_width as usize || fb.height() != render_height as usize {
+        fb.resize(render_width as usize, render_height as usize);
     }
     display.apply(window);
     let _ = display.save(save_dir);
@@ -15405,7 +15417,7 @@ fn render_replay_framed(
         engine,
         ball,
     );
-    let scene_bounds = {
+    let scene_regions = {
         let mut scene = Scene3D::new(fb, camera, gpu_meshes.as_deref_mut())
             .with_lighting(rb_render::Lighting::for_weather(engine.weather()))
             .with_surface_wetness(rb_render::surface_for_weather(engine.weather()).wetness());
@@ -15414,13 +15426,11 @@ fn render_replay_framed(
         // escalas de la repetición coinciden con la escena en vivo.
         add_static_pitch_meshes(&mut scene);
         scene.ball_rotated(ball, ball_height, ball_rotation);
-        scene.screen_bounds()
+        scene.screen_regions().to_vec()
     };
     // Anti-aliasing de borde sólo sobre la escena; el HUD se dibuja después.
     if !gpu_active {
-        if let Some((x0, y0, x1, y1)) = scene_bounds {
-            apply_edge_aa_in(fb, EDGE_AA, Some((x0 - 2, y0 - 2, x1 + 2, y1 + 2)));
-        }
+        apply_scene_aa(fb, &scene_regions);
     }
     draw_weather(fb, engine.weather(), &WeatherStyle::default(), time);
 
@@ -15746,7 +15756,7 @@ fn render_celebration(
         referee_shirt_color(engine),
         elapsed * 6.0,
     ));
-    let scene_bounds = {
+    let scene_regions = {
         let mut scene = Scene3D::new(fb, camera, gpu_meshes.as_deref_mut())
             .with_lighting(rb_render::Lighting::for_weather(engine.weather()))
             .with_surface_wetness(rb_render::surface_for_weather(engine.weather()).wetness());
@@ -15766,12 +15776,10 @@ fn render_celebration(
             elapsed,
         );
         scene.ball(celebration.frame.ball, celebration.frame.ball_height);
-        scene.screen_bounds()
+        scene.screen_regions().to_vec()
     };
     if !gpu_active {
-        if let Some((x0, y0, x1, y1)) = scene_bounds {
-            apply_edge_aa_in(fb, EDGE_AA, Some((x0 - 2, y0 - 2, x1 + 2, y1 + 2)));
-        }
+        apply_scene_aa(fb, &scene_regions);
     }
     draw_weather(fb, engine.weather(), &WeatherStyle::default(), time);
     apply_camera_fx(fb, &camera_fx);
@@ -16583,7 +16591,7 @@ fn render_shootout(
         referee_shirt_color(engine),
         info.round as f32 * 1.7,
     ));
-    let scene_bounds = {
+    let scene_regions = {
         let mut scene = Scene3D::new(fb, camera, gpu_meshes.as_deref_mut());
         scene.figures(&figures);
         // Arcos y banderines con el mismo modelo y escala que el partido.
@@ -16596,12 +16604,10 @@ fn render_shootout(
             ),
             0.0,
         );
-        scene.screen_bounds()
+        scene.screen_regions().to_vec()
     };
     if !gpu_active {
-        if let Some((x0, y0, x1, y1)) = scene_bounds {
-            apply_edge_aa_in(fb, EDGE_AA, Some((x0 - 2, y0 - 2, x1 + 2, y1 + 2)));
-        }
+        apply_scene_aa(fb, &scene_regions);
     }
 
     // Mira sobre el arco.
@@ -16965,6 +16971,18 @@ fn add_static_pitch_meshes_with_wind(
     }
 }
 
+/// Aplica el anti-aliasing de borde a cada zona que dibujó la escena 3D.
+///
+/// Se corre por zona (las mallas solapadas llegan fusionadas) en vez de una
+/// sola pasada sobre el rectángulo envolvente: con las figuras repartidas por
+/// la cancha el envolvente es casi la pantalla, y el AA es una de las pasadas
+/// más caras del cuadro por software.
+fn apply_scene_aa(fb: &mut Framebuffer, regions: &[(i32, i32, i32, i32)]) {
+    for (x0, y0, x1, y1) in regions {
+        apply_edge_aa_in(fb, EDGE_AA, Some((x0 - 2, y0 - 2, x1 + 2, y1 + 2)));
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 /// Post que el shader de la GPU aplica al cuadro del partido.
 ///
@@ -17220,7 +17238,7 @@ fn render_match(
     );
 
     draw_ball_trail(fb, &camera, trail, &BallTrailStyle::default());
-    let scene_bounds = {
+    let scene_regions = {
         let mut scene = Scene3D::new(fb, camera, gpu_meshes.as_deref_mut())
             .with_lighting(rb_render::Lighting::for_weather(engine.weather()))
             .with_surface_wetness(rb_render::surface_for_weather(engine.weather()).wetness());
@@ -17233,14 +17251,12 @@ fn render_match(
             time,
         );
         scene.ball_rotated(engine.ball.pos, engine.ball.height, engine.ball.rotation);
-        scene.screen_bounds()
+        scene.screen_regions().to_vec()
     };
     // Anti-aliasing de borde sobre la escena 3D, antes de rótulos y HUD. Con
     // GPU el suavizado lo hace el pipeline de mallas.
     if !gpu_active {
-        if let Some((x0, y0, x1, y1)) = scene_bounds {
-            apply_edge_aa_in(fb, EDGE_AA, Some((x0 - 2, y0 - 2, x1 + 2, y1 + 2)));
-        }
+        apply_scene_aa(fb, &scene_regions);
     }
     let weather_label = engine.weather().label();
     let weather_width = text::text_width(weather_label, 1);
@@ -19693,15 +19709,13 @@ fn render_training(
             *rig,
         ));
     }
-    let scene_bounds = {
+    let scene_regions = {
         let mut scene = Scene3D::new(fb, camera, gpu_meshes.as_deref_mut());
         scene.figures(&figures);
         scene.ball_rotated(engine.ball.pos, engine.ball.height, engine.ball.rotation);
-        scene.screen_bounds()
+        scene.screen_regions().to_vec()
     };
-    if let Some((x0, y0, x1, y1)) = scene_bounds {
-        apply_edge_aa_in(fb, EDGE_AA, Some((x0 - 2, y0 - 2, x1 + 2, y1 + 2)));
-    }
+    apply_scene_aa(fb, &scene_regions);
 
     // Post-proceso de la escena, antes del HUD del ejercicio. Con GPU lo
     // aplica el shader de la ventana al presentar.
@@ -23848,6 +23862,77 @@ mod tests {
                 seed: 3,
             },
         )
+    }
+
+    /// Costo del cuadro completo de partido a 720p y 1080p: es el número que
+    /// explica la queja de fluidez (la resolución duplica el trabajo por
+    /// píxel) y el que justifica la opción de escalado interno.
+    ///
+    /// `cargo test -p rb-app --offline match_frame_cost_report -- --ignored --nocapture`
+    #[test]
+    #[ignore = "reporte de costo: correr con --ignored --nocapture"]
+    fn match_frame_cost_report() {
+        use std::time::Instant;
+
+        let world = World::sample();
+        let mut engine = engine_pair(&world);
+        engine.set_human_team(Some(0));
+        place_kickoff_kicker(&mut engine, 0);
+        let kits = MatchKitColors::from_colors(
+            Color::rgb(200, 48, 48),
+            Color::rgb(48, 96, 200),
+            Color::rgb(0, 170, 0),
+            Color::rgb(255, 136, 0),
+        );
+        let controls = rb_ui::MultiplayerSetup::default();
+        let mut animator = PoseAnimator::new();
+        warm_up_animator(&mut animator, &engine, 45);
+        println!("\ncuadro completo de partido (ms/cuadro):");
+        let mut times = Vec::new();
+        for (width, height) in [(1280usize, 720usize), (1920, 1080)] {
+            let mut fb = Framebuffer::new(width, height);
+            let mut draw = |animator: &mut PoseAnimator| {
+                render_match(
+                    &mut fb,
+                    &engine,
+                    &engine.teams[0].name,
+                    &engine.teams[1].name,
+                    kits,
+                    CameraMode::Broadcast,
+                    world.settings.camera_height,
+                    engine.ball.pos,
+                    ControlProfile::default(),
+                    &controls,
+                    1.0,
+                    &[],
+                    animator,
+                    1.0 / 60.0,
+                    0.0,
+                    0.0,
+                    None,
+                );
+            };
+            draw(&mut animator); // calentamiento: cachés y páginas
+            let start = Instant::now();
+            let iterations = 8;
+            for _ in 0..iterations {
+                draw(&mut animator);
+            }
+            let ms = start.elapsed().as_secs_f64() * 1000.0 / iterations as f64;
+            println!(
+                "{:<12}{:>8.2} ms  ({:.0} µs/Mpx)",
+                format!("{width}x{height}"),
+                ms,
+                ms * 1000.0 / ((width * height) as f64 / 1e6)
+            );
+            times.push(ms);
+        }
+        println!(
+            "1080p/720p: {:.2}x (el área crece {:.2}x) · con escalado interno 1080p cuesta como 720p más el estirado del presentador",
+            times[1] / times[0],
+            1920.0 * 1080.0 / (1280.0 * 720.0)
+        );
+        assert!(times[0] > 0.0 && times[1] > 0.0);
     }
 
     /// Luminancia media de un cuadro (0..255) sobre los canales RGB.

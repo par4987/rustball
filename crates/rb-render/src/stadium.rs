@@ -4170,4 +4170,323 @@ mod tests {
             assert_ne!(render(&style), full, "el parámetro {label} no cambia el cuadro");
         }
     }
+
+    /// Milisegundos por cuadro de `work` (mínimo de varias corridas).
+    fn time_ms(iterations: usize, mut work: impl FnMut()) -> f64 {
+        work();
+        let mut best = f64::INFINITY;
+        for _ in 0..iterations {
+            let start = std::time::Instant::now();
+            work();
+            best = best.min(start.elapsed().as_secs_f64() * 1000.0);
+        }
+        best
+    }
+
+    /// Perfil por resolución de la vista de partido: cuánto cuesta cada capa a
+    /// 720p y a 1080p, y cuánto se ahorra dibujando a 720p y escalando al
+    /// presentar (la opción de escalado interno).
+    ///
+    /// `cargo test -p rb-render --offline resolution_profile_report -- --ignored --nocapture`
+    #[test]
+    #[ignore = "reporte de costo: correr con --ignored --nocapture"]
+    fn resolution_profile_report() {
+        use crate::post::{apply_edge_aa, apply_post, PostStyle};
+        use crate::scale::scale_into;
+
+        let camera = Camera::broadcast(Vec2::new(PITCH_LENGTH * 0.5, PITCH_WIDTH * 0.5));
+        let style = StadiumStyle::default();
+        let surface = SurfaceStyle::default();
+        let weather_style = WeatherStyle::default();
+        let draw = |fb: &mut Framebuffer, time: f32| {
+            draw_match_view_full(
+                fb,
+                &camera,
+                &style,
+                &surface,
+                Weather::Clear,
+                &weather_style,
+                time,
+                None,
+            );
+            crate::pitch::draw_hud(fb, &crate::HudState::new("Local", "Visitante"), &[], None);
+        };
+        let iterations = 6;
+        println!("\nperfil por resolución (ms/cuadro):");
+        println!(
+            "{:<12}{:>9}{:>9}{:>9}{:>9}{:>12}",
+            "resolución", "vista", "post", "AA", "total", "µs/Mpx"
+        );
+        let mut totals = Vec::new();
+        for (width, height) in [(1280usize, 720usize), (1920, 1080)] {
+            let mut fb = Framebuffer::new(width, height);
+            let mut frame = 0u32;
+            let view = time_ms(iterations, || {
+                frame += 1;
+                draw(&mut fb, frame as f32 / 18.0);
+            });
+            let post = time_ms(iterations, || apply_post(&mut fb, &PostStyle::default()));
+            let aa = time_ms(iterations, || apply_edge_aa(&mut fb, 0.6));
+            let total = view + post + aa;
+            let megapixels = (width * height) as f64 / 1e6;
+            println!(
+                "{:<12}{:>9.2}{:>9.2}{:>9.2}{:>9.2}{:>12.0}",
+                format!("{width}x{height}"),
+                view,
+                post,
+                aa,
+                total,
+                total * 1000.0 / megapixels
+            );
+            totals.push(total);
+        }
+        // La resolución manda el costo: el doble de píxeles no es gratis.
+        println!(
+            "1080p/720p: {:.2}x (el área crece {:.2}x)",
+            totals[1] / totals[0],
+            1920.0 * 1080.0 / (1280.0 * 720.0)
+        );
+
+        // Escalado interno: dibujar el cuadro a 720p y estirarlo a 1080p contra
+        // dibujarlo nativo a 1080p. El escalado final del juego lo hace el
+        // presentador (GDI o GPU) al copiar el framebuffer a la ventana; acá se
+        // suma además el escalador por software como peor caso.
+        let mut low = Framebuffer::new(1280, 720);
+        let mut native = Framebuffer::new(1920, 1080);
+        let mut frame = 0u32;
+        let native_ms = time_ms(iterations, || {
+            frame += 1;
+            draw(&mut native, frame as f32 / 18.0);
+            apply_post(&mut native, &PostStyle::default());
+        });
+        let mut frame = 0u32;
+        let low_ms = time_ms(iterations, || {
+            frame += 1;
+            draw(&mut low, frame as f32 / 18.0);
+            apply_post(&mut low, &PostStyle::default());
+        });
+        let upscale_ms = time_ms(iterations, || scale_into(&mut native, &low));
+        println!(
+            "render 1080p nativo {native_ms:.2} ms vs render 720p {low_ms:.2} ms (+ escalado software {upscale_ms:.2} ms) → {:.2}x en render",
+            native_ms / low_ms
+        );
+        assert!(
+            low_ms < native_ms * 0.75,
+            "el escalado interno no ahorra render: {low_ms:.2} vs {native_ms:.2} ms"
+        );
+    }
+
+    /// Diferencia visual entre 1080p nativo y 1080p escalado desde 720p: es el
+    /// precio de calidad que paga la opción de escalado interno.
+    ///
+    /// `cargo test -p rb-render --offline render_scale_quality_report -- --ignored --nocapture`
+    #[test]
+    #[ignore = "reporte de calidad: correr con --ignored --nocapture"]
+    fn render_scale_quality_report() {
+        use crate::scale::scale_into;
+
+        let camera = Camera::broadcast(Vec2::new(PITCH_LENGTH * 0.5, PITCH_WIDTH * 0.5));
+        let style = StadiumStyle::default();
+        let surface = SurfaceStyle::default();
+        let weather_style = WeatherStyle::default();
+        let draw = |fb: &mut Framebuffer| {
+            draw_match_view_full(
+                fb,
+                &camera,
+                &style,
+                &surface,
+                Weather::Clear,
+                &weather_style,
+                3.2,
+                None,
+            );
+            crate::pitch::draw_hud(fb, &crate::HudState::new("Local", "Visitante"), &[], None);
+        };
+        let mut native = Framebuffer::new(1920, 1080);
+        draw(&mut native);
+        let mut low = Framebuffer::new(1280, 720);
+        draw(&mut low);
+        let mut upscaled = Framebuffer::new(1920, 1080);
+        scale_into(&mut upscaled, &low);
+
+        // Error medio absoluto por canal, PSNR y porcentaje de píxeles que
+        // cambian de forma notoria.
+        let compare = |a: &Framebuffer, b: &Framebuffer, label: &str| -> f64 {
+            let mut error = 0f64;
+            let mut squared = 0f64;
+            let mut harsh = 0usize;
+            let mut count = 0usize;
+            for (pa, pb) in a.pixels().iter().zip(b.pixels()) {
+                let mut worst = 0i32;
+                for shift in [16, 8, 0] {
+                    let ca = ((pa >> shift) & 0xFF) as i32;
+                    let cb = ((pb >> shift) & 0xFF) as i32;
+                    let diff = (ca - cb).abs();
+                    error += diff as f64;
+                    squared += (diff * diff) as f64;
+                    worst = worst.max(diff);
+                    count += 1;
+                }
+                if worst > 32 {
+                    harsh += 1;
+                }
+            }
+            let mae = error / count as f64;
+            let mse = squared / count as f64;
+            let psnr = if mse <= 1e-9 {
+                f64::INFINITY
+            } else {
+                10.0 * (255.0 * 255.0 / mse).log10()
+            };
+            println!(
+                "{label:<30} MAE {mae:5.2}  PSNR {psnr:5.2} dB  píxeles con Δ>32: {:.2}%",
+                harsh as f64 * 100.0 / a.pixels().len() as f64
+            );
+            mae
+        };
+        println!("\ncalidad del escalado (cuadro de partido 1080p):");
+        let reference = compare(&native, &native, "1080p nativo (referencia)");
+        assert_eq!(reference, 0.0);
+        let scaled = compare(&native, &upscaled, "1080p escalado desde 720p");
+        // Capturas de las tres variantes para revisarlas a ojo.
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/render-scale");
+        let _ = std::fs::create_dir_all(&dir);
+        for (name, frame) in [
+            ("720p.bmp", &low),
+            ("1080p.bmp", &native),
+            ("1080p_desde_720p.bmp", &upscaled),
+        ] {
+            let _ = save_bmp(frame, &dir.join(name));
+        }
+        println!("capturas en {}", dir.display());
+        // El escalado es una opción de calidad, no otra imagen: el error medio
+        // queda en unos pocos niveles y no en decenas.
+        assert!(
+            scaled < 12.0,
+            "el escalado se aleja demasiado del nativo: MAE {scaled:.2}"
+        );
+    }
+
+    /// Guarda un framebuffer como BMP de 32 bits (BGRA, de abajo hacia arriba).
+    ///
+    /// Es sólo para las capturas de los reportes: el juego presenta por la
+    /// ventana, no escribe imágenes.
+    fn save_bmp(fb: &Framebuffer, path: &std::path::Path) -> std::io::Result<()> {
+        let (width, height) = (fb.width(), fb.height());
+        let image_size = (width * height * 4) as u32;
+        let mut out = Vec::with_capacity(54 + image_size as usize);
+        out.extend_from_slice(b"BM");
+        out.extend_from_slice(&(54 + image_size).to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&54u32.to_le_bytes());
+        out.extend_from_slice(&40u32.to_le_bytes());
+        out.extend_from_slice(&(width as i32).to_le_bytes());
+        out.extend_from_slice(&(height as i32).to_le_bytes());
+        out.extend_from_slice(&1u16.to_le_bytes());
+        out.extend_from_slice(&32u16.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&image_size.to_le_bytes());
+        out.extend_from_slice(&2835i32.to_le_bytes());
+        out.extend_from_slice(&2835i32.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        for y in (0..height).rev() {
+            for x in 0..width {
+                let pixel = fb.get_pixel(x as i32, y as i32).unwrap_or(Color::BLACK);
+                out.extend_from_slice(&[pixel.b(), pixel.g(), pixel.r(), 0]);
+            }
+        }
+        std::fs::write(path, out)
+    }
+
+    /// Desglose del costo del estadio por capa a 720p y 1080p: es la capa más
+    /// pesada del cuadro por software y la que más crece con la resolución.
+    ///
+    /// `cargo test -p rb-render --offline stadium_layer_cost_report -- --ignored --nocapture`
+    #[test]
+    #[ignore = "reporte de costo: correr con --ignored --nocapture"]
+    fn stadium_layer_cost_report() {
+        let camera = Camera::broadcast(Vec2::new(PITCH_LENGTH * 0.5, PITCH_WIDTH * 0.5));
+        let style = StadiumStyle::default();
+        let iterations = 6;
+        let mut table: Vec<(&str, Vec<f64>)> = Vec::new();
+        for (width, height) in [(1280usize, 720usize), (1920, 1080)] {
+            let mut fb = Framebuffer::new(width, height);
+            let vp = (width as u32, height as u32);
+            let (horizon, cutoff) = presentation_band(&camera, vp).expect("cámara de banda");
+            let mut rows: Vec<(&str, f64)> = Vec::new();
+            rows.push(("cielo", time_ms(iterations, || draw_sky(&mut fb, horizon, &style))));
+            rows.push((
+                "nubes",
+                time_ms(iterations, || draw_sky_clouds(&mut fb, horizon, &style)),
+            ));
+            rows.push((
+                "estrellas",
+                time_ms(iterations, || draw_sky_stars(&mut fb, horizon, &style)),
+            ));
+            rows.push((
+                "luna",
+                time_ms(iterations, || draw_sky_moon(&mut fb, horizon, &style)),
+            ));
+            rows.push((
+                "fondo de tribuna",
+                time_ms(iterations, || draw_stand_backdrop(&mut fb, horizon, cutoff, &style)),
+            ));
+            rows.push((
+                "tribunas y público",
+                time_ms(iterations, || {
+                    draw_stand_groups(&mut fb, &camera, vp, cutoff, &style, 2.0)
+                }),
+            ));
+            rows.push((
+                "carteles",
+                time_ms(iterations, || {
+                    draw_ad_boards(&mut fb, &camera, vp, cutoff, &style, 2.0)
+                }),
+            ));
+            rows.push((
+                "torres de luz",
+                time_ms(iterations, || {
+                    draw_floodlights(&mut fb, &camera, vp, cutoff, &style, 2.0)
+                }),
+            ));
+            rows.push((
+                "niebla",
+                time_ms(iterations, || {
+                    draw_stadium_fog(&mut fb, horizon, cutoff, &style, 2.0)
+                }),
+            ));
+            if table.is_empty() {
+                table = rows
+                    .iter()
+                    .map(|(label, _)| (*label, Vec::new()))
+                    .collect();
+            }
+            for ((_, values), (_, ms)) in table.iter_mut().zip(rows.iter()) {
+                values.push(*ms);
+            }
+        }
+        println!("\nestadio por capa (ms/cuadro):");
+        println!("{:<20}{:>10}{:>10}{:>10}", "capa", "720p", "1080p", "×1080/720");
+        let mut total = [0.0f64; 2];
+        for (label, values) in &table {
+            println!(
+                "{label:<20}{:>10.2}{:>10.2}{:>10.2}",
+                values[0],
+                values[1],
+                values[1] / values[0].max(1e-6)
+            );
+            for (slot, value) in total.iter_mut().zip(values.iter()) {
+                *slot += value;
+            }
+        }
+        println!(
+            "{:<20}{:>10.2}{:>10.2}{:>10.2}",
+            "total",
+            total[0],
+            total[1],
+            total[1] / total[0].max(1e-6)
+        );
+    }
 }

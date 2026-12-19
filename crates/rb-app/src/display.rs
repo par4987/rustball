@@ -31,6 +31,112 @@ use crate::kit_setup::KitPreferences;
 /// Nombre del archivo de configuración de pantalla dentro de `saves/`.
 pub const DISPLAY_FILE: &str = "display.json";
 
+/// Escalado interno de render: el cuadro se dibuja a esta resolución y la
+/// ventana lo escala al presentar.
+///
+/// El costo de un cuadro por software es casi todo por píxel (cancha,
+/// tribuna, post-proceso y anti-aliasing), así que en un monitor grande
+/// dibujar a 720p y escalar cuesta una fracción de dibujar a 1080p o 4K.
+/// `Native` es 1:1 y es el valor por defecto: el escalado es una opción de
+/// calidad, no un cambio de comportamiento.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum RenderScale {
+    #[default]
+    Native,
+    P720,
+    P900,
+    P1080,
+    P1440,
+}
+
+impl RenderScale {
+    /// Todas las opciones, en el orden del ciclo: primero la más barata
+    /// (720p), que es la que se busca cuando el juego va lento, y al final
+    /// `Native`.
+    pub const ALL: [RenderScale; 5] = [
+        RenderScale::Native,
+        RenderScale::P720,
+        RenderScale::P900,
+        RenderScale::P1080,
+        RenderScale::P1440,
+    ];
+
+    /// Etiqueta corta para el menú.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Native => "nativo (1:1)",
+            Self::P720 => "720p",
+            Self::P900 => "900p",
+            Self::P1080 => "1080p",
+            Self::P1440 => "1440p",
+        }
+    }
+
+    /// Clave estable para el archivo de configuración.
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::Native => "native",
+            Self::P720 => "720p",
+            Self::P900 => "900p",
+            Self::P1080 => "1080p",
+            Self::P1440 => "1440p",
+        }
+    }
+
+    pub fn from_key(key: &str) -> Option<Self> {
+        match key.trim().to_lowercase().as_str() {
+            "native" | "nativo" | "off" | "0" => Some(Self::Native),
+            "720p" | "720" => Some(Self::P720),
+            "900p" | "900" => Some(Self::P900),
+            "1080p" | "1080" => Some(Self::P1080),
+            "1440p" | "1440" => Some(Self::P1440),
+            _ => None,
+        }
+    }
+
+    /// Resolución interna máxima; `None` en `Native`.
+    pub fn cap(self) -> Option<(u32, u32)> {
+        match self {
+            Self::Native => None,
+            Self::P720 => Some((1280, 720)),
+            Self::P900 => Some((1600, 900)),
+            Self::P1080 => Some((1920, 1080)),
+            Self::P1440 => Some((2560, 1440)),
+        }
+    }
+
+    /// Siguiente opción del ciclo del menú.
+    pub fn next(self) -> Self {
+        let index = Self::ALL
+            .iter()
+            .position(|option| *option == self)
+            .unwrap_or(0);
+        Self::ALL[(index + 1) % Self::ALL.len()]
+    }
+
+    /// Resolución lógica del framebuffer para una pantalla dada.
+    ///
+    /// Mantiene el aspecto de la pantalla y achica lo justo para entrar en el
+    /// tope; una pantalla que ya entra queda intacta (nunca se agranda). Nunca
+    /// baja del mínimo que soporta el HUD.
+    pub fn resolution(self, display: (u32, u32)) -> (u32, u32) {
+        let display = (display.0.max(1), display.1.max(1));
+        let Some(cap) = self.cap() else {
+            return display;
+        };
+        if display.0 <= cap.0 && display.1 <= cap.1 {
+            return display;
+        }
+        let scale = (cap.0 as f64 / display.0 as f64).min(cap.1 as f64 / display.1 as f64);
+        let width = ((display.0 as f64 * scale).round() as u32).max(MIN_RENDER_SCALE.0);
+        let height = ((display.1 as f64 * scale).round() as u32).max(MIN_RENDER_SCALE.1);
+        (width.min(display.0), height.min(display.1))
+    }
+}
+
+/// Piso del escalado interno: por debajo el HUD no entra.
+pub const MIN_RENDER_SCALE: (u32, u32) = (640, 360);
+
 /// Modo, resolución y preferencias de la app que no viven en el mundo.
 ///
 /// El modelo del juego (`rb_data::GameSettings`) guarda lo que afecta a la
@@ -41,6 +147,9 @@ pub struct DisplayConfig {
     pub fullscreen: bool,
     pub width: u32,
     pub height: u32,
+    /// Escalado interno: el framebuffer se dibuja a [`RenderScale::resolution`]
+    /// y la ventana lo escala a `width` x `height`.
+    pub render_scale: RenderScale,
     /// Fondo animado de fútbol en los menús.
     pub menu_animation: bool,
     /// Entrenador dinámico del rival por modo de juego.
@@ -62,6 +171,7 @@ impl Default for DisplayConfig {
             fullscreen: true,
             width: 1280,
             height: 720,
+            render_scale: RenderScale::default(),
             menu_animation: true,
             coach: CoachSettings::default(),
             commentary: CommentarySettings::default(),
@@ -95,6 +205,7 @@ impl DisplayConfig {
             ("fullscreen".into(), Json::Bool(self.fullscreen)),
             ("width".into(), Json::Num(self.width as f64)),
             ("height".into(), Json::Num(self.height as f64)),
+            ("render_scale".into(), Json::Str(self.render_scale.key().into())),
             ("menu_animation".into(), Json::Bool(self.menu_animation)),
             ("coach".into(), self.coach.to_json()),
             ("commentary".into(), self.commentary.to_json()),
@@ -107,6 +218,12 @@ impl DisplayConfig {
         let fullscreen = json.get("fullscreen")?.as_bool()?;
         let width = json.get("width")?.as_f64()? as u32;
         let height = json.get("height")?.as_f64()? as u32;
+        // Config vieja sin la opción: se dibuja a la resolución de la pantalla.
+        let render_scale = json
+            .get("render_scale")
+            .and_then(Json::as_str)
+            .and_then(RenderScale::from_key)
+            .unwrap_or_default();
         let coach = json
             .get("coach")
             .map(CoachSettings::from_json)
@@ -136,6 +253,7 @@ impl DisplayConfig {
             fullscreen,
             width,
             height,
+            render_scale,
             menu_animation,
             coach,
             commentary,
@@ -151,6 +269,7 @@ impl DisplayConfig {
             fullscreen: settings.fullscreen,
             width: settings.resolution_width.clamp(640, 3840),
             height: settings.resolution_height.clamp(360, 2160),
+            render_scale: RenderScale::default(),
             menu_animation: true,
             coach: CoachSettings::default(),
             commentary: CommentarySettings::default(),
@@ -167,6 +286,12 @@ impl DisplayConfig {
             window.set_fullscreen(false);
             window.set_client_size(self.width, self.height);
         }
+    }
+
+    /// Resolución lógica del framebuffer: la pantalla escalada según
+    /// [`RenderScale`].
+    pub fn render_size(&self) -> (u32, u32) {
+        self.render_scale.resolution((self.width, self.height))
     }
 
     /// Etiqueta para el HUD: `1280x720 · ventana` o `... · pantalla completa`.
@@ -192,6 +317,8 @@ pub enum DisplayOption {
     MenuAnimation,
     /// Resolución lógica de render.
     Resolution(u32, u32),
+    /// Escalado interno de render (el cuadro se dibuja más chico y se estira).
+    RenderScale,
     /// Prende/apaga el relato del partido.
     CommentaryEnabled,
     /// Prende/apaga la voz del relato (muestra el motor efectivo).
@@ -254,6 +381,7 @@ impl DisplayMenu {
                 .into_iter()
                 .map(|(width, height)| DisplayOption::Resolution(width, height)),
         );
+        options.push(DisplayOption::RenderScale);
         let cursor = options
             .iter()
             .position(|option| *option == DisplayOption::Resolution(config.width, config.height))
@@ -298,6 +426,13 @@ impl DisplayMenu {
                     "{}{}",
                     if active { "* " } else { "  " },
                     resolution_label((*width, *height), self.native)
+                )
+            }
+            Some(DisplayOption::RenderScale) => {
+                let (width, height) = config.render_size();
+                format!(
+                    "Escalado de render: {} · {width}x{height}",
+                    config.render_scale.label()
                 )
             }
             Some(DisplayOption::CommentaryEnabled) => format!(
@@ -384,6 +519,9 @@ impl DisplayMenu {
                 config.height = height;
                 config.fullscreen = true;
             }
+            Some(DisplayOption::RenderScale) => {
+                config.render_scale = config.render_scale.next();
+            }
             Some(DisplayOption::CommentaryEnabled) => {
                 config.commentary = config.commentary.toggled_enabled()
             }
@@ -448,6 +586,7 @@ mod tests {
             fullscreen: false,
             width: 1920,
             height: 1080,
+            render_scale: RenderScale::P720,
             menu_animation: false,
             coach: CoachSettings {
                 friendly: true,
@@ -600,6 +739,7 @@ mod tests {
                 fullscreen: true,
                 width: 1600,
                 height: 900,
+                render_scale: RenderScale::default(),
                 menu_animation: true,
                 coach: CoachSettings::default(),
                 commentary: CommentarySettings::default(),
@@ -796,5 +936,75 @@ mod tests {
         assert_eq!(menu.cursor, menu.options.len() - 1);
         menu.step(1);
         assert_eq!(menu.cursor, 0);
+    }
+
+    /// El escalado interno es lo que hace que 1080p cueste como 720p: el
+    /// framebuffer se achica, la ventana sigue a la resolución de pantalla y
+    /// el presentador lo estira.
+    #[test]
+    fn render_scale_caps_the_internal_resolution() {
+        // Nativo es 1:1.
+        assert_eq!(RenderScale::Native.resolution((1920, 1080)), (1920, 1080));
+        // 720p sobre 1080p: 1280x720 exactos.
+        assert_eq!(RenderScale::P720.resolution((1920, 1080)), (1280, 720));
+        // 900p sobre 1080p: entra por el alto.
+        assert_eq!(RenderScale::P900.resolution((1920, 1080)), (1600, 900));
+        // Se conserva el aspecto de la pantalla, no el del tope.
+        let (width, height) = RenderScale::P720.resolution((1366, 768));
+        let aspect = width as f64 / height as f64;
+        assert!(
+            (aspect - 1366.0 / 768.0).abs() < 0.02,
+            "aspecto deformado: {width}x{height}"
+        );
+        // Nunca agranda una pantalla que ya entra.
+        assert_eq!(RenderScale::P1080.resolution((1280, 720)), (1280, 720));
+        // Un tope chico no baja del mínimo del HUD.
+        let (width, height) = RenderScale::P720.resolution((8000, 4320));
+        assert!(width >= 640 && height >= 360, "{width}x{height}");
+        // El ciclo recorre todas las opciones y vuelve.
+        let mut seen = Vec::new();
+        let mut option = RenderScale::Native;
+        for _ in 0..RenderScale::ALL.len() {
+            assert!(!seen.contains(&option), "opción repetida: {option:?}");
+            seen.push(option);
+            option = option.next();
+        }
+        assert_eq!(option, RenderScale::Native);
+        // La configuración expone la resolución interna efectiva.
+        let config = DisplayConfig {
+            width: 1920,
+            height: 1080,
+            render_scale: RenderScale::P720,
+            ..DisplayConfig::default()
+        };
+        assert_eq!(config.render_size(), (1280, 720));
+        // El menú cicla la opción y la etiqueta muestra el tamaño efectivo.
+        let mut config = DisplayConfig {
+            width: 1920,
+            height: 1080,
+            ..DisplayConfig::default()
+        };
+        let mut audio = AudioConfig::default();
+        let mut menu = DisplayMenu::new(&config, &[(1920, 1080)], (1920, 1080));
+        let index = menu
+            .options
+            .iter()
+            .position(|option| *option == DisplayOption::RenderScale)
+            .expect("la opción está en el menú");
+        menu.cursor = index;
+        assert!(menu.activate(&mut config, &mut audio));
+        assert_eq!(config.render_scale, RenderScale::P720);
+        let label = menu.label(menu.cursor, &config, &audio);
+        assert!(label.contains("720p") && label.contains("1280x720"), "{label}");
+        // Una config vieja sin la clave queda en nativo.
+        let legacy = Json::Obj(vec![
+            ("fullscreen".into(), Json::Bool(false)),
+            ("width".into(), Json::Num(1920.0)),
+            ("height".into(), Json::Num(1080.0)),
+        ]);
+        assert_eq!(
+            DisplayConfig::from_json(&legacy).unwrap().render_scale,
+            RenderScale::Native
+        );
     }
 }

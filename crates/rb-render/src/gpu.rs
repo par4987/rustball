@@ -2196,14 +2196,44 @@ pub fn mesh_to_gpu_vertices_with_alpha(
     lighting: &Lighting,
     alpha: f32,
 ) -> Vec<GpuVertex> {
+    // Capacidad exacta: un vértice por esquina de cada triángulo.
+    let mut out = Vec::with_capacity(mesh.triangles.len() * 3);
+    mesh_to_gpu_vertices_with_alpha_into(
+        &mut out, mesh, transform, camera, viewport, lighting, alpha,
+    );
+    out
+}
+
+/// Igual que [`mesh_to_gpu_vertices`] pero agregando los vértices a un buffer
+/// existente en vez de reservar uno nuevo: es el camino del cuadro a cuadro,
+/// donde la escena reusa el mismo vector para todas las figuras.
+pub fn mesh_to_gpu_vertices_into(
+    out: &mut Vec<GpuVertex>,
+    mesh: &Mesh3,
+    transform: &Transform3,
+    camera: &Camera,
+    viewport: (u32, u32),
+    lighting: &Lighting,
+) {
+    mesh_to_gpu_vertices_with_alpha_into(out, mesh, transform, camera, viewport, lighting, 1.0);
+}
+
+/// Igual que [`mesh_to_gpu_vertices_into`] con opacidad por vértice.
+pub fn mesh_to_gpu_vertices_with_alpha_into(
+    out: &mut Vec<GpuVertex>,
+    mesh: &Mesh3,
+    transform: &Transform3,
+    camera: &Camera,
+    viewport: (u32, u32),
+    lighting: &Lighting,
+    alpha: f32,
+) {
     let alpha = if alpha.is_finite() {
         alpha.clamp(0.0, 1.0)
     } else {
         1.0
     };
     let (width, height) = (viewport.0 as f32, viewport.1 as f32);
-    // Capacidad exacta: un vértice por esquina de cada triángulo.
-    let mut out = Vec::with_capacity(mesh.triangles.len() * 3);
     // Normales suavizadas cacheadas en la malla (mismo criterio que el
     // rasterizador por software).
     let vertex_normals = mesh.vertex_normals();
@@ -2212,7 +2242,7 @@ pub fn mesh_to_gpu_vertices_with_alpha(
     // malla: proyectar cada vértice no necesita recalcularlos.
     let frame = camera.frame();
     let Some(focal) = camera.focal_length(viewport) else {
-        return out;
+        return;
     };
     let (sin_yaw, cos_yaw) = transform.yaw.sin_cos();
     let light = lighting.direction.normalized_or(Vec3::new(0.0, 0.0, 1.0));
@@ -2275,7 +2305,6 @@ pub fn mesh_to_gpu_vertices_with_alpha(
             out.push(GpuVertex::new([ndc_x, ndc_y, ndc_z, 1.0], rgba));
         }
     }
-    out
 }
 
 #[cfg(test)]

@@ -437,36 +437,68 @@ pub fn apply_post(fb: &mut Framebuffer, style: &PostStyle) {
     let bloom_strength = style.bloom;
     let pixels = fb.pixels_mut();
 
-    for y in 0..height {
+    // La máscara de viñeta y el bloom son por bloque de 4x4: se calculan una vez
+    // por bloque y se reusan en sus cuatro filas (antes se recalculaban en cada
+    // fila, cuatro veces de más) y en todos sus píxeles.
+    let blocks = width.div_ceil(BLOCK);
+    let mut masks = vec![0u32; blocks];
+    let mut adds = vec![[0u32; 3]; blocks];
+    let with_bloom = bloom.is_some();
+    let mut y = 0;
+    while y < height {
         let block_y = y / BLOCK;
-        let row = &mut pixels[y * width..(y + 1) * width];
-        // Máscara y bloom de cada bloque horizontal de esta fila.
-        for (block_x, chunk) in row.chunks_mut(BLOCK).enumerate() {
+        let sample_y = (block_y * BLOCK + BLOCK / 2).min(height - 1);
+        let y_distance = y_term[sample_y];
+        for (block_x, (mask, add)) in masks.iter_mut().zip(adds.iter_mut()).enumerate() {
             let sample_x = (block_x * BLOCK + BLOCK / 2).min(width - 1);
-            let sample_y = (block_y * BLOCK + BLOCK / 2).min(height - 1);
-            let distance = x_term[sample_x] + y_term[sample_y]; // 0..65536
-            let mask = 256u32.saturating_sub((vignette * distance.min(65536)) >> 16);
-            let glow = bloom
-                .as_ref()
-                .map(|b| {
+            let distance = x_term[sample_x] + y_distance; // 0..65536
+            *mask = 256u32.saturating_sub((vignette * distance.min(65536)) >> 16);
+            *add = match bloom.as_ref() {
+                Some(b) => {
                     let sx = (sample_x / BLOOM_DIV).min(b.width - 1);
                     let sy = (sample_y / BLOOM_DIV).min(b.height - 1);
-                    b.color[sy * b.width + sx]
-                })
-                .unwrap_or([0.0; 3]);
-            let add = [
-                (glow[0] * 255.0 * bloom_strength) as u32,
-                (glow[1] * 255.0 * bloom_strength) as u32,
-                (glow[2] * 255.0 * bloom_strength) as u32,
-            ];
-            for pixel in chunk.iter_mut() {
-                let value = *pixel;
-                let r = (lut[0][((value >> 16) & 0xFF) as usize] + add[0]).min(255);
-                let g = (lut[1][((value >> 8) & 0xFF) as usize] + add[1]).min(255);
-                let b = (lut[2][(value & 0xFF) as usize] + add[2]).min(255);
-                *pixel = (((r * mask) >> 8) << 16) | (((g * mask) >> 8) << 8) | ((b * mask) >> 8);
+                    let glow = b.color[sy * b.width + sx];
+                    [
+                        (glow[0] * 255.0 * bloom_strength) as u32,
+                        (glow[1] * 255.0 * bloom_strength) as u32,
+                        (glow[2] * 255.0 * bloom_strength) as u32,
+                    ]
+                }
+                None => [0; 3],
+            };
+        }
+        let rows = BLOCK.min(height - y);
+        for row in 0..rows {
+            let offset = (y + row) * width;
+            let line = &mut pixels[offset..offset + width];
+            for (block, chunk) in line.chunks_mut(BLOCK).enumerate() {
+                let mask = masks[block];
+                if with_bloom {
+                    let add = adds[block];
+                    for pixel in chunk.iter_mut() {
+                        let value = *pixel;
+                        let r = (lut[0][((value >> 16) & 0xFF) as usize] + add[0]).min(255);
+                        let g = (lut[1][((value >> 8) & 0xFF) as usize] + add[1]).min(255);
+                        let b = (lut[2][(value & 0xFF) as usize] + add[2]).min(255);
+                        *pixel = (((r * mask) >> 8) << 16)
+                            | (((g * mask) >> 8) << 8)
+                            | ((b * mask) >> 8);
+                    }
+                } else {
+                    // Sin bloom el LUT ya da 0..255: se ahorra el recorte.
+                    for pixel in chunk.iter_mut() {
+                        let value = *pixel;
+                        let r = lut[0][((value >> 16) & 0xFF) as usize];
+                        let g = lut[1][((value >> 8) & 0xFF) as usize];
+                        let b = lut[2][(value & 0xFF) as usize];
+                        *pixel = (((r * mask) >> 8) << 16)
+                            | (((g * mask) >> 8) << 8)
+                            | ((b * mask) >> 8);
+                    }
+                }
             }
         }
+        y += BLOCK;
     }
 }
 
@@ -1073,5 +1105,126 @@ mod tests {
         let micros = start.elapsed().as_secs_f64() * 1e6 / iterations as f64;
         println!("CameraFx por cuadro 1280x720 (DOF+estela): {micros:.1} μs");
         assert!(fb.width() == 1280);
+    }
+
+    /// A/B del post-proceso contra la versión anterior del bucle (misma
+    /// máquina, misma corrida): mide cuánto ahorra calcular la máscara de
+    /// viñeta una vez por bloque en vez de una vez por fila.
+    ///
+    /// `cargo test -p rb-render --offline post_cost_report -- --ignored --nocapture`
+    #[test]
+    #[ignore = "reporte de costo: correr con --ignored --nocapture"]
+    fn post_cost_report() {
+        use std::time::Instant;
+
+        /// Copia literal del bucle previo: máscara y bloom recalculados en
+        /// cada una de las cuatro filas de cada bloque.
+        fn apply_post_legacy(fb: &mut Framebuffer, style: &PostStyle) {
+            let style = style.sane();
+            if style.is_neutral() || fb.width() == 0 || fb.height() == 0 {
+                return;
+            }
+            let width = fb.width();
+            let height = fb.height();
+            let color_scale = style.contrast * style.saturation;
+            let gains = [
+                1.0 + style.warmth * 0.16,
+                1.0 + style.warmth * 0.03,
+                1.0 - style.warmth * 0.15,
+            ];
+            let mut lut = [[0u32; 256]; 3];
+            const CONTRAST_PIVOT: f32 = 0.40;
+            for (channel, table) in lut.iter_mut().enumerate() {
+                for (value, slot) in table.iter_mut().enumerate() {
+                    let mut x = value as f32 / 255.0;
+                    x = (x - CONTRAST_PIVOT) * color_scale + CONTRAST_PIVOT + style.lift;
+                    x *= gains[channel];
+                    *slot = (x.clamp(0.0, 1.0) * 255.0).round() as u32;
+                }
+            }
+            let cx = width as f32 * 0.5;
+            let cy = height as f32 * 0.5;
+            let inv_r2 = 1.0 / (cx * cx + cy * cy).max(1.0);
+            let mut x_term = vec![0u32; width];
+            for (x, slot) in x_term.iter_mut().enumerate() {
+                let dx = x as f32 + 0.5 - cx;
+                *slot = (dx * dx * inv_r2 * 65536.0) as u32;
+            }
+            let mut y_term = vec![0u32; height];
+            for (y, slot) in y_term.iter_mut().enumerate() {
+                let dy = y as f32 + 0.5 - cy;
+                *slot = (dy * dy * inv_r2 * 65536.0) as u32;
+            }
+            let vignette = (style.vignette * 256.0).round() as u32;
+            let bloom = if style.bloom > 0.0 {
+                Some(build_bloom(fb, &style))
+            } else {
+                None
+            };
+            let bloom_strength = style.bloom;
+            let pixels = fb.pixels_mut();
+            for y in 0..height {
+                let block_y = y / BLOCK;
+                let row = &mut pixels[y * width..(y + 1) * width];
+                for (block_x, chunk) in row.chunks_mut(BLOCK).enumerate() {
+                    let sample_x = (block_x * BLOCK + BLOCK / 2).min(width - 1);
+                    let sample_y = (block_y * BLOCK + BLOCK / 2).min(height - 1);
+                    let distance = x_term[sample_x] + y_term[sample_y];
+                    let mask = 256u32.saturating_sub((vignette * distance.min(65536)) >> 16);
+                    let glow = bloom
+                        .as_ref()
+                        .map(|b| {
+                            let sx = (sample_x / BLOOM_DIV).min(b.width - 1);
+                            let sy = (sample_y / BLOOM_DIV).min(b.height - 1);
+                            b.color[sy * b.width + sx]
+                        })
+                        .unwrap_or([0.0; 3]);
+                    let add = [
+                        (glow[0] * 255.0 * bloom_strength) as u32,
+                        (glow[1] * 255.0 * bloom_strength) as u32,
+                        (glow[2] * 255.0 * bloom_strength) as u32,
+                    ];
+                    for pixel in chunk.iter_mut() {
+                        let value = *pixel;
+                        let r = (lut[0][((value >> 16) & 0xFF) as usize] + add[0]).min(255);
+                        let g = (lut[1][((value >> 8) & 0xFF) as usize] + add[1]).min(255);
+                        let b = (lut[2][(value & 0xFF) as usize] + add[2]).min(255);
+                        *pixel = (((r * mask) >> 8) << 16)
+                            | (((g * mask) >> 8) << 8)
+                            | ((b * mask) >> 8);
+                    }
+                }
+            }
+        }
+
+        let frame = test_frame(1280, 720);
+        let styles = [
+            ("default (sin bloom)", PostStyle::default()),
+            ("cinematográfico", PostStyle::cinematic()),
+        ];
+        for (label, style) in styles {
+            let mut best_new = f64::INFINITY;
+            let mut best_old = f64::INFINITY;
+            for _ in 0..12 {
+                let mut fb = frame.clone();
+                let start = Instant::now();
+                apply_post(&mut fb, &style);
+                best_new = best_new.min(start.elapsed().as_secs_f64() * 1000.0);
+                let mut fb = frame.clone();
+                let start = Instant::now();
+                apply_post_legacy(&mut fb, &style);
+                best_old = best_old.min(start.elapsed().as_secs_f64() * 1000.0);
+            }
+            // Mismo resultado: la optimización no cambia ningún píxel.
+            let mut a = frame.clone();
+            let mut b = frame.clone();
+            apply_post(&mut a, &style);
+            apply_post_legacy(&mut b, &style);
+            assert_eq!(a.pixels(), b.pixels(), "el post nuevo cambió la imagen");
+            println!(
+                "post {label:<20} antes {best_old:6.2} ms · después {best_new:6.2} ms · {:+.1}%",
+                (best_new - best_old) / best_old * 100.0
+            );
+        }
     }
 }

@@ -1276,6 +1276,35 @@ pub fn player_mesh_with_kit(
     detail: PlayerDetail,
 ) -> Mesh3 {
     let mut mesh = Mesh3::default();
+    player_mesh_with_kit_into(&mut mesh, rig, kit, skin, build, detail);
+    mesh
+}
+
+/// Igual que [`player_mesh_with_kit`] pero rearmando una malla existente.
+///
+/// La malla se vacía (conservando su memoria) antes de construir: es el camino
+/// del cuadro a cuadro, donde cada figura se dibuja una vez y se descarta, así
+/// que reservar de nuevo por figura y por cuadro se evita reusando el buffer.
+pub fn player_mesh_with_kit_into(
+    mesh: &mut Mesh3,
+    rig: &PlayerRig,
+    kit: &PlayerKit,
+    skin: Color,
+    build: &PlayerBuild,
+    detail: PlayerDetail,
+) {
+    mesh.clear();
+    build_player_mesh(mesh, rig, kit, skin, build, detail);
+}
+
+fn build_player_mesh(
+    mut mesh: &mut Mesh3,
+    rig: &PlayerRig,
+    kit: &PlayerKit,
+    skin: Color,
+    build: &PlayerBuild,
+    detail: PlayerDetail,
+) {
     let b = *build;
     let high = detail.is_high();
     let limb_seg = detail.limb_segments();
@@ -2226,7 +2255,6 @@ pub fn player_mesh_with_kit(
     for vertex in &mut mesh.vertices {
         vertex.z *= b.height;
     }
-    mesh
 }
 
 // ---------------------------------------------------------------------------
@@ -2266,8 +2294,22 @@ pub fn referee_build() -> PlayerBuild {
 /// contrastante, short y medias negros, sin dorsal, más los distintivos del
 /// juez: silbato con cordón, brazalete en la muñeca y bolsillo del short.
 pub fn referee_mesh(rig: &PlayerRig, shirt: Color, detail: PlayerDetail) -> Mesh3 {
+    let mut mesh = Mesh3::default();
+    referee_mesh_into(&mut mesh, rig, shirt, detail);
+    mesh
+}
+
+/// Igual que [`referee_mesh`] pero rearmando una malla existente (mismo buffer
+/// reusado entre figuras y cuadros).
+pub fn referee_mesh_into(
+    mesh: &mut Mesh3,
+    rig: &PlayerRig,
+    shirt: Color,
+    detail: PlayerDetail,
+) {
     let build = referee_build();
-    let mut mesh = player_mesh_with_kit(
+    player_mesh_with_kit_into(
+        mesh,
         rig,
         &PlayerKit::referee(shirt),
         REFEREE_SKIN,
@@ -2314,7 +2356,6 @@ pub fn referee_mesh(rig: &PlayerRig, shirt: Color, detail: PlayerDetail) -> Mesh
         &Mesh3::cuboid(Vec3::new(0.014, 0.052, 0.058), REFEREE_SHORTS.shade(0.72)),
         lift(rig.pelvis + Vec3::new(0.088, 0.118, 0.035)),
     );
-    mesh
 }
 
 /// Signo lateral del miembro `index` (0 = un lado, 1 = el otro).

@@ -240,6 +240,18 @@ impl Mesh3 {
             && self.vertices.iter().all(|v| finite(*v))
     }
 
+    /// Vacía la malla conservando la memoria reservada, para rearmarla en el
+    /// mismo buffer (una figura por cuadro) sin volver a reservar.
+    ///
+    /// Descarta también la caché de normales: la geometría anterior ya no
+    /// existe.
+    pub fn clear(&mut self) {
+        self.vertices.clear();
+        self.triangles.clear();
+        self.colors.clear();
+        self.normals.take();
+    }
+
     /// Normales por vértice (promedio ponderado por área), calculadas una sola
     /// vez por malla y guardadas junto a ella.
     pub fn vertex_normals(&self) -> &[Vec3] {
