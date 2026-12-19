@@ -304,7 +304,6 @@ pub struct Player {
 
 impl crate::jsonable::Jsonable for Player {
     fn to_json(&self) -> crate::jsonable::Json {
-        use crate::jsonable::Jsonable;
         let mut fields: Vec<(String, crate::jsonable::Json)> = vec![
             ("id".to_string(), self.id.to_json()),
             ("name".to_string(), self.name.to_json()),
@@ -336,7 +335,7 @@ impl crate::jsonable::Jsonable for Player {
     }
 
     fn from_json(j: &crate::jsonable::Json) -> Result<Self, String> {
-        use crate::jsonable::{field, field_or, Jsonable};
+        use crate::jsonable::{field, field_or};
         Ok(Self {
             id: PlayerId::from_json(field(j, "id")?)?,
             name: String::from_json(field(j, "name")?)?,

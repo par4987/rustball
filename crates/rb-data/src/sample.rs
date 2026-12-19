@@ -22,8 +22,8 @@
 //!
 //! Decisiones:
 //! - Los primeros 10 clubes, sus ids y su orden no se tocan: hay tests de
-//!   otros crates que dependen de ellos. Se generan exactamente igual que
-//!   antes para no cambiar sus planteles.
+//!   otros crates que dependen de ellos. Sus planteles usan la misma
+//!   [`SQUAD_POSITIONS`] que el resto (30 jugadores).
 //! - Todo es determinista: mismo binario, mismo mundo (mismo JSON).
 //! - Las divisiones inferiores usan `level` 3 y 4 (no 2) para dejar libre el
 //!   nivel 2: los mundos de prueba que arman una segunda división propia
@@ -163,13 +163,25 @@ const INTL_LAST_NAMES: &[&str] = &[
     "Rojas", "Salas", "Silva", "Suárez", "Tapia", "Valdés", "Vargas", "Zúñiga",
 ];
 
-/// Plantilla base: 18 jugadores con posiciones razonables.
+/// Plantilla base: 30 jugadores con posiciones razonables.
+///
+/// El reparto es el de un plantel largo: 3 arqueros, 8 defensores, 10
+/// mediocampistas y 9 delanteros. Alcanza para cualquier formación de 11
+/// titulares con banco, y deja siempre al menos 3 arqueros por equipo.
 const SQUAD_POSITIONS: &[Position] = &[
-    Position::Gk, Position::Gk,
-    Position::Cb, Position::Cb, Position::Cb, Position::Lb, Position::Rb,
-    Position::Dmf, Position::Cmf, Position::Cmf, Position::Amf,
-    Position::Lmf, Position::Rmf, Position::Lwf, Position::Rwf,
-    Position::Ss, Position::Cf, Position::Cf,
+    // Arqueros (3): titular, suplente y tercero.
+    Position::Gk, Position::Gk, Position::Gk,
+    // Defensores (8): cuatro centrales y dos por banda.
+    Position::Cb, Position::Cb, Position::Cb, Position::Cb,
+    Position::Lb, Position::Lb, Position::Rb, Position::Rb,
+    // Mediocampistas (10): contención, creación, enganche y bandas.
+    Position::Dmf, Position::Dmf, Position::Dmf,
+    Position::Cmf, Position::Cmf, Position::Cmf,
+    Position::Amf, Position::Amf,
+    Position::Lmf, Position::Rmf,
+    // Delanteros (9): extremos, segunda punta y centrodelanteros.
+    Position::Lwf, Position::Lwf, Position::Rwf, Position::Rwf,
+    Position::Ss, Position::Cf, Position::Cf, Position::Cf, Position::Cf,
 ];
 
 /// Formaciones de la Primera División (orden histórico: no cambiar).
@@ -479,7 +491,8 @@ fn spawn_selections(world: &mut World, rng: &mut Rng) -> Vec<TeamId> {
     ids
 }
 
-/// Crea un equipo con táctica, colores y 18 jugadores generados.
+/// Crea un equipo con táctica, colores y [`SQUAD_POSITIONS`] jugadores
+/// generados.
 pub(crate) fn spawn_team(
     world: &mut World,
     rng: &mut Rng,
@@ -705,7 +718,7 @@ mod tests {
         assert!(world
             .teams
             .values()
-            .all(|t| t.squad.len() >= 11 && t.squad.len() == 18));
+            .all(|t| t.squad.len() >= 11 && t.squad.len() == SQUAD_POSITIONS.len()));
     }
 
     #[test]
@@ -775,7 +788,7 @@ mod tests {
         assert_eq!(selections.len(), SELECTIONS.len());
         for selection in &selections {
             let team = world.team(selection.team).unwrap();
-            assert_eq!(team.squad.len(), 18);
+            assert_eq!(team.squad.len(), SQUAD_POSITIONS.len());
             assert!(team
                 .squad
                 .iter()
@@ -1021,7 +1034,10 @@ mod tests {
             .filter(|short| !seen.insert(*short))
             .collect();
         assert!(duplicates.is_empty(), "siglas repetidas: {duplicates:?}");
-        assert!(world.teams.values().all(|team| team.squad.len() == 18));
+        assert!(world
+            .teams
+            .values()
+            .all(|team| team.squad.len() == SQUAD_POSITIONS.len()));
     }
 
     #[test]
@@ -1090,6 +1106,91 @@ mod tests {
             let numbers: BTreeSet<u8> = players.iter().map(|player| player.number).collect();
             assert_eq!(numbers.len(), players.len(), "{} repite números", team.name);
         }
+    }
+
+    #[test]
+    fn every_team_has_thirty_players_with_at_least_three_goalkeepers() {
+        let world = build_sample_world();
+        for team in world.teams.values() {
+            assert_eq!(team.squad.len(), 30, "{}: {} jugadores", team.name, team.squad.len());
+            let players: Vec<&Player> = team
+                .squad
+                .iter()
+                .filter_map(|id| world.player(*id))
+                .collect();
+            assert_eq!(players.len(), team.squad.len(), "{} tiene jugadores inexistentes", team.name);
+
+            let goalkeepers = players
+                .iter()
+                .filter(|player| player.position.is_goalkeeper())
+                .count();
+            assert!(goalkeepers >= 3, "{}: sólo {goalkeepers} arqueros", team.name);
+
+            // Sin jugadores duplicados: el plantel no repite ids ni dorsales y
+            // cada jugador pertenece a este equipo.
+            let unique_ids: BTreeSet<PlayerId> = team.squad.iter().copied().collect();
+            assert_eq!(unique_ids.len(), team.squad.len(), "{} repite jugadores", team.name);
+            let unique_numbers: BTreeSet<u8> = players.iter().map(|player| player.number).collect();
+            assert_eq!(unique_numbers.len(), players.len(), "{} repite dorsales", team.name);
+            assert!(
+                players.iter().all(|player| player.team == Some(team.id)),
+                "{} tiene jugadores de otro equipo",
+                team.name
+            );
+        }
+    }
+
+    #[test]
+    fn squad_position_distribution_is_balanced_and_covers_every_position() {
+        let world = build_sample_world();
+        let team = world.teams.values().next().expect("hay equipos");
+        let players: Vec<&Player> = team
+            .squad
+            .iter()
+            .filter_map(|id| world.player(*id))
+            .collect();
+
+        let mut by_line = [0usize; 4];
+        for player in &players {
+            let index = match player.position.line() {
+                PositionLine::Goalkeeper => 0,
+                PositionLine::Defense => 1,
+                PositionLine::Midfield => 2,
+                PositionLine::Attack => 3,
+            };
+            by_line[index] += 1;
+        }
+        assert_eq!(by_line, [3, 8, 10, 9], "arqueros, defensores, medios y delanteros");
+
+        let positions: BTreeSet<Position> = players.iter().map(|player| player.position).collect();
+        let expected: BTreeSet<Position> = Position::ALL.iter().copied().collect();
+        assert_eq!(positions, expected, "el plantel cubre todos los puestos");
+    }
+
+    #[test]
+    fn thirty_player_squads_fit_the_competition_limits() {
+        let world = build_sample_world();
+        for competition in world.competitions.values() {
+            assert!(
+                competition.rules.max_squad >= 30,
+                "{}: máximo {} no admite 30 jugadores",
+                competition.name,
+                competition.rules.max_squad
+            );
+            assert!(
+                competition.rules.clamped_max_squad() >= 30,
+                "{}: el tope acotado no admite 30 jugadores",
+                competition.name
+            );
+        }
+    }
+
+    #[test]
+    fn sample_world_builds_a_pyramid_without_warnings() {
+        let mut world = build_sample_world();
+        let report = crate::pyramid::build_pyramid(&mut world);
+        assert!(report.warnings.is_empty(), "{:?}", report.warnings);
+        assert!(world.validate().is_empty(), "{:?}", world.validate());
     }
 
     /// Marcador determinista del smoke test de temporada: la fuerza del plantel
