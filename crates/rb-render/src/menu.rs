@@ -1369,6 +1369,234 @@ mod tests {
         assert!(bounds.0 >= 20 && bounds.1 >= 10 && bounds.2 < 100 && bounds.3 < 190);
     }
 
+    /// Dibuja una mini cancha vertical limpia (césped negro) sobre un
+    /// framebuffer propio, para leer sus líneas por píxel.
+    fn mini_pitch_frame(x: i32, y: i32, w: i32, h: i32) -> Framebuffer {
+        let mut fb = Framebuffer::new((x + w + 20) as usize, (y + h + 20) as usize);
+        draw_mini_pitch_vertical(
+            &mut fb,
+            x,
+            y,
+            w,
+            h,
+            Color::WHITE,
+            Color::BLACK,
+            Color::BLACK,
+        );
+        fb
+    }
+
+    #[test]
+    fn mini_pitch_vertical_geometry_is_mirrored_proportional_and_contained() {
+        let (x, y, w, h) = (20, 10, 80, 180);
+        let geometry = mini_pitch_geometry(x, y, w, h);
+        let mirror = |row: i32| y + h - 1 - (row - y);
+        let (px, py, pw, ph) = geometry.rect;
+
+        // Las dos áreas grandes son espejo exacto; ídem las chicas.
+        for (top, bottom) in [
+            (geometry.penalty_areas[0], geometry.penalty_areas[1]),
+            (geometry.goal_areas[0], geometry.goal_areas[1]),
+        ] {
+            assert_eq!((top.0, top.2, top.3), (bottom.0, bottom.2, bottom.3));
+            assert_eq!(bottom.1, mirror(top.1 + top.3 - 1), "área no espejada");
+        }
+        // Y los puntos penales.
+        assert_eq!(geometry.penalty_spots[0].0, geometry.penalty_spots[1].0);
+        assert_eq!(
+            geometry.penalty_spots[1].1,
+            mirror(geometry.penalty_spots[0].1)
+        );
+
+        // Proporciones reglamentarias (105 x 68) con el redondeo a píxeles.
+        let ratio = |value: i32, total: i32| value as f32 / total as f32;
+        assert!((ratio(geometry.penalty_areas[0].2, w) - 40.32 / 68.0).abs() < 0.03);
+        assert!((ratio(geometry.penalty_areas[0].3, h) - 16.5 / 105.0).abs() < 0.03);
+        assert!((ratio(geometry.goal_areas[0].2, w) - 18.32 / 68.0).abs() < 0.04);
+        assert!((ratio(geometry.goal_areas[0].3, h) - 5.5 / 105.0).abs() < 0.02);
+
+        // Círculo centrado en el medio campo.
+        assert_eq!(geometry.center, (x + w / 2, y + (h - 1) / 2));
+        assert_eq!(geometry.halfway_y, geometry.center.1);
+
+        // Todo queda dentro del rectángulo de la cancha.
+        let inside = |(rx, ry, rw, rh): (i32, i32, i32, i32)| {
+            rx >= px && ry >= py && rx + rw <= px + pw && ry + rh <= py + ph
+        };
+        for area in geometry
+            .penalty_areas
+            .into_iter()
+            .chain(geometry.goal_areas)
+        {
+            assert!(inside(area), "área fuera de la cancha: {area:?}");
+        }
+        for (sx, sy) in geometry.penalty_spots {
+            assert!(sx > px && sx < px + pw - 1 && sy > py && sy < py + ph - 1);
+        }
+        assert!(geometry.center.1 - geometry.center_circle > py);
+        assert!(geometry.center.1 + geometry.center_circle < py + ph - 1);
+    }
+
+    #[test]
+    fn mini_pitch_vertical_draws_the_halfway_line_horizontally() {
+        let (x, y, w, h) = (20, 10, 80, 180);
+        let line = Color::WHITE;
+        let fb = mini_pitch_frame(x, y, w, h);
+
+        // La fila del medio cruza la cancha de banda a banda.
+        let mid = y + (h - 1) / 2;
+        let across = (x..x + w)
+            .filter(|px| fb.get_pixel(*px, mid) == Some(line))
+            .count();
+        assert_eq!(
+            across, w as usize,
+            "la línea de medio campo debe ser horizontal y completa"
+        );
+
+        // Ninguna columna interior tiene una línea vertical completa.
+        for px in x + 1..x + w - 1 {
+            let down = (y..y + h)
+                .filter(|py| fb.get_pixel(px, *py) == Some(line))
+                .count();
+            assert!(
+                down < (h / 2) as usize,
+                "columna {px} con una línea vertical de {down} px"
+            );
+        }
+    }
+
+    #[test]
+    fn mini_pitch_vertical_lines_are_mirrored_top_to_bottom() {
+        let (x, y, w, h) = (20, 10, 80, 181); // impar a propósito
+        let line = Color::WHITE;
+        let fb = mini_pitch_frame(x, y, w, h);
+        for px in x..x + w {
+            for py in y..y + h {
+                let top = fb.get_pixel(px, py) == Some(line);
+                let bottom = fb.get_pixel(px, y + h - 1 - (py - y)) == Some(line);
+                assert_eq!(top, bottom, "línea asimétrica en ({px}, {py})");
+            }
+        }
+    }
+
+    #[test]
+    fn mini_pitch_vertical_centers_the_circle_and_the_formation_dots() {
+        let (x, y, w, h) = (20, 10, 80, 180);
+        let line = Color::WHITE;
+        let mut fb = mini_pitch_frame(x, y, w, h);
+        let geometry = mini_pitch_geometry(x, y, w, h);
+        let (cx, cy) = geometry.center;
+        let radius = geometry.center_circle;
+        // El círculo existe en los cuatro extremos, alrededor del centro.
+        assert_eq!(fb.get_pixel(cx + radius, cy), Some(line));
+        assert_eq!(fb.get_pixel(cx - radius, cy), Some(line));
+        assert_eq!(fb.get_pixel(cx, cy + radius), Some(line));
+        assert_eq!(fb.get_pixel(cx, cy - radius), Some(line));
+        assert_eq!(cy, geometry.halfway_y);
+
+        // Un jugador en el punto penal cae dentro del área grande: los puntos
+        // usan la misma geometría que las líneas.
+        let keeper = Color::rgb(255, 205, 72);
+        draw_formation_vertical(
+            &mut fb,
+            x,
+            y,
+            w,
+            h,
+            &[(0.5, 11.0 / 105.0)],
+            keeper,
+            keeper,
+        );
+        let px = x + (0.5 * (w - 1) as f32) as i32;
+        let py = y + (h - 1) - ((11.0 / 105.0) * (h - 1) as f32) as i32;
+        assert_eq!(fb.get_pixel(px, py), Some(keeper));
+        let (ax, ay, aw, ah) = geometry.penalty_areas[1];
+        assert!(
+            px >= ax && px < ax + aw && py >= ay && py <= ay + ah,
+            "jugador fuera del área: ({px}, {py}) vs {ax} {ay} {aw} {ah}"
+        );
+    }
+
+    /// Escribe el framebuffer como BMP de 32 bits (para capturas de QA).
+    fn write_bmp(fb: &Framebuffer, path: &std::path::Path) -> std::io::Result<()> {
+        let width = fb.width() as u32;
+        let height = fb.height() as u32;
+        let row_bytes = width * 4;
+        let image_size = row_bytes * height;
+        let file_size = 54 + image_size;
+        let mut out = Vec::with_capacity(file_size as usize);
+        out.extend_from_slice(b"BM");
+        out.extend_from_slice(&file_size.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&54u32.to_le_bytes());
+        out.extend_from_slice(&40u32.to_le_bytes());
+        out.extend_from_slice(&(width as i32).to_le_bytes());
+        out.extend_from_slice(&(height as i32).to_le_bytes());
+        out.extend_from_slice(&1u16.to_le_bytes());
+        out.extend_from_slice(&32u16.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&image_size.to_le_bytes());
+        out.extend_from_slice(&2835i32.to_le_bytes());
+        out.extend_from_slice(&2835i32.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        for y in (0..height).rev() {
+            for x in 0..width {
+                let color = Color(fb.pixels()[(y * width + x) as usize]);
+                out.extend_from_slice(&[color.b(), color.g(), color.r(), 255]);
+            }
+        }
+        std::fs::write(path, out)
+    }
+
+    /// Captura de la mini cancha del editor, a demanda:
+    /// `cargo test -p rb-render --offline mini_pitch_vertical_capture -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn mini_pitch_vertical_capture() {
+        let (x, y, w, h) = (20, 20, 150, 232);
+        let mut fb = Framebuffer::new((x + w + 20) as usize, (y + h + 20) as usize);
+        fb.clear(Color::rgb(8, 14, 22));
+        draw_mini_pitch_vertical(
+            &mut fb,
+            x,
+            y,
+            w,
+            h,
+            Color::rgb(210, 226, 214),
+            Color::rgb(22, 76, 40),
+            Color::rgb(12, 46, 24),
+        );
+        let formation = [
+            (0.5, 0.05),
+            (0.2, 0.22),
+            (0.5, 0.25),
+            (0.8, 0.22),
+            (0.3, 0.45),
+            (0.7, 0.45),
+            (0.5, 0.55),
+            (0.2, 0.72),
+            (0.5, 0.78),
+            (0.8, 0.72),
+            (0.5, 0.92),
+        ];
+        draw_formation_vertical(
+            &mut fb,
+            x,
+            y,
+            w,
+            h,
+            &formation,
+            Color::rgb(0, 220, 255),
+            Color::rgb(255, 205, 72),
+        );
+        let target = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target");
+        std::fs::create_dir_all(&target).expect("target");
+        let path = target.join("mini_pitch_vertical.bmp");
+        write_bmp(&fb, &path).expect("captura escrita");
+        println!("captura: {}", path.display());
+    }
+
     #[test]
     fn badges_versus_and_emblem_draw() {
         let mut fb = Framebuffer::new(200, 120);
@@ -1712,7 +1940,109 @@ pub fn draw_mini_pitch(
     fb.fill_circle(x + w - (w as f32 * 0.11) as i32, cy, 1, line);
 }
 
-/// Mini cancha vertical (vista de alineación).
+// Medidas reglamentarias de la cancha en metros (largo de arco a arco x ancho
+// de banda a banda).
+const PITCH_METERS_LENGTH: f32 = 105.0;
+const PITCH_METERS_WIDTH: f32 = 68.0;
+
+/// Geometría en píxeles de la mini cancha vertical.
+///
+/// La cancha se dibuja con los arcos arriba y abajo: el ancho del rectángulo
+/// representa los 68 m (banda a banda) y el alto los 105 m (arco a arco). Todo
+/// sale de esas dos escalas, y las dos áreas de cada tipo son espejo exacto una
+/// de la otra.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct MiniPitchGeometry {
+    /// Rectángulo de la cancha `(x, y, w, h)`.
+    rect: (i32, i32, i32, i32),
+    /// Fila de la línea de medio campo: horizontal, la cancha es vertical.
+    halfway_y: i32,
+    /// Centro de la cancha: círculo y punto central.
+    center: (i32, i32),
+    /// Radio del círculo central.
+    center_circle: i32,
+    /// Área grande de cada extremo: arco de arriba (0) y de abajo (1).
+    penalty_areas: [(i32, i32, i32, i32); 2],
+    /// Área chica de cada extremo.
+    goal_areas: [(i32, i32, i32, i32); 2],
+    /// Punto penal de cada extremo.
+    penalty_spots: [(i32, i32); 2],
+    /// Radio de los arcos de esquina.
+    corner_arc: i32,
+}
+
+/// Calcula la geometría de la mini cancha vertical a partir de su rectángulo.
+fn mini_pitch_geometry(x: i32, y: i32, w: i32, h: i32) -> MiniPitchGeometry {
+    // Se dibuja de (x, y) a (x + w - 1, y + h - 1): la escala se reparte en ese
+    // span y no en w/h, para que la última línea caiga sobre el borde.
+    let span_x = (w - 1).max(1) as f32;
+    let span_y = (h - 1).max(1) as f32;
+    let scale_x = span_x / PITCH_METERS_WIDTH;
+    let scale_y = span_y / PITCH_METERS_LENGTH;
+    let meters_x = |meters: f32| ((meters * scale_x).round() as i32).clamp(1, (w - 2).max(1));
+    let meters_y = |meters: f32| ((meters * scale_y).round() as i32).clamp(1, (h - 2).max(1));
+    let center = (x + w / 2, y + (h - 1) / 2);
+    let penalty_w = meters_x(40.32);
+    let penalty_h = meters_y(16.5);
+    let goal_w = meters_x(18.32);
+    let goal_h = meters_y(5.5);
+    let spot_dy = meters_y(11.0);
+    // El círculo usa la escala menor para no salirse si el rectángulo no
+    // conserva la proporción de la cancha.
+    let circle = ((9.15 * scale_x.min(scale_y)).round() as i32)
+        .max(2)
+        .min((w / 2 - 1).max(2))
+        .min((h / 2 - 1).max(2));
+    MiniPitchGeometry {
+        rect: (x, y, w, h),
+        halfway_y: center.1,
+        center,
+        center_circle: circle,
+        penalty_areas: [
+            (x + (w - penalty_w) / 2, y, penalty_w, penalty_h),
+            (
+                x + (w - penalty_w) / 2,
+                y + h - penalty_h,
+                penalty_w,
+                penalty_h,
+            ),
+        ],
+        goal_areas: [
+            (x + (w - goal_w) / 2, y, goal_w, goal_h),
+            (x + (w - goal_w) / 2, y + h - goal_h, goal_w, goal_h),
+        ],
+        penalty_spots: [(center.0, y + spot_dy), (center.0, y + h - 1 - spot_dy)],
+        corner_arc: (scale_x.min(scale_y).round() as i32).clamp(1, 4),
+    }
+}
+
+/// Cuarto de círculo hacia `(dx, dy)` desde `(cx, cy)`: arcos de esquina.
+fn draw_quarter_arc(
+    fb: &mut Framebuffer,
+    cx: i32,
+    cy: i32,
+    radius: i32,
+    dx: i32,
+    dy: i32,
+    color: Color,
+) {
+    if radius <= 0 {
+        return;
+    }
+    let steps = (radius * 6).max(8);
+    for step in 0..=steps {
+        let angle = std::f32::consts::FRAC_PI_2 * step as f32 / steps as f32;
+        let px = cx + dx * (angle.cos() * radius as f32).round() as i32;
+        let py = cy + dy * (angle.sin() * radius as f32).round() as i32;
+        fb.put_pixel(px, py, color);
+    }
+}
+
+/// Mini cancha vertical (vista de alineación), con los arcos arriba y abajo.
+///
+/// Respeta la proporción reglamentaria (105 m de largo por 68 m de ancho):
+/// áreas grandes y chicas en ambos extremos, línea de medio campo horizontal,
+/// círculo y punto central sobre ella, puntos penales y arcos de esquina.
 pub fn draw_mini_pitch_vertical(
     fb: &mut Framebuffer,
     x: i32,
@@ -1732,27 +2062,53 @@ pub fn draw_mini_pitch_vertical(
             fb.blend_rect(x, y + i * h / 12, w, h / 12, Color::WHITE, 0.02);
         }
     }
-    fb.draw_rect(x, y, w, h, line);
-    let cx = x + w / 2;
-    fb.fill_rect(cx, y, 1, h, line);
-    fb.draw_circle(cx, y + h / 2, (w as f32 * 0.14) as i32, line);
-    fb.fill_circle(cx, y + h / 2, 2.min(w / 20).max(1), line);
-    let ah = (h as f32 * 0.16) as i32;
-    let aw = (w as f32 * 0.56) as i32;
-    let ax = x + (w - aw) / 2;
-    fb.draw_rect(ax, y, aw, ah, line);
-    fb.draw_rect(ax, y + h - ah, aw, ah, line);
-    let sh = (h as f32 * 0.07) as i32;
-    let sw = (w as f32 * 0.28) as i32;
-    let sx = x + (w - sw) / 2;
-    fb.draw_rect(sx, y, sw, sh, line);
-    fb.draw_rect(sx, y + h - sh, sw, sh, line);
+    let geometry = mini_pitch_geometry(x, y, w, h);
+    let (px, py, pw, ph) = geometry.rect;
+    fb.draw_rect(px, py, pw, ph, line);
+    // Medio campo horizontal: en la cancha vertical los arcos están arriba y
+    // abajo, así que la línea que divide las mitades cruza de banda a banda.
+    fb.fill_rect(px, geometry.halfway_y, pw, 1, line);
+    fb.draw_circle(
+        geometry.center.0,
+        geometry.center.1,
+        geometry.center_circle,
+        line,
+    );
+    fb.fill_circle(
+        geometry.center.0,
+        geometry.center.1,
+        2.min(w / 20).max(1),
+        line,
+    );
+    for (ax, ay, aw, ah) in geometry.penalty_areas {
+        fb.draw_rect(ax, ay, aw, ah, line);
+    }
+    for (ax, ay, aw, ah) in geometry.goal_areas {
+        fb.draw_rect(ax, ay, aw, ah, line);
+    }
+    let spot = 2.min(w / 24).max(1);
+    for (sx, sy) in geometry.penalty_spots {
+        fb.fill_circle(sx, sy, spot, line);
+    }
+    // Arcos de esquina: un cuarto de círculo hacia adentro en cada vértice.
+    let radius = geometry.corner_arc;
+    for (cx, cy, dx, dy) in [
+        (px, py, 1, 1),
+        (px + pw - 1, py, -1, 1),
+        (px, py + ph - 1, 1, -1),
+        (px + pw - 1, py + ph - 1, -1, -1),
+    ] {
+        draw_quarter_arc(fb, cx, cy, radius, dx, dy, line);
+    }
 }
 
 /// Puntos de formación sobre una cancha vertical.
 ///
 /// Cada punto es `(lateral, profundidad)` normalizado: `(0, 0)` es el arco
 /// propio y `(1, 1)` el arco rival. El primer punto se pinta como arquero.
+/// Usa el mismo rectángulo que las líneas de la cancha: `0` cae sobre el borde
+/// izquierdo/inferior y `1` sobre el derecho/superior, así que un jugador en el
+/// área se ve dentro del área.
 pub fn draw_formation_vertical(
     fb: &mut Framebuffer,
     x: i32,
@@ -1763,9 +2119,11 @@ pub fn draw_formation_vertical(
     color: Color,
     keeper: Color,
 ) {
+    let span_x = (w - 1).max(1) as f32;
+    let span_y = (h - 1).max(1) as f32;
     for (i, (lateral, depth)) in dots.iter().enumerate() {
-        let px = x + (clamp01(*lateral) * w as f32) as i32;
-        let py = y + h - (clamp01(*depth) * h as f32) as i32;
+        let px = x + (clamp01(*lateral) * span_x) as i32;
+        let py = y + (h - 1) - (clamp01(*depth) * span_y) as i32;
         fb.fill_circle(px, py, 4, Color::BLACK);
         fb.fill_circle(px, py, 3, if i == 0 { keeper } else { color });
     }
