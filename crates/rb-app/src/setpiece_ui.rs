@@ -9,7 +9,7 @@
 
 use rb_core::math::{Rect, Vec2};
 use rb_render::{text, Camera, Color, Framebuffer};
-use rb_sim::geometry::{PITCH_LENGTH, PITCH_WIDTH};
+use rb_sim::geometry::PitchGeometry;
 use rb_sim::{MatchEngine, RestartKind};
 
 use crate::controls::ControlProfile;
@@ -295,6 +295,8 @@ pub struct SetPieceView {
     pub ball: Vec2,
     /// Hacia dónde ataca el equipo que ejecuta.
     pub attacking_dir: f32,
+    /// Cancha efectiva del partido: la mira y los marcadores se ubican en ella.
+    pub pitch: PitchGeometry,
 }
 
 impl SetPieceView {
@@ -310,7 +312,7 @@ impl SetPieceView {
         let team = owner.team;
         let taker = engine.teams[team].players.get(owner.player)?;
         let attacking_dir = engine.attacking_dir(team);
-        let goal = attacking_goal(attacking_dir);
+        let goal = attacking_goal_in(attacking_dir, engine.pitch);
         let ball = engine.ball.pos;
         let distance_to_goal = ball.distance(goal);
         let role = if hud.human_is_keeper {
@@ -320,7 +322,7 @@ impl SetPieceView {
         };
         let power = if charge > 0.0 { charge } else { hud.power };
         let aim = hud.aim.normalized_or(Vec2::new(attacking_dir, 0.0));
-        let aim_target = aim_target(hud.kind, ball, aim, power, attacking_dir);
+        let aim_target = aim_target_in(hud.kind, ball, aim, power, attacking_dir, engine.pitch);
         let taker_slots = engine.human_slots_for_team(team);
         let taker_slot = taker_slots
             .iter()
@@ -384,6 +386,7 @@ impl SetPieceView {
         let taker_can_change =
             role == SetPieceRoleView::Shooter && engine.set_piece_taker_slot().is_some();
         Some(SetPieceView {
+            pitch: engine.pitch,
             kind: hud.kind,
             role,
             title: rb_ui::kind_label(hud.kind),
@@ -504,11 +507,17 @@ impl SetPieceView {
 }
 
 /// Punto del arco que se ataca.
+#[cfg_attr(not(test), allow(dead_code))] // atajo de tests y capturas
 pub fn attacking_goal(attacking_dir: f32) -> Vec2 {
+    attacking_goal_in(attacking_dir, PitchGeometry::STANDARD)
+}
+
+/// Igual que [`attacking_goal`] sobre la cancha efectiva `pitch`.
+pub fn attacking_goal_in(attacking_dir: f32, pitch: PitchGeometry) -> Vec2 {
     if attacking_dir >= 0.0 {
-        Vec2::new(PITCH_LENGTH, PITCH_WIDTH / 2.0)
+        Vec2::new(pitch.length, pitch.width / 2.0)
     } else {
-        Vec2::new(0.0, PITCH_WIDTH / 2.0)
+        Vec2::new(0.0, pitch.width / 2.0)
     }
 }
 
@@ -625,6 +634,7 @@ pub fn power_effect(kind: RestartKind) -> &'static str {
 }
 
 /// Punto al que apunta la mira, según la geometría que usa el motor.
+#[cfg_attr(not(test), allow(dead_code))] // atajo de tests y capturas
 pub fn aim_target(
     kind: RestartKind,
     ball: Vec2,
@@ -632,52 +642,73 @@ pub fn aim_target(
     power: f32,
     attacking_dir: f32,
 ) -> Vec2 {
-    let goal = attacking_goal(attacking_dir);
+    aim_target_in(
+        kind,
+        ball,
+        aim,
+        power,
+        attacking_dir,
+        PitchGeometry::STANDARD,
+    )
+}
+
+/// Igual que [`aim_target`] sobre la cancha efectiva `pitch`.
+pub fn aim_target_in(
+    kind: RestartKind,
+    ball: Vec2,
+    aim: Vec2,
+    power: f32,
+    attacking_dir: f32,
+    pitch: PitchGeometry,
+) -> Vec2 {
+    let goal = attacking_goal_in(attacking_dir, pitch);
     let aim = aim.normalized_or(Vec2::new(attacking_dir, 0.0));
     let power = power.clamp(0.0, 1.0);
+    let width = pitch.width;
     match kind {
-        RestartKind::ThrowIn => clamp_to_pitch(ball + aim * (12.0 + power * 18.0)),
-        RestartKind::GoalKick => clamp_to_pitch(ball + aim * (35.0 + power * 35.0)),
+        RestartKind::ThrowIn => clamp_to_pitch_in(ball + aim * (12.0 + power * 18.0), pitch),
+        RestartKind::GoalKick => clamp_to_pitch_in(ball + aim * (35.0 + power * 35.0), pitch),
         RestartKind::FreeKick => {
             if ball.distance(goal) < 32.0 {
                 Vec2::new(
                     goal.x,
-                    (PITCH_WIDTH / 2.0 + aim.y.clamp(-1.0, 1.0) * 3.2)
-                        .clamp(6.0, PITCH_WIDTH - 6.0),
+                    (width / 2.0 + aim.y.clamp(-1.0, 1.0) * 3.2)
+                        .clamp(6.0, (width - 6.0).max(6.0)),
                 )
             } else {
                 Vec2::new(
                     if attacking_dir >= 0.0 {
-                        PITCH_LENGTH - 12.0
+                        pitch.length - 12.0
                     } else {
                         12.0
                     },
-                    (PITCH_WIDTH / 2.0 + aim.y.clamp(-1.0, 1.0) * 8.0)
-                        .clamp(8.0, PITCH_WIDTH - 8.0),
+                    (width / 2.0 + aim.y.clamp(-1.0, 1.0) * 8.0)
+                        .clamp(8.0, (width - 8.0).max(8.0)),
                 )
             }
         }
         RestartKind::Corner => Vec2::new(
             if attacking_dir >= 0.0 {
-                PITCH_LENGTH - 6.0
+                pitch.length - 6.0
             } else {
                 6.0
             },
-            (PITCH_WIDTH / 2.0 + aim.y.clamp(-1.0, 1.0) * 7.0).clamp(8.0, PITCH_WIDTH - 8.0),
+            (width / 2.0 + aim.y.clamp(-1.0, 1.0) * 7.0)
+                .clamp(8.0, (width - 8.0).max(8.0)),
         ),
         RestartKind::Penalty => Vec2::new(
             goal.x,
-            (PITCH_WIDTH / 2.0 + aim.y.clamp(-1.0, 1.0) * 3.2)
-                .clamp(PITCH_WIDTH / 2.0 - 3.4, PITCH_WIDTH / 2.0 + 3.4),
+            (width / 2.0 + aim.y.clamp(-1.0, 1.0) * 3.2)
+                .clamp(width / 2.0 - 3.4, width / 2.0 + 3.4),
         ),
-        RestartKind::Kickoff => clamp_to_pitch(ball + aim * 20.0),
+        RestartKind::Kickoff => clamp_to_pitch_in(ball + aim * 20.0, pitch),
     }
 }
 
-fn clamp_to_pitch(point: Vec2) -> Vec2 {
+fn clamp_to_pitch_in(point: Vec2, pitch: PitchGeometry) -> Vec2 {
     Vec2::new(
-        point.x.clamp(0.0, PITCH_LENGTH),
-        point.y.clamp(0.0, PITCH_WIDTH),
+        point.x.clamp(0.0, pitch.length),
+        point.y.clamp(0.0, pitch.width),
     )
 }
 
@@ -690,6 +721,7 @@ fn targets_for(
     goal: Vec2,
 ) -> Vec<SetPieceTargetHint> {
     let attacking_dir = hud.attacking_dir;
+    let pitch = engine.pitch;
     if hud.kind == RestartKind::Penalty {
         let zone_hint = |zone: usize| {
             let screen = rb_ui::setpiece::lateral_for_zone(zone);
@@ -701,7 +733,7 @@ fn targets_for(
                 } else {
                     "palo".to_string()
                 },
-                world: Vec2::new(goal.x, PITCH_WIDTH / 2.0 + lateral * 3.2),
+                world: Vec2::new(goal.x, pitch.width / 2.0 + lateral * 3.2),
                 lateral: Some(lateral),
             }
         };
@@ -1617,10 +1649,12 @@ fn draw_keeper_marker(
     view: &SetPieceView,
 ) {
     let lateral = view.keeper_dive.y;
-    let goal_x = attacking_goal(view.attacking_dir).x;
+    let pitch = view.pitch;
+    let goal_x = attacking_goal_in(view.attacking_dir, pitch).x;
     let target = Vec2::new(
         goal_x,
-        (PITCH_WIDTH / 2.0 + lateral * 3.2).clamp(PITCH_WIDTH / 2.0 - 3.4, PITCH_WIDTH / 2.0 + 3.4),
+        (pitch.width / 2.0 + lateral * 3.2)
+            .clamp(pitch.width / 2.0 - 3.4, pitch.width / 2.0 + 3.4),
     );
     if let Some(projected) = camera.project(target, viewport) {
         let (px, py) = (projected.x as i32, projected.y as i32);
@@ -1787,6 +1821,7 @@ fn draw_dashed_line(fb: &mut Framebuffer, x0: i32, y0: i32, x1: i32, y1: i32, co
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rb_sim::geometry::{PITCH_LENGTH, PITCH_WIDTH};
     use rb_data::{CompetitionRules, World};
 
     fn engine_for_setpiece() -> MatchEngine {
@@ -1882,10 +1917,11 @@ mod tests {
             },
             taker_can_change: role == SetPieceRoleView::Shooter,
             devices: SetPieceDevices::ALL,
-            distance_to_goal: ball.distance(goal),
-            ball,
-            attacking_dir,
-        }
+        distance_to_goal: ball.distance(goal),
+        ball,
+        attacking_dir,
+        pitch: PitchGeometry::STANDARD,
+    }
     }
 
     const TWO_ACTIONS: [SetPieceAction; 2] = [SetPieceAction::Shoot, SetPieceAction::Pass];

@@ -42,50 +42,12 @@ pub fn goal_disallowed_reason_label(reason: GoalDisallowedReason) -> &'static st
     }
 }
 
-/// Duración reglamentaria de una mitad, en minutos, según las reglas del
-/// partido (el alargue es siempre de 15 minutos).
-fn half_duration_minutes(engine: &MatchEngine, half: u8) -> f32 {
-    match half {
-        1 | 2 => engine.config.rules.match_minutes.max(10) as f32 / 2.0,
-        3 | 4 => 15.0,
-        _ => 0.0,
-    }
-}
-
-/// Descuento anunciado de una mitad ya cerrada (evento `AddedTime`), en segundos.
-fn added_seconds_for_half(engine: &MatchEngine, half: u8) -> f32 {
-    if half == 0 {
-        return 0.0;
-    }
-    engine
-        .events()
-        .iter()
-        .filter_map(|event| match event.kind {
-            MatchEventKind::AddedTime { seconds } => Some(seconds as f32),
-            _ => None,
-        })
-        .nth(half as usize - 1)
-        .unwrap_or(0.0)
-}
-
-/// Segundos de juego del inicio de la mitad en curso.
-///
-/// `MatchClock::elapsed` acumula todo el partido (con los descuentos de las
-/// mitades anteriores), así que se reconstruye el inicio sumando las mitades
-/// ya cerradas y su descuento anunciado (evento `AddedTime`).
-fn half_start_elapsed(engine: &MatchEngine) -> f32 {
-    let half = engine.clock.half.clamp(1, 4);
-    (1..half)
-        .map(|previous| {
-            half_duration_minutes(engine, previous) * 60.0
-                + added_seconds_for_half(engine, previous)
-        })
-        .sum()
-}
-
 /// Segundos jugados de la mitad en curso (descontando mitades anteriores).
+///
+/// La cuenta la lleva el motor ([`MatchEngine::seconds_into_half`]): conoce
+/// la duración efectiva de cada mitad y el descuento que jugó.
 pub fn seconds_into_half(engine: &MatchEngine) -> f32 {
-    (engine.clock.elapsed - half_start_elapsed(engine)).max(0.0)
+    engine.seconds_into_half()
 }
 
 /// Mitad y segundos que corresponden mostrar en el reloj del HUD.
@@ -103,8 +65,8 @@ pub fn hud_clock(engine: &MatchEngine) -> (u8, u32) {
         _ => engine.clock.half.clamp(1, 4),
     };
     if shown_half < engine.clock.half {
-        let seconds = half_duration_minutes(engine, shown_half) * 60.0
-            + added_seconds_for_half(engine, shown_half);
+        let seconds = engine.half_regulation_seconds(shown_half)
+            + engine.announced_added_seconds(shown_half);
         (shown_half, seconds.max(0.0) as u32)
     } else {
         (shown_half, seconds_into_half(engine) as u32)
@@ -115,8 +77,8 @@ pub fn hud_clock(engine: &MatchEngine) -> (u8, u32) {
 /// ya se jugó el tiempo reglamentario de la mitad), como el tablero de PES.
 pub fn clock_added_time(engine: &MatchEngine) -> u32 {
     let half = engine.clock.half.clamp(1, 4);
-    let regulation = half_duration_minutes(engine, half) * 60.0;
-    if seconds_into_half(engine) >= regulation {
+    let regulation = engine.half_regulation_seconds(half);
+    if engine.seconds_into_half() >= regulation {
         engine.added_time_seconds() as u32
     } else {
         0
@@ -1048,7 +1010,7 @@ mod tests {
             format!(
                 "{} {}",
                 rb_render::half_label(half),
-                rb_render::format_match_minute(seconds, half)
+                rb_render::format_match_minute(seconds, half, engine.half_clock())
             )
         };
         // 2T en juego: minuto 52, no un acumulado de 97.
@@ -1082,6 +1044,20 @@ mod tests {
         engine.clock.half = 4;
         engine.clock.elapsed = 105.0 * 60.0 + 360.0 + 15.0 * 60.0 + 95.0;
         assert_eq!(label(&engine), "ET2 120+2'");
+
+        // Mitades cortas: con 5' por tiempo el segundo tiempo arranca en 5' y
+        // el descuento se marca sobre 10', no sobre 45/90.
+        engine.config.rules.match_minutes = 10;
+        engine.events.clear();
+        engine.clock.half = 1;
+        engine.clock.elapsed = 2.0 * 60.0;
+        engine.phase = MatchPhase::Playing;
+        assert_eq!(label(&engine), "1T 2'");
+        engine.clock.half = 2;
+        engine.clock.elapsed = 5.0 * 60.0 + 3.0 * 60.0;
+        assert_eq!(label(&engine), "2T 8'");
+        engine.clock.elapsed = 5.0 * 60.0 + 5.0 * 60.0 + 31.0;
+        assert_eq!(label(&engine), "2T 10+1'");
     }
 
     #[test]

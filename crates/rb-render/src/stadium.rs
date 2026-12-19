@@ -2721,6 +2721,12 @@ pub fn draw_stadium_at(
     style: &StadiumStyle,
     time_seconds: f32,
 ) {
+    // El estadio está maquetado para la cancha reglamentaria. Para un partido
+    // en cancha reducida se dibuja con la cámara reescalada: el mismo estadio
+    // rodea al campo efectivo con la misma proporción (ver
+    // [`Camera::scaled_to_standard`]).
+    let scaled = camera.scaled_to_standard();
+    let camera = &scaled;
     let vp = viewport(fb);
     let Some((horizon, cutoff)) = presentation_band(camera, vp) else {
         // Cámara fuera del encuadre de transmisión (primer plano de set piece,
@@ -2859,6 +2865,10 @@ fn store_band(fb: &Framebuffer, camera: &Camera, style: &StadiumStyle, tick: u32
 /// hacia abajo. Se resuelve en espacio de pantalla para no depender de que
 /// todos los vértices del mundo queden delante de la cámara.
 fn draw_ground(fb: &mut Framebuffer, camera: &Camera, style: &StadiumStyle) {
+    // Mismo criterio que el estadio: el terreno se maqueta para la cancha
+    // reglamentaria y la cámara reescalada lo ajusta a la cancha efectiva.
+    let scaled = camera.scaled_to_standard();
+    let camera = &scaled;
     let vp = viewport(fb);
     let Some((_, cutoff)) = presentation_band(camera, vp) else {
         return;
@@ -3103,14 +3113,25 @@ mod tests {
         for kind in crate::pitch::SetPieceKind::ALL {
             cameras.push(Camera::set_piece(focus, kind));
         }
+        // Cancha reducida (4v4): el estadio se dibuja con la cámara reescalada
+        // al espacio reglamentario, así que la tribuna sigue quedando detrás de
+        // la línea de banda del campo efectivo.
+        let small = rb_core::geometry::PitchGeometry::for_players(4);
+        cameras.push(Camera::broadcast_in(small.center(), small));
+        for kind in crate::pitch::SetPieceKind::ALL {
+            cameras.push(Camera::set_piece_in(small.center(), kind, small));
+        }
         for camera in cameras {
             // Contrato del módulo: el estadio se dibuja estrictamente arriba
             // de la proyección de la línea de banda lejana (el borde superior
             // del campo). La cancha se pinta después, así que nada del estadio
             // (tribunas, techo, túnel, carteles, torres) puede invadir el
             // césped, y la composición lo garantiza por orden de capas.
-            let Some(far_line) = camera.project(Vec2::new(PITCH_LENGTH * 0.5, PITCH_WIDTH), vp)
-            else {
+            let geometry = camera.pitch;
+            let Some(far_line) = camera.project(
+                Vec2::new(geometry.length * 0.5, geometry.width),
+                vp,
+            ) else {
                 continue;
             };
             let cutoff = (far_line.y.round() as i32).clamp(0, vp.1 as i32);

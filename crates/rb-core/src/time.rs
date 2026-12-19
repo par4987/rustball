@@ -1,8 +1,77 @@
-//! Fechas del calendario de temporada (algoritmo civil de Howard Hinnant).
+//! Tiempo del juego: fechas del calendario de temporada (algoritmo civil de
+//! Howard Hinnant) y el reloj efectivo de un partido ([`HalfClock`]).
 
 use std::fmt;
 
 pub const DAYS_IN_MONTH: [u32; 12] = [31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
+
+/// Duraciones efectivas de las mitades de un partido, en segundos.
+///
+/// Es la fuente única del reloj: la simulación la calcula con las reglas del
+/// partido ([`MatchClock`] en `rb-sim`) y la presentación (HUD, repetición,
+/// resumen) la recibe como dato en vez de suponer 45/90/105/120 minutos. Así
+/// una configuración de mitades cortas (5 o 10 minutos) se muestra con el
+/// minuto y el progreso correctos en todos lados.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct HalfClock {
+    /// Segundos reglamentarios de cada mitad del tiempo regular.
+    pub half_seconds: f32,
+    /// Segundos de cada parte del alargue.
+    pub extra_part_seconds: f32,
+}
+
+impl HalfClock {
+    /// Partido reglamentario: 45' por mitad y 15' por parte del alargue.
+    pub const STANDARD: HalfClock = HalfClock {
+        half_seconds: 45.0 * 60.0,
+        extra_part_seconds: 15.0 * 60.0,
+    };
+
+    /// Reloj con duraciones explícitas, saneadas (nunca negativas ni NaN; una
+    /// mitad de 0 s se acota a un mínimo jugable de 1 s).
+    pub fn new(half_seconds: f32, extra_part_seconds: f32) -> Self {
+        let half_seconds = if half_seconds.is_finite() {
+            half_seconds.max(1.0)
+        } else {
+            Self::STANDARD.half_seconds
+        };
+        let extra_part_seconds = if extra_part_seconds.is_finite() {
+            extra_part_seconds.max(1.0)
+        } else {
+            Self::STANDARD.extra_part_seconds
+        };
+        Self {
+            half_seconds,
+            extra_part_seconds,
+        }
+    }
+
+    /// Inicio (segundos acumulados del partido) de la mitad `half` (1..=4).
+    pub fn start(&self, half: u8) -> f32 {
+        match half.clamp(1, 4) {
+            1 => 0.0,
+            2 => self.half_seconds,
+            3 => 2.0 * self.half_seconds,
+            _ => 2.0 * self.half_seconds + self.extra_part_seconds,
+        }
+    }
+
+    /// Fin reglamentario (segundos acumulados) de la mitad `half` (1..=4).
+    pub fn end(&self, half: u8) -> f32 {
+        match half.clamp(1, 4) {
+            1 => self.half_seconds,
+            2 => 2.0 * self.half_seconds,
+            3 => 2.0 * self.half_seconds + self.extra_part_seconds,
+            _ => 2.0 * self.half_seconds + 2.0 * self.extra_part_seconds,
+        }
+    }
+
+    /// Segundos reglamentarios de la mitad `half`: la duración que se compara
+    /// con lo jugado para anunciar el descuento.
+    pub fn regulation(&self, half: u8) -> f32 {
+        self.end(half) - self.start(half)
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct GameDate {
@@ -143,5 +212,29 @@ mod tests {
         assert!(GameDate::from_ymd(2017, 2, 29).is_none());
         assert!(GameDate::from_ymd(2017, 13, 1).is_none());
         assert!(GameDate::from_ymd(2017, 1, 31).is_some());
+    }
+
+    #[test]
+    fn half_clock_bounds_standard_and_short_matches() {
+        let standard = HalfClock::STANDARD;
+        assert_eq!(standard.start(1), 0.0);
+        assert_eq!(standard.end(1), 45.0 * 60.0);
+        assert_eq!(standard.start(2), 45.0 * 60.0);
+        assert_eq!(standard.end(2), 90.0 * 60.0);
+        assert_eq!(standard.end(3), 105.0 * 60.0);
+        assert_eq!(standard.end(4), 120.0 * 60.0);
+        // Mitades cortas: 5 y 10 minutos.
+        for half_minutes in [5.0f32, 10.0] {
+            let short = HalfClock::new(half_minutes * 60.0, 15.0 * 60.0);
+            assert_eq!(short.regulation(1), half_minutes * 60.0);
+            assert_eq!(short.regulation(2), half_minutes * 60.0);
+            assert_eq!(short.start(2), half_minutes * 60.0);
+            assert_eq!(short.end(2), 2.0 * half_minutes * 60.0);
+            assert_eq!(short.regulation(3), 15.0 * 60.0);
+        }
+        // Saneado: nada negativo ni NaN.
+        let odd = HalfClock::new(f32::NAN, -3.0);
+        assert_eq!(odd.half_seconds, HalfClock::STANDARD.half_seconds);
+        assert_eq!(odd.extra_part_seconds, 1.0);
     }
 }

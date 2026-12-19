@@ -2755,19 +2755,68 @@ impl MatchEngine {
         self.pitch.goal_center(geometry::attacking_goal(self.teams[team].attacking_dir))
     }
 
-    fn half_seconds(&self) -> f32 {
+    /// Segundos reglamentarios de cada mitad del tiempo regular.
+    ///
+    /// Sale de las reglas del partido (`match_minutes`, con un mínimo de 10'):
+    /// es la duración efectiva que HUD, repetición y resumen consultan en vez
+    /// de suponer 45 minutos.
+    pub fn half_seconds(&self) -> f32 {
         (self.config.rules.match_minutes.max(10) as f32 / 2.0) * 60.0
     }
 
-    fn half_end(&self, half: u8) -> f32 {
-        let h = self.half_seconds();
-        match half {
-            1 => h,
-            2 => 2.0 * h,
-            3 => 2.0 * h + 15.0 * 60.0,
-            4 => 2.0 * h + 30.0 * 60.0,
-            _ => f32::MAX,
+    /// Segundos de cada parte del alargue.
+    pub fn extra_part_seconds(&self) -> f32 {
+        15.0 * 60.0
+    }
+
+    /// Reloj efectivo del partido: duración de las mitades y del alargue.
+    pub fn half_clock(&self) -> rb_core::time::HalfClock {
+        rb_core::time::HalfClock::new(self.half_seconds(), self.extra_part_seconds())
+    }
+
+    /// Inicio reglamentario de la mitad `half` en segundos acumulados.
+    pub fn half_start(&self, half: u8) -> f32 {
+        self.half_clock().start(half)
+    }
+
+    /// Fin reglamentario de la mitad `half` en segundos acumulados.
+    pub fn half_end(&self, half: u8) -> f32 {
+        self.half_clock().end(half)
+    }
+
+    /// Duración reglamentaria de la mitad `half` en segundos.
+    pub fn half_regulation_seconds(&self, half: u8) -> f32 {
+        self.half_clock().regulation(half)
+    }
+
+    /// Descuento anunciado de una mitad ya cerrada (evento `AddedTime`).
+    pub fn announced_added_seconds(&self, half: u8) -> f32 {
+        if half == 0 {
+            return 0.0;
         }
+        self.events
+            .iter()
+            .filter_map(|event| match event.kind {
+                MatchEventKind::AddedTime { seconds } => Some(seconds as f32),
+                _ => None,
+            })
+            .nth(half as usize - 1)
+            .unwrap_or(0.0)
+    }
+
+    /// Inicio real (reloj acumulado) de la mitad `half`: lo reglamentario de las
+    /// mitades anteriores más el descuento que se jugó en cada una.
+    pub fn half_start_elapsed(&self, half: u8) -> f32 {
+        let half = half.clamp(1, 4);
+        let clock = self.half_clock();
+        (1..half)
+            .map(|previous| clock.regulation(previous) + self.announced_added_seconds(previous))
+            .sum()
+    }
+
+    /// Segundos jugados de la mitad en curso (sin las mitades anteriores).
+    pub fn seconds_into_half(&self) -> f32 {
+        (self.clock.elapsed - self.half_start_elapsed(self.clock.half)).max(0.0)
     }
 
     /// Registra tiempo perdido en la mitad en curso (goles, tarjetas, cambios,
@@ -13689,6 +13738,37 @@ mod tests {
         let mut engine = MatchEngine::new(&world, config);
         engine.set_time_scale(120.0);
         engine
+    }
+
+    #[test]
+    fn effective_half_durations_come_from_the_match_rules() {
+        // 90' reglamentarios: 45' por mitad y 15' por parte del alargue.
+        let mut e = engine(CompetitionRules::standard(), 3);
+        assert_eq!(e.half_seconds(), 45.0 * 60.0);
+        assert_eq!(e.extra_part_seconds(), 15.0 * 60.0);
+        assert_eq!(e.half_start(1), 0.0);
+        assert_eq!(e.half_start(2), 45.0 * 60.0);
+        assert_eq!(e.half_end(2), 90.0 * 60.0);
+        assert_eq!(e.half_end(3), 105.0 * 60.0);
+        assert_eq!(e.half_end(4), 120.0 * 60.0);
+        assert_eq!(e.half_clock(), rb_core::time::HalfClock::STANDARD);
+
+        // Mitades cortas (5'): el reloj efectivo que consulta la presentación
+        // sigue a las reglas, no a 45'.
+        e.config.rules.match_minutes = 10;
+        assert_eq!(e.half_seconds(), 5.0 * 60.0);
+        assert_eq!(e.half_start(2), 5.0 * 60.0);
+        assert_eq!(e.half_end(2), 10.0 * 60.0);
+        assert_eq!(e.half_regulation_seconds(1), 5.0 * 60.0);
+        assert_eq!(e.half_regulation_seconds(3), 15.0 * 60.0);
+
+        // `seconds_into_half` descuenta las mitades anteriores y su descuento
+        // anunciado: en el 2T de un partido corto arranca de cero.
+        e.clock.half = 2;
+        e.clock.elapsed = 5.0 * 60.0;
+        assert!(e.seconds_into_half().abs() < 1.0);
+        e.clock.elapsed = 5.0 * 60.0 + 2.0 * 60.0;
+        assert!((e.seconds_into_half() - 120.0).abs() < 1.0);
     }
 
     #[test]

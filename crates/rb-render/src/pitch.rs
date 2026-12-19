@@ -1,13 +1,27 @@
 //! Cancha, cámara con perspectiva simple, jugadores, balón y HUD.
 //!
-//! Coordenadas del mundo: la cancha mide [`PITCH_LENGTH`] x [`PITCH_WIDTH`]
-//! metros, con `x` a lo largo de la cancha (0 = arco izquierdo) e `y` a lo ancho
-//! (0 = lateral superior). La cámara mira desde un costado con una altura y un
-//! campo de visión configurables, proyectando el plano del césped a píxeles.
+//! Coordenadas del mundo: la cancha reglamentaria mide [`PITCH_LENGTH`] x
+//! [`PITCH_WIDTH`] metros, con `x` a lo largo de la cancha (0 = arco izquierdo)
+//! e `y` a lo ancho (0 = lateral superior). La cámara mira desde un costado con
+//! una altura y un campo de visión configurables, proyectando el plano del
+//! césped a píxeles.
+//!
+//! Las medidas no se definen acá: vienen de [`rb_core::geometry`], el mismo
+//! módulo que usa la simulación. La cancha EFECTIVA de un partido (reducida,
+//! por ejemplo 4v4) viaja como dato en [`PitchGeometry`]: la [`Camera`] la
+//! lleva y todo el dibujo que proyecta con ella la consulta en vez de asumir la
+//! reglamentaria.
 
 use std::f32::consts::{PI, TAU};
 
 use rb_core::math::Vec2;
+
+pub use rb_core::geometry::{
+    CENTER, CENTER_CIRCLE_RADIUS, CORNER_ARC_RADIUS, GOAL_AREA_DEPTH, GOAL_AREA_WIDTH, GOAL_HEIGHT,
+    GOAL_WIDTH, PENALTY_AREA_DEPTH, PENALTY_AREA_WIDTH, PENALTY_SPOT_DISTANCE, PITCH_LENGTH,
+    PITCH_WIDTH, PitchGeometry,
+};
+pub use rb_core::time::HalfClock;
 
 use crate::color::Color;
 use crate::crest::{self, CrestStyle};
@@ -15,11 +29,6 @@ use crate::framebuffer::Framebuffer;
 use crate::fx::{self, SurfaceStyle};
 use crate::hud::{CardTally, ControlledPlayer, HudEvent};
 use crate::sprite;
-
-/// Largo reglamentario de la cancha en metros.
-pub const PITCH_LENGTH: f32 = 105.0;
-/// Ancho reglamentario de la cancha en metros.
-pub const PITCH_WIDTH: f32 = 68.0;
 
 /// Vector 3D mínimo usado por la cámara.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
@@ -115,6 +124,13 @@ pub struct Camera {
     pub fov_y: f32,
     /// Plano cercano; lo que queda detrás se recorta.
     pub near: f32,
+    /// Cancha efectiva del partido que esta cámara encuadra.
+    ///
+    /// Es el dato que cruza la frontera simulación → presentación: un partido
+    /// 4v4 simula en una cancha escalada y la cámara, las líneas, los arcos y
+    /// el HUD dibujan esa misma cancha en vez de la reglamentaria. Las cámaras
+    /// armadas a mano (`Camera::new`) usan [`PitchGeometry::STANDARD`].
+    pub pitch: PitchGeometry,
 }
 
 /// Base ortonormal de una cámara ya calculada (ver [`Camera::frame`]).
@@ -129,13 +145,19 @@ pub struct CameraFrame {
 }
 
 impl Camera {
-    /// Cámara base con parámetros explícitos.
+    /// Cámara base con parámetros explícitos (cancha reglamentaria).
     pub fn new(eye: Vec3, target: Vec3, fov_y: f32) -> Self {
+        Self::in_pitch(PitchGeometry::STANDARD, eye, target, fov_y)
+    }
+
+    /// Cámara base sobre una cancha efectiva dada.
+    pub fn in_pitch(pitch: PitchGeometry, eye: Vec3, target: Vec3, fov_y: f32) -> Self {
         Self {
             eye,
             target,
             fov_y: fov_y.clamp(0.05, 3.0),
             near: 0.5,
+            pitch,
         }
     }
 
@@ -143,12 +165,23 @@ impl Camera {
     ///
     /// La altura y la distancia están elegidas para que el ancho completo de la
     /// cancha entre en una ventana 16:9 y los arcos queden cerca de los bordes.
+    /// Con una cancha reducida el ojo se acerca en la misma proporción para
+    /// conservar el encuadre.
     pub fn broadcast(focus: Vec2) -> Self {
-        let fx = focus.x.clamp(0.0, PITCH_LENGTH);
-        let fy = focus.y.clamp(0.0, PITCH_WIDTH);
-        let eye = Vec3::new(fx, -35.0, 20.0);
-        let target = Vec3::new(fx, fy.max(PITCH_WIDTH * 0.35), 0.0);
-        Self::new(eye, target, 45f32.to_radians())
+        Self::broadcast_in(focus, PitchGeometry::STANDARD)
+    }
+
+    /// Igual que [`Camera::broadcast`] pero encuadrando la cancha efectiva
+    /// `pitch` (la de la simulación de ese partido).
+    pub fn broadcast_in(focus: Vec2, pitch: PitchGeometry) -> Self {
+        let fx = focus.x.clamp(0.0, pitch.length);
+        let fy = focus.y.clamp(0.0, pitch.width);
+        let scale = pitch.scale();
+        let eye = Vec3::new(fx, -35.0 * scale, 20.0 * scale.max(0.5));
+        let target = Vec3::new(fx, fy.max(pitch.width * 0.35), 0.0);
+        let mut camera = Self::in_pitch(pitch, eye, target, 45f32.to_radians());
+        camera.near = 0.5 * scale.max(0.5);
+        camera
     }
 
     /// Base ortonormal `(derecha, arriba, adelante)` de la cámara.
@@ -372,6 +405,9 @@ impl Camera {
             target: self.target.lerp(other.target, t),
             fov_y: self.fov_y + (other.fov_y - self.fov_y) * t,
             near: self.near + (other.near - self.near) * t,
+            // Una transición entre cámaras del mismo partido comparte cancha;
+            // si no, manda la de origen.
+            pitch: self.pitch,
         }
     }
 
@@ -389,25 +425,53 @@ impl Camera {
         }
     }
 
+    /// Cámara equivalente que ve la cancha efectiva como si fuera la
+    /// reglamentaria: la escena del estadio se dibuja con sus medidas de 11v11
+    /// y esta cámara la escala al tamaño del partido.
+    ///
+    /// Es una transformación exacta para canchas escaladas de forma uniforme:
+    /// proyectar un punto `p` de la escena reglamentaria con la cámara
+    /// devuelta da el mismo píxel que proyectar `p * escala` con la original.
+    /// Así el estadio, sus tribunas y sus carteles acompañan al campo reducido
+    /// sin repetir la maquetación entera para cada formato.
+    pub fn scaled_to_standard(self) -> Camera {
+        let scale = self.pitch.scale();
+        if !scale.is_finite() || (scale - 1.0).abs() < 1e-4 {
+            return self;
+        }
+        let inverse = 1.0 / scale;
+        Camera {
+            eye: self.eye * inverse,
+            target: self.target * inverse,
+            near: (self.near * inverse).max(0.05),
+            ..self
+        }
+    }
+
     /// Cámara de presentación dedicada a una jugada a pelota parada.
     ///
     /// Se ubica cerca del foco con un encuadre propio de cada jugada y elige el
     /// arco que se ataca según el lado de la cancha. El foco se acota a la
     /// cancha.
     pub fn set_piece(focus: Vec2, kind: SetPieceKind) -> Camera {
+        Self::set_piece_in(focus, kind, PitchGeometry::STANDARD)
+    }
+
+    /// Igual que [`Camera::set_piece`] sobre la cancha efectiva `pitch`.
+    pub fn set_piece_in(focus: Vec2, kind: SetPieceKind, pitch: PitchGeometry) -> Camera {
         let focus = Vec2::new(
-            focus.x.clamp(0.0, PITCH_LENGTH),
-            focus.y.clamp(0.0, PITCH_WIDTH),
+            focus.x.clamp(0.0, pitch.length),
+            focus.y.clamp(0.0, pitch.width),
         );
         let goal = Vec2::new(
-            if focus.x < PITCH_LENGTH * 0.5 {
+            if focus.x < pitch.length * 0.5 {
                 0.0
             } else {
-                PITCH_LENGTH
+                pitch.length
             },
-            PITCH_WIDTH * 0.5,
+            pitch.width * 0.5,
         );
-        Camera::set_piece_action(focus, kind, goal, &[])
+        Camera::set_piece_action_in(focus, kind, goal, &[], pitch)
     }
 
     /// Cámara de pelota parada que garantiza ver lo que importa de la jugada.
@@ -423,31 +487,45 @@ impl Camera {
         goal: Vec2,
         targets: &[Vec2],
     ) -> Camera {
+        Self::set_piece_action_in(focus, kind, goal, targets, PitchGeometry::STANDARD)
+    }
+
+    /// Igual que [`Camera::set_piece_action`] sobre la cancha efectiva `pitch`:
+    /// los márgenes y las distancias se escalan con el campo para que la jugada
+    /// ocupe el mismo encuadre relativo en 4v4 que en 11v11.
+    pub fn set_piece_action_in(
+        focus: Vec2,
+        kind: SetPieceKind,
+        goal: Vec2,
+        targets: &[Vec2],
+        pitch: PitchGeometry,
+    ) -> Camera {
+        let scale = pitch.scale();
         let focus = Vec2::new(
-            focus.x.clamp(0.0, PITCH_LENGTH),
-            focus.y.clamp(0.0, PITCH_WIDTH),
+            focus.x.clamp(0.0, pitch.length),
+            focus.y.clamp(0.0, pitch.width),
         );
         let goal = Vec2::new(
-            goal.x.clamp(0.0, PITCH_LENGTH),
-            goal.y.clamp(0.0, PITCH_WIDTH),
+            goal.x.clamp(0.0, pitch.length),
+            goal.y.clamp(0.0, pitch.width),
         );
         let toward_goal = (goal - focus).normalized_or(Vec2::new(
-            if focus.x < PITCH_LENGTH * 0.5 {
+            if focus.x < pitch.length * 0.5 {
                 1.0
             } else {
                 -1.0
             },
             0.0,
         ));
-        let offset = kind.eye_offset(focus, toward_goal);
+        let offset = kind.eye_offset(focus, toward_goal, pitch);
         let eye = Vec3::new(focus.x + offset.x, focus.y + offset.y, offset.z);
 
         // Punto de la cancha a `distance` del balón, hacia el arco.
         let ahead = |distance: f32| {
-            let point = focus + toward_goal * distance;
+            let point = focus + toward_goal * distance * scale;
             Vec3::new(
-                point.x.clamp(0.0, PITCH_LENGTH),
-                point.y.clamp(0.0, PITCH_WIDTH),
+                point.x.clamp(0.0, pitch.length),
+                point.y.clamp(0.0, pitch.width),
                 0.0,
             )
         };
@@ -455,13 +533,13 @@ impl Camera {
         match kind {
             // Jugadas de arco: entra la boca completa (postes y travesaño).
             SetPieceKind::FreeKick | SetPieceKind::Corner | SetPieceKind::Penalty => {
-                must_see.extend(goal_mouth_points(goal));
+                must_see.extend(goal_mouth_points(goal, pitch));
             }
             // Lateral: si el arco está a tiro entra completo; si no, el campo
             // hacia donde se saca.
             SetPieceKind::ThrowIn => {
-                if focus.distance(goal) < 50.0 {
-                    must_see.extend(goal_mouth_points(goal));
+                if focus.distance(goal) < 50.0 * scale {
+                    must_see.extend(goal_mouth_points(goal, pitch));
                 } else {
                     must_see.push(ahead(20.0));
                 }
@@ -471,19 +549,19 @@ impl Camera {
                 must_see.push(ahead(40.0));
                 must_see.push(Vec3::new(
                     (focus.x + ahead(18.0).x) * 0.5,
-                    (focus.y + PITCH_WIDTH * 0.5) * 0.5,
+                    (focus.y + pitch.width * 0.5) * 0.5,
                     0.0,
                 ));
             }
             // Saque inicial: el círculo central y las dos mitades cercanas.
             SetPieceKind::Kickoff => {
                 must_see.push(Vec3::new(
-                    (focus.x - 18.0).clamp(0.0, PITCH_LENGTH),
+                    (focus.x - 18.0 * scale).clamp(0.0, pitch.length),
                     focus.y,
                     0.0,
                 ));
                 must_see.push(Vec3::new(
-                    (focus.x + 18.0).clamp(0.0, PITCH_LENGTH),
+                    (focus.x + 18.0 * scale).clamp(0.0, pitch.length),
                     focus.y,
                     0.0,
                 ));
@@ -492,8 +570,8 @@ impl Camera {
             SetPieceKind::GoalCelebration => {
                 must_see.push(ahead(14.0));
                 must_see.push(Vec3::new(
-                    (focus.x - toward_goal.x * 14.0).clamp(0.0, PITCH_LENGTH),
-                    (focus.y - toward_goal.y * 14.0).clamp(0.0, PITCH_WIDTH),
+                    (focus.x - toward_goal.x * 14.0 * scale).clamp(0.0, pitch.length),
+                    (focus.y - toward_goal.y * 14.0 * scale).clamp(0.0, pitch.width),
                     0.0,
                 ));
             }
@@ -504,14 +582,14 @@ impl Camera {
                 continue;
             }
             must_see.push(Vec3::new(
-                target.x.clamp(0.0, PITCH_LENGTH),
-                target.y.clamp(0.0, PITCH_WIDTH),
+                target.x.clamp(0.0, pitch.length),
+                target.y.clamp(0.0, pitch.width),
                 0.0,
             ));
         }
         // El panel de la pelota parada ocupa el pie de la pantalla: todo lo que
         // se apunta tiene que entrar por encima de él.
-        Camera::fitting(eye, &must_see, 16.0 / 9.0, 0.72)
+        Camera::fitting_in(pitch, eye, &must_see, 16.0 / 9.0, 0.72)
     }
 
     /// Cámara que mira al centro de `must_see` con el menor campo de visión que
@@ -526,6 +604,17 @@ impl Camera {
     /// lejano no convierta la cámara en un gran angular inútil; si ni siquiera
     /// con 70° entran todos, el ojo se aleja del objetivo hasta que entren.
     pub fn fitting(eye: Vec3, must_see: &[Vec3], aspect: f32, bottom_safe: f32) -> Camera {
+        Self::fitting_in(PitchGeometry::STANDARD, eye, must_see, aspect, bottom_safe)
+    }
+
+    /// Igual que [`Camera::fitting`] sobre la cancha efectiva `pitch`.
+    pub fn fitting_in(
+        pitch: PitchGeometry,
+        eye: Vec3,
+        must_see: &[Vec3],
+        aspect: f32,
+        bottom_safe: f32,
+    ) -> Camera {
         let aspect = if aspect.is_finite() && aspect > 0.2 {
             aspect
         } else {
@@ -559,7 +648,7 @@ impl Camera {
         let side = 0.04f32;
         let bottom = bottom_safe;
         let mut eye = eye;
-        let mut camera = Camera::new(eye, target, 45f32.to_radians());
+        let mut camera = Camera::in_pitch(pitch, eye, target, 45f32.to_radians());
         for _ in 0..6 {
             let basis = camera.basis();
             let mut tan_needed: f32 = 0.0;
@@ -598,7 +687,7 @@ impl Camera {
             eye = target
                 + (eye - target).normalized_or(Vec3::new(0.0, 1.0, 0.0))
                     * (separation * factor).min(150.0);
-            camera = Camera::new(eye, target, fov);
+            camera = Camera::in_pitch(pitch, eye, target, fov);
         }
         camera
     }
@@ -606,8 +695,18 @@ impl Camera {
     /// Transición de la cámara de transmisión a la de set piece: `t = 0` es
     /// transmisión pura y `t = 1` el encuadre cerrado.
     pub fn set_piece_blend(focus: Vec2, kind: SetPieceKind, t: f32) -> Camera {
-        let base = Camera::broadcast(focus);
-        let close = Camera::set_piece(focus, kind);
+        Self::set_piece_blend_in(focus, kind, t, PitchGeometry::STANDARD)
+    }
+
+    /// Igual que [`Camera::set_piece_blend`] sobre la cancha efectiva `pitch`.
+    pub fn set_piece_blend_in(
+        focus: Vec2,
+        kind: SetPieceKind,
+        t: f32,
+        pitch: PitchGeometry,
+    ) -> Camera {
+        let base = Camera::broadcast_in(focus, pitch);
+        let close = Camera::set_piece_in(focus, kind, pitch);
         base.lerp(&close, t)
     }
 }
@@ -620,16 +719,25 @@ impl Camera {
 /// equipo que se sigue: `1` hacia la derecha (`x` creciente) y `-1` al revés.
 /// Fuera del último tercio devuelve exactamente `1.0` (sin zoom).
 pub fn final_third_zoom(focus: Vec2, attack_direction: i8) -> f32 {
+    final_third_zoom_in(focus, attack_direction, PitchGeometry::STANDARD)
+}
+
+/// Igual que [`final_third_zoom`] sobre la cancha efectiva `pitch`.
+pub fn final_third_zoom_in(
+    focus: Vec2,
+    attack_direction: i8,
+    pitch: PitchGeometry,
+) -> f32 {
     if !focus.is_finite() {
         return 1.0;
     }
     let attack_x = if attack_direction < 0 {
-        PITCH_LENGTH - focus.x.clamp(0.0, PITCH_LENGTH)
+        pitch.length - focus.x.clamp(0.0, pitch.length)
     } else {
-        focus.x.clamp(0.0, PITCH_LENGTH)
+        focus.x.clamp(0.0, pitch.length)
     };
-    let third_start = PITCH_LENGTH * 2.0 / 3.0;
-    let span = (PITCH_LENGTH - third_start).max(1e-3);
+    let third_start = pitch.length * 2.0 / 3.0;
+    let span = (pitch.length - third_start).max(1e-3);
     let t = ((attack_x - third_start) / span).clamp(0.0, 1.0);
     // Curva cuadrática: casi nada al entrar y el máximo junto a la línea de fondo.
     1.0 + 0.08 * t * t
@@ -678,25 +786,27 @@ impl SetPieceKind {
     /// arco que se ataca) en tiros libres, laterales, saques de arco y penales;
     /// afuera de la esquina en córners. Así la cámara nunca queda del lado
     /// equivocado de la jugada.
-    fn eye_offset(self, focus: Vec2, toward_goal: Vec2) -> Vec3 {
+    fn eye_offset(self, focus: Vec2, toward_goal: Vec2, pitch: PitchGeometry) -> Vec3 {
         // Desde el balón hacia atrás de la jugada (el arco queda delante).
         let back = toward_goal * -1.0;
         // Perpendicular a la dirección de ataque, para el ángulo de transmisión.
         let side = Vec2::new(-toward_goal.y, toward_goal.x);
         // Hacia adentro de la cancha desde una esquina.
         let inward = Vec2::new(
-            if focus.x < PITCH_LENGTH * 0.5 {
+            if focus.x < pitch.length * 0.5 {
                 1.0
             } else {
                 -1.0
             },
-            if focus.y < PITCH_WIDTH * 0.5 {
+            if focus.y < pitch.width * 0.5 {
                 1.0
             } else {
                 -1.0
             },
         );
-        match self {
+        // Las distancias se escalan con la cancha: el plano de una jugada en
+        // 4v4 no queda desproporcionadamente lejos del campo chico.
+        let raw = match self {
             // Alturas moderadas: un ojo muy alto sobre un balón cercano obliga
             // a un gran angular para que entre todo y la jugada se achica.
             SetPieceKind::Kickoff => Vec3::new(0.0, -18.0, 8.5),
@@ -716,19 +826,25 @@ impl SetPieceKind {
                 4.8,
             ),
             SetPieceKind::GoalCelebration => Vec3::new(0.0, -20.0, 14.0),
-        }
+        };
+        let scale = pitch.scale();
+        Vec3::new(
+            raw.x * scale,
+            raw.y * scale,
+            (raw.z * scale).max(2.4),
+        )
     }
 }
 
 /// Postes y travesaño de un arco (cuatro esquinas de la boca), para encuadrar.
-fn goal_mouth_points(goal: Vec2) -> [Vec3; 4] {
-    const HALF_WIDTH: f32 = 3.66;
-    const HEIGHT: f32 = 2.44;
+fn goal_mouth_points(goal: Vec2, pitch: PitchGeometry) -> [Vec3; 4] {
+    let half_width = pitch.goal_width * 0.5;
+    let height = pitch.goal_height;
     [
-        Vec3::new(goal.x, goal.y - HALF_WIDTH, 0.0),
-        Vec3::new(goal.x, goal.y + HALF_WIDTH, 0.0),
-        Vec3::new(goal.x, goal.y - HALF_WIDTH, HEIGHT),
-        Vec3::new(goal.x, goal.y + HALF_WIDTH, HEIGHT),
+        Vec3::new(goal.x, goal.y - half_width, 0.0),
+        Vec3::new(goal.x, goal.y + half_width, 0.0),
+        Vec3::new(goal.x, goal.y - half_width, height),
+        Vec3::new(goal.x, goal.y + half_width, height),
     ]
 }
 
@@ -736,11 +852,19 @@ fn viewport(fb: &Framebuffer) -> (u32, u32) {
     (fb.width() as u32, fb.height() as u32)
 }
 
-/// Segmentos de las marcas de la cancha (en metros).
+/// Segmentos de las marcas de la cancha reglamentaria (en metros).
 pub fn pitch_markings() -> Vec<(Vec2, Vec2)> {
+    pitch_markings_in(PitchGeometry::STANDARD)
+}
+
+/// Segmentos de las marcas de la cancha `pitch` (en metros).
+///
+/// Todas las medidas salen de la geometría efectiva: en un 4v4 el círculo
+/// central, las áreas y los arcos de córner se achican con el campo.
+pub fn pitch_markings_in(pitch: PitchGeometry) -> Vec<(Vec2, Vec2)> {
     let mut lines: Vec<(Vec2, Vec2)> = Vec::new();
-    let lw = PITCH_LENGTH;
-    let lh = PITCH_WIDTH;
+    let lw = pitch.length;
+    let lh = pitch.width;
 
     // Perímetro.
     lines.push((Vec2::new(0.0, 0.0), Vec2::new(lw, 0.0)));
@@ -752,20 +876,20 @@ pub fn pitch_markings() -> Vec<(Vec2, Vec2)> {
     lines.push((Vec2::new(lw * 0.5, 0.0), Vec2::new(lw * 0.5, lh)));
     lines.extend(circle_segments(
         Vec2::new(lw * 0.5, lh * 0.5),
-        9.15,
+        pitch.center_circle_radius,
         0.0,
         TAU,
         64,
     ));
 
-    let penalty_y0 = (lh - 40.32) * 0.5;
-    let penalty_y1 = (lh + 40.32) * 0.5;
-    let goal_area_y0 = (lh - 18.32) * 0.5;
-    let goal_area_y1 = (lh + 18.32) * 0.5;
+    let penalty_y0 = (lh - pitch.penalty_area_width) * 0.5;
+    let penalty_y1 = (lh + pitch.penalty_area_width) * 0.5;
+    let goal_area_y0 = (lh - pitch.goal_area_width) * 0.5;
+    let goal_area_y1 = (lh + pitch.goal_area_width) * 0.5;
 
     for (line_x, inward) in [(0.0f32, 1.0f32), (lw, -1.0f32)] {
-        let penalty_x = line_x + inward * 16.5;
-        let goal_area_x = line_x + inward * 5.5;
+        let penalty_x = line_x + inward * pitch.penalty_area_depth;
+        let goal_area_x = line_x + inward * pitch.goal_area_depth;
         // Área grande.
         lines.push((
             Vec2::new(line_x, penalty_y0),
@@ -794,28 +918,52 @@ pub fn pitch_markings() -> Vec<(Vec2, Vec2)> {
         ));
     }
 
-    // Semicírculos del área grande: radio 9.15 desde el punto penal.
-    let half_angle = (5.5f32 / 9.15).acos();
+    // Semicírculos del área grande: el radio del círculo desde el punto penal.
+    let radius = pitch.center_circle_radius;
+    let half_angle = if radius > pitch.goal_area_depth {
+        (pitch.goal_area_depth / radius).acos()
+    } else {
+        0.0
+    };
     lines.extend(circle_segments(
-        Vec2::new(11.0, lh * 0.5),
-        9.15,
+        Vec2::new(pitch.penalty_spot_distance, lh * 0.5),
+        radius,
         -half_angle,
         half_angle,
         16,
     ));
     lines.extend(circle_segments(
-        Vec2::new(lw - 11.0, lh * 0.5),
-        9.15,
+        Vec2::new(lw - pitch.penalty_spot_distance, lh * 0.5),
+        radius,
         PI - half_angle,
         PI + half_angle,
         16,
     ));
 
-    // Arcos de córner de 1 m.
-    lines.extend(circle_segments(Vec2::new(0.0, 0.0), 1.0, 0.0, PI * 0.5, 8));
-    lines.extend(circle_segments(Vec2::new(lw, 0.0), 1.0, PI * 0.5, PI, 8));
-    lines.extend(circle_segments(Vec2::new(0.0, lh), 1.0, -PI * 0.5, 0.0, 8));
-    lines.extend(circle_segments(Vec2::new(lw, lh), 1.0, PI, PI * 1.5, 8));
+    // Arcos de córner.
+    let corner = pitch.corner_arc_radius;
+    lines.extend(circle_segments(Vec2::new(0.0, 0.0), corner, 0.0, PI * 0.5, 8));
+    lines.extend(circle_segments(
+        Vec2::new(lw, 0.0),
+        corner,
+        PI * 0.5,
+        PI,
+        8,
+    ));
+    lines.extend(circle_segments(
+        Vec2::new(0.0, lh),
+        corner,
+        -PI * 0.5,
+        0.0,
+        8,
+    ));
+    lines.extend(circle_segments(
+        Vec2::new(lw, lh),
+        corner,
+        PI,
+        PI * 1.5,
+        8,
+    ));
 
     lines
 }
@@ -942,11 +1090,12 @@ pub fn fill_world_polygon3(fb: &mut Framebuffer, camera: &Camera, points: &[Vec3
 /// devuelto es la parte visible (a veces enorme). Es la referencia contra la
 /// que se decide si una estructura de banda taparía la cancha.
 pub fn pitch_screen_polygon(camera: &Camera, viewport: (u32, u32)) -> Option<Vec<(f32, f32)>> {
+    let pitch = camera.pitch;
     let corners = [
         Vec3::new(0.0, 0.0, 0.0),
-        Vec3::new(PITCH_LENGTH, 0.0, 0.0),
-        Vec3::new(PITCH_LENGTH, PITCH_WIDTH, 0.0),
-        Vec3::new(0.0, PITCH_WIDTH, 0.0),
+        Vec3::new(pitch.length, 0.0, 0.0),
+        Vec3::new(pitch.length, pitch.width, 0.0),
+        Vec3::new(0.0, pitch.width, 0.0),
     ];
     camera.project_polygon(&corners, viewport)
 }
@@ -1076,6 +1225,8 @@ pub fn segment_covers_pitch(
 /// Entorno de la cancha: fondo, terreno y tribunas del lado lejano.
 fn draw_pitch_environment(fb: &mut Framebuffer, camera: &Camera) {
     let vp = viewport(fb);
+    let pitch = camera.pitch;
+    let s = pitch.scale();
 
     // Entorno: tribuna oscura arriba y terreno alrededor del campo.
     const STAND: Color = Color::rgb(22, 24, 30);
@@ -1084,10 +1235,10 @@ fn draw_pitch_environment(fb: &mut Framebuffer, camera: &Camera) {
     if let Some(poly) = project_quad(
         camera,
         &[
-            Vec2::new(-60.0, -30.0),
-            Vec2::new(PITCH_LENGTH + 60.0, -30.0),
-            Vec2::new(PITCH_LENGTH + 60.0, PITCH_WIDTH),
-            Vec2::new(-60.0, PITCH_WIDTH),
+            Vec2::new(-60.0 * s, -30.0 * s),
+            Vec2::new(pitch.length + 60.0 * s, -30.0 * s),
+            Vec2::new(pitch.length + 60.0 * s, pitch.width),
+            Vec2::new(-60.0 * s, pitch.width),
         ],
         vp,
     ) {
@@ -1096,22 +1247,22 @@ fn draw_pitch_environment(fb: &mut Framebuffer, camera: &Camera) {
     if let Some(poly) = project_quad(
         camera,
         &[
-            Vec2::new(-120.0, PITCH_WIDTH),
-            Vec2::new(PITCH_LENGTH + 120.0, PITCH_WIDTH),
-            Vec2::new(PITCH_LENGTH + 120.0, 240.0),
-            Vec2::new(-120.0, 240.0),
+            Vec2::new(-120.0 * s, pitch.width),
+            Vec2::new(pitch.length + 120.0 * s, pitch.width),
+            Vec2::new(pitch.length + 120.0 * s, pitch.width + 172.0 * s),
+            Vec2::new(-120.0 * s, pitch.width + 172.0 * s),
         ],
         vp,
     ) {
         fb.fill_polygon(&poly, STAND);
     }
     // Filas de tribuna para dar profundidad.
-    for row in [76.0, 84.0, 94.0, 106.0, 120.0, 138.0, 160.0, 190.0] {
+    for row in [8.0, 16.0, 26.0, 38.0, 52.0, 70.0, 92.0, 122.0] {
         draw_world_line(
             fb,
             camera,
-            Vec2::new(-120.0, row),
-            Vec2::new(PITCH_LENGTH + 120.0, row),
+            Vec2::new(-120.0 * s, pitch.width + row * s),
+            Vec2::new(pitch.length + 120.0 * s, pitch.width + row * s),
             Color::rgb(30, 33, 41),
             1,
         );
@@ -1195,10 +1346,11 @@ thread_local! {
 /// de la cancha, así las franjas conservan su color exacto en la zona lejana.
 fn draw_pitch_depth_gradient(fb: &mut Framebuffer, camera: &Camera) {
     let vp = viewport(fb);
-    let Some(far) = camera.project(Vec2::new(PITCH_LENGTH * 0.5, PITCH_WIDTH), vp) else {
+    let pitch = camera.pitch;
+    let Some(far) = camera.project(Vec2::new(pitch.length * 0.5, pitch.width), vp) else {
         return;
     };
-    let Some(near) = camera.project(Vec2::new(PITCH_LENGTH * 0.5, 0.0), vp) else {
+    let Some(near) = camera.project(Vec2::new(pitch.length * 0.5, 0.0), vp) else {
         return;
     };
     let y0 = far.y.round() as i32;
@@ -1231,10 +1383,11 @@ fn draw_pitch_depth_gradient(fb: &mut Framebuffer, camera: &Camera) {
 /// el césped deja de ser un color plano.
 fn draw_grass_texture(fb: &mut Framebuffer, camera: &Camera) {
     let vp = viewport(fb);
-    let Some(far) = camera.project(Vec2::new(PITCH_LENGTH * 0.5, PITCH_WIDTH), vp) else {
+    let pitch = camera.pitch;
+    let Some(far) = camera.project(Vec2::new(pitch.length * 0.5, pitch.width), vp) else {
         return;
     };
-    let Some(near) = camera.project(Vec2::new(PITCH_LENGTH * 0.5, 0.0), vp) else {
+    let Some(near) = camera.project(Vec2::new(pitch.length * 0.5, 0.0), vp) else {
         return;
     };
     let y0 = far.y.round().max(0.0) as usize;
@@ -1294,7 +1447,11 @@ fn draw_grass_texture(fb: &mut Framebuffer, camera: &Camera) {
 /// seco. Son pocas y chicas, así el costo es marginal.
 fn draw_pitch_wear(fb: &mut Framebuffer, camera: &Camera, wetness: f32) {
     // (centro x, centro y, radio largo, radio corto, intensidad, color)
-    let goal_y = PITCH_WIDTH * 0.5;
+    // Las zonas están escritas para la cancha reglamentaria y se escalan con
+    // la cancha efectiva del partido.
+    let pitch = camera.pitch;
+    let s = pitch.scale();
+    let goal_y = pitch.width * 0.5;
     let dry = Color::rgb(122, 116, 74);
     let mud = Color::rgb(96, 84, 58);
     let zones: [(f32, f32, f32, f32, f32, Color); 16] = [
@@ -1370,6 +1527,8 @@ fn draw_pitch_wear(fb: &mut Framebuffer, camera: &Camera, wetness: f32) {
     // anillos el degradado es más suave pero el relleno cuesta píxeles.
     const RINGS: usize = 2;
     for (cx, cy, rx, ry, strength, color) in zones {
+        // Coordenadas reglamentarias → cancha efectiva del partido.
+        let (cx, cy, rx, ry) = (cx * s, cy * s, rx * s, ry * s);
         // Con la cancha mojada el desgaste se lee como barro: más oscuro y un
         // poco más marcado, sobre todo en las zonas de más tránsito.
         let color = color.lerp(Color::rgb(64, 56, 40), wet * 0.45);
@@ -1484,6 +1643,7 @@ pub fn draw_mowing_stripes(
     style: &MowingStyle,
 ) -> u32 {
     let vp = viewport(fb);
+    let pitch = camera.pitch;
     let stripes = style.stripe_count();
     let mut drawn = 0;
     // Color base de cada franja (antes de la humedad y el albedo del corte).
@@ -1495,13 +1655,13 @@ pub fn draw_mowing_stripes(
         }
     };
     for i in 0..stripes {
-        let x0 = i as f32 * PITCH_LENGTH / stripes as f32;
-        let x1 = (i + 1) as f32 * PITCH_LENGTH / stripes as f32;
+        let x0 = i as f32 * pitch.length / stripes as f32;
+        let x1 = (i + 1) as f32 * pitch.length / stripes as f32;
         let quad = [
             Vec2::new(x0, 0.0),
             Vec2::new(x1, 0.0),
-            Vec2::new(x1, PITCH_WIDTH),
-            Vec2::new(x0, PITCH_WIDTH),
+            Vec2::new(x1, pitch.width),
+            Vec2::new(x0, pitch.width),
         ];
         if let Some(poly) = project_quad(camera, &quad, vp) {
             let base = stripe_base(i);
@@ -1526,13 +1686,13 @@ pub fn draw_mowing_stripes(
     // remata con una línea AA tenue; el degradado resultante evita el banding
     // sin repintar la cancha entera.
     for i in 1..stripes {
-        let x = i as f32 * PITCH_LENGTH / stripes as f32;
+        let x = i as f32 * pitch.length / stripes as f32;
         let half = 0.20;
         let quad = [
             Vec2::new(x - half, 0.0),
             Vec2::new(x + half, 0.0),
-            Vec2::new(x + half, PITCH_WIDTH),
-            Vec2::new(x - half, PITCH_WIDTH),
+            Vec2::new(x + half, pitch.width),
+            Vec2::new(x - half, pitch.width),
         ];
         let Some(poly) = project_quad(camera, &quad, vp) else {
             continue;
@@ -1542,7 +1702,7 @@ pub fn draw_mowing_stripes(
             .lerp(surface.grass_color(stripe_base(i)), 0.5);
         fb.blend_polygon(&poly, mid, 0.55);
         if let Some(((x0, y0), (x1, y1))) =
-            camera.project_segment(Vec2::new(x, 0.0), Vec2::new(x, PITCH_WIDTH), vp)
+            camera.project_segment(Vec2::new(x, 0.0), Vec2::new(x, pitch.width), vp)
         {
             fb.blend_line_aa(x0, y0, x1, y1, mid.shade(1.08), 0.35);
         }
@@ -1565,12 +1725,13 @@ fn draw_wet_light_streaks(fb: &mut Framebuffer, camera: &Camera, wetness: f32) {
         return;
     }
     let vp = viewport(fb);
+    let pitch = camera.pitch;
     let streaks = 9u32;
     for i in 0..streaks {
         let jitter = (mix32(i ^ 0x51ED) >> 8 & 0xFF) as f32 / 255.0 - 0.5;
-        let x = PITCH_LENGTH * (i as f32 + 0.5) / streaks as f32 + jitter * 4.0;
-        let far = Vec2::new(x, PITCH_WIDTH * 0.94);
-        let near = Vec2::new(x + jitter * 2.0, PITCH_WIDTH * 0.22);
+        let x = pitch.length * (i as f32 + 0.5) / streaks as f32 + jitter * 4.0;
+        let far = Vec2::new(x, pitch.width * 0.94);
+        let near = Vec2::new(x + jitter * 2.0, pitch.width * 0.22);
         let Some(((x0, y0), (x1, y1))) = camera.project_segment(far, near, vp) else {
             continue;
         };
@@ -1591,10 +1752,11 @@ fn draw_wet_light_streaks(fb: &mut Framebuffer, camera: &Camera, wetness: f32) {
 /// `O(franjas × alto de pantalla)`, despreciable frente a repintar la cancha.
 pub fn draw_mowing_modulation(fb: &mut Framebuffer, camera: &Camera, style: &MowingStyle) -> u32 {
     let vp = viewport(fb);
+    let pitch = camera.pitch;
     let stripes = style.stripe_count();
     let mut drawn = 0;
     for i in 0..stripes {
-        let x = i as f32 * PITCH_LENGTH / stripes as f32;
+        let x = i as f32 * pitch.length / stripes as f32;
         let previous = style.shading((i + stripes - 1) % stripes);
         let current = style.shading(i);
         // El borde entre una franja lisa y una áspera refleja la luz del estadio.
@@ -1603,7 +1765,7 @@ pub fn draw_mowing_modulation(fb: &mut Framebuffer, camera: &Camera, style: &Mow
             continue;
         }
         let Some(((x0, y0), (x1, y1))) =
-            camera.project_segment(Vec2::new(x, 0.0), Vec2::new(x, PITCH_WIDTH), vp)
+            camera.project_segment(Vec2::new(x, 0.0), Vec2::new(x, pitch.width), vp)
         else {
             continue;
         };
@@ -1628,6 +1790,7 @@ pub fn draw_pitch_field_styled_with(
     mowing: &MowingStyle,
 ) {
     let vp = viewport(fb);
+    let pitch = camera.pitch;
 
     // Franjas de corte con su albedo base.
     draw_mowing_stripes(fb, camera, surface, mowing);
@@ -1646,15 +1809,15 @@ pub fn draw_pitch_field_styled_with(
     // así la cancha se lee fina y no como una red de cintas blancas.
     let thickness = ((fb.height() as i32) / 480).clamp(1, 3);
     let line_color = Color::rgb(228, 240, 228);
-    for (a, b) in pitch_markings() {
+    for (a, b) in pitch_markings_in(pitch) {
         draw_marking_soft(fb, camera, a, b, line_color, thickness);
     }
 
     // Puntos penales y central.
     for spot in [
-        Vec2::new(PITCH_LENGTH * 0.5, PITCH_WIDTH * 0.5),
-        Vec2::new(11.0, PITCH_WIDTH * 0.5),
-        Vec2::new(PITCH_LENGTH - 11.0, PITCH_WIDTH * 0.5),
+        Vec2::new(pitch.length * 0.5, pitch.width * 0.5),
+        Vec2::new(pitch.penalty_spot_distance, pitch.width * 0.5),
+        Vec2::new(pitch.length - pitch.penalty_spot_distance, pitch.width * 0.5),
     ] {
         if let Some(p) = camera.project(spot, vp) {
             let r = spot_radius(p.scale);
@@ -1663,7 +1826,7 @@ pub fn draw_pitch_field_styled_with(
     }
 
     draw_goal(fb, camera, 0.0, 1.0, line_color, thickness);
-    draw_goal(fb, camera, PITCH_LENGTH, -1.0, line_color, thickness);
+    draw_goal(fb, camera, pitch.length, -1.0, line_color, thickness);
 }
 
 /// Radio en píxeles de los puntos de la cancha (central y penales).
@@ -1679,10 +1842,8 @@ fn spot_radius(scale: f32) -> i32 {
     }
 }
 
-/// Ancho reglamentario del arco (metros).
-pub const GOAL_WIDTH: f32 = 7.32;
 /// Altura de los postes (metros).
-pub const GOAL_POST_HEIGHT: f32 = 2.44;
+pub const GOAL_POST_HEIGHT: f32 = GOAL_HEIGHT;
 /// Profundidad de la red detrás de la línea de gol (metros).
 pub const GOAL_NET_DEPTH: f32 = 2.0;
 /// Altura del fondo de la red (metros): algo menos que el travesaño para que
@@ -1691,12 +1852,20 @@ const GOAL_NET_BACK_HEIGHT: f32 = 2.0;
 /// Color de la malla de la red (más apagado que las líneas de la cancha).
 const GOAL_NET_COLOR: Color = Color::rgb(196, 208, 200);
 
-fn goal_y0() -> f32 {
-    (PITCH_WIDTH - GOAL_WIDTH) * 0.5
+/// Boca del arco sobre el eje `y` para una cancha dada.
+pub fn goal_mouth_y_in(pitch: PitchGeometry) -> (f32, f32) {
+    (
+        (pitch.width - pitch.goal_width) * 0.5,
+        (pitch.width + pitch.goal_width) * 0.5,
+    )
 }
 
-fn goal_y1() -> f32 {
-    (PITCH_WIDTH + GOAL_WIDTH) * 0.5
+fn goal_y0(pitch: PitchGeometry) -> f32 {
+    goal_mouth_y_in(pitch).0
+}
+
+fn goal_y1(pitch: PitchGeometry) -> f32 {
+    goal_mouth_y_in(pitch).1
 }
 
 /// Segmentos 3D de la malla de una red de arco.
@@ -1704,10 +1873,10 @@ fn goal_y1() -> f32 {
 /// La red tiene tres paneles (fondo, laterales y techo) apoyados en el marco:
 /// los postes sobre `line_x` y el fondo [`GOAL_NET_DEPTH`] metros detrás.
 /// `inward` es `1` para el arco izquierdo y `-1` para el derecho.
-pub fn goal_net_segments(line_x: f32, inward: f32) -> Vec<(Vec3, Vec3)> {
+pub fn goal_net_segments(pitch: PitchGeometry, line_x: f32, inward: f32) -> Vec<(Vec3, Vec3)> {
     let back_x = line_x - inward * GOAL_NET_DEPTH;
-    let y0 = goal_y0();
-    let y1 = goal_y1();
+    let y0 = goal_y0(pitch);
+    let y1 = goal_y1(pitch);
     let front_top = GOAL_POST_HEIGHT;
     let back_top = GOAL_NET_BACK_HEIGHT;
     let mut lines = Vec::with_capacity(96);
@@ -1863,17 +2032,18 @@ impl NetReaction {
 /// los postes) hacia el fondo, con un leve ripple vertical. Con
 /// [`NetReaction::REST`] devuelve exactamente [`goal_net_segments`].
 pub fn goal_net_segments_reacting(
+    pitch: PitchGeometry,
     line_x: f32,
     inward: f32,
     reaction: NetReaction,
 ) -> Vec<(Vec3, Vec3)> {
-    let mut segments = goal_net_segments(line_x, inward);
+    let mut segments = goal_net_segments(pitch, line_x, inward);
     let displacement = reaction.displacement();
     if displacement.abs() < 1e-5 {
         return segments;
     }
     let depth = GOAL_NET_DEPTH.max(1e-3);
-    let center_y = (goal_y0() + goal_y1()) * 0.5;
+    let center_y = (goal_y0(pitch) + goal_y1(pitch)) * 0.5;
     for (a, b) in segments.iter_mut() {
         for point in [a, b] {
             // 0 en la línea de gol, 1 en el fondo de la red.
@@ -1891,8 +2061,9 @@ pub fn goal_net_segments_reacting(
 /// Grosor de los postes en píxeles según la escala proyectada del arco: de
 /// lejos es una línea fina y de cerca el poste gana volumen.
 fn goal_post_thickness(camera: &Camera, vp: (u32, u32), line_x: f32) -> i32 {
+    let pitch = camera.pitch;
     camera
-        .project(Vec2::new(line_x, PITCH_WIDTH * 0.5), vp)
+        .project(Vec2::new(line_x, pitch.width * 0.5), vp)
         .map(|p| ((0.10 * p.scale).round() as i32).clamp(1, 6))
         .unwrap_or(1)
 }
@@ -1908,9 +2079,10 @@ pub fn draw_goal_reacting(
     thickness: i32,
     reaction: NetReaction,
 ) {
+    let pitch = camera.pitch;
     let back_x = line_x - inward * GOAL_NET_DEPTH;
-    let y0 = goal_y0();
-    let y1 = goal_y1();
+    let y0 = goal_y0(pitch);
+    let y1 = goal_y1(pitch);
 
     // Base de la red sobre el césped.
     for (a, b) in [
@@ -1928,7 +2100,7 @@ pub fn draw_goal_reacting(
     } else {
         GOAL_NET_COLOR.shade(1.18)
     };
-    for (index, (a, b)) in goal_net_segments_reacting(line_x, inward, reaction)
+    for (index, (a, b)) in goal_net_segments_reacting(pitch, line_x, inward, reaction)
         .into_iter()
         .enumerate()
     {
@@ -2077,18 +2249,23 @@ pub fn corner_flag(corner: Vec2, inward: Vec2) -> CornerFlag {
 
 /// Los cuatro banderines, uno por esquina de la cancha.
 pub fn corner_flags() -> [CornerFlag; 4] {
+    corner_flags_in(PitchGeometry::STANDARD)
+}
+
+/// Los cuatro banderines de las esquinas de la cancha `pitch`.
+pub fn corner_flags_in(pitch: PitchGeometry) -> [CornerFlag; 4] {
     [
         corner_flag(Vec2::new(0.0, 0.0), Vec2::new(1.0, 1.0)),
-        corner_flag(Vec2::new(PITCH_LENGTH, 0.0), Vec2::new(-1.0, 1.0)),
-        corner_flag(Vec2::new(0.0, PITCH_WIDTH), Vec2::new(1.0, -1.0)),
-        corner_flag(Vec2::new(PITCH_LENGTH, PITCH_WIDTH), Vec2::new(-1.0, -1.0)),
+        corner_flag(Vec2::new(pitch.length, 0.0), Vec2::new(-1.0, 1.0)),
+        corner_flag(Vec2::new(0.0, pitch.width), Vec2::new(1.0, -1.0)),
+        corner_flag(Vec2::new(pitch.length, pitch.width), Vec2::new(-1.0, -1.0)),
     ]
 }
 
 /// Dibuja los cuatro banderines de córner (palo y banderín).
 pub fn draw_corner_flags(fb: &mut Framebuffer, camera: &Camera) {
     let thickness = ((fb.height() as i32) / 360).clamp(1, 2);
-    for flag in corner_flags() {
+    for flag in corner_flags_in(camera.pitch) {
         draw_world_line3(
             fb,
             camera,
@@ -2612,15 +2789,17 @@ pub fn draw_technical_area_at(fb: &mut Framebuffer, camera: &Camera, time: f32) 
     let vp = viewport(fb);
     // Silueta de la cancha: nada del banco puede dibujarse encima.
     let pitch = pitch_screen_polygon(camera, vp);
-    let y_front = -2.6;
-    let y_back = -5.4;
+    let geometry = camera.pitch;
+    let y_front = -2.6 * geometry.scale();
+    let y_back = -5.4 * geometry.scale();
+    // Los bancos ocupan el tercio central de la banda, uno por lado del medio.
     draw_dugout(
         fb,
         camera,
         vp,
         pitch.as_deref(),
-        35.0,
-        44.0,
+        geometry.length / 3.0,
+        geometry.length * 0.42,
         y_front,
         y_back,
         time,
@@ -2630,8 +2809,8 @@ pub fn draw_technical_area_at(fb: &mut Framebuffer, camera: &Camera, time: f32) 
         camera,
         vp,
         pitch.as_deref(),
-        61.0,
-        70.0,
+        geometry.length * 0.58,
+        geometry.length * 0.67,
         y_front,
         y_back,
         time,
@@ -2666,8 +2845,13 @@ impl RefereeLook {
     /// Árbitro de presentación: en su posición fija frente a la cancha,
     /// mirando al campo y con la camiseta clásica.
     pub fn presentation() -> Self {
+        Self::presentation_in(PitchGeometry::STANDARD)
+    }
+
+    /// Igual que [`RefereeLook::presentation`] frente a la cancha `pitch`.
+    pub fn presentation_in(pitch: PitchGeometry) -> Self {
         Self {
-            position: Vec2::new(PITCH_LENGTH * 0.5 - 5.0, PITCH_WIDTH * 0.5 + 6.0),
+            position: Vec2::new(pitch.length * 0.5 - 5.0, pitch.width * 0.5 + 6.0),
             facing: Vec2::new(1.0, 0.0),
             shirt: REFEREE_CLASSIC_SHIRT,
         }
@@ -2745,7 +2929,7 @@ pub fn draw_pitch_details_with(
     draw_pitch_details_at(
         fb,
         camera,
-        Some(referee.unwrap_or_else(RefereeLook::presentation)),
+        Some(referee.unwrap_or_else(|| RefereeLook::presentation_in(camera.pitch))),
         0.0,
     );
 }
@@ -2858,6 +3042,8 @@ fn draw_peripheral_figure(
 /// es de unas decenas de líneas por cuadro.
 pub fn draw_stadium_periphery(fb: &mut Framebuffer, camera: &Camera, time: f32) {
     let vp = viewport(fb);
+    let pitch = camera.pitch;
+    let s = pitch.scale();
     let time = if time.is_finite() { time.max(0.0) } else { 0.0 };
     let tick = (time * 5.0) as u32;
     let referee_shirt = Color::rgb(30, 34, 40);
@@ -2865,7 +3051,11 @@ pub fn draw_stadium_periphery(fb: &mut Framebuffer, camera: &Camera, time: f32) 
 
     // Cuarto árbitro en la banda lejana, cerca del medio campo: levanta el
     // tablero cada tanto y lo baja enseguida.
-    let fourth = Vec3::new(PITCH_LENGTH * 0.5 - 4.0, PITCH_WIDTH + 2.4, 0.0);
+    let fourth = Vec3::new(
+        pitch.length * 0.5 - 4.0 * s,
+        pitch.width + 2.4 * s,
+        0.0,
+    );
     draw_peripheral_figure(fb, camera, vp, fourth, 1.85, referee_shirt, skin, 0.0);
     let raise = ((time * 0.22).rem_euclid(1.0) - 0.55).max(0.0) * 4.0;
     if raise > 0.08 {
@@ -2909,12 +3099,13 @@ pub fn draw_stadium_periphery(fb: &mut Framebuffer, camera: &Camera, time: f32) 
     // hash del índice y del tick (ráfagas cortas, no un parpadeo uniforme).
     for side in 0..2u32 {
         let x = if side == 0 {
-            -2.2
+            -2.2 * s
         } else {
-            PITCH_LENGTH + 2.2
+            pitch.length + 2.2 * s
         };
         for i in 0..7u32 {
-            let y = 18.0 + i as f32 * 5.2 + periphery_hash(i, side) * 2.4;
+            let y = (18.0 + i as f32 * 5.2 + periphery_hash(i, side) * 2.4) * s
+                + pitch.width * 0.5 * (1.0 - s);
             let base = Vec3::new(x, y, 0.0);
             draw_peripheral_figure(
                 fb,
@@ -2944,12 +3135,12 @@ pub fn draw_stadium_periphery(fb: &mut Framebuffer, camera: &Camera, time: f32) 
     // Recogepelotas: chicos sentados sobre el balón junto a las esquinas y las
     // bandas.
     let spots = [
-        Vec3::new(2.0, -2.0, 0.0),
-        Vec3::new(PITCH_LENGTH - 2.0, -2.0, 0.0),
-        Vec3::new(2.0, PITCH_WIDTH + 2.0, 0.0),
-        Vec3::new(PITCH_LENGTH - 2.0, PITCH_WIDTH + 2.0, 0.0),
-        Vec3::new(PITCH_LENGTH * 0.5, PITCH_WIDTH + 2.6, 0.0),
-        Vec3::new(PITCH_LENGTH * 0.5, -2.6, 0.0),
+        Vec3::new(2.0 * s, -2.0 * s, 0.0),
+        Vec3::new(pitch.length - 2.0 * s, -2.0 * s, 0.0),
+        Vec3::new(2.0 * s, pitch.width + 2.0 * s, 0.0),
+        Vec3::new(pitch.length - 2.0 * s, pitch.width + 2.0 * s, 0.0),
+        Vec3::new(pitch.length * 0.5, pitch.width + 2.6 * s, 0.0),
+        Vec3::new(pitch.length * 0.5, -2.6 * s, 0.0),
     ];
     for (index, spot) in spots.iter().enumerate() {
         let Some(p) = camera.project_point(*spot, vp) else {
@@ -3181,10 +3372,18 @@ pub struct HudState {
     pub clock_seconds: u32,
     /// 1 = primer tiempo, 2 = segundo tiempo, 3 y 4 = partes del alargue.
     pub half: u8,
+    /// Duraciones efectivas de las mitades del partido que se está mostrando.
+    ///
+    /// Lo calcula el motor con las reglas del partido; el HUD lo usa para el
+    /// minuto, el descuento y la barra de progreso en vez de suponer 45'.
+    pub half_clock: rb_core::time::HalfClock,
     /// Descuento anunciado por el árbitro, en segundos (0 = sin descuento).
     pub stoppage_seconds: u32,
     /// Sentido de ataque del local en el radar: 1 = derecha, -1 = izquierda.
     pub attack_direction: i8,
+    /// Cancha efectiva del partido: el radar y sus marcas se dibujan a esta
+    /// escala, la misma que simula el motor.
+    pub pitch: PitchGeometry,
     /// Jugador controlado: placa de nombre y barra de stamina.
     pub controlled: Option<ControlledPlayer>,
     /// Tarjetas acumuladas de cada equipo (0 = local, 1 = visitante).
@@ -3206,8 +3405,10 @@ impl HudState {
             away_score: 0,
             clock_seconds: 0,
             half: 1,
+            half_clock: rb_core::time::HalfClock::STANDARD,
             stoppage_seconds: 0,
             attack_direction: 1,
+            pitch: PitchGeometry::STANDARD,
             controlled: None,
             cards: [CardTally::default(); 2],
             event: None,
@@ -3227,19 +3428,6 @@ pub fn format_clock(seconds: u32) -> String {
     format!("{:02}:{:02}", seconds / 60, seconds % 60)
 }
 
-/// Límites reglamentarios de cada mitad en minutos: `(inicio, fin)`.
-///
-/// 1 = 0..45, 2 = 45..90, 3 = 90..105 (alargue), 4 = 105..120.
-pub fn half_bounds_minutes(half: u8) -> (u32, u32) {
-    match half.max(1) {
-        1 => (0, 45),
-        2 => (45, 90),
-        3 => (90, 105),
-        4 => (105, 120),
-        _ => (120, 120),
-    }
-}
-
 /// Etiqueta corta de la mitad para el HUD.
 ///
 /// Tiempo reglamentario: `1T` / `2T`. Alargue: `ET1` / `ET2` (extra time), para
@@ -3256,28 +3444,41 @@ pub fn half_label(half: u8) -> &'static str {
 /// Minuto de juego con descuento, estilo transmisión: `67'` o `45+2'`.
 ///
 /// `seconds` son los segundos jugados **de la mitad actual**
-/// ([`HudState::clock_seconds`]). La base de cada mitad es 0, 45, 90 y 105; al
-/// pasar el final reglamentario (45, 90, 105, 120) se muestra el descuento
-/// acumulado en lugar de seguir sumando minutos: `45+`, `90+`, `105+`, `120+`.
-pub fn format_match_minute(seconds: u32, half: u8) -> String {
-    let (start, end) = half_bounds_minutes(half);
-    let regulation = (end - start) * 60;
+/// ([`HudState::clock_seconds`]) y `clock` las duraciones efectivas del
+/// partido ([`HudState::half_clock`]): con mitades de 5 minutos el segundo
+/// tiempo arranca en `5'`, no en `45'`. Al pasar el final reglamentario de la
+/// mitad se muestra el descuento acumulado en lugar de seguir sumando minutos:
+/// `45+`, `90+`, `105+`, `120+`.
+pub fn format_match_minute(
+    seconds: u32,
+    half: u8,
+    clock: rb_core::time::HalfClock,
+) -> String {
+    let start = clock.start(half);
+    let regulation = clock.regulation(half).max(1.0);
+    let seconds = seconds as f32;
     if seconds <= regulation {
-        format!("{}'", start + seconds / 60)
+        let minute = ((start + seconds) / 60.0).floor() as u32;
+        format!("{minute}'")
     } else {
-        let extra = (seconds - regulation).div_ceil(60);
-        format!("{end}+{extra}'")
+        let base = (clock.end(half) / 60.0).round() as u32;
+        let extra = (((seconds - regulation) / 60.0).ceil() as u32).max(1);
+        format!("{base}+{extra}'")
     }
 }
 
 /// Fracción jugada de la mitad actual (0..1); el descuento cuenta como 1.
-pub fn half_progress(seconds: u32, half: u8) -> f32 {
-    let (start, end) = half_bounds_minutes(half);
-    let span = (end.saturating_sub(start).max(1) as f32) * 60.0;
+pub fn half_progress(seconds: u32, half: u8, clock: rb_core::time::HalfClock) -> f32 {
+    let span = clock.regulation(half).max(1.0);
     (seconds as f32 / span).clamp(0.0, 1.0)
 }
 
-pub(crate) fn radar_geometry(rect: (i32, i32, i32, i32)) -> (i32, i32, i32, i32) {
+/// Rectángulo del campo dentro del panel del radar.
+///
+/// La proporción largo/ancho de la cancha no cambia al escalarla, así que la
+/// caja es la misma para cualquier [`PitchGeometry`]: lo que cambia es cómo se
+/// mapean las posiciones del mundo adentro (ver [`radar_point`]).
+pub fn radar_geometry(rect: (i32, i32, i32, i32)) -> (i32, i32, i32, i32) {
     let (x, y, w, h) = rect;
     let margin = ((w.min(h) as f32) * 0.05).round().max(1.0) as i32;
     let inner_w = (w - 2 * margin).max(1);
@@ -3291,10 +3492,18 @@ pub(crate) fn radar_geometry(rect: (i32, i32, i32, i32)) -> (i32, i32, i32, i32)
 }
 
 /// Mapea una posición de la cancha a un rectángulo de radar `(x, y, ancho, alto)`.
-pub fn radar_point(world: Vec2, rect: (i32, i32, i32, i32)) -> (i32, i32) {
+///
+/// `pitch` es la cancha efectiva del partido: normalizar por ella hace que un
+/// 4v4 ocupe todo el radar en vez de agruparse en la esquina de la cancha
+/// reglamentaria.
+pub fn radar_point(
+    world: Vec2,
+    rect: (i32, i32, i32, i32),
+    pitch: PitchGeometry,
+) -> (i32, i32) {
     let (ox, oy, w, h) = radar_geometry(rect);
-    let fx = (world.x / PITCH_LENGTH).clamp(0.0, 1.0);
-    let fy = (world.y / PITCH_WIDTH).clamp(0.0, 1.0);
+    let fx = (world.x / pitch.length).clamp(0.0, 1.0);
+    let fy = (world.y / pitch.width).clamp(0.0, 1.0);
     (
         ox + (fx * w as f32).round() as i32,
         oy + (fy * h as f32).round() as i32,
@@ -3303,8 +3512,12 @@ pub fn radar_point(world: Vec2, rect: (i32, i32, i32, i32)) -> (i32, i32) {
 
 /// Como [`radar_point`] pero orientado como la vista del partido: la banda
 /// cercana a la cámara (`y = 0`) queda abajo del radar.
-pub fn radar_point_oriented(world: Vec2, rect: (i32, i32, i32, i32)) -> (i32, i32) {
-    radar_point(Vec2::new(world.x, PITCH_WIDTH - world.y), rect)
+pub fn radar_point_oriented(
+    world: Vec2,
+    rect: (i32, i32, i32, i32),
+    pitch: PitchGeometry,
+) -> (i32, i32) {
+    radar_point(Vec2::new(world.x, pitch.width - world.y), rect, pitch)
 }
 
 /// Escudo simplificado de un equipo a partir de su color.
@@ -3328,12 +3541,13 @@ fn radar_rect(
     y0: f32,
     y1: f32,
     color: Color,
+    pitch: PitchGeometry,
 ) {
     let corners = [
-        radar_point_oriented(Vec2::new(x0, y0), rect),
-        radar_point_oriented(Vec2::new(x1, y0), rect),
-        radar_point_oriented(Vec2::new(x1, y1), rect),
-        radar_point_oriented(Vec2::new(x0, y1), rect),
+        radar_point_oriented(Vec2::new(x0, y0), rect, pitch),
+        radar_point_oriented(Vec2::new(x1, y0), rect, pitch),
+        radar_point_oriented(Vec2::new(x1, y1), rect, pitch),
+        radar_point_oriented(Vec2::new(x0, y1), rect, pitch),
     ];
     for i in 0..4 {
         let a = corners[i];
@@ -3348,6 +3562,7 @@ pub(crate) fn draw_radar(
     players: &[PlayerSprite],
     ball: Option<Vec2>,
     attack_direction: i8,
+    pitch: PitchGeometry,
 ) {
     let (x, y, w, h) = rect;
     // Panel: marco oscuro, filo claro y fondo verde profundo.
@@ -3388,36 +3603,41 @@ pub(crate) fn draw_radar(
         (oy + ph) as f32,
         faint,
     );
-    let scale = pw as f32 / PITCH_LENGTH;
-    let center_r = (9.15 * scale).round().max(1.0) as i32;
+    let scale = pw as f32 / pitch.length;
+    let center_r = (pitch.center_circle_radius * scale).round().max(1.0) as i32;
     fb.draw_circle_aa(ox + pw / 2, oy + ph / 2, center_r, faint);
     fb.fill_circle_aa(ox + pw / 2, oy + ph / 2, 1, faint);
 
     // Áreas y arcos chicos: la silueta de la cancha se reconoce de un vistazo.
     let detail = faint.shade(0.9);
-    let penalty_y0 = (PITCH_WIDTH - 40.32) * 0.5;
-    let penalty_y1 = (PITCH_WIDTH + 40.32) * 0.5;
-    let goal_y0 = (PITCH_WIDTH - 18.32) * 0.5;
-    let goal_y1 = (PITCH_WIDTH + 18.32) * 0.5;
+    let penalty_y0 = (pitch.width - pitch.penalty_area_width) * 0.5;
+    let penalty_y1 = (pitch.width + pitch.penalty_area_width) * 0.5;
+    let goal_y0 = (pitch.width - pitch.goal_area_width) * 0.5;
+    let goal_y1 = (pitch.width + pitch.goal_area_width) * 0.5;
     for (pen_x0, pen_x1, goal_x0, goal_x1) in [
-        (0.0f32, 16.5f32, 0.0f32, 5.5f32),
         (
-            PITCH_LENGTH - 16.5,
-            PITCH_LENGTH,
-            PITCH_LENGTH - 5.5,
-            PITCH_LENGTH,
+            0.0f32,
+            pitch.penalty_area_depth,
+            0.0f32,
+            pitch.goal_area_depth,
+        ),
+        (
+            pitch.length - pitch.penalty_area_depth,
+            pitch.length,
+            pitch.length - pitch.goal_area_depth,
+            pitch.length,
         ),
     ] {
-        radar_rect(fb, rect, pen_x0, pen_x1, penalty_y0, penalty_y1, detail);
-        radar_rect(fb, rect, goal_x0, goal_x1, goal_y0, goal_y1, detail);
+        radar_rect(fb, rect, pen_x0, pen_x1, penalty_y0, penalty_y1, detail, pitch);
+        radar_rect(fb, rect, goal_x0, goal_x1, goal_y0, goal_y1, detail, pitch);
     }
 
     // Puntos penales.
     for spot in [
-        Vec2::new(11.0, PITCH_WIDTH * 0.5),
-        Vec2::new(PITCH_LENGTH - 11.0, PITCH_WIDTH * 0.5),
+        Vec2::new(pitch.penalty_spot_distance, pitch.width * 0.5),
+        Vec2::new(pitch.length - pitch.penalty_spot_distance, pitch.width * 0.5),
     ] {
-        let (px, py) = radar_point_oriented(spot, rect);
+        let (px, py) = radar_point_oriented(spot, rect, pitch);
         fb.fill_circle_aa(px, py, 1, faint);
     }
 
@@ -3445,7 +3665,7 @@ pub(crate) fn draw_radar(
     let dot = ((w.min(h) as f32) * 0.012).round().max(1.0) as i32;
     let halo = Color::rgb(6, 14, 8);
     for player in players {
-        let (px, py) = radar_point_oriented(player.position, rect);
+        let (px, py) = radar_point_oriented(player.position, rect, pitch);
         // Tick de orientación: hacia dónde mira el jugador, con el mismo
         // criterio de pantalla que el radar (y del mundo hacia arriba).
         let facing =
@@ -3457,7 +3677,7 @@ pub(crate) fn draw_radar(
         fb.fill_circle_aa(px, py, dot, player.kit);
     }
     if let Some(ball) = ball {
-        let (bx, by) = radar_point_oriented(ball, rect);
+        let (bx, by) = radar_point_oriented(ball, rect, pitch);
         fb.fill_circle_aa(bx, by, dot + 2, halo);
         fb.draw_circle_aa(bx, by, dot + 1, Color::WHITE);
         fb.fill_circle_aa(bx, by, dot, Color::WHITE);
@@ -3725,20 +3945,83 @@ mod tests {
     #[test]
     fn radar_maps_pitch_corners_inside_rect() {
         let rect = (10, 20, 210, 136);
-        let center = radar_point(Vec2::new(PITCH_LENGTH * 0.5, PITCH_WIDTH * 0.5), rect);
+        let standard = PitchGeometry::STANDARD;
+        let center = radar_point(
+            Vec2::new(PITCH_LENGTH * 0.5, PITCH_WIDTH * 0.5),
+            rect,
+            standard,
+        );
         assert!((center.0 - (rect.0 + rect.2 / 2)).abs() <= 1);
         assert!((center.1 - (rect.1 + rect.3 / 2)).abs() <= 1);
 
-        let top_left = radar_point(Vec2::ZERO, rect);
-        let bottom_right = radar_point(Vec2::new(PITCH_LENGTH, PITCH_WIDTH), rect);
+        let top_left = radar_point(Vec2::ZERO, rect, standard);
+        let bottom_right = radar_point(Vec2::new(PITCH_LENGTH, PITCH_WIDTH), rect, standard);
         assert!(top_left.0 >= rect.0 && top_left.1 >= rect.1);
         assert!(bottom_right.0 <= rect.0 + rect.2 && bottom_right.1 <= rect.1 + rect.3);
         assert!(top_left.0 < bottom_right.0 && top_left.1 < bottom_right.1);
 
         // Fuera de la cancha se recorta al borde.
         assert_eq!(
-            radar_point(Vec2::new(-50.0, -50.0), rect),
-            radar_point(Vec2::ZERO, rect)
+            radar_point(Vec2::new(-50.0, -50.0), rect, standard),
+            radar_point(Vec2::ZERO, rect, standard)
+        );
+    }
+
+    #[test]
+    fn small_pitch_is_coherent_in_camera_markings_and_radar() {
+        let rect = (10, 20, 210, 136);
+        let standard = PitchGeometry::STANDARD;
+        let small = PitchGeometry::for_players(4);
+        assert!(small.length < standard.length);
+
+        // Radar: la esquina del 4v4 cae en la esquina del radar (no al 60%,
+        // que es lo que pasaba normalizando por la cancha reglamentaria).
+        assert_eq!(
+            radar_point(Vec2::new(small.length, small.width), rect, small),
+            radar_point(Vec2::new(standard.length, standard.width), rect, standard)
+        );
+        let center_small = radar_point(small.center(), rect, small);
+        assert!((center_small.0 - (rect.0 + rect.2 / 2)).abs() <= 1);
+        assert!((center_small.1 - (rect.1 + rect.3 / 2)).abs() <= 1);
+
+        // Marcas: las del 4v4 están dibujadas sobre la cancha chica, no sobre
+        // la reglamentaria (perímetro, círculo central y áreas escalados).
+        let small_lines = pitch_markings_in(small);
+        // Tolerancia de trigonometría: los arcos de córner caen a 1e-8 del borde.
+        let inside = |p: Vec2| {
+            p.x >= -1e-3 && p.x <= small.length + 1e-3 && p.y >= -1e-3 && p.y <= small.width + 1e-3
+        };
+        let outside: Vec<_> = small_lines
+            .iter()
+            .filter(|(a, b)| !inside(*a) || !inside(*b))
+            .collect();
+        assert!(outside.is_empty(), "marcas fuera de la cancha: {outside:?}");
+        assert!(small_lines.contains(&(Vec2::new(0.0, 0.0), Vec2::new(small.length, 0.0))));
+        assert!(!small_lines.contains(&(
+            Vec2::new(0.0, 0.0),
+            Vec2::new(standard.length, 0.0)
+        )));
+        // El radio del círculo central también se achica.
+        let radius = |pitch: PitchGeometry| pitch.center_circle_radius;
+        assert!(radius(small) < radius(standard));
+
+        // Cámara: la de la cancha chica encuadra el campo completo en la misma
+        // porción de pantalla que la reglamentaria con la cámara estándar.
+        let vp = (1280u32, 720u32);
+        let span = |camera: &Camera, pitch: PitchGeometry| {
+            let left = camera
+                .project(Vec2::new(0.0, pitch.width * 0.5), vp)
+                .expect("borde izquierdo visible");
+            let right = camera
+                .project(Vec2::new(pitch.length, pitch.width * 0.5), vp)
+                .expect("borde derecho visible");
+            right.x - left.x
+        };
+        let standard_span = span(&Camera::broadcast(standard.center()), standard);
+        let small_span = span(&Camera::broadcast_in(small.center(), small), small);
+        assert!(
+            (standard_span - small_span).abs() < 8.0,
+            "la cámara 4v4 no encuadra como la reglamentaria: {small_span} vs {standard_span}"
         );
     }
 
@@ -3911,6 +4194,7 @@ mod tests {
 
     #[test]
     fn goal_net_segments_stay_inside_goal_box() {
+        let pitch = PitchGeometry::STANDARD;
         for (line_x, inward) in [(0.0f32, 1.0f32), (PITCH_LENGTH, -1.0)] {
             let back_x = line_x - inward * GOAL_NET_DEPTH;
             let (x_min, x_max) = if back_x < line_x {
@@ -3918,9 +4202,9 @@ mod tests {
             } else {
                 (line_x, back_x)
             };
-            let y0 = goal_y0();
-            let y1 = goal_y1();
-            let segments = goal_net_segments(line_x, inward);
+            let y0 = goal_y0(pitch);
+            let y1 = goal_y1(pitch);
+            let segments = goal_net_segments(pitch, line_x, inward);
             assert!(segments.len() >= 40, "segmentos: {}", segments.len());
             for (a, b) in segments {
                 for p in [a, b] {
@@ -3943,13 +4227,14 @@ mod tests {
         line_x: f32,
         inward: f32,
     ) -> (f32, f32, f32, f32) {
+        let pitch = camera.pitch;
         let back_x = line_x - inward * GOAL_NET_DEPTH;
         let mut min_x = f32::MAX;
         let mut min_y = f32::MAX;
         let mut max_x = f32::MIN;
         let mut max_y = f32::MIN;
         for x in [line_x, back_x] {
-            for y in [goal_y0(), goal_y1()] {
+            for y in [goal_y0(pitch), goal_y1(pitch)] {
                 for z in [0.0, GOAL_POST_HEIGHT] {
                     let p = camera
                         .project_point(Vec3::new(x, y, z), vp)
@@ -3967,7 +4252,7 @@ mod tests {
     #[test]
     fn net_mesh_is_fine_enough_for_closeups() {
         // Antes eran 47 segmentos: la malla se veía como una reja enorme.
-        let segments = goal_net_segments(0.0, 1.0);
+        let segments = goal_net_segments(PitchGeometry::STANDARD, 0.0, 1.0);
         assert!(segments.len() >= 70, "segmentos: {}", segments.len());
     }
 
@@ -4603,7 +4888,7 @@ mod tests {
                 SetPieceKind::FreeKick | SetPieceKind::Corner | SetPieceKind::Penalty
             ) || (kind == SetPieceKind::ThrowIn && focus.distance(goal) < 50.0)
             {
-                for point in goal_mouth_points(goal) {
+                for point in goal_mouth_points(goal, PitchGeometry::STANDARD) {
                     assert_visible("arco", point);
                 }
             }
@@ -4669,18 +4954,20 @@ mod tests {
 
     #[test]
     fn reacting_net_matches_base_at_rest_and_moves_on_goal() {
+        let pitch = PitchGeometry::STANDARD;
         for (line_x, inward) in [(0.0f32, 1.0f32), (PITCH_LENGTH, -1.0)] {
-            let base = goal_net_segments(line_x, inward);
+            let base = goal_net_segments(pitch, line_x, inward);
             assert_eq!(
-                goal_net_segments_reacting(line_x, inward, NetReaction::REST),
+                goal_net_segments_reacting(pitch, line_x, inward, NetReaction::REST),
                 base
             );
-            let moved = goal_net_segments_reacting(line_x, inward, NetReaction::new(1.0, 0.1));
+            let moved =
+                goal_net_segments_reacting(pitch, line_x, inward, NetReaction::new(1.0, 0.1));
             assert_eq!(moved.len(), base.len());
             assert_ne!(moved, base, "el gol debe mover la malla");
             assert_eq!(
                 moved,
-                goal_net_segments_reacting(line_x, inward, NetReaction::new(1.0, 0.1)),
+                goal_net_segments_reacting(pitch, line_x, inward, NetReaction::new(1.0, 0.1)),
                 "debe ser determinista"
             );
         }
@@ -4711,21 +4998,43 @@ mod tests {
 
     #[test]
     fn match_minute_formats_stoppage() {
+        let clock = rb_core::time::HalfClock::STANDARD;
         // El reloj recibe segundos de la mitad actual: la base la pone la mitad.
-        assert_eq!(format_match_minute(0, 1), "0'");
-        assert_eq!(format_match_minute(22 * 60, 2), "67'");
-        assert_eq!(format_match_minute(45 * 60, 1), "45'");
-        assert_eq!(format_match_minute(45 * 60 + 30, 1), "45+1'");
-        assert_eq!(format_match_minute(46 * 60 + 30, 1), "45+2'");
-        assert_eq!(format_match_minute(45 * 60 + 95, 2), "90+2'");
-        assert_eq!(format_match_minute(10 * 60, 3), "100'");
-        assert_eq!(format_match_minute(15 * 60 + 95, 3), "105+2'");
-        assert_eq!(format_match_minute(15 * 60 + 60, 4), "120+1'");
-        assert_eq!(half_bounds_minutes(2), (45, 90));
-        assert_eq!(half_bounds_minutes(9), (120, 120));
-        assert!((half_progress(0, 2) - 0.0).abs() < 1e-5);
-        assert!((half_progress(22 * 60 + 30, 2) - 0.5).abs() < 1e-3);
-        assert_eq!(half_progress(1_000_000, 2), 1.0);
+        assert_eq!(format_match_minute(0, 1, clock), "0'");
+        assert_eq!(format_match_minute(22 * 60, 2, clock), "67'");
+        assert_eq!(format_match_minute(45 * 60, 1, clock), "45'");
+        assert_eq!(format_match_minute(45 * 60 + 30, 1, clock), "45+1'");
+        assert_eq!(format_match_minute(46 * 60 + 30, 1, clock), "45+2'");
+        assert_eq!(format_match_minute(45 * 60 + 95, 2, clock), "90+2'");
+        assert_eq!(format_match_minute(10 * 60, 3, clock), "100'");
+        assert_eq!(format_match_minute(15 * 60 + 95, 3, clock), "105+2'");
+        assert_eq!(format_match_minute(15 * 60 + 60, 4, clock), "120+1'");
+        assert_eq!(clock.start(2), 45.0 * 60.0);
+        assert_eq!(clock.end(2), 90.0 * 60.0);
+        assert!((half_progress(0, 2, clock) - 0.0).abs() < 1e-5);
+        assert!((half_progress(22 * 60 + 30, 2, clock) - 0.5).abs() < 1e-3);
+        assert_eq!(half_progress(1_000_000, 2, clock), 1.0);
+
+        // Mitades cortas: el segundo tiempo arranca en 5' (o 10'), no en 45', y
+        // la barra de progreso se mide contra la mitad efectiva.
+        for half_minutes in [5u32, 10] {
+            let short = rb_core::time::HalfClock::new(half_minutes as f32 * 60.0, 15.0 * 60.0);
+            assert_eq!(format_match_minute(0, 1, short), "0'");
+            assert_eq!(format_match_minute(0, 2, short), format!("{half_minutes}'"));
+            assert_eq!(
+                format_match_minute(half_minutes * 60, 1, short),
+                format!("{half_minutes}'")
+            );
+            assert_eq!(
+                format_match_minute(half_minutes * 60 + 30, 1, short),
+                format!("{half_minutes}+1'")
+            );
+            assert_eq!(
+                format_match_minute(half_minutes * 60 + 61, 2, short),
+                format!("{}+2'", half_minutes * 2)
+            );
+            assert!((half_progress(half_minutes * 30, 2, short) - 0.5).abs() < 1e-3);
+        }
     }
 
     #[test]
@@ -4738,28 +5047,27 @@ mod tests {
         assert_eq!(half_label(0), "1T");
         assert_eq!(half_label(9), "ET2");
         // Cada mitad arranca en su base del reloj y el descuento se marca con +.
-        for (half, base) in [(1, 0), (2, 45), (3, 90), (4, 105)] {
+        let clock = rb_core::time::HalfClock::STANDARD;
+        for half in 1..=4u8 {
+            let base = (clock.start(half) / 60.0) as u32;
             assert_eq!(
-                format_match_minute(0, half),
+                format_match_minute(0, half, clock),
                 format!("{base}'"),
                 "inicio de la mitad {half}"
             );
-            let regulation = match half {
-                1 | 2 => 45,
-                _ => 15,
-            } * 60;
+            let regulation = clock.regulation(half) as u32;
             assert_eq!(
-                format_match_minute(regulation, half),
+                format_match_minute(regulation, half, clock),
                 format!("{}'", base + regulation / 60),
                 "fin reglamentario de la mitad {half}"
             );
             assert_eq!(
-                format_match_minute(regulation + 30, half),
+                format_match_minute(regulation + 30, half, clock),
                 format!("{}+1'", base + regulation / 60),
                 "descuento de la mitad {half}"
             );
             assert_eq!(
-                format_match_minute(regulation + 61, half),
+                format_match_minute(regulation + 61, half, clock),
                 format!("{}+2'", base + regulation / 60),
                 "segundo minuto de descuento de la mitad {half}"
             );
@@ -4776,8 +5084,12 @@ mod tests {
         draw_crest(&mut fb, 60, 60, 32, Color::GREEN);
 
         let rect = (0, 0, 210, 136);
-        let near = radar_point_oriented(Vec2::new(52.5, 0.0), rect);
-        let far = radar_point_oriented(Vec2::new(52.5, PITCH_WIDTH), rect);
+        let near = radar_point_oriented(Vec2::new(52.5, 0.0), rect, PitchGeometry::STANDARD);
+        let far = radar_point_oriented(
+            Vec2::new(52.5, PITCH_WIDTH),
+            rect,
+            PitchGeometry::STANDARD,
+        );
         assert!(near.1 > far.1, "la banda cercana debe quedar abajo");
         assert_eq!(near.0, far.0);
 
@@ -4790,6 +5102,7 @@ mod tests {
             &players,
             Some(Vec2::new(80.0, 50.0)),
             -1,
+            PitchGeometry::STANDARD,
         );
         assert!(radar.pixels().contains(&Color::RED.0));
         assert!(radar.pixels().contains(&Color::WHITE.0));
@@ -4813,8 +5126,9 @@ mod tests {
 
     #[test]
     fn reacting_net_opens_in_three_axes_and_decays() {
-        let base = goal_net_segments(0.0, 1.0);
-        let hit = goal_net_segments_reacting(0.0, 1.0, NetReaction::new(1.0, 0.10));
+        let pitch = PitchGeometry::STANDARD;
+        let base = goal_net_segments(pitch, 0.0, 1.0);
+        let hit = goal_net_segments_reacting(pitch, 0.0, 1.0, NetReaction::new(1.0, 0.10));
         assert_eq!(base.len(), hit.len());
         let (mut moved_x, mut moved_y, mut moved_z) = (0, 0, 0);
         for (rest, moved) in base.iter().zip(hit.iter()) {
@@ -4837,7 +5151,7 @@ mod tests {
         // Determinista y con la deformación apagándose con el tiempo.
         assert_eq!(
             hit,
-            goal_net_segments_reacting(0.0, 1.0, NetReaction::new(1.0, 0.10))
+            goal_net_segments_reacting(pitch, 0.0, 1.0, NetReaction::new(1.0, 0.10))
         );
         let deformation = |segments: &[(Vec3, Vec3)]| {
             segments
@@ -4845,7 +5159,7 @@ mod tests {
                 .map(|(a, b)| (a.x - b.x).abs() + (a.y - b.y).abs() + (a.z - b.z).abs())
                 .sum::<f32>()
         };
-        let later = goal_net_segments_reacting(0.0, 1.0, NetReaction::new(1.0, 2.0));
+        let later = goal_net_segments_reacting(pitch, 0.0, 1.0, NetReaction::new(1.0, 2.0));
         assert!(
             deformation(&later) < deformation(&hit),
             "la red debe aquietarse con el tiempo"

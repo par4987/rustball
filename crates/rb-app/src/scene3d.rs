@@ -217,6 +217,12 @@ impl<'a> Scene3D<'a> {
         camera_space.z >= MIN_FIGURE_DEPTH
     }
 
+    /// Cancha efectiva del partido que encuadra la escena (la que lleva la
+    /// cámara): las mallas estáticas de arcos y banderines se ubican con ella.
+    pub fn pitch(&self) -> rb_core::geometry::PitchGeometry {
+        self.camera.pitch
+    }
+
     /// Dibuja una malla ya armada con su transformación.
     pub fn mesh(&mut self, mesh: &Mesh3, transform: &Transform3) {
         self.mesh_tracked(mesh, transform, true);

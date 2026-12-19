@@ -17,8 +17,7 @@ use crate::color::Color;
 use crate::framebuffer::Framebuffer;
 use crate::hud_modern::{draw_radar_modern, RadarModern};
 use crate::pitch::{
-    draw_radar, format_match_minute, half_bounds_minutes, half_label, half_progress, HudState,
-    PlayerSprite,
+    draw_radar, format_match_minute, half_label, half_progress, HudState, PlayerSprite,
 };
 use crate::text;
 
@@ -399,10 +398,9 @@ pub fn added_time_badge(hud: &HudState) -> Option<String> {
     if hud.stoppage_seconds == 0 {
         return None;
     }
-    let (start, half_end) = half_bounds_minutes(hud.half);
     // `clock_seconds` es de la mitad actual: el descuento se compara contra su
-    // duración reglamentaria (45, 45, 15 y 15 minutos).
-    let regulation = half_end.saturating_sub(start) * 60;
+    // duración reglamentaria efectiva (la que fijó el motor, no 45' fijos).
+    let regulation = hud.half_clock.regulation(hud.half) as u32;
     let near_end = hud.clock_seconds + 60 >= regulation;
     near_end.then(|| format!("+{}", hud.stoppage_seconds.div_ceil(60)))
 }
@@ -435,7 +433,7 @@ impl HudWidget for ClockWidget<'_> {
             Color::WHITE,
             0.10,
         );
-        let minute = format_match_minute(hud.clock_seconds, hud.half);
+        let minute = format_match_minute(hud.clock_seconds, hud.half, hud.half_clock);
         let minute_scale = layout.minute_scale;
         let minute_w = text::text_width(&minute, minute_scale);
         // Etiqueta de la mitad a la izquierda del reloj (1T, 2T, ET1, ET2).
@@ -483,7 +481,7 @@ impl HudWidget for ClockWidget<'_> {
             bar_h,
             Color::rgb(40, 52, 66),
         );
-        let progress = half_progress(hud.clock_seconds, hud.half);
+        let progress = half_progress(hud.clock_seconds, hud.half, hud.half_clock);
         fb.fill_rect(
             clock_x + unit * 2,
             bar_y,
@@ -735,7 +733,14 @@ pub struct RadarWidget<'a> {
 
 impl HudWidget for RadarWidget<'_> {
     fn draw(&self, fb: &mut Framebuffer, layout: &HudLayout) {
-        draw_radar(fb, layout.radar(), self.players, self.ball, self.hud.attack_direction);
+        draw_radar(
+            fb,
+            layout.radar(),
+            self.players,
+            self.ball,
+            self.hud.attack_direction,
+            self.hud.pitch,
+        );
     }
 }
 
@@ -756,7 +761,8 @@ impl HudWidget for ModernRadarWidget<'_> {
     fn draw(&self, fb: &mut Framebuffer, layout: &HudLayout) {
         let radar = RadarModern::new(self.home, self.away)
             .with_attack_direction(self.hud.attack_direction)
-            .with_colors(self.hud.home_color, self.hud.away_color);
+            .with_colors(self.hud.home_color, self.hud.away_color)
+            .with_pitch(self.hud.pitch);
         let radar = match self.ball {
             Some(ball) => radar.with_ball(ball).with_trail(self.trail),
             None => radar,
@@ -1009,6 +1015,42 @@ mod tests {
         MatchHud::new(&hud, &players, None)
             .with_modern_radar(&trail, usize::MAX)
             .draw(&mut clamped);
+    }
+
+    #[test]
+    fn short_halves_clock_radar_use_the_effective_geometry() {
+        let short = rb_core::time::HalfClock::new(5.0 * 60.0, 15.0 * 60.0);
+        let mut hud = HudState::new("Local", "Visitante");
+        hud.half = 2;
+        hud.half_clock = short;
+        hud.clock_seconds = 3 * 60;
+        hud.stoppage_seconds = 60;
+        // 3' del 2T con mitades de 5': el minuto mostrado es 8', no 48'.
+        assert_eq!(
+            format_match_minute(hud.clock_seconds, hud.half, short),
+            "8'"
+        );
+        // Sin cartel de descuento hasta el último minuto de la mitad corta.
+        assert_eq!(added_time_badge(&hud), None);
+        hud.clock_seconds = 4 * 60 + 30;
+        assert_eq!(added_time_badge(&hud).as_deref(), Some("+1"));
+        // La barra de progreso se mide contra los 5' de la mitad, no 45'.
+        assert!((half_progress(2 * 60 + 30, 2, short) - 0.5).abs() < 1e-3);
+
+        // Radar con la cancha chica: la esquina del campo cae en la esquina del
+        // panel (con la geometría reglamentaria caería al 60%).
+        let small = rb_core::geometry::PitchGeometry::for_players(4);
+        hud.pitch = small;
+        let mut fb = fb();
+        let layout = HudLayout::for_framebuffer(&fb);
+        let (x, y, w, h) = layout.radar();
+        let (ox, oy, pw, _ph) = crate::pitch::radar_geometry((x, y, w, h));
+        let corner =
+            crate::pitch::radar_point_oriented(Vec2::new(small.length, small.width), (x, y, w, h), small);
+        assert!((corner.0 - (ox + pw)).abs() <= 2, "esquina x: {corner:?}");
+        assert!((corner.1 - oy).abs() <= 2, "esquina y: {corner:?}");
+        // Y el HUD se dibuja sin pánico en esa configuración.
+        MatchHud::new(&hud, &[], Some(small.center())).draw(&mut fb);
     }
 
     #[test]

@@ -21,7 +21,8 @@ use rb_core::math::Vec2;
 
 use crate::color::Color;
 use crate::framebuffer::Framebuffer;
-use crate::pitch::{Camera, Vec3, PITCH_LENGTH, PITCH_WIDTH};
+use crate::pitch::{Camera, Vec3};
+use rb_core::geometry::PitchGeometry;
 use crate::presentation::CelebrationPose;
 use crate::text;
 
@@ -59,40 +60,40 @@ fn mix(a: f32, b: f32, t: f32) -> f32 {
 }
 
 /// Punto saneado y acotado a la cancha; un valor no finito cae al centro.
-fn pitch_point(point: Vec2) -> Vec2 {
+fn pitch_point(point: Vec2, pitch: PitchGeometry) -> Vec2 {
     if point.is_finite() {
         Vec2::new(
-            point.x.clamp(0.0, PITCH_LENGTH),
-            point.y.clamp(0.0, PITCH_WIDTH),
+            point.x.clamp(0.0, pitch.length),
+            point.y.clamp(0.0, pitch.width),
         )
     } else {
-        Vec2::new(PITCH_LENGTH * 0.5, PITCH_WIDTH * 0.5)
+        pitch.center()
     }
 }
 
 /// Centro de la cancha.
-fn pitch_center() -> Vec2 {
-    Vec2::new(PITCH_LENGTH * 0.5, PITCH_WIDTH * 0.5)
+fn pitch_center(pitch: PitchGeometry) -> Vec2 {
+    pitch.center()
 }
 
 /// Dirección desde `point` hacia el centro de la cancha.
-fn toward_center(point: Vec2) -> Vec2 {
-    (pitch_center() - point).normalized_or(Vec2::new(0.0, 1.0))
+fn toward_center(point: Vec2, pitch: PitchGeometry) -> Vec2 {
+    (pitch_center(pitch) - point).normalized_or(Vec2::new(0.0, 1.0))
 }
 
 /// Esquina más cercana a `point` (a donde se corre a festejar).
-fn corner_direction(point: Vec2) -> Vec2 {
-    let point = pitch_point(point);
+fn corner_direction(point: Vec2, pitch: PitchGeometry) -> Vec2 {
+    let point = pitch_point(point, pitch);
     let corner = Vec2::new(
-        if point.x < PITCH_LENGTH * 0.5 {
+        if point.x < pitch.length * 0.5 {
             0.0
         } else {
-            PITCH_LENGTH
+            pitch.length
         },
-        if point.y < PITCH_WIDTH * 0.5 {
+        if point.y < pitch.width * 0.5 {
             0.0
         } else {
-            PITCH_WIDTH
+            pitch.width
         },
     );
     (corner - point).normalized_or(Vec2::new(0.0, -1.0))
@@ -100,10 +101,10 @@ fn corner_direction(point: Vec2) -> Vec2 {
 
 /// Ojo de cámara dentro de la cancha ampliada: las cámaras de transmisión
 /// viven en la banda, no en la tribuna.
-fn clamp_eye(point: Vec2) -> Vec2 {
+fn clamp_eye(point: Vec2, pitch: PitchGeometry) -> Vec2 {
     Vec2::new(
-        point.x.clamp(-5.0, PITCH_LENGTH + 5.0),
-        point.y.clamp(-5.0, PITCH_WIDTH + 5.0),
+        point.x.clamp(-5.0, pitch.length + 5.0),
+        point.y.clamp(-5.0, pitch.width + 5.0),
     )
 }
 
@@ -116,8 +117,9 @@ fn look_camera(
     height: f32,
     target_height: f32,
     fov_deg: f32,
+    pitch: PitchGeometry,
 ) -> Camera {
-    let focus = pitch_point(focus);
+    let focus = pitch_point(focus, pitch);
     let direction = direction.normalized_or(Vec2::new(0.0, 1.0));
     let radius = if radius.is_finite() {
         radius.clamp(4.0, 30.0)
@@ -139,8 +141,9 @@ fn look_camera(
     } else {
         38.0
     };
-    let eye = clamp_eye(focus + direction * radius);
-    Camera::new(
+    let eye = clamp_eye(focus + direction * radius, pitch);
+    Camera::in_pitch(
+        pitch,
         Vec3::new(eye.x, eye.y, height),
         Vec3::new(focus.x, focus.y, target_height),
         fov.to_radians(),
@@ -622,7 +625,16 @@ impl CompanionRun {
 /// [`MAX_COMPANIONS`], ordenados por cercanía (con el dorsal como desempate
 /// determinista). El resto del equipo no se mueve de su puesto.
 pub fn companions_for(scorer: Vec2, teammates: &[(u8, Vec2)]) -> Vec<CompanionRun> {
-    let scorer = pitch_point(scorer);
+    companions_for_in(scorer, teammates, PitchGeometry::STANDARD)
+}
+
+/// Igual que [`companions_for`] sobre la cancha efectiva `pitch`.
+pub fn companions_for_in(
+    scorer: Vec2,
+    teammates: &[(u8, Vec2)],
+    pitch: PitchGeometry,
+) -> Vec<CompanionRun> {
+    let scorer = pitch_point(scorer, pitch);
     let mut near: Vec<(f32, u8, Vec2)> = teammates
         .iter()
         .filter(|(_, position)| position.is_finite())
@@ -645,7 +657,7 @@ pub fn companions_for(scorer: Vec2, teammates: &[(u8, Vec2)]) -> Vec<CompanionRu
             // El abrazo nunca queda más lejos que el punto de partida: el que
             // ya estaba al lado no retrocede para entrar en el círculo.
             let radius = (HUG_RADIUS + 0.12 * index as f32).min((*distance - 0.15).max(0.6));
-            let slot = pitch_point(scorer + Vec2::from_angle(angle) * radius);
+            let slot = pitch_point(scorer + Vec2::from_angle(angle) * radius, pitch);
             // Corre a velocidad de jugador: los que estaban lejos tardan más
             // en llegar y el abrazo se arma de a uno.
             let delay = 0.10 + 0.06 * index as f32;
@@ -719,7 +731,12 @@ pub fn idle_animation(time: f32, index: u32) -> CelebrationAnim {
 
 /// Centro del grupo que festeja: promedio del goleador y de los que se acercan.
 pub fn group_center(scorer: Vec2, companions: &[Vec2]) -> Vec2 {
-    let mut sum = pitch_point(scorer);
+    group_center_in(scorer, companions, PitchGeometry::STANDARD)
+}
+
+/// Igual que [`group_center`] sobre la cancha efectiva `pitch`.
+pub fn group_center_in(scorer: Vec2, companions: &[Vec2], pitch: PitchGeometry) -> Vec2 {
+    let mut sum = pitch_point(scorer, pitch);
     let mut count = 1.0;
     for position in companions {
         if position.is_finite() {
@@ -810,6 +827,8 @@ pub struct CelebrationPlan {
     pub companions: Vec<CompanionRun>,
     /// Planos de cámara.
     pub shots: Vec<CelebrationShotSlot>,
+    /// Cancha efectiva del partido: acota posiciones y cámaras a su medida.
+    pub pitch: PitchGeometry,
 }
 
 impl CelebrationPlan {
@@ -818,9 +837,19 @@ impl CelebrationPlan {
     /// `teammates` son los compañeros en cancha con su dorsal y su posición
     /// real. Todo sale de esos datos: mismo gol, mismo festejo.
     pub fn for_goal(facts: GoalFacts, scorer: Vec2, teammates: &[(u8, Vec2)]) -> Self {
-        let scorer = pitch_point(scorer);
+        Self::for_goal_in(facts, scorer, teammates, PitchGeometry::STANDARD)
+    }
+
+    /// Igual que [`CelebrationPlan::for_goal`] sobre la cancha efectiva `pitch`.
+    pub fn for_goal_in(
+        facts: GoalFacts,
+        scorer: Vec2,
+        teammates: &[(u8, Vec2)],
+        pitch: PitchGeometry,
+    ) -> Self {
+        let scorer = pitch_point(scorer, pitch);
         let situation = GoalSituation::from_facts(facts);
-        let companions = companions_for(scorer, teammates);
+        let companions = companions_for_in(scorer, teammates, pitch);
         let mut movement = situation.move_for();
         // Un abrazo sin nadie cerca no se entiende: cae al festejo de brazos
         // abiertos, que se lee solo.
@@ -835,6 +864,7 @@ impl CelebrationPlan {
             scorer,
             companions,
             shots: shot_slots(duration),
+            pitch,
         }
     }
 
@@ -846,7 +876,7 @@ impl CelebrationPlan {
     /// Animación del goleador en un instante.
     pub fn scorer_animation(&self, time: f32, number: u8) -> CelebrationAnim {
         let toward = if self.movement == CelebrationMove::CornerRun {
-            corner_direction(self.scorer)
+            corner_direction(self.scorer, self.pitch)
         } else {
             Vec2::new(0.0, -1.0)
         };
@@ -897,9 +927,9 @@ impl CelebrationPlan {
         let slot = self.shot_at(time);
         let span = (slot.end - slot.start).max(1e-3);
         let local = unit((time - slot.start) / span);
-        let scorer = pitch_point(scorer);
-        let group = pitch_point(group);
-        let center = toward_center(scorer);
+        let scorer = pitch_point(scorer, self.pitch);
+        let group = pitch_point(group, self.pitch);
+        let center = toward_center(scorer, self.pitch);
         match slot.shot {
             CelebrationShot::ScorerCloseUp => {
                 // Primer plano: el goleador grande, la tribuna de fondo, con un
@@ -913,11 +943,12 @@ impl CelebrationPlan {
                     2.2 + 0.4 * smooth(local),
                     1.25,
                     32.0,
+                    self.pitch,
                 )
             }
             CelebrationShot::GroupWide => {
                 // Plano general: sigue el centro del grupo y se acerca suave.
-                let direction = toward_center(group).rotate(0.55);
+                let direction = toward_center(group, self.pitch).rotate(0.55);
                 look_camera(
                     group,
                     direction,
@@ -925,27 +956,30 @@ impl CelebrationPlan {
                     5.2 - 0.5 * smooth(local),
                     1.0,
                     40.0,
+                    self.pitch,
                 )
             }
             CelebrationShot::Stands => {
                 // Tribuna: la cámara se arrima a la banda más cercana al
                 // goleador y mira hacia la tribuna, paneando lento.
-                let side = if scorer.y <= PITCH_WIDTH * 0.5 {
+                let side = if scorer.y <= self.pitch.width * 0.5 {
                     -1.0
                 } else {
                     1.0
                 };
                 let pan = 4.0 * (local - 0.5);
+                let width = self.pitch.width;
                 let eye = Vec2::new(
                     scorer.x + pan,
-                    if side < 0.0 { 16.0 } else { PITCH_WIDTH - 16.0 },
+                    if side < 0.0 { 16.0 } else { width - 16.0 },
                 );
                 let target = Vec2::new(
                     scorer.x + pan * 1.4,
-                    if side < 0.0 { -4.0 } else { PITCH_WIDTH + 4.0 },
+                    if side < 0.0 { -4.0 } else { width + 4.0 },
                 );
-                let eye = clamp_eye(eye);
-                Camera::new(
+                let eye = clamp_eye(eye, self.pitch);
+                Camera::in_pitch(
+                    self.pitch,
                     Vec3::new(eye.x, eye.y, 4.5),
                     Vec3::new(target.x, target.y, 2.0),
                     42f32.to_radians(),
@@ -954,8 +988,16 @@ impl CelebrationPlan {
             CelebrationShot::ReplayCut => {
                 // Cierre amplio desde el otro lado: el corte natural a la
                 // repetición que viene después.
-                let direction = toward_center(group).rotate(PI);
-                look_camera(group, direction, 18.0 - 1.0 * smooth(local), 8.5, 0.8, 46.0)
+                let direction = toward_center(group, self.pitch).rotate(PI);
+                look_camera(
+                    group,
+                    direction,
+                    18.0 - 1.0 * smooth(local),
+                    8.5,
+                    0.8,
+                    46.0,
+                    self.pitch,
+                )
             }
         }
     }
@@ -1142,6 +1184,7 @@ fn soft_disc(fb: &mut Framebuffer, cx: i32, cy: i32, radius: i32, color: Color, 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::pitch::PITCH_WIDTH;
 
     fn near_teammates() -> Vec<(u8, Vec2)> {
         vec![

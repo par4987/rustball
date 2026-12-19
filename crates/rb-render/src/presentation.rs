@@ -8,12 +8,13 @@
 
 use std::f32::consts::PI;
 
+use rb_core::geometry::PitchGeometry;
 use rb_core::math::Vec2;
 use rb_core::weather::Weather;
 
 use crate::color::Color;
 use crate::framebuffer::Framebuffer;
-use crate::pitch::{self, Camera, PlayerSprite, Vec3, PITCH_LENGTH, PITCH_WIDTH};
+use crate::pitch::{self, Camera, PlayerSprite, Vec3};
 use crate::text;
 
 // ---------------------------------------------------------------------------
@@ -1040,15 +1041,16 @@ pub fn replay_angle_label(index: usize) -> &'static str {
     }
 }
 
-/// Punto finito acotado a la cancha; un valor no finito cae al centro.
-fn pitch_point(point: Vec2) -> Vec2 {
+/// Punto finito acotado a la cancha efectiva `pitch`; un valor no finito cae
+/// al centro.
+fn pitch_point_in(point: Vec2, pitch: PitchGeometry) -> Vec2 {
     if point.is_finite() {
         Vec2::new(
-            point.x.clamp(0.0, PITCH_LENGTH),
-            point.y.clamp(0.0, PITCH_WIDTH),
+            point.x.clamp(0.0, pitch.length),
+            point.y.clamp(0.0, pitch.width),
         )
     } else {
-        Vec2::new(PITCH_LENGTH * 0.5, PITCH_WIDTH * 0.5)
+        pitch.center()
     }
 }
 
@@ -1067,9 +1069,16 @@ fn rotate(vector: Vec2, angle: f32) -> Vec2 {
 /// cámara nunca queda detrás de las tribunas. `radius` es la distancia,
 /// `height` la altura y `fov_deg` el campo de visión. Todo se sanea: valores no
 /// finitos caen a un default y el resultado siempre es una cámara válida.
-fn framing_camera(focus: Vec2, swing: f32, radius: f32, height: f32, fov_deg: f32) -> Camera {
-    let focus = pitch_point(focus);
-    let center = Vec2::new(PITCH_LENGTH * 0.5, PITCH_WIDTH * 0.5);
+fn framing_camera(
+    focus: Vec2,
+    swing: f32,
+    radius: f32,
+    height: f32,
+    fov_deg: f32,
+    pitch: PitchGeometry,
+) -> Camera {
+    let focus = pitch_point_in(focus, pitch);
+    let center = pitch.center();
     let to_center = (center - focus).normalized_or(Vec2::new(0.0, 1.0));
     let direction = rotate(to_center, if swing.is_finite() { swing } else { 0.0 });
     let radius = if radius.is_finite() {
@@ -1088,7 +1097,8 @@ fn framing_camera(focus: Vec2, swing: f32, radius: f32, height: f32, fov_deg: f3
         38.0
     };
     let eye = focus + direction * radius;
-    Camera::new(
+    Camera::in_pitch(
+        pitch,
         Vec3::new(eye.x, eye.y, height),
         Vec3::new(focus.x, focus.y, 1.0),
         fov.to_radians(),
@@ -1102,11 +1112,21 @@ fn framing_camera(focus: Vec2, swing: f32, radius: f32, height: f32, fov_deg: f3
 /// local del plano, así el ojo salta de una posición a otra como en un montaje
 /// de TV en vez de paneo continuo.
 pub fn replay_camera(ball: Vec2, scorer: Option<Vec2>, progress: f32) -> Camera {
+    replay_camera_in(PitchGeometry::STANDARD, ball, scorer, progress)
+}
+
+/// Igual que [`replay_camera`] sobre la cancha efectiva `pitch`.
+pub fn replay_camera_in(
+    pitch: PitchGeometry,
+    ball: Vec2,
+    scorer: Option<Vec2>,
+    progress: f32,
+) -> Camera {
     let p = unit(progress);
-    let ball = pitch_point(ball);
+    let ball = pitch_point_in(ball, pitch);
     let focus = match scorer {
         Some(scorer) if scorer.is_finite() => {
-            let scorer = pitch_point(scorer);
+            let scorer = pitch_point_in(scorer, pitch);
             ball + (scorer - ball) * 0.6
         }
         _ => ball,
@@ -1118,29 +1138,29 @@ pub fn replay_camera(ball: Vec2, scorer: Option<Vec2>, progress: f32) -> Camera 
         // Detrás del arco: cámara baja sobre la línea de fondo del lado del
         // que se ataca, mirando la jugada de frente (plano de gol).
         0 => {
-            let behind_goal = if focus.x < PITCH_LENGTH * 0.5 {
+            let behind_goal = if focus.x < pitch.length * 0.5 {
                 -5.5
             } else {
-                PITCH_LENGTH + 5.5
+                pitch.length + 5.5
             };
             let eye = Vec3::new(
                 behind_goal,
-                focus.y.clamp(6.0, PITCH_WIDTH - 6.0),
+                focus.y.clamp(6.0, pitch.width - 6.0),
                 3.2 + local * 1.0,
             );
-            Camera::new(eye, Vec3::new(focus.x, focus.y, 1.0), 32f32.to_radians())
+            Camera::in_pitch(pitch, eye, Vec3::new(focus.x, focus.y, 1.0), 32f32.to_radians())
         }
         // Plano corto del autor del gol, cerrando hacia el final.
-        1 => framing_camera(focus, -0.35 - local * 0.08, 8.0 - local * 1.0, 2.6, 32.0),
+        1 => framing_camera(focus, -0.35 - local * 0.08, 8.0 - local * 1.0, 2.6, 32.0, pitch),
         // Lateral de transmisión, un poco más abierto.
-        2 => framing_camera(focus, 0.55 + local * 0.10, 15.0 - local * 2.0, 5.2, 40.0),
+        2 => framing_camera(focus, 0.55 + local * 0.10, 15.0 - local * 2.0, 5.2, 40.0, pitch),
         // Plano de tribuna con teleobjetivo: la jugada vista desde la platea.
         _ => {
             let eye = Vec3::new(focus.x + local * 2.0 - 1.0, -26.0, 13.0);
-            Camera::new(eye, Vec3::new(focus.x, focus.y, 1.0), 22f32.to_radians())
+            Camera::in_pitch(pitch, eye, Vec3::new(focus.x, focus.y, 1.0), 22f32.to_radians())
         }
     };
-    clamp_replay_camera(camera)
+    clamp_replay_camera(pitch, camera)
 }
 
 /// Límites del ojo de una cámara de repetición.
@@ -1149,10 +1169,10 @@ pub fn replay_camera(ball: Vec2, scorer: Option<Vec2>, progress: f32) -> Camera 
 /// si la geometría del encuadre lo empuja, se acota en vez de dejar el cuadro
 /// sin cancha. Los valores actuales de los cuatro planos ya caen dentro, así que
 /// el acotado sólo actúa como red de seguridad ante cambios futuros.
-fn clamp_replay_camera(camera: Camera) -> Camera {
+fn clamp_replay_camera(pitch: PitchGeometry, camera: Camera) -> Camera {
     let eye = Vec3::new(
-        camera.eye.x.clamp(-30.0, PITCH_LENGTH + 30.0),
-        camera.eye.y.clamp(-30.0, PITCH_WIDTH + 30.0),
+        camera.eye.x.clamp(-30.0, pitch.length + 30.0),
+        camera.eye.y.clamp(-30.0, pitch.width + 30.0),
         camera.eye.z.clamp(1.6, 40.0),
     );
     Camera { eye, ..camera }
@@ -1170,7 +1190,18 @@ pub fn replay_camera_framed(
     progress: f32,
     spread: f32,
 ) -> Camera {
-    let base = replay_camera(ball, scorer, progress);
+    replay_camera_framed_in(PitchGeometry::STANDARD, ball, scorer, progress, spread)
+}
+
+/// Igual que [`replay_camera_framed`] sobre la cancha efectiva `pitch`.
+pub fn replay_camera_framed_in(
+    pitch: PitchGeometry,
+    ball: Vec2,
+    scorer: Option<Vec2>,
+    progress: f32,
+    spread: f32,
+) -> Camera {
+    let base = replay_camera_in(pitch, ball, scorer, progress);
     let spread = if spread.is_finite() {
         spread.clamp(2.0, 60.0)
     } else {
@@ -1185,11 +1216,12 @@ pub fn replay_camera_framed(
         return base;
     }
     let direction = (base.eye - base.target) * (1.0 / current);
-    clamp_replay_camera(Camera {
+    clamp_replay_camera(pitch, Camera {
         eye: base.target + direction * needed.min(80.0),
         target: base.target,
         fov_y: base.fov_y,
         near: base.near,
+        pitch,
     })
 }
 
@@ -1304,6 +1336,11 @@ pub fn draw_replay_badge(fb: &mut Framebuffer, badge: &ReplayBadge, time: f32) {
 
 /// Cámara de festejo: se acerca al autor del gol y va meciéndose a su alrededor.
 pub fn celebration_camera(scorer: Vec2, time: f32) -> Camera {
+    celebration_camera_in(PitchGeometry::STANDARD, scorer, time)
+}
+
+/// Igual que [`celebration_camera`] sobre la cancha efectiva `pitch`.
+pub fn celebration_camera_in(pitch: PitchGeometry, scorer: Vec2, time: f32) -> Camera {
     let time = non_negative(time);
     let swing = 0.35 + 0.55 * (time * 0.55).sin();
     // Plano medio del grupo que festeja: afuera del círculo de jugadores, a
@@ -1311,7 +1348,7 @@ pub fn celebration_camera(scorer: Vec2, time: f32) -> Camera {
     // la banda inferior del cartel de gol.
     let radius = 15.0 - 2.0 * smooth(time / 3.0);
     let height = 6.0 - 0.8 * smooth(time / 3.0);
-    framing_camera(scorer, swing, radius, height, 38.0)
+    framing_camera(scorer, swing, radius, height, 38.0, pitch)
 }
 
 /// Dibuja el cartel del festejo: banda inferior con "¡GOL!", equipo, goleador
@@ -2169,10 +2206,10 @@ mod tests {
             ] {
                 for progress in [f32::NAN, -1.0, 0.5, 7.0] {
                     let camera = replay_camera(ball, scorer, progress);
-                    let clamped_ball = pitch_point(ball);
+                    let clamped_ball = pitch_point_in(ball, PitchGeometry::STANDARD);
                     let focus = match scorer {
                         Some(scorer) if scorer.is_finite() => {
-                            let scorer = pitch_point(scorer);
+                            let scorer = pitch_point_in(scorer, PitchGeometry::STANDARD);
                             clamped_ball + (scorer - clamped_ball) * 0.6
                         }
                         _ => clamped_ball,

@@ -29,7 +29,7 @@ use rb_render::{
     InputEvent, Key, MouseButton, PlayerSprite, PostStyle, RefereeLook, StadiumStyle, Theme,
     WeatherStyle, Window,
 };
-use rb_sim::geometry::{PITCH_LENGTH, PITCH_WIDTH};
+use rb_sim::geometry::{GOAL_WIDTH, PITCH_LENGTH, PITCH_WIDTH};
 use rb_sim::{
     KeeperAction, MatchConfig, MatchEngine, MatchEvent, MatchEventKind, MatchPlayer, MatchScore,
     PlayInstruction, PlayKey, PlayKind, PlayRole, PlayerInput, RestartKind, SetPlay,
@@ -3740,6 +3740,9 @@ pub fn snapshot(world: World, dir: &str) -> io::Result<()> {
         snapshot_commentary(dir, &world, &engine, &mut match_fb)?;
         // HUD híbrido moderno, cámara del último tercio y sus costos.
         snapshot_hud_modern(dir, &world, &engine, &mut match_fb, home_color, away_color)?;
+        // Antes/después de la geometría compartida (4v4) y del reloj efectivo
+        // (mitades cortas): la presentación sigue a la simulación.
+        snapshot_pitch_clock_consistency(dir, &world, &ids, &mut match_fb)?;
         // Overlay de equipaciones (F4) encima del HUD: muestra que es un panel
         // que se abre sobre el partido y no una pantalla aparte.
         let (home, away) = friendly_teams(&state);
@@ -3837,6 +3840,8 @@ fn snapshot_wave3(
     let (half, clock) = crate::hud_rules::hud_clock(engine);
     legacy.half = half;
     legacy.clock_seconds = clock;
+    legacy.half_clock = engine.half_clock();
+    legacy.pitch = engine.pitch;
     legacy.stoppage_seconds = clock_added_time(engine);
     let mut rich = legacy.clone();
     crate::hud_rules::fill_hud(&mut rich, engine);
@@ -4253,6 +4258,117 @@ fn snapshot_wave3(
     Ok(())
 }
 
+/// Capturas antes/después de la geometría compartida y del reloj efectivo.
+///
+/// Un amistoso 4v4 (cancha escalada por el motor) y el HUD con mitades de 5'
+/// se dibujan dos veces con el mismo estado: la columna "antes" usa la
+/// presentación histórica (cancha reglamentaria y tabla fija de 45') y la
+/// "después" la geometría y el reloj que expone el motor. La diferencia entre
+/// ambas es exactamente la que corrigen los dos cambios de consistencia.
+fn snapshot_pitch_clock_consistency(
+    dir: &str,
+    world: &World,
+    ids: &[TeamId],
+    fb: &mut Framebuffer,
+) -> io::Result<()> {
+    use rb_core::geometry::PitchGeometry;
+    use rb_core::time::HalfClock;
+
+    // Amistoso 4v4 con mitades de 5' (el amistoso configura `half_minutes` así).
+    let mut rules = CompetitionRules::standard();
+    rules.match_minutes = 10;
+    let config = MatchConfig {
+        home: ids[0],
+        away: ids[1],
+        rules,
+        physics: world.physics,
+        seed: 13,
+    };
+    let mut engine = MatchEngine::new_with_format(world, config, rb_sim::MatchFormat::rush());
+    engine.set_human_team(Some(0));
+    engine.set_time_scale(20.0);
+    for _ in 0..300 {
+        engine.step(1.0 / 60.0);
+    }
+    let small = engine.pitch;
+    let kits = MatchKitColors::for_match(world, ids[0], ids[1]);
+    let sprites: Vec<PlayerSprite> = engine
+        .teams
+        .iter()
+        .enumerate()
+        .flat_map(|(team, squad)| {
+            squad
+                .players
+                .iter()
+                .filter(|player| player.on_pitch && !player.sent_off)
+                .map(move |player| {
+                    PlayerSprite::new(
+                        player.pos,
+                        player.number,
+                        if team == 0 { kits.home } else { kits.away },
+                    )
+                    .with_facing(player.facing)
+                })
+        })
+        .collect();
+    // 2T con 4:30 jugados de una mitad de 5': el reloj reglamentario diría 49'
+    // y el efectivo 9', con la barra de progreso al 90% en vez del 10%.
+    engine.clock.half = 2;
+    engine.clock.elapsed = engine.half_seconds() + 4.0 * 60.0 + 30.0;
+    let (half, seconds) = crate::hud_rules::hud_clock(&engine);
+    let camera_height = world.settings.camera_height;
+    for (name, pitch, clock) in [
+        ("before", PitchGeometry::STANDARD, HalfClock::STANDARD),
+        ("after", small, engine.half_clock()),
+    ] {
+        let camera = match_camera_in(CameraMode::Broadcast, engine.ball.pos, camera_height, pitch);
+        fb.clear(Color::rgb(18, 70, 34));
+        draw_match_view_at(fb, &camera, &StadiumStyle::default(), 0.0);
+        rb_render::draw_players(fb, &camera, &sprites);
+        write_bmp(fb, &format!("{dir}/4v4_pitch_{name}.bmp"))?;
+
+        let mut hud = HudState::new(engine.teams[0].name.clone(), engine.teams[1].name.clone());
+        hud.home_color = kits.home;
+        hud.away_color = kits.away;
+        hud.home_score = 1;
+        hud.away_score = 1;
+        hud.half = half;
+        hud.clock_seconds = seconds;
+        hud.half_clock = clock;
+        hud.pitch = pitch;
+        hud.stoppage_seconds = 60;
+        crate::hud_rules::fill_hud(&mut hud, &engine);
+        fb.clear(Color::rgb(18, 70, 34));
+        draw_match_view_at(fb, &camera, &StadiumStyle::default(), 0.0);
+        draw_hud(fb, &hud, &sprites, Some(engine.ball.pos));
+        write_bmp(fb, &format!("{dir}/short_halves_hud_{name}.bmp"))?;
+    }
+    // La misma escena por el pipeline real del partido (después).
+    let mut animator = PoseAnimator::new();
+    warm_up_animator(&mut animator, &engine, 20);
+    render_match(
+        fb,
+        &engine,
+        &engine.teams[0].name,
+        &engine.teams[1].name,
+        kits,
+        CameraMode::Broadcast,
+        camera_height,
+        engine.ball.pos,
+        ControlProfile::default(),
+        &rb_ui::MultiplayerSetup::default(),
+        0.0,
+        &[],
+        &mut animator,
+        1.0 / 60.0,
+        0.0,
+        0.0,
+        None,
+    );
+    write_bmp(fb, &format!("{dir}/4v4_match_full.bmp"))?;
+    Ok(())
+}
+
 /// Capturas y costos del HUD híbrido moderno y de la cámara con zoom de tercio.
 ///
 /// Deja en `dir` el partido con clima cálido y con lluvia fría, el plano del
@@ -4324,6 +4440,8 @@ fn snapshot_hud_modern(
     let (half, clock) = crate::hud_rules::hud_clock(&engine);
     hud.half = half;
     hud.clock_seconds = clock;
+    hud.half_clock = engine.half_clock();
+    hud.pitch = engine.pitch;
     hud.stoppage_seconds = clock_added_time(&engine);
     hud.attack_direction = if engine.teams[0].attacking_dir > 0.0 {
         1
@@ -12538,8 +12656,9 @@ fn play_match(
     } else {
         CameraMode::Broadcast
     };
-    // Foco suavizado de la cámara; arranca en el balón.
-    let mut camera_rig = CameraRig::new(engine.ball.pos);
+    // Foco suavizado de la cámara; arranca en el balón y se acota a la cancha
+    // efectiva del partido (4v4 juega en un campo reducido).
+    let mut camera_rig = CameraRig::new_in(engine.ball.pos, engine.pitch);
     // Plano activo con transición: al cambiar de cámara el plano se funde en
     // vez de cortar.
     let mut camera_shot = CameraShot::new(camera_mode);
@@ -14524,7 +14643,7 @@ fn start_celebration(
         .filter(|spot| Some(spot.number) != scorer_number)
         .map(|spot| (spot.number, spot.pos))
         .collect();
-    let plan = CelebrationPlan::for_goal(facts, scorer_pos, &teammates);
+    let plan = CelebrationPlan::for_goal_in(facts, scorer_pos, &teammates, engine.pitch);
     let duration = plan.duration;
     *celebration = Some(Celebration {
         team_name,
@@ -15241,11 +15360,12 @@ fn render_replay_framed(
     let spread = focus_override
         .map(|(_, spread)| spread)
         .unwrap_or_else(|| replay_spread(&frame.players, focus));
-    let camera = rb_render::replay_camera_framed(focus, None, progress, spread);
+    let camera = rb_render::replay_camera_framed_in(engine.pitch, focus, None, progress, spread);
     // Efectos de cámara de la repetición: DOF suave en el plano corto y estela
     // leve cuando la cámara barre rápido. Se hornean en el framebuffer, así el
     // camino software y el GPU (que sube esta misma textura) quedan iguales.
-    let previous_camera = rb_render::replay_camera_framed(
+    let previous_camera = rb_render::replay_camera_framed_in(
+        engine.pitch,
         focus,
         None,
         (progress - 0.02).max(0.0),
@@ -15325,6 +15445,8 @@ fn render_replay_framed(
     let (half, clock) = crate::hud_rules::hud_clock(engine);
     hud.half = half;
     hud.clock_seconds = clock;
+    hud.half_clock = engine.half_clock();
+    hud.pitch = engine.pitch;
     hud.stoppage_seconds = clock_added_time(engine);
     crate::hud_rules::fill_hud(&mut hud, engine);
     // El cartel de evento del HUD se apaga: la repetición ya tiene su propio
@@ -15435,16 +15557,22 @@ fn render_celebration(
     // Animación del goleador: puede correrse al banderín o deslizarse.
     let scorer_anim = plan.scorer_animation(elapsed, scorer_number);
     let scorer_now = celebration.scorer_pos + scorer_anim.pose.offset;
+    let pitch = engine.pitch;
     let scorer_now = Vec2::new(
-        scorer_now.x.clamp(0.0, PITCH_LENGTH),
-        scorer_now.y.clamp(0.0, PITCH_WIDTH),
+        scorer_now.x.clamp(0.0, pitch.length),
+        scorer_now.y.clamp(0.0, pitch.width),
     );
     // Los abrazos acompañan al goleador animado (si se corre al banderín o se
     // desliza, el grupo lo sigue en vez de quedarse en el lugar original).
     let companion_positions = plan.companion_positions_around(elapsed, scorer_now);
-    let group = rb_render::group_center(scorer_now, &companion_positions);
+    let group = rb_render::group_center_in(scorer_now, &companion_positions, pitch);
     // La cámara de transmisión se funde con la dirigida en medio segundo.
-    let base = match_camera(CameraMode::Broadcast, celebration.scorer_pos, camera_height);
+    let base = match_camera_in(
+        CameraMode::Broadcast,
+        celebration.scorer_pos,
+        camera_height,
+        engine.pitch,
+    );
     let directed = plan.camera_at(elapsed, scorer_now, group);
     let blend = rb_render::smoothstep(elapsed / 0.45);
     let camera = base.lerp(&directed, blend);
@@ -15626,7 +15754,7 @@ fn render_celebration(
         // Arcos y banderines con el mismo modelo y escala que el partido, y la
         // red del arco donde entró el gol oscilando con el festejo: la misma
         // reacción elástica del dibujo 2D aplicada a los vértices de la malla 3D.
-        let net_side = if celebration.frame.ball.x < PITCH_LENGTH * 0.5 {
+        let net_side = if celebration.frame.ball.x < pitch.length * 0.5 {
             0
         } else {
             1
@@ -16325,10 +16453,18 @@ fn render_shootout(
     let gpu_active = gpu_meshes.is_some();
     fb.clear(Color::rgb(18, 70, 34));
     // Cámara baja detrás del pateador: entran el jugador completo, el arco y el
-    // arquero en un plano de penal de transmisión.
-    let camera = Camera::new(
-        rb_render::Vec3::new(85.0, 33.0, 2.6),
-        rb_render::Vec3::new(103.0, 34.0, 1.5),
+    // arquero en un plano de penal de transmisión. Las distancias se miden
+    // desde la línea de fondo y el centro de la cancha efectiva (en 4v4 el arco
+    // está más cerca).
+    let pitch = engine.pitch;
+    let camera = Camera::in_pitch(
+        pitch,
+        rb_render::Vec3::new(
+            pitch.length - 20.0,
+            pitch.width * 0.5 - 1.0,
+            2.6,
+        ),
+        rb_render::Vec3::new(pitch.length - 2.0, pitch.width * 0.5, 1.5),
         42f32.to_radians(),
     );
     // El árbitro se dibuja en 3D con la malla del partido, no como figura 2D.
@@ -16381,12 +16517,24 @@ fn render_shootout(
     let keeper_pose = animator.sample(0xFFFF_0002, keeper_sim_pose, keeper_context, dt);
     let keeper_rig = animator.sample_rig(0xFFFF_0002, keeper_sim_pose, keeper_context, dt);
     let shooter = apply_pose(
-        PlayerSprite::new(Vec2::new(94.0, 34.0), 10, shooter_kit).with_facing(Vec2::new(1.0, 0.0)),
+        PlayerSprite::new(
+            Vec2::new(
+                pitch.length - pitch.penalty_spot_distance,
+                pitch.width * 0.5,
+            ),
+            10,
+            shooter_kit,
+        )
+        .with_facing(Vec2::new(1.0, 0.0)),
         shooter_pose,
     );
     let keeper = apply_pose(
-        PlayerSprite::new(Vec2::new(104.3, 34.0 + dive.y * 1.6), 1, keeper_kit)
-            .with_facing(Vec2::new(-1.0, 0.0)),
+        PlayerSprite::new(
+            Vec2::new(pitch.length - 0.7, pitch.width * 0.5 + dive.y * 1.6),
+            1,
+            keeper_kit,
+        )
+        .with_facing(Vec2::new(-1.0, 0.0)),
         keeper_pose,
     );
     // Jugadores 3D en la tanda, con el mismo modelo y camino que el partido.
@@ -16441,7 +16589,13 @@ fn render_shootout(
         // Arcos y banderines con el mismo modelo y escala que el partido.
         add_static_pitch_meshes(&mut scene);
         // Balón quieto en el punto del penal, con la misma esfera 3D.
-        scene.ball(Vec2::new(94.6, 34.0), 0.0);
+        scene.ball(
+            Vec2::new(
+                pitch.length - pitch.penalty_spot_distance + 0.6,
+                pitch.width * 0.5,
+            ),
+            0.0,
+        );
         scene.screen_bounds()
     };
     if !gpu_active {
@@ -16452,7 +16606,11 @@ fn render_shootout(
 
     // Mira sobre el arco.
     let viewport = (fb.width() as u32, fb.height() as u32);
-    let target = Vec2::new(105.0, (34.0 + aim.y * 3.2).clamp(29.0, 39.0));
+    let target = Vec2::new(
+        pitch.length,
+        (pitch.width * 0.5 + aim.y * 3.2)
+            .clamp(pitch.width * 0.5 - 5.0, pitch.width * 0.5 + 5.0),
+    );
     if let Some(projected) = camera.project(target, viewport) {
         let color = Color::rgb(255, 220, 60);
         let (px, py) = (projected.x as i32, projected.y as i32);
@@ -16765,8 +16923,14 @@ fn add_static_pitch_meshes_with_wind(
     time: f32,
 ) {
     let goal_frame = goal_frame_mesh();
-    let goal_y = PITCH_WIDTH / 2.0;
-    for (index, gx) in [0.0, PITCH_LENGTH].into_iter().enumerate() {
+    // La cancha efectiva del partido manda: en 4v4 el arco y los banderines se
+    // ubican en el campo reducido que simula el motor.
+    let pitch = scene.pitch();
+    let goal_y = pitch.width / 2.0;
+    // El marco 3D está modelado para el arco reglamentario: se escala con el
+    // ancho efectivo (en 4v4 el arco es más chico).
+    let goal_scale = pitch.goal_width / GOAL_WIDTH;
+    for (index, gx) in [0.0, pitch.length].into_iter().enumerate() {
         // La red cuelga detrás de la línea: el arco izquierdo la extiende hacia
         // -x y el derecho hacia +x (el marco es simétrico, así que el giro no
         // lo cambia).
@@ -16775,7 +16939,11 @@ fn add_static_pitch_meshes_with_wind(
         } else {
             -std::f32::consts::FRAC_PI_2
         };
-        let transform = rb_render::Transform3::new(rb_render::Vec3::new(gx, goal_y, 0.0), yaw, 1.0);
+        let transform = rb_render::Transform3::new(
+            rb_render::Vec3::new(gx, goal_y, 0.0),
+            yaw,
+            goal_scale,
+        );
         scene.mesh_untracked(&goal_frame, &transform);
         let net_mesh = match net {
             Some((side, reaction)) if side == index => {
@@ -16788,9 +16956,9 @@ fn add_static_pitch_meshes_with_wind(
     let corner_flag = rb_render::model3d::corner_flag_mesh_wind(time, wind);
     for (cx, cy) in [
         (0.0, 0.0),
-        (PITCH_LENGTH, 0.0),
-        (0.0, PITCH_WIDTH),
-        (PITCH_LENGTH, PITCH_WIDTH),
+        (pitch.length, 0.0),
+        (0.0, pitch.width),
+        (pitch.length, pitch.width),
     ] {
         let transform = rb_render::Transform3::at(rb_render::Vec3::new(cx, cy, 0.0));
         scene.mesh_untracked(&corner_flag, &transform);
@@ -16863,29 +17031,45 @@ fn render_match(
             .as_ref()
             .map(|view| view.attacking_dir)
             .unwrap_or(attack_direction as f32);
-        let goal = crate::setpiece_ui::attacking_goal(attacking_dir);
+        let goal = crate::setpiece_ui::attacking_goal_in(attacking_dir, engine.pitch);
         let targets: Vec<Vec2> = set_piece_view
             .as_ref()
             .map(|view| view.targets.iter().map(|target| target.world).collect())
             .unwrap_or_default();
-        // La cámara encuadra balón, arco y destinos de la jugada.
-        Camera::set_piece_action(engine.ball.pos, kind, goal, &targets)
+        // La cámara encuadra balón, arco y destinos de la jugada sobre la
+        // cancha efectiva del partido.
+        Camera::set_piece_action_in(engine.ball.pos, kind, goal, &targets, engine.pitch)
     };
     // En pelota parada, encuadre dedicado (se mezcla con la cámara normal).
     let camera = match engine.set_piece_kind() {
         Some(kind) => {
-            let base = camera_shot.camera_with_attack(view_focus, camera_height, attack_direction);
+            let base = camera_shot.camera_with_attack_in(
+                view_focus,
+                camera_height,
+                attack_direction,
+                engine.pitch,
+            );
             let close = set_piece_camera(set_piece_kind(kind));
             base.lerp(&close, 0.85)
         }
         // El penal rematado conserva el encuadre cercano mientras la pelota
         // está en juego: el resultado se ve en escena, no sólo en el marcador.
         None if engine.penalty_in_play() => {
-            let base = camera_shot.camera_with_attack(view_focus, camera_height, attack_direction);
+            let base = camera_shot.camera_with_attack_in(
+                view_focus,
+                camera_height,
+                attack_direction,
+                engine.pitch,
+            );
             let close = set_piece_camera(rb_render::SetPieceKind::Penalty);
             base.lerp(&close, 0.85)
         }
-        None => camera_shot.camera_with_attack(view_focus, camera_height, attack_direction),
+        None => camera_shot.camera_with_attack_in(
+            view_focus,
+            camera_height,
+            attack_direction,
+            engine.pitch,
+        ),
     };
     let weather = engine.weather();
     // Estilo del estadio con el marcador del partido en el jumbotrón y la
@@ -17147,6 +17331,8 @@ fn render_match(
     let (half, clock) = crate::hud_rules::hud_clock(engine);
     hud.half = half;
     hud.clock_seconds = clock;
+    hud.half_clock = engine.half_clock();
+    hud.pitch = engine.pitch;
     hud.stoppage_seconds = clock_added_time(engine);
     hud.attack_direction = if engine.teams[0].attacking_dir > 0.0 {
         1
@@ -19804,12 +19990,20 @@ impl CameraShot {
     }
 
     /// Como [`Self::camera`] pero con el zoom dinámico del último tercio según
-    /// el sentido de ataque (`1` a la derecha, `-1` a la izquierda).
-    fn camera_with_attack(&self, focus: Vec2, camera_height: f32, attack_direction: i8) -> Camera {
-        let target = match_camera_with_attack(self.mode, focus, camera_height, attack_direction);
+    /// el sentido de ataque (`1` a la derecha, `-1` a la izquierda), sobre la
+    /// cancha efectiva `pitch`.
+    fn camera_with_attack_in(
+        &self,
+        focus: Vec2,
+        camera_height: f32,
+        attack_direction: i8,
+        pitch: rb_core::geometry::PitchGeometry,
+    ) -> Camera {
+        let target =
+            match_camera_with_attack_in(self.mode, focus, camera_height, attack_direction, pitch);
         match self.from {
             Some(from) if self.blend < 1.0 => {
-                match_camera_with_attack(from, focus, camera_height, attack_direction)
+                match_camera_with_attack_in(from, focus, camera_height, attack_direction, pitch)
                     .lerp(&target, self.eased())
             }
             _ => target,
@@ -19840,11 +20034,11 @@ fn camera_focus(mode: CameraMode, ball: Vec2, controlled: Option<Vec2>) -> Vec2 
     }
 }
 
-/// Acota un punto al rectángulo de la cancha.
-fn clamp_to_pitch(point: Vec2) -> Vec2 {
+/// Acota un punto al rectángulo de la cancha efectiva.
+fn clamp_to_pitch(point: Vec2, pitch: rb_core::geometry::PitchGeometry) -> Vec2 {
     Vec2::new(
-        point.x.clamp(0.0, PITCH_LENGTH),
-        point.y.clamp(0.0, PITCH_WIDTH),
+        point.x.clamp(0.0, pitch.length),
+        point.y.clamp(0.0, pitch.width),
     )
 }
 
@@ -19856,21 +20050,30 @@ fn clamp_to_pitch(point: Vec2) -> Vec2 {
 #[derive(Debug, Clone, Copy)]
 struct CameraRig {
     focus: Vec2,
+    /// Cancha efectiva a la que se acota el foco.
+    pitch: rb_core::geometry::PitchGeometry,
 }
 
 impl CameraRig {
     /// Tiempo característico de respuesta, en segundos.
     const RESPONSE: f32 = 0.12;
 
+    #[cfg_attr(not(test), allow(dead_code))] // atajo de tests y capturas
     fn new(focus: Vec2) -> Self {
+        Self::new_in(focus, rb_core::geometry::PitchGeometry::STANDARD)
+    }
+
+    /// Como [`CameraRig::new`] pero acotando a la cancha efectiva `pitch`.
+    fn new_in(focus: Vec2, pitch: rb_core::geometry::PitchGeometry) -> Self {
         Self {
-            focus: clamp_to_pitch(focus),
+            focus: clamp_to_pitch(focus, pitch),
+            pitch,
         }
     }
 
     /// Acerca el foco al objetivo `dt` segundos después del paso anterior.
     fn update(&mut self, target: Vec2, dt: f32) {
-        let target = clamp_to_pitch(target);
+        let target = clamp_to_pitch(target, self.pitch);
         let t = 1.0 - (-dt.max(0.0) / Self::RESPONSE).exp();
         self.focus = self.focus.lerp(target, t);
     }
@@ -19883,13 +20086,32 @@ impl CameraRig {
 /// que la jugada no se agrande ni se achique de más cuando se va de un costado
 /// al otro.
 fn match_camera(mode: CameraMode, focus: Vec2, camera_height: f32) -> Camera {
-    let fx = focus.x.clamp(0.0, PITCH_LENGTH);
-    let fy = focus.y.clamp(-2.0, PITCH_WIDTH + 2.0);
+    match_camera_in(
+        mode,
+        focus,
+        camera_height,
+        rb_core::geometry::PitchGeometry::STANDARD,
+    )
+}
+
+/// Igual que [`match_camera`] sobre la cancha efectiva `pitch` del partido.
+///
+/// El foco se acota al campo que simula el motor (en 4v4, ~63 x 41 m) y el
+/// desplazamiento lateral se mide contra su ancho: la cámara acompaña la cancha
+/// real en vez de una reglamentaria imaginaria.
+fn match_camera_in(
+    mode: CameraMode,
+    focus: Vec2,
+    camera_height: f32,
+    pitch: rb_core::geometry::PitchGeometry,
+) -> Camera {
+    let fx = focus.x.clamp(0.0, pitch.length);
+    let fy = focus.y.clamp(-2.0, pitch.width + 2.0);
     let height = camera_height_meters(camera_height);
     let params = mode.params();
     // Desplazamiento lateral: la cámara acompaña al balón hacia su banda sin
     // meterse en la cancha.
-    let lateral = ((fy - PITCH_WIDTH * 0.5) * 0.16).clamp(-4.5, 4.5);
+    let lateral = ((fy - pitch.width * 0.5) * 0.16).clamp(-4.5, 4.5);
     let eye_y = params.eye_y + lateral;
     let eye_z = (height * params.height_factor).max(1.2);
     // Lente dinámica: cuando la jugada se va al costado opuesto la cámara se
@@ -19901,7 +20123,8 @@ fn match_camera(mode: CameraMode, focus: Vec2, camera_height: f32) -> Camera {
     // Las cámaras elevadas admiten lentes más abiertos: ven la cancha entera.
     let max_fov = if mode.is_elevated() { 52.0 } else { 40.0 };
     let fov = (params.fov_degrees / zoom).clamp(14.0, max_fov);
-    Camera::new(
+    Camera::in_pitch(
+        pitch,
         rb_render::Vec3::new(fx, eye_y, eye_z),
         rb_render::Vec3::new(fx, fy, 0.0),
         fov.to_radians(),
@@ -19911,18 +20134,36 @@ fn match_camera(mode: CameraMode, focus: Vec2, camera_height: f32) -> Camera {
 /// Como [`match_camera`] pero cerrando apenas el plano cuando la jugada entra
 /// al último tercio de ataque (zoom dinámico leve, ver
 /// [`rb_render::final_third_zoom`]).
+#[cfg_attr(not(test), allow(dead_code))] // atajo de tests y capturas
 fn match_camera_with_attack(
     mode: CameraMode,
     focus: Vec2,
     camera_height: f32,
     attack_direction: i8,
 ) -> Camera {
-    let camera = match_camera(mode, focus, camera_height);
+    match_camera_with_attack_in(
+        mode,
+        focus,
+        camera_height,
+        attack_direction,
+        rb_core::geometry::PitchGeometry::STANDARD,
+    )
+}
+
+/// Igual que [`match_camera_with_attack`] sobre la cancha efectiva `pitch`.
+fn match_camera_with_attack_in(
+    mode: CameraMode,
+    focus: Vec2,
+    camera_height: f32,
+    attack_direction: i8,
+    pitch: rb_core::geometry::PitchGeometry,
+) -> Camera {
+    let camera = match_camera_in(mode, focus, camera_height, pitch);
     if mode.is_elevated() {
         // Las cámaras aéreas ya encuadran toda la cancha: no se tocan.
         return camera;
     }
-    camera.zoomed(rb_render::final_third_zoom(focus, attack_direction))
+    camera.zoomed(rb_render::final_third_zoom_in(focus, attack_direction, pitch))
 }
 
 /// Clima determinista del partido según la semilla.
@@ -24591,6 +24832,105 @@ mod tests {
             let without = match_camera(mode, Vec2::new(100.0, 34.0), 20.0);
             assert_eq!(with.fov_y, without.fov_y, "{mode:?}");
         }
+    }
+
+    #[test]
+    fn small_sided_match_presentation_uses_the_engine_pitch() {
+        use rb_sim::geometry::PitchGeometry;
+
+        let world = World::sample();
+        let ids: Vec<TeamId> = world.teams.keys().copied().collect();
+        let config = MatchConfig {
+            home: ids[0],
+            away: ids[1],
+            rules: CompetitionRules::standard(),
+            physics: world.physics,
+            seed: 5,
+        };
+        let mut engine =
+            MatchEngine::new_with_format(&world, config, rb_sim::MatchFormat::rush());
+        for _ in 0..240 {
+            engine.step(1.0 / 60.0);
+        }
+        let small = engine.pitch;
+        assert!(small.length < PITCH_LENGTH && small.width < PITCH_WIDTH);
+
+        // La cámara del partido lleva la geometría efectiva del motor.
+        let camera = match_camera_in(CameraMode::Broadcast, engine.ball.pos, 20.0, small);
+        assert_eq!(camera.pitch, small);
+        // Y el foco se acota a esa cancha, no a la reglamentaria.
+        let rig = CameraRig::new_in(Vec2::new(1.0e4, 1.0e4), small);
+        assert_eq!(rig.focus, Vec2::new(small.length, small.width));
+
+        // Los jugadores ocupan la cancha dibujada a lo largo. Con la cámara del
+        // campo reducido, su posición normalizada dentro del campo proyectado
+        // se acerca a 1; con la cámara reglamentaria (el bug) se quedan a dos
+        // tercios de ella: agrupados en una esquina.
+        let spread = |camera: &Camera, pitch: PitchGeometry| -> f32 {
+            let corners = [
+                Vec2::new(0.0, 0.0),
+                Vec2::new(pitch.length, 0.0),
+                Vec2::new(0.0, pitch.width),
+                Vec2::new(pitch.length, pitch.width),
+            ];
+            let projected: Vec<_> = corners
+                .iter()
+                .map(|corner| camera.project(*corner, VIEWPORT).expect("esquina visible"))
+                .collect();
+            let min_x = projected.iter().map(|p| p.x).fold(f32::MAX, f32::min);
+            let max_x = projected.iter().map(|p| p.x).fold(f32::MIN, f32::max);
+            let mut spread = 0.0f32;
+            for team in &engine.teams {
+                for player in team.players.iter().filter(|p| p.on_pitch && !p.sent_off) {
+                    let p = camera.project(player.pos, VIEWPORT).expect("jugador visible");
+                    spread = spread.max((p.x - min_x) / (max_x - min_x));
+                }
+            }
+            spread
+        };
+        let effective = spread(&camera, small);
+        let regulation = spread(
+            &match_camera_in(CameraMode::Broadcast, engine.ball.pos, 20.0, PitchGeometry::STANDARD),
+            PitchGeometry::STANDARD,
+        );
+        assert!(
+            effective > 0.8,
+            "el 4v4 no ocupa la cancha dibujada: {effective}"
+        );
+        assert!(
+            regulation < 0.75,
+            "la cámara reglamentaria debería agrupar el 4v4 en una esquina: {regulation}"
+        );
+
+        // El radar (mapa lineal, sin perspectiva) sufre el mismo agrupamiento
+        // si se normaliza por la cancha reglamentaria en vez de la efectiva.
+        let radar = (20, 20, 220, 140);
+        let (ox, oy, pw, ph) = rb_render::pitch::radar_geometry(radar);
+        let radar_spread = |pitch: PitchGeometry| -> (f32, f32) {
+            let mut min = (f32::MAX, f32::MAX);
+            let mut max = (f32::MIN, f32::MIN);
+            for team in &engine.teams {
+                for player in team.players.iter().filter(|p| p.on_pitch && !p.sent_off) {
+                    let (px, py) = rb_render::pitch::radar_point_oriented(player.pos, radar, pitch);
+                    let fx = (px - ox) as f32 / pw as f32;
+                    let fy = (py - oy) as f32 / ph as f32;
+                    min = (min.0.min(fx), min.1.min(fy));
+                    max = (max.0.max(fx), max.1.max(fy));
+                }
+            }
+            (max.0 - min.0, max.1 - min.1)
+        };
+        let effective_radar = radar_spread(small);
+        assert!(
+            effective_radar.0 > 0.7 && effective_radar.1 > 0.3,
+            "el radar 4v4 no usa la geometría efectiva: {effective_radar:?}"
+        );
+        let regulation_radar = radar_spread(PitchGeometry::STANDARD);
+        assert!(
+            regulation_radar.0 < effective_radar.0 * 0.8
+                && regulation_radar.1 < effective_radar.1 * 0.8,
+            "el radar reglamentario debería agrupar el 4v4: {regulation_radar:?} vs {effective_radar:?}"
+        );
     }
 
     #[test]

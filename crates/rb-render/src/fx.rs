@@ -17,8 +17,7 @@ use rb_core::math::Vec2;
 use crate::color::Color;
 use crate::framebuffer::Framebuffer;
 use crate::pitch::{
-    corner_flags, Camera, Vec3, GOAL_NET_DEPTH, GOAL_POST_HEIGHT, GOAL_WIDTH, PITCH_LENGTH,
-    PITCH_WIDTH,
+    corner_flags, Camera, Vec3, GOAL_NET_DEPTH, GOAL_POST_HEIGHT,
 };
 use crate::raster3d::Lighting;
 
@@ -223,6 +222,15 @@ pub struct Puddle {
 /// charco entero cae sobre el césped. El orden es estable y no depende de la
 /// cámara. Con humedad (casi) nula devuelve una lista vacía.
 pub fn puddle_layout(style: &SurfaceStyle) -> Vec<Puddle> {
+    puddle_layout_in(style, rb_core::geometry::PitchGeometry::STANDARD)
+}
+
+/// Igual que [`puddle_layout`] sobre la cancha efectiva `pitch`: los charcos
+/// quedan sobre el césped que realmente se dibuja (en 4v4, el reducido).
+pub fn puddle_layout_in(
+    style: &SurfaceStyle,
+    pitch: rb_core::geometry::PitchGeometry,
+) -> Vec<Puddle> {
     let wetness = style.wetness();
     if wetness <= 0.02 || style.puddles == 0 {
         return Vec::new();
@@ -234,8 +242,8 @@ pub fn puddle_layout(style: &SurfaceStyle) -> Vec<Puddle> {
         let hr = hash_unit(style.seed, i, 37, 7);
         let hp = hash_unit(style.seed, i, 41, 9);
         let radius = (1.4 + hr * 3.4) * (0.45 + 0.55 * wetness);
-        let x = radius + hx * (PITCH_LENGTH - 2.0 * radius).max(0.0);
-        let y = radius + hy * (PITCH_WIDTH - 2.0 * radius).max(0.0);
+        let x = radius + hx * (pitch.length - 2.0 * radius).max(0.0);
+        let y = radius + hy * (pitch.width - 2.0 * radius).max(0.0);
         out.push(Puddle {
             center: Vec2::new(x, y),
             radius,
@@ -257,7 +265,7 @@ pub fn draw_wet_sheen(fb: &mut Framebuffer, camera: &Camera, style: &SurfaceStyl
     }
     let vp = viewport(fb);
     draw_far_reflection(fb, camera, vp, wetness);
-    for puddle in puddle_layout(style) {
+    for puddle in puddle_layout_in(style, camera.pitch) {
         draw_puddle(fb, camera, vp, puddle, wetness);
     }
     draw_structure_reflections(fb, camera, style);
@@ -279,7 +287,7 @@ pub fn draw_structure_reflections(fb: &mut Framebuffer, camera: &Camera, style: 
     }
     let vp = viewport(fb);
     // Contornos de charco: se calculan una vez y se reusan por cada reflejo.
-    let puddles: Vec<Vec<(i32, i32)>> = puddle_layout(style)
+    let puddles: Vec<Vec<(i32, i32)>> = puddle_layout_in(style, camera.pitch)
         .iter()
         .filter_map(|puddle| {
             puddle_polygon(
@@ -298,9 +306,10 @@ pub fn draw_structure_reflections(fb: &mut Framebuffer, camera: &Camera, style: 
 
     let post_color = Color::rgb(226, 234, 228);
     let net_color = Color::rgb(188, 202, 196);
-    for (line_x, inward) in [(0.0f32, 1.0f32), (PITCH_LENGTH, -1.0)] {
-        let y0 = (PITCH_WIDTH - GOAL_WIDTH) * 0.5;
-        let y1 = (PITCH_WIDTH + GOAL_WIDTH) * 0.5;
+    let pitch = camera.pitch;
+    for (line_x, inward) in [(0.0f32, 1.0f32), (pitch.length, -1.0)] {
+        let y0 = (pitch.width - pitch.goal_width) * 0.5;
+        let y1 = (pitch.width + pitch.goal_width) * 0.5;
         // Postes y travesaño.
         for y in [y0, y1] {
             reflect_segment(
@@ -437,13 +446,14 @@ fn point_in_polygon(point: (i32, i32), polygon: &[(i32, i32)]) -> bool {
 /// Es apenas un tinte azulado que separa la línea de banda lejana del césped;
 /// demasiado contraste y se lee como una mancha gris sobre la cancha.
 fn draw_far_reflection(fb: &mut Framebuffer, camera: &Camera, vp: (u32, u32), wetness: f32) {
-    let Some(far_mid) = camera.project(Vec2::new(PITCH_LENGTH * 0.5, PITCH_WIDTH), vp) else {
+    let pitch = camera.pitch;
+    let Some(far_mid) = camera.project(Vec2::new(pitch.length * 0.5, pitch.width), vp) else {
         return;
     };
-    let Some(left) = camera.project(Vec2::new(0.0, PITCH_WIDTH), vp) else {
+    let Some(left) = camera.project(Vec2::new(0.0, pitch.width), vp) else {
         return;
     };
-    let Some(right) = camera.project(Vec2::new(PITCH_LENGTH, PITCH_WIDTH), vp) else {
+    let Some(right) = camera.project(Vec2::new(pitch.length, pitch.width), vp) else {
         return;
     };
     let base = far_mid.y.round() as i32;
@@ -599,11 +609,12 @@ fn draw_glints(
     specular: f32,
 ) {
     let count = (8.0 + 20.0 * wetness) as u32;
+    let pitch = camera.pitch;
     for i in 0..count {
-        let x0 = hash_unit(seed, i, 101, 1) * PITCH_LENGTH;
-        let y = hash_unit(seed, i, 103, 2) * PITCH_WIDTH;
+        let x0 = hash_unit(seed, i, 101, 1) * pitch.length;
+        let y = hash_unit(seed, i, 103, 2) * pitch.width;
         let len = 1.2 + hash_unit(seed, i, 107, 3) * 3.6;
-        let x1 = (x0 + len).min(PITCH_LENGTH);
+        let x1 = (x0 + len).min(pitch.length);
         let Some(((sx0, sy0), (sx1, sy1))) =
             camera.project_segment(Vec2::new(x0, y), Vec2::new(x1, y), vp)
         else {
@@ -633,7 +644,8 @@ pub fn draw_aerial_haze(fb: &mut Framebuffer, camera: &Camera, strength: f32) {
         return;
     }
     let vp = viewport(fb);
-    let Some(far) = camera.project(Vec2::new(PITCH_LENGTH * 0.5, PITCH_WIDTH), vp) else {
+    let pitch = camera.pitch;
+    let Some(far) = camera.project(Vec2::new(pitch.length * 0.5, pitch.width), vp) else {
         return;
     };
     let base = far.y.round() as i32;

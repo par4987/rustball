@@ -20,7 +20,7 @@ use rb_core::math::Vec2;
 
 use crate::color::Color;
 use crate::framebuffer::Framebuffer;
-use crate::pitch::{radar_geometry, radar_point_oriented, Camera, Vec3, PITCH_LENGTH};
+use crate::pitch::{radar_geometry, radar_point_oriented, Camera, Vec3};
 use crate::text;
 
 /// Contorno oscuro de las piezas del HUD.
@@ -477,6 +477,9 @@ pub struct RadarModern<'a> {
     pub home_color: Color,
     /// Color del visitante.
     pub away_color: Color,
+    /// Cancha efectiva del partido: escala las marcas del radar igual que la
+    /// simulación.
+    pub pitch: rb_core::geometry::PitchGeometry,
 }
 
 impl<'a> RadarModern<'a> {
@@ -489,6 +492,7 @@ impl<'a> RadarModern<'a> {
             attack_direction: 1,
             home_color: Color::rgb(90, 170, 240),
             away_color: Color::rgb(240, 120, 90),
+            pitch: rb_core::geometry::PitchGeometry::STANDARD,
         }
     }
 
@@ -510,6 +514,12 @@ impl<'a> RadarModern<'a> {
     pub fn with_colors(mut self, home: Color, away: Color) -> Self {
         self.home_color = home;
         self.away_color = away;
+        self
+    }
+
+    /// Dibuja las marcas sobre la cancha efectiva del partido.
+    pub fn with_pitch(mut self, pitch: rb_core::geometry::PitchGeometry) -> Self {
+        self.pitch = pitch;
         self
     }
 }
@@ -585,7 +595,8 @@ pub fn draw_radar_modern(fb: &mut Framebuffer, rect: (i32, i32, i32, i32), radar
         line,
         0.25,
     );
-    let center_r = ((9.15 * pw as f32 / PITCH_LENGTH).round() as i32).max(1);
+    let center_r =
+        ((radar.pitch.center_circle_radius * pw as f32 / radar.pitch.length).round() as i32).max(1);
     fb.draw_circle_aa(ox + pw / 2, oy + ph / 2, center_r, line);
 
     // Sentido de ataque del local: chevron sobre la línea media.
@@ -617,7 +628,7 @@ pub fn draw_radar_modern(fb: &mut Framebuffer, rect: (i32, i32, i32, i32), radar
     // Estela primero: queda debajo del balón y de los jugadores.
     let mut previous: Option<(i32, i32)> = None;
     for (index, point) in radar.trail.iter().enumerate() {
-        let (px, py) = radar_point_oriented(*point, rect);
+        let (px, py) = radar_point_oriented(*point, rect, radar.pitch);
         if let Some(prev) = previous {
             let t = (index + 1) as f32 / radar.trail.len().max(1) as f32;
             fb.blend_line_aa(
@@ -634,7 +645,7 @@ pub fn draw_radar_modern(fb: &mut Framebuffer, rect: (i32, i32, i32, i32), radar
 
     // Local: triángulos apuntando hacia arriba.
     for player in radar.home {
-        let (px, py) = radar_point_oriented(*player, rect);
+        let (px, py) = radar_point_oriented(*player, rect, radar.pitch);
         let triangle = [(px, py - tri), (px - tri, py + tri), (px + tri, py + tri)];
         fb.fill_polygon(&triangle, radar.home_color);
         for i in 0..3 {
@@ -645,13 +656,13 @@ pub fn draw_radar_modern(fb: &mut Framebuffer, rect: (i32, i32, i32, i32), radar
     }
     // Visitante: círculos.
     for player in radar.away {
-        let (px, py) = radar_point_oriented(*player, rect);
+        let (px, py) = radar_point_oriented(*player, rect, radar.pitch);
         fb.fill_circle_aa(px, py, dot, radar.away_color);
         fb.draw_circle_aa(px, py, dot, OUTLINE);
     }
     // Balón: amarillo con brillo y contorno.
     if let Some(ball) = radar.ball {
-        let (bx, by) = radar_point_oriented(ball, rect);
+        let (bx, by) = radar_point_oriented(ball, rect, radar.pitch);
         fb.fill_circle_aa(bx, by, dot + 1, RADAR_BALL);
         fb.draw_circle_aa(bx, by, dot + 1, Color::rgb(64, 44, 0));
         fb.fill_circle_aa(bx - 1, by - 1, (dot / 2).max(1), Color::WHITE);
@@ -661,7 +672,7 @@ pub fn draw_radar_modern(fb: &mut Framebuffer, rect: (i32, i32, i32, i32), radar
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::pitch::PITCH_WIDTH;
+    use crate::pitch::{PITCH_LENGTH, PITCH_WIDTH};
 
     const W: usize = 1280;
     const H: usize = 720;

@@ -200,7 +200,7 @@ pub fn snapshot(engine: &MatchEngine) -> MatchDataSnapshot {
         away_name: engine.teams[1].short_name.clone(),
         score: [engine.teams[0].score, engine.teams[1].score],
         half,
-        minute: rb_render::format_match_minute(seconds, half),
+        minute: rb_render::format_match_minute(seconds, half, engine.half_clock()),
         phase: phase_label(engine),
         momentum,
         rows,
