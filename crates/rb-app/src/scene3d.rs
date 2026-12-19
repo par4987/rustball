@@ -90,14 +90,19 @@ impl Figure3D {
         self
     }
 
+    /// Alto proyectado de la figura en píxeles (0 si no se proyecta): es lo que
+    /// decide el nivel de detalle.
+    pub fn screen_height(&self, camera: &Camera, viewport: (u32, u32)) -> f32 {
+        camera
+            .project(self.position, viewport)
+            .map(|projected| PLAYER_HEIGHT * projected.scale)
+            .unwrap_or(0.0)
+    }
+
     /// Mezcla de niveles de detalle para el fundido cruzado: los pesos cambian
     /// suavemente en una banda de 8 px alrededor del umbral.
     pub fn lod_fade(&self, camera: &Camera, viewport: (u32, u32)) -> LodFade {
-        let height = camera
-            .project(self.position, viewport)
-            .map(|projected| PLAYER_HEIGHT * projected.scale)
-            .unwrap_or(0.0);
-        LodFade::for_screen_height(height)
+        LodFade::for_screen_height(self.screen_height(camera, viewport))
     }
 
     /// Altura y radio de la sombra que proyecta la figura en este cuadro.
@@ -351,7 +356,16 @@ impl<'a> Scene3D<'a> {
                 1.0,
             );
             let fade = figure.lod_fade(&self.camera, self.viewport);
-            let detail = fade.dominant();
+            // Close-up: a partir de ~200 px la cabeza se mira de cerca y se
+            // justifica el nivel facial fino. Es un superconjunto del alto y
+            // se elige fuera de la banda de fundido (56..64 px), así que nunca
+            // compite con la transición.
+            let height = figure.screen_height(&self.camera, self.viewport);
+            let detail = if PlayerDetail::closeup_for_screen_height(height) {
+                PlayerDetail::CloseUp
+            } else {
+                fade.dominant()
+            };
             let build = |detail| {
                 if figure.referee {
                     referee_mesh(&figure.rig, figure.kit, detail)
@@ -516,6 +530,44 @@ mod tests {
         let scene = Scene3D::new(&mut fb2, camera, None);
         assert!(scene.depth.is_some());
     }
+
+    /// Una figura muy cerca de la cámara pide el nivel de close-up (la cabeza
+    /// se mira de cerca); la misma figura lejos se queda en los niveles del
+    /// partido.
+    #[test]
+    fn close_figures_get_the_closeup_detail() {
+        let viewport = (1280u32, 720u32);
+        let rig = rig_for(PlayerPose::Idle, &GaitInput::default());
+        let figure_at = |position: Vec2| {
+            Figure3D::new(
+                position,
+                Vec2::new(1.0, 0.0),
+                Color::RED,
+                Color::WHITE,
+                PlayerBuild::neutral(),
+                rig,
+            )
+        };
+        let camera = Camera::new(
+            Vec3::new(0.0, 0.0, 1.6),
+            Vec3::new(1.0, 0.0, 1.2),
+            32f32.to_radians(),
+        );
+        let near = figure_at(Vec2::new(5.0, 0.0));
+        let near_height = near.screen_height(&camera, viewport);
+        assert!(
+            near_height > PlayerDetail::CLOSEUP_THRESHOLD,
+            "la figura cercana mide {near_height} px"
+        );
+        assert!(PlayerDetail::closeup_for_screen_height(near_height));
+        let far = figure_at(Vec2::new(80.0, 0.0));
+        let far_height = far.screen_height(&camera, viewport);
+        assert!(
+            !PlayerDetail::closeup_for_screen_height(far_height),
+            "la figura lejana mide {far_height} px"
+        );
+    }
+
     #[test]
     fn shadow_extent_follows_the_pose() {
         let standing = figure(PlayerPose::Idle, 0.0).shadow_extent();

@@ -707,6 +707,10 @@ pub fn skin_tone(number: u8, index: u32) -> Color {
 pub enum PlayerDetail {
     Low,
     High,
+    /// Primer plano: la figura ocupa cientos de píxeles y la cabeza se mira de
+    /// cerca (repetición, festejo, hoja de caras). Suma anillos al cráneo, un
+    /// juego de rasgos faciales fino y más volumen de pelo y barba.
+    CloseUp,
 }
 
 impl PlayerDetail {
@@ -717,14 +721,30 @@ impl PlayerDetail {
     /// ella se dibujan los dos niveles mezclados en vez de cortar en seco.
     pub const FADE_BAND: f32 = 8.0;
 
+    /// Alto en píxeles de la figura entera a partir del cual se usa el nivel de
+    /// close-up. La cabeza mide ~1/5 de la figura, así que a 200 px el rostro
+    /// ocupa ~35 px y rasgos de pocos milímetros (párpado, fosa nasal, labio)
+    /// empiezan a verse. No hay fundido en este umbral: el close-up es un
+    /// superconjunto del nivel alto, comparte todos sus rasgos y sólo agrega.
+    pub const CLOSEUP_THRESHOLD: f32 = 200.0;
+
     /// Elige el nivel dominante según el alto proyectado en pantalla.
     #[cfg(test)] // el juego usa LodFade (fundido cruzado); esto es el nivel seco.
     pub fn for_screen_height(pixels: f32) -> Self {
         LodFade::for_screen_height(pixels).dominant()
     }
 
+    /// `true` si el alto proyectado justifica el nivel de close-up.
+    pub fn closeup_for_screen_height(pixels: f32) -> bool {
+        pixels.is_finite() && pixels >= Self::CLOSEUP_THRESHOLD
+    }
+
+    fn is_closeup(self) -> bool {
+        self == PlayerDetail::CloseUp
+    }
+
     fn is_high(self) -> bool {
-        self == PlayerDetail::High
+        matches!(self, PlayerDetail::High | PlayerDetail::CloseUp)
     }
 
     /// Lados de los tubos de brazos y piernas.
@@ -749,7 +769,11 @@ impl PlayerDetail {
 
     /// Lados de la cabeza y del pelo.
     fn head_segments(self) -> usize {
-        if self.is_high() {
+        if self.is_closeup() {
+            // 16 lados: a distancia de retrato la faceta del cráneo se leería
+            // como un polígono y los rasgos quedarían flotando sobre ella.
+            16
+        } else if self.is_high() {
             8
         } else {
             6
@@ -1574,31 +1598,56 @@ pub fn player_mesh_with_kit(
     // --- Cabeza: cráneo, cara, pelo y barba ---
     let head = rig.head;
     let jaw = 0.94 + 0.12 * b.face + b.physique.jaw();
+    let closeup = detail.is_closeup();
     let head_indices: &[usize] = if high {
         &[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]
     } else {
         &[0, 3, 6, 9, 12]
     };
-    let head_rings: Vec<Ring> = head_indices
-        .iter()
-        .map(|index| {
-            let (z, depth, head_width) = HEAD_PROFILE[*index];
-            // La mandíbula se abre o se afina sólo en la mitad inferior.
-            let lower = (-z / 0.11).clamp(0.0, 1.0);
-            let factor = 1.0 + (jaw - 1.0) * lower;
-            Ring::vertical(
-                head + Vec3::new(0.0, 0.0, z * h),
-                depth * factor * h * HEAD_DEPTH_SCALE,
-                head_width * factor * h * HEAD_WIDTH_SCALE,
-            )
-        })
-        .collect();
+    let head_rings: Vec<Ring> = if closeup {
+        // Primer plano: se muestrea el perfil entre los anillos base. La
+        // frente, los pómulos y la mandíbula son curvas; con 13 anillos y una
+        // cámara de retrato se ven las facetas (la cara de bloque).
+        let samples = 25;
+        let first = HEAD_PROFILE[0].0;
+        let last = HEAD_PROFILE[HEAD_PROFILE.len() - 1].0;
+        (0..samples)
+            .map(|index| {
+                let t = index as f32 / (samples - 1) as f32;
+                let z = first + (last - first) * t;
+                // `head_profile_at` ya aplica el factor de mandíbula, así que
+                // el anillo interpolado coincide con la superficie que usan
+                // los rasgos de la cara (`head_surface`).
+                let (depth, head_width) = head_profile_at(z, jaw);
+                Ring::vertical(
+                    head + Vec3::new(0.0, 0.0, z * h),
+                    depth * h * HEAD_DEPTH_SCALE,
+                    head_width * h * HEAD_WIDTH_SCALE,
+                )
+            })
+            .collect()
+    } else {
+        head_indices
+            .iter()
+            .map(|index| {
+                let (z, depth, head_width) = HEAD_PROFILE[*index];
+                // La mandíbula se abre o se afina sólo en la mitad inferior.
+                let lower = (-z / 0.11).clamp(0.0, 1.0);
+                let factor = 1.0 + (jaw - 1.0) * lower;
+                Ring::vertical(
+                    head + Vec3::new(0.0, 0.0, z * h),
+                    depth * factor * h * HEAD_DEPTH_SCALE,
+                    head_width * factor * h * HEAD_WIDTH_SCALE,
+                )
+            })
+            .collect()
+    };
     mesh.extend(&loft(
         &head_rings,
         head_seg,
         |segment, band| {
             let front = (std::f32::consts::TAU * segment as f32 / head_seg as f32).cos();
-            let z = HEAD_PROFILE[head_indices[band]].0;
+            let z = (head_rings[band].center.z - head.z) / h.max(1e-4);
             // Estilos que cubren la mandíbula: sombra de barba sobre la piel.
             // El bigote solo no oscurece el mentón.
             let beard_covers_jaw = matches!(b.beard, 1 | 2 | 3 | 6);
@@ -1606,6 +1655,21 @@ pub fn player_mesh_with_kit(
                 // Sombra de barba sobre la piel: la barba incipiente es sólo
                 // sombra y la completa suma la cáscara del mentón.
                 skin.lerp(hair, if b.beard == 1 { 0.42 } else { 0.30 })
+            } else if closeup {
+                // Sombreado suave del rostro (no plano): el cráneo se aclara
+                // donde mira a cámara y cae hacia los costados; la frente es
+                // más clara que la mandíbula y los pómulos llevan un tono
+                // cálido. Cada tramo del loft es de un solo color, así que la
+                // variación por segmento y por anillo es la que redondea.
+                let facing = front.max(0.0);
+                let lateral = 1.0 - 0.12 * (1.0 - facing) * (1.0 - facing);
+                // De la mandíbula a la coronilla, continuo: un escalón por
+                // anillo se leería como una banda horizontal en la cara.
+                let vertical = 0.93 + 0.10 * ((z + 0.108) / 0.208).clamp(0.0, 1.0);
+                // Pómulos cálidos: campana suave a la altura del ojo.
+                let cheek = (-((z + 0.030) / 0.030).powi(2)).exp();
+                let warm = 1.0 + 0.022 * cheek * facing;
+                skin.shade((0.92 + 0.12 * facing) * lateral * vertical * warm)
             } else {
                 skin.shade(if z < -0.06 {
                     0.96
@@ -1620,16 +1684,19 @@ pub fn player_mesh_with_kit(
         Some(skin),
     ));
     if high {
-        face_features(
-            &mut mesh,
-            head,
-            h,
-            jaw,
-            skin,
-            hair,
-            &FaceParams::from_build(&b),
-            head_seg,
-        );
+        let params = FaceParams::from_build(&b);
+        face_features(&mut mesh, head, h, jaw, skin, hair, &params, head_seg);
+        if closeup {
+            face_closeup_details(
+                &mut mesh,
+                head,
+                h,
+                jaw,
+                skin,
+                &params,
+                head_seg,
+            );
+        }
     } else {
         // A lo lejos alcanza con ojos oscuros, pero el parpadeo también se ve:
         // el ojo se achata y se aclara hacia la piel.
@@ -2906,6 +2973,410 @@ fn face_features(
         }
     }
 }
+
+/// Rasgos finos de primer plano: la segunda capa de la cara, la que sólo se
+/// distingue a distancia de retrato.
+///
+/// [`face_features`] dibuja lo grueso con parches de dos triángulos. Acá se
+/// suma, sobre el mismo cráneo facetado, una capa de rasgos a escala legible:
+/// ojos redondeados con esclerótica, anillo del iris, iris y pupila, párpados
+/// con espesor, fosas nasales con alas, labios con arco de cupido, concha de la
+/// oreja y sombras suaves de pómulo, mandíbula y mentón. La línea de pelo la
+/// dibuja el casco de [`hair_volume`], que en close-up suma anillos.
+///
+/// Orden de profundidad: cada capa lleva un `forward` mayor que la que debe
+/// tapar (cuenca < esclerótica < anillo < iris < pupila < brillo). Ese orden es
+/// lo que evita el ojo saliente y el polígono invertido.
+fn face_closeup_details(
+    mesh: &mut Mesh3,
+    head: Vec3,
+    h: f32,
+    jaw: f32,
+    skin: Color,
+    p: &FaceParams,
+    segments: usize,
+) {
+    let surface =
+        |y: f32, z: f32, forward: f32| head_surface(head, h, jaw, y, z, forward, segments);
+    // Columnas de un parche: la cara es convexa, así que el interior de un
+    // cuadrilátero ancho es una cuerda por debajo de la superficie y el cráneo
+    // lo tapa a parches (manchas). Partirlo en columnas angostas reduce esa
+    // flecha con el cuadrado del ancho.
+    let columns = |width: f32| ((width / (0.006 * h)).ceil() as usize).clamp(1, 10);
+    // Parche rectangular que sigue la cara, con las esquinas proyectadas una
+    // por una y el tono variando apenas entre columnas (sombreado suave).
+    let patch =
+        |mesh: &mut Mesh3, y0: f32, y1: f32, z0: f32, z1: f32, forward: f32, color: Color| {
+            let (ya, yb) = (y0.min(y1), y0.max(y1));
+            let (za, zb) = (z0.min(z1), z0.max(z1));
+            let count = columns(yb - ya);
+            for index in 0..count {
+                let t0 = index as f32 / count as f32;
+                let t1 = (index + 1) as f32 / count as f32;
+                let left = ya + (yb - ya) * t0;
+                let right = ya + (yb - ya) * t1;
+                let shade = 1.0 + 0.02 * ((t0 + t1) * 0.5 - 0.5);
+                quad(
+                    mesh,
+                    surface(left, za, forward),
+                    surface(right, za, forward),
+                    surface(right, zb, forward),
+                    surface(left, zb, forward),
+                    color.shade(shade),
+                );
+            }
+        };
+    // Franja entre dos columnas con borde inferior y superior propios en cada
+    // una. Ordena las columnas para que el cuadrilátero nunca quede invertido
+    // (lado negativo) y la parte en tramos angostos como el parche.
+    let strip = |mesh: &mut Mesh3,
+                 y0: f32,
+                 y1: f32,
+                 bottom: (f32, f32),
+                 top: (f32, f32),
+                 forward: f32,
+                 color: Color| {
+        let (ya, yb, ba, bb, ta, tb) = if y0 <= y1 {
+            (y0, y1, bottom.0, bottom.1, top.0, top.1)
+        } else {
+            (y1, y0, bottom.1, bottom.0, top.1, top.0)
+        };
+        let count = columns(yb - ya);
+        for index in 0..count {
+            let t0 = index as f32 / count as f32;
+            let t1 = (index + 1) as f32 / count as f32;
+            let left = ya + (yb - ya) * t0;
+            let right = ya + (yb - ya) * t1;
+            quad(
+                mesh,
+                surface(left, ba + (bb - ba) * t0, forward),
+                surface(right, ba + (bb - ba) * t1, forward),
+                surface(right, ta + (tb - ta) * t1, forward),
+                surface(left, ta + (tb - ta) * t0, forward),
+                color,
+            );
+        }
+    };
+    // Disco elíptico facetado (iris, pupila, fosa): columnas cuyo alto sigue la
+    // elipse, así un ojo redondo no queda como un rectángulo.
+    let disc = |mesh: &mut Mesh3,
+                center: (f32, f32),
+                radius: (f32, f32),
+                forward: f32,
+                color: Color,
+                steps: usize| {
+        let steps = steps.max(2);
+        let half = |f: f32| radius.1 * (1.0 - f * f).max(0.0).sqrt();
+        for index in 0..steps {
+            let f0 = -1.0 + 2.0 * index as f32 / steps as f32;
+            let f1 = -1.0 + 2.0 * (index + 1) as f32 / steps as f32;
+            strip(
+                mesh,
+                center.0 + radius.0 * f0,
+                center.0 + radius.0 * f1,
+                (center.1 - half(f0), center.1 - half(f1)),
+                (center.1 + half(f0), center.1 + half(f1)),
+                forward,
+                color,
+            );
+        }
+    };
+
+    let eye_z = -0.010 * h;
+    let lid = skin.shade(0.88);
+    let lip = skin.lerp(Color::rgb(198, 116, 104), 0.34);
+    let open = (1.0 - p.blink).clamp(0.0, 1.0);
+    // Con el ojo cerrado los rasgos se tiñen de párpado en vez de desaparecer:
+    // el parpadeo no cambia la cantidad de triángulos.
+    let lid_of = |color: Color| color.lerp(lid, p.blink);
+
+    // --- Ojos ---
+    // Se redibuja el ojo completo por encima del de `face_features` (que queda
+    // tapado por profundidad): así esclerótica, iris y pupila tienen forma
+    // redondeada y los párpados espesor visible.
+    for side in [-1.0f32, 1.0] {
+        let y = side * p.eye_spacing;
+        let w = p.eye_width;
+        let ht = p.eye_height * (1.0 + side * 0.08 * p.asymmetry);
+        // Contorno del ojo abierto: óvalo ancho, más plano abajo.
+        let top = |f: f32| eye_z + ht * (0.95 - 0.30 * f * f) * open;
+        // Párpado superior con espesor: arranca por encima de la línea de
+        // pestañas que ya dibujó `face_features`, nunca encima del ojo.
+        for index in 0..3 {
+            let f0 = -1.0 + 2.0 * index as f32 / 3.0;
+            let f1 = -1.0 + 2.0 * (index + 1) as f32 / 3.0;
+            let thick = |f: f32| ht * (0.42 + 0.20 * (1.0 - f.abs()));
+            strip(
+                mesh,
+                y + f0 * w,
+                y + f1 * w,
+                (top(f0), top(f1)),
+                (top(f0) + thick(f0), top(f1) + thick(f1)),
+                0.0016,
+                lid_of(lid),
+            );
+        }
+        // Párpado inferior: bolsa fina debajo del ojo.
+        for index in 0..2 {
+            let f0 = if index == 0 { -1.0 } else { 0.0 };
+            let f1 = if index == 0 { 0.0 } else { 1.0 };
+            let bottom = |f: f32| eye_z - ht * (0.70 + 0.10 * (1.0 - f * f)) * open;
+            strip(
+                mesh,
+                y + f0 * w,
+                y + f1 * w,
+                (bottom(f0) - ht * 0.24, bottom(f1) - ht * 0.24),
+                (bottom(f0), bottom(f1)),
+                0.0014,
+                lid_of(lid.shade(0.97)),
+            );
+        }
+        // Anillo límbico y luz baja del iris: van detrás del iris que ya está
+        // dibujado, así sólo asoma el contorno.
+        disc(
+            mesh,
+            (y, eye_z),
+            (w * 0.56, ht * 0.72 * open),
+            0.0016,
+            lid_of(p.iris.shade(0.45)),
+            3,
+        );
+        disc(
+            mesh,
+            (y, eye_z - ht * 0.25 * open),
+            (w * 0.36, ht * 0.18 * open),
+            0.0020,
+            lid_of(p.iris.lerp(Color::rgb(190, 176, 140), 0.30)),
+            2,
+        );
+    }
+
+    // --- Nariz ---
+    let nose_w = p.nose_width;
+    // Dorso iluminado: más cerca de la cámara abajo, donde la nariz sobresale.
+    patch(
+        mesh,
+        -nose_w * 0.22,
+        nose_w * 0.22,
+        -0.004 * h,
+        0.012 * h,
+        0.0025,
+        skin.shade(1.04),
+    );
+    patch(
+        mesh,
+        -nose_w * 0.28,
+        nose_w * 0.28,
+        -0.024 * h,
+        -0.004 * h,
+        0.0060,
+        skin.shade(1.06),
+    );
+    for side in [-1.0f32, 1.0] {
+        // Fosa nasal: óvalo oscuro debajo de la punta.
+        disc(
+            mesh,
+            (side * nose_w * 0.40, -0.0345 * h),
+            (nose_w * 0.22, 0.0028 * h),
+            0.0068,
+            skin.shade(0.40),
+            3,
+        );
+        // Ala: luz arriba y sombra en el pliegue alar.
+        patch(
+            mesh,
+            side * nose_w * 0.62,
+            side * nose_w * 0.95,
+            -0.033 * h,
+            -0.027 * h,
+            0.0046,
+            skin.shade(0.99),
+        );
+        strip(
+            mesh,
+            side * nose_w * 0.60,
+            side * nose_w * 0.98,
+            (-0.039 * h, -0.034 * h),
+            (-0.033 * h, -0.028 * h),
+            0.0052,
+            skin.shade(0.82),
+        );
+    }
+    // Tabique y base de la nariz.
+    patch(
+        mesh,
+        -nose_w * 0.14,
+        nose_w * 0.14,
+        -0.0375 * h,
+        -0.031 * h,
+        0.0072,
+        skin.shade(0.62),
+    );
+    patch(
+        mesh,
+        -nose_w,
+        nose_w,
+        -0.043 * h,
+        -0.040 * h,
+        0.0035,
+        skin.shade(0.84),
+    );
+
+    // --- Boca ---
+    let mouth_z = -0.060 * h;
+    let mw = p.mouth_width;
+    let curve = p.mouth_curve * h * 0.0045;
+    let line = |f: f32| mouth_z + curve * f * f;
+    let lip_h = 0.0045 * h;
+    for index in 0..4 {
+        let f0 = -1.0 + 2.0 * index as f32 / 4.0;
+        let f1 = -1.0 + 2.0 * (index + 1) as f32 / 4.0;
+        // Labio superior: el centro sube (arco de cupido) y los extremos bajan.
+        let upper0 = line(f0) + lip_h * (0.70 + 0.30 * (1.0 - f0.abs()));
+        let upper1 = line(f1) + lip_h * (0.70 + 0.30 * (1.0 - f1.abs()));
+        strip(mesh, f0 * mw, f1 * mw, (line(f0), line(f1)), (upper0, upper1), 0.0030, lip.shade(0.92));
+        // Labio inferior: más lleno en el centro.
+        let lower0 = line(f0) - lip_h * (0.80 + 0.50 * (1.0 - f0.abs()));
+        let lower1 = line(f1) - lip_h * (0.80 + 0.50 * (1.0 - f1.abs()));
+        strip(mesh, f0 * mw, f1 * mw, (lower0, lower1), (line(f0), line(f1)), 0.0030, lip.shade(1.04));
+        // Línea de cierre de la boca.
+        strip(
+            mesh,
+            f0 * mw,
+            f1 * mw,
+            (line(f0) - 0.0007 * h, line(f1) - 0.0007 * h),
+            (line(f0) + 0.0007 * h, line(f1) + 0.0007 * h),
+            0.0036,
+            skin.shade(0.50),
+        );
+    }
+    // Brillito del labio inferior y sombras de las comisuras.
+    disc(
+        mesh,
+        (0.0, line(0.0) - lip_h * 0.55),
+        (mw * 0.30, lip_h * 0.22),
+        0.0038,
+        lip.shade(1.16),
+        3,
+    );
+    for side in [-1.0f32, 1.0] {
+        patch(
+            mesh,
+            side * mw * 0.94,
+            side * mw * 1.08,
+            line(1.0) - lip_h * 0.45,
+            line(1.0) + lip_h * 0.35,
+            0.0032,
+            skin.shade(0.60),
+        );
+    }
+
+    // --- Pómulos, sien, ojeras, mandíbula y mentón ---
+    for side in [-1.0f32, 1.0] {
+        let y = side * 0.050 * h;
+        // Luz del pómulo y hueco debajo, sin bultos que se hunden y con
+        // contraste bajo: un escalón de tono se ve como un rectángulo.
+        patch(
+            mesh,
+            y - 0.018 * h,
+            y + 0.018 * h,
+            -0.030 * h,
+            -0.018 * h,
+            0.0014,
+            skin.shade(1.012),
+        );
+        patch(
+            mesh,
+            y - 0.014 * h,
+            y + 0.014 * h,
+            -0.050 * h,
+            -0.034 * h,
+            0.0012,
+            skin.shade(0.985),
+        );
+        // Ojera suave justo debajo del ojo.
+        patch(
+            mesh,
+            y - 0.012 * h,
+            y + 0.012 * h,
+            -0.026 * h,
+            -0.018 * h,
+            0.0010,
+            skin.shade(0.965),
+        );
+        // Mandíbula: sombra que sigue el borde inferior del cráneo desde la
+        // oreja al mentón.
+        for (t0, t1, edge) in
+            [(0.0f32, 0.35, -0.058f32), (0.35, 0.7, -0.078), (0.7, 1.0, -0.094)]
+        {
+            let y0 = side * (0.064 - 0.048 * t0) * h;
+            let y1 = side * (0.064 - 0.048 * t1) * h;
+            patch(
+                mesh,
+                y0,
+                y1,
+                edge * h,
+                (edge + 0.007) * h,
+                0.0012,
+                skin.shade(0.98),
+            );
+        }
+    }
+    // Mentón con su surco.
+    patch(
+        mesh,
+        -0.012 * h,
+        0.012 * h,
+        -0.092 * h,
+        -0.082 * h,
+        0.0014,
+        skin.shade(1.012),
+    );
+    patch(
+        mesh,
+        -0.014 * h,
+        0.014 * h,
+        -0.070 * h,
+        -0.064 * h,
+        0.0010,
+        skin.shade(0.98),
+    );
+
+    // --- Orejas: concha, hélice y trago ---
+    // Esferas chatas en vez de parches: la oreja mira de costado y un parche
+    // frontal quedaría de canto (polígono invertido).
+    for side in [-1.0f32, 1.0] {
+        let size = p.ear_size;
+        // Concha: cuenco interno más oscuro.
+        mesh.extend_translated(
+            &Mesh3::sphere(1.0, 2, 4, skin.shade(0.78)).scaled(Vec3::new(
+                0.006 * h * size,
+                0.004 * h * size,
+                0.011 * h * size,
+            )),
+            head + Vec3::new(-0.006 * h, side * 0.084 * h, -0.004 * h),
+        );
+        // Hélice: borde del pabellón, un anillo fino más claro por detrás.
+        mesh.extend_translated(
+            &Mesh3::sphere(1.0, 2, 4, skin.shade(1.02)).scaled(Vec3::new(
+                0.004 * h * size,
+                0.003 * h * size,
+                0.014 * h * size,
+            )),
+            head + Vec3::new(-0.011 * h, side * 0.079 * h, -0.002 * h),
+        );
+        // Trago: bulto delante del conducto auditivo.
+        mesh.extend_translated(
+            &Mesh3::sphere(1.0, 2, 3, skin.shade(0.94)).scaled(Vec3::new(
+                0.004 * h * size,
+                0.004 * h * size,
+                0.005 * h * size,
+            )),
+            head + Vec3::new(-0.004 * h, side * 0.082 * h, -0.008 * h),
+        );
+    }
+}
+
 /// Casco corto parejo: la base de varios peinados (corto, moño, trenzas,
 /// rapado parcial).
 fn short_cap(head: Vec3, h: f32) -> Vec<Ring> {
@@ -2940,7 +3411,8 @@ fn short_cap(head: Vec3, h: f32) -> Vec<Ring> {
 /// pelo con espesor real, en vez de un casco flotante sobre la coronilla.
 fn hair_volume(mesh: &mut Mesh3, head: Vec3, h: f32, build: &PlayerBuild, detail: PlayerDetail) {
     let hair = build.hair;
-    let high = detail == PlayerDetail::High;
+    let high = detail.is_high();
+    let closeup = detail.is_closeup();
     let mut rings: Vec<Ring> = Vec::new();
     match build.hair_style {
         6 => return, // pelado
@@ -3153,7 +3625,42 @@ fn hair_volume(mesh: &mut Mesh3, head: Vec3, h: f32, build: &PlayerBuild, detail
                 },
             );
         }
-    } // El pelo acompaña la forma real del cráneo (más profundo que ancho).
+    }
+    if closeup {
+        // Primer plano: se subdividen los anillos y se abomba cada tramo. El
+        // casco deja de tener facetas horizontales y gana el volumen irregular
+        // de los mechones en vez de una calota lisa pegada al cráneo.
+        let mut dense: Vec<Ring> = Vec::with_capacity(rings.len() * 3);
+        for (pair_index, pair) in rings.windows(2).enumerate() {
+            let (a, b) = (pair[0], pair[1]);
+            dense.push(a);
+            for step in 1..3 {
+                let t = step as f32 / 3.0;
+                // El primer tramo es la línea de pelo, escondida dentro del
+                // cráneo en la frente: ahí no se abomba o el pelo asomaría
+                // como motas oscuras sobre la piel.
+                let bulge = if pair_index == 0 {
+                    1.0
+                } else {
+                    1.0 + 0.02 * (std::f32::consts::PI * t).sin()
+                };
+                dense.push(Ring {
+                    center: a.center + (b.center - a.center) * t,
+                    u: a.u,
+                    v: a.v,
+                    ru: (a.ru + (b.ru - a.ru) * t) * bulge,
+                    rv: (a.rv + (b.rv - a.rv) * t) * bulge,
+                });
+            }
+        }
+        if let Some(last) = rings.last() {
+            dense.push(*last);
+        }
+        if dense.len() >= 2 {
+            rings = dense;
+        }
+    }
+    // El pelo acompaña la forma real del cráneo (más profundo que ancho).
     for ring in &mut rings {
         ring.ru *= HEAD_DEPTH_SCALE;
         ring.rv *= HEAD_WIDTH_SCALE;
@@ -3161,12 +3668,25 @@ fn hair_volume(mesh: &mut Mesh3, head: Vec3, h: f32, build: &PlayerBuild, detail
     let last = rings.len().saturating_sub(1);
     mesh.extend(&loft(
         &rings,
-        if high { 8 } else { 6 },
-        |_, band| {
+        if closeup {
+            12
+        } else if high {
+            8
+        } else {
+            6
+        },
+        |segment, band| {
             // Raíz oscura abajo y mechones más claros arriba: el degradé da
             // volumen sin geometría extra.
             let t = band as f32 / last.max(1) as f32;
-            hair.shade(0.90 + 0.14 * t)
+            if closeup {
+                // Variación por mechón: el pelo nunca es un plano de un solo
+                // tono y es lo que rompe el efecto casco de cerca.
+                let strand = ((segment * 3 + band * 5) % 4) as f32 / 3.0 - 0.5;
+                hair.shade(0.86 + 0.18 * t + 0.07 * strand)
+            } else {
+                hair.shade(0.90 + 0.14 * t)
+            }
         },
         None,
         Some(hair.shade(0.86)),
@@ -3282,12 +3802,19 @@ fn beard_volume(
     if beard == 0 || beard == 1 {
         return;
     }
-    let high = detail == PlayerDetail::High;
-    let segments = if high { 8 } else { 6 };
+    let high = detail.is_high();
+    let closeup = detail.is_closeup();
+    let segments = if closeup {
+        12
+    } else if high {
+        8
+    } else {
+        6
+    };
     // Los anillos quedan siempre por debajo de la boca: la barba cubre el
     // mentón y la mandíbula y deja los labios a la vista. Cada estilo combina
     // una cáscara distinta con el bigote.
-    let heights: &[f32] = match beard {
+    let base_heights: &[f32] = match beard {
         // Bigote y perilla: cáscara corta sobre el mentón.
         3 => &[-0.106, -0.094, -0.080],
         // Bigote solo: sin cáscara.
@@ -3298,6 +3825,19 @@ fn beard_volume(
         6 => &[-0.108, -0.096, -0.082],
         _ if high => &[-0.108, -0.098, -0.088, -0.078],
         _ => &[-0.108, -0.092, -0.076],
+    };
+    // Primer plano: un anillo intermedio por tramo para que la barba sea una
+    // cáscara curva y no tres discos apilados.
+    let heights: Vec<f32> = if closeup && base_heights.len() >= 2 {
+        let mut dense = Vec::with_capacity(base_heights.len() * 2);
+        for pair in base_heights.windows(2) {
+            dense.push(pair[0]);
+            dense.push((pair[0] + pair[1]) * 0.5);
+        }
+        dense.push(*base_heights.last().unwrap_or(&-0.08));
+        dense
+    } else {
+        base_heights.to_vec()
     };
     if !heights.is_empty() {
         let rings: Vec<Ring> = heights
@@ -3316,7 +3856,17 @@ fn beard_volume(
         mesh.extend(&loft(
             &rings,
             segments,
-            |_, band| hair.shade(if band == 0 { 0.84 } else { 0.95 }),
+            |segment, band| {
+                if closeup {
+                    // Mechones: variación por anillo y por lado, más oscura en
+                    // la raíz y más clara en la punta.
+                    let t = band as f32 / (rings.len() - 1).max(1) as f32;
+                    let strand = ((segment * 5 + band * 3) % 4) as f32 / 3.0 - 0.5;
+                    hair.shade(0.84 + 0.14 * t + 0.06 * strand)
+                } else {
+                    hair.shade(if band == 0 { 0.84 } else { 0.95 })
+                }
+            },
             None,
             Some(hair.shade(0.80)),
         ));
@@ -3343,6 +3893,46 @@ fn beard_volume(
             ),
             hair.shade(0.90),
         );
+        if closeup {
+            // Dos mitades con brillo distinto y una línea de sombra debajo:
+            // de cerca el bigote deja de ser un rectángulo.
+            for side in [-1.0f32, 1.0] {
+                let inner = moustache.y + side * half_width * 0.08;
+                let outer = moustache.y + side * half_width * 0.95;
+                quad(
+                    mesh,
+                    Vec3::new(moustache.x, inner, moustache.z - drop * 0.7),
+                    Vec3::new(moustache.x, outer, moustache.z - drop),
+                    Vec3::new(moustache.x, outer * 0.98, moustache.z + 0.004 * h),
+                    Vec3::new(moustache.x, inner, moustache.z + 0.0055 * h),
+                    hair.shade(0.94).lerp(hair.shade(0.82), 0.35),
+                );
+            }
+            quad(
+                mesh,
+                Vec3::new(
+                    moustache.x + 0.0015 * h,
+                    moustache.y - half_width * 0.80,
+                    moustache.z - drop - 0.0015 * h,
+                ),
+                Vec3::new(
+                    moustache.x + 0.0015 * h,
+                    moustache.y + half_width * 0.80,
+                    moustache.z - drop - 0.0015 * h,
+                ),
+                Vec3::new(
+                    moustache.x + 0.0015 * h,
+                    moustache.y + half_width * 0.80,
+                    moustache.z - drop,
+                ),
+                Vec3::new(
+                    moustache.x + 0.0015 * h,
+                    moustache.y - half_width * 0.80,
+                    moustache.z - drop,
+                ),
+                hair.shade(0.45),
+            );
+        }
     }
 }
 
@@ -3811,6 +4401,90 @@ mod tests {
         assert_eq!(PlayerDetail::for_screen_height(60.0), PlayerDetail::High);
         assert_eq!(PlayerDetail::for_screen_height(180.0), PlayerDetail::High);
         assert_eq!(PlayerDetail::for_screen_height(f32::NAN), PlayerDetail::Low);
+    }
+
+    /// El close-up se pide por tamaño en pantalla, conserva todo lo del nivel
+    /// alto y no altera la elección del LOD normal (que sigue en 60 px).
+    #[test]
+    fn closeup_level_follows_screen_size() {
+        assert!(!PlayerDetail::closeup_for_screen_height(199.0));
+        assert!(PlayerDetail::closeup_for_screen_height(200.0));
+        assert!(PlayerDetail::closeup_for_screen_height(900.0));
+        assert!(!PlayerDetail::closeup_for_screen_height(f32::NAN));
+        assert!(PlayerDetail::CloseUp.is_high());
+        assert!(PlayerDetail::CloseUp.is_closeup());
+        assert!(!PlayerDetail::High.is_closeup());
+        assert_eq!(PlayerDetail::CloseUp.head_segments(), 16);
+        assert_eq!(PlayerDetail::High.head_segments(), 8);
+        // El LOD de siempre no se mueve: a 180 px sigue siendo alto.
+        assert_eq!(PlayerDetail::for_screen_height(180.0), PlayerDetail::High);
+    }
+
+    /// El close-up tiene presupuesto propio, aparte del del partido: sólo se
+    /// elige para figuras grandes en pantalla (repetición, festejo, primer
+    /// plano), así que puede costar más que el nivel alto sin tocar los techos
+    /// de Low/High que verifican los otros tests.
+    #[test]
+    fn closeup_has_its_own_triangle_budget() {
+        let rig = rig_for(
+            SimPose::Run,
+            &GaitInput {
+                speed: 6.0,
+                phase: 0.4,
+                ..GaitInput::default()
+            },
+        );
+        // Peor caso razonable: pelo con volumen, barba completa, nombre y
+        // accesorios.
+        let dressed = PlayerBuild {
+            dorsal: 88,
+            name: ShirtName::new("RODRIGUEZ"),
+            captain: true,
+            patch: true,
+            bandage: true,
+            ankle_tape: true,
+            dirt: 0.8,
+            sweat: 0.8,
+            hair_style: 5,
+            beard: 2,
+            ..PlayerBuild::neutral()
+        };
+        let high = player_mesh(&rig, Color::RED, SKIN, &dressed, PlayerDetail::High);
+        let closeup = player_mesh(&rig, Color::RED, SKIN, &dressed, PlayerDetail::CloseUp);
+        assert!(closeup.is_valid(), "malla de close-up inválida");
+        assert!(
+            closeup.triangle_count() > high.triangle_count(),
+            "el close-up no agrega detalle: {} vs {}",
+            closeup.triangle_count(),
+            high.triangle_count()
+        );
+        // Presupuesto documentado del close-up: una repetición dibuja pocas
+        // figuras de este tamaño, no las 22 del partido.
+        assert!(
+            closeup.triangle_count() <= 6000,
+            "close-up demasiado caro: {} triángulos",
+            closeup.triangle_count()
+        );
+        // Todos los peinados y barbas entran en el mismo techo.
+        for hair_style in 0..12u8 {
+            for beard in 0..7u8 {
+                let build = PlayerBuild {
+                    hair_style,
+                    beard,
+                    ..PlayerBuild::neutral()
+                };
+                let mesh = player_mesh(&rig, Color::RED, SKIN, &build, PlayerDetail::CloseUp);
+                assert!(
+                    mesh.is_valid(),
+                    "peinado {hair_style} barba {beard}: malla inválida"
+                );
+                assert!(
+                    mesh.triangle_count() <= 6000,
+                    "peinado {hair_style} barba {beard}: {} triángulos",
+                    mesh.triangle_count()
+                );
+            }
+        }
     }
 
     /// El fade de LOD cruza suavemente: el peso del nivel alto nunca baja al
@@ -4523,7 +5197,12 @@ mod tests {
                 ..GaitInput::default()
             },
         );
-        for detail in DETAILS {
+        let all_details = [
+            PlayerDetail::Low,
+            PlayerDetail::High,
+            PlayerDetail::CloseUp,
+        ];
+        for detail in all_details {
             let mesh = player_mesh(&rig, Color::RED, SKIN, &PlayerBuild::neutral(), detail);
             println!(
                 "{detail:?}: {} triángulos, {} vértices",
@@ -4545,7 +5224,7 @@ mod tests {
             beard: 2,
             ..PlayerBuild::neutral()
         };
-        for detail in DETAILS {
+        for detail in all_details {
             let mesh = player_mesh(&rig, Color::RED, SKIN, &dressed, detail);
             println!(
                 "Partido {detail:?} (nombre + accesorios + suciedad): {} triángulos",
@@ -4573,6 +5252,31 @@ mod tests {
         }
         let per_frame = start.elapsed().as_secs_f64() * 1000.0 / frames as f64;
         println!("22 jugadores High: {per_frame:.2} ms/cuadro");
+
+        // Close-up: una repetición dibuja pocas figuras a este nivel (la que se
+        // enfoca y como mucho un par más), no las 22 del partido. Se mide el
+        // costo de armar 3 mallas de close-up por cuadro para comparar.
+        let frames = 300;
+        let start = std::time::Instant::now();
+        for frame in 0..frames {
+            let gait = GaitInput {
+                speed: 6.0,
+                phase: frame as f32 * 0.1,
+                ..GaitInput::default()
+            };
+            let rig = rig_for(SimPose::Run, &gait);
+            for _ in 0..3 {
+                let _ = player_mesh(
+                    &rig,
+                    Color::RED,
+                    SKIN,
+                    &dressed,
+                    PlayerDetail::CloseUp,
+                );
+            }
+        }
+        let per_frame = start.elapsed().as_secs_f64() * 1000.0 / frames as f64;
+        println!("3 jugadores CloseUp: {per_frame:.2} ms/cuadro");
 
         // Fundido de LOD: dentro de la banda se dibujan las dos mallas (la
         // completa opaca y la liviana mezclada encima). Se mide el costo del par

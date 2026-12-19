@@ -2540,7 +2540,11 @@ pub fn snapshot(world: World, dir: &str) -> io::Result<()> {
                 break;
             }
         }
-        if captured {
+        // Bloque de QA del modelo 3D. Sólo la captura de `setpiece.bmp` depende
+        // de que el partido de muestra llegue a un balón parado; las hojas de
+        // jugadores, caras, expresiones, manos y cámara se generan siempre.
+        {
+            if captured {
             let mut set_piece_fb = Framebuffer::new(1280, 720);
             let mut set_piece_animator = PoseAnimator::new();
             render_match(
@@ -2563,6 +2567,7 @@ pub fn snapshot(world: World, dir: &str) -> io::Result<()> {
                 None,
             );
             write_bmp(&set_piece_fb, &format!("{dir}/setpiece.bmp"))?;
+            }
 
             // Jugadores 3D sobre la cancha (QA del rasterizador).
             let mut players3d = Framebuffer::new(1280, 720);
@@ -2792,7 +2797,9 @@ pub fn snapshot(world: World, dir: &str) -> io::Result<()> {
                     kit,
                     crate::player_model::skin_tone(number, index as u32),
                     &build,
-                    crate::player_model::PlayerDetail::High,
+                    // Hoja de cuerpos en primer plano: usa el nivel de close-up
+                    // (cráneo con más anillos y rasgos faciales finos).
+                    crate::player_model::PlayerDetail::CloseUp,
                 );
                 let transform =
                     rb_render::Transform3::new(rb_render::Vec3::new(px, py, 0.0), yaw, 1.0);
@@ -2934,7 +2941,9 @@ pub fn snapshot(world: World, dir: &str) -> io::Result<()> {
                     kit,
                     crate::player_model::skin_tone(number, index as u32),
                     &build,
-                    crate::player_model::PlayerDetail::High,
+                    // Hoja de caras: es un primer plano, así que usa el nivel
+                    // facial fino (párpados, iris, fosas nasales, labios).
+                    crate::player_model::PlayerDetail::CloseUp,
                 );
                 let transform =
                     rb_render::Transform3::new(rb_render::Vec3::new(px, py, 0.0), yaw, 1.0);
@@ -3010,7 +3019,8 @@ pub fn snapshot(world: World, dir: &str) -> io::Result<()> {
                     home_color,
                     crate::player_model::skin_tone(5, index as u32),
                     &build,
-                    crate::player_model::PlayerDetail::High,
+                    // Hoja de expresiones: mismo primer plano que las caras.
+                    crate::player_model::PlayerDetail::CloseUp,
                 );
                 let transform = rb_render::Transform3::new(
                     rb_render::Vec3::new(px, py, 0.0),
@@ -21580,6 +21590,75 @@ mod tests {
         assert_eq!(frame.players.len(), 22);
         assert_eq!(frame.ball, engine.ball.pos);
         assert!(frame.players.iter().filter(|p| p.keeper).count() == 2);
+    }
+
+    /// Captura de control, a demanda: rostros grandes para revisar a ojo el
+    /// detalle de close-up contra el nivel alto. `cargo test -p rb-app
+    /// --offline face_closeup_qa -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn face_closeup_qa() {
+        // El test corre con el directorio del crate como cwd: las capturas van
+        // al target del workspace.
+        let out = concat!(env!("CARGO_MANIFEST_DIR"), "/../../target");
+        for (detail, name) in [
+            (
+                crate::player_model::PlayerDetail::High,
+                "face_qa_high.bmp",
+            ),
+            (
+                crate::player_model::PlayerDetail::CloseUp,
+                "face_qa_closeup.bmp",
+            ),
+        ] {
+            let file = format!("{out}/{name}");
+            let mut fb = Framebuffer::new(960, 720);
+            let mut depth = rb_render::DepthBuffer::new(960, 720);
+            let camera = Camera::new(
+                rb_render::Vec3::new(52.5, 32.55, 1.58),
+                rb_render::Vec3::new(52.5, 34.0, 1.58),
+                30f32.to_radians(),
+            );
+            for index in 0..3u8 {
+                let mut build =
+                    crate::player_model::PlayerBuild::for_player(5 + index, 68, 76, false);
+                build.face = 0.15 + 0.35 * index as f32;
+                build.expression =
+                    crate::player_model::Expression::ALL[index as usize % 4];
+                build.hair_style = [0u8, 5, 3][index as usize];
+                build.beard = [0u8, 2, 6][index as usize];
+                let rig = crate::player_rig::rig_for(
+                    rb_sim::PlayerPose::Idle,
+                    &crate::player_rig::GaitInput {
+                        speed: 0.2,
+                        time: index as f32 * 0.9,
+                        ..crate::player_rig::GaitInput::default()
+                    },
+                );
+                let mesh = crate::player_model::player_mesh(
+                    &rig,
+                    Color::RED,
+                    crate::player_model::skin_tone(5, index as u32),
+                    &build,
+                    detail,
+                );
+                let transform = rb_render::Transform3::new(
+                    rb_render::Vec3::new(52.5 - 0.24 + index as f32 * 0.24, 34.0, 0.0),
+                    -std::f32::consts::FRAC_PI_2,
+                    1.0,
+                );
+                rb_render::draw_mesh(
+                    &mut fb,
+                    &mut depth,
+                    &camera,
+                    &mesh,
+                    &transform,
+                    &rb_render::Lighting::default(),
+                );
+            }
+            write_bmp(&fb, &file).unwrap();
+            println!("escrito {file}");
+        }
     }
 
     #[test]
