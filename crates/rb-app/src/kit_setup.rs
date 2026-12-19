@@ -18,18 +18,19 @@ use std::cell::Cell;
 use rb_core::json::Json;
 use rb_data::{TeamId, World};
 use rb_render::{
-    draw_mesh, text, Camera, Color, DepthBuffer, Framebuffer, Lighting, Theme, Transform3, Vec3,
+    draw_mesh, text, Camera, Color, DepthBuffer, Framebuffer, Lighting, Mesh3, Theme, Transform3,
+    Vec3,
 };
 use rb_ui::{
     alternate_color, color_distance, KitPriority, Rgb, ALTERNATE_COUNT, CLASH_THRESHOLD,
     SAFETY_COLORS,
 };
 
-use crate::match_wire::{engine_rgb, player_kit, MatchKitColors};
+use crate::match_wire::{engine_rgb, on_pitch_rgb, player_kit, MatchKitColors};
 use crate::player_model::{
-    player_mesh_with_kit, skin_tone, PlayerBuild, PlayerDetail, PlayerKit, ShirtName,
+    player_mesh_with_kit, referee_mesh, skin_tone, PlayerBuild, PlayerDetail, PlayerKit, ShirtName,
 };
-use crate::player_rig::{rig_for, GaitInput};
+use crate::player_rig::{rig_for, GaitInput, PlayerRig};
 
 // ---------------------------------------------------------------------------
 // Preferencias
@@ -415,6 +416,166 @@ impl KitRow {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Rotación de las vistas previas
+// ---------------------------------------------------------------------------
+
+/// Figura de la vista previa que se puede girar.
+///
+/// Cada equipo muestra a su jugador de campo y a su arquero con la
+/// indumentaria resuelta para el partido; debajo va el árbitro con su color.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PreviewTarget {
+    HomeField,
+    HomeGoalkeeper,
+    AwayField,
+    AwayGoalkeeper,
+    Referee,
+}
+
+impl PreviewTarget {
+    /// Cuántas figuras hay.
+    pub const COUNT: usize = 5;
+
+    /// Todas, en el orden de la pantalla.
+    pub const ALL: [PreviewTarget; Self::COUNT] = [
+        PreviewTarget::HomeField,
+        PreviewTarget::HomeGoalkeeper,
+        PreviewTarget::AwayField,
+        PreviewTarget::AwayGoalkeeper,
+        PreviewTarget::Referee,
+    ];
+
+    /// Lugar en [`PreviewTarget::ALL`].
+    pub fn index(self) -> usize {
+        match self {
+            PreviewTarget::HomeField => 0,
+            PreviewTarget::HomeGoalkeeper => 1,
+            PreviewTarget::AwayField => 2,
+            PreviewTarget::AwayGoalkeeper => 3,
+            PreviewTarget::Referee => 4,
+        }
+    }
+
+    /// Nombre corto para la pantalla (sin nombres de equipo, que cambian).
+    pub fn label(self) -> &'static str {
+        match self {
+            PreviewTarget::HomeField => "LOCAL CAMPO",
+            PreviewTarget::HomeGoalkeeper => "LOCAL ARQUERO",
+            PreviewTarget::AwayField => "VISITANTE CAMPO",
+            PreviewTarget::AwayGoalkeeper => "VISITANTE ARQUERO",
+            PreviewTarget::Referee => "ARBITRO",
+        }
+    }
+
+    /// Es la figura del arquero (guantes y manga larga).
+    pub fn is_goalkeeper(self) -> bool {
+        matches!(
+            self,
+            PreviewTarget::HomeGoalkeeper | PreviewTarget::AwayGoalkeeper
+        )
+    }
+
+    /// Siguiente figura, circular.
+    pub fn next(self) -> Self {
+        Self::ALL[(self.index() + 1) % Self::COUNT]
+    }
+
+    /// Figura anterior, circular.
+    pub fn previous(self) -> Self {
+        Self::ALL[(self.index() + Self::COUNT - 1) % Self::COUNT]
+    }
+
+    /// Desfase del giro automático: las cinco figuras no arrancan alineadas.
+    pub fn auto_phase(self) -> f32 {
+        self.index() as f32 * (360.0 / Self::COUNT as f32)
+    }
+}
+
+/// Normaliza un ángulo a 0..360 (también negativos y valores enormes).
+pub fn wrap_degrees(angle: f32) -> f32 {
+    if !angle.is_finite() {
+        return 0.0;
+    }
+    angle.rem_euclid(360.0)
+}
+
+/// Rotación de una figura: automática con el reloj o fija a mano.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PreviewRotation {
+    /// Ángulo manual 0..360; sólo vale con [`PreviewRotation::is_manual`].
+    angle: f32,
+    /// El giro automático está en pausa porque se giró a mano.
+    manual: bool,
+}
+
+impl Default for PreviewRotation {
+    fn default() -> Self {
+        Self {
+            angle: 0.0,
+            manual: false,
+        }
+    }
+}
+
+impl PreviewRotation {
+    /// Grados por segundo del giro automático: una vuelta cada 20 segundos.
+    pub const AUTO_DEGREES_PER_SECOND: f32 = 18.0;
+
+    /// El giro automático está en pausa.
+    pub fn is_manual(self) -> bool {
+        self.manual
+    }
+
+    /// Ángulo que se dibuja en `time`: el manual o el del reloj con `phase`.
+    pub fn angle_at(self, time: f32, phase: f32) -> f32 {
+        if self.manual {
+            wrap_degrees(self.angle)
+        } else {
+            auto_angle(time, phase)
+        }
+    }
+
+    /// Gira a mano `delta` grados: congela el ángulo actual y lo mueve.
+    pub fn rotate(&mut self, delta: f32, time: f32, phase: f32) {
+        let delta = if delta.is_finite() { delta } else { 0.0 };
+        let base = self.angle_at(time, phase);
+        self.manual = true;
+        self.angle = wrap_degrees(base + delta);
+    }
+
+    /// Vuelve al giro automático.
+    pub fn resume_auto(&mut self) {
+        self.manual = false;
+    }
+}
+
+/// Ángulo automático 0..360 para un instante y un desfase dados.
+pub fn auto_angle(time: f32, phase: f32) -> f32 {
+    let time = if time.is_finite() { time.max(0.0) } else { 0.0 };
+    wrap_degrees(time * PreviewRotation::AUTO_DEGREES_PER_SECOND + phase)
+}
+
+/// Indicación textual de qué lado de la figura se está viendo.
+pub fn profile_label(angle: f32) -> &'static str {
+    let angle = wrap_degrees(angle);
+    if angle < 45.0 || angle >= 315.0 {
+        "FRENTE"
+    } else if angle < 135.0 {
+        "PERFIL"
+    } else if angle < 225.0 {
+        "ESPALDA"
+    } else {
+        "PERFIL"
+    }
+}
+
+/// Texto del ángulo para la pantalla (la fuente no tiene el signo de grado).
+pub fn angle_label(angle: f32) -> String {
+    let angle = wrap_degrees(angle);
+    format!("{angle:.0} {}", profile_label(angle))
+}
+
 /// Estado del editor de equipaciones: preferencias, cursor y equipos.
 #[derive(Debug, Clone)]
 pub struct KitSetupState {
@@ -422,6 +583,10 @@ pub struct KitSetupState {
     pub home: TeamId,
     pub away: TeamId,
     cursor: usize,
+    /// Figura que giran las teclas, el stick y el arrastre del mouse.
+    active_preview: PreviewTarget,
+    /// Rotación propia de cada figura, en el orden de [`PreviewTarget::ALL`].
+    rotations: [PreviewRotation; PreviewTarget::COUNT],
 }
 
 impl KitSetupState {
@@ -431,6 +596,8 @@ impl KitSetupState {
             home,
             away,
             cursor: 0,
+            active_preview: PreviewTarget::HomeField,
+            rotations: [PreviewRotation::default(); PreviewTarget::COUNT],
         }
     }
 
@@ -469,6 +636,61 @@ impl KitSetupState {
     pub fn set_cursor(&mut self, row: KitRow) {
         if let Some(index) = self.rows().iter().position(|candidate| *candidate == row) {
             self.cursor = index;
+        }
+    }
+
+    /// Figura que giran los controles manuales.
+    pub fn active_preview(&self) -> PreviewTarget {
+        self.active_preview
+    }
+
+    /// Elige qué figura giran los controles manuales.
+    pub fn set_active_preview(&mut self, target: PreviewTarget) {
+        self.active_preview = target;
+    }
+
+    /// Recorre las figuras (Tab, D-pad del gamepad).
+    pub fn cycle_preview(&mut self, delta: i32) {
+        let mut target = self.active_preview;
+        for _ in 0..delta.unsigned_abs() {
+            target = if delta > 0 {
+                target.next()
+            } else {
+                target.previous()
+            };
+        }
+        self.active_preview = target;
+    }
+
+    /// Ángulo dibujado de una figura en `time` (manual si se giró a mano).
+    pub fn angle_of(&self, target: PreviewTarget, time: f32) -> f32 {
+        self.rotations[target.index()].angle_at(time, target.auto_phase())
+    }
+
+    /// Esa figura está pausada por giro manual.
+    pub fn is_manual(&self, target: PreviewTarget) -> bool {
+        self.rotations[target.index()].is_manual()
+    }
+
+    /// Gira a mano una figura `delta` grados (la rotación automática se pausa).
+    pub fn rotate_preview(&mut self, target: PreviewTarget, delta: f32, time: f32) {
+        self.rotations[target.index()].rotate(delta, time, target.auto_phase());
+    }
+
+    /// Gira a mano la figura activa.
+    pub fn rotate_active(&mut self, delta: f32, time: f32) {
+        self.rotate_preview(self.active_preview, delta, time);
+    }
+
+    /// Devuelve una figura al giro automático.
+    pub fn resume_auto(&mut self, target: PreviewTarget) {
+        self.rotations[target.index()].resume_auto();
+    }
+
+    /// Devuelve todas las figuras al giro automático.
+    pub fn resume_auto_all(&mut self) {
+        for target in PreviewTarget::ALL {
+            self.resume_auto(target);
         }
     }
 
@@ -564,7 +786,32 @@ impl KitSetupState {
 
     /// Validación de los kits actuales.
     pub fn validation(&self, world: &World) -> KitValidation {
-        validate(&self.resolved_kits(world), self.preferences.referee_color)
+        validate(&self.resolved_kits(world), self.referee_color(world))
+    }
+
+    /// Color efectivo del árbitro: el fijado a mano o el que elige el motor
+    /// contra las cuatro camisetas en cancha.
+    pub fn referee_color(&self, world: &World) -> Rgb {
+        match self.preferences.referee_mode {
+            RefereeMode::Manual => self.preferences.referee_color,
+            RefereeMode::Auto => {
+                let chosen = rb_sim::kits::referee_kit(&on_pitch_rgb(&self.resolved_kits(world)));
+                Rgb::new(chosen.r, chosen.g, chosen.b)
+            }
+        }
+    }
+
+    /// Indumentaria que muestra una figura: la resuelta para el partido
+    /// (campo y arquero de cada equipo) o la del árbitro.
+    pub fn wear_of(&self, world: &World, target: PreviewTarget) -> PlayerKit {
+        let colors = self.resolved_kits(world);
+        match target {
+            PreviewTarget::HomeField => colors.home_wear,
+            PreviewTarget::HomeGoalkeeper => colors.home_goalkeeper_wear,
+            PreviewTarget::AwayField => colors.away_wear,
+            PreviewTarget::AwayGoalkeeper => colors.away_goalkeeper_wear,
+            PreviewTarget::Referee => PlayerKit::referee(render_rgb(self.referee_color(world))),
+        }
     }
 }
 
@@ -631,6 +878,30 @@ pub fn hit_row(hits: &[KitHit], x: i32, y: i32) -> Option<KitRow> {
         .map(|hit| hit.row)
 }
 
+/// Zona clickeable (y arrastrable) de una figura de la vista previa.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct KitPreviewHit {
+    pub target: PreviewTarget,
+    pub rect: (i32, i32, i32, i32),
+}
+
+/// Figura bajo el puntero, si el clic cae en una vista previa.
+pub fn hit_preview(hits: &[KitPreviewHit], x: i32, y: i32) -> Option<PreviewTarget> {
+    hits.iter()
+        .find(|hit| {
+            let (rx, ry, rw, rh) = hit.rect;
+            x >= rx && x < rx + rw && y >= ry && y < ry + rh
+        })
+        .map(|hit| hit.target)
+}
+
+/// Resultado del dibujo: filas editables y figuras giratorias.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct KitHits {
+    pub rows: Vec<KitHit>,
+    pub previews: Vec<KitPreviewHit>,
+}
+
 /// Camiseta simple (torso y mangas) del color dado.
 fn draw_jersey(
     fb: &mut Framebuffer,
@@ -681,61 +952,46 @@ fn row_choice(state: &KitSetupState, row: KitRow) -> Option<Rgb> {
     }
 }
 
-/// Vista previa 3D de una equipación: un jugador con la camiseta elegida,
-/// girando lento con el reloj de la pantalla.
+/// Orientación de la malla: el jugador mira hacia +X y la cámara está en
+/// (+X, -Y), así que "de frente" es un yaw chico negativo.
+const FRONT_YAW: f32 = -0.31;
+
+/// Rasteriza una figura en el recuadro: fondo de cancha, cámara ajustada al
+/// alto y giro alrededor del eje vertical.
 ///
-/// Se rasteriza en un framebuffer del tamaño del panel y se copia recortado: la
-/// figura nunca se sale del recuadro ni pisa el resto de la pantalla.
-fn draw_kit_player_3d(
+/// Se dibuja en un framebuffer propio y se copia recortado: la figura nunca se
+/// sale del recuadro ni pisa el resto de la pantalla.
+fn draw_figure_3d(
     fb: &mut Framebuffer,
     (x, y, w, h): (i32, i32, i32, i32),
-    wear: PlayerKit,
-    time: f32,
+    mesh: &Mesh3,
+    angle: f32,
 ) {
     if w < 18 || h < 28 {
         return;
     }
-    let time = if time.is_finite() { time.max(0.0) } else { 0.0 };
     let mut preview = Framebuffer::new(w as usize, h as usize);
     // Fondo de cancha: noche y una franja de pasto con su línea de horizonte.
     preview.clear(Color::rgb(10, 18, 20));
     preview.fill_rect(0, h * 2 / 3, w, h / 3 + 1, Color::rgb(18, 52, 28));
     preview.fill_rect(0, h * 2 / 3, w, 1, Color::rgb(52, 104, 60));
     let mut depth = DepthBuffer::new(w as usize, h as usize);
-    let rig = rig_for(
-        rb_sim::PlayerPose::Idle,
-        &GaitInput {
-            speed: 0.4,
-            time,
-            ..GaitInput::default()
-        },
-    );
-    // La misma malla y los mismos accesorios que en el partido: la vista previa
-    // muestra el kit completo (nombre, dorsal, brazalete, parche y tobillera).
-    let build = PlayerBuild {
-        dorsal: 10,
-        name: ShirtName::new("RUSTBALL"),
-        captain: true,
-        patch: true,
-        ankle_tape: true,
-        sweat: 0.25,
-        ..PlayerBuild::neutral()
-    };
-    let mesh = player_mesh_with_kit(&rig, &wear, skin_tone(10, 2), &build, PlayerDetail::High);
-    // La cámara se ajusta al alto del panel: el jugador ocupa ~2/3 del recuadro.
-    let distance = h as f32 * 0.045 + 0.4;
+    // La cámara se ajusta al alto del panel, pero nunca tan cerca como para
+    // recortar la figura: en paneles chicos se ve entera, sólo más pequeña.
+    let distance = (h as f32 * 0.045 + 0.4).max(3.5);
     let camera = Camera::new(
         Vec3::new(distance, -distance * 0.32, h as f32 * 0.014 + 0.5),
         Vec3::new(0.0, 0.0, 0.92),
         32f32.to_radians(),
     );
-    // Giro lento con el reloj: de tres cuartos hacia la espalda y de vuelta.
-    let transform = Transform3::new(Vec3::new(0.0, 0.0, 0.0), 0.65 + time * 0.35, 1.0);
+    // El ángulo 0 es "de frente"; 90 y 270 son los perfiles y 180 la espalda.
+    let yaw = FRONT_YAW + wrap_degrees(angle).to_radians();
+    let transform = Transform3::new(Vec3::new(0.0, 0.0, 0.0), yaw, 1.0);
     draw_mesh(
         &mut preview,
         &mut depth,
         &camera,
-        &mesh,
+        mesh,
         &transform,
         &Lighting::default(),
     );
@@ -748,7 +1004,84 @@ fn draw_kit_player_3d(
     }
 }
 
-/// Dibuja la pantalla de equipaciones y devuelve las filas clickeables.
+/// Rig de reposo compartido por las figuras de la vista previa.
+fn preview_rig(time: f32) -> PlayerRig {
+    let time = if time.is_finite() { time.max(0.0) } else { 0.0 };
+    rig_for(
+        rb_sim::PlayerPose::Idle,
+        &GaitInput {
+            speed: 0.4,
+            time,
+            ..GaitInput::default()
+        },
+    )
+}
+
+/// Jugador (o arquero) con la indumentaria y el físico dados.
+///
+/// La malla es la del partido: dorsal, nombre en la espalda, franjas, vivos y
+/// accesorios se ven desde cualquier perfil.
+fn draw_kit_player_3d(
+    fb: &mut Framebuffer,
+    rect: (i32, i32, i32, i32),
+    wear: PlayerKit,
+    build: &PlayerBuild,
+    angle: f32,
+    time: f32,
+) {
+    let rig = preview_rig(time);
+    let mesh = player_mesh_with_kit(
+        &rig,
+        &wear,
+        skin_tone(build.dorsal, 2),
+        build,
+        PlayerDetail::High,
+    );
+    draw_figure_3d(fb, rect, &mesh, angle);
+}
+
+/// Árbitro con la camiseta elegida (silbato, brazalete y bolsillo incluidos).
+fn draw_referee_3d(
+    fb: &mut Framebuffer,
+    rect: (i32, i32, i32, i32),
+    shirt: Color,
+    angle: f32,
+    time: f32,
+) {
+    let rig = preview_rig(time);
+    let mesh = referee_mesh(&rig, shirt, PlayerDetail::High);
+    draw_figure_3d(fb, rect, &mesh, angle);
+}
+
+/// Físico de las figuras de equipo: el de campo lleva dorsal y el nombre del
+/// equipo en la espalda; el arquero, guantes, manga larga y su propio dorsal.
+fn preview_build(team_name: &str, is_keeper: bool) -> PlayerBuild {
+    if is_keeper {
+        PlayerBuild {
+            keeper: true,
+            sleeve: 0.85,
+            socks: 0.86,
+            dorsal: 1,
+            name: ShirtName::new("ARQUERO"),
+            patch: true,
+            sweat: 0.2,
+            ..PlayerBuild::neutral()
+        }
+    } else {
+        PlayerBuild {
+            dorsal: 10,
+            name: ShirtName::new(team_name),
+            captain: true,
+            patch: true,
+            ankle_tape: true,
+            sweat: 0.25,
+            ..PlayerBuild::neutral()
+        }
+    }
+}
+
+/// Dibuja la pantalla de equipaciones y devuelve las filas y figuras
+/// clickeables.
 ///
 /// Todo el contenido se recorta al panel: en ventanas chicas las filas se
 /// achican y la validación se muestra en menos líneas, nunca fuera de pantalla.
@@ -758,12 +1091,12 @@ pub fn draw(
     world: &World,
     state: &KitSetupState,
     team_names: (&str, &str),
-) -> Vec<KitHit> {
+) -> KitHits {
     draw_at(fb, theme, world, state, team_names, 0.0)
 }
 
-/// Igual que [`draw`] con el reloj de la pantalla: la vista previa 3D del
-/// jugador gira lentamente con el tiempo.
+/// Igual que [`draw`] con el reloj de la pantalla: las vistas previas 3D giran
+/// lentamente con el tiempo, salvo las que se giraron a mano.
 pub fn draw_at(
     fb: &mut Framebuffer,
     theme: &Theme,
@@ -771,7 +1104,7 @@ pub fn draw_at(
     state: &KitSetupState,
     team_names: (&str, &str),
     time: f32,
-) -> Vec<KitHit> {
+) -> KitHits {
     let width = fb.width() as i32;
     let height = fb.height() as i32;
     let panel_w = (width as f32 * 0.86) as i32;
@@ -784,98 +1117,188 @@ pub fn draw_at(
     text::draw_text(fb, x + 28, y + 18, title, theme.accent, 3);
     let subtitle = "Local y visitante · campo y arquero · árbitro";
     text::draw_text(fb, x + 28, y + 46, subtitle, theme.dim, 1);
+    // Qué figura giran las flechas, el stick y el arrastre.
+    let active_label = format!("{} (Tab)", state.active_preview().label());
+    let active_label = text::truncate(&active_label, (panel_w / 2).max(0), 1);
+    text::draw_text(
+        fb,
+        x + panel_w - 28 - text::text_width(&active_label, 1),
+        y + 46,
+        &active_label,
+        theme.accent,
+        1,
+    );
 
-    let colors = state.resolved_kits(world);
     let validation = state.validation(world);
     let inner_x = x + 28;
     let inner_w = panel_w - 56;
-    let preview_y = y + 70;
-    let preview_h = 108;
+    let preview_y = y + 64;
+    // Las vistas previas se achican con la ventana para dejar lugar a las filas.
+    let team_h = ((panel_h as f32 * 0.17) as i32).clamp(68, 112);
+    let referee_h = ((panel_h as f32 * 0.13) as i32).clamp(56, 88);
     let preview_w = (inner_w - 20) / 2;
-    for (index, (name, field, keeper)) in [
-        (team_names.0, colors.home, colors.home_goalkeeper),
-        (team_names.1, colors.away, colors.away_goalkeeper),
-    ]
-    .into_iter()
-    .enumerate()
-    {
+    let column_w = ((preview_w - 12) / 2).max(1);
+    let figure_y = preview_y + 16;
+    let figure_h = (team_h - 38).max(0);
+    let mut hits = KitHits::default();
+    hits.previews.reserve(PreviewTarget::COUNT);
+    for (index, name) in [team_names.0, team_names.1].into_iter().enumerate() {
         let px = inner_x + index as i32 * (preview_w + 20);
-        fb.fill_rounded_rect(px, preview_y, preview_w, preview_h, 8, theme.panel);
-        fb.draw_rect(px, preview_y, preview_w, preview_h, theme.panel_border);
-        let name = text::truncate(name, preview_w - 24, 1);
-        text::draw_text(fb, px + 12, preview_y + 8, &name, theme.text, 1);
-        // Vista previa: camiseta de campo, camiseta de arquero y el jugador 3D
-        // con la equipación de campo elegida (girando con el reloj).
-        let third = ((preview_w - 20) / 3).max(20);
-        let jersey_w = (third - 8).max(24);
-        let jersey_h = 44;
-        let field_x = px + 14;
-        draw_jersey(
-            fb,
-            field_x,
-            preview_y + 24,
-            jersey_w,
-            jersey_h,
-            field,
-            theme.panel_border,
-        );
-        let gk_x = field_x + third;
-        draw_jersey(
-            fb,
-            gk_x,
-            preview_y + 24,
-            jersey_w,
-            jersey_h,
-            keeper,
-            theme.panel_border,
-        );
-        let figure_wear = if index == 0 {
-            colors.home_wear
+        fb.fill_rounded_rect(px, preview_y, preview_w, team_h, 8, theme.panel);
+        fb.draw_rect(px, preview_y, preview_w, team_h, theme.panel_border);
+        let name = text::truncate(name, preview_w - 20, 1);
+        text::draw_text(fb, px + 10, preview_y + 5, &name, theme.text, 1);
+        let figures = if index == 0 {
+            [PreviewTarget::HomeField, PreviewTarget::HomeGoalkeeper]
         } else {
-            colors.away_wear
+            [PreviewTarget::AwayField, PreviewTarget::AwayGoalkeeper]
         };
-        draw_kit_player_3d(
-            fb,
-            (
-                gk_x + third,
-                preview_y + 22,
-                (preview_w - (gk_x + third - px) - 10).max(0),
-                preview_h - 30,
-            ),
-            figure_wear,
-            time,
-        );
-        text::draw_text(
-            fb,
-            field_x,
-            preview_y + 74,
-            &text::truncate(
-                &format!("CAMPO · {}", color_name(rgb_of(field))),
-                jersey_w + 8,
+        for (slot, target) in figures.into_iter().enumerate() {
+            let is_keeper = target.is_goalkeeper();
+            let wear = state.wear_of(world, target);
+            let cx = px + 6 + slot as i32 * column_w;
+            let active = state.active_preview() == target;
+            let rect = (cx, figure_y, (column_w - 8).max(0), figure_h);
+            if active {
+                fb.draw_rect(rect.0 - 1, rect.1 - 1, rect.2 + 2, rect.3 + 2, theme.accent);
+            }
+            let build = preview_build(&name, is_keeper);
+            draw_kit_player_3d(fb, rect, wear, &build, state.angle_of(target, time), time);
+            let role = if is_keeper { "ARQ" } else { "CAMPO" };
+            let kit_label = format!("{role} {}", color_name(rgb_of(wear.shirt)));
+            text::draw_text(
+                fb,
+                cx,
+                preview_y + team_h - 21,
+                &text::truncate(&kit_label, column_w - 8, 1),
+                theme.dim,
                 1,
-            ),
-            theme.dim,
-            1,
-        );
-        text::draw_text(
-            fb,
-            gk_x,
-            preview_y + 74,
-            &text::truncate(
-                &format!("ARQ · {}", color_name(rgb_of(keeper))),
-                jersey_w + 8,
+            );
+            let angle = state.angle_of(target, time);
+            let mode = if state.is_manual(target) { "M" } else { "A" };
+            let angle_text = format!("{} {}", angle_label(angle), mode);
+            text::draw_text(
+                fb,
+                cx,
+                preview_y + team_h - 10,
+                &text::truncate(&angle_text, column_w - 8, 1),
+                if active { theme.accent } else { theme.dim },
                 1,
-            ),
-            theme.dim,
-            1,
+            );
+            hits.previews.push(KitPreviewHit { target, rect });
+        }
+    }
+
+    // Árbitro: misma rotación manual que las figuras de los equipos pero con
+    // su propio ángulo y el color que va a usar en el partido.
+    let referee_y = preview_y + team_h + 8;
+    let referee_color = state.referee_color(world);
+    let referee_active = state.active_preview() == PreviewTarget::Referee;
+    fb.fill_rounded_rect(inner_x, referee_y, inner_w, referee_h, 8, theme.panel);
+    fb.draw_rect(
+        inner_x,
+        referee_y,
+        inner_w,
+        referee_h,
+        if referee_active {
+            theme.accent
+        } else {
+            theme.panel_border
+        },
+    );
+    text::draw_text(
+        fb,
+        inner_x + 10,
+        referee_y + 5,
+        "ARBITRO",
+        if referee_active {
+            theme.accent
+        } else {
+            theme.text
+        },
+        1,
+    );
+    let referee_angle = state.angle_of(PreviewTarget::Referee, time);
+    let referee_mode = if state.is_manual(PreviewTarget::Referee) {
+        "M"
+    } else {
+        "A"
+    };
+    let referee_angle_text = format!(
+        "{:.0} {} {}",
+        referee_angle,
+        profile_label(referee_angle),
+        referee_mode
+    );
+    text::draw_text(
+        fb,
+        inner_x + inner_w - 10 - text::text_width(&referee_angle_text, 1),
+        referee_y + 5,
+        &referee_angle_text,
+        if referee_active {
+            theme.accent
+        } else {
+            theme.dim
+        },
+        1,
+    );
+    let swatch_w = 30;
+    let swatch_h = (referee_h - 40).clamp(12, 40);
+    draw_jersey(
+        fb,
+        inner_x + 10,
+        referee_y + 18,
+        swatch_w,
+        swatch_h,
+        render_rgb(referee_color),
+        theme.panel_border,
+    );
+    let figure_x = inner_x + 10 + swatch_w + 8;
+    let referee_figure = (
+        figure_x,
+        referee_y + 16,
+        (inner_w - (figure_x - inner_x) - 10).max(0),
+        (referee_h - 30).max(0),
+    );
+    if referee_active {
+        fb.draw_rect(
+            referee_figure.0 - 1,
+            referee_figure.1 - 1,
+            referee_figure.2 + 2,
+            referee_figure.3 + 2,
+            theme.accent,
         );
     }
+    draw_referee_3d(
+        fb,
+        referee_figure,
+        render_rgb(referee_color),
+        referee_angle,
+        time,
+    );
+    let referee_label = format!(
+        "{} - {}",
+        color_label(referee_color),
+        state.preferences.referee_mode.label()
+    );
+    text::draw_text(
+        fb,
+        inner_x + 10,
+        referee_y + referee_h - 10,
+        &text::truncate(&referee_label, inner_w - 20, 1),
+        theme.dim,
+        1,
+    );
+    hits.previews.push(KitPreviewHit {
+        target: PreviewTarget::Referee,
+        rect: referee_figure,
+    });
 
     // Tira de muestras de la fila elegida: se entiende qué color se está
     // eligiendo, cuál está puesto y cuántas opciones hay.
     let current_row = state.current();
     let palette = row_palette(state, world, current_row);
-    let strip_y = preview_y + preview_h + 10;
+    let strip_y = referee_y + referee_h + 10;
     if !palette.is_empty() {
         let choice = row_choice(state, current_row);
         let selected = choice
@@ -933,7 +1356,7 @@ pub fn draw_at(
     let row_y = strip_y + 34;
     let available = (y + panel_h - 92) - row_y;
     let row_h = (available / rows.len().max(1) as i32).clamp(18, 28);
-    let mut hits = Vec::with_capacity(rows.len());
+    hits.rows.reserve(rows.len());
     for (index, row) in rows.iter().enumerate() {
         let ry = row_y + index as i32 * row_h;
         if ry + row_h > y + panel_h - 92 {
@@ -968,7 +1391,7 @@ pub fn draw_at(
             if selected { theme.accent } else { theme.dim },
             1,
         );
-        hits.push(KitHit {
+        hits.rows.push(KitHit {
             row: *row,
             rect: (inner_x - 6, ry, inner_w + 12, row_h - 2),
         });
@@ -1000,8 +1423,9 @@ pub fn draw_at(
         1,
     );
     let referee_text = format!(
-        "Árbitro {}: contraste ΔE {:.0} ({})",
-        color_label(state.preferences.referee_color),
+        "Árbitro {} ({}): contraste {:.0} ({})",
+        color_label(referee_color),
+        state.preferences.referee_mode.label(),
         validation.referee_contrast,
         if validation.referee_ok {
             "se distingue"
@@ -1041,12 +1465,12 @@ pub fn draw_at(
     let threshold = (rb_sim::kits::MIN_REFEREE_CONTRAST / 80.0 * bar_w as f32) as i32;
     fb.fill_rect(inner_x + threshold, bar_y - 2, 1, 12, theme.text);
 
-    let hint = "W/S fila · A/D recorre opciones · se guarda solo · F4/Esc cierra";
+    let hint = "W/S fila - A/D opciones - <-/-> gira - Tab figura - R gira solo - arrastra con el mouse - F4/Esc cierra";
     text::draw_text(
         fb,
-        x + (panel_w - text::text_width(hint, 1)) / 2,
+        x + (panel_w - text::text_width(hint, 1)).max(0) / 2,
         y + panel_h - 24,
-        hint,
+        &text::truncate(hint, panel_w - 16, 1),
         theme.dim,
         1,
     );
@@ -1266,15 +1690,25 @@ mod tests {
         let theme = Theme::default();
         let mut fb = Framebuffer::new(1280, 720);
         let hits = draw(&mut fb, &theme, &world, &state, ("Local", "Visitante"));
-        assert!(!hits.is_empty());
-        for hit in &hits {
+        assert!(!hits.rows.is_empty());
+        assert_eq!(hits.previews.len(), PreviewTarget::COUNT);
+        for hit in &hits.rows {
             let (x, y, w, h) = hit.rect;
+            assert!(x >= 0 && y >= 0 && x + w <= fb.width() as i32 && y + h <= fb.height() as i32);
+        }
+        for hit in &hits.previews {
+            let (x, y, w, h) = hit.rect;
+            assert!(w > 0 && h > 0, "figura sin superficie: {hit:?}");
             assert!(x >= 0 && y >= 0 && x + w <= fb.width() as i32 && y + h <= fb.height() as i32);
         }
         // En una ventana chica también entra todo.
         let mut small = Framebuffer::new(640, 480);
         let hits = draw(&mut small, &theme, &world, &state, ("Local", "Visitante"));
-        for hit in &hits {
+        for hit in &hits.rows {
+            let (x, y, w, h) = hit.rect;
+            assert!(x >= 0 && y >= 0 && x + w <= 640 && y + h <= 480);
+        }
+        for hit in &hits.previews {
             let (x, y, w, h) = hit.rect;
             assert!(x >= 0 && y >= 0 && x + w <= 640 && y + h <= 480);
         }
@@ -1316,5 +1750,168 @@ mod tests {
         set_active_preferences(changed);
         assert_eq!(active_preferences(), changed);
         set_active_preferences(KitPreferences::default());
+    }
+
+    #[test]
+    fn manual_rotation_moves_the_active_angle_and_wraps() {
+        let (_, home, away) = teams();
+        let mut state = KitSetupState::new(KitPreferences::default(), home, away);
+        let time = 4.0;
+        let before = state.angle_of(PreviewTarget::HomeField, time);
+        state.rotate_active(30.0, time);
+        assert!(state.is_manual(PreviewTarget::HomeField));
+        let after = state.angle_of(PreviewTarget::HomeField, time);
+        assert!((wrap_degrees(before + 30.0) - after).abs() < 1e-3);
+        // Acotado 0..360 también girando hacia atrás de 0.
+        state.rotate_active(-120.0, time);
+        let angle = state.angle_of(PreviewTarget::HomeField, time);
+        assert!((0.0..360.0).contains(&angle), "ángulo fuera de rango: {angle}");
+        // Girar una figura no toca a las demás.
+        let other = state.angle_of(PreviewTarget::AwayField, time);
+        state.cycle_preview(1);
+        assert_eq!(state.active_preview(), PreviewTarget::HomeGoalkeeper);
+        state.rotate_active(10.0, time);
+        assert_eq!(state.angle_of(PreviewTarget::AwayField, time), other);
+        assert!(!state.is_manual(PreviewTarget::AwayField));
+    }
+
+    #[test]
+    fn automatic_rotation_pauses_after_a_manual_turn_and_resumes() {
+        let (_, home, away) = teams();
+        let mut state = KitSetupState::new(KitPreferences::default(), home, away);
+        let (t1, t2) = (1.0, 7.0);
+        assert_ne!(
+            state.angle_of(PreviewTarget::HomeField, t1),
+            state.angle_of(PreviewTarget::HomeField, t2)
+        );
+        state.rotate_preview(PreviewTarget::HomeField, 25.0, t1);
+        assert_eq!(
+            state.angle_of(PreviewTarget::HomeField, t1),
+            state.angle_of(PreviewTarget::HomeField, t2),
+            "el giro automático no se pausó"
+        );
+        state.resume_auto(PreviewTarget::HomeField);
+        assert_ne!(
+            state.angle_of(PreviewTarget::HomeField, t1),
+            state.angle_of(PreviewTarget::HomeField, t2)
+        );
+        // R (resume_auto_all) devuelve todas al reloj.
+        state.rotate_active(20.0, t1);
+        state.resume_auto_all();
+        for target in PreviewTarget::ALL {
+            assert!(!state.is_manual(target));
+        }
+    }
+
+    #[test]
+    fn goalkeeper_uses_the_resolved_keeper_kit_not_the_field_one() {
+        let (world, home, away) = teams();
+        let state = KitSetupState::new(KitPreferences::default(), home, away);
+        let colors = state.resolved_kits(&world);
+        assert_eq!(
+            state.wear_of(&world, PreviewTarget::HomeField).shirt,
+            colors.home
+        );
+        assert_eq!(
+            state.wear_of(&world, PreviewTarget::HomeGoalkeeper).shirt,
+            colors.home_goalkeeper
+        );
+        assert_eq!(
+            state.wear_of(&world, PreviewTarget::AwayGoalkeeper).shirt,
+            colors.away_goalkeeper
+        );
+        if colors.home_goalkeeper != colors.home {
+            assert_ne!(
+                state.wear_of(&world, PreviewTarget::HomeGoalkeeper).shirt,
+                state.wear_of(&world, PreviewTarget::HomeField).shirt,
+                "el arquero se está dibujando con el color de campo"
+            );
+        }
+        // Una preferencia manual del arquero también llega a la figura.
+        let mut preferences = KitPreferences::default();
+        preferences.home_goalkeeper = Some(Rgb::new(3, 4, 5));
+        let state = KitSetupState::new(preferences, home, away);
+        assert_eq!(
+            state.wear_of(&world, PreviewTarget::HomeGoalkeeper).shirt,
+            Color::rgb(3, 4, 5)
+        );
+    }
+
+    #[test]
+    fn referee_preview_uses_the_chosen_color_or_the_engine_pick() {
+        let (world, home, away) = teams();
+        let mut state = KitSetupState::new(KitPreferences::default(), home, away);
+        // Automático: el mismo color que elegiría el motor para las cuatro
+        // camisetas que están en cancha.
+        let expected = rb_sim::kits::referee_kit(&on_pitch_rgb(&state.resolved_kits(&world)));
+        assert_eq!(
+            state.referee_color(&world),
+            Rgb::new(expected.r, expected.g, expected.b)
+        );
+        // Manual: manda el color elegido.
+        state.preferences.referee_mode = RefereeMode::Manual;
+        state.preferences.referee_color = Rgb::new(12, 200, 34);
+        assert_eq!(state.referee_color(&world), Rgb::new(12, 200, 34));
+        let wear = state.wear_of(&world, PreviewTarget::Referee);
+        assert_eq!(wear.shirt, Color::rgb(12, 200, 34));
+        assert!(!wear.number, "el árbitro no lleva dorsal");
+    }
+
+    #[test]
+    fn profile_labels_follow_the_angle() {
+        assert_eq!(profile_label(0.0), "FRENTE");
+        assert_eq!(profile_label(44.0), "FRENTE");
+        assert_eq!(profile_label(90.0), "PERFIL");
+        assert_eq!(profile_label(180.0), "ESPALDA");
+        assert_eq!(profile_label(270.0), "PERFIL");
+        assert_eq!(profile_label(359.0), "FRENTE");
+        assert_eq!(profile_label(-90.0), "PERFIL");
+        assert_eq!(angle_label(123.4), "123 PERFIL");
+    }
+
+    #[test]
+    fn preview_hits_cover_the_five_figures() {
+        let (world, home, away) = teams();
+        let state = KitSetupState::new(KitPreferences::default(), home, away);
+        let theme = Theme::default();
+        let mut fb = Framebuffer::new(1280, 720);
+        let hits = draw(&mut fb, &theme, &world, &state, ("Local", "Visitante"));
+        for target in PreviewTarget::ALL {
+            assert!(
+                hits.previews.iter().any(|hit| hit.target == target),
+                "falta la figura {target:?}"
+            );
+        }
+        // El centro de cada figura la identifica a ella (y no a una vecina).
+        for hit in &hits.previews {
+            let (x, y, w, h) = hit.rect;
+            assert_eq!(
+                hit_preview(&hits.previews, x + w / 2, y + h / 2),
+                Some(hit.target)
+            );
+        }
+    }
+
+    /// El árbitro dibujado cambia con el color elegido y el cuadro es
+    /// determinista para el mismo estado y tiempo.
+    #[test]
+    fn referee_figure_changes_with_the_chosen_color() {
+        let (world, home, away) = teams();
+        let theme = Theme::default();
+        let render = |color: Rgb| {
+            let preferences = KitPreferences {
+                referee_mode: RefereeMode::Manual,
+                referee_color: color,
+                ..KitPreferences::default()
+            };
+            let state = KitSetupState::new(preferences, home, away);
+            let mut fb = Framebuffer::new(1280, 720);
+            let _ = draw_at(&mut fb, &theme, &world, &state, ("Local", "Visitante"), 1.0);
+            fb.pixels().to_vec()
+        };
+        let yellow = render(Rgb::new(242, 208, 48));
+        let blue = render(Rgb::new(20, 40, 200));
+        assert_ne!(yellow, blue, "el árbitro no usa el color elegido");
+        assert_eq!(blue, render(Rgb::new(20, 40, 200)), "cuadro no determinista");
     }
 }

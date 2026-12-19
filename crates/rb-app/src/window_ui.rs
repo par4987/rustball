@@ -62,7 +62,7 @@ use crate::hud_rules::{
     draw_set_piece_hud_with_devices, goal_disallowed_reason_label, set_piece_hint, FEED_LIFETIME,
     FEED_LINES,
 };
-use crate::kit_setup::{KitPreferences, KitRow};
+use crate::kit_setup::{KitPreferences, KitRow, PreviewTarget};
 use crate::match_wire::{
     apply_commentary_audio, classify_restart, draw_kit_swatches, draw_restart_card, draw_subtitles,
     draw_voice_badge, narrative_context, outcome_for, render_color, restart_stadium_event,
@@ -142,7 +142,9 @@ pub fn run(world: World, max_frames: Option<u32>) -> io::Result<()> {
     let mut display_overlay: Option<DisplayOverlay> = None;
     // Editor de equipaciones del amistoso (overlay propio, tecla F4).
     let mut kits_overlay: Option<crate::kit_setup::KitSetupState> = None;
-    let mut kit_hits: Vec<crate::kit_setup::KitHit> = Vec::new();
+    let mut kit_hits = crate::kit_setup::KitHits::default();
+    // Arrastre del mouse sobre una figura de la vista previa: figura y última x.
+    let mut kit_drag: Option<(PreviewTarget, i32)> = None;
     // Los Ajustes del mundo también traen campos de pantalla: se aplican en
     // vivo solo cuando el usuario los cambia (no en el arranque).
     let mut last_settings_display = settings_display_key(&state.world.settings);
@@ -223,6 +225,9 @@ pub fn run(world: World, max_frames: Option<u32>) -> io::Result<()> {
         if max_frames.map(|max| frames > max).unwrap_or(false) {
             break;
         }
+        // Reloj de la pantalla: también lo usan las vistas previas de
+        // equipaciones para girar (o congelarse al girarlas a mano).
+        let now = started.elapsed().as_secs_f32();
         let mut overlay_apply = false;
         for event in window.poll_events() {
             // La pantalla de equipaciones se come los eventos mientras está abierta.
@@ -235,18 +240,29 @@ pub fn run(world: World, max_frames: Option<u32>) -> io::Result<()> {
                     InputEvent::KeyDown(Key::Down) | InputEvent::KeyDown(Key::S) => {
                         overlay.move_cursor(1)
                     }
-                    InputEvent::KeyDown(Key::Left) | InputEvent::KeyDown(Key::A) => {
-                        overlay.cycle(&state.world, -1)
-                    }
-                    InputEvent::KeyDown(Key::Right)
-                    | InputEvent::KeyDown(Key::D)
+                    // A/D (y Enter/Espacio) recorren las opciones de la fila.
+                    InputEvent::KeyDown(Key::A) => overlay.cycle(&state.world, -1),
+                    InputEvent::KeyDown(Key::D)
                     | InputEvent::KeyDown(Key::Enter)
                     | InputEvent::KeyDown(Key::Space) => overlay.cycle(&state.world, 1),
+                    // Las flechas izquierda/derecha giran la figura activa.
+                    InputEvent::KeyDown(Key::Left) => overlay.rotate_active(-15.0, now),
+                    InputEvent::KeyDown(Key::Right) => overlay.rotate_active(15.0, now),
+                    // Tab recorre las cinco figuras y R las devuelve al giro solo.
+                    InputEvent::KeyDown(Key::Tab) => overlay.cycle_preview(1),
+                    InputEvent::KeyDown(Key::R) => overlay.resume_auto_all(),
                     InputEvent::KeyDown(Key::Escape)
                     | InputEvent::KeyDown(Key::Backspace)
-                    | InputEvent::KeyDown(Key::F4) => kits_overlay = None,
+                    | InputEvent::KeyDown(Key::F4) => {
+                        kits_overlay = None;
+                        kit_drag = None;
+                    }
                     InputEvent::MouseMove { x, y } => {
-                        if let Some(row) = crate::kit_setup::hit_row(&kit_hits, x, y) {
+                        if let Some((target, last_x)) = kit_drag {
+                            // Arrastre: cada píxel horizontal gira medio grado.
+                            overlay.rotate_preview(target, (x - last_x) as f32 * 0.5, now);
+                            kit_drag = Some((target, x));
+                        } else if let Some(row) = crate::kit_setup::hit_row(&kit_hits.rows, x, y) {
                             overlay.set_cursor(row);
                         }
                     }
@@ -255,11 +271,20 @@ pub fn run(world: World, max_frames: Option<u32>) -> io::Result<()> {
                         x,
                         y,
                     } => {
-                        if let Some(row) = crate::kit_setup::hit_row(&kit_hits, x, y) {
+                        if let Some(target) =
+                            crate::kit_setup::hit_preview(&kit_hits.previews, x, y)
+                        {
+                            // Clic en una figura: la activa y empieza el arrastre.
+                            overlay.set_active_preview(target);
+                            kit_drag = Some((target, x));
+                        } else if let Some(row) =
+                            crate::kit_setup::hit_row(&kit_hits.rows, x, y)
+                        {
                             overlay.set_cursor(row);
                             overlay.cycle(&state.world, 1);
                         }
                     }
+                    InputEvent::MouseUp { .. } => kit_drag = None,
                     _ => {}
                 }
                 continue;
@@ -438,10 +463,17 @@ pub fn run(world: World, max_frames: Option<u32>) -> io::Result<()> {
         if let Some(pad) = pads[0] {
             let previous = pad_buttons[0];
             let buttons = pad.buttons;
+            let kits_open = kits_overlay.is_some();
             let edge = if buttons.a && !previous.a {
                 Some(Key::Enter)
             } else if buttons.b && !previous.b {
                 Some(Key::Escape)
+            } else if kits_open && buttons.y && !previous.y {
+                // Con las equipaciones abiertas: Y cambia de figura y X vuelve
+                // al giro automático.
+                Some(Key::Tab)
+            } else if kits_open && buttons.x && !previous.x {
+                Some(Key::R)
             } else if buttons.dpad_up && !previous.dpad_up {
                 Some(Key::Up)
             } else if buttons.dpad_down && !previous.dpad_down {
@@ -454,7 +486,31 @@ pub fn run(world: World, max_frames: Option<u32>) -> io::Result<()> {
                 None
             };
             pad_buttons[0] = buttons;
-            if let Some(key) = edge {
+            if let Some(overlay) = &mut kits_overlay {
+                // D-pad: arriba/abajo mueve la fila, izquierda/derecha gira la
+                // figura activa; A recorre opciones, B cierra, Y cambia figura,
+                // X vuelve al giro solo. El stick izquierdo gira de forma
+                // continua mientras se lo mantiene.
+                let mut close = false;
+                match edge {
+                    Some(Key::Up) => overlay.move_cursor(-1),
+                    Some(Key::Down) => overlay.move_cursor(1),
+                    Some(Key::Left) => overlay.rotate_active(-15.0, now),
+                    Some(Key::Right) => overlay.rotate_active(15.0, now),
+                    Some(Key::Enter) => overlay.cycle(&state.world, 1),
+                    Some(Key::Tab) => overlay.cycle_preview(1),
+                    Some(Key::R) => overlay.resume_auto_all(),
+                    Some(Key::Escape) => close = true,
+                    _ => {}
+                }
+                if !close && pad.left_stick.0.abs() > 0.5 {
+                    overlay.rotate_active(pad.left_stick.0 * 3.0, now);
+                }
+                if close {
+                    kits_overlay = None;
+                    kit_drag = None;
+                }
+            } else if let Some(key) = edge {
                 if let Some(overlay) = &mut display_overlay {
                     match key {
                         Key::Up => overlay.menu.step(-1),
@@ -537,7 +593,6 @@ pub fn run(world: World, max_frames: Option<u32>) -> io::Result<()> {
         audio.update();
         // Reloj de animación y transición entre pantallas: la entrada se
         // reinicia cada vez que cambia la pantalla.
-        let now = started.elapsed().as_secs_f32();
         launch.screen = ScreenInfo::new(display.fullscreen, display.width, display.height);
         launch.menu_animation = display.menu_animation;
         let _ = transition.update(state.screen, now);

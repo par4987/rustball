@@ -133,6 +133,7 @@ impl InputBuffer {
     }
 
     /// Descarta lo pendiente de `slot`.
+    #[cfg(test)] // sólo lo usan los tests: el juego limpia con clear_all.
     pub fn clear(&mut self, slot: usize) {
         if let Some(entry) = self.slots.get_mut(slot) {
             *entry = None;

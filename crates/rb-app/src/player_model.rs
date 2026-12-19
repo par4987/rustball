@@ -204,6 +204,7 @@ pub enum Physique {
 }
 
 impl Physique {
+    #[cfg(test)] // catálogo para recorrer los arquetipos en los tests.
     pub const ALL: [Physique; 3] = [
         Physique::Ectomorph,
         Physique::Mesomorph,
@@ -236,6 +237,7 @@ impl Physique {
         }
     }
 
+    #[cfg(test)] // nombre legible que sólo usan los tests.
     pub fn label(self) -> &'static str {
         match self {
             Physique::Ectomorph => "ectomorfo",
@@ -716,6 +718,7 @@ impl PlayerDetail {
     pub const FADE_BAND: f32 = 8.0;
 
     /// Elige el nivel dominante según el alto proyectado en pantalla.
+    #[cfg(test)] // el juego usa LodFade (fundido cruzado); esto es el nivel seco.
     pub fn for_screen_height(pixels: f32) -> Self {
         LodFade::for_screen_height(pixels).dominant()
     }
@@ -770,10 +773,12 @@ pub struct LodFade {
 }
 
 impl LodFade {
+    #[cfg(test)] // extremos que sólo comparan los tests.
     pub const LOW: LodFade = LodFade {
         low: 1.0,
         high: 0.0,
     };
+    #[cfg(test)] // extremos que sólo comparan los tests.
     pub const HIGH: LodFade = LodFade {
         low: 0.0,
         high: 1.0,
