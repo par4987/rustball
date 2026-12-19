@@ -16,6 +16,7 @@
 use rb_core::math::Vec2;
 use rb_core::weather::Weather;
 use std::cell::RefCell;
+use std::f32::consts::{FRAC_PI_2, PI, TAU};
 
 use crate::color::Color;
 use crate::framebuffer::Framebuffer;
@@ -73,6 +74,13 @@ pub struct StadiumStyle {
     pub end_tiers: u8,
     /// Altura que sube cada grada de fondo, en metros.
     pub end_tier_rise: f32,
+    /// Segmentos rectos del arco de esquina que une la tribuna lateral con la
+    /// de fondo. 0 deja la esquina sin rellenar (el escalón entre ambas).
+    pub corner_segments: u8,
+    /// Radio en planta de la primera fila de la esquina, medido desde la
+    /// esquina de la cancha, en metros. Con 3 (lo mismo que la separación de
+    /// las tribunas) el arco es continuo con la lateral y con el fondo.
+    pub corner_radius: f32,
     /// Viento 0..1 en la tribuna: agita banderas y tifo.
     pub wind: f32,
     /// Intensidad extra de flashes de cámara 0..1 (0 = los destellos normales,
@@ -149,6 +157,8 @@ impl Default for StadiumStyle {
             end_stands: true,
             end_tiers: 4,
             end_tier_rise: 2.0,
+            corner_segments: 6,
+            corner_radius: 3.0,
             wind: 0.32,
             camera_flash: 0.0,
             fog: 0.0,
@@ -1221,6 +1231,240 @@ fn draw_end_roof(
     ];
     if let Some(poly) = project_face_px(camera, &shadow, vp, max_y) {
         fb.blend_polygon(&poly, Color::rgb(2, 4, 8), 0.18);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Esquinas del estadio
+// ---------------------------------------------------------------------------
+
+/// Una esquina de la cancha, donde se encuentran la tribuna lateral y la de
+/// fondo. El arco de gradas se tiende sobre el cuarto de círculo que las une.
+#[derive(Debug, Clone, Copy)]
+struct CornerSpec {
+    /// Esquina de la cancha que oficia de centro del arco.
+    center: Vec2,
+    /// Ángulo (radianes) del borde de la tribuna lateral.
+    side_angle: f32,
+    /// Ángulo (radianes) del borde de la tribuna de fondo.
+    end_angle: f32,
+}
+
+/// Las cuatro esquinas: centro, borde de la lateral y borde del fondo.
+///
+/// En la esquina lejana izquierda el arco va del eje `+y` (la lateral, detrás
+/// de la banda lejana) al eje `-x` (el fondo, detrás del arco izquierdo); en las
+/// demás se espeja. Los ángulos se eligen con ese orden (primero lateral,
+/// después fondo) porque el arco interpola los parámetros de una en la otra.
+const CORNERS: [CornerSpec; 4] = [
+    CornerSpec {
+        center: Vec2::new(0.0, PITCH_WIDTH),
+        side_angle: FRAC_PI_2,
+        end_angle: PI,
+    },
+    CornerSpec {
+        center: Vec2::new(PITCH_LENGTH, PITCH_WIDTH),
+        side_angle: FRAC_PI_2,
+        end_angle: 0.0,
+    },
+    CornerSpec {
+        center: Vec2::new(0.0, 0.0),
+        side_angle: 3.0 * FRAC_PI_2,
+        end_angle: PI,
+    },
+    CornerSpec {
+        center: Vec2::new(PITCH_LENGTH, 0.0),
+        side_angle: 3.0 * FRAC_PI_2,
+        end_angle: TAU,
+    },
+];
+
+/// Punto del arco de esquina: a `radius` del centro y a la altura `z`.
+fn corner_point(center: Vec2, angle: f32, radius: f32, z: f32) -> Vec3 {
+    Vec3::new(
+        center.x + radius * angle.cos(),
+        center.y + radius * angle.sin(),
+        z,
+    )
+}
+
+/// Interpola entre los parámetros de la tribuna lateral (`phi = 0`) y los de la
+/// de fondo (`phi = 1`).
+fn corner_lerp(side: f32, end: f32, phi: f32) -> f32 {
+    side + (end - side) * phi
+}
+
+/// Perfil de una grada del arco: `(radio interior, radio exterior, z base, z
+/// alto)` para el anillo `tier` en la posición `phi` 0..1 (lateral → fondo).
+///
+/// El radio y la altura interpolan los parámetros de las dos tribunas, así el
+/// arco arranca exactamente en el anillo `tier` de la lateral y termina en el
+/// de la de fondo. Los anillos que existen en una tribuna y no en la otra se
+/// cierran en cuña (`taper`) en el extremo donde faltan.
+fn corner_ring(style: &StadiumStyle, radius0: f32, tier: usize, phi: f32) -> (f32, f32, f32, f32) {
+    let side_tiers = style.tiers.max(1) as usize;
+    let end_tiers = style.end_tiers.max(1) as usize;
+    let end_rise = if style.end_tier_rise.is_finite() {
+        style.end_tier_rise.clamp(0.6, 6.0)
+    } else {
+        2.0
+    };
+    let depth = corner_lerp(TIER_DEPTH, END_TIER_DEPTH, phi);
+    let rise = corner_lerp(TIER_RISE, end_rise, phi) * corner_taper(side_tiers, end_tiers, tier, phi);
+    let inner = radius0 + tier as f32 * depth;
+    let base = STAND_BASE_Z
+        + (0..tier)
+            .map(|below| {
+                corner_lerp(TIER_RISE, end_rise, phi)
+                    * corner_taper(side_tiers, end_tiers, below, phi)
+            })
+            .sum::<f32>();
+    (inner, inner + depth, base, base + rise)
+}
+
+/// Cuánto se abre el anillo `tier` a la altura `phi`: 1 mientras existe en esa
+/// tribuna, 0 cuando el anillo sólo existe en la otra punta del arco.
+fn corner_taper(side_tiers: usize, end_tiers: usize, tier: usize, phi: f32) -> f32 {
+    let beyond_side = ((tier + 1) as f32 - side_tiers as f32).clamp(0.0, 1.0);
+    let beyond_end = ((tier + 1) as f32 - end_tiers as f32).clamp(0.0, 1.0);
+    (1.0 - beyond_side * (1.0 - phi)) * (1.0 - beyond_end * phi)
+}
+
+/// Color del anillo `tier` del arco: el mismo degradado de las tribunas
+/// (del frente al fondo) interpolado entre los dos extremos, para que la
+/// esquina no cambie de tono al encontrarse con ellas.
+fn corner_tier_color(style: &StadiumStyle, tier: usize, phi: f32) -> Color {
+    let side_tiers = style.tiers.max(1) as usize;
+    let end_tiers = style.end_tiers.max(1) as usize;
+    let frac = |tiers: usize| {
+        if tiers > 1 {
+            (tier as f32 / (tiers - 1) as f32).min(1.0)
+        } else {
+            0.0
+        }
+    };
+    let mix = corner_lerp(frac(side_tiers), frac(end_tiers), phi);
+    style.stand_front.lerp(style.stand_back, mix)
+}
+
+/// Arco de gradas de una esquina: une la tribuna lateral con la de fondo.
+///
+/// Cada anillo se tiende sobre el cuarto de círculo con los mismos parámetros
+/// que las tribunas (profundidad y altura interpoladas de una a otra), con su
+/// público y sus escaleras. Se recorta a la franja de presentación igual que
+/// ellas, así que nunca invade la cancha.
+fn draw_corner_stand(
+    fb: &mut Framebuffer,
+    camera: &Camera,
+    vp: (u32, u32),
+    cutoff: i32,
+    style: &StadiumStyle,
+    time_seconds: f32,
+    corner_index: usize,
+) {
+    if !style.end_stands {
+        return;
+    }
+    let segments = (style.corner_segments as usize).min(24);
+    if segments == 0 {
+        return;
+    }
+    let corner = CORNERS[corner_index.min(CORNERS.len() - 1)];
+    let tiers = (style.tiers.max(1) as usize).max(style.end_tiers.max(1) as usize);
+    let radius0 = if style.corner_radius.is_finite() {
+        style.corner_radius.clamp(2.0, 15.0)
+    } else {
+        3.0
+    };
+    let max_y = cutoff - 1;
+    let span = corner.end_angle - corner.side_angle;
+    // Longitud de arco acumulada en la primera fila: mantiene los sectores de
+    // público alineados a lo largo del arco, como las escaleras de la lateral.
+    let mut arc_length = 0.0f32;
+    for tier in (0..tiers).rev() {
+        for segment in 0..segments {
+            let phi_a = segment as f32 / segments as f32;
+            let phi_b = (segment + 1) as f32 / segments as f32;
+            let angle_a = corner.side_angle + span * phi_a;
+            let angle_b = corner.side_angle + span * phi_b;
+            let color = corner_tier_color(style, tier, (phi_a + phi_b) * 0.5);
+            let (in_a, out_a, base_a, top_a) = corner_ring(style, radius0, tier, phi_a);
+            let (in_b, out_b, base_b, top_b) = corner_ring(style, radius0, tier, phi_b);
+            let arc = (angle_b - angle_a).abs() * in_a;
+            let quad = [
+                corner_point(corner.center, angle_a, in_a, base_a),
+                corner_point(corner.center, angle_b, in_b, base_b),
+                corner_point(corner.center, angle_b, out_b, top_b),
+                corner_point(corner.center, angle_a, out_a, top_a),
+            ];
+            if let Some(poly) = project_quad_px(camera, quad, vp, max_y) {
+                fb.fill_polygon(&poly, color);
+                // Filo y baranda del borde delantero, como en las tribunas.
+                fb.draw_line_aa(
+                    poly[0].0 as f32,
+                    poly[0].1 as f32,
+                    poly[1].0 as f32,
+                    poly[1].1 as f32,
+                    color.shade(1.35),
+                );
+                fb.blend_line(
+                    poly[0].0,
+                    poly[0].1,
+                    poly[1].0,
+                    poly[1].1,
+                    color.shade(1.6),
+                    0.35,
+                );
+                // Escaleras: una cada 12 m de arco, igual que en la lateral.
+                let stairs = (arc / 12.0).round() as usize;
+                for stair in 0..stairs {
+                    let t = (stair as f32 + 0.5) / stairs as f32;
+                    let phi = phi_a + (phi_b - phi_a) * t;
+                    let angle = corner.side_angle + span * phi;
+                    let (r_in, r_out, z_base, z_top) = corner_ring(style, radius0, tier, phi);
+                    if let (Some(a), Some(b)) = (
+                        project_px(
+                            camera,
+                            corner_point(corner.center, angle, r_in, z_base),
+                            vp,
+                            max_y,
+                        ),
+                        project_px(
+                            camera,
+                            corner_point(corner.center, angle, r_out, z_top),
+                            vp,
+                            max_y,
+                        ),
+                    ) {
+                        fb.blend_line(a.0, a.1, b.0, b.1, Color::BLACK, 0.22);
+                    }
+                }
+                // Público sobre la cara de la grada: se reutiliza el mismo
+                // patrón de las tribunas, alimentado con la cuerda del tramo.
+                let face_height = ((top_a - base_a) + (top_b - base_b)) * 0.5;
+                if face_height > 0.12 && (out_a - in_a) > 0.3 {
+                    let depth = Vec3::new(
+                        (quad[3].x + quad[2].x - quad[0].x - quad[1].x) * 0.5,
+                        (quad[3].y + quad[2].y - quad[0].y - quad[1].y) * 0.5,
+                        (top_a - base_a + top_b - base_b) * 0.5,
+                    );
+                    draw_crowd_face(
+                        fb,
+                        camera,
+                        vp,
+                        cutoff,
+                        style,
+                        500 + corner_index as u32 * 64 + tier as u32 * 8 + segment as u32,
+                        quad[0],
+                        quad[1],
+                        depth,
+                        corner_index as f32 * 1_000.0 + arc_length,
+                        time_seconds,
+                    );
+                }
+            }
+            arc_length += arc;
+        }
     }
 }
 
@@ -2366,9 +2610,12 @@ enum StandGroup {
     Main,
     EndLeft,
     EndRight,
+    /// Esquina del estadio, por índice en [`CORNERS`].
+    Corner(usize),
 }
 
-/// Dibuja la tribuna lateral y las dos de fondo de lejos a cerca.
+/// Dibuja la tribuna lateral, las dos de fondo y las cuatro esquinas de lejos a
+/// cerca.
 ///
 /// El orden es el de la composición 3D: primero la estructura más lejana y al
 /// final la más cercana, que tapa a las demás. La cancha se dibuja después de
@@ -2382,7 +2629,15 @@ fn draw_stand_groups(
     style: &StadiumStyle,
     time_seconds: f32,
 ) {
-    let mut groups = [StandGroup::Main, StandGroup::EndLeft, StandGroup::EndRight];
+    let mut groups = [
+        StandGroup::Main,
+        StandGroup::EndLeft,
+        StandGroup::EndRight,
+        StandGroup::Corner(0),
+        StandGroup::Corner(1),
+        StandGroup::Corner(2),
+        StandGroup::Corner(3),
+    ];
     let center = |group: StandGroup| match group {
         StandGroup::Main => Vec3::new(PITCH_LENGTH * 0.5, STAND_BASE_Y + 12.0, 8.0),
         StandGroup::EndLeft => Vec3::new(-END_STAND_BASE_X - 8.0, PITCH_WIDTH * 0.5, 8.0),
@@ -2391,12 +2646,33 @@ fn draw_stand_groups(
             PITCH_WIDTH * 0.5,
             8.0,
         ),
+        StandGroup::Corner(index) => {
+            let corner = CORNERS[index.min(CORNERS.len() - 1)];
+            let mid = corner.side_angle + (corner.end_angle - corner.side_angle) * 0.5;
+            let radius = if style.corner_radius.is_finite() {
+                style.corner_radius.clamp(2.0, 15.0) + 12.0
+            } else {
+                15.0
+            };
+            Vec3::new(
+                corner.center.x + radius * mid.cos(),
+                corner.center.y + radius * mid.sin(),
+                8.0,
+            )
+        }
     };
+    // De lejos a cerca.
     groups.sort_by(|a, b| {
         let da = (center(*a) - camera.eye).length();
         let db = (center(*b) - camera.eye).length();
         db.partial_cmp(&da).unwrap_or(std::cmp::Ordering::Equal)
     });
+    // Las esquinas van al final: son el relleno que cierra la costura entre la
+    // lateral y el fondo, y cualquiera de las dos puede taparlas por tramos.
+    // El orden por profundidad se respeta igual: entre ellas conservan el que
+    // les acaba de dar el sort (estable), y dentro de cada una los anillos van
+    // de atrás hacia adelante.
+    groups.sort_by_key(|group| u8::from(matches!(group, StandGroup::Corner(_))));
     for group in groups {
         match group {
             StandGroup::Main => {
@@ -2417,6 +2693,9 @@ fn draw_stand_groups(
             }
             StandGroup::EndRight => {
                 draw_end_stand(fb, camera, vp, cutoff, style, time_seconds, 1.0);
+            }
+            StandGroup::Corner(index) => {
+                draw_corner_stand(fb, camera, vp, cutoff, style, time_seconds, index);
             }
         }
     }
@@ -3645,6 +3924,196 @@ mod tests {
                     "la niebla invadió la cancha en ({x}, {y})"
                 );
             }
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Esquinas
+    // ------------------------------------------------------------------
+
+    /// Cámaras que miran las esquinas: transmisión, una lateral desde adentro
+    /// de la cancha y otra desde atrás de un arco.
+    fn corner_cameras() -> [Camera; 3] {
+        [
+            Camera::broadcast(Vec2::new(PITCH_LENGTH * 0.5, PITCH_WIDTH * 0.5)),
+            Camera::new(
+                Vec3::new(40.0, 26.0, 6.0),
+                Vec3::new(-8.0, 80.0, 9.0),
+                55f32.to_radians(),
+            ),
+            Camera::new(
+                Vec3::new(-26.0, 34.0, 8.0),
+                Vec3::new(16.0, 74.0, 10.0),
+                58f32.to_radians(),
+            ),
+        ]
+    }
+
+    /// Color de césped centinela: lo que quede de este color en una captura de
+    /// sólo estadio es lo que después taparía la cancha.
+    const GRASS: Color = Color::rgb(0, 255, 0);
+
+    fn render_stadium_capture(camera: &Camera, vp: (u32, u32), style: &StadiumStyle) -> Framebuffer {
+        let mut fb = Framebuffer::new(vp.0 as usize, vp.1 as usize);
+        fb.clear(GRASS);
+        draw_stadium_at(&mut fb, camera, style, 2.0);
+        fb
+    }
+
+    /// Sólo las estructuras de tribuna (sin cielo ni fondo): lo que quede con
+    /// el color centinela es el hueco entre ellas.
+    fn render_stand_capture(
+        camera: &Camera,
+        vp: (u32, u32),
+        cutoff: i32,
+        style: &StadiumStyle,
+    ) -> Framebuffer {
+        let mut fb = Framebuffer::new(vp.0 as usize, vp.1 as usize);
+        fb.clear(GRASS);
+        draw_stand_groups(&mut fb, camera, vp, cutoff, style, 2.0);
+        fb
+    }
+
+    #[test]
+    fn corner_arc_meets_both_stands_without_a_step() {
+        let style = StadiumStyle::default();
+        let radius0 = 3.0f32;
+        let end_rise = style.end_tier_rise;
+        for tier in 0..style.tiers.max(style.end_tiers) as usize {
+            // En el extremo de la lateral el anillo es el de draw_stands.
+            let (in_side, out_side, z0_side, z1_side) =
+                corner_ring(&style, radius0, tier, 0.0);
+            assert!((in_side - (radius0 + tier as f32 * TIER_DEPTH)).abs() < 1e-4);
+            assert!((out_side - in_side - TIER_DEPTH).abs() < 1e-4);
+            assert!((z0_side - (STAND_BASE_Z + tier as f32 * TIER_RISE)).abs() < 1e-4);
+            assert!((z1_side - z0_side - TIER_RISE).abs() < 1e-4);
+            // En el extremo del fondo, el anillo es el de draw_end_stand (y el
+            // anillo que sólo existe en la lateral se cierra en cuña).
+            let (in_end, out_end, z0_end, z1_end) = corner_ring(&style, radius0, tier, 1.0);
+            assert!(
+                (in_end - (radius0 + tier as f32 * END_TIER_DEPTH)).abs() < 1e-4,
+                "anillo {tier} desalineado del fondo"
+            );
+            assert!((out_end - in_end - END_TIER_DEPTH).abs() < 1e-4);
+            assert!((z0_end - (STAND_BASE_Z + tier as f32 * end_rise)).abs() < 1e-4);
+            if tier < style.end_tiers as usize {
+                assert!((z1_end - z0_end - end_rise).abs() < 1e-4);
+            } else {
+                assert!(z1_end - z0_end < 1e-3, "la cuña del anillo {tier} no cierra");
+            }
+        }
+    }
+
+    #[test]
+    fn corner_arc_closes_the_gap_and_respects_the_horizon() {
+        let base = StadiumStyle::default();
+        assert!(base.corner_segments > 0, "la esquina viene activada");
+        assert!(
+            (base.corner_radius - 3.0).abs() < f32::EPSILON,
+            "el radio por defecto es continuo con las tribunas"
+        );
+        let stepped = StadiumStyle {
+            corner_segments: 0,
+            ..base
+        };
+        let vp = (640u32, 360u32);
+        for camera in corner_cameras() {
+            let (_, cutoff) = presentation_band(&camera, vp).expect("cámara de banda válida");
+            let before = render_stand_capture(&camera, vp, cutoff, &stepped);
+            let after = render_stand_capture(&camera, vp, cutoff, &base);
+            // Determinista: mismo cuadro, mismos píxeles.
+            assert_eq!(
+                after.pixels(),
+                render_stand_capture(&camera, vp, cutoff, &base).pixels()
+            );
+            let (mut exposed, mut visible_samples, mut filled_samples) = (0usize, 0usize, 0usize);
+            for y in 0..vp.1 as i32 {
+                for x in 0..vp.0 as i32 {
+                    let was = before.get_pixel(x, y);
+                    let now = after.get_pixel(x, y);
+                    if was == now {
+                        continue;
+                    }
+                    assert!(y < cutoff, "la esquina invadió la cancha en ({x}, {y})");
+                    // El arco nunca descubre el hueco que antes estaba tapado.
+                    assert_ne!(
+                        now,
+                        Some(GRASS),
+                        "la esquina dejó un hueco a la vista en ({x}, {y})"
+                    );
+                    exposed += 1;
+                }
+            }
+            assert!(
+                exposed > 300,
+                "la esquina no cambió el cuadro ({exposed} px)"
+            );
+            // Muestras sobre la cara de cada anillo: en la esquina ya no puede
+            // haber hueco entre las tribunas.
+            for corner in CORNERS {
+                for tier in 0..base.tiers as usize {
+                    for step in 1..12 {
+                        let phi = step as f32 / 12.0;
+                        let (r_in, r_out, z0, z1) = corner_ring(&base, 3.0, tier, phi);
+                        let angle =
+                            corner.side_angle + (corner.end_angle - corner.side_angle) * phi;
+                        let point = corner_point(
+                            corner.center,
+                            angle,
+                            (r_in + r_out) * 0.5,
+                            (z0 + z1) * 0.5,
+                        );
+                        let Some(p) = camera.project_point(point, vp) else {
+                            continue;
+                        };
+                        if !p.x.is_finite() || !p.y.is_finite() {
+                            continue;
+                        }
+                        let (x, y) = (p.x.round() as i32, p.y.round() as i32);
+                        if x < 0 || y < 0 || x >= vp.0 as i32 || y >= cutoff {
+                            continue;
+                        }
+                        visible_samples += 1;
+                        filled_samples += usize::from(after.get_pixel(x, y) != Some(GRASS));
+                    }
+                }
+            }
+            assert!(
+                visible_samples >= 24,
+                "la cámara no dejó suficientes muestras de esquina a la vista: {visible_samples}"
+            );
+            assert_eq!(
+                filled_samples, visible_samples,
+                "la cara de la esquina quedó con huecos: {} de {visible_samples} muestras",
+                visible_samples - filled_samples
+            );
+        }
+    }
+
+    #[test]
+    fn corner_stands_are_configurable() {
+        let camera = corner_cameras()[1];
+        let vp = (480u32, 270u32);
+        let render = |style: &StadiumStyle| render_stadium_capture(&camera, vp, style).pixels().to_vec();
+        let base = StadiumStyle::default();
+        let full = render(&base);
+        for (label, style) in [
+            (
+                "corner_segments",
+                StadiumStyle {
+                    corner_segments: 0,
+                    ..base
+                },
+            ),
+            (
+                "corner_radius",
+                StadiumStyle {
+                    corner_radius: 8.0,
+                    ..base
+                },
+            ),
+        ] {
+            assert_ne!(render(&style), full, "el parámetro {label} no cambia el cuadro");
         }
     }
 }

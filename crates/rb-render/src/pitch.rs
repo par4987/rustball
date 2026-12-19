@@ -2092,13 +2092,327 @@ pub fn draw_corner_flags(fb: &mut Framebuffer, camera: &Camera) {
 const DUGOUT_ROOF: Color = Color::rgb(44, 48, 58);
 const DUGOUT_FRAME: Color = Color::rgb(148, 156, 168);
 const DUGOUT_BENCH: Color = Color::rgb(96, 76, 52);
-const DUGOUT_PEOPLE: [Color; 5] = [
-    Color::rgb(176, 60, 60),
-    Color::rgb(60, 100, 180),
-    Color::rgb(210, 210, 210),
-    Color::rgb(60, 64, 72),
-    Color::rgb(64, 148, 96),
+
+/// Tonos de piel del plantel y del cuerpo técnico del banco.
+const BENCH_SKINS: [Color; 5] = [
+    Color::rgb(240, 202, 166),
+    Color::rgb(214, 164, 124),
+    Color::rgb(176, 124, 84),
+    Color::rgb(128, 84, 56),
+    Color::rgb(92, 60, 40),
 ];
+/// Chalecos y camisetas de los suplentes.
+const BENCH_SUB_KITS: [Color; 6] = [
+    Color::rgb(232, 92, 64),
+    Color::rgb(64, 118, 208),
+    Color::rgb(236, 196, 64),
+    Color::rgb(72, 168, 112),
+    Color::rgb(222, 222, 228),
+    Color::rgb(160, 84, 176),
+];
+/// Buzos y camperas del cuerpo técnico.
+const BENCH_STAFF_KITS: [Color; 5] = [
+    Color::rgb(34, 38, 48),
+    Color::rgb(52, 56, 66),
+    Color::rgb(24, 28, 36),
+    Color::rgb(88, 44, 40),
+    Color::rgb(40, 64, 88),
+];
+/// Color del pelo y de los botines de las figuras del banco.
+const BENCH_HAIR: [Color; 4] = [
+    Color::rgb(28, 22, 18),
+    Color::rgb(56, 40, 28),
+    Color::rgb(120, 92, 60),
+    Color::rgb(16, 16, 18),
+];
+
+/// Si la caja 3D de una figura del banco taparía la cancha al dibujarse.
+///
+/// Se proyectan las esquinas de la caja y se compara su envolvente de pantalla
+/// con la silueta del campo: si se cruzan, la figura se omite entera. Es más
+/// conservador que revisar cada trazo, pero garantiza que ningún píxel del
+/// banco caiga sobre el césped.
+fn box_covers_pitch(
+    camera: &Camera,
+    vp: (u32, u32),
+    pitch: Option<&[(f32, f32)]>,
+    corners: &[Vec3],
+) -> bool {
+    let Some(pitch) = pitch else {
+        return false;
+    };
+    let (mut min_x, mut min_y) = (f32::MAX, f32::MAX);
+    let (mut max_x, mut max_y) = (f32::MIN, f32::MIN);
+    for corner in corners {
+        let Some(p) = camera.project_point(*corner, vp) else {
+            continue;
+        };
+        if !p.x.is_finite() || !p.y.is_finite() {
+            continue;
+        }
+        min_x = min_x.min(p.x);
+        min_y = min_y.min(p.y);
+        max_x = max_x.max(p.x);
+        max_y = max_y.max(p.y);
+    }
+    if min_x > max_x {
+        return false;
+    }
+    let corners = [
+        (min_x, min_y),
+        (max_x, min_y),
+        (max_x, max_y),
+        (min_x, max_y),
+    ];
+    for i in 0..4 {
+        if segment_overlaps_polygon(corners[i], corners[(i + 1) % 4], pitch) {
+            return true;
+        }
+    }
+    // La cancha entera puede quedar dentro de la caja de pantalla sin que
+    // ningún borde se cruce: eso también tapa.
+    pitch
+        .iter()
+        .any(|(x, y)| *x >= min_x && *x <= max_x && *y >= min_y && *y <= max_y)
+}
+
+/// Figura humanoide del banco: suplente sentado o integrante del cuerpo
+/// técnico de pie.
+///
+/// `base` es el punto del piso bajo la figura y `height` su altura visible en
+/// metros; la escala en píxeles sale de la proyección real de esa altura (como
+/// la periferia del estadio), así el mismo código sirve para el banco de cerca
+/// y para el que se ve desde la tribuna. La forma es la del resto del proyecto:
+/// piernas, torso con camiseta, brazos, cabeza con tono de piel y pelo. `pose`
+/// elige brazos y postura (determinista) y `time` anima el gesto.
+#[allow(clippy::too_many_arguments)]
+fn draw_bench_figure(
+    fb: &mut Framebuffer,
+    camera: &Camera,
+    vp: (u32, u32),
+    base: Vec3,
+    height: f32,
+    seated: bool,
+    shirt: Color,
+    skin: Color,
+    pose: u32,
+    time: f32,
+) {
+    let Some(p) = camera.project_point(base, vp) else {
+        return;
+    };
+    let Some(top) = camera.project_point(Vec3::new(base.x, base.y, base.z + height), vp) else {
+        return;
+    };
+    if !p.x.is_finite() || !p.y.is_finite() || !top.y.is_finite() {
+        return;
+    }
+    let cx = p.x.round() as i32;
+    let foot_y = p.y.round() as i32;
+    let head_top = top.y.round() as i32;
+    let tall = foot_y - head_top;
+    if tall < 5 || cx < -16 || cx > vp.0 as i32 + 16 || foot_y < 0 || head_top >= vp.1 as i32 {
+        return;
+    }
+    let tall_f = tall as f32;
+    let time = if time.is_finite() { time.max(0.0) } else { 0.0 };
+    // Proporciones en píxeles: todas derivan de la altura proyectada.
+    let head_r = ((tall_f * 0.095).round() as i32).clamp(1, 7);
+    let head_cy = head_top + head_r;
+    let shoulder_y = head_top + (tall_f * 0.24) as i32;
+    let hip_y = if seated {
+        foot_y - (tall_f * 0.36) as i32
+    } else {
+        head_top + (tall_f * 0.56) as i32
+    };
+    let shoulder = ((tall_f * 0.16).round() as i32).clamp(1, 7);
+    let hip = ((tall_f * 0.12).round() as i32).clamp(1, 6);
+    let limb = ((tall_f * 0.05).round() as i32).clamp(1, 3);
+    let arm_len = (hip_y - shoulder_y).max(2);
+    let hair = BENCH_HAIR[pose as usize % BENCH_HAIR.len()];
+    let shorts = shirt.shade(0.45);
+    let skin_dark = skin.shade(0.82);
+    // Balanceo lento del que está sentado, gesticulación del que está de pie.
+    let phase = time * 1.6 + pose as f32 * 1.3;
+    let swing = (phase.sin() * 0.5 + 0.5).clamp(0.0, 1.0);
+
+    // Brazo del fondo (primero, queda detrás del torso).
+    let back_hand = match pose % 4 {
+        0 => (cx - shoulder, hip_y + arm_len / 2),
+        1 => (cx - shoulder / 2, shoulder_y + arm_len / 3),
+        2 => (cx - shoulder, head_cy),
+        _ => (
+            cx - shoulder - 1,
+            shoulder_y + (arm_len as f32 * (0.3 + 0.4 * swing)) as i32,
+        ),
+    };
+    draw_bench_arm(fb, cx - shoulder, shoulder_y, back_hand, shirt.shade(0.78), skin_dark, limb);
+
+    // Piernas: sentado, el muslo va al frente y la canilla baja al piso; de
+    // pie, la pierna se abre en zancada corta.
+    for side in [-1i32, 1] {
+        let hip_x = cx + side * hip;
+        let (knee, foot) = if seated {
+            (
+                (hip_x + side * 2, hip_y + (tall_f * 0.10) as i32),
+                (hip_x + side * 3, foot_y),
+            )
+        } else {
+            (
+                (hip_x + side, hip_y + (foot_y - hip_y) / 2),
+                (hip_x + side * 2, foot_y),
+            )
+        };
+        // Muslo con el short.
+        fb.draw_line_thick(hip_x, hip_y, knee.0, knee.1, limb, shorts);
+        // Canilla: media o piel según el kit.
+        fb.draw_line_thick(knee.0, knee.1, foot.0, foot.1, limb, skin_dark);
+        fb.draw_line_thick(knee.0, knee.1, (knee.0 + foot.0) / 2, (knee.1 + foot.1) / 2, limb, shirt.shade(0.9));
+        // Botín.
+        fb.fill_circle(foot.0, foot.1, limb.max(1), Color::rgb(22, 22, 26));
+    }
+
+    // Torso: camiseta trapezoidal de hombros a cadera, con contorno oscuro.
+    let torso = [
+        (cx - shoulder, shoulder_y),
+        (cx + shoulder, shoulder_y),
+        (cx + hip, hip_y),
+        (cx - hip, hip_y),
+    ];
+    fb.fill_polygon(&torso, shirt);
+    for i in 0..torso.len() {
+        let a = torso[i];
+        let b = torso[(i + 1) % torso.len()];
+        fb.draw_line(a.0, a.1, b.0, b.1, shirt.shade(0.55));
+    }
+    // Sombra lateral y cuello: el torso deja de ser una mancha plana.
+    fb.fill_rect(cx + hip - 1, shoulder_y + 1, (shoulder - hip).max(1), (hip_y - shoulder_y).max(1), shirt.shade(0.72));
+    fb.draw_line(cx, shoulder_y, cx, shoulder_y + 2, skin_dark);
+
+    // Brazo del frente.
+    let front_hand = match pose % 4 {
+        0 => (cx + shoulder, hip_y + arm_len / 2),
+        1 => (cx + shoulder / 2, shoulder_y + arm_len / 3),
+        2 => (cx + shoulder, head_cy),
+        _ => (
+            cx + shoulder + 1,
+            shoulder_y + (arm_len as f32 * (0.5 + 0.5 * swing)) as i32,
+        ),
+    };
+    draw_bench_arm(fb, cx + shoulder, shoulder_y, front_hand, shirt, skin, limb);
+
+    // Cabeza: pelo, cara y rasgos mínimos.
+    fb.fill_circle(cx, head_cy - head_r / 2, head_r, hair);
+    fb.fill_circle(cx, head_cy, head_r, skin);
+    if head_r >= 3 {
+        fb.fill_circle(cx, head_cy - head_r + (head_r / 2).max(1), head_r - head_r / 3, hair);
+        fb.put_pixel(cx - head_r / 2, head_cy, skin_dark);
+        fb.put_pixel(cx + head_r / 2, head_cy, skin_dark);
+    }
+    if head_r >= 2 {
+        fb.draw_circle(cx, head_cy, head_r, skin_dark);
+    }
+}
+
+/// Brazo de una figura del banco: manga del kit, antebrazo de piel y mano.
+fn draw_bench_arm(
+    fb: &mut Framebuffer,
+    sx: i32,
+    sy: i32,
+    hand: (i32, i32),
+    sleeve: Color,
+    skin: Color,
+    limb: i32,
+) {
+    let elbow = (sx + (hand.0 - sx) / 2, sy + (hand.1 - sy) / 2);
+    fb.draw_line_thick(sx, sy, elbow.0, elbow.1, limb, sleeve);
+    fb.draw_line_thick(elbow.0, elbow.1, hand.0, hand.1, limb, skin);
+    fb.fill_circle(hand.0, hand.1, limb.max(1), skin.shade(1.05));
+}
+
+/// Gente del banco: suplentes sentados en la grada y cuerpo técnico de pie
+/// delante de ellos.
+///
+/// Todo sale de hashes estables y del tiempo: misma entrada, mismo cuadro. Las
+/// poses se reparten para que no sea una fila de clones, y los colores de piel
+/// y de kit varían por asiento. Cada figura se omite si su caja taparía la
+/// cancha (ver [`box_covers_pitch`]).
+#[allow(clippy::too_many_arguments)]
+fn draw_dugout_people(
+    fb: &mut Framebuffer,
+    camera: &Camera,
+    vp: (u32, u32),
+    pitch: Option<&[(f32, f32)]>,
+    x0: f32,
+    x1: f32,
+    bench_y: f32,
+    time: f32,
+) {
+    let time = if time.is_finite() { time.max(0.0) } else { 0.0 };
+    // Semilla propia de cada refugio: los dos bancos no son un calco.
+    let seed = (x0 * 13.0) as u32;
+    let width = x1 - x0;
+    let figure = |fb: &mut Framebuffer, base: Vec3, height: f32, seated: bool, index: u32, staff: bool| {
+        let corners = [
+            Vec3::new(base.x - 0.45, base.y - 0.45, 0.0),
+            Vec3::new(base.x + 0.45, base.y - 0.45, 0.0),
+            Vec3::new(base.x + 0.45, base.y + 0.45, 0.0),
+            Vec3::new(base.x - 0.45, base.y + 0.45, 0.0),
+            Vec3::new(base.x - 0.45, base.y - 0.45, height),
+            Vec3::new(base.x + 0.45, base.y - 0.45, height),
+            Vec3::new(base.x + 0.45, base.y + 0.45, height),
+            Vec3::new(base.x - 0.45, base.y + 0.45, height),
+        ];
+        if box_covers_pitch(camera, vp, pitch, &corners) {
+            return;
+        }
+        let pose = (periphery_hash(seed ^ index, if seated { 11 } else { 17 }) * 4.0) as u32 % 4;
+        let skin = BENCH_SKINS
+            [((periphery_hash(seed ^ index, if seated { 21 } else { 27 }) * BENCH_SKINS.len() as f32)
+                as usize)
+                % BENCH_SKINS.len()];
+        let shirt = if staff {
+            BENCH_STAFF_KITS[((periphery_hash(seed ^ index, 31) * BENCH_STAFF_KITS.len() as f32)
+                as usize)
+                % BENCH_STAFF_KITS.len()]
+        } else {
+            BENCH_SUB_KITS[((periphery_hash(seed ^ index, 41) * BENCH_SUB_KITS.len() as f32)
+                as usize)
+                % BENCH_SUB_KITS.len()]
+        };
+        draw_bench_figure(
+            fb,
+            camera,
+            vp,
+            base,
+            height,
+            seated,
+            shirt,
+            skin,
+            pose,
+            time + index as f32 * 0.63,
+        );
+    };
+
+    // Suplentes sentados: ocupan el banco de punta a punta, con los pies
+    // apoyados delante de la grada.
+    let seated_count = 8u32;
+    for index in 0..seated_count {
+        let t = (index as f32 + 0.5) / seated_count as f32;
+        let x = x0 + 0.7 + (width - 1.4) * t;
+        let base = Vec3::new(x, bench_y + 0.15, 0.0);
+        figure(fb, base, 1.30, true, index, false);
+    }
+    // Cuerpo técnico de pie, delante del banco: el entrenador principal al
+    // medio y dos ayudantes a los costados.
+    let staff_count = 3u32;
+    for index in 0..staff_count {
+        let t = (index as f32 + 0.5) / staff_count as f32;
+        let x = x0 + 1.6 + (width - 3.2) * t;
+        let base = Vec3::new(x, bench_y + 1.05, 0.0);
+        figure(fb, base, 1.84, false, 16 + index, true);
+    }
+}
 
 /// Un refugio del banco: techo sobre postes y banco con cuerpo técnico.
 ///
@@ -2141,17 +2455,6 @@ fn draw_dugout(
         }
         draw_world_line3(fb, camera, a, b, color, thickness);
     };
-    // Punto del banco (cabezas): se omite si cae dentro de la cancha.
-    let point_over_pitch = |point: Vec3| {
-        pitch
-            .and_then(|pitch| {
-                camera
-                    .project_point(point, vp)
-                    .map(|p| point_in_polygon((p.x, p.y), pitch))
-            })
-            .unwrap_or(false)
-    };
-
     // Pared del fondo del refugio: da un interior cerrado detrás del banco.
     fill(
         fb,
@@ -2220,60 +2523,9 @@ fn draw_dugout(
         );
     }
 
-    // Cuerpo técnico: torso y cabeza, con un entrenador de pie en el medio que
-    // se mueve y gesticula. El ciclo sale del reloj, sin RNG: el mismo tiempo
-    // da el mismo cuadro (y el banco de los dos lados se anima distinto por
-    // la posición de cada figura).
-    let time = if time.is_finite() { time.max(0.0) } else { 0.0 };
-    for (i, color) in DUGOUT_PEOPLE.iter().enumerate() {
-        let t = (i as f32 + 0.5) / DUGOUT_PEOPLE.len() as f32;
-        // El entrenador principal camina por delante del banco; el resto se
-        // mece en su asiento.
-        let pace = if i == 2 {
-            (time * 0.55).sin() * (x1 - x0) * 0.06
-        } else {
-            0.0
-        };
-        let x = x0 + (x1 - x0) * t + pace;
-        let y = (bench_y0 + bench_y1) * 0.5;
-        let standing = i == 2;
-        let bob = if standing {
-            ((time * 2.2 + i as f32).sin() * 0.06).max(0.0)
-        } else {
-            ((time * 1.4 + i as f32 * 1.7).sin() * 0.04).max(0.0)
-        };
-        let torso = if standing { 1.15 } else { 0.75 } + bob;
-        line(
-            fb,
-            Vec3::new(x, y, BENCH_Z),
-            Vec3::new(x, y, BENCH_Z + torso),
-            *color,
-            2,
-        );
-        // Brazos: el de pie levanta uno para dar indicaciones; los sentados
-        // cruzan los brazos o se agarran la cabeza según el momento.
-        if standing {
-            let raise = ((time * 1.7).sin() * 0.5 + 0.5).clamp(0.0, 1.0);
-            let hand = Vec3::new(x + 0.35, y, BENCH_Z + torso + 0.12 + raise * 0.35);
-            line(fb, Vec3::new(x, y, BENCH_Z + torso - 0.12), hand, *color, 1);
-        } else {
-            let lean = ((time * 1.1 + i as f32 * 2.0).sin() * 0.10) as f32;
-            line(
-                fb,
-                Vec3::new(x, y, BENCH_Z + torso * 0.55),
-                Vec3::new(x + 0.18, y, BENCH_Z + torso * 0.55 + lean),
-                color.shade(0.85),
-                1,
-            );
-        }
-        let head = Vec3::new(x, y, BENCH_Z + torso + 0.20);
-        if !point_over_pitch(head) {
-            if let Some(p) = camera.project_point(head, vp) {
-                let radius = ((0.2 * p.scale) as i32).clamp(1, 4);
-                fb.fill_circle(p.x.round() as i32, p.y.round() as i32, radius, *color);
-            }
-        }
-    }
+    // Gente del banco: suplentes sentados y cuerpo técnico de pie, dibujados
+    // como figuras humanoides legibles (no puntos de color).
+    draw_dugout_people(fb, camera, vp, pitch, x0, x1, bench_y1, time);
 
     // Postes en las esquinas del techo.
     for x in [x0, x1] {
@@ -3880,6 +4132,191 @@ mod tests {
         let (over, outside) = bench_pixels_over_pitch(&camera, vp());
         assert_eq!(over, 0);
         assert!(outside > 0, "el banco debería verse detrás de la jugada");
+    }
+
+    /// Mancha conexa de la captura del banco: caja, área y colores distintos.
+    #[derive(Debug)]
+    struct BenchBlob {
+        min_x: i32,
+        max_x: i32,
+        min_y: i32,
+        max_y: i32,
+        area: usize,
+        colors: Vec<Color>,
+    }
+
+    impl BenchBlob {
+        fn width(&self) -> i32 {
+            self.max_x - self.min_x + 1
+        }
+
+        fn height(&self) -> i32 {
+            self.max_y - self.min_y + 1
+        }
+    }
+
+    /// Figuras del banco aisladas sobre un fondo centinela, sin el refugio.
+    fn render_bench_people(camera: &Camera, vp: (u32, u32), time: f32) -> Framebuffer {
+        const SENTINEL: Color = Color::rgb(255, 0, 255);
+        let mut fb = Framebuffer::new(vp.0 as usize, vp.1 as usize);
+        fb.clear(SENTINEL);
+        // El mismo banco de `draw_technical_area_at`, sin la silueta del campo
+        // (aquí se mide la gente, no la oclusión, que tiene su propio test).
+        draw_dugout_people(&mut fb, camera, vp, None, 35.0, 44.0, -3.38, time);
+        fb
+    }
+
+    /// Manchas conexas (4-vecinos) de píxeles pintados, en orden de aparición.
+    fn bench_blobs(fb: &Framebuffer) -> Vec<BenchBlob> {
+        const SENTINEL: Color = Color::rgb(255, 0, 255);
+        let (w, h) = (fb.width() as i32, fb.height() as i32);
+        let painted = |x: i32, y: i32| fb.get_pixel(x, y).is_some_and(|px| px != SENTINEL);
+        let mut seen = vec![false; (w * h) as usize];
+        let mut blobs = Vec::new();
+        for y in 0..h {
+            for x in 0..w {
+                let index = (y * w + x) as usize;
+                if seen[index] || !painted(x, y) {
+                    continue;
+                }
+                seen[index] = true;
+                let mut stack = vec![(x, y)];
+                let mut blob = BenchBlob {
+                    min_x: x,
+                    max_x: x,
+                    min_y: y,
+                    max_y: y,
+                    area: 0,
+                    colors: Vec::new(),
+                };
+                while let Some((px, py)) = stack.pop() {
+                    blob.area += 1;
+                    blob.min_x = blob.min_x.min(px);
+                    blob.max_x = blob.max_x.max(px);
+                    blob.min_y = blob.min_y.min(py);
+                    blob.max_y = blob.max_y.max(py);
+                    if let Some(color) = fb.get_pixel(px, py) {
+                        if !blob.colors.contains(&color) {
+                            blob.colors.push(color);
+                        }
+                    }
+                    for (nx, ny) in [(px - 1, py), (px + 1, py), (px, py - 1), (px, py + 1)] {
+                        if nx < 0 || ny < 0 || nx >= w || ny >= h {
+                            continue;
+                        }
+                        let next = (ny * w + nx) as usize;
+                        if seen[next] || !painted(nx, ny) {
+                            continue;
+                        }
+                        seen[next] = true;
+                        stack.push((nx, ny));
+                    }
+                }
+                blobs.push(blob);
+            }
+        }
+        blobs
+    }
+
+    #[test]
+    fn bench_shows_upright_human_figures_not_dots() {
+        let vp = (960u32, 540u32);
+        let camera = Camera::new(
+            Vec3::new(39.5, 9.0, 3.4),
+            Vec3::new(39.5, -4.0, 1.2),
+            55f32.to_radians(),
+        );
+        let first = render_bench_people(&camera, vp, 1.0);
+        // Determinista: mismo tiempo, mismos píxeles.
+        assert_eq!(
+            first.pixels(),
+            render_bench_people(&camera, vp, 1.0).pixels(),
+            "el banco no es determinista"
+        );
+        // Y se anima con el tiempo (poses y gestos).
+        assert_ne!(
+            first.pixels(),
+            render_bench_people(&camera, vp, 3.7).pixels(),
+            "las figuras del banco deberían animarse"
+        );
+
+        let blobs = bench_blobs(&first);
+        // Figuras legibles: altas (mucho más que un punto), más altas que
+        // anchas y con varios tonos (piel, kit, short, pelo), no una mancha
+        // plana de un color.
+        let figures: Vec<&BenchBlob> = blobs
+            .iter()
+            .filter(|blob| blob.height() >= 8 && blob.height() >= blob.width())
+            .collect();
+        assert!(
+            figures.len() >= 8,
+            "esperaba suplentes y cuerpo técnico como figuras: {} manchas verticales de {}",
+            figures.len(),
+            blobs.len()
+        );
+        for figure in &figures {
+            assert!(
+                figure.colors.len() >= 3,
+                "figura de un solo color (un punto): {figure:?}"
+            );
+            assert!(
+                figure.area >= figure.height() as usize * 2,
+                "figura demasiado hueca: {figure:?}"
+            );
+        }
+        // Colores de piel distintos: la fila no es un clon.
+        let mut skins = Vec::new();
+        for figure in &figures {
+            for color in &figure.colors {
+                if BENCH_SKINS.contains(color) && !skins.contains(color) {
+                    skins.push(*color);
+                }
+            }
+        }
+        assert!(
+            skins.len() >= 2,
+            "las figuras deberían tener tonos de piel variados: {skins:?}"
+        );
+        // Poses variadas: no todas las figuras miden exactamente lo mismo.
+        let heights: Vec<i32> = figures.iter().map(|figure| figure.height()).collect();
+        assert!(
+            heights.iter().any(|height| *height != heights[0]),
+            "todas las figuras salieron iguales: {heights:?}"
+        );
+    }
+
+    #[test]
+    fn bench_people_are_in_the_full_capture_and_cost_stays_bounded() {
+        let camera = Camera::new(
+            Vec3::new(39.5, 9.0, 3.4),
+            Vec3::new(39.5, -4.0, 1.2),
+            55f32.to_radians(),
+        );
+        let vp = (960u32, 540u32);
+        // La captura completa del área técnica incluye a la gente: al menos
+        // dos tonos de piel exactos de la paleta del banco.
+        let mut fb = Framebuffer::new(vp.0 as usize, vp.1 as usize);
+        draw_technical_area_at(&mut fb, &camera, 2.0);
+        let skins = BENCH_SKINS
+            .iter()
+            .filter(|skin| fb.pixels().contains(&skin.0))
+            .count();
+        assert!(
+            skins >= 2,
+            "el banco no muestra figuras humanas: {skins} tonos de piel"
+        );
+        // Costo acotado: dibujar el banco 40 veces a 960x540 no puede comerse
+        // el cuadro de un partido (holgado: compilación de debug en CI lenta).
+        let start = std::time::Instant::now();
+        for frame in 0..40 {
+            let mut fb = Framebuffer::new(vp.0 as usize, vp.1 as usize);
+            draw_technical_area_at(&mut fb, &camera, frame as f32 * 0.1);
+        }
+        let elapsed = start.elapsed();
+        assert!(
+            elapsed.as_millis() < 500,
+            "el banco se volvió demasiado caro: {elapsed:?}"
+        );
     }
 
     #[test]
