@@ -1303,8 +1303,9 @@ pub const SUBTITLE_MAX_VISIBLE: usize = 2;
 pub const SUBTITLE_LINE_HEIGHT: i32 = 22;
 /// Distancia desde el pie de la pantalla a la primera línea.
 pub const SUBTITLE_BOTTOM_MARGIN: i32 = 108;
-/// Cuánto se suben los subtítulos cuando el panel de pelota parada ocupa el pie.
-pub const SUBTITLE_SET_PIECE_LIFT: i32 = 190;
+/// Separación entre la última línea de subtítulo y el borde superior del panel
+/// de pelota parada.
+pub const SUBTITLE_PANEL_GAP: i32 = 12;
 /// Escala del texto de los subtítulos.
 pub const SUBTITLE_SCALE: i32 = 2;
 
@@ -1405,13 +1406,16 @@ impl SubtitleFeed {
 }
 
 /// Y de la primera línea de subtítulos: abajo, pero por encima del pie del HUD
-/// y corrida si el panel de pelota parada ocupa el centro del pie.
-pub fn subtitle_origin(fb_height: i32, set_piece_active: bool) -> i32 {
+/// y, si el panel de pelota parada ocupa el centro del pie, por encima de su
+/// borde superior (`panel_top`), sin taparlo nunca.
+pub fn subtitle_origin(fb_height: i32, panel_top: Option<i32>) -> i32 {
     let base = fb_height - SUBTITLE_BOTTOM_MARGIN;
-    if set_piece_active {
-        base - SUBTITLE_SET_PIECE_LIFT
-    } else {
-        base
+    match panel_top {
+        Some(top) => {
+            let block = SUBTITLE_LINE_HEIGHT * SUBTITLE_MAX_VISIBLE as i32;
+            (top - SUBTITLE_PANEL_GAP - block).min(base).max(8)
+        }
+        None => base,
     }
 }
 
@@ -1554,12 +1558,12 @@ pub fn draw_subtitles(
     fb: &mut Framebuffer,
     feed: &SubtitleFeed,
     settings: CommentarySettings,
-    set_piece_active: bool,
+    panel_top: Option<i32>,
 ) {
     if !settings.enabled || !settings.subtitles {
         return;
     }
-    let origin = subtitle_origin(fb.height() as i32, set_piece_active);
+    let origin = subtitle_origin(fb.height() as i32, panel_top);
     for (index, subtitle) in feed.visible().enumerate() {
         let y = origin + index as i32 * SUBTITLE_LINE_HEIGHT;
         let opacity = subtitle.opacity();
@@ -1605,12 +1609,12 @@ pub fn subtitles_rect(
     fb: &Framebuffer,
     feed: &SubtitleFeed,
     settings: CommentarySettings,
-    set_piece_active: bool,
+    panel_top: Option<i32>,
 ) -> Option<(i32, i32, i32, i32)> {
     if !settings.enabled || !settings.subtitles {
         return None;
     }
-    let origin = subtitle_origin(fb.height() as i32, set_piece_active);
+    let origin = subtitle_origin(fb.height() as i32, panel_top);
     let height = text::text_height(SUBTITLE_SCALE);
     let mut min_x = i32::MAX;
     let mut max_x = i32::MIN;
@@ -2356,14 +2360,28 @@ mod tests {
     }
 
     #[test]
-    fn subtitle_origin_stays_clear_of_the_hud() {
-        let normal = subtitle_origin(720, false);
+    fn subtitle_origin_stays_clear_of_the_hud_and_the_set_piece_panel() {
+        let normal = subtitle_origin(720, None);
         assert!(normal < 720 - 40, "no invade la ayuda del pie");
-        let lifted = subtitle_origin(720, true);
+        // El panel de pelota parada nuevo mide ~112 px y deja 26 abajo.
+        let panel_top = 582;
+        let lifted = subtitle_origin(720, Some(panel_top));
         assert!(lifted < normal);
-        // Por encima del panel de pelota parada (720 - 158 - 92 = 470).
-        assert!(lifted + SUBTITLE_LINE_HEIGHT < 470);
+        // El bloque entero de subtítulos queda arriba del panel.
+        assert!(
+            lifted + SUBTITLE_LINE_HEIGHT * SUBTITLE_MAX_VISIBLE as i32
+                <= panel_top - SUBTITLE_PANEL_GAP,
+            "los subtítulos pisan el panel"
+        );
         assert!(lifted > RESTART_CARD_Y + 100, "lejos del cartel de arriba");
+        // En cualquier resolución, nunca por debajo del borde del panel.
+        for (height, panel_top) in [(360, 278), (720, 582), (1080, 886)] {
+            let origin = subtitle_origin(height, Some(panel_top));
+            assert!(
+                origin + SUBTITLE_LINE_HEIGHT * SUBTITLE_MAX_VISIBLE as i32 <= panel_top,
+                "{height}: {origin} pisa {panel_top}"
+            );
+        }
     }
 
     #[test]
@@ -2397,31 +2415,35 @@ mod tests {
         let settings = CommentarySettings::default();
         let mut feed = SubtitleFeed::default();
         // Sin subtítulos visibles no hay zona que recortar.
-        assert_eq!(subtitles_rect(&fb, &feed, settings, false), None);
+        assert_eq!(subtitles_rect(&fb, &feed, settings, None), None);
         let mut subtitle = Subtitle::new("Un pase largo al hueco", NarrativeCategory::Passing);
         subtitle.age = 0.5;
         feed.push(subtitle);
-        let (x, y, w, h) = subtitles_rect(&fb, &feed, settings, false).expect("hay subtítulo");
+        let (x, y, w, h) = subtitles_rect(&fb, &feed, settings, None).expect("hay subtítulo");
         assert!(x >= 0 && x + w <= 1280);
         // La primera línea arranca en el origen de subtítulos (4 px de margen
         // arriba) y la caja la cubre entera.
-        assert_eq!(y, subtitle_origin(720, false) - 4);
-        assert!(y + h > subtitle_origin(720, false) + text::text_height(SUBTITLE_SCALE));
+        assert_eq!(y, subtitle_origin(720, None) - 4);
+        assert!(y + h > subtitle_origin(720, None) + text::text_height(SUBTITLE_SCALE));
         assert!(h >= text::text_height(SUBTITLE_SCALE));
-        // Con pelota parada los subtítulos se suben y la zona también.
-        let lifted = subtitles_rect(&fb, &feed, settings, true).expect("sigue visible");
-        assert_eq!(lifted.1, y - SUBTITLE_SET_PIECE_LIFT);
+        // Con pelota parada los subtítulos se suben por encima del panel y la
+        // zona también.
+        let panel_top = 582;
+        let lifted =
+            subtitles_rect(&fb, &feed, settings, Some(panel_top)).expect("sigue visible");
+        assert!(lifted.1 < y);
+        assert!(lifted.1 + lifted.3 <= panel_top);
         // Relato apagado: no se dibuja nada, no hay zona.
         let off = CommentarySettings {
             enabled: false,
             ..settings
         };
-        assert_eq!(subtitles_rect(&fb, &feed, off, false), None);
+        assert_eq!(subtitles_rect(&fb, &feed, off, None), None);
         let no_subtitles = CommentarySettings {
             subtitles: false,
             ..settings
         };
-        assert_eq!(subtitles_rect(&fb, &feed, no_subtitles, false), None);
+        assert_eq!(subtitles_rect(&fb, &feed, no_subtitles, None), None);
     }
 
     #[test]
@@ -2690,12 +2712,12 @@ mod tests {
         let settings = CommentarySettings::default();
         let mut on = Framebuffer::new(640, 360);
         on.clear(Color::BLACK);
-        draw_subtitles(&mut on, &feed, settings, false);
+        draw_subtitles(&mut on, &feed, settings, None);
         assert!(on.pixels().iter().any(|pixel| *pixel != 0));
         // Determinista.
         let mut again = Framebuffer::new(640, 360);
         again.clear(Color::BLACK);
-        draw_subtitles(&mut again, &feed, settings, false);
+        draw_subtitles(&mut again, &feed, settings, None);
         assert_eq!(on.pixels(), again.pixels());
         // Apagado o sin subtítulos no dibuja nada.
         for off in [
@@ -2710,7 +2732,7 @@ mod tests {
         ] {
             let mut fb = Framebuffer::new(640, 360);
             fb.clear(Color::BLACK);
-            draw_subtitles(&mut fb, &feed, off, false);
+            draw_subtitles(&mut fb, &feed, off, None);
             assert!(fb.pixels().iter().all(|pixel| *pixel == 0));
         }
     }

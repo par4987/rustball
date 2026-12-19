@@ -452,19 +452,14 @@ pub fn draw_set_piece_hud_with_devices(
     ) else {
         return;
     };
-    let actions: Vec<crate::setpiece_ui::SetPieceAction> = view
-        .options
-        .iter()
-        .map(|option| option.action)
-        .collect();
-    let layout = crate::setpiece_ui::layout_with_takers(
+    let actions: Vec<rb_sim::SetPieceAction> =
+        view.options.iter().map(|option| option.action).collect();
+    let layout = crate::setpiece_ui::layout(
         fb.width() as i32,
         fb.height() as i32,
         view.role == crate::setpiece_ui::SetPieceRoleView::Keeper,
         &actions,
-        view.targets.len(),
-        view.takers.len(),
-        view.devices.lines(profile, view.role).len(),
+        view.power_matters,
     );
     crate::setpiece_ui::draw(fb, &view, &layout, profile);
 }
@@ -476,7 +471,7 @@ pub fn draw_set_piece_hud_with_devices(
 /// mallas se presentan después del framebuffer 2D).
 pub fn set_piece_panel_rect(
     engine: &MatchEngine,
-    profile: ControlProfile,
+    _profile: ControlProfile,
     devices: crate::setpiece_ui::SetPieceDevices,
     width: i32,
     height: i32,
@@ -487,19 +482,14 @@ pub fn set_piece_panel_rect(
         0.0,
         devices,
     )?;
-    let actions: Vec<crate::setpiece_ui::SetPieceAction> = view
-        .options
-        .iter()
-        .map(|option| option.action)
-        .collect();
-    let layout = crate::setpiece_ui::layout_with_takers(
+    let actions: Vec<rb_sim::SetPieceAction> =
+        view.options.iter().map(|option| option.action).collect();
+    let layout = crate::setpiece_ui::layout(
         width,
         height,
         view.role == crate::setpiece_ui::SetPieceRoleView::Keeper,
         &actions,
-        view.targets.len(),
-        view.takers.len(),
-        view.devices.lines(profile, view.role).len(),
+        view.power_matters,
     );
     let panel = layout.panel;
     Some((
@@ -511,20 +501,34 @@ pub fn set_piece_panel_rect(
 }
 
 /// Ayuda de pie del HUD durante una pelota parada (reemplaza la genérica).
-pub fn set_piece_hint(engine: &MatchEngine, profile: ControlProfile) -> Option<String> {
-    use crate::setpiece_ui::{SetPieceDevices, SetPieceRoleView, SetPieceView};
-    let view = SetPieceView::from_engine(engine, engine.human_team(), 0.0, SetPieceDevices::all())?;
+pub fn set_piece_hint(
+    engine: &MatchEngine,
+    profile: ControlProfile,
+    devices: crate::setpiece_ui::SetPieceDevices,
+) -> Option<String> {
+    use crate::setpiece_ui::{SetPieceRoleView, SetPieceView};
+    let view = SetPieceView::from_engine(engine, engine.human_team(), 0.0, devices)?;
     let move_label = profile.move_label();
     Some(match view.role {
         SetPieceRoleView::Keeper => format!(
-            "Penal (arquero): {move_label} o stick elegir palo · mouse: click en el arco · Palo: {} · Esc pausa",
+            "Penal (arquero): {move_label} o stick elegir palo · Palo: {} · Esc pausa",
             view.zone_label
         ),
-        SetPieceRoleView::Shooter => format!(
-            "{move_label} apuntar · {} pasar · {} rematar (mantener) · Q/E destino · mouse: click · Esc pausa",
-            profile.key_pass_label(),
-            profile.key_shoot_label()
-        ),
+        SetPieceRoleView::Shooter => {
+            // Las teclas son las mismas del chip de cada opción del panel.
+            let keys: Vec<String> = view
+                .options
+                .iter()
+                .map(|option| {
+                    format!(
+                        "{} {}",
+                        devices.option_key_label(profile, option.action),
+                        option.label
+                    )
+                })
+                .collect();
+            format!("{move_label} apuntar · {} · Esc pausa", keys.join(" · "))
+        }
     })
 }
 
@@ -867,11 +871,45 @@ mod tests {
     #[test]
     fn set_piece_hint_describes_role_and_keys() {
         let shooter = penalty_engine(0);
-        let hint = set_piece_hint(&shooter, ControlProfile::Classic).expect("hay penal");
-        assert!(hint.contains("Espacio") && hint.contains('J'), "{hint}");
+        let hint =
+            set_piece_hint(&shooter, ControlProfile::Classic, crate::setpiece_ui::SetPieceDevices::all())
+                .expect("hay penal");
+        assert!(hint.contains('J') && hint.contains("Rematar"), "{hint}");
         let keeper = penalty_engine(1);
-        let hint = set_piece_hint(&keeper, ControlProfile::Pes).expect("hay penal");
+        let hint =
+            set_piece_hint(&keeper, ControlProfile::Pes, crate::setpiece_ui::SetPieceDevices::all())
+                .expect("hay penal");
         assert!(hint.contains("arquero") && hint.contains("palo"), "{hint}");
+    }
+
+    #[test]
+    fn subtitles_never_overlap_the_set_piece_panel() {
+        let engine = penalty_engine(0);
+        let profile = ControlProfile::Classic;
+        let devices = crate::setpiece_ui::SetPieceDevices::all();
+        for (width, height) in [(640, 360), (1280, 720), (1920, 1080)] {
+            let panel = set_piece_panel_rect(&engine, profile, devices, width, height)
+                .expect("panel de pelota parada");
+            let fb = Framebuffer::new(width as usize, height as usize);
+            let mut feed = crate::match_wire::SubtitleFeed::default();
+            let mut subtitle = crate::match_wire::Subtitle::new(
+                "Un centro al área",
+                rb_audio::NarrativeCategory::Style,
+            );
+            subtitle.age = 0.5;
+            feed.push(subtitle);
+            let settings = crate::match_wire::CommentarySettings::default();
+            let (x, y, w, h) =
+                crate::match_wire::subtitles_rect(&fb, &feed, settings, Some(panel.1))
+                    .expect("subtítulo visible");
+            let overlap_x = x < panel.0 + panel.2 && x + w > panel.0;
+            let overlap_y = y < panel.1 + panel.3 && y + h > panel.1;
+            assert!(
+                !(overlap_x && overlap_y),
+                "{width}x{height}: subtítulos {y}+{h} pisan el panel {panel:?}"
+            );
+            assert!(y >= 0, "{width}x{height}: subtítulo fuera de pantalla");
+        }
     }
 
     #[test]

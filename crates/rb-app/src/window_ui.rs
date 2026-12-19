@@ -32,7 +32,8 @@ use rb_render::{
 use rb_sim::geometry::{GOAL_WIDTH, PITCH_LENGTH, PITCH_WIDTH};
 use rb_sim::{
     KeeperAction, MatchConfig, MatchEngine, MatchEvent, MatchEventKind, MatchPlayer, MatchScore,
-    PlayInstruction, PlayKey, PlayKind, PlayRole, PlayerInput, RestartKind, SetPlay,
+    PlayInstruction, PlayKey, PlayKind, PlayRole, PlayerInput, RestartKind, SetPieceAction,
+    SetPlay,
 };
 // La tarjeta del partido no es la tarjeta de los menús (`rb_ui::hub::CardKind`).
 use rb_sim::{CardKind as MatchCardKind, CardReason};
@@ -54,7 +55,7 @@ use crate::input_buffer::{InputBuffer, IntentKind, INPUT_BUFFER_WINDOW};
 
 use crate::controls::{
     action_key_block, numpad_actions, ActionSet, ControlAction, ControlProfile, KeyContext,
-    MoveAxes, PadState, TapTracker, NUMPAD_PASS, NUMPAD_SHOOT, NUMPAD_SPRINT,
+    setpiece_numpad_key, MoveAxes, PadState, TapTracker, NUMPAD_PASS, NUMPAD_SHOOT, NUMPAD_SPRINT,
 };
 use crate::display::{DisplayConfig, DisplayMenu, DisplayOption};
 use crate::hud_rules::{
@@ -73,9 +74,7 @@ use crate::match_wire::{
 use crate::player_anim::{apply_pose, PoseAnimator, PoseContext};
 use crate::player_rig::{celebration_rig, rig_from_context, CelebrationGait};
 use crate::scene3d::{Figure3D, Scene3D};
-use crate::setpiece_ui::{
-    self, SetPieceAction, SetPieceDevices, SetPieceHit, SetPieceRoleView, SetPieceView,
-};
+use crate::setpiece_ui::{self, SetPieceDevices, SetPieceHit, SetPieceRoleView, SetPieceView};
 
 /// Fuerza del anti-aliasing de borde que se aplica a las vistas 3D antes del HUD.
 ///
@@ -4703,7 +4702,7 @@ fn snapshot_commentary(
         feed.push_line(line);
     }
     feed.tick(0.3);
-    draw_subtitles(fb, &feed, settings, false);
+    draw_subtitles(fb, &feed, settings, None);
     write_bmp(fb, &format!("{dir}/commentary_subtitles.bmp"))?;
 
     // Con el relato apagado no queda ningún subtítulo sobre el mismo cuadro.
@@ -4715,7 +4714,7 @@ fn snapshot_commentary(
             enabled: false,
             ..settings
         },
-        false,
+        None,
     );
     write_bmp(fb, &format!("{dir}/commentary_off.bmp"))?;
 
@@ -4836,18 +4835,8 @@ fn snapshot_set_piece_ui(dir: &str, world: &World, ids: &[TeamId]) -> io::Result
         write_bmp(&fb, path)
     };
 
-    // Cuatro jugadas de campo: se acumulan entre partidos hasta tenerlas todas.
-    let field_kinds = [
-        RestartKind::ThrowIn,
-        RestartKind::GoalKick,
-        RestartKind::Corner,
-        RestartKind::FreeKick,
-    ];
-    let mut captured: Vec<RestartKind> = Vec::new();
-    for seed in [11u64, 23, 37, 41, 53, 67, 79] {
-        if captured.len() == field_kinds.len() {
-            break;
-        }
+    // Motor de ejemplo con el humano en el equipo 0 y el partido ya en juego.
+    let fresh_match = || -> MatchEngine {
         let mut engine = MatchEngine::new(
             world,
             MatchConfig {
@@ -4855,68 +4844,145 @@ fn snapshot_set_piece_ui(dir: &str, world: &World, ids: &[TeamId]) -> io::Result
                 away: ids[1],
                 rules: CompetitionRules::standard(),
                 physics: world.physics,
-                seed,
+                seed: 5,
             },
         );
         engine.set_human_team(Some(0));
-        engine.set_time_scale(40.0);
-        for _ in 0..40_000 {
+        for _ in 0..300 {
             engine.step(1.0 / 60.0);
-            let Some(kind) = engine.set_piece_kind() else {
+            if engine.set_piece_state().is_some() {
+                engine.apply_input(PlayerInput {
+                    shoot: true,
+                    ..Default::default()
+                });
+            }
+        }
+        engine
+    };
+    // Tres jugadas de campo se fuerzan sacando el balón por la línea que las
+    // produce (el reinicio es el mismo que arma un partido real: sólo se
+    // provoca), así la captura existe siempre y no depende de que el partido
+    // de ejemplo las regale.
+    let forced = |kind: RestartKind| -> Option<MatchEngine> {
+        let mut engine = fresh_match();
+        let dir = engine.attacking_dir(0);
+        let own_goal_x = if dir > 0.0 {
+            -0.5
+        } else {
+            engine.pitch.length + 0.5
+        };
+        let rival_goal_x = if dir > 0.0 {
+            engine.pitch.length + 0.5
+        } else {
+            -0.5
+        };
+        // (dónde sale el balón, quién lo tocó último)
+        let (spot, last_touch) = match kind {
+            RestartKind::ThrowIn => (Vec2::new(engine.ball.pos.x, -0.8), 1),
+            RestartKind::Corner => (Vec2::new(rival_goal_x, 8.0), 1),
+            RestartKind::GoalKick => (Vec2::new(own_goal_x, 8.0), 1),
+            _ => return None,
+        };
+        engine.ball.owner = None;
+        engine.ball.last_touch = Some(rb_sim::PlayerRef {
+            team: last_touch,
+            player: 0,
+        });
+        engine.ball.pos = spot;
+        engine.ball.velocity = Vec2::ZERO;
+        engine.ball.height = 0.0;
+        engine.ball.vertical_velocity = 0.0;
+        for _ in 0..600 {
+            engine.step(1.0 / 60.0);
+            if engine.set_piece_kind() == Some(kind) {
+                return Some(engine);
+            }
+        }
+        None
+    };
+    // El tiro libre depende de una falta: se busca en un partido acelerado.
+    let natural_free_kick = || -> Option<MatchEngine> {
+        for seed in [11u64, 23, 37, 41, 53] {
+            let mut engine = MatchEngine::new(
+                world,
+                MatchConfig {
+                    home: ids[0],
+                    away: ids[1],
+                    rules: CompetitionRules::standard(),
+                    physics: world.physics,
+                    seed,
+                },
+            );
+            engine.set_human_team(Some(0));
+            engine.set_time_scale(40.0);
+            for _ in 0..40_000 {
+                engine.step(1.0 / 60.0);
+                if engine.set_piece_kind() == Some(RestartKind::FreeKick) {
+                    return Some(engine);
+                }
+                if engine.set_piece_state().is_some() {
+                    engine.apply_input(PlayerInput {
+                        shoot: true,
+                        shot_power: 0.7,
+                        ..Default::default()
+                    });
+                }
                 if engine.finished() {
                     break;
                 }
-                continue;
-            };
-            if field_kinds.contains(&kind) && !captured.contains(&kind) {
-                // Mira y potencia "en uso" para que la captura muestre la UI
-                // viva (flecha girada, barra cargada, destino resaltado).
-                // Apuntado relativo al ataque y al centro: la captura muestra
-                // la mira hacia adelante sin importar el lado de la cancha.
-                let attack = engine.attacking_dir(0);
-                let to_center = if engine.ball.pos.y > PITCH_WIDTH / 2.0 {
-                    -1.0
-                } else {
-                    1.0
-                };
-                let aim = match kind {
-                    RestartKind::Corner => Vec2::new(attack * 0.25, to_center * 0.85),
-                    RestartKind::FreeKick => Vec2::new(attack * 0.75, to_center * 0.45),
-                    RestartKind::GoalKick => Vec2::new(attack * 0.85, to_center * 0.35),
-                    _ => Vec2::new(attack * 0.55, to_center * 0.8),
-                };
-                for _ in 0..12 {
-                    engine.apply_input(PlayerInput::move_towards(aim));
-                    engine.step(1.0 / 60.0);
-                }
-                engine.apply_input(PlayerInput {
-                    shot_power: 0.78,
-                    ..Default::default()
-                });
-                engine.step(1.0 / 60.0);
-                // Jugadas preparadas cargadas: el HUD muestra los botones
-                // asignados al contexto de esta pelota parada.
-                seed_playbook(&mut engine, 0);
-                render(
-                    &engine,
-                    &mut animator,
-                    &controls,
-                    &format!("{dir}/setpiece_ui_{}.bmp", restart_slug(kind)),
-                    0.62,
-                )?;
-                captured.push(kind);
-            }
-            // Ejecutar para que el partido siga y aparezcan las otras jugadas.
-            engine.apply_input(PlayerInput {
-                shoot: true,
-                shot_power: 0.7,
-                ..Default::default()
-            });
-            engine.step(1.0 / 60.0);
-            if captured.len() == field_kinds.len() {
-                break;
             }
         }
+        None
+    };
+    let mut field_engines: Vec<(RestartKind, MatchEngine)> = Vec::new();
+    for kind in [
+        RestartKind::ThrowIn,
+        RestartKind::GoalKick,
+        RestartKind::Corner,
+    ] {
+        if let Some(engine) = forced(kind) {
+            field_engines.push((kind, engine));
+        }
+    }
+    if let Some(engine) = natural_free_kick() {
+        field_engines.push((RestartKind::FreeKick, engine));
+    }
+    for (kind, mut engine) in field_engines {
+        // Mira y potencia "en uso" para que la captura muestre la UI viva
+        // (flecha girada, barra cargada, destino resaltado). Apuntado relativo
+        // al ataque y al centro: la mira va hacia adelante sin importar el lado
+        // de la cancha.
+        let attack = engine.attacking_dir(0);
+        let to_center = if engine.ball.pos.y > PITCH_WIDTH / 2.0 {
+            -1.0
+        } else {
+            1.0
+        };
+        let aim = match kind {
+            RestartKind::Corner => Vec2::new(attack * 0.25, to_center * 0.85),
+            RestartKind::FreeKick => Vec2::new(attack * 0.75, to_center * 0.45),
+            RestartKind::GoalKick => Vec2::new(attack * 0.85, to_center * 0.35),
+            _ => Vec2::new(attack * 0.55, to_center * 0.8),
+        };
+        for _ in 0..12 {
+            engine.apply_input(PlayerInput::move_towards(aim));
+            engine.step(1.0 / 60.0);
+        }
+        engine.apply_input(PlayerInput {
+            shot_power: 0.78,
+            ..Default::default()
+        });
+        engine.step(1.0 / 60.0);
+        // Jugadas preparadas cargadas: el HUD muestra los botones asignados al
+        // contexto de esta pelota parada.
+        seed_playbook(&mut engine, 0);
+        render(
+            &engine,
+            &mut animator,
+            &controls,
+            &format!("{dir}/setpiece_ui_{}.bmp", restart_slug(kind)),
+            0.62,
+        )?;
     }
 
     // Penal: pateador y arquero humanos, cada uno con sus controles.
@@ -9662,6 +9728,26 @@ fn draw_pause_menu(
                 theme.dim,
                 1,
             );
+            // La ayuda extensa de la pelota parada vive acá: en el partido el
+            // panel sólo muestra lo esencial.
+            let set_piece_offset = offset + active.len() as i32 + 2;
+            for (index, line) in [
+                "Pelota parada · flechas/WASD o stick apuntar · Q/E destino · R/F ejecutor · mouse click",
+                "Cada opción se ejecuta con su tecla (el panel la muestra) · mantener remate/centro carga potencia",
+                "Penal como arquero: elegí palo con el movimiento · estirá al rematar",
+            ]
+            .iter()
+            .enumerate()
+            {
+                text::draw_text(
+                    fb,
+                    content_x,
+                    content_y + (set_piece_offset + index as i32) * line_height,
+                    &text::truncate(line, text_w, 1),
+                    theme.dim,
+                    1,
+                );
+            }
         }
     }
 
@@ -12178,9 +12264,14 @@ struct SetPieceControls {
     /// normalizar la dirección.
     lateral: [f32; 2],
     dive: [Vec2; 2],
+    /// Segundos cargando la acción cobrable actual.
     hold: [f32; 2],
+    /// Acción que se está cargando (la potencia no se mezcla entre acciones).
+    hold_action: [Option<SetPieceAction>; 2],
     manual_power: [Option<f32>; 2],
-    prev_pass: [bool; 2],
+    /// Acción mantenida en el cuadro anterior: las que no se cargan ejecutan
+    /// en el flanco.
+    prev_action: [Option<SetPieceAction>; 2],
     /// Destino elegido (compañero, zona del arco o palo del arquero).
     target: [Option<usize>; 2],
     /// Flanco anterior del ciclo de destinos (Q/E o D-pad).
@@ -12199,8 +12290,9 @@ impl Default for SetPieceControls {
             lateral: [0.0; 2],
             dive: [Vec2::ZERO; 2],
             hold: [0.0; 2],
+            hold_action: [None; 2],
             manual_power: [None; 2],
-            prev_pass: [false; 2],
+            prev_action: [None; 2],
             target: [None; 2],
             prev_cycle: [(false, false); 2],
             prev_taker: [(false, false); 2],
@@ -12225,8 +12317,9 @@ impl SetPieceControls {
                 self.lateral[slot] = aim.y;
                 self.dive[slot] = dive;
                 self.hold[slot] = 0.0;
+                self.hold_action[slot] = None;
                 self.manual_power[slot] = None;
-                self.prev_pass[slot] = false;
+                self.prev_action[slot] = None;
                 self.target[slot] = None;
                 self.prev_cycle[slot] = (false, false);
                 self.prev_taker[slot] = (false, false);
@@ -12236,8 +12329,9 @@ impl SetPieceControls {
         if !active {
             for slot in 0..2 {
                 self.hold[slot] = 0.0;
+                self.hold_action[slot] = None;
                 self.manual_power[slot] = None;
-                self.prev_pass[slot] = false;
+                self.prev_action[slot] = None;
                 self.target[slot] = None;
                 self.prev_cycle[slot] = (false, false);
                 self.prev_taker[slot] = (false, false);
@@ -12348,14 +12442,12 @@ fn handle_set_piece_inputs(
         };
         let actions: Vec<SetPieceAction> =
             view.options.iter().map(|option| option.action).collect();
-        let layout = setpiece_ui::layout_with_takers(
+        let layout = setpiece_ui::layout(
             viewport.0,
             viewport.1,
             keeper_role,
             &actions,
-            view.targets.len(),
-            view.takers.len(),
-            view.devices.lines(profile, view.role).len(),
+            view.power_matters,
         );
 
         // Ejes: teclado del bloque asignado + stick izquierdo del pad.
@@ -12369,10 +12461,8 @@ fn handle_set_piece_inputs(
         direction += assist.apply_stick(pad.left_stick.0, pad.left_stick.1);
         let direction = direction.clamp_length(1.0);
 
-        let mut shoot_now = false;
-        let mut pass_now = false;
-        // Ejecutor elegido con el mouse: se aplica después de mandar la entrada.
-        let mut select_taker: Option<usize> = None;
+        // Acción pedida con el mouse en este cuadro.
+        let mut mouse_action: Option<SetPieceAction> = None;
         // Mouse: sólo el panel dibujado (jugador 1) es clickeable.
         if slot == 0 {
             if mouse_held {
@@ -12401,16 +12491,7 @@ fn handle_set_piece_inputs(
                     Some(SetPieceHit::Action(action)) => {
                         // Un botón deshabilitado se ve, pero no responde.
                         if view.action_enabled(action) {
-                            match action {
-                                SetPieceAction::Shoot => shoot_now = true,
-                                SetPieceAction::Pass => pass_now = true,
-                            }
-                        }
-                    }
-                    Some(SetPieceHit::Target(index)) => controls.target[slot] = Some(index),
-                    Some(SetPieceHit::Taker(index)) => {
-                        if view.taker_can_change {
-                            select_taker = view.takers.get(index).map(|taker| taker.index);
+                            mouse_action = Some(action);
                         }
                     }
                     None => {}
@@ -12472,50 +12553,77 @@ fn handle_set_piece_inputs(
             }
             input.move_dir = controls.aim[slot];
 
-            // Remate con carga: se mantiene el botón y se suelta para patear.
-            let (shoot_held, pass_down) = match device {
-                rb_ui::SlotDevice::Keyboard(block) => {
-                    let shoot = match block {
-                        rb_ui::KeyboardBlock::Main => profile.key_shoot_held(pressed),
-                        rb_ui::KeyboardBlock::Numpad => pressed.contains(&NUMPAD_SHOOT),
-                    };
-                    let pass = match block {
-                        rb_ui::KeyboardBlock::Main => pressed.contains(&profile.key_pass()),
-                        rb_ui::KeyboardBlock::Numpad => pressed.contains(&NUMPAD_PASS),
-                    };
-                    (shoot, pass)
-                }
-                rb_ui::SlotDevice::Gamepad(_) => (
-                    profile.pad_shoot_held(pad),
-                    pad.buttons.a || (profile == ControlProfile::Pes && pad.buttons.b),
-                ),
-            };
+            // Acción mantenida este cuadro: tecla del bloque asignado o botón
+            // del gamepad. Las acciones del motor son la única lista.
+            let held_action = view
+                .options
+                .iter()
+                .filter(|option| option.available)
+                .find(|option| match device {
+                    rb_ui::SlotDevice::Keyboard(block) => match block {
+                        rb_ui::KeyboardBlock::Main => {
+                            pressed.contains(&profile.set_piece_key(option.action))
+                        }
+                        rb_ui::KeyboardBlock::Numpad => {
+                            pressed.contains(&setpiece_numpad_key(option.action))
+                        }
+                    },
+                    rb_ui::SlotDevice::Gamepad(_) => {
+                        pad.is_down(profile.set_piece_pad_button(option.action))
+                    }
+                })
+                .map(|option| option.action);
 
-            if shoot_now {
-                input.shoot = true;
-                input.shot_power = controls.manual_power[slot].unwrap_or(0.6);
+            // El mouse ejecuta en el acto, con la potencia fijada o la de la
+            // carga en curso.
+            let mut requested: Option<(SetPieceAction, f32)> = mouse_action
+                .map(|action| (action, controls.manual_power[slot].unwrap_or(0.6)));
+            if requested.is_none() {
+                if let Some(action) = held_action {
+                    // Otra acción descarta la carga anterior.
+                    if controls.hold_action[slot].is_some()
+                        && controls.hold_action[slot] != Some(action)
+                    {
+                        controls.hold[slot] = 0.0;
+                        controls.hold_action[slot] = None;
+                    }
+                    let charges = view
+                        .option(action)
+                        .map(|option| view.option_charges_power(option))
+                        .unwrap_or(false);
+                    if charges {
+                        // La carga por tecla manda sobre una potencia fijada
+                        // antes con el mouse.
+                        if controls.hold_action[slot] != Some(action) {
+                            controls.manual_power[slot] = None;
+                        }
+                        controls.hold[slot] =
+                            (controls.hold[slot] + dt).min(rb_ui::POWER_FULL_SECONDS);
+                        controls.hold_action[slot] = Some(action);
+                    } else if controls.prev_action[slot] != Some(action) {
+                        requested =
+                            Some((action, controls.manual_power[slot].unwrap_or(0.6)));
+                    }
+                } else if let Some(action) = controls.hold_action[slot] {
+                    // Se soltó la tecla: se ejecuta con la potencia cargada.
+                    let power = controls
+                        .manual_power[slot]
+                        .unwrap_or_else(|| rb_ui::power_from_hold(controls.hold[slot]));
+                    requested = Some((action, power));
+                }
+            }
+            if let Some((action, power)) = requested {
+                input.set_piece_action = Some(action);
+                input.shot_power = power;
                 controls.hold[slot] = 0.0;
-                controls.manual_power[slot] = None;
-            } else if shoot_held {
-                controls.hold[slot] = (controls.hold[slot] + dt).min(rb_ui::POWER_FULL_SECONDS);
-            } else if controls.hold[slot] > 0.0 {
-                input.shoot = true;
-                input.shot_power = controls.manual_power[slot]
-                    .unwrap_or_else(|| rb_ui::power_from_hold(controls.hold[slot]));
-                controls.hold[slot] = 0.0;
+                controls.hold_action[slot] = None;
                 controls.manual_power[slot] = None;
             }
-            if pass_now || (pass_down && !controls.prev_pass[slot]) {
-                input.pass = true;
-            }
-            controls.prev_pass[slot] = pass_down;
+            controls.prev_action[slot] = held_action;
             input.taker_next = taker_step.0;
             input.taker_prev = taker_step.1;
         }
         engine.apply_input_slot(slot, input);
-        if let Some(index) = select_taker {
-            engine.select_set_piece_taker(index);
-        }
         // Botones disparadores de jugadas preparadas (F1..F4): eligen la jugada
         // asignada al contexto y la rearman, sin tocar remate ni pase.
         if !keeper_role && slot == 0 {
@@ -14055,14 +14163,18 @@ fn play_match(
         if let Some(notice) = &restart_card {
             draw_restart_card(fb, notice);
         }
-        // Subtítulos del relator: abajo y sin tapar el marcador.
+        // Subtítulos del relator: abajo, y por encima del panel de pelota
+        // parada si lo hay (nunca lo tapan).
+        let set_piece_panel_top = crate::hud_rules::set_piece_panel_rect(
+            &engine,
+            profile,
+            SetPieceDevices::from_setup(controls),
+            fb.width() as i32,
+            fb.height() as i32,
+        )
+        .map(|(_, y, _, _)| y);
         if pause.is_none() {
-            draw_subtitles(
-                fb,
-                narrative_session.feed(),
-                commentary,
-                engine.set_piece_state().is_some(),
-            );
+            draw_subtitles(fb, narrative_session.feed(), commentary, set_piece_panel_top);
         }
 
         // Barras de potencia de remate (una por ranura humana).
@@ -14146,7 +14258,7 @@ fn play_match(
                     fb,
                     narrative_session.feed(),
                     commentary,
-                    engine.set_piece_state().is_some(),
+                    set_piece_panel_top,
                 ) {
                     extra.push(rect);
                 }
@@ -17426,7 +17538,7 @@ fn match_hud_hint(
 ) -> String {
     let p1_move = profile.move_label();
     let hint = if engine.set_piece_state().is_some() {
-        set_piece_hint(engine, profile).unwrap_or_default()
+        set_piece_hint(engine, profile, SetPieceDevices::from_setup(controls)).unwrap_or_default()
     } else if engine.human_count() > 1 {
         let devices: Vec<String> = controls
             .active_slots()
@@ -26240,15 +26352,7 @@ mod tests {
         .expect("penal");
         let actions: Vec<SetPieceAction> =
             view.options.iter().map(|option| option.action).collect();
-        let layout = setpiece_ui::layout_with_takers(
-            1280,
-            720,
-            false,
-            &actions,
-            view.targets.len(),
-            view.takers.len(),
-            view.devices.lines(ControlProfile::Classic, view.role).len(),
-        );
+        let layout = setpiece_ui::layout(1280, 720, false, &actions, view.power_matters);
         let right = layout.zone(2);
         run_set_piece_frame(
             &mut engine,
@@ -26278,7 +26382,7 @@ mod tests {
         let shoot = layout
             .options
             .iter()
-            .find(|(action, _)| *action == SetPieceAction::Shoot)
+            .find(|(action, _)| *action == SetPieceAction::Penalty)
             .map(|(_, rect)| rect.center())
             .expect("botón de remate");
         run_set_piece_frame(
@@ -26336,36 +26440,6 @@ mod tests {
     }
 
     #[test]
-    fn set_piece_mouse_click_on_target_chip_aims_there() {
-        let mut engine = penalty_engine(0);
-        let mut controls = SetPieceControls::default();
-        let view =
-            SetPieceView::from_engine(&engine, Some(0), 0.0, SetPieceDevices::keyboard_and_mouse())
-        .expect("penal");
-        let actions: Vec<SetPieceAction> =
-            view.options.iter().map(|option| option.action).collect();
-        let layout = setpiece_ui::layout_with_takers(
-            1280,
-            720,
-            false,
-            &actions,
-            view.targets.len(),
-            view.takers.len(),
-            view.devices.lines(ControlProfile::Classic, view.role).len(),
-        );
-        let chip = layout.targets[0].center();
-        run_set_piece_frame(
-            &mut engine,
-            &mut controls,
-            &HashSet::new(),
-            (chip.x as i32, chip.y as i32),
-            Some(MouseButton::Left),
-            false,
-        );
-        assert_eq!(controls.target[0], Some(0));
-    }
-
-    #[test]
     fn human_keeper_changes_his_dive_before_the_shot() {
         let mut engine = penalty_engine(1);
         let mut controls = SetPieceControls::default();
@@ -26411,42 +26485,6 @@ mod tests {
         pressed.insert(Key::F);
         run_set_piece_frame(&mut engine, &mut controls, &pressed, (0, 0), None, false);
         assert_eq!(engine.set_piece_taker().expect("ejecutor").index, after);
-    }
-
-    #[test]
-    fn set_piece_mouse_click_on_taker_chip_selects_him() {
-        let mut engine = penalty_engine(0);
-        let view =
-            SetPieceView::from_engine(&engine, Some(0), 0.0, SetPieceDevices::keyboard_and_mouse())
-        .expect("penal");
-        let actions: Vec<SetPieceAction> =
-            view.options.iter().map(|option| option.action).collect();
-        let layout = setpiece_ui::layout_with_takers(
-            1280,
-            720,
-            false,
-            &actions,
-            view.targets.len(),
-            view.takers.len(),
-            view.devices.lines(ControlProfile::Classic, view.role).len(),
-        );
-        let index = view
-            .takers
-            .iter()
-            .position(|taker| !taker.is_current)
-            .expect("otro ejecutor");
-        let wanted = view.takers[index].index;
-        let chip = layout.takers[index].center();
-        let mut controls = SetPieceControls::default();
-        run_set_piece_frame(
-            &mut engine,
-            &mut controls,
-            &HashSet::new(),
-            (chip.x as i32, chip.y as i32),
-            Some(MouseButton::Left),
-            false,
-        );
-        assert_eq!(engine.set_piece_taker().expect("ejecutor").index, wanted);
     }
 
     // --- Jugadas preparadas ----------------------------------------------

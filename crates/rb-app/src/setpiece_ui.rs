@@ -1,16 +1,22 @@
-//! HUD de pelota parada pensado para jugarse cómodo y entenderse de un vistazo.
+//! HUD de pelota parada estilo PES: lo esencial grande y el resto mínimo.
 //!
-//! El motor (`rb-sim`) resuelve la jugada: ventana de decisión en segundos
-//! reales, apuntado, potencia y palo del arquero. Acá se arma la *vista* de esa
-//! jugada (qué es, quién la ejecuta, qué puede hacer cada uno, cuánto queda) y
-//! se dibuja el panel + la mira sobre la cancha. Todo lo que decide qué mostrar
-//! es una función pura sobre datos del motor: se puede testear sin abrir
-//! ventana y las capturas de QA usan el mismo camino que el partido.
+//! El motor (`rb-sim`) resuelve la jugada y es la única fuente de verdad de la
+//! pelota parada: qué acciones ofrece ([`MatchEngine::set_piece_options`]), cuál
+//! recomienda, qué potencia carga cada una y hacia dónde apunta la mira. Acá
+//! sólo se arma la *vista* de esa jugada y se dibuja:
+//!
+//! - sobre la cancha: la mira con su retícula y los destinos con nombre corto;
+//! - en el panel inferior: el temporizador (uno solo, grande), la potencia y
+//!   una fila de opciones con su tecla.
+//!
+//! Todo lo que decide qué mostrar es una función pura sobre datos del motor: se
+//! puede testear sin abrir ventana y las capturas de QA usan el mismo camino
+//! que el partido.
 
 use rb_core::math::{Rect, Vec2};
 use rb_render::{text, Camera, Color, Framebuffer};
 use rb_sim::geometry::PitchGeometry;
-use rb_sim::{MatchEngine, RestartKind};
+use rb_sim::{MatchEngine, RestartKind, SetPieceAction, SetPieceOption};
 
 use crate::controls::ControlProfile;
 
@@ -27,8 +33,6 @@ const AIM: Color = Color::rgb(255, 220, 60);
 const POWER_LOW: Color = Color::rgb(255, 150, 40);
 const POWER_HIGH: Color = Color::rgb(255, 236, 96);
 const KEEPER: Color = Color::rgb(84, 196, 255);
-const PASS: Color = Color::rgb(40, 92, 148);
-const SHOOT: Color = Color::rgb(138, 42, 42);
 const TARGET: Color = Color::rgb(92, 210, 150);
 const TARGET_ACTIVE: Color = Color::rgb(255, 220, 60);
 const CARD: Color = Color::rgb(18, 30, 40);
@@ -44,27 +48,6 @@ pub enum SetPieceRoleView {
     Keeper,
 }
 
-/// Acciones que entiende el motor durante una pelota parada.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum SetPieceAction {
-    /// Botón de remate: remate, centro, despeje o lateral según la jugada.
-    Shoot,
-    /// Botón de pase: pase corto al compañero.
-    Pass,
-}
-
-/// Opción visible del panel (botón).
-#[derive(Debug, Clone, PartialEq)]
-pub struct SetPieceOption {
-    pub action: SetPieceAction,
-    pub label: &'static str,
-    pub detail: &'static str,
-    /// Se puede ejecutar en esta jugada.
-    pub enabled: bool,
-    /// Por qué no se puede (vacío cuando está habilitada).
-    pub reason: &'static str,
-}
-
 /// Destino al que se puede apuntar: compañero en el área, zona del arco o
 /// palo del arquero.
 #[derive(Debug, Clone, PartialEq)]
@@ -77,67 +60,6 @@ pub struct SetPieceTargetHint {
     pub world: Vec2,
     /// Offset lateral del arco (-1..1 mundo) para el penal y la estirada.
     pub lateral: Option<f32>,
-}
-
-/// Ejecutor elegible de la pelota parada, tal como se muestra en el panel:
-/// quién es, qué habilidad se le mide y cuánto saca en ella.
-#[derive(Debug, Clone, PartialEq)]
-pub struct SetPieceTakerHint {
-    /// Índice en la plantilla del equipo (lo que espera el motor).
-    pub index: usize,
-    /// Rótulo corto ("#10 GÓMEZ").
-    pub label: String,
-    /// Habilidad relevante del tipo de jugada ("pase", "remate"...).
-    pub skill: &'static str,
-    /// Puntaje 1..99 en esa habilidad.
-    pub rating: u8,
-    /// Es el ejecutor actual.
-    pub is_current: bool,
-    /// Es el arquero (sólo aparece en saques de arco).
-    pub is_goalkeeper: bool,
-}
-
-impl SetPieceTakerHint {
-    /// Texto compacto del chip: `"#10 GÓMEZ 88"`.
-    pub fn chip_label(&self) -> String {
-        format!("{} {}", self.label, self.rating)
-    }
-
-    /// Texto completo con la habilidad: `"#10 GÓMEZ · pase 88"` (lo usa el
-    /// detalle de la tira y las pruebas).
-    #[cfg(test)]
-    pub fn full_label(&self) -> String {
-        format!("{} · {} {}", self.label, self.skill, self.rating)
-    }
-}
-
-/// Acción que expone el motor para la jugada en curso, con su tecla.
-///
-/// Es el repertorio real (no la lista fija de dos botones del panel): remate,
-/// centro, pase corto, despeje... según el tipo de reinicio. Se muestra entero,
-/// con las no disponibles marcadas.
-#[derive(Debug, Clone, PartialEq)]
-pub struct SetPieceEngineAction {
-    pub label: &'static str,
-    pub key: &'static str,
-    pub available: bool,
-    pub highlighted: bool,
-    /// En un indirecto, el remate no vale gol sin un toque previo.
-    pub requires_touch: bool,
-}
-
-/// Traduce las opciones del motor a la lista que dibuja el panel.
-pub fn engine_actions(options: &[rb_sim::SetPieceOption]) -> Vec<SetPieceEngineAction> {
-    options
-        .iter()
-        .map(|option| SetPieceEngineAction {
-            label: option.label,
-            key: option.key_hint,
-            available: option.available,
-            highlighted: option.highlighted,
-            requires_touch: option.requires_touch,
-        })
-        .collect()
 }
 
 /// Dispositivos que el humano tiene conectados en esta partida.
@@ -182,63 +104,14 @@ impl SetPieceDevices {
         }
     }
 
-    /// Dos líneas como máximo con las teclas de cada dispositivo.
-    pub fn lines(self, profile: ControlProfile, role: SetPieceRoleView) -> Vec<String> {
-        if role == SetPieceRoleView::Keeper {
-            let mut keeper = String::new();
-            if self.keyboard {
-                keeper.push_str(&format!(
-                    "TECLADO {} o A/D elegir palo",
-                    profile.move_label()
-                ));
-            }
-            if self.mouse {
-                if !keeper.is_empty() {
-                    keeper.push_str(" · ");
-                }
-                keeper.push_str("MOUSE click en el arco");
-            }
-            let mut lines = Vec::new();
-            if !keeper.is_empty() {
-                lines.push(keeper);
-            }
-            if self.gamepad {
-                lines.push("GAMEPAD stick o D-pad elegir palo · estirá al rematar".to_string());
-            }
-            if lines.is_empty() {
-                lines.push("Conectá un teclado, mouse o gamepad para atajar".to_string());
-            }
-            return lines;
+    /// Tecla (o botón) que se muestra en el chip de una opción: la del
+    /// dispositivo que el humano tiene en la mano.
+    pub fn option_key_label(self, profile: ControlProfile, action: SetPieceAction) -> &'static str {
+        if self.keyboard || !self.gamepad {
+            profile.set_piece_key_label(action)
+        } else {
+            profile.set_piece_pad_label(action)
         }
-        let mut keyboard = String::new();
-        if self.keyboard {
-            keyboard.push_str(&format!(
-                "TECLADO {} apuntar · {} remate (mantener) · {} pase · Q/E destino · R/F ejecutor",
-                profile.move_label(),
-                profile.key_shoot_label(),
-                profile.key_pass_label()
-            ));
-        }
-        if self.mouse {
-            if !keyboard.is_empty() {
-                keyboard.push_str(" · ");
-            }
-            keyboard.push_str("MOUSE click en arco, potencia, botón o destino");
-        }
-        let mut lines = Vec::new();
-        if !keyboard.is_empty() {
-            lines.push(keyboard);
-        }
-        if self.gamepad {
-            lines.push(format!(
-                "GAMEPAD stick apuntar · D-pad destino · {} · LB/RB ejecutor",
-                profile.pad_pass_shoot_label(),
-            ));
-        }
-        if lines.is_empty() {
-            lines.push("Conectá un teclado, mouse o gamepad para ejecutar la jugada".to_string());
-        }
-        lines
     }
 }
 
@@ -255,23 +128,23 @@ pub struct SetPieceView {
     pub role: SetPieceRoleView,
     /// Título corto de la jugada ("CÓRNER").
     pub title: &'static str,
-    /// Explicación de una línea de la jugada.
-    pub subtitle: &'static str,
     /// Quién ejecuta ("#10 GÓMEZ").
     pub taker: String,
     /// Equipo y ranura humana que ejecuta ("LOCAL · P1").
     pub taker_detail: String,
+    /// Habilidad que se le mide al ejecutor y su puntaje ("pase", 88).
+    pub taker_skill: Option<(&'static str, u8)>,
     /// Arquero rival en un penal.
     pub rival_keeper: Option<String>,
     pub remaining: f32,
     pub total: f32,
-    /// Dirección de apuntado actual (-1..1 en cada eje).
+    /// Dirección de apuntado actual del motor (longitud <= 1).
     pub aim: Vec2,
     /// Punto del mundo al que apunta la mira.
     pub aim_target: Vec2,
     /// Potencia efectiva que se muestra (cargada o confirmada).
     pub power: f32,
-    /// Se está cargando el botón de remate en este instante.
+    /// Se está cargando una acción en este instante.
     pub charging: bool,
     /// La potencia cambia algo en esta jugada.
     pub power_matters: bool,
@@ -280,12 +153,11 @@ pub struct SetPieceView {
     pub zone_label: &'static str,
     /// Palo elegido por el arquero humano (-1..1), si corresponde.
     pub keeper_dive: Vec2,
+    /// Acciones del motor: disponibilidad, recomendación y tecla de pad.
     pub options: Vec<SetPieceOption>,
-    /// Todas las acciones que expone el motor para esta jugada, con su tecla.
-    pub engine_actions: Vec<SetPieceEngineAction>,
+    /// Opción que manda la mira: la recomendada por el motor (o la primera).
+    pub focus: Option<SetPieceAction>,
     pub targets: Vec<SetPieceTargetHint>,
-    /// Ejecutores elegibles, mejor primero; el actual marcado.
-    pub takers: Vec<SetPieceTakerHint>,
     /// El humano que ejecuta puede cambiar de ejecutor.
     pub taker_can_change: bool,
     pub devices: SetPieceDevices,
@@ -310,7 +182,10 @@ impl SetPieceView {
         let hud = rb_ui::SetPieceHud::from_engine(engine, human_team)?;
         let owner = engine.ball.owner?;
         let team = owner.team;
-        let taker = engine.teams[team].players.get(owner.player)?;
+        let taker_player = engine.teams[team].players.get(owner.player)?;
+        // El motor calcula el destino desde el ejecutor (`players[taker].pos`),
+        // que espera 0,9 m detrás del balón salvo en el lateral.
+        let taker_pos = taker_player.pos;
         let attacking_dir = engine.attacking_dir(team);
         let goal = attacking_goal_in(attacking_dir, engine.pitch);
         let ball = engine.ball.pos;
@@ -321,8 +196,14 @@ impl SetPieceView {
             SetPieceRoleView::Shooter
         };
         let power = if charge > 0.0 { charge } else { hud.power };
-        let aim = hud.aim.normalized_or(Vec2::new(attacking_dir, 0.0));
-        let aim_target = aim_target_in(hud.kind, ball, aim, power, attacking_dir, engine.pitch);
+        let aim = hud.aim;
+        // Las opciones las decide el motor: la app no rearma la lista.
+        let options: Vec<SetPieceOption> = if role == SetPieceRoleView::Keeper {
+            Vec::new()
+        } else {
+            engine.set_piece_options()
+        };
+        let focus = focus_action(&options);
         let taker_slots = engine.human_slots_for_team(team);
         let taker_slot = taker_slots
             .iter()
@@ -360,39 +241,43 @@ impl SetPieceView {
         } else {
             format!("{team_label}{slot_label}")
         };
-        // Ejecutores elegibles del reinicio: el motor los ordena por la
-        // habilidad que importa y marca al actual.
-        // El arquero que ataja un penal no elige ejecutores: la tira es del
-        // que saca.
-        let takers: Vec<SetPieceTakerHint> = if role == SetPieceRoleView::Keeper {
-            Vec::new()
+        let taker_skill = if role == SetPieceRoleView::Keeper {
+            None
         } else {
             engine
-                .set_piece_takers()
-                .into_iter()
-                .map(|taker| {
-                    let player = &engine.teams[team].players[taker.index];
-                    SetPieceTakerHint {
-                        index: taker.index,
-                        label: format!("#{} {}", player.number, player.short_name),
-                        skill: taker.skill.label(),
-                        rating: taker.rating,
-                        is_current: taker.is_current,
-                        is_goalkeeper: taker.is_goalkeeper,
-                    }
-                })
-                .collect()
+                .set_piece_taker()
+                .map(|taker| (taker.skill.label(), taker.rating))
         };
-        let taker_can_change =
-            role == SetPieceRoleView::Shooter && engine.set_piece_taker_slot().is_some();
+        let targets = targets_for(engine, team, owner.player, &hud, goal);
+        let mut aim_target =
+            aim_target_in(hud.kind, focus, taker_pos, aim, power, attacking_dir, engine.pitch);
+        // El pase no sigue la dirección del stick: el motor elige al compañero.
+        // La mira muestra a cuál iría (el mejor alineado con el apuntado).
+        if matches!(
+            focus,
+            Some(SetPieceAction::Pass) | Some(SetPieceAction::ShortKick)
+        ) {
+            if let Some(target) = pass_aim_target(ball, aim, &targets) {
+                aim_target = target;
+            }
+        }
+        let power_matters = power_matters(
+            hud.kind,
+            &options,
+            taker_pos,
+            aim,
+            attacking_dir,
+            engine.pitch,
+            role,
+        );
         Some(SetPieceView {
             pitch: engine.pitch,
             kind: hud.kind,
             role,
             title: rb_ui::kind_label(hud.kind),
-            subtitle: play_hint(hud.kind, role),
-            taker: format!("#{} {}", taker.number, taker.short_name),
+            taker: format!("#{} {}", taker_player.number, taker_player.short_name),
             taker_detail,
+            taker_skill,
             rival_keeper,
             remaining: hud.remaining,
             total: hud.total,
@@ -400,19 +285,15 @@ impl SetPieceView {
             aim_target,
             power,
             charging: charge > 0.0,
-            power_matters: power_matters(hud.kind, role),
+            power_matters,
             zone: hud.zone(),
             zone_label: rb_ui::zone_label(hud.zone()),
             keeper_dive: hud.keeper_dive,
-            options: options_for(hud.kind, role, distance_to_goal),
-            engine_actions: if role == SetPieceRoleView::Keeper {
-                Vec::new()
-            } else {
-                engine_actions(&engine.set_piece_options())
-            },
-            targets: targets_for(engine, team, owner.player, &hud, goal),
-            takers,
-            taker_can_change,
+            options,
+            focus,
+            targets,
+            taker_can_change: role == SetPieceRoleView::Shooter
+                && engine.set_piece_taker_slot().is_some(),
             devices,
             distance_to_goal,
             ball,
@@ -425,54 +306,44 @@ impl SetPieceView {
         rb_ui::timer_fraction(self.remaining, self.total)
     }
 
-    /// Destino más cercano a la mira actual (el que se resalta).
-    pub fn nearest_target(&self) -> Option<usize> {
-        let mut best: Option<(usize, f32)> = None;
-        for (index, target) in self.targets.iter().enumerate() {
-            let score = match target.lateral {
-                Some(lateral) => {
-                    if self.role == SetPieceRoleView::Keeper {
-                        (lateral - self.keeper_dive.y).abs()
-                    } else {
-                        (lateral - self.aim.y).abs()
-                    }
-                }
-                None => target.world.distance(self.aim_target),
-            };
-            if best.map(|(_, value)| score < value).unwrap_or(true) {
-                best = Some((index, score));
-            }
-        }
-        best.map(|(index, _)| index)
-    }
-
-    /// Texto del temporizador con décimas ("6.4 s").
+    /// Texto del temporizador con décimas ("6.4 s"). Es el único número de
+    /// tiempo del panel: no hay una segunda barra que repita el valor.
     pub fn timer_label(&self) -> String {
         rb_ui::timer_label(self.remaining)
     }
 
-    /// Opción del panel para una acción (habilitada o no).
+    /// Opción del motor para una acción (con su disponibilidad y recomendación).
     pub fn option(&self, action: SetPieceAction) -> Option<&SetPieceOption> {
         self.options.iter().find(|option| option.action == action)
     }
 
     /// Si la acción se puede ejecutar en esta jugada.
     pub fn action_enabled(&self, action: SetPieceAction) -> bool {
-        self.option(action).map(|option| option.enabled).unwrap_or(false)
+        self.option(action).map(|option| option.available).unwrap_or(false)
+    }
+
+    /// Si mantener la tecla de la opción carga potencia (en vez de ejecutar al
+    /// tocarla). Sale del motor: remates y envíos cuya geometría depende de la
+    /// potencia se cargan; los demás se ejecutan en el acto.
+    pub fn option_charges_power(&self, option: &SetPieceOption) -> bool {
+        let pass_like = matches!(
+            option.action,
+            SetPieceAction::Pass | SetPieceAction::ShortKick
+        );
+        let geometry_uses_power = geometry_power_delta(
+            self.kind,
+            Some(option.action),
+            self.ball,
+            self.aim,
+            self.attacking_dir,
+            self.pitch,
+        ) > 0.5;
+        option.power_chargeable || (!pass_like && geometry_uses_power)
     }
 
     /// Potencia en porcentaje ("Potencia 62%").
     pub fn power_label(&self) -> String {
         rb_ui::power_label(self.power)
-    }
-
-    /// Explicación de qué hace la potencia en esta jugada (una línea).
-    pub fn power_explanation(&self) -> String {
-        if !self.power_matters {
-            "Sin potencia: manda la mira".to_string()
-        } else {
-            format!("{} · {}", self.power_label(), power_effect(self.kind))
-        }
     }
 
     /// Ángulo de la mira respecto de la dirección de ataque, en grados
@@ -504,6 +375,39 @@ impl SetPieceView {
         let screen = rb_ui::setpiece::screen_lateral(lateral.clamp(-1.0, 1.0), self.attacking_dir);
         ((screen + 1.0) * 0.5).clamp(0.0, 1.0)
     }
+
+    /// Destino más cercano a la mira actual (el que se resalta).
+    pub fn nearest_target(&self) -> Option<usize> {
+        let mut best: Option<(usize, f32)> = None;
+        for (index, target) in self.targets.iter().enumerate() {
+            let score = match target.lateral {
+                Some(lateral) => {
+                    if self.role == SetPieceRoleView::Keeper {
+                        (lateral - self.keeper_dive.y).abs()
+                    } else {
+                        (lateral - self.aim.y).abs()
+                    }
+                }
+                None => target.world.distance(self.aim_target),
+            };
+            if best.map(|(_, value)| score < value).unwrap_or(true) {
+                best = Some((index, score));
+            }
+        }
+        best.map(|(index, _)| index)
+    }
+
+}
+
+/// La opción que manda la mira: la recomendada por el motor, si no la primera
+/// disponible y, si no, la primera.
+fn focus_action(options: &[SetPieceOption]) -> Option<SetPieceAction> {
+    options
+        .iter()
+        .find(|option| option.available && option.highlighted)
+        .or_else(|| options.iter().find(|option| option.available))
+        .or_else(|| options.first())
+        .map(|option| option.action)
 }
 
 /// Punto del arco que se ataca.
@@ -521,122 +425,20 @@ pub fn attacking_goal_in(attacking_dir: f32, pitch: PitchGeometry) -> Vec2 {
     }
 }
 
-/// Explicación corta de la jugada (qué se puede hacer).
-pub fn play_hint(kind: RestartKind, role: SetPieceRoleView) -> &'static str {
-    if role == SetPieceRoleView::Keeper {
-        return "Penal: elegí tu palo y estirá cuando el rival remate.";
-    }
-    match kind {
-        RestartKind::ThrowIn => "Lateral: apuntá al compañero y cargá la fuerza del saque.",
-        RestartKind::GoalKick => "Saque de arco: pase corto al pie o despeje largo al espacio.",
-        RestartKind::FreeKick => {
-            "Tiro libre: rematá si estás cerca del arco; si no, centro al área."
-        }
-        RestartKind::Corner => "Córner: la mira elige la zona; el centro busca al cabeceador.",
-        RestartKind::Penalty => "Penal: elegí palo y potencia; el arquero elige su estirada.",
-        RestartKind::Kickoff => "Saque inicial: elegí dirección y potencia del pase.",
-    }
-}
-
-/// Si la potencia cambia el resultado de la jugada.
-pub fn power_matters(kind: RestartKind, role: SetPieceRoleView) -> bool {
-    if role == SetPieceRoleView::Keeper {
-        return false;
-    }
-    !matches!(kind, RestartKind::Corner)
-}
-
-/// Opciones (botones) que se ofrecen según la jugada y el rol.
+/// Semiancho de la boca del arco que usa el motor al apuntar un remate.
 ///
-/// La lista es completa: muestra los dos botones que entiende el panel aunque
-/// uno no aplique en esa jugada, marcado como deshabilitado con el motivo. Así
-/// el jugador ve el repertorio entero y entiende por qué un botón no responde
-/// en vez de suponer que la jugada está limitada a una opción fija.
-pub fn options_for(
-    kind: RestartKind,
-    role: SetPieceRoleView,
-    distance_to_goal: f32,
-) -> Vec<SetPieceOption> {
-    if role == SetPieceRoleView::Keeper {
-        return Vec::new();
-    }
-    let option = |action, label, detail| SetPieceOption {
-        action,
-        label,
-        detail,
-        enabled: true,
-        reason: "",
-    };
-    let disabled = |action, label, reason| SetPieceOption {
-        action,
-        label,
-        detail: "no disponible",
-        enabled: false,
-        reason,
-    };
-    match kind {
-        RestartKind::ThrowIn => vec![
-            option(SetPieceAction::Shoot, "Lateral", "apuntá y cargá"),
-            disabled(
-                SetPieceAction::Pass,
-                "Pase",
-                "igual que remate",
-            ),
-        ],
-        RestartKind::GoalKick => vec![
-            option(SetPieceAction::Shoot, "Despeje largo", "mantener: potencia"),
-            option(SetPieceAction::Pass, "Pase al pie", "compañero corto"),
-        ],
-        RestartKind::FreeKick => {
-            let shoot = if distance_to_goal < 32.0 {
-                "Remate al arco"
-            } else {
-                "Centro al área"
-            };
-            vec![
-                option(SetPieceAction::Shoot, shoot, "mantener: potencia"),
-                option(SetPieceAction::Pass, "Pase corto", "al más cercano"),
-            ]
-        }
-        RestartKind::Corner => vec![
-            option(SetPieceAction::Shoot, "Centro al área", "la mira elige la zona"),
-            disabled(
-                SetPieceAction::Pass,
-                "Pase",
-                "igual que remate",
-            ),
-        ],
-        RestartKind::Penalty => vec![
-            option(SetPieceAction::Shoot, "Rematar", "mantener: potencia"),
-            disabled(
-                SetPieceAction::Pass,
-                "Pase",
-                "sólo se remata",
-            ),
-        ],
-        RestartKind::Kickoff => vec![option(SetPieceAction::Pass, "Pase", "iniciar jugada")],
-    }
-}
-
-/// Qué cambia la potencia en cada jugada, en una frase corta.
-///
-/// En el córner la potencia no interviene: la zona la define la mira. En el
-/// resto escala el alcance del envío o la fuerza del remate.
-pub fn power_effect(kind: RestartKind) -> &'static str {
-    match kind {
-        RestartKind::ThrowIn => "alcance",
-        RestartKind::GoalKick => "alcance",
-        RestartKind::FreeKick => "fuerza",
-        RestartKind::Penalty => "fuerza",
-        RestartKind::Corner => "no cambia el centro",
-        RestartKind::Kickoff => "alcance",
-    }
+/// `shoot_aimed_kind` (rb-sim `engine.rs`) calcula
+/// `aim_y = goal.y + aim_offset * (goal_width / 2 - 0.25) * aim_scale`: ése es
+/// el desplazamiento máximo de la mira, apenas adentro de los palos.
+pub fn goal_aim_span(pitch: PitchGeometry) -> f32 {
+    (pitch.goal_width / 2.0 - 0.25).max(0.1)
 }
 
 /// Punto al que apunta la mira, según la geometría que usa el motor.
 #[cfg_attr(not(test), allow(dead_code))] // atajo de tests y capturas
 pub fn aim_target(
     kind: RestartKind,
+    action: Option<SetPieceAction>,
     ball: Vec2,
     aim: Vec2,
     power: f32,
@@ -644,6 +446,7 @@ pub fn aim_target(
 ) -> Vec2 {
     aim_target_in(
         kind,
+        action,
         ball,
         aim,
         power,
@@ -653,8 +456,22 @@ pub fn aim_target(
 }
 
 /// Igual que [`aim_target`] sobre la cancha efectiva `pitch`.
+///
+/// Cada rama reproduce la geometría de `take_set_piece_inner` del motor:
+///
+/// - lateral: `pos + aim * (12 + power * 18)` (`engine.rs`);
+/// - saque de arco: `pos + aim * (35 + power * 35)`;
+/// - córner: `(6 | largo - 6, centro ± aim.y * 7)` acotado al campo;
+/// - tiro libre: remate a la boca del arco (`goal_width / 2 - 0.25`) o centro
+///   `(12 | largo - 12, centro ± aim.y * 8)`;
+/// - penal: boca del arco, la misma que el remate.
+///
+/// `ball` es el punto de partida del envío: la vista le pasa la posición del
+/// ejecutor, que es la que usa el motor (`players[taker].pos`), no el balón.
+/// `aim` se usa tal cual la manda el motor (ya viene acotada a longitud 1).
 pub fn aim_target_in(
     kind: RestartKind,
+    action: Option<SetPieceAction>,
     ball: Vec2,
     aim: Vec2,
     power: f32,
@@ -662,45 +479,46 @@ pub fn aim_target_in(
     pitch: PitchGeometry,
 ) -> Vec2 {
     let goal = attacking_goal_in(attacking_dir, pitch);
-    let aim = aim.normalized_or(Vec2::new(attacking_dir, 0.0));
     let power = power.clamp(0.0, 1.0);
-    let width = pitch.width;
+    let lateral = aim.y.clamp(-1.0, 1.0);
+    let side_x = |near: f32| {
+        if attacking_dir >= 0.0 {
+            pitch.length - near
+        } else {
+            near
+        }
+    };
     match kind {
+        // Ley 15: lateral con las manos, alcance según la potencia.
         RestartKind::ThrowIn => clamp_to_pitch_in(ball + aim * (12.0 + power * 18.0), pitch),
+        // Despeje del arquero: mismo alcance largo del motor.
         RestartKind::GoalKick => clamp_to_pitch_in(ball + aim * (35.0 + power * 35.0), pitch),
+        // Centro al área chica: la mira elige la zona.
+        RestartKind::Corner => Vec2::new(
+            side_x(6.0),
+            (pitch.width / 2.0 + lateral * 7.0).clamp(8.0, (pitch.width - 8.0).max(8.0)),
+        ),
         RestartKind::FreeKick => {
-            if ball.distance(goal) < 32.0 {
-                Vec2::new(
-                    goal.x,
-                    (width / 2.0 + aim.y.clamp(-1.0, 1.0) * 3.2)
-                        .clamp(6.0, (width - 6.0).max(6.0)),
-                )
+            // Sin acción explícita el motor remata cerca y centra lejos.
+            let action = action.or(if ball.distance(goal) < 32.0 {
+                Some(SetPieceAction::Shot)
+            } else {
+                Some(SetPieceAction::Cross)
+            });
+            if action == Some(SetPieceAction::Shot) {
+                Vec2::new(goal.x, goal.y + lateral * goal_aim_span(pitch))
             } else {
                 Vec2::new(
-                    if attacking_dir >= 0.0 {
-                        pitch.length - 12.0
-                    } else {
-                        12.0
-                    },
-                    (width / 2.0 + aim.y.clamp(-1.0, 1.0) * 8.0)
-                        .clamp(8.0, (width - 8.0).max(8.0)),
+                    side_x(12.0),
+                    (pitch.width / 2.0 + lateral * 8.0)
+                        .clamp(8.0, (pitch.width - 8.0).max(8.0)),
                 )
             }
         }
-        RestartKind::Corner => Vec2::new(
-            if attacking_dir >= 0.0 {
-                pitch.length - 6.0
-            } else {
-                6.0
-            },
-            (width / 2.0 + aim.y.clamp(-1.0, 1.0) * 7.0)
-                .clamp(8.0, (width - 8.0).max(8.0)),
-        ),
-        RestartKind::Penalty => Vec2::new(
-            goal.x,
-            (width / 2.0 + aim.y.clamp(-1.0, 1.0) * 3.2)
-                .clamp(width / 2.0 - 3.4, width / 2.0 + 3.4),
-        ),
+        // Penal: el remate apunta a la boca del arco.
+        RestartKind::Penalty => Vec2::new(goal.x, goal.y + lateral * goal_aim_span(pitch)),
+        // Saque inicial: no pasa por `take_set_piece`; la flecha muestra la
+        // dirección de juego unos metros adelante.
         RestartKind::Kickoff => clamp_to_pitch_in(ball + aim * 20.0, pitch),
     }
 }
@@ -710,6 +528,64 @@ fn clamp_to_pitch_in(point: Vec2, pitch: PitchGeometry) -> Vec2 {
         point.x.clamp(0.0, pitch.length),
         point.y.clamp(0.0, pitch.width),
     )
+}
+
+/// Cuánto cambia el destino de la jugada entre potencia mínima y máxima.
+///
+/// Es la pregunta "¿la potencia mueve la mira?" medida sobre la misma geometría
+/// del motor, no una tabla paralela de qué jugada usa potencia.
+fn geometry_power_delta(
+    kind: RestartKind,
+    action: Option<SetPieceAction>,
+    ball: Vec2,
+    aim: Vec2,
+    attacking_dir: f32,
+    pitch: PitchGeometry,
+) -> f32 {
+    let low = aim_target_in(kind, action, ball, aim, 0.15, attacking_dir, pitch);
+    let high = aim_target_in(kind, action, ball, aim, 1.0, attacking_dir, pitch);
+    low.distance(high)
+}
+
+/// Si la potencia cambia algo en esta jugada: alguna opción del motor la declara
+/// cobrable o la geometría de la mira se mueve con ella.
+pub fn power_matters(
+    kind: RestartKind,
+    options: &[SetPieceOption],
+    ball: Vec2,
+    aim: Vec2,
+    attacking_dir: f32,
+    pitch: PitchGeometry,
+    role: SetPieceRoleView,
+) -> bool {
+    if role == SetPieceRoleView::Keeper {
+        return false;
+    }
+    options.iter().any(|option| option.power_chargeable)
+        || geometry_power_delta(
+            kind,
+            focus_action(options),
+            ball,
+            aim,
+            attacking_dir,
+            pitch,
+        ) > 0.5
+}
+
+/// Compañero al que apuntaría el pase: el más alineado con la dirección de la
+/// mira. `None` si no hay ninguno adelante.
+fn pass_aim_target(ball: Vec2, aim: Vec2, targets: &[SetPieceTargetHint]) -> Option<Vec2> {
+    let direction = aim.normalized_or(Vec2::X);
+    targets
+        .iter()
+        .filter(|target| target.lateral.is_none())
+        .map(|target| {
+            let toward = (target.world - ball).normalized_or(Vec2::X);
+            (target.world, toward.dot(direction))
+        })
+        .filter(|(_, score)| *score > 0.2)
+        .max_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal))
+        .map(|(world, _)| world)
 }
 
 /// Destinos disponibles: compañeros en el área, zonas del arco o palos.
@@ -723,17 +599,19 @@ fn targets_for(
     let attacking_dir = hud.attacking_dir;
     let pitch = engine.pitch;
     if hud.kind == RestartKind::Penalty {
+        let span = goal_aim_span(pitch);
         let zone_hint = |zone: usize| {
             let screen = rb_ui::setpiece::lateral_for_zone(zone);
             let lateral = rb_ui::world_lateral(screen, attacking_dir);
             SetPieceTargetHint {
-                label: rb_ui::zone_label(zone).to_string(),
+                // Nombre corto: se dibuja junto al marcador del arco.
+                label: ["IZQ", "CENTRO", "DER"][zone.min(2)].to_string(),
                 detail: if hud.human_is_keeper {
                     "estirada".to_string()
                 } else {
                     "palo".to_string()
                 },
-                world: Vec2::new(goal.x, pitch.width / 2.0 + lateral * 3.2),
+                world: Vec2::new(goal.x, pitch.width / 2.0 + lateral * span),
                 lateral: Some(lateral),
             }
         };
@@ -754,8 +632,8 @@ fn targets_for(
             }
             let player = &engine.teams[team].players[assignment.player];
             hints.push(SetPieceTargetHint {
-                label: assignment.role.label().to_string(),
-                detail: format!("#{} {}", player.number, player.short_name),
+                label: format!("#{} {}", player.number, player.short_name),
+                detail: assignment.role.label().to_string(),
                 world: assignment.spot,
                 lateral: None,
             });
@@ -806,32 +684,32 @@ fn targets_for(
 /// Control del panel que cae bajo el mouse.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum SetPieceHit {
-    /// Zona del arco: apuntado del pateador o palo del arquero.
+    /// Tira del arco: apuntado del pateador o palo del arquero.
     Zone(usize),
     /// Barra de potencia: fracción clickeada, 0..1.
     Power(f32),
-    /// Botón de acción.
+    /// Botón de acción (la acción del motor que representa).
     Action(SetPieceAction),
-    /// Destino de la lista (compañero, zona o palo).
-    Target(usize),
-    /// Ejecutor de la lista de elegibles.
-    Taker(usize),
 }
 
 /// Posiciones del panel para un tamaño de pantalla dado.
+///
+/// Es una sola franja abajo: título y ejecutor chicos, el temporizador grande a
+/// la derecha, la tira del arco y la potencia al medio y una fila de opciones.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SetPieceLayout {
     pub scale: f32,
     pub panel: Rect,
-    pub goal: Rect,
+    pub title: Rect,
+    /// El único temporizador del panel.
+    pub timer: Rect,
+    pub taker: Rect,
+    /// Tira del arco (tres zonas clickeables).
+    pub aim: Rect,
     pub zones: [Rect; 3],
-    /// Línea del repertorio de acciones del motor, debajo de la mira.
-    pub actions_line: Rect,
+    /// Barra de potencia (vacía si la jugada no usa potencia).
     pub power: Rect,
     pub options: Vec<(SetPieceAction, Rect)>,
-    pub targets: Vec<Rect>,
-    /// Chips de ejecutores elegibles, en el orden de la vista.
-    pub takers: Vec<Rect>,
 }
 
 impl SetPieceLayout {
@@ -843,16 +721,6 @@ impl SetPieceLayout {
     /// Hit-test del mouse: qué control cae en `(x, y)`.
     pub fn hit(&self, x: i32, y: i32) -> Option<SetPieceHit> {
         let point = Vec2::new(x as f32, y as f32);
-        for (index, rect) in self.takers.iter().enumerate() {
-            if rect.contains(point) {
-                return Some(SetPieceHit::Taker(index));
-            }
-        }
-        for (index, rect) in self.targets.iter().enumerate() {
-            if rect.contains(point) {
-                return Some(SetPieceHit::Target(index));
-            }
-        }
         for (action, rect) in &self.options {
             if rect.contains(point) {
                 return Some(SetPieceHit::Action(*action));
@@ -868,6 +736,17 @@ impl SetPieceLayout {
             }
         }
         None
+    }
+
+    /// Todos los rectángulos visibles del panel (para las pruebas de solape).
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn controls(&self) -> Vec<Rect> {
+        let mut rects = vec![self.title, self.timer, self.taker, self.aim];
+        if self.power.width() > 0.0 {
+            rects.push(self.power);
+        }
+        rects.extend(self.options.iter().map(|(_, rect)| *rect));
+        rects
     }
 }
 
@@ -890,132 +769,82 @@ pub fn ui_scale(width: i32, height: i32) -> f32 {
         .clamp(0.5, 1.6)
 }
 
-/// Calcula el panel para la pantalla actual sin tira de ejecutores.
-#[cfg(test)]
+/// Calcula el panel para la pantalla actual.
+///
+/// `options` son las acciones que ofrece el motor; `power_matters` decide si la
+/// barra de potencia ocupa su renglón o si en su lugar se dice que manda la
+/// mira.
 pub fn layout(
     width: i32,
     height: i32,
     keeper: bool,
     options: &[SetPieceAction],
-    targets: usize,
-    device_lines: usize,
-) -> SetPieceLayout {
-    layout_with_takers(width, height, keeper, options, targets, 0, device_lines)
-}
-
-/// Calcula el panel para la pantalla actual, con `takers` ejecutores
-/// elegibles en la tira inferior.
-pub fn layout_with_takers(
-    width: i32,
-    height: i32,
-    keeper: bool,
-    options: &[SetPieceAction],
-    targets: usize,
-    takers: usize,
-    device_lines: usize,
+    power_matters: bool,
 ) -> SetPieceLayout {
     let scale = ui_scale(width, height);
     let p = |value: i32| ((value as f32) * scale).round() as i32;
-    let lines = device_lines.clamp(1, 3) as i32;
 
-    let panel_w = p(1232).min(width - p(24)).max(p(520));
-    // Un renglón más que antes: el repertorio de acciones del motor va debajo
-    // de la mira, sin pisar el pie con las teclas.
-    // Un renglón extra para la tira de ejecutores (si hay elegibles).
-    let taker_row = if takers > 0 { p(26) } else { 0 };
-    let panel_h = p(162 + (lines - 1) * 10) + taker_row;
+    let panel_w = p(720).min(width - p(24)).max(p(420)).min(width);
+    let panel_h = if keeper { p(96) } else { p(114) };
     let panel_x = (width - panel_w) / 2;
-    let panel_y = height - panel_h - p(34);
+    // Deja libre la línea de ayuda del pie del HUD, fuera del panel.
+    let panel_y = (height - panel_h - p(26).max(26)).max(0);
     let panel = rect(panel_x, panel_y, panel_w, panel_h);
 
-    let inner_x = panel_x + p(14);
-    let inner_w = panel_w - p(28);
-    let content_y = panel_y + p(44);
-    let lines_h = lines * p(10);
-    let footer_y = panel_y + panel_h - p(8) - lines_h;
-    let main_h = (footer_y - taker_row - p(6) - content_y).max(p(40));
+    let pad = p(12);
+    let inner_x = panel_x + pad;
+    let inner_w = panel_w - pad * 2;
 
-    let goal_w = if keeper { p(420) } else { p(190) };
-    let goal_h = p(52).min(main_h - p(12)).max(p(24));
-    let goal = rect(inner_x, content_y, goal_w, goal_h);
-    let zones = split_goal(goal);
-    let actions_line = rect(
+    let timer_scale = if scale >= 0.75 { 3 } else { 2 };
+    let timer_w = text::text_width("00.0 s", timer_scale).min(inner_w / 2);
+    let timer = rect(
+        panel_x + panel_w - pad - timer_w,
+        panel_y + p(2),
+        timer_w,
+        text::text_height(timer_scale),
+    );
+    let title = rect(
         inner_x,
-        goal.max.y as i32 + p(10),
-        inner_w,
+        panel_y + p(8),
+        (inner_w - timer_w - p(8)).max(p(40)),
+        text::text_height(1),
+    );
+    let taker = rect(
+        inner_x,
+        panel_y + p(24),
+        (inner_w - timer_w - p(8)).max(p(40)),
         text::text_height(1),
     );
 
-    let col_x = inner_x + goal_w + p(16);
-    let power_w = p(180);
-    let power = if keeper {
-        empty_rect()
+    let aim_y = panel_y + p(38);
+    let aim_w = if keeper { p(300) } else { p(190) };
+    let aim = rect(inner_x, aim_y, aim_w, p(16));
+    let zones = split_goal(aim);
+
+    let power_x = inner_x + aim_w + p(14);
+    let power_w = (inner_x + inner_w) - power_x;
+    let power = if power_matters && !keeper && power_w > p(40) {
+        rect(power_x, aim_y + p(4), power_w, p(12))
     } else {
-        rect(col_x, content_y + p(14), power_w, p(12))
+        empty_rect()
     };
 
-    let options_x = if keeper {
-        col_x
-    } else {
-        col_x + power_w + p(18)
-    };
-    let options_w = p(280);
-    let option_h = p(24);
+    let options_y = panel_y + p(84);
+    let option_h = p(22);
     let mut option_rects = Vec::new();
     if !options.is_empty() {
         let count = options.len() as i32;
         let gap = p(8);
-        let each = (options_w - gap * (count - 1)) / count;
+        let each = ((inner_w - gap * (count - 1)) / count).max(p(30));
         for index in 0..count {
-            option_rects.push(rect(
-                options_x + index * (each + gap),
-                content_y + p(6),
-                each,
-                option_h,
-            ));
-        }
-    }
-
-    let targets_x = if keeper {
-        col_x
-    } else {
-        options_x + options_w + p(18)
-    };
-    let targets_w = (inner_x + inner_w - targets_x).max(p(90));
-    let cols = if targets_w >= p(330) { 2 } else { 1 };
-    let rows = if targets == 0 {
-        0
-    } else {
-        targets.div_ceil(cols)
-    };
-    let gap = p(6);
-    let chip_w = (targets_w - gap * (cols as i32 - 1)) / cols as i32;
-    let chip_h = p(15);
-    let mut target_rects = Vec::new();
-    for index in 0..targets {
-        let col = index % cols;
-        let row = index / cols;
-        target_rects.push(rect(
-            targets_x + col as i32 * (chip_w + gap),
-            content_y + p(13) + row as i32 * (chip_h + p(2)),
-            chip_w,
-            chip_h,
-        ));
-    }
-    let _ = rows;
-
-    // Tira de ejecutores entre el contenido y el pie: cada chip es clickeable.
-    let mut taker_rects = Vec::new();
-    if takers > 0 {
-        let strip_y = footer_y - taker_row + p(8);
-        let gap = p(4);
-        let chip_w = ((inner_w - gap * (takers as i32 - 1)) / takers as i32).max(p(28));
-        for index in 0..takers {
-            taker_rects.push(rect(
-                inner_x + index as i32 * (chip_w + gap),
-                strip_y,
-                chip_w,
-                p(16),
+            option_rects.push((
+                options[index as usize],
+                rect(
+                    inner_x + index * (each + gap),
+                    options_y,
+                    each,
+                    option_h,
+                ),
             ));
         }
     }
@@ -1023,41 +852,27 @@ pub fn layout_with_takers(
     SetPieceLayout {
         scale,
         panel,
-        goal,
+        title,
+        timer,
+        taker,
+        aim,
         zones,
-        actions_line,
         power,
-        options: option_rects
-            .into_iter()
-            .zip(options.iter().copied())
-            .map(|(rect, action)| (action, rect))
-            .collect(),
-        targets: target_rects,
-        takers: taker_rects,
+        options: option_rects,
     }
 }
 
 fn split_goal(goal: Rect) -> [Rect; 3] {
-    let zone_w = goal.width() / 3.0;
+    // Cortes enteros exactos: las tres zonas cubren el ancho completo sin
+    // perder píxeles por truncamiento.
+    let (x, y) = (goal.min.x as i32, goal.min.y as i32);
+    let (w, h) = (goal.width() as i32, goal.height() as i32);
+    let first = w / 3;
+    let second = (w * 2) / 3;
     [
-        rect(
-            goal.min.x as i32,
-            goal.min.y as i32,
-            zone_w as i32,
-            goal.height() as i32,
-        ),
-        rect(
-            (goal.min.x + zone_w) as i32,
-            goal.min.y as i32,
-            zone_w as i32,
-            goal.height() as i32,
-        ),
-        rect(
-            (goal.min.x + zone_w * 2.0) as i32,
-            goal.min.y as i32,
-            zone_w as i32,
-            goal.height() as i32,
-        ),
+        rect(x, y, first, h),
+        rect(x + first, y, second - first, h),
+        rect(x + second, y, w - second, h),
     ]
 }
 
@@ -1066,6 +881,9 @@ fn split_goal(goal: Rect) -> [Rect; 3] {
 // ---------------------------------------------------------------------------
 
 /// Dibuja el panel completo de la pelota parada.
+///
+/// Devuelve el destino resaltado (el más cercano a la mira) para que el
+/// overlay sobre la cancha marque el mismo.
 pub fn draw(
     fb: &mut Framebuffer,
     view: &SetPieceView,
@@ -1073,119 +891,88 @@ pub fn draw(
     profile: ControlProfile,
 ) -> Option<usize> {
     let scale = layout.scale;
-    let title_scale = if scale >= 0.7 { 2 } else { 1 };
     let panel = layout.panel;
     let (px, py) = (panel.min.x as i32, panel.min.y as i32);
     let (pw, ph) = (panel.width() as i32, panel.height() as i32);
-    fb.fill_rounded_rect(px, py, pw, ph, 10, PANEL_BG);
+    fb.fill_rounded_rect(px, py, pw, ph, 12, PANEL_BG);
     fb.draw_rect(px, py, pw, ph, PANEL_EDGE);
     // Franja superior con el color de la jugada.
     let tint = kind_tint(view.kind);
     fb.fill_rect(px + 1, py + 1, pw - 2, 3, tint);
 
-    let pad = (14.0 * scale).round() as i32;
-    let header_y = py + (8.0 * scale).round() as i32;
-    // Título y rol.
+    // Título chico y rol.
+    let title_y = layout.title.min.y as i32;
     text::draw_text(
         fb,
-        px + pad,
-        header_y,
+        layout.title.min.x as i32,
+        title_y,
         view.title,
         Color::WHITE,
-        title_scale,
+        1,
     );
-    let title_w = text::text_width(view.title, title_scale);
-    let role = match view.role {
-        SetPieceRoleView::Shooter => "EJECUTÁS",
-        SetPieceRoleView::Keeper => "ARQUERO",
-    };
-    let role_color = match view.role {
-        SetPieceRoleView::Shooter => AIM,
-        SetPieceRoleView::Keeper => KEEPER,
-    };
-    let role_x = px + pad + title_w + (10.0 * scale) as i32;
-    let role_w = text::text_width(role, 1);
-    fb.fill_rounded_rect(
-        role_x - 4,
-        header_y - 2,
-        role_w + 8,
-        text::text_height(1) + 4,
-        3,
-        role_color.shade(0.3),
-    );
-    text::draw_text(fb, role_x, header_y, role, role_color, 1);
-    // Temporizador a la derecha.
-    let timer = view.timer_label();
-    let timer_scale = if scale >= 0.7 { 2 } else { 1 };
-    let timer_x = px + pw - pad - text::text_width(&timer, timer_scale);
-    let timer_color = timer_color(view.timer_fraction());
-    text::draw_text(fb, timer_x, header_y, &timer, timer_color, timer_scale);
-    // Un solo tiempo en pantalla: el número grande de arriba. La barra de
-    // abajo muestra el avance de la ventana (que se cierra sola), sin repetir
-    // los segundos en otro texto.
-    // Explicación de la jugada entre el rol y el temporizador.
-    let subtitle_x = role_x + text::text_width(role, 1) + (12.0 * scale) as i32;
-    let subtitle_w = timer_x - subtitle_x - (10.0 * scale) as i32;
-    if subtitle_w > (40.0 * scale) as i32 {
-        let subtitle = text::truncate(view.subtitle, subtitle_w, 1);
-        text::draw_text(fb, subtitle_x, header_y, &subtitle, MUTED, 1);
+    if view.role == SetPieceRoleView::Keeper {
+        let role = "ARQUERO";
+        let role_x = layout.title.min.x as i32 + text::text_width(view.title, 1) + 6;
+        let role_w = text::text_width(role, 1);
+        fb.fill_rounded_rect(role_x - 3, title_y - 1, role_w + 6, text::text_height(1) + 2, 3, KEEPER.shade(0.3));
+        text::draw_text(fb, role_x, title_y, role, KEEPER, 1);
     }
 
-    // Barra del temporizador.
-    let bar_y = py + (26.0 * scale).round() as i32;
-    let bar_w = pw - pad * 2;
-    fb.fill_rect(
-        px + pad,
-        bar_y,
-        bar_w,
-        (5.0 * scale).max(2.0) as i32,
-        Color::rgb(24, 34, 42),
-    );
-    fb.fill_rect(
-        px + pad,
-        bar_y,
-        (bar_w as f32 * view.timer_fraction()) as i32,
-        (5.0 * scale).max(2.0) as i32,
-        timer_color,
+    // El único temporizador: un número grande a la derecha. No hay barra que
+    // repita el mismo valor.
+    let timer = view.timer_label();
+    let timer_scale = if scale >= 0.75 { 3 } else { 2 };
+    let timer_x = layout.timer.max.x as i32 - text::text_width(&timer, timer_scale);
+    text::draw_text(
+        fb,
+        timer_x.max(layout.timer.min.x as i32),
+        layout.timer.min.y as i32,
+        &timer,
+        timer_color(view.timer_fraction()),
+        timer_scale,
     );
 
-    // Quién ejecuta y a qué distancia.
-    let content_y = py + (44.0 * scale).round() as i32;
-    let keeper_note = view
-        .rival_keeper
-        .as_ref()
-        .map(|keeper| match view.role {
-            SetPieceRoleView::Shooter => format!(" · arquero rival: {keeper}"),
-            SetPieceRoleView::Keeper => format!(" · vos al arco: {keeper}"),
-        })
-        .unwrap_or_default();
+    // Ejecutor: una línea chica (la lista larga de elegibles ya no se dibuja).
+    let mut taker_line = if view.role == SetPieceRoleView::Keeper {
+        format!("Remata {}", view.taker)
+    } else {
+        view.taker.clone()
+    };
+    if let Some((skill, rating)) = view.taker_skill {
+        taker_line.push_str(&format!(" · {skill} {rating}"));
+    }
+    if view.role == SetPieceRoleView::Shooter {
+        taker_line.push_str(&format!(" · {}", view.taker_detail));
+        taker_line.push_str(&format!(" · a {:.0} m", view.distance_to_goal));
+    }
+    if let Some(keeper) = &view.rival_keeper {
+        if view.role == SetPieceRoleView::Keeper {
+            taker_line.push_str(&format!(" · tu arco: {keeper}"));
+        } else {
+            taker_line.push_str(&format!(" · arquero rival: {keeper}"));
+        }
+    }
+    if view.role == SetPieceRoleView::Shooter && view.taker_can_change {
+        taker_line.push_str(" · R/F cambia");
+    }
     let taker_line = text::truncate(
-        &format!(
-            "{} · {} · a {:.0} m del arco{}",
-            view.taker, view.taker_detail, view.distance_to_goal, keeper_note
-        ),
-        (layout.panel.width() as i32) - pad * 2,
+        &taker_line,
+        layout.taker.width() as i32,
         1,
     );
     text::draw_text(
         fb,
-        px + pad,
-        content_y - (9.0 * scale) as i32,
+        layout.taker.min.x as i32,
+        layout.taker.min.y as i32,
         &taker_line,
-        SOFT,
+        MUTED,
         1,
     );
 
-    let nearest = view.nearest_target();
-    draw_goal(fb, view, layout);
-    draw_zone_caption(fb, view, layout);
-    draw_engine_actions(fb, view, layout);
+    draw_goal_strip(fb, view, layout);
     draw_power(fb, view, layout);
     draw_options(fb, view, layout, profile);
-    draw_targets(fb, view, layout, nearest);
-    draw_takers(fb, view, layout, profile);
-    draw_footer(fb, view, layout, profile);
-    nearest
+    view.nearest_target()
 }
 
 fn kind_tint(kind: RestartKind) -> Color {
@@ -1210,202 +997,150 @@ fn timer_color(fraction: f32) -> Color {
     }
 }
 
-fn draw_goal(fb: &mut Framebuffer, view: &SetPieceView, layout: &SetPieceLayout) {
-    let goal = layout.goal;
-    let (gx, gy) = (goal.min.x as i32, goal.min.y as i32);
-    let (gw, gh) = (goal.width() as i32, goal.height() as i32);
-    fb.fill_rect(gx, gy, gw, gh, PANEL_INNER);
-
-    let zone = layout.zone(view.zone);
-    let tint = if view.role == SetPieceRoleView::Keeper {
-        Color::rgb(30, 72, 96)
-    } else {
-        Color::rgb(74, 84, 26)
-    };
-    fb.fill_rect(
-        zone.min.x as i32,
-        zone.min.y as i32,
-        zone.width() as i32,
-        zone.height() as i32,
-        tint,
-    );
-    // Red.
-    let grid = (10.0 * layout.scale).max(4.0) as i32;
-    for x in (gx..gx + gw).step_by(grid as usize) {
-        fb.draw_line(x, gy, x, gy + gh, Color::rgb(30, 48, 58));
-    }
-    for y in (gy..gy + gh).step_by(grid as usize) {
-        fb.draw_line(gx, y, gx + gw, y, Color::rgb(30, 48, 58));
-    }
-    fb.draw_rect(gx, gy, gw, gh, Color::rgb(228, 238, 238));
-    for index in 1..3 {
-        let divider = layout.zone(index);
-        fb.draw_line(
-            divider.min.x as i32,
-            gy,
-            divider.min.x as i32,
-            gy + gh,
-            Color::rgb(56, 80, 92),
-        );
-    }
-
-    // Etiquetas de cada zona del arco: la grilla se lee, no se adivina.
-    for (index, label) in ["IZQ", "CENTRO", "DER"].iter().enumerate() {
+/// Tira compacta del arco: tres zonas, la activa iluminada y la mira marcada.
+///
+/// Reemplaza a la grilla grande con red: sigue sirviendo para clickear un palo
+/// con el mouse, pero ocupa un renglón.
+fn draw_goal_strip(fb: &mut Framebuffer, view: &SetPieceView, layout: &SetPieceLayout) {
+    let aim = layout.aim;
+    let (ax, ay) = (aim.min.x as i32, aim.min.y as i32);
+    let (aw, ah) = (aim.width() as i32, aim.height() as i32);
+    fb.fill_rounded_rect(ax, ay, aw, ah, 4, PANEL_INNER);
+    for index in 0..3 {
         let zone = layout.zone(index);
-        if zone.width() < (text::text_width(label, 1) + 6) as f32 {
-            continue;
-        }
         let active = view.zone == index;
-        text::draw_text_centered(
-            fb,
-            zone.center().x as i32,
-            gy + gh - text::text_height(1) - 1,
-            label,
-            if active {
-                AIM
+        if active {
+            let tint = if view.role == SetPieceRoleView::Keeper {
+                Color::rgb(30, 72, 96)
             } else {
-                Color::rgb(70, 96, 110)
-            },
+                Color::rgb(74, 84, 26)
+            };
+            fb.fill_rect(
+                zone.min.x as i32,
+                zone.min.y as i32,
+                zone.width() as i32,
+                zone.height() as i32,
+                tint,
+            );
+        }
+        if index > 0 {
+            fb.draw_line(
+                zone.min.x as i32,
+                ay,
+                zone.min.x as i32,
+                ay + ah,
+                Color::rgb(56, 80, 92),
+            );
+        }
+        let label = ["IZQ", "CENTRO", "DER"][index];
+        if zone.width() >= (text::text_width(label, 1) + 6) as f32 {
+            text::draw_text_centered(
+                fb,
+                zone.center().x as i32,
+                ay + ah - text::text_height(1) - 1,
+                label,
+                if active {
+                    AIM
+                } else {
+                    Color::rgb(70, 96, 110)
+                },
+                1,
+            );
+        }
+    }
+    fb.draw_rect(ax, ay, aw, ah, PANEL_EDGE);
+    // Marcador en la posición real de la mira dentro del arco.
+    let cx = ax + (aw as f32 * view.aim_marker_fraction()) as i32;
+    let cy = ay + ah / 2 - 2;
+    if view.role == SetPieceRoleView::Keeper {
+        fb.fill_circle(cx, cy, 3, KEEPER);
+        fb.draw_line(cx, cy + 3, cx - 3, cy + 6, KEEPER);
+        fb.draw_line(cx, cy + 3, cx + 3, cy + 6, KEEPER);
+    } else {
+        fb.draw_circle(cx, cy, 3, AIM);
+        fb.draw_line(cx - 5, cy, cx + 5, cy, AIM);
+        fb.draw_line(cx, cy - 5, cx, cy + 5, AIM);
+    }
+}
+
+/// Barra de potencia grande (o el aviso de que en esta jugada manda la mira).
+fn draw_power(fb: &mut Framebuffer, view: &SetPieceView, layout: &SetPieceLayout) {
+    let label_y = layout.aim.min.y as i32 + layout.aim.height() as i32 + (6.0 * layout.scale) as i32;
+    let left_x = layout.aim.min.x as i32;
+    let right_x = layout.panel.max.x as i32 - (12.0 * layout.scale) as i32;
+    // Lectura de la mira (distancia del envío y ángulo): vive en el panel, no
+    // encima de la cancha, donde se pisaba con los nombres de los jugadores.
+    let readout = if view.role == SetPieceRoleView::Shooter {
+        format!(
+            "{:.0} m · {:+.0}°",
+            view.ball.distance(view.aim_target),
+            view.aim_offset_degrees()
+        )
+    } else {
+        String::new()
+    };
+    let readout_w = if readout.is_empty() {
+        0
+    } else {
+        text::text_width(&readout, 1) + 10
+    };
+    let label_room = (right_x - left_x - readout_w).max(40);
+    if layout.power.width() <= 0.0 {
+        let note = if view.role == SetPieceRoleView::Keeper {
+            format!("Palo: {} · estirá al rematar", view.zone_label)
+        } else {
+            "La mira define el centro: la potencia no cambia el envío".to_string()
+        };
+        text::draw_text(
+            fb,
+            left_x,
+            label_y,
+            &text::truncate(&note, label_room, 1),
+            MUTED,
+            1,
+        );
+    } else {
+        let bar = layout.power;
+        let (bx, by) = (bar.min.x as i32, bar.min.y as i32);
+        let (bw, bh) = (bar.width() as i32, bar.height() as i32);
+        let mut label = view.power_label().to_uppercase();
+        if view.charging {
+            label.push_str(" · soltá");
+        }
+        text::draw_text(
+            fb,
+            left_x,
+            label_y,
+            &text::truncate(&label, label_room, 1),
+            MUTED,
+            1,
+        );
+        fb.fill_rounded_rect(bx, by, bw, bh, 4, Color::rgb(18, 26, 34));
+        let fill = (bw as f32 * view.power.clamp(0.0, 1.0)) as i32;
+        if fill > 0 {
+            let tint = POWER_LOW.lerp(POWER_HIGH, view.power.clamp(0.0, 1.0));
+            fb.fill_rect(bx + 2, by + 2, fill.max(0), bh - 4, tint);
+        }
+        // Marcas de 25%.
+        for quarter in 1..4 {
+            let x = bx + bw * quarter / 4;
+            fb.draw_line(x, by, x, by + bh, Color::rgb(10, 16, 22));
+        }
+        fb.draw_rect(bx, by, bw, bh, Color::rgb(54, 74, 86));
+    }
+    if !readout.is_empty() {
+        text::draw_text(
+            fb,
+            right_x - text::text_width(&readout, 1),
+            label_y,
+            &readout,
+            AIM,
             1,
         );
     }
-
-    // Retícula en la posición real de la mira dentro del arco (el centro de la
-    // zona iluminada es sólo una referencia).
-    let cx = gx + (gw as f32 * view.aim_marker_fraction()) as i32;
-    let cy = gy + gh / 2;
-    let radius = (7.0 * layout.scale).max(3.0) as i32;
-    if view.role == SetPieceRoleView::Keeper {
-        fb.fill_circle(cx, cy, radius, KEEPER);
-        fb.draw_line(cx, cy + radius, cx - radius, cy + radius * 2, KEEPER);
-        fb.draw_line(cx, cy + radius, cx + radius, cy + radius * 2, KEEPER);
-    } else {
-        fb.draw_circle(cx, cy, radius, AIM);
-        fb.draw_line(cx - radius * 2, cy, cx + radius * 2, cy, AIM);
-        fb.draw_line(cx, cy - radius * 2, cx, cy + radius * 2, AIM);
-    }
 }
 
-fn draw_zone_caption(fb: &mut Framebuffer, view: &SetPieceView, layout: &SetPieceLayout) {
-    let goal = layout.goal;
-    let caption = if view.role == SetPieceRoleView::Keeper {
-        format!("Palo: {}", view.zone_label)
-    } else if view.kind == RestartKind::Penalty {
-        format!("Palo: {}", view.zone_label)
-    } else {
-        format!(
-            "Mira: {:+.0}° · {}",
-            view.aim_offset_degrees(),
-            view.zone_label
-        )
-    };
-    text::draw_text(
-        fb,
-        goal.min.x as i32,
-        goal.max.y as i32 + (3.0 * layout.scale) as i32,
-        &caption,
-        AIM,
-        1,
-    );
-}
-
-/// Repertorio del motor en una línea: cada acción con su tecla, la
-/// recomendada destacada y las no disponibles apagadas.
-fn draw_engine_actions(fb: &mut Framebuffer, view: &SetPieceView, layout: &SetPieceLayout) {
-    if view.engine_actions.is_empty() {
-        return;
-    }
-    let line = layout.actions_line;
-    let y = line.min.y as i32;
-    let mut x = line.min.x as i32;
-    let right = line.max.x as i32;
-    for action in &view.engine_actions {
-        if x >= right {
-            break;
-        }
-        let color = if !action.available {
-            Color::rgb(96, 108, 116)
-        } else if action.highlighted {
-            AIM
-        } else {
-            SOFT
-        };
-        // Tecla en un chip, como en el resto del HUD.
-        let key_w = text::text_width(action.key, 1) + 5;
-        let key_bg = if action.highlighted && action.available {
-            AIM.shade(0.35)
-        } else {
-            CARD
-        };
-        fb.fill_rounded_rect(
-            x,
-            y - 1,
-            key_w,
-            text::text_height(1) + 2,
-            2,
-            key_bg,
-        );
-        text::draw_text(fb, x + 2, y, action.key, color, 1);
-        x += key_w + 3;
-        let room = right - x;
-        if room < 12 {
-            break;
-        }
-        let label = if action.requires_touch {
-            format!("{} (tocar)", action.label)
-        } else {
-            action.label.to_string()
-        };
-        let fitted = text::truncate(&label, room, 1);
-        text::draw_text(fb, x, y, &fitted, color, 1);
-        x += text::text_width(&fitted, 1) + 8;
-    }
-}
-
-fn draw_power(fb: &mut Framebuffer, view: &SetPieceView, layout: &SetPieceLayout) {
-    let bar = layout.power;
-    if bar.width() <= 0.0 {
-        return;
-    }
-    let (bx, by) = (bar.min.x as i32, bar.min.y as i32);
-    let (bw, bh) = (bar.width() as i32, bar.height() as i32);
-    // Qué hace la potencia en esta jugada, no sólo cuánto vale.
-    let label = text::truncate(&view.power_explanation(), bw.max(80), 1);
-    text::draw_text(fb, bx, by - (12.0 * layout.scale) as i32, &label, MUTED, 1);
-    fb.fill_rounded_rect(bx, by, bw, bh, 4, Color::rgb(18, 26, 34));
-    let fill = if view.power_matters {
-        (bw as f32 * view.power.clamp(0.0, 1.0)) as i32
-    } else {
-        0
-    };
-    if fill > 0 {
-        let tint = POWER_LOW.lerp(POWER_HIGH, view.power.clamp(0.0, 1.0));
-        fb.fill_rect(bx + 2, by + 2, fill.max(0), bh - 4, tint);
-    }
-    // Marcas de 25%.
-    for quarter in 1..4 {
-        let x = bx + bw * quarter / 4;
-        fb.draw_line(x, by, x, by + bh, Color::rgb(10, 16, 22));
-    }
-    let hint = if view.power_matters {
-        if view.charging {
-            "soltá para patear"
-        } else {
-            "mantené remate para cargar"
-        }
-    } else {
-        "la mira define el centro"
-    };
-    text::draw_text(
-        fb,
-        bx,
-        by + bh + (3.0 * layout.scale) as i32,
-        hint,
-        MUTED,
-        1,
-    );
-}
-
+/// Fila de opciones del motor: tecla + nombre corto, la recomendada destacada.
 fn draw_options(
     fb: &mut Framebuffer,
     view: &SetPieceView,
@@ -1418,206 +1153,52 @@ fn draw_options(
         }
         let (x, y) = (rect.min.x as i32, rect.min.y as i32);
         let (w, h) = (rect.width() as i32, rect.height() as i32);
-        let tint = match action {
-            SetPieceAction::Shoot => SHOOT,
-            SetPieceAction::Pass => PASS,
-        };
-        // Tecla del dispositivo activo: teclado si hay, si no el botón del pad.
-        let key = match (action, view.devices.keyboard) {
-            (SetPieceAction::Shoot, true) => profile.key_shoot_label(),
-            (SetPieceAction::Pass, true) => profile.key_pass_label(),
-            (SetPieceAction::Shoot, false) => match profile {
-                ControlProfile::Pes => "X",
-                ControlProfile::Classic => "B",
-            },
-            (SetPieceAction::Pass, false) => "A",
-        };
-        if option.enabled {
-            fb.fill_rounded_rect(x, y, w, h, 5, tint);
-            fb.draw_rect(x, y, w, h, tint.lerp(Color::WHITE, 0.5));
-            let label = format!("{key} · {}", option.label);
-            let fitted = text::truncate(&label, w - 8, 1);
-            text::draw_text_centered(
-                fb,
-                x + w / 2,
-                y + h / 2 - text::text_height(1) / 2,
-                &fitted,
-                Color::WHITE,
-                1,
-            );
+        let recommended = option.highlighted && option.available;
+        let (bg, border, label_color) = if !option.available {
+            (Color::rgb(18, 24, 30), Color::rgb(44, 56, 64), Color::rgb(110, 124, 132))
+        } else if recommended {
+            (AIM.shade(0.30), AIM, Color::WHITE)
         } else {
-            // Deshabilitada: se sigue viendo el botón, apagado y con el motivo,
-            // para que no parezca que la jugada no tiene esa opción.
-            fb.fill_rounded_rect(x, y, w, h, 5, Color::rgb(20, 26, 32));
-            fb.draw_rect(x, y, w, h, Color::rgb(48, 60, 68));
-            let label = text::truncate(&format!("{key} · {}", option.label), w - 10, 1);
-            text::draw_text(fb, x + 6, y + 3, &label, MUTED, 1);
-            let reason = text::truncate(option.reason, w - 10, 1);
-            text::draw_text(fb, x + 6, y + 12, &reason, Color::rgb(126, 142, 152), 1);
-        }
-    }
-}
-
-fn draw_targets(
-    fb: &mut Framebuffer,
-    view: &SetPieceView,
-    layout: &SetPieceLayout,
-    nearest: Option<usize>,
-) {
-    if layout.targets.is_empty() {
-        return;
-    }
-    let header = if view.role == SetPieceRoleView::Keeper || view.kind == RestartKind::Penalty {
-        "ELEGÍ ZONA (Q/E)"
-    } else {
-        "DESTINOS (Q/E)"
-    };
-    text::draw_text(
-        fb,
-        layout.targets[0].min.x as i32,
-        layout.targets[0].min.y as i32 - (11.0 * layout.scale).max(9.0) as i32,
-        header,
-        MUTED,
-        1,
-    );
-    for (index, (target, rect)) in view.targets.iter().zip(layout.targets.iter()).enumerate() {
-        let (x, y) = (rect.min.x as i32, rect.min.y as i32);
-        let (w, h) = (rect.width() as i32, rect.height() as i32);
-        let active = nearest == Some(index);
-        let bg = if active { Color::rgb(52, 48, 18) } else { CARD };
-        fb.fill_rounded_rect(x, y, w, h, 3, bg);
-        fb.draw_rect(
-            x,
-            y,
-            w,
-            h,
-            if active {
-                TARGET_ACTIVE
-            } else {
-                Color::rgb(38, 54, 66)
-            },
-        );
-        let dot = if active { TARGET_ACTIVE } else { TARGET };
-        fb.fill_circle(x + 6, y + h / 2, (2.5 * layout.scale).max(2.0) as i32, dot);
-        let label = text::truncate(&target.label, w - 34, 1);
-        text::draw_text(
-            fb,
-            x + 12,
-            y + h / 2 - text::text_height(1) / 2,
-            &label,
-            SOFT,
-            1,
-        );
-        let detail = text::truncate(&target.detail, w - text::text_width(&label, 1) - 30, 1);
-        if !detail.is_empty() {
-            text::draw_text(
-                fb,
-                x + w - text::text_width(&detail, 1) - 4,
-                y + h / 2 - text::text_height(1) / 2,
-                &detail,
-                MUTED,
-                1,
-            );
-        }
-    }
-}
-
-/// Tira de ejecutores elegibles: el actual resaltado, cada uno con su puntaje
-/// en la habilidad que importa. Los chips son clickeables (ver
-/// [`SetPieceHit::Taker`]).
-fn draw_takers(
-    fb: &mut Framebuffer,
-    view: &SetPieceView,
-    layout: &SetPieceLayout,
-    profile: ControlProfile,
-) {
-    if layout.takers.is_empty() {
-        return;
-    }
-    let first = layout.takers[0];
-    let header = if view.taker_can_change {
-        match view.devices {
-            SetPieceDevices { gamepad: true, .. } => format!(
-                "EJECUTOR · R/F o {} cambiar · click elegir",
-                profile.pad_shoulder_label()
-            ),
-            _ => "EJECUTOR · R/F cambiar · click elegir".to_string(),
-        }
-    } else {
-        "EJECUTOR".to_string()
-    };
-    text::draw_text(
-        fb,
-        first.min.x as i32,
-        first.min.y as i32 - text::text_height(1) - 2,
-        &text::truncate(&header, layout.panel.width() as i32, 1),
-        MUTED,
-        1,
-    );
-    for (taker, rect) in view.takers.iter().zip(layout.takers.iter()) {
-        let (x, y) = (rect.min.x as i32, rect.min.y as i32);
-        let (w, h) = (rect.width() as i32, rect.height() as i32);
-        let (bg, border, label_color) = if taker.is_current {
-            (AIM.shade(0.28), AIM, Color::WHITE)
-        } else if taker.is_goalkeeper {
-            (Color::rgb(20, 38, 48), Color::rgb(48, 92, 116), SOFT)
-        } else {
-            (CARD, Color::rgb(38, 54, 66), MUTED)
+            (CARD, Color::rgb(54, 76, 90), SOFT)
         };
-        fb.fill_rounded_rect(x, y, w, h, 3, bg);
+        fb.fill_rounded_rect(x, y, w, h, 5, bg);
         fb.draw_rect(x, y, w, h, border);
-        let label = text::truncate(&taker.chip_label(), w - 6, 1);
+        // Chip de la tecla, del mismo tamaño para todas.
+        let key = view.devices.option_key_label(profile, *action);
+        let key_w = text::text_width(key, 1) + 8;
+        let key_x = x + 5;
+        let key_y = y + h / 2 - text::text_height(1) / 2;
+        fb.fill_rounded_rect(
+            key_x,
+            key_y - 2,
+            key_w,
+            text::text_height(1) + 4,
+            3,
+            if recommended {
+                AIM.shade(0.5)
+            } else {
+                Color::rgb(12, 20, 26)
+            },
+        );
+        text::draw_text_centered(fb, key_x + key_w / 2, key_y, key, label_color, 1);
+        let label = text::truncate(option.label, w - key_w - 14, 1);
         text::draw_text(
             fb,
-            x + 3,
-            y + h / 2 - text::text_height(1) / 2,
+            key_x + key_w + 4,
+            key_y,
             &label,
             label_color,
             1,
         );
+        // La recomendada del motor lleva un punto a la derecha.
+        if recommended {
+            fb.fill_circle(x + w - 5, y + h / 2, 2, AIM);
+        }
     }
-}
-
-fn draw_footer(
-    fb: &mut Framebuffer,
-    view: &SetPieceView,
-    layout: &SetPieceLayout,
-    profile: ControlProfile,
-) {
-    let lines = view.devices.lines(profile, view.role);
-    let mut y = layout.panel.max.y as i32
-        - (8.0 * layout.scale) as i32
-        - lines.len() as i32 * (10.0 * layout.scale).round() as i32;
-    for line in lines {
-        let line = text::truncate(
-            &line,
-            (layout.panel.width() as i32) - (28.0 * layout.scale) as i32,
-            1,
-        );
-        text::draw_text(
-            fb,
-            layout.panel.min.x as i32 + (14.0 * layout.scale) as i32,
-            y,
-            &line,
-            MUTED,
-            1,
-        );
-        y += (10.0 * layout.scale).round() as i32;
-    }
-    // Cancelar a la derecha del pie.
-    let cancel = "Esc: pausa";
-    text::draw_text(
-        fb,
-        layout.panel.max.x as i32 - (14.0 * layout.scale) as i32 - text::text_width(cancel, 1),
-        layout.panel.max.y as i32 - (18.0 * layout.scale) as i32,
-        cancel,
-        MUTED,
-        1,
-    );
 }
 
 // ---------------------------------------------------------------------------
-// Mira sobre la cancha
+// Mira y destinos sobre la cancha
 // ---------------------------------------------------------------------------
 
 /// Dibuja la mira/flecha del apuntado (o el guante del arquero) y los destinos
@@ -1651,10 +1232,10 @@ fn draw_keeper_marker(
     let lateral = view.keeper_dive.y;
     let pitch = view.pitch;
     let goal_x = attacking_goal_in(view.attacking_dir, pitch).x;
+    let (min_y, max_y) = pitch.goal_mouth_y();
     let target = Vec2::new(
         goal_x,
-        (pitch.width / 2.0 + lateral * 3.2)
-            .clamp(pitch.width / 2.0 - 3.4, pitch.width / 2.0 + 3.4),
+        (pitch.width / 2.0 + lateral * goal_aim_span(pitch)).clamp(min_y, max_y),
     );
     if let Some(projected) = camera.project(target, viewport) {
         let (px, py) = (projected.x as i32, projected.y as i32);
@@ -1692,28 +1273,15 @@ fn draw_aim(fb: &mut Framebuffer, camera: &Camera, viewport: (u32, u32), view: &
     fb.draw_line_thick(x1, y1, x1 + left.x as i32, y1 + left.y as i32, 2, AIM);
     fb.draw_line_thick(x1, y1, x1 + right.x as i32, y1 + right.y as i32, 2, AIM);
     // Retícula con sombra para que se lea sobre la cancha y el arco.
-    fb.draw_circle(x1, y1, 10, Color::rgb(20, 22, 10));
-    fb.draw_circle(x1, y1, 8, AIM);
+    fb.draw_circle(x1, y1, 11, Color::rgb(20, 22, 10));
+    fb.draw_circle(x1, y1, 9, AIM);
     fb.fill_circle(x1, y1, 2, AIM);
-    fb.draw_line_thick(x1 - 14, y1, x1 + 14, y1, 2, AIM);
-    fb.draw_line_thick(x1, y1 - 14, x1, y1 + 14, 2, AIM);
-    // Distancia sobre el punto medio de la línea.
-    let (mx, my) = ((x0 + x1) / 2, (y0 + y1) / 2);
-    let distance = from.distance(to);
-    let label = format!("{distance:.0} m");
-    let label_w = text::text_width(&label, 1);
-    fb.fill_rounded_rect(
-        mx - label_w / 2 - 3,
-        my - 9,
-        label_w + 6,
-        text::text_height(1) + 4,
-        3,
-        Color::rgb(20, 22, 10),
-    );
-    text::draw_text(fb, mx - label_w / 2, my - 6, &label, AIM, 1);
+    fb.draw_line_thick(x1 - 15, y1, x1 + 15, y1, 2, AIM);
+    fb.draw_line_thick(x1, y1 - 15, x1, y1 + 15, 2, AIM);
 }
 
-/// Números de los destinos sobre la cancha; el más cercano a la mira resalta.
+/// Marcadores de los destinos sobre la cancha, con su nombre corto al lado; el
+/// más cercano a la mira resalta.
 fn draw_targets_on_pitch(
     fb: &mut Framebuffer,
     camera: &Camera,
@@ -1731,22 +1299,32 @@ fn draw_targets_on_pitch(
         }
         let active = nearest == Some(index);
         let color = if active { TARGET_ACTIVE } else { TARGET };
-        let radius = if active { 10 } else { 8 };
+        let radius = if active { 9 } else { 7 };
         fb.fill_circle(px, py, radius, Color::rgb(8, 16, 20));
         fb.draw_circle(px, py, radius, color);
+        if active {
+            fb.draw_circle(px, py, radius + 3, color);
+        }
         let number = format!("{}", index + 1);
         text::draw_text_centered(fb, px, py - text::text_height(1) / 2, &number, color, 1);
-        if active {
-            let label = text::truncate(&target.label, 110, 1);
-            fb.fill_rounded_rect(
-                px - text::text_width(&label, 1) / 2 - 2,
-                py + radius + 3,
-                text::text_width(&label, 1) + 4,
-                text::text_height(1) + 2,
-                2,
-                Color::rgb(8, 16, 20),
-            );
-            text::draw_text_centered(fb, px, py + radius + 4, &label, color, 1);
+        // Nombre corto junto al jugador (no una lista aparte). Se escalona para
+        // que dos destinos vecinos no se pisen.
+        let label = text::truncate(&target.label, 18, 1);
+        let label_w = text::text_width(&label, 1);
+        let lx = px + radius + 4;
+        let ly = py - text::text_height(1) / 2 + (index % 2) as i32 * 10 - 5;
+        fb.blend_rect(
+            lx - 2,
+            ly - 2,
+            label_w + 4,
+            text::text_height(1) + 4,
+            Color::rgb(8, 16, 20),
+            0.72,
+        );
+        text::draw_text(fb, lx, ly, &label, color, 1);
+        if active && !target.detail.is_empty() {
+            let detail = text::truncate(&target.detail, 18, 1);
+            text::draw_text(fb, lx, ly + text::text_height(1) + 2, &detail, MUTED, 1);
         }
     }
 }
@@ -1821,8 +1399,8 @@ fn draw_dashed_line(fb: &mut Framebuffer, x0: i32, y0: i32, x1: i32, y1: i32, co
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rb_sim::geometry::{PITCH_LENGTH, PITCH_WIDTH};
     use rb_data::{CompetitionRules, World};
+    use rb_sim::geometry::{PITCH_LENGTH, PITCH_WIDTH};
 
     fn engine_for_setpiece() -> MatchEngine {
         let world = World::sample();
@@ -1854,84 +1432,86 @@ mod tests {
     fn preview_view(kind: RestartKind, role: SetPieceRoleView) -> SetPieceView {
         let attacking_dir = 1.0;
         let ball = Vec2::new(80.0, 34.0);
-        let aim = Vec2::new(1.0, 0.4);
+        let aim = Vec2::new(1.0, 0.4).normalized_or(Vec2::X);
         let goal = attacking_goal(attacking_dir);
         let zone = rb_ui::zone_for_lateral(rb_ui::screen_lateral(aim.y, attacking_dir));
+        let options = if role == SetPieceRoleView::Keeper {
+            Vec::new()
+        } else {
+            rb_sim::options_for_restart(kind, ball.distance(goal), false)
+        };
+        let focus = focus_action(&options);
+        let targets: Vec<SetPieceTargetHint> = (0..3)
+            .map(|zone| SetPieceTargetHint {
+                label: rb_ui::zone_label(zone).to_string(),
+                detail: "a 12 m".to_string(),
+                world: Vec2::new(goal.x, PITCH_WIDTH / 2.0 + zone as f32 - 1.0),
+                lateral: Some(zone as f32 - 1.0),
+            })
+            .collect();
         SetPieceView {
             kind,
             role,
             title: rb_ui::kind_label(kind),
-            subtitle: play_hint(kind, role),
             taker: "#10 GÓMEZ".to_string(),
             taker_detail: "LOCAL · P1".to_string(),
+            taker_skill: Some(("pase", 88)),
             rival_keeper: Some("#1 RIVAL".to_string()),
             remaining: 5.5,
             total: 8.0,
             aim,
-            aim_target: aim_target(kind, ball, aim, 0.7, attacking_dir),
+            aim_target: aim_target(
+                kind,
+                focus,
+                ball,
+                aim,
+                0.7,
+                attacking_dir,
+            ),
             power: 0.7,
             charging: false,
-            power_matters: power_matters(kind, role),
+            power_matters: power_matters(
+                kind,
+                &options,
+                ball,
+                aim,
+                attacking_dir,
+                PitchGeometry::STANDARD,
+                role,
+            ),
             zone,
             zone_label: rb_ui::zone_label(zone),
             keeper_dive: Vec2::ZERO,
-            options: options_for(kind, role, ball.distance(goal)),
-            engine_actions: if role == SetPieceRoleView::Keeper {
-                Vec::new()
-            } else {
-                engine_actions(&rb_sim::options_for_restart(
-                    kind,
-                    ball.distance(goal),
-                    false,
-                ))
-            },
-            targets: (0..3)
-                .map(|zone| SetPieceTargetHint {
-                    label: rb_ui::zone_label(zone).to_string(),
-                    detail: "a 12 m".to_string(),
-                    world: Vec2::new(goal.x, PITCH_WIDTH / 2.0 + zone as f32 - 1.0),
-                    lateral: Some(zone as f32 - 1.0),
-                })
-                .collect(),
-            takers: if role == SetPieceRoleView::Keeper {
-                Vec::new()
-            } else {
-                vec![
-                    SetPieceTakerHint {
-                        index: 8,
-                        label: "#10 GÓMEZ".to_string(),
-                        skill: "pase",
-                        rating: 88,
-                        is_current: true,
-                        is_goalkeeper: false,
-                    },
-                    SetPieceTakerHint {
-                        index: 4,
-                        label: "#4 PÉREZ".to_string(),
-                        skill: "pase",
-                        rating: 74,
-                        is_current: false,
-                        is_goalkeeper: false,
-                    },
-                ]
-            },
+            options,
+            focus,
+            targets,
             taker_can_change: role == SetPieceRoleView::Shooter,
             devices: SetPieceDevices::ALL,
-        distance_to_goal: ball.distance(goal),
-        ball,
-        attacking_dir,
-        pitch: PitchGeometry::STANDARD,
+            distance_to_goal: ball.distance(goal),
+            ball,
+            attacking_dir,
+            pitch: PitchGeometry::STANDARD,
+        }
     }
-    }
-
-    const TWO_ACTIONS: [SetPieceAction; 2] = [SetPieceAction::Shoot, SetPieceAction::Pass];
 
     fn actions(view: &SetPieceView) -> Vec<SetPieceAction> {
         view.options.iter().map(|option| option.action).collect()
     }
 
+    fn layout_for(view: &SetPieceView) -> SetPieceLayout {
+        layout(
+            1280,
+            720,
+            view.role == SetPieceRoleView::Keeper,
+            &actions(view),
+            view.power_matters,
+        )
+    }
+
+    // -- Opciones: el motor es la única fuente ---------------------------
+
     #[test]
-    fn every_restart_has_title_hint_and_options() {
+    fn every_restart_offers_engine_options_with_short_texts() {
         for kind in [
             RestartKind::Kickoff,
             RestartKind::ThrowIn,
@@ -1941,171 +1521,161 @@ mod tests {
             RestartKind::Penalty,
         ] {
             assert!(!rb_ui::kind_label(kind).is_empty());
-            for role in [SetPieceRoleView::Shooter, SetPieceRoleView::Keeper] {
-                assert!(!play_hint(kind, role).is_empty());
-            }
-            let options = options_for(kind, SetPieceRoleView::Shooter, 20.0);
+            let options = rb_sim::options_for_restart(kind, 30.0, false);
             assert!(!options.is_empty(), "{kind:?} sin opciones");
-            assert!(options.iter().all(|option| !option.label.is_empty()));
-            // Arquero: no hay botones de remate/pase.
-            assert!(options_for(kind, SetPieceRoleView::Keeper, 20.0).is_empty());
+            // 2 a 4 opciones: la fila mínima del panel.
+            assert!(options.len() <= 4, "{kind:?} ofrece demasiadas");
+            for (index, option) in options.iter().enumerate() {
+                assert!(!option.label.is_empty());
+                assert!(!option.key_hint.is_empty());
+                for other in &options[index + 1..] {
+                    assert_ne!(option.action, other.action, "{kind:?} repite acción");
+                }
+            }
+            assert!(options.iter().filter(|option| option.highlighted).count() <= 1);
         }
     }
 
     #[test]
-    fn every_option_is_shown_and_disabled_ones_explain_why() {
-        let kinds = [
+    fn every_option_has_its_own_key_in_each_play() {
+        let profiles = [ControlProfile::Classic, ControlProfile::Pes];
+        for kind in [
             RestartKind::Kickoff,
             RestartKind::ThrowIn,
             RestartKind::GoalKick,
             RestartKind::Corner,
             RestartKind::FreeKick,
             RestartKind::Penalty,
-        ];
-        for kind in kinds {
-            for option in options_for(kind, SetPieceRoleView::Shooter, 30.0) {
-                assert!(!option.label.is_empty(), "{kind:?}");
-                if option.enabled {
-                    assert!(option.reason.is_empty(), "{kind:?}: {:?}", option.action);
-                } else {
-                    // Deshabilitada: siempre dice por qué.
-                    assert!(!option.reason.is_empty(), "{kind:?}: {:?}", option.action);
+        ] {
+            let options = rb_sim::options_for_restart(kind, 30.0, false);
+            for profile in profiles {
+                let mut keys = Vec::new();
+                let mut pads = Vec::new();
+                for option in &options {
+                    let key = profile.set_piece_key(option.action);
+                    let pad = profile.set_piece_pad_button(option.action);
+                    assert!(!keys.contains(&key), "{kind:?} {profile:?}: tecla repetida");
+                    assert!(!pads.contains(&pad), "{kind:?} {profile:?}: botón repetido");
+                    assert!(!profile.set_piece_key_label(option.action).is_empty());
+                    assert!(!profile.set_piece_pad_label(option.action).is_empty());
+                    keys.push(key);
+                    pads.push(pad);
                 }
             }
         }
-        // El penal se define con el remate: el botón de pase se ve apagado.
-        let penalty = options_for(RestartKind::Penalty, SetPieceRoleView::Shooter, 11.0);
-        assert!(penalty
-            .iter()
-            .any(|option| option.action == SetPieceAction::Pass && !option.enabled));
-        // Un tiro libre ofrece las dos acciones.
-        let free = options_for(RestartKind::FreeKick, SetPieceRoleView::Shooter, 20.0);
-        assert!(free.iter().all(|option| option.enabled));
     }
 
     #[test]
-    fn view_exposes_every_engine_action_with_its_key() {
-        let free = preview_view(RestartKind::FreeKick, SetPieceRoleView::Shooter);
-        let labels: Vec<&str> = free
-            .engine_actions
-            .iter()
-            .map(|action| action.label)
-            .collect();
-        assert!(labels.iter().any(|label| label.contains("Remate")));
-        assert!(labels.iter().any(|label| label.contains("Centro")));
-        assert!(labels.iter().any(|label| label.contains("Pase")));
-        assert!(free.engine_actions.iter().all(|action| !action.key.is_empty()));
-        // El córner expone una sola acción: el centro.
-        let corner = preview_view(RestartKind::Corner, SetPieceRoleView::Shooter);
-        assert_eq!(corner.engine_actions.len(), 1);
-        // El arquero de un penal no ve acciones de pateador.
-        let keeper = preview_view(RestartKind::Penalty, SetPieceRoleView::Keeper);
-        assert!(keeper.engine_actions.is_empty());
+    fn view_takes_options_and_recommendation_from_the_engine() {
+        let engine = penalty_engine(0);
+        let view =
+            SetPieceView::from_engine(&engine, Some(0), 0.6, SetPieceDevices::keyboard_and_mouse())
+                .expect("penal en curso");
+        assert_eq!(view.options, engine.set_piece_options());
+        assert_eq!(view.focus, Some(SetPieceAction::Penalty));
+        // El penal sólo ofrece rematar (la opción del motor que apunta al arco).
+        assert_eq!(view.options.len(), 1);
+        assert!(view.options[0].aims_at_goal);
+        // La recomendación es la del motor: en un penal no marca ninguna
+        // porque no hay nada que elegir; en un tiro libre cerca marca el remate.
+        assert!(!view.options[0].highlighted);
+        let free = rb_sim::options_for_restart(RestartKind::FreeKick, 20.0, false);
+        assert_eq!(focus_action(&free), Some(SetPieceAction::Shot));
+        assert!(free.iter().any(|option| option.highlighted));
+        // La vista es la del penal en curso: título, ejecutor y rival.
+        assert_eq!(view.kind, RestartKind::Penalty);
+        assert!(view.title.contains("PENAL"));
+        assert!(view.taker.starts_with('#'));
+        assert!(view.rival_keeper.is_some());
+        assert!(view.charging, "la potencia cargada manda sobre la confirmada");
+        assert!(view.power > 0.5);
+        assert_eq!(view.targets.len(), 3);
+        assert!(view.nearest_target().is_some());
+        assert!(view.timer_fraction() > 0.0 && view.timer_fraction() <= 1.0);
+    }
+
+    // -- Geometría de la mira: la misma que el motor ---------------------
+
+    #[test]
+    fn aim_target_matches_the_engine_geometry() {
+        let pitch = PitchGeometry::STANDARD;
+        let ball = Vec2::new(40.0, 20.0);
+        // Dirección unitaria como la que manda el motor.
+        let aim = Vec2::new(0.8, 0.6);
+        let goal = attacking_goal(1.0);
+        let span = goal_aim_span(pitch);
+        assert!((span - 3.41).abs() < 1e-4, "goal_width/2 - 0.25: {span}");
+
+        // Lateral: pos + aim * (12 + power * 18) · engine.rs (ThrowIn).
+        let throw = aim_target(RestartKind::ThrowIn, Some(SetPieceAction::ThrowIn), ball, aim, 0.5, 1.0);
+        assert!((throw - (ball + aim * 21.0)).length() < 1e-4, "{throw:?}");
+
+        // Saque de arco: pos + aim * (35 + power * 35) · engine.rs (GoalKick).
+        let goal_kick = aim_target(
+            RestartKind::GoalKick,
+            Some(SetPieceAction::LongKick),
+            ball,
+            aim,
+            0.5,
+            1.0,
+        );
+        assert!((goal_kick - (ball + aim * 52.5)).length() < 1e-4, "{goal_kick:?}");
+
+        // Córner: (6 | largo - 6, centro + aim.y * 7) · engine.rs (Corner).
+        let corner = aim_target(RestartKind::Corner, Some(SetPieceAction::Cross), ball, aim, 0.7, 1.0);
+        assert!((corner.x - (pitch.length - 6.0)).abs() < 1e-4);
+        assert!((corner.y - (pitch.width / 2.0 + aim.y * 7.0)).abs() < 1e-4);
+
+        // Tiro libre al arco: boca del arco · shoot_aimed_kind.
+        let shot = aim_target(RestartKind::FreeKick, Some(SetPieceAction::Shot), ball, aim, 0.7, 1.0);
+        assert!((shot.x - goal.x).abs() < 1e-4);
+        assert!((shot.y - (goal.y + aim.y * span)).abs() < 1e-4, "{shot:?}");
+
+        // Tiro libre al área: (12 | largo - 12, centro + aim.y * 8).
+        let cross = aim_target(RestartKind::FreeKick, Some(SetPieceAction::Cross), ball, aim, 0.7, 1.0);
+        assert!((cross.x - (pitch.length - 12.0)).abs() < 1e-4);
+        assert!((cross.y - (pitch.width / 2.0 + aim.y * 8.0)).abs() < 1e-4);
+
+        // Penal: misma boca que el remate.
+        let penalty = aim_target(RestartKind::Penalty, Some(SetPieceAction::Penalty), ball, aim, 0.7, 1.0);
+        assert!((penalty.x - goal.x).abs() < 1e-4);
+        assert!((penalty.y - (goal.y + aim.y * span)).abs() < 1e-4);
+
+        // Atacando al otro lado, todo se refleja.
+        let mirrored = aim_target(RestartKind::Corner, Some(SetPieceAction::Cross), Vec2::new(20.0, 20.0), Vec2::new(-0.8, 0.6), 0.7, -1.0);
+        assert!(mirrored.x < 10.0);
     }
 
     #[test]
-    fn aim_marker_stays_inside_the_highlighted_zone() {
-        let layout = layout(1280, 720, false, &TWO_ACTIONS, 3, 2);
+    fn shot_and_penalty_targets_stay_inside_the_goal_mouth() {
+        let pitch = PitchGeometry::STANDARD;
+        let (min_y, max_y) = pitch.goal_mouth_y();
+        let ball = Vec2::new(90.0, 34.0);
         for lateral in [-1.0f32, -0.6, 0.0, 0.6, 1.0] {
-            let mut view = preview_view(RestartKind::FreeKick, SetPieceRoleView::Shooter);
-            view.aim = Vec2::new(1.0, lateral);
-            let fraction = view.aim_marker_fraction();
-            assert!((0.0..=1.0).contains(&fraction));
-            // La zona que resalta el panel es la misma en la que cae la mira.
-            let zone =
-                rb_ui::zone_for_lateral(rb_ui::screen_lateral(lateral, view.attacking_dir));
-            let rect = layout.zone(zone);
-            let marker_x = layout.goal.min.x + layout.goal.width() * fraction;
-            assert!(
-                marker_x >= rect.min.x - 1.0 && marker_x <= rect.max.x + 1.0,
-                "lateral {lateral}: mira en {marker_x} fuera de {rect:?}"
-            );
+            let aim = Vec2::new(1.0, lateral).normalized_or(Vec2::X);
+            for (kind, action) in [
+                (RestartKind::FreeKick, SetPieceAction::Shot),
+                (RestartKind::Penalty, SetPieceAction::Penalty),
+            ] {
+                let target = aim_target(kind, Some(action), ball, aim, 0.7, 1.0);
+                assert!(
+                    target.y >= min_y - 1e-3 && target.y <= max_y + 1e-3,
+                    "{kind:?} lateral {lateral}: {target:?} fuera de {min_y}..{max_y}"
+                );
+            }
         }
     }
 
     #[test]
-    fn power_explanation_says_what_it_changes() {
-        let corner = preview_view(RestartKind::Corner, SetPieceRoleView::Shooter);
-        assert!(!corner.power_matters);
-        assert!(corner
-            .power_explanation()
-            .to_lowercase()
-            .contains("mira"));
-        let free = preview_view(RestartKind::FreeKick, SetPieceRoleView::Shooter);
-        assert!(free.power_matters);
-        assert!(free.power_explanation().contains('%'));
-        assert!(free.power_explanation().contains(power_effect(RestartKind::FreeKick)));
-        for kind in [
-            RestartKind::Kickoff,
-            RestartKind::ThrowIn,
-            RestartKind::GoalKick,
-            RestartKind::Corner,
-            RestartKind::FreeKick,
-            RestartKind::Penalty,
-        ] {
-            assert!(!power_effect(kind).is_empty(), "{kind:?}");
-        }
-    }
-
-    #[test]
-    fn timer_has_a_single_readout() {
-        let view = preview_view(RestartKind::FreeKick, SetPieceRoleView::Shooter);
-        let label = view.timer_label();
-        // Un solo número con su unidad: no hay un segundo "auto en X s".
-        assert_eq!(label.matches('s').count(), 1, "{label}");
-        assert!(label.chars().any(|c| c.is_ascii_digit()));
-    }
-
-    #[test]
-    fn free_kick_switches_from_shot_to_cross_with_distance() {
-        let near = options_for(RestartKind::FreeKick, SetPieceRoleView::Shooter, 18.0);
-        assert_eq!(near[0].label, "Remate al arco");
-        let far = options_for(RestartKind::FreeKick, SetPieceRoleView::Shooter, 55.0);
-        assert_eq!(far[0].label, "Centro al área");
-        // El pase sigue disponible en ambos.
-        assert!(near
-            .iter()
-            .any(|option| option.action == SetPieceAction::Pass));
-        assert!(far
-            .iter()
-            .any(|option| option.action == SetPieceAction::Pass));
-    }
-
-    #[test]
-    fn corner_and_penalty_do_not_use_power() {
-        assert!(!power_matters(
-            RestartKind::Corner,
-            SetPieceRoleView::Shooter
-        ));
-        assert!(!power_matters(
-            RestartKind::Penalty,
-            SetPieceRoleView::Keeper
-        ));
-        for kind in [
-            RestartKind::ThrowIn,
-            RestartKind::GoalKick,
-            RestartKind::FreeKick,
-            RestartKind::Penalty,
-        ] {
-            assert!(power_matters(kind, SetPieceRoleView::Shooter), "{kind:?}");
-        }
-    }
-
-    #[test]
-    fn aim_target_follows_each_play_geometry() {
+    fn aim_target_never_leaves_the_pitch() {
         let ball = Vec2::new(80.0, 34.0);
-        let aim = Vec2::new(1.0, 0.5);
-        // El lateral y el saque de arco escalan con la potencia.
-        let soft = aim_target(RestartKind::ThrowIn, ball, aim, 0.2, 1.0);
-        let hard = aim_target(RestartKind::ThrowIn, ball, aim, 0.9, 1.0);
-        assert!(ball.distance(hard) > ball.distance(soft));
-        // Nunca sale de la cancha.
         for kind in [
             RestartKind::ThrowIn,
             RestartKind::GoalKick,
             RestartKind::FreeKick,
             RestartKind::Corner,
             RestartKind::Penalty,
+            RestartKind::Kickoff,
         ] {
             for aim in [
                 Vec2::new(-1.0, -1.0),
@@ -2113,7 +1683,7 @@ mod tests {
                 Vec2::new(0.0, 1.0),
                 Vec2::new(1.0, 0.0),
             ] {
-                let target = aim_target(kind, ball, aim, 1.0, 1.0);
+                let target = aim_target(kind, None, ball, aim, 1.0, 1.0);
                 assert!(
                     (0.0..=PITCH_LENGTH).contains(&target.x),
                     "{kind:?} {target:?}"
@@ -2124,121 +1694,92 @@ mod tests {
                 );
             }
         }
-        // Un penal apunta al arco.
-        let penalty = aim_target(RestartKind::Penalty, ball, aim, 0.7, 1.0);
-        assert!((penalty.x - PITCH_LENGTH).abs() < 0.01);
-        // Un córner desde el otro lado apunta al arco contrario.
-        let other = aim_target(RestartKind::Corner, Vec2::new(4.0, 0.0), aim, 0.7, -1.0);
-        assert!(other.x < 10.0);
     }
 
     #[test]
-    fn aim_offset_is_relative_to_the_attack_direction() {
-        let mut view = preview_view(RestartKind::FreeKick, SetPieceRoleView::Shooter);
-        view.attacking_dir = 1.0;
-        view.aim = Vec2::new(1.0, 0.0);
-        assert!(view.aim_offset_degrees().abs() < 0.01);
-        view.aim = Vec2::new(1.0, 1.0);
-        assert!(view.aim_offset_degrees() > 40.0);
-        // Atacando al otro lado, la misma mira se mide contra -x.
-        view.attacking_dir = -1.0;
-        view.aim = Vec2::new(-1.0, 0.0);
-        assert!(view.aim_offset_degrees().abs() < 0.01);
-        view.aim = Vec2::new(-1.0, 1.0);
-        assert!(view.aim_offset_degrees() < -40.0);
-    }
-
-    #[test]
-    fn layout_option_actions_follow_the_view_order() {
-        for kind in [
-            RestartKind::ThrowIn,
-            RestartKind::GoalKick,
-            RestartKind::Corner,
-            RestartKind::FreeKick,
+    fn power_matters_only_where_the_engine_uses_it() {
+        let ball = Vec2::new(80.0, 34.0);
+        let aim = Vec2::new(1.0, 0.2).normalized_or(Vec2::X);
+        let pitch = PitchGeometry::STANDARD;
+        let role = SetPieceRoleView::Shooter;
+        let matters = |kind: RestartKind| {
+            let options = rb_sim::options_for_restart(kind, ball.distance(attacking_goal(1.0)), false);
+            power_matters(kind, &options, ball, aim, 1.0, pitch, role)
+        };
+        // Lateral y saque de arco: la potencia estira el envío.
+        assert!(matters(RestartKind::ThrowIn));
+        assert!(matters(RestartKind::GoalKick));
+        // Remate de tiro libre y penal: la opción del motor la declara cobrable.
+        assert!(matters(RestartKind::FreeKick));
+        assert!(matters(RestartKind::Penalty));
+        // Córner: la zona la define la mira.
+        assert!(!matters(RestartKind::Corner));
+        // Arquero: nunca hay potencia.
+        assert!(!power_matters(
             RestartKind::Penalty,
-        ] {
-            let view = preview_view(kind, SetPieceRoleView::Shooter);
-            let expected = actions(&view);
-            let layout = layout(1280, 720, false, &expected, view.targets.len(), 1);
-            let drawn: Vec<SetPieceAction> =
-                layout.options.iter().map(|(action, _)| *action).collect();
-            assert_eq!(drawn, expected, "{kind:?}");
-        }
+            &[],
+            ball,
+            aim,
+            1.0,
+            pitch,
+            SetPieceRoleView::Keeper
+        ));
     }
 
-    #[test]
-    fn device_lines_describe_controls_and_fit_two_lines() {
-        let all = SetPieceDevices::ALL.lines(ControlProfile::Classic, SetPieceRoleView::Shooter);
-        assert_eq!(all.len(), 2);
-        assert!(all[0].contains("TECLADO") && all[0].contains("MOUSE"));
-        assert!(all[1].contains("GAMEPAD"));
-        let km = SetPieceDevices::keyboard_and_mouse()
-            .lines(ControlProfile::Pes, SetPieceRoleView::Shooter);
-        assert_eq!(km.len(), 1);
-        assert!(km[0].contains("flechas"));
-        assert!(!km[0].contains("GAMEPAD"));
-        // El arquero ve las teclas de la estirada, no las del remate.
-        let keeper = SetPieceDevices::ALL.lines(ControlProfile::Classic, SetPieceRoleView::Keeper);
-        assert!(keeper.iter().any(|line| line.contains("palo")));
-        assert!(!keeper.iter().any(|line| line.contains("remate (mantener)")));
-        // Siempre hay algo que mostrar.
-        let none = SetPieceDevices {
-            keyboard: false,
-            gamepad: false,
-            mouse: false,
-        }
-        .lines(ControlProfile::Classic, SetPieceRoleView::Shooter);
-        assert_eq!(none.len(), 1);
-        assert!(!none[0].is_empty());
-    }
+    // -- Layout y hit-test ----------------------------------------------
 
     #[test]
-    fn layout_puts_every_control_inside_the_panel() {
+    fn layout_keeps_every_control_inside_the_panel_without_overlap() {
         for (width, height) in [(640, 360), (1280, 720), (1920, 1080)] {
             for keeper in [false, true] {
-                let layout = layout(width, height, keeper, &TWO_ACTIONS, 4, 2);
-                assert!(layout.panel.width() > 0.0);
-                assert!(layout.panel.max.x <= width as f32);
-                assert!(layout.panel.max.y <= height as f32);
-                assert!(layout.panel.min.y >= 0.0);
-                for rect in [layout.goal, layout.power]
-                    .into_iter()
-                    .chain(layout.options.iter().map(|(_, rect)| *rect))
-                    .chain(layout.targets.iter().copied())
-                {
-                    if rect.width() <= 0.0 {
-                        continue;
+                for options in [
+                    &[SetPieceAction::Shot][..],
+                    &[SetPieceAction::Shot, SetPieceAction::Cross, SetPieceAction::Pass][..],
+                ] {
+                    let layout = layout(width, height, keeper, options, !keeper);
+                    assert!(layout.panel.width() > 0.0);
+                    assert!(layout.panel.max.x <= width as f32);
+                    assert!(layout.panel.max.y <= height as f32);
+                    assert!(layout.panel.min.y >= 0.0);
+                    let controls = layout.controls();
+                    for control in &controls {
+                        assert!(
+                            layout.panel.contains(control.center()),
+                            "{width}x{height} keeper={keeper}: {control:?} fuera del panel"
+                        );
                     }
-                    assert!(
-                        layout.panel.contains(rect.center()),
-                        "{width}x{height} keeper={keeper}: {rect:?} fuera del panel"
-                    );
-                }
-                for zone in 0..3 {
-                    assert!(layout.goal.contains(layout.zone(zone).center()));
+                    // Sin solapes entre controles.
+                    for (index, first) in controls.iter().enumerate() {
+                        for second in &controls[index + 1..] {
+                            assert!(
+                                !first.contains(second.center()) && !second.contains(first.center()),
+                                "{width}x{height}: {first:?} pisa a {second:?}"
+                            );
+                        }
+                    }
+                    // Las tres zonas cubren la tira del arco.
+                    let covered: f32 = (0..3).map(|zone| layout.zone(zone).width()).sum();
+                    assert!((covered - layout.aim.width()).abs() < 2.0);
                 }
             }
         }
     }
 
     #[test]
-    fn layout_hit_tests_targets_options_power_and_zones() {
-        let layout = layout(1280, 720, false, &TWO_ACTIONS, 4, 2);
-        // Destinos.
-        for (index, rect) in layout.targets.iter().enumerate() {
-            assert_eq!(
-                layout.hit(rect.center().x as i32, rect.center().y as i32),
-                Some(SetPieceHit::Target(index))
-            );
-        }
-        // Botones.
+    fn layout_hit_tests_options_power_and_zones() {
+        let layout = layout(
+            1280,
+            720,
+            false,
+            &[SetPieceAction::Shot, SetPieceAction::Cross, SetPieceAction::Pass],
+            true,
+        );
         for (action, rect) in &layout.options {
             assert_eq!(
                 layout.hit(rect.center().x as i32, rect.center().y as i32),
                 Some(SetPieceHit::Action(*action))
             );
         }
-        // Barra de potencia: extremos y centro.
         match layout.hit(
             layout.power.center().x as i32,
             layout.power.center().y as i32,
@@ -2253,7 +1794,6 @@ mod tests {
             Some(SetPieceHit::Power(fraction)) => assert!(fraction < 0.05),
             other => panic!("se esperaba potencia mínima: {other:?}"),
         }
-        // Zonas del arco.
         for zone in 0..3 {
             let rect = layout.zone(zone);
             assert_eq!(
@@ -2261,46 +1801,78 @@ mod tests {
                 Some(SetPieceHit::Zone(zone))
             );
         }
-        // Fuera del panel no hay control.
         assert_eq!(layout.hit(2, 2), None);
     }
 
     #[test]
-    fn layout_grows_with_device_lines_and_never_overlaps_options() {
-        let short = layout(1280, 720, false, &TWO_ACTIONS, 4, 1);
-        let tall = layout(1280, 720, false, &TWO_ACTIONS, 4, 3);
-        assert!(tall.panel.height() > short.panel.height());
-        // Los botones no se pisan entre sí ni con la barra de potencia.
-        let layout = layout(1280, 720, false, &TWO_ACTIONS, 4, 2);
-        assert!(!layout.options[0].1.contains(layout.options[1].1.center()));
-        assert!(!layout.power.contains(layout.options[0].1.center()));
-    }
-
-    #[test]
-    fn actions_line_fits_between_the_goal_and_the_footer() {
-        for (width, height) in [(640, 360), (1280, 720), (1920, 1080)] {
-            for lines in 1..=3 {
-                let layout = layout(width, height, false, &TWO_ACTIONS, 4, lines);
-                assert!(
-                    layout.actions_line.min.y > layout.goal.max.y,
-                    "{width}x{height}: el repertorio pisa la mira"
+    fn each_option_is_reachable_by_click_and_by_its_key() {
+        for kind in [
+            RestartKind::ThrowIn,
+            RestartKind::GoalKick,
+            RestartKind::Corner,
+            RestartKind::FreeKick,
+            RestartKind::Penalty,
+        ] {
+            let view = preview_view(kind, SetPieceRoleView::Shooter);
+            let layout = layout_for(&view);
+            assert_eq!(layout.options.len(), view.options.len(), "{kind:?}");
+            for (option, (action, rect)) in view.options.iter().zip(layout.options.iter()) {
+                assert_eq!(option.action, *action);
+                // Click.
+                assert_eq!(
+                    layout.hit(rect.center().x as i32, rect.center().y as i32),
+                    Some(SetPieceHit::Action(*action)),
+                    "{kind:?} {:?} no se clickea",
+                    option.action
                 );
-                assert!(
-                    layout.panel.contains(layout.actions_line.center()),
-                    "{width}x{height}: repertorio fuera del panel"
-                );
-                // El pie con las teclas arranca más abajo: no se pisan.
-                let footer_y = layout.panel.max.y as i32
-                    - (8.0 * layout.scale) as i32
-                    - lines as i32 * (10.0 * layout.scale).round() as i32;
-                assert!(
-                    (layout.actions_line.max.y as i32) < footer_y,
-                    "{width}x{height} con {lines} líneas: {} vs {footer_y}",
-                    layout.actions_line.max.y
-                );
+                // Tecla (perfil clásico y PES, cada una mapea a esta acción).
+                for profile in [ControlProfile::Classic, ControlProfile::Pes] {
+                    assert_eq!(
+                        profile.set_piece_key(*action),
+                        profile.set_piece_key(option.action)
+                    );
+                    assert!(!profile.set_piece_key_label(*action).is_empty());
+                }
             }
         }
     }
+
+    #[test]
+    fn there_is_a_single_timer_and_it_is_the_big_readout() {
+        for kind in [
+            RestartKind::ThrowIn,
+            RestartKind::GoalKick,
+            RestartKind::Corner,
+            RestartKind::FreeKick,
+            RestartKind::Penalty,
+        ] {
+            let view = preview_view(kind, SetPieceRoleView::Shooter);
+            let layout = layout_for(&view);
+            // Un solo rectángulo de temporizador en el encabezado, sin barra
+            // paralela que repita el mismo valor.
+            assert!(layout.timer.width() > 0.0);
+            assert!(layout.timer.min.y < layout.aim.min.y);
+            let label = view.timer_label();
+            assert_eq!(label.matches('s').count(), 1, "{label}");
+            assert!(label.chars().any(|c| c.is_ascii_digit()));
+        }
+    }
+
+    #[test]
+    fn power_bar_is_absent_when_the_play_does_not_use_power() {
+        let corner = preview_view(RestartKind::Corner, SetPieceRoleView::Shooter);
+        assert!(!corner.power_matters);
+        assert_eq!(layout_for(&corner).power.width(), 0.0);
+        let throw_in = preview_view(RestartKind::ThrowIn, SetPieceRoleView::Shooter);
+        assert!(throw_in.power_matters);
+        assert!(layout_for(&throw_in).power.width() > 0.0);
+        // El arquero de un penal no carga potencia: elige palo.
+        let keeper = preview_view(RestartKind::Penalty, SetPieceRoleView::Keeper);
+        assert!(keeper.options.is_empty());
+        assert_eq!(layout_for(&keeper).power.width(), 0.0);
+    }
+
+    // -- Dibujo ---------------------------------------------------------
 
     #[test]
     fn panel_draws_for_every_kind_and_role() {
@@ -2315,14 +1887,7 @@ mod tests {
         for kind in kinds {
             for role in [SetPieceRoleView::Shooter, SetPieceRoleView::Keeper] {
                 let view = preview_view(kind, role);
-                let layout = layout(
-                    1280,
-                    720,
-                    role == SetPieceRoleView::Keeper,
-                    &actions(&view),
-                    view.targets.len(),
-                    2,
-                );
+                let layout = layout_for(&view);
                 let mut fb = Framebuffer::new(1280, 720);
                 fb.clear(Color::BLACK);
                 let nearest = draw(&mut fb, &view, &layout, ControlProfile::Classic);
@@ -2343,63 +1908,12 @@ mod tests {
     #[test]
     fn panel_draw_is_deterministic() {
         let view = preview_view(RestartKind::Corner, SetPieceRoleView::Shooter);
-        let layout = layout(1280, 720, false, &actions(&view), view.targets.len(), 2);
+        let layout = layout_for(&view);
         let mut first = Framebuffer::new(1280, 720);
         let mut second = Framebuffer::new(1280, 720);
         draw(&mut first, &view, &layout, ControlProfile::Classic);
         draw(&mut second, &view, &layout, ControlProfile::Classic);
         assert_eq!(first.pixels(), second.pixels());
-    }
-
-    #[test]
-    fn view_reads_a_running_penalty_from_the_engine() {
-        let engine = penalty_engine(0);
-        let view =
-            SetPieceView::from_engine(&engine, Some(0), 0.6, SetPieceDevices::keyboard_and_mouse())
-                .expect("penal en curso");
-        assert_eq!(view.kind, RestartKind::Penalty);
-        assert_eq!(view.role, SetPieceRoleView::Shooter);
-        assert!(view.title.contains("PENAL"));
-        assert!(view.taker.starts_with('#'));
-        assert!(view.rival_keeper.is_some());
-        assert!(
-            view.charging,
-            "la potencia cargada manda sobre la confirmada"
-        );
-        assert!(view.power > 0.5);
-        assert_eq!(view.targets.len(), 3);
-        assert!(view.nearest_target().is_some());
-        assert!(view.timer_fraction() > 0.0 && view.timer_fraction() <= 1.0);
-    }
-
-    #[test]
-    fn view_marks_the_human_keeper_and_his_dive() {
-        let mut engine = penalty_engine(1);
-        for _ in 0..30 {
-            engine.apply_input(rb_sim::PlayerInput::move_towards(Vec2::new(0.0, 1.0)));
-            engine.step(1.0 / 60.0);
-        }
-        let view =
-            SetPieceView::from_engine(&engine, Some(1), 0.0, SetPieceDevices::keyboard_and_mouse())
-                .expect("penal en curso");
-        assert_eq!(view.role, SetPieceRoleView::Keeper);
-        assert!(view.options.is_empty());
-        assert!(view.targets.len() >= 3);
-        assert!(view.zone_label == "Izquierda" || view.zone_label == "Derecha");
-    }
-
-    #[test]
-    fn devices_from_the_multiplayer_setup() {
-        let setup = rb_ui::MultiplayerSetup::default();
-        let devices = SetPieceDevices::from_setup(&setup);
-        assert!(devices.keyboard);
-        assert!(devices.mouse);
-        assert!(!devices.gamepad);
-        let mut with_pad = rb_ui::MultiplayerSetup::new(rb_ui::MatchMode::TwoPlayers);
-        with_pad.set_device(0, rb_ui::SlotDevice::Keyboard(rb_ui::KeyboardBlock::Main));
-        with_pad.set_device(1, rb_ui::SlotDevice::Gamepad(0));
-        let devices = SetPieceDevices::from_setup(&with_pad);
-        assert!(devices.keyboard && devices.gamepad && devices.mouse);
     }
 
     #[test]
@@ -2415,14 +1929,14 @@ mod tests {
         view.aim_target = Vec2::new(PITCH_LENGTH - 6.0, 40.0);
         view.targets = vec![
             SetPieceTargetHint {
-                label: "Primer palo".to_string(),
-                detail: "#9".to_string(),
+                label: "#9 ROMERO".to_string(),
+                detail: "Primer palo".to_string(),
                 world: Vec2::new(PITCH_LENGTH - 5.0, 30.0),
                 lateral: None,
             },
             SetPieceTargetHint {
-                label: "Segundo palo".to_string(),
-                detail: "#4".to_string(),
+                label: "#4 PÉREZ".to_string(),
+                detail: "Segundo palo".to_string(),
                 world: Vec2::new(PITCH_LENGTH - 8.0, 38.0),
                 lateral: None,
             },
@@ -2460,121 +1974,34 @@ mod tests {
         assert_eq!(clip_segment((2000, 100, 2500, 200), viewport), None);
     }
 
-    // --- Ejecutor de la pelota parada -----------------------------------
-
     #[test]
-    fn takers_list_the_eligible_players_with_the_current_one_marked() {
-        let mut engine = penalty_engine(0);
+    fn view_marks_the_human_keeper_and_his_dive() {
+        let mut engine = penalty_engine(1);
+        for _ in 0..30 {
+            engine.apply_input(rb_sim::PlayerInput::move_towards(Vec2::new(0.0, 1.0)));
+            engine.step(1.0 / 60.0);
+        }
         let view =
-            SetPieceView::from_engine(&engine, Some(0), 0.0, SetPieceDevices::all())
+            SetPieceView::from_engine(&engine, Some(1), 0.0, SetPieceDevices::keyboard_and_mouse())
                 .expect("penal en curso");
-        assert!(view.taker_can_change, "el humano ejecuta y puede cambiar");
-        assert!(view.takers.len() >= 2, "hay varios elegibles");
-        assert_eq!(
-            view.takers.iter().filter(|taker| taker.is_current).count(),
-            1,
-            "un solo ejecutor actual"
-        );
-        // El motor los ordena por la habilidad relevante, mejor primero.
-        assert!(view
-            .takers
-            .windows(2)
-            .all(|pair| pair[0].rating >= pair[1].rating));
-        for taker in &view.takers {
-            assert!(!taker.label.is_empty());
-            assert!(!taker.skill.is_empty());
-            assert!(taker.chip_label().contains(&taker.rating.to_string()));
-            assert!(taker.full_label().contains(taker.skill));
-        }
-        // Elegir otro cambia el ejecutor y el balón queda a su pie.
-        let other = view
-            .takers
-            .iter()
-            .find(|taker| !taker.is_current)
-            .map(|taker| taker.index)
-            .expect("otro elegible");
-        assert!(engine.select_set_piece_taker(other));
-        let view =
-            SetPieceView::from_engine(&engine, Some(0), 0.0, SetPieceDevices::all())
-                .expect("penal en curso");
-        assert_eq!(
-            view.takers
-                .iter()
-                .find(|taker| taker.is_current)
-                .map(|taker| taker.index),
-            Some(other)
-        );
-        assert_eq!(engine.ball.owner.map(|owner| owner.player), Some(other));
-        // El arquero que ataja no ve la tira de ejecutores.
-        let keeper_engine = penalty_engine(1);
-        let keeper_view = SetPieceView::from_engine(
-            &keeper_engine,
-            Some(1),
-            0.0,
-            SetPieceDevices::all(),
-        )
-        .expect("penal en curso");
-        assert!(keeper_view.takers.is_empty());
-        assert!(!keeper_view.taker_can_change);
+        assert_eq!(view.role, SetPieceRoleView::Keeper);
+        assert!(view.options.is_empty());
+        assert!(view.targets.len() >= 3);
+        assert!(view.zone_label == "Izquierda" || view.zone_label == "Derecha");
     }
 
     #[test]
-    fn taker_chips_have_layout_and_are_clickable() {
-        let view = preview_view(RestartKind::FreeKick, SetPieceRoleView::Shooter);
-        let layout = layout_with_takers(
-            1280,
-            720,
-            false,
-            &actions(&view),
-            view.targets.len(),
-            view.takers.len(),
-            2,
-        );
-        assert_eq!(layout.takers.len(), view.takers.len());
-        for (index, chip) in layout.takers.iter().enumerate() {
-            assert!(layout.panel.contains(chip.center()));
-            assert_eq!(
-                layout.hit(chip.center().x as i32, chip.center().y as i32),
-                Some(SetPieceHit::Taker(index))
-            );
-        }
-        // Sin ejecutores no hay tira y el panel no reserva ese alto.
-        let bare = layout_with_takers(
-            1280,
-            720,
-            false,
-            &actions(&view),
-            view.targets.len(),
-            0,
-            2,
-        );
-        assert!(bare.takers.is_empty());
-        assert!(bare.panel.height() < layout.panel.height());
+    fn devices_from_the_multiplayer_setup() {
+        let setup = rb_ui::MultiplayerSetup::default();
+        let devices = SetPieceDevices::from_setup(&setup);
+        assert!(devices.keyboard);
+        assert!(devices.mouse);
+        assert!(!devices.gamepad);
+        let mut with_pad = rb_ui::MultiplayerSetup::new(rb_ui::MatchMode::TwoPlayers);
+        with_pad.set_device(0, rb_ui::SlotDevice::Keyboard(rb_ui::KeyboardBlock::Main));
+        with_pad.set_device(1, rb_ui::SlotDevice::Gamepad(0));
+        let devices = SetPieceDevices::from_setup(&with_pad);
+        assert!(devices.keyboard && devices.gamepad && devices.mouse);
     }
 
-    #[test]
-    fn taker_strip_draws_inside_the_panel() {
-        let view = preview_view(RestartKind::FreeKick, SetPieceRoleView::Shooter);
-        let layout = layout_with_takers(
-            1280,
-            720,
-            false,
-            &actions(&view),
-            view.targets.len(),
-            view.takers.len(),
-            2,
-        );
-        let mut fb = Framebuffer::new(1280, 720);
-        fb.clear(Color::BLACK);
-        draw(&mut fb, &view, &layout, ControlProfile::Classic);
-        for chip in &layout.takers {
-            let (x, y) = (chip.center().x as usize, chip.center().y as usize);
-            assert_ne!(fb.pixels()[y * 1280 + x], 0, "el chip se dibuja");
-        }
-        // Determinista.
-        let mut again = Framebuffer::new(1280, 720);
-        again.clear(Color::BLACK);
-        draw(&mut again, &view, &layout, ControlProfile::Classic);
-        assert_eq!(fb.pixels(), again.pixels());
-    }
 }

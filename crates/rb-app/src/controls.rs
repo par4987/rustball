@@ -90,7 +90,7 @@
 use std::collections::HashSet;
 
 use rb_render::{GamepadButtons, GamepadState, Key};
-use rb_sim::{KeeperAction, PassKind, ShotKind};
+use rb_sim::{KeeperAction, PassKind, SetPieceAction, ShotKind};
 use rb_ui::KeyboardBlock;
 
 /// Umbral a partir del cual un gatillo cuenta como apretado.
@@ -977,17 +977,79 @@ impl ControlProfile {
         }
     }
 
-    /// Etiqueta de los botones del gamepad para el HUD.
-    pub fn pad_pass_shoot_label(self) -> &'static str {
-        match self {
-            ControlProfile::Classic => "A pasar · B rematar",
-            ControlProfile::Pes => "A pasar · X rematar",
+    /// Tecla de teclado de una opción de pelota parada.
+    ///
+    /// Las acciones del motor se agrupan por gesto: remate/despeje/lateral en la
+    /// tecla de remate, centro en la de pase al hueco y pase corto en la de
+    /// pase. Dentro de una misma jugada las opciones que ofrece el motor nunca
+    /// comparten gesto (ver `setpiece_ui`), así que cada botón tiene su tecla.
+    pub fn set_piece_key(self, action: SetPieceAction) -> Key {
+        match action {
+            SetPieceAction::Shot
+            | SetPieceAction::Penalty
+            | SetPieceAction::ThrowIn
+            | SetPieceAction::LongKick => self.key_shoot(),
+            SetPieceAction::Cross => self.key_through(),
+            SetPieceAction::Pass | SetPieceAction::ShortKick => self.key_pass(),
         }
     }
 
-    /// Botones de hombro del gamepad (cambian el ejecutor de la pelota parada).
-    pub fn pad_shoulder_label(self) -> &'static str {
-        "LB/RB"
+    /// Etiqueta de esa tecla para el chip de la opción.
+    pub fn set_piece_key_label(self, action: SetPieceAction) -> &'static str {
+        match action {
+            SetPieceAction::Shot
+            | SetPieceAction::Penalty
+            | SetPieceAction::ThrowIn
+            | SetPieceAction::LongKick => self.key_shoot_label(),
+            SetPieceAction::Cross => self.key_through_label(),
+            SetPieceAction::Pass | SetPieceAction::ShortKick => self.key_pass_label(),
+        }
+    }
+
+    /// Tecla de teclado del pase al hueco.
+    pub fn key_through(self) -> Key {
+        match self {
+            ControlProfile::Classic => Key::L,
+            ControlProfile::Pes => pes::BUTTON_Y,
+        }
+    }
+
+    /// Etiqueta de la tecla del pase al hueco.
+    pub fn key_through_label(self) -> &'static str {
+        match self {
+            ControlProfile::Classic => "L",
+            ControlProfile::Pes => "W",
+        }
+    }
+
+    /// Botón del gamepad de una opción de pelota parada, con el mismo criterio
+    /// de gesto que [`Self::set_piece_key`].
+    pub fn set_piece_pad_button(self, action: SetPieceAction) -> PadButton {
+        match action {
+            SetPieceAction::Shot
+            | SetPieceAction::Penalty
+            | SetPieceAction::ThrowIn
+            | SetPieceAction::LongKick => self
+                .pad_binding(ControlAction::Shoot)
+                .unwrap_or(PadButton::B),
+            SetPieceAction::Cross => self
+                .pad_binding(ControlAction::Through)
+                .unwrap_or(PadButton::Y),
+            SetPieceAction::Pass | SetPieceAction::ShortKick => self
+                .pad_binding(ControlAction::Pass)
+                .unwrap_or(PadButton::A),
+        }
+    }
+
+    /// Etiqueta del botón del gamepad de una opción de pelota parada.
+    pub fn set_piece_pad_label(self, action: SetPieceAction) -> &'static str {
+        match self.set_piece_pad_button(action) {
+            PadButton::A => "A",
+            PadButton::B => "B",
+            PadButton::X => "X",
+            PadButton::Y => "Y",
+            _ => "A",
+        }
     }
 
     /// Tecla de pase que cuenta para el doble toque (centro raso).
@@ -1320,6 +1382,20 @@ pub const NUMPAD_SPRINT: Key = Key::Num4;
 pub const NUMPAD_SHOOT: Key = Key::Num1;
 /// Tecla de pase del bloque numérico.
 pub const NUMPAD_PASS: Key = Key::Num0;
+
+/// Tecla del bloque numérico para una opción de pelota parada (segundo
+/// teclado): el mismo gesto que en el bloque principal.
+pub fn setpiece_numpad_key(action: SetPieceAction) -> Key {
+    match action {
+        SetPieceAction::Shot
+        | SetPieceAction::Penalty
+        | SetPieceAction::ThrowIn
+        | SetPieceAction::LongKick => NUMPAD_SHOOT,
+        // Num2 es "hueco" en el bloque numérico.
+        SetPieceAction::Cross => Key::Num2,
+        SetPieceAction::Pass | SetPieceAction::ShortKick => NUMPAD_PASS,
+    }
+}
 
 /// Bloque de teclado al que pertenece una tecla de acción.
 ///
