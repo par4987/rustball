@@ -14,6 +14,9 @@ use super::MatchEngine;
 pub(super) const KEEPER_DIVE_SECONDS: f32 = 0.42;
 /// Vida máxima de un pase en vuelo que el receptor sigue (s).
 const PASS_FLIGHT_SECONDS: f32 = 3.0;
+/// Radio (m) desde su arco en el que el arquero puede reclamar un centro de
+/// córner sin abandonar el área chica: más lejos, el arco queda vacío.
+const CORNER_CLAIM_RADIUS: f32 = 5.5;
 
 /// Pase en vuelo: quién lo recibió como destinatario y hasta cuándo la jugada
 /// se sigue. El receptor no se desentiende: ajusta su trayectoria al balón.
@@ -196,23 +199,30 @@ impl MatchEngine {
         let rival_owns = owner.map(|o| o.team != team).unwrap_or(false);
         let loose = owner.is_none();
 
-        // 0) Tiene el balón en las manos: sale jugando hacia la cancha, sin
-        // retroceder a su arco (eso lo dejaría de espaldas al juego y lo
-        // empujaría fuera del área con la pelota en la mano).
-        if owner == Some(crate::ball::PlayerRef { team, player: index })
-            && self.keeper_holding_hands[team]
-        {
+        // 0) Tiene el balón: sale jugando hacia la cancha, sin retroceder a su
+        // arco. Vale con las manos y con los pies: un arquero que quedó con la
+        // pelota pegada a su línea nunca camina hacia adentro del arco (eso
+        // terminaba en gol en contra cuando soltaba el balón sobre la línea).
+        if owner == Some(crate::ball::PlayerRef { team, player: index }) {
             let to_field = (self.pitch.center() - goal)
                 .normalized_or(Vec2::new(dir, 0.0));
             // Punto de reparto: bien adentro del área, abierto al centro.
             let mut spot = goal + to_field * 6.0;
             spot.y += (self.pitch.center().y - spot.y) * 0.35;
-            // Nunca retroceder hacia el arco: si ya está más adelantado que el
-            // punto de reparto (atrapó un centro cerca del borde), sostiene su
-            // posición y encara la cancha hasta soltar el balón.
-            if (spot.x - p.pos.x) * dir < 0.0 {
-                spot.x = p.pos.x;
-            }
+            // La profundidad se mantiene en una ventana: nunca sobre la línea
+            // de gol (dos metros de margen, para que el balón en sus manos o
+            // pies no pueda cruzar el arco). Con las manos, además, nunca más
+            // lejos que el punto de reparto: si atrapó un centro adelantado
+            // vuelve rápido en vez de quedarse con el arco a sus espaldas. Con
+            // los pies puede seguir jugando donde está.
+            let min_advance = 2.0;
+            let max_advance = if self.keeper_holding_hands[team] {
+                6.0
+            } else {
+                f32::MAX
+            };
+            let advance = ((p.pos.x - goal.x) * dir).clamp(min_advance, max_advance);
+            spot.x = goal.x + dir * advance;
             return self.pitch.clamp_to_pitch(spot);
         }
 
@@ -250,6 +260,14 @@ impl MatchEngine {
                     return self.pitch.clamp_to_pitch(Vec2::new(goal.x + dir * 0.55, y));
                 }
             }
+        }
+
+        // 1.5) Córner contra: el arco manda sobre cualquier otra urgencia. El
+        // arquero se queda en la línea o en el área chica, sobre la bisectriz,
+        // y sólo sale si el balón cae a su alcance real y llega antes que el
+        // rival. Perseguir un centro lejano dejaba el arco vacío.
+        if self.corner_defence_active(team) {
+            return self.corner_keeper_target(team, index);
         }
 
         // 2) Centro o balón aéreo que cae en el área: sale a cortar.
@@ -354,6 +372,91 @@ impl MatchEngine {
             .max(0.0)
     }
 
+    /// Segundos que le quedan al balón en el aire hasta tocar el piso.
+    pub(super) fn ball_time_to_landing(&self) -> f32 {
+        let gravity = self.effective_physics().gravity.max(0.1);
+        let height = self.ball.height.max(0.0);
+        let vertical = self.ball.vertical_velocity;
+        ((vertical + (vertical * vertical + 2.0 * gravity * height).sqrt()) / gravity).max(0.0)
+    }
+
+    /// ¿Se está defendiendo un córner, en la espera o con el centro en vuelo?
+    ///
+    /// El reinicio deja `restart_origin` con el córner hasta que otro jugador
+    /// toca el balón, así que la jugada se reconoce también después del saque.
+    fn corner_defence_active(&self, team: usize) -> bool {
+        if let Some(piece) = self.set_piece.as_ref() {
+            if piece.kind == crate::engine::RestartKind::Corner {
+                return piece.team != team;
+            }
+        }
+        if self
+            .restart_origin
+            .map(|(kind, taker)| {
+                kind == crate::engine::RestartKind::Corner && taker.team != team
+            })
+            .unwrap_or(false)
+        {
+            return true;
+        }
+        // El resguardo sigue al córner ya jugado (primer toque, segundo balón):
+        // sólo mientras el balón está en la zona del arco.
+        let goal = self.pitch.goal_center(self.defending_goal_side(team));
+        self.corner_guard[team] > 0.0 && self.ball.pos.distance(goal) < 35.0
+    }
+
+    /// Posición del arquero defendiendo un córner: cubre el arco y sólo sale a
+    /// reclamar un balón que cae dentro de su alcance real, sin rival que llegue
+    /// antes. La salida queda acotada al área chica.
+    fn corner_keeper_target(&self, team: usize, index: usize) -> Vec2 {
+        let side = self.defending_goal_side(team);
+        let goal = self.pitch.goal_center(side);
+        let dir = self.teams[team].attacking_dir;
+        let p = &self.teams[team].players[index];
+        let ball = self.ball.pos;
+        let near_sign = if ball.y >= goal.y { 1.0 } else { -1.0 };
+        let near_post = Vec2::new(goal.x, goal.y + near_sign * self.pitch.goal_width / 2.0);
+        let far_post = Vec2::new(goal.x, goal.y - near_sign * self.pitch.goal_width / 2.0);
+        // Punto base: bisectriz pegada a la línea, dentro del área chica.
+        let mut home = crate::spatial::keeper_bisector(ball, goal, near_post, far_post, 0.8);
+        home.y = home.y.clamp(goal.y - 4.0, goal.y + 4.0);
+        let home = self.pitch.clamp_to_pitch(home);
+        // Salida sólo si el balón va a caer a su alcance y llega antes: mismo
+        // criterio que la salida a un centro, con el techo del área chica.
+        if self.ball.owner.is_none() && self.ball.is_airborne() {
+            let landing = self.ball_landing_point();
+            if self.pitch.in_penalty_area(landing, side) {
+                let distance = p.pos.distance(landing);
+                let flight = self.ball_time_to_landing();
+                let arrival = distance / p.effective_speed().max(1.0);
+                let rival = self.nearest_opponent_distance(team, landing);
+                let reachable = distance <= CORNER_CLAIM_RADIUS
+                    && arrival <= flight + 0.1
+                    && rival >= distance - 0.2;
+                if reachable {
+                    return self.pitch.clamp_to_pitch(landing);
+                }
+            }
+        }
+        // Rival con el balón en el área: se cubre el ángulo sin abandonar el
+        // área chica.
+        if let Some(owner) = self.ball.owner {
+            if owner.team != team {
+                let carrier = self.teams[owner.team].players[owner.player].pos;
+                let to_carrier = (carrier - goal).normalized_or(Vec2::new(dir, 0.0));
+                return self.pitch.clamp_to_pitch(goal + to_carrier * 1.6);
+            }
+        }
+        // Balón suelto dentro del área chica y sin rival más cerca: es suyo.
+        if self.ball.owner.is_none() && ball.distance(goal) <= self.pitch.goal_area_depth {
+            let rival = self.nearest_opponent_distance(team, ball);
+            if p.pos.distance(ball) <= rival + 0.5 {
+                return self.pitch.clamp_to_pitch(ball);
+            }
+        }
+        home
+    }
+
     /// Predice dónde cruzará el arco propio un balón en vuelo y en cuánto
     /// tiempo. Sólo devuelve algo si va hacia el arco y pasará cerca del marco:
     /// es la lectura que ordena la estirada. El cálculo avanza una copia del
@@ -420,13 +523,24 @@ impl MatchEngine {
     ) -> Vec2 {
         let goal = self.pitch.goal_center(self.defending_goal_side(team));
         let pos = self.teams[team].players[keeper].pos;
+        let dir = self.teams[team].attacking_dir;
         let to_field = (pos - goal)
-            .normalized_or(Vec2::new(self.teams[team].attacking_dir, 0.0));
+            .normalized_or(Vec2::new(dir, 0.0));
         let wanted = wanted.normalized_or(to_field);
-        if wanted.dot(to_field) >= 0.0 {
-            return wanted;
+        // La componente sobre la línea de gol tiene que salir siempre hacia la
+        // cancha. Mirar sólo el ángulo con `to_field` no alcanza: un arquero
+        // parado junto al palo tiene un `to_field` casi lateral, y una mirada
+        // hacia el arco pasaba como "al campo" porque el costado pesaba más.
+        // Con la pelota en sus manos esa mirada terminaba soltándola hacia su
+        // propia puerta.
+        let outward = Vec2::new(dir, 0.0);
+        let forward = wanted.dot(outward).max(0.3);
+        let lateral = Vec2::new(0.0, wanted.y);
+        let corrected = (outward * forward + lateral).normalized_or(to_field);
+        if corrected.dot(to_field) >= 0.0 {
+            return corrected;
         }
-        (wanted + to_field * 1.5).normalized_or(to_field)
+        to_field
     }
 
     /// ¿La IA del arquero debería soltar el balón al piso ya?
@@ -1017,4 +1131,284 @@ mod tests {
             "cada defensor toma un hombre distinto"
         );
     }
-}
+
+    // ------------------------------------------------------------------
+    // Arqueros: nunca se mete la pelota en su propio arco (task-138)
+    // ------------------------------------------------------------------
+
+    /// El arquero pegado a su línea no suelta el balón hacia su arco: la salida
+    /// (con el cuerpo girado hacia el palo) tiene que apuntar a la cancha.
+    #[test]
+    fn a_keeper_pinned_to_his_line_releases_the_ball_toward_the_field() {
+        for team in 0..2usize {
+            for seed in 0..3u64 {
+                let mut e = engine(seed);
+                let gk = keeper(&e, team);
+                let goal = e.pitch.goal_center(e.defending_goal_side(team));
+                let dir = e.teams[team].attacking_dir;
+                e.teams[team].players[gk].pos = goal + Vec2::new(dir * 0.52, 1.4);
+                e.teams[team].players[gk].facing = Vec2::new(-dir * 0.5, 0.87);
+                e.give_ball_to(team, gk);
+                e.fixed_update();
+                assert!(
+                    (e.ball.pos.x - goal.x) * dir >= 0.5,
+                    "equipo {team} semilla {seed}: el arquero suelta el balón hacia la cancha, no hacia su arco: {:?}",
+                    e.ball.pos
+                );
+                assert!(
+                    e.ball.velocity.x * dir > 0.0,
+                    "equipo {team} semilla {seed}: la velocidad del balón sale hacia la cancha: {:?}",
+                    e.ball.velocity
+                );
+            }
+        }
+    }
+
+    /// Reproducción del gol en contra: pegado a su línea, con el balón en las
+    /// manos y el cuerpo girado hacia el palo, el arquero soltaba el balón hacia
+    /// adentro. No puede terminar en gol en contra en ninguna semilla ni arco.
+    #[test]
+    fn a_keeper_never_carries_the_ball_into_his_own_goal() {
+        for team in 0..2usize {
+            for seed in 0..3u64 {
+                let mut e = engine(seed);
+                let gk = keeper(&e, team);
+                let goal = e.pitch.goal_center(e.defending_goal_side(team));
+                let dir = e.teams[team].attacking_dir;
+                e.teams[team].players[gk].pos = goal + Vec2::new(dir * 0.52, 1.4);
+                e.teams[team].players[gk].facing = Vec2::new(-dir * 0.5, 0.87);
+                e.teams[team].players[gk].target = goal;
+                e.give_ball_to(team, gk);
+                for step in 0..120 {
+                    e.fixed_update();
+                    assert_eq!(
+                        e.teams[1 - team].score, 0,
+                        "equipo {team} semilla {seed}: el arquero se hizo el gol en contra (paso {step})"
+                    );
+                    assert!(
+                        e.ball.pos.x >= 0.0 && e.ball.pos.x <= e.pitch.length,
+                        "equipo {team} semilla {seed}: el balón no puede cruzar la línea de fondo con el arquero en posesión: {:?}",
+                        e.ball.pos
+                    );
+                }
+            }
+        }
+    }
+
+    /// Si el arquero quedó con el balón sobre o detrás de la línea, se reanuda
+    /// con saque de arco: nunca se acredita un gol en contra por su posesión.
+    #[test]
+    fn a_keeper_with_the_ball_behind_his_line_is_a_goal_kick_not_a_goal() {
+        for defending in 0..2usize {
+            let mut e = engine(0);
+            let gk = keeper(&e, defending);
+            let side = e.defending_goal_side(defending);
+            let goal = e.pitch.goal_center(side);
+            let dir = e.teams[defending].attacking_dir;
+            e.ball.owner = Some(crate::ball::PlayerRef {
+                team: defending,
+                player: gk,
+            });
+            e.ball.last_touch = e.ball.owner;
+            e.keeper_holding_hands[defending] = true;
+            e.ball.pos = goal - Vec2::new(dir * 0.4, 0.0);
+            e.ball.height = 1.0;
+            e.ball.velocity = Vec2::ZERO;
+            assert!(e.check_ball_rules(), "la jugada se resuelve");
+            assert_eq!(
+                e.teams[1 - defending].score, 0,
+                "equipo {defending}: no es gol en contra del arquero"
+            );
+            assert_eq!(e.restart_kind, crate::engine::RestartKind::GoalKick);
+            assert_eq!(e.restart_team, defending);
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Arqueros: córner contra (task-144)
+    // ------------------------------------------------------------------
+
+    /// Escena de un córner contra `defending` ya ejecutado: balón en vuelo a
+    /// `from_goal` del arco, rivales lejos salvo los que el test coloque.
+    fn corner_in_flight(
+        seed: u64,
+        defending: usize,
+        from_goal: Vec2,
+        velocity: Vec2,
+        height: f32,
+    ) -> MatchEngine {
+        let mut e = engine(seed);
+        let goal = e.pitch.goal_center(e.defending_goal_side(defending));
+        let dir = e.teams[defending].attacking_dir;
+        let gk = keeper(&e, defending);
+        e.teams[defending].players[gk].pos = goal + Vec2::new(dir * 0.6, 0.0);
+        e.teams[defending].players[gk].target = e.teams[defending].players[gk].pos;
+        e.teams[defending].players[gk].facing = Vec2::new(dir, 0.0);
+        // Rivales al otro lado de la cancha: el arquero es el más cercano.
+        let far = Vec2::new(e.pitch.center().x + dir * 40.0, 8.0);
+        for i in 0..e.teams[1 - defending].players.len() {
+            if e.teams[1 - defending].players[i].on_pitch {
+                e.teams[1 - defending].players[i].pos = far;
+            }
+        }
+        e.ball.owner = None;
+        e.ball.pos = goal + from_goal;
+        e.ball.velocity = velocity;
+        e.ball.height = height;
+        e.ball.vertical_velocity = 1.0;
+        e.restart_origin = Some((
+            crate::engine::RestartKind::Corner,
+            crate::ball::PlayerRef {
+                team: 1 - defending,
+                player: 1,
+            },
+        ));
+        e
+    }
+
+    /// Un centro de córner que va a caer lejos del arco no saca al arquero de
+    /// su área chica aunque sea el más cercano: primero el arco.
+    #[test]
+    fn a_corner_keeper_does_not_chase_a_cross_beyond_his_box() {
+        for defending in 0..2usize {
+            for seed in 0..3u64 {
+                let mut e = engine(seed);
+                let goal = e.pitch.goal_center(e.defending_goal_side(defending));
+                let dir = e.teams[defending].attacking_dir;
+                e = corner_in_flight(
+                    seed,
+                    defending,
+                    Vec2::new(dir * 6.5, 0.0),
+                    Vec2::ZERO,
+                    5.0,
+                );
+                let gk = keeper(&e, defending);
+                let target = e.keeper_target(defending, gk);
+                assert!(
+                    target.distance(goal) <= 2.0,
+                    "equipo {defending} semilla {seed}: no sale a un balón fuera de su alcance: {target:?}"
+                );
+            }
+        }
+    }
+
+    /// Un balón que cae dentro del área chica sí es suyo: sale a reclamarlo.
+    #[test]
+    fn a_corner_keeper_claims_a_ball_that_falls_within_his_reach() {
+        for defending in 0..2usize {
+            let goal = {
+                let e = engine(0);
+                e.pitch.goal_center(e.defending_goal_side(defending))
+            };
+            let dir = {
+                let e = engine(0);
+                e.teams[defending].attacking_dir
+            };
+            let e = corner_in_flight(0, defending, Vec2::new(dir * 3.0, 0.0), Vec2::ZERO, 4.0);
+            let gk = keeper(&e, defending);
+            let landing = e.ball_landing_point();
+            let target = e.keeper_target(defending, gk);
+            assert!(
+                target.distance(landing) < 1.0,
+                "equipo {defending}: sale al balón alcanzable: {target:?} vs {landing:?}"
+            );
+            assert!(
+                target.distance(goal) <= CORNER_CLAIM_RADIUS + 0.5,
+                "equipo {defending}: sin abandonar el área chica"
+            );
+        }
+    }
+
+    /// Con un rival llegando antes al punto de caída, el arquero no sale.
+    #[test]
+    fn a_corner_keeper_does_not_leave_when_a_rival_arrives_first() {
+        for defending in 0..2usize {
+            let mut e = corner_in_flight(
+                1,
+                defending,
+                Vec2::new(e_attacking_dir(defending) * 3.0, 0.0),
+                Vec2::ZERO,
+                3.0,
+            );
+            let goal = e.pitch.goal_center(e.defending_goal_side(defending));
+            let landing = e.ball_landing_point();
+            let rival = e.teams[1 - defending]
+                .on_pitch_indices()
+                .into_iter()
+                .find(|i| !e.teams[1 - defending].players[*i].is_goalkeeper())
+                .unwrap();
+            e.teams[1 - defending].players[rival].pos = landing;
+            let gk = keeper(&e, defending);
+            let target = e.keeper_target(defending, gk);
+            assert!(
+                target.distance(goal) <= 2.5,
+                "equipo {defending}: no sale si el rival llega antes: {target:?}"
+            );
+        }
+    }
+
+    fn e_attacking_dir(team: usize) -> f32 {
+        let e = engine(0);
+        e.teams[team].attacking_dir
+    }
+
+    /// Atrapó un centro adelantado: el objetivo lo trae de vuelta al área en
+    /// vez de dejarlo con el arco a sus espaldas.
+    #[test]
+    fn a_corner_keeper_returns_to_his_box_after_claiming() {
+        for defending in 0..2usize {
+            let dir = e_attacking_dir(defending);
+            let mut e = corner_in_flight(
+                2,
+                defending,
+                Vec2::new(dir * 4.0, 0.0),
+                Vec2::ZERO,
+                0.0,
+            );
+            let goal = e.pitch.goal_center(e.defending_goal_side(defending));
+            let gk = keeper(&e, defending);
+            e.give_ball_to(defending, gk);
+            e.teams[defending].players[gk].pos = goal + Vec2::new(dir * 10.0, 1.0);
+            let target = e.keeper_target(defending, gk);
+            assert!(
+                target.distance(goal) <= 6.1,
+                "equipo {defending}: vuelve al área con el balón: {target:?}"
+            );
+        }
+    }
+
+    /// Métrica de la jugada completa: durante un córner contra, mientras el
+    /// balón no tiene dueño, el arquero no se aleja más del área chica.
+    #[test]
+    fn a_corner_against_keeps_the_keeper_in_his_box() {
+        for seed in 0..4u64 {
+            for defending in 0..2usize {
+                let mut e = engine(seed);
+                let side = e.defending_goal_side(defending);
+                let goal = e.pitch.goal_center(side);
+                let corner = Vec2::new(
+                    e.pitch.goal_x(side),
+                    if seed % 2 == 0 { 0.0 } else { e.pitch.width },
+                );
+                e.begin_restart(crate::engine::RestartKind::Corner, 1 - defending, corner);
+                let mut max_unowned = 0.0f32;
+                for _ in 0..900 {
+                    e.step(1.0 / 60.0);
+                    let gk = keeper(&e, defending);
+                    if e.corner_defence_active(defending) && e.ball.owner.is_none() {
+                        // Distancia a la línea de gol (eje x): es la que mide si
+                        // el arquero abandonó el arco; cubrir la boca en
+                        // lateral no cuenta como salir.
+                        let dir = e.teams[defending].attacking_dir;
+                        let to_line =
+                            ((e.teams[defending].players[gk].pos.x - goal.x) * dir).abs();
+                        max_unowned = max_unowned.max(to_line);
+                    }
+                }
+                assert!(
+                    max_unowned <= 7.0,
+                    "semilla {seed} equipo {defending}: el arquero se fue del arco en el córner: {max_unowned:.2} m"
+                );
+            }
+        }
+    }}

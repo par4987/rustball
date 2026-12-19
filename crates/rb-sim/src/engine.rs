@@ -113,6 +113,9 @@ const KEEPER_HOLD_LIMIT_SECONDS: f32 = 8.0;
 const KEEPER_RELEASE_LOOKAHEAD: f32 = 1.5;
 /// Espera del córner antes del centro: los jugadores entran al área.
 const CORNER_RESTART_SECONDS: f32 = 2.5;
+/// Resguardo del arco del arquero que defiende un córner (s de juego): cubre
+/// el centro, el primer toque y el segundo balón.
+const CORNER_GUARD_SECONDS: f32 = 6.0;
 /// Distancia mínima del receptor de un saque de arco: un pase al pie demasiado
 /// corto deja al arquero cerca de su propio balón y lo expone al doble toque.
 const GOAL_KICK_MIN_DISTANCE: f32 = 18.0;
@@ -1148,6 +1151,11 @@ pub struct MatchEngine {
     /// El arquero de cada equipo tiene el balón en las manos (y no jugado con
     /// los pies, donde es un jugador más).
     keeper_holding_hands: [bool; 2],
+    /// Segundos de resguardo del arco que le quedan al arquero de cada equipo
+    /// después de un córner contra: cubre el centro, el primer toque y el
+    /// segundo balón, para que no se vaya persiguiendo la jugada con el arco
+    /// vacío.
+    corner_guard: [f32; 2],
     /// Última mano/brazo del atacante en la jugada: un gol posterior del mismo
     /// equipo se anula siempre, aunque el toque haya sido accidental
     /// (Leyes 10 y 12). Se limpia cuando el rival toca el balón o hay reinicio.
@@ -1318,6 +1326,7 @@ impl MatchEngine {
             throw_in_taker: None,
             keeper_backpass: [false; 2],
             keeper_holding_hands: [false; 2],
+            corner_guard: [0.0; 2],
             hand_touch: None,
             restart_origin: None,
             restart_retakes: 0,
@@ -3127,6 +3136,9 @@ impl MatchEngine {
         // El córner se juega con el área poblada: se acomodan los dos equipos.
         if kind == RestartKind::Corner {
             self.setup_corner(team);
+            // El arquero que lo defiende mantiene el resguardo del arco durante
+            // la jugada y su segundo balón (ver `corner_defence_active`).
+            self.corner_guard[1 - team] = CORNER_GUARD_SECONDS;
         }
         // La barrera se arma en cualquier tiro libre cercano al arco, no sólo
         // cuando lo ejecuta el humano.
@@ -3170,6 +3182,8 @@ impl MatchEngine {
     }
 
     fn setup_kickoff(&mut self, kicking: usize) {
+        // Un córner anterior no deja resguardo pendiente en el nuevo período.
+        self.corner_guard = [0.0; 2];
         self.ball.pos = self.pitch.center();
         for t in 0..2 {
             let dir = self.teams[t].attacking_dir;
@@ -5741,6 +5755,13 @@ impl MatchEngine {
         for team in 0..2 {
             self.keeper_save_cooldown[team] = (self.keeper_save_cooldown[team] - dt).max(0.0);
         }
+        // Resguardo del arco tras un córner: corre con el juego reanudado, no
+        // durante la espera del saque.
+        if matches!(self.phase, MatchPhase::Playing) {
+            for guard in self.corner_guard.iter_mut() {
+                *guard = (*guard - dt).max(0.0);
+            }
+        }
         // Control espacial del campo y reloj de histéresis de las intenciones
         // sin balón: la grilla se refresca 4 veces por segundo y cada
         // intención avanza un tick por paso del partido.
@@ -5872,10 +5893,14 @@ impl MatchEngine {
                 if !self.teams[t].players[i].on_pitch || self.teams[t].players[i].sent_off {
                     continue;
                 }
-                if let Some(o) = owner_ref {
-                    if o.team == t && o.player == i {
-                        continue;
-                    }
+                // El dueño no re-evalúa su objetivo... salvo el arquero: su
+                // objetivo con la pelota lo mantiene saliendo hacia la cancha,
+                // y uno viejo (el que perseguía el balón cerca de su arco) lo
+                // hacía caminar hacia adentro de su propio arco con la pelota.
+                let owns_ball = owner_ref == Some(PlayerRef { team: t, player: i });
+                let is_keeper = self.teams[t].players[i].is_goalkeeper();
+                if owns_ball && !is_keeper {
+                    continue;
                 }
                 // La reacción de la IA: no re-evalúa su objetivo en cada paso,
                 // así una dificultad baja juega "un poco tarde".
@@ -5888,7 +5913,10 @@ impl MatchEngine {
                         .find(|(plan_team, plan_player, _)| *plan_team == t && *plan_player == i)
                         .map(|(_, _, spot)| *spot)
                 });
-                let target = if let Some(spot) = corner_target {
+                let target = if owns_ball && is_keeper {
+                    // Siempre fresco: no espera el temporizador de decisión.
+                    self.keeper_target(t, i)
+                } else if let Some(spot) = corner_target {
                     spot
                 } else if refresh {
                     self.compute_target(t, i, chaser[t], possession)
@@ -12375,6 +12403,30 @@ impl MatchEngine {
                 && pos.y + radius < mouth_max
                 && self.ball.height + radius <= self.pitch.goal_height;
             if inside_goal {
+                // El arquero con el balón en su poder nunca convierte en propia:
+                // si quedó atrapado sobre o detrás de la línea, se reanuda con
+                // saque de arco en vez de acreditar un gol. Un gol en contra
+                // sólo puede venir de un desvío real del balón (suelto).
+                if let Some(owner) = self.ball.owner {
+                    if owner.team == defending
+                        && self.teams[owner.team].players[owner.player].is_goalkeeper()
+                    {
+                        self.event(MatchEventKind::GoalKick {
+                            team: self.team_id(defending),
+                        });
+                        let spot = Vec2::new(
+                            self.pitch.goal_x(side)
+                                + if side == GoalSide::Left {
+                                    self.pitch.goal_area_depth
+                                } else {
+                                    -self.pitch.goal_area_depth
+                                },
+                            self.pitch.width / 2.0,
+                        );
+                        self.begin_restart(RestartKind::GoalKick, defending, spot);
+                        return true;
+                    }
+                }
                 // Ley 14: un penal en curso no sigue el flujo normal del gol:
                 // puede repetirse por invasión del atacante o arquero adelantado.
                 let penalty_goal = self

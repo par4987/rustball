@@ -374,7 +374,9 @@ fn preset_matchups_keep_the_score_sane() {
     let mut home_goals = 0u32;
     let mut away_goals = 0u32;
     for (home, away) in matchups {
-        for seed in 0..2 {
+        // Cinco semillas por cruce: con dos, la afirmación estadística de que
+        // los dos lados pueden marcar dependía de una muestra demasiado chica.
+        for seed in 0..5 {
             let config = MatchConfig::friendly(&world, ids[0], ids[1], seed);
             let setup = config.with_presets(home, away);
             let mut e = MatchEngine::from_setup(&world, setup);
