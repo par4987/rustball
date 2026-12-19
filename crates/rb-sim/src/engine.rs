@@ -1128,6 +1128,11 @@ pub struct MatchEngine {
     /// Pausa de escena en curso (segundos reales): el reinicio no se ejecuta
     /// hasta que pasó, para que el cartel se vea.
     restart_hold: f32,
+    /// Cartel de la escena en curso (segundos reales). A diferencia de
+    /// `restart_hold` no bloquea: en un reinicio del humano la ventana de
+    /// decisión ya está abierta mientras se ve, y el cartel se cierra al
+    /// primer input o cuando vence.
+    restart_notice: f32,
     /// Pausa mínima pedida por un cartel (tarjeta): la consume el próximo
     /// reinicio.
     scene_hold: f32,
@@ -1307,6 +1312,7 @@ impl MatchEngine {
             trap_broken: [0.0; 2],
             real_time: 0.0,
             restart_hold: 0.0,
+            restart_notice: 0.0,
             scene_hold: 0.0,
             throw_hold: None,
             throw_in_taker: None,
@@ -2802,6 +2808,9 @@ impl MatchEngine {
         }
         let dt = FIXED_DT;
         self.real_time += dt;
+        // El cartel de la escena se apaga en tiempo real, aunque el juego ya
+        // haya seguido: en un reinicio humano no bloquea la decisión.
+        self.restart_notice = (self.restart_notice - dt).max(0.0);
 
         match self.phase {
             MatchPhase::HalfTime => {
@@ -2849,6 +2858,15 @@ impl MatchEngine {
             MatchPhase::Kickoff { .. }
             | MatchPhase::Restart { .. }
             | MatchPhase::Penalty { .. } => {
+                // Un reinicio que ejecuta el humano no espera nada: ni la pausa
+                // de escena ni el tiempo muerto del saque. La ventana de
+                // decisión (y su temporizador) se abre ya; el cartel queda como
+                // aviso no bloqueante y se cierra al primer input.
+                if self.restart_goes_to_human_set_piece() {
+                    self.execute_restart();
+                    self.check_clock();
+                    return;
+                }
                 // Pausa de escena: el cartel de la jugada (mano, tarjeta,
                 // offside, lateral) se ve antes de reanudar. Es presentación
                 // pura: no corre el reloj de juego ni avanza la simulación, así
@@ -3044,9 +3062,18 @@ impl MatchEngine {
         self.restart_timer = self.restart_wait(kind);
         // Pausa de escena: lo que pida el cartel (una tarjeta) manda, y cada
         // reinicio tiene su mínimo para que se vea la jugada.
-        let hold = self.restart_hold_for(kind);
-        self.restart_hold = hold.max(self.scene_hold);
+        let hold = self.restart_hold_for(kind).max(self.scene_hold);
         self.scene_hold = 0.0;
+        // El cartel sigue en pantalla como aviso aunque el juego no se detenga.
+        self.restart_notice = hold;
+        // Un reinicio que ejecuta el humano no espera: la ventana de decisión
+        // se abre en el primer paso, con el cartel encima pero sin bloquear. La
+        // IA conserva la pausa: hace legible su jugada.
+        self.restart_hold = if self.restart_goes_to_human_set_piece() {
+            0.0
+        } else {
+            hold
+        };
         self.phase = match kind {
             RestartKind::Kickoff => MatchPhase::Kickoff { team },
             RestartKind::Penalty => MatchPhase::Penalty { team },
@@ -3108,11 +3135,12 @@ impl MatchEngine {
     }
 
     /// Escena de detención en curso: tipo de reinicio y segundos reales que le
-    /// quedan a la pausa de presentación. La HUD puede dibujar el cartel
-    /// (mano, tarjeta, offside) mientras dure.
+    /// quedan al cartel (mano, tarjeta, offside). Es sólo presentación: en un
+    /// reinicio del humano el cartel puede seguir visible con la ventana de
+    /// decisión ya abierta, así que no anuncia una espera.
     pub fn restart_scene(&self) -> Option<(RestartKind, f32)> {
-        if self.restart_hold > 0.0 {
-            Some((self.restart_kind, self.restart_hold))
+        if self.restart_notice > 0.0 {
+            Some((self.restart_kind, self.restart_notice))
         } else {
             None
         }
@@ -3796,6 +3824,29 @@ impl MatchEngine {
         }
     }
 
+    /// ¿Este reinicio lo ejecuta el humano como pelota parada? (La IA, y el
+    /// saque inicial, que no tiene ventana de decisión, esperan la escena.)
+    fn restart_goes_to_human_set_piece(&self) -> bool {
+        let human_team = |team: usize| {
+            self.humans
+                .iter()
+                .flatten()
+                .any(|human| human.team == team)
+        };
+        let taking = human_team(self.restart_team);
+        match self.restart_kind {
+            // Un penal con un humano en cancha siempre se ejecuta a la vista:
+            // el pateador apunta y el arquero elige su estirada.
+            RestartKind::Penalty => taking || human_team(1 - self.restart_team),
+            RestartKind::FreeKick
+            | RestartKind::Corner
+            | RestartKind::ThrowIn
+            | RestartKind::GoalKick => taking,
+            // El saque inicial no tiene ventana de decisión: se saca solo.
+            RestartKind::Kickoff => false,
+        }
+    }
+
     fn execute_restart(&mut self) {
         // La escena ya se vio: el reinicio se ejecuta.
         self.restart_hold = 0.0;
@@ -3803,24 +3854,7 @@ impl MatchEngine {
         // corre y la cuenta de retomas del penal se cierra.
         self.last_infraction = None;
         self.penalty_retakes = 0;
-        let human_team = |engine: &Self, team: usize| {
-            engine
-                .humans
-                .iter()
-                .flatten()
-                .any(|human| human.team == team)
-        };
-        let taking = human_team(self, self.restart_team);
-        let human_set_piece = match self.restart_kind {
-            // Un penal con un humano en cancha siempre se ejecuta a la vista:
-            // el pateador apunta y el arquero elige su estirada.
-            RestartKind::Penalty => taking || human_team(self, 1 - self.restart_team),
-            RestartKind::FreeKick
-            | RestartKind::Corner
-            | RestartKind::ThrowIn
-            | RestartKind::GoalKick => taking,
-            RestartKind::Kickoff => false,
-        };
+        let human_set_piece = self.restart_goes_to_human_set_piece();
         if human_set_piece {
             self.enter_set_piece();
             return;
@@ -4096,6 +4130,8 @@ impl MatchEngine {
         {
             return false;
         }
+        // Elegir ejecutor es un input del humano: cierra el cartel de la escena.
+        self.restart_notice = 0.0;
         self.change_set_piece_taker(kind, team, current, index);
         true
     }
@@ -4118,6 +4154,7 @@ impl MatchEngine {
         };
         let index = takers[next].index;
         if index != current {
+            self.restart_notice = 0.0;
             self.change_set_piece_taker(kind, team, current, index);
         }
         self.set_piece_taker()
@@ -4247,10 +4284,13 @@ impl MatchEngine {
         let next =
             self.play_assignments[team].cycle(kind, spot, dir, self.play_button[team], delta)?;
         self.play_button[team] = next;
-        if self
+        // Rearma siempre que el reinicio siga en curso: si no había jugada
+        // armada (la biblioteca estaba vacía al empezar el saque, o la jugada
+        // se asignó después), el disparo también sirve para elegir la primera.
+        if !self
             .active_play
             .as_ref()
-            .map(|active| !active.executed)
+            .map(|active| active.executed)
             .unwrap_or(false)
         {
             self.arm_active_play(team, kind, spot);
@@ -4843,6 +4883,11 @@ impl MatchEngine {
                 self.pending_inputs[slot].clear_actions();
                 return;
             }
+            // El primer input cierra el cartel de la escena: la pelota parada
+            // ya se podía jugar mientras se veía.
+            if set_piece_input_used(&input) {
+                self.restart_notice = 0.0;
+            }
             if input.moving() {
                 aim = input.move_dir.normalized_or(aim);
             }
@@ -4868,6 +4913,9 @@ impl MatchEngine {
             if Some(slot) != keeper_slot {
                 self.pending_inputs[slot].clear_actions();
                 return;
+            }
+            if set_piece_input_used(&input) {
+                self.restart_notice = 0.0;
             }
             if input.move_dir.length_sq() > 0.01 {
                 dive = Vec2::new(0.0, input.move_dir.y.clamp(-1.0, 1.0));
@@ -5594,6 +5642,8 @@ impl MatchEngine {
     }
 
     fn auto_take_set_piece(&mut self) {
+        // La IA ejecuta: el cartel de la escena ya no tiene a quién esperar.
+        self.restart_notice = 0.0;
         let Some((kind, team, taker, aimed)) = self
             .set_piece
             .as_ref()
@@ -10551,12 +10601,7 @@ impl MatchEngine {
                 // La tarjeta detiene el juego: el cartel se ve antes de reanudar.
                 self.stats.card_stoppages[team] += 1;
                 self.scene_hold = self.scene_hold.max(CARD_SCENE_SECONDS);
-                if matches!(
-                    self.phase,
-                    MatchPhase::Restart { .. } | MatchPhase::Penalty { .. }
-                ) {
-                    self.restart_hold = self.restart_hold.max(CARD_SCENE_SECONDS);
-                }
+                self.extend_card_scene();
                 self.teams[team].players[player].yellow_cards += 1;
                 self.stats.yellow_cards[team] += 1;
                 self.add_stoppage(15.0);
@@ -10588,13 +10633,23 @@ impl MatchEngine {
                 self.team_fouls_since_card[team] = 0;
                 self.stats.card_stoppages[team] += 1;
                 self.scene_hold = self.scene_hold.max(CARD_SCENE_SECONDS);
-                if matches!(
-                    self.phase,
-                    MatchPhase::Restart { .. } | MatchPhase::Penalty { .. }
-                ) {
-                    self.restart_hold = self.restart_hold.max(CARD_SCENE_SECONDS);
-                }
+                self.extend_card_scene();
                 self.send_off(team, player, reason, true)
+            }
+        }
+    }
+
+    /// La tarjeta extiende el cartel de la escena. Si el reinicio lo ejecuta el
+    /// humano, el cartel se alarga pero la pausa no: la pelota parada ya se
+    /// puede jugar mientras se ve.
+    fn extend_card_scene(&mut self) {
+        if matches!(
+            self.phase,
+            MatchPhase::Restart { .. } | MatchPhase::Penalty { .. }
+        ) {
+            self.restart_notice = self.restart_notice.max(CARD_SCENE_SECONDS);
+            if !self.restart_goes_to_human_set_piece() {
+                self.restart_hold = self.restart_hold.max(CARD_SCENE_SECONDS);
             }
         }
     }
@@ -13471,6 +13526,17 @@ impl MatchEngine {
     }
 }
 
+/// ¿La entrada trae una acción del humano sobre la pelota parada? Es lo que
+/// cierra el cartel de la escena, que ya no bloquea la decisión.
+fn set_piece_input_used(input: &PlayerInput) -> bool {
+    input.move_dir.length_sq() > 0.01
+        || input.shoot
+        || input.pass
+        || input.set_piece_action.is_some()
+        || input.taker_next
+        || input.taker_prev
+}
+
 /// Bonus de atajada según qué tan alineada está la estirada con el remate.
 pub fn shootout_dive_bonus(dive: Vec2, aim: Vec2) -> f32 {
     let distance = (dive.y - aim.y).abs().min(2.0);
@@ -14418,6 +14484,122 @@ mod tests {
         assert_eq!(e.teams[0].subs_used, 1);
         // No se puede volver a meter a un jugador que ya salió en el mismo partido.
         assert!(e.substitute(0, out_id, in_id).is_err());
+    }
+
+    // ------------------------------------------------------------------
+    // Reinicios del humano sin espera
+    // ------------------------------------------------------------------
+
+    #[test]
+    fn a_rival_foul_opens_the_human_set_piece_without_waiting() {
+        let mut e = engine(CompetitionRules::standard(), 520);
+        e.set_human_team(Some(1));
+        e.phase = MatchPhase::Playing;
+        e.ball.pos = Vec2::new(50.0, 34.0);
+        e.ball.owner = None;
+        // Mano del rival fuera de su área: tiro libre para el humano.
+        e.commit_handball(0, 4, true);
+        assert!(matches!(
+            e.phase,
+            MatchPhase::Restart {
+                kind: RestartKind::FreeKick,
+                team: 1
+            }
+        ));
+        assert!(e.restart_scene().is_some(), "el cartel de la mano se ve");
+        // Un solo paso: la ventana de decisión ya está abierta, sin espera.
+        e.step(FIXED_DT);
+        assert!(matches!(
+            e.phase,
+            MatchPhase::SetPiece {
+                kind: RestartKind::FreeKick,
+                team: 1
+            }
+        ));
+        assert!(e.set_piece_state().is_some(), "el tiro libre ya se puede jugar");
+        assert_eq!(e.restart_hold, 0.0, "un reinicio humano no espera la escena");
+        assert!(
+            e.restart_scene().is_some_and(|(_, left)| left > 1.0),
+            "el cartel sigue visible sin bloquear"
+        );
+    }
+
+    #[test]
+    fn the_restart_card_closes_on_the_first_input_without_cancelling_the_set_piece() {
+        let mut e = engine(CompetitionRules::standard(), 521);
+        e.set_human_team(Some(0));
+        e.begin_restart(RestartKind::FreeKick, 0, Vec2::new(60.0, 34.0));
+        e.step(FIXED_DT);
+        assert!(e.set_piece_state().is_some());
+        assert!(e.restart_scene().is_some());
+        e.apply_input(PlayerInput {
+            move_dir: Vec2::new(0.0, 1.0),
+            ..Default::default()
+        });
+        e.apply_human(0.0);
+        assert!(e.restart_scene().is_none(), "el primer input cierra el cartel");
+        assert!(
+            e.set_piece_state().is_some(),
+            "cerrar el cartel no cancela la pelota parada"
+        );
+    }
+
+    #[test]
+    fn a_card_banner_does_not_block_a_human_set_piece() {
+        let mut e = engine(CompetitionRules::standard(), 522);
+        e.set_human_team(Some(0));
+        e.phase = MatchPhase::Playing;
+        e.show_card(1, 3, CardDecision::Yellow, CardReason::Foul);
+        e.begin_restart(RestartKind::FreeKick, 0, Vec2::new(60.0, 34.0));
+        assert!(
+            e.restart_scene()
+                .is_some_and(|(_, left)| left >= CARD_SCENE_SECONDS),
+            "el cartel de la tarjeta manda sobre la escena"
+        );
+        assert_eq!(e.restart_hold, 0.0, "pero no bloquea al humano");
+        assert_eq!(e.scene_hold, 0.0, "la pausa de la tarjeta ya se consumió");
+        e.fixed_update();
+        assert!(matches!(e.phase, MatchPhase::SetPiece { .. }));
+        assert!(
+            e.restart_scene().is_some(),
+            "el cartel sigue visible con la decisión abierta"
+        );
+    }
+
+    #[test]
+    fn the_ai_keeps_the_restart_pause_before_taking() {
+        let mut e = engine(CompetitionRules::standard(), 523);
+        e.begin_restart(RestartKind::FreeKick, 0, Vec2::new(60.0, 34.0));
+        assert!(e.restart_hold > 0.0, "la IA espera la escena");
+        e.step(FIXED_DT);
+        assert!(matches!(e.phase, MatchPhase::Restart { .. }));
+        assert!(
+            e.set_piece_state().is_none(),
+            "la IA no abre ventana de decisión humana"
+        );
+    }
+
+    #[test]
+    fn the_clock_and_the_decision_timer_start_together() {
+        let mut e = engine(CompetitionRules::standard(), 524);
+        e.set_human_team(Some(0));
+        e.begin_restart(RestartKind::FreeKick, 0, Vec2::new(60.0, 34.0));
+        e.fixed_update(); // abre la ventana de decisión
+        let clock_before = e.clock.elapsed;
+        let (_, _, timer_before) = e.set_piece_state().expect("ventana abierta");
+        for _ in 0..60 {
+            e.fixed_update();
+        }
+        let clock_after = e.clock.elapsed;
+        let (_, _, timer_after) = e.set_piece_state().expect("sigue abierta");
+        assert!(
+            (clock_after - clock_before - 1.0).abs() < 1e-3,
+            "el reloj avanza con la decisión: {clock_before} -> {clock_after}"
+        );
+        assert!(
+            (timer_before - timer_after - 1.0).abs() < 1e-3,
+            "el temporizador descuenta lo mismo: {timer_before} -> {timer_after}"
+        );
     }
 
     #[test]
@@ -23309,6 +23491,31 @@ mod tests {
         assert_eq!(e.play_button(0), 2);
         assert_eq!(e.active_play_info().unwrap().play, 23);
         assert_eq!(e.cycle_play(0, 1), Some(22), "vuelve al primero");
+    }
+
+    #[test]
+    fn cycling_arms_the_first_play_when_none_was_armed() {
+        let mut e = engine(CompetitionRules::standard(), 1309);
+        e.set_human_team(Some(0));
+        // El saque arranca sin jugadas en la biblioteca: no hay nada armado.
+        e.begin_restart(RestartKind::Corner, 0, corner_spot(&e, true));
+        assert!(e.active_play_info().is_none());
+        // Las jugadas se asignan después de que el saque ya empezó.
+        e.add_play(0, sample_play(22, PlayKind::Corner, None)).unwrap();
+        e.add_play(0, sample_play(23, PlayKind::Corner, None)).unwrap();
+        let zone = crate::playbook::classify_zone(
+            PlayKind::Corner,
+            e.ball.pos,
+            e.teams[0].attacking_dir,
+        );
+        e.set_play_assignment(0, PlayKey::from_zone(PlayKind::Corner, zone, 1), 22)
+            .unwrap();
+        e.set_play_assignment(0, PlayKey::from_zone(PlayKind::Corner, zone, 2), 23)
+            .unwrap();
+        // Ciclar rearma aunque no hubiera una jugada previa.
+        assert_eq!(e.cycle_play(0, 1), Some(23));
+        let info = e.active_play_info().expect("la primera jugada queda armada");
+        assert_eq!((info.play, info.button), (23, 2));
     }
 
     #[test]
