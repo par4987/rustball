@@ -11,7 +11,7 @@
 use std::io;
 
 use crate::framebuffer::Framebuffer;
-use crate::gamepad::{self, GamepadState, MAX_GAMEPADS};
+use crate::gamepad::{self, GamepadScan, GamepadState, GAMEPLAY_PADS};
 use crate::gpu::GpuPostParams;
 
 /// Teclas reconocidas por la ventana.
@@ -204,12 +204,21 @@ impl Window {
         self.platform.poll_events()
     }
 
-    /// Estado actual de hasta dos gamepads conectados (XInput).
+    /// Estado actual de los mandos en la vista de dos jugadores (XInput).
+    ///
+    /// Se sondean las cuatro ranuras XInput y los mandos conectados se
+    /// compactan: un pad en una ranura alta igual llega al partido. Para la
+    /// ranura de cada uno, [`Window::scan_gamepads`].
     ///
     /// Es polling directo: no consume ni altera la cola de
     /// [`Window::poll_events`] de teclado y mouse.
-    pub fn poll_gamepads(&self) -> [Option<GamepadState>; MAX_GAMEPADS] {
+    pub fn poll_gamepads(&self) -> [Option<GamepadState>; GAMEPLAY_PADS] {
         gamepad::poll_gamepads()
+    }
+
+    /// Sondeo completo de las cuatro ranuras XInput, con la ranura de cada mando.
+    pub fn scan_gamepads(&self) -> GamepadScan {
+        gamepad::scan_gamepads()
     }
 
     /// Copia el framebuffer a la ventana (por DIB).

@@ -128,7 +128,7 @@ pub use modes::{
 };
 pub use multiplayer::{
     slot_color, slot_label, KeyboardBlock, MatchMode, MultiplayerSetup, Seat, SlotDevice,
-    MAX_GAMEPADS,
+    GAMEPAD_SLOTS, MAX_GAMEPADS,
 };
 pub use national::{
     available_players, best_callup, callup_lines, confirm_callup, eligible_lines,

@@ -7,7 +7,9 @@
 //! resto de las plataformas [`poll_gamepads`] devuelve siempre `None`.
 //!
 //! Convenciones: sticks en -1..=1 con deadzone radial, X a la derecha e Y hacia
-//! arriba (igual que XInput); gatillos en 0..=1; hasta [`MAX_GAMEPADS`] mandos.
+//! arriba (igual que XInput); gatillos en 0..=1; se sondean las
+//! [`XINPUT_SLOTS`] ranuras de XInput y la API de juego expone hasta
+//! [`GAMEPLAY_PADS`] mandos.
 //!
 //! Ejemplo de mapeo puro (sin hardware):
 //! ```
@@ -20,11 +22,20 @@
 
 use std::time::Duration;
 
-/// Cantidad máxima de gamepads que se consultan a la vez.
+/// Ranuras que direcciona XInput: cuatro mandos, de `0` a `3`.
+pub const XINPUT_SLOTS: usize = 4;
+
+/// Cantidad máxima de mandos que se pueden conectar a la vez.
 ///
-/// XInput soporta hasta cuatro mandos, pero Rustball expone dos (jugador local
-/// y segundo jugador).
-pub const MAX_GAMEPADS: usize = 2;
+/// Es el total de ranuras XInput. Un mando puede estar en cualquier ranura:
+/// [`scan_gamepads`] dice cuál está en cada una.
+pub const MAX_GAMEPADS: usize = XINPUT_SLOTS;
+
+/// Mandos que expone la API de juego histórica ([`poll_gamepads`]).
+///
+/// Los menús y el partido local tienen arreglos de dos mandos, así que esa
+/// vista sigue siendo de a dos; [`scan_gamepads`] ve los cuatro.
+pub const GAMEPLAY_PADS: usize = 2;
 
 // Bits de `XINPUT_GAMEPAD::wButtons`.
 const BUTTON_DPAD_UP: u16 = 0x0001;
@@ -257,6 +268,127 @@ pub fn map_raw_state(raw: RawGamepadState, deadzone: GamepadDeadzone) -> Gamepad
     }
 }
 
+/// Resultado de sondear una ranura XInput.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SlotStatus {
+    /// Hay un mando conectado en la ranura.
+    Connected,
+    /// La ranura está vacía (`ERROR_DEVICE_NOT_CONNECTED`, 1167).
+    Empty,
+    /// XInput no está disponible en esta máquina.
+    Unavailable,
+    /// XInput respondió con otro código de error.
+    Error(u32),
+}
+
+impl Default for SlotStatus {
+    fn default() -> Self {
+        SlotStatus::Empty
+    }
+}
+
+/// Sondeo de las [`XINPUT_SLOTS`] ranuras XInput en un instante.
+///
+/// A diferencia de [`poll_gamepads`], conserva la ranura de cada mando: un
+/// mando en la ranura 2 o 3 no queda invisible.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct GamepadScan {
+    slots: [Option<GamepadState>; XINPUT_SLOTS],
+    status: [SlotStatus; XINPUT_SLOTS],
+}
+
+impl GamepadScan {
+    /// Sondeo sin mandos y con todas las ranuras vacías.
+    pub const EMPTY: GamepadScan = GamepadScan {
+        slots: [None; XINPUT_SLOTS],
+        status: [SlotStatus::Empty; XINPUT_SLOTS],
+    };
+
+    /// Estado de cada ranura (índice = ranura XInput).
+    pub fn slots(&self) -> &[Option<GamepadState>; XINPUT_SLOTS] {
+        &self.slots
+    }
+
+    /// Estado del mando en la ranura `slot`, si hay uno.
+    pub fn slot(&self, slot: usize) -> Option<GamepadState> {
+        self.slots.get(slot).copied().flatten()
+    }
+
+    /// Resultado de sondear la ranura `slot`.
+    pub fn slot_status(&self, slot: usize) -> SlotStatus {
+        self.status.get(slot).copied().unwrap_or(SlotStatus::Empty)
+    }
+
+    /// ¿Hay un mando conectado en la ranura `slot`?
+    pub fn is_connected(&self, slot: usize) -> bool {
+        self.slot(slot).is_some()
+    }
+
+    /// Cuántos mandos hay conectados.
+    pub fn count(&self) -> usize {
+        self.slots.iter().flatten().count()
+    }
+
+    /// ¿Hay al menos un mando conectado?
+    pub fn any(&self) -> bool {
+        self.count() > 0
+    }
+
+    /// Ranuras ocupadas, en orden.
+    pub fn connected_slots(&self) -> Vec<usize> {
+        self.connected().map(|(slot, _)| slot).collect()
+    }
+
+    /// Mandos conectados con su ranura, en orden de ranura.
+    pub fn connected(&self) -> impl Iterator<Item = (usize, GamepadState)> + '_ {
+        self.slots
+            .iter()
+            .enumerate()
+            .filter_map(|(slot, state)| state.map(|state| (slot, state)))
+    }
+
+    /// El mando `pad` (0..count) por orden de ranura: su ranura y su estado.
+    pub fn pad(&self, pad: usize) -> Option<(usize, GamepadState)> {
+        self.connected().nth(pad)
+    }
+
+    /// Ranura XInput del mando `pad` (0..count).
+    pub fn pad_slot(&self, pad: usize) -> Option<usize> {
+        self.pad(pad).map(|(slot, _)| slot)
+    }
+
+    /// Vista de dos jugadores que devuelve [`poll_gamepads`]: los mandos
+    /// conectados compactados en orden de ranura.
+    ///
+    /// Un mando en la ranura 2 o 3 ocupa el primer lugar libre en vez de
+    /// quedar invisible.
+    pub fn gameplay_pads(&self) -> [Option<GamepadState>; GAMEPLAY_PADS] {
+        let mut pads = [None; GAMEPLAY_PADS];
+        for (pad, (_, state)) in self.connected().take(GAMEPLAY_PADS).enumerate() {
+            pads[pad] = Some(state);
+        }
+        pads
+    }
+
+    /// Arma un sondeo desde estados crudos, sin tocar hardware ni la DLL.
+    ///
+    /// Cada posición es una ranura: `Some` es mando conectado y `None` ranura
+    /// vacía. Es lo que usan los tests para inyectar un mando en la ranura 2.
+    pub fn from_raw_slots(
+        raw: [Option<RawGamepadState>; XINPUT_SLOTS],
+        deadzone: GamepadDeadzone,
+    ) -> GamepadScan {
+        let mut scan = GamepadScan::EMPTY;
+        for (slot, state) in raw.into_iter().enumerate() {
+            if let Some(raw) = state {
+                scan.slots[slot] = Some(map_raw_state(raw, deadzone));
+                scan.status[slot] = SlotStatus::Connected;
+            }
+        }
+        scan
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Vibración
 // ---------------------------------------------------------------------------
@@ -389,61 +521,116 @@ impl RumbleState {
     }
 }
 
-/// Hace vibrar el mando `index` con las velocidades dadas (0..=65535).
+/// Hace vibrar el mando `index` de la vista de dos jugadores.
 ///
-/// Devuelve `true` si XInput aceptó la orden (mando conectado). Fuera de
-/// Windows no hay motor que mover: devuelve `false`.
+/// El índice se resuelve a la ranura XInput donde está realmente ese mando, así
+/// el jugador 1 vibra aunque su pad esté en la ranura 3. Devuelve `true` si hay
+/// mando y la orden se aceptó. Fuera de Windows no hay motor que mover.
 pub fn set_gamepad_vibration(index: usize, left: u16, right: u16) -> bool {
+    match scan_gamepads().pad_slot(index) {
+        Some(slot) => set_gamepad_vibration_slot(slot, left, right),
+        None => false,
+    }
+}
+
+/// Hace vibrar el mando de la ranura XInput `slot` (0..[`XINPUT_SLOTS`]) con
+/// las velocidades dadas (0..=65535).
+///
+/// Devuelve `true` si XInput aceptó la orden (mando conectado en esa ranura).
+/// Fuera de Windows no hay motor que mover: devuelve `false`.
+pub fn set_gamepad_vibration_slot(slot: usize, left: u16, right: u16) -> bool {
     #[cfg(windows)]
     {
-        platform::set_vibration(index, left, right)
+        platform::set_vibration(slot, left, right)
     }
     #[cfg(not(windows))]
     {
-        let _ = (index, left, right);
+        let _ = (slot, left, right);
         false
     }
 }
 
-/// Consulta el estado de hasta [`MAX_GAMEPADS`] gamepads conectados.
+/// Consulta los mandos en la vista de dos jugadores.
 ///
-/// Cada posición es `None` si ese mando no está conectado o si XInput no está
-/// disponible. Usa las deadzones por defecto ([`GamepadDeadzone::XINPUT`]).
-pub fn poll_gamepads() -> [Option<GamepadState>; MAX_GAMEPADS] {
+/// Se sondean las [`XINPUT_SLOTS`] ranuras de XInput y los mandos conectados se
+/// compactan en orden de ranura: cada posición es `None` si no hay mando para
+/// ese jugador. Así un mando en la ranura 2 o 3 no queda invisible. Para saber
+/// en qué ranura está cada uno, [`scan_gamepads`].
+///
+/// Usa las deadzones por defecto ([`GamepadDeadzone::XINPUT`]).
+pub fn poll_gamepads() -> [Option<GamepadState>; GAMEPLAY_PADS] {
     poll_gamepads_with(GamepadDeadzone::default())
 }
 
 /// Igual que [`poll_gamepads`] pero con deadzones propias.
-pub fn poll_gamepads_with(deadzone: GamepadDeadzone) -> [Option<GamepadState>; MAX_GAMEPADS] {
-    [
-        poll_gamepad_with(0, deadzone),
-        poll_gamepad_with(1, deadzone),
-    ]
+pub fn poll_gamepads_with(deadzone: GamepadDeadzone) -> [Option<GamepadState>; GAMEPLAY_PADS] {
+    scan_gamepads_with(deadzone).gameplay_pads()
 }
 
-/// Consulta un mando por índice (0 o 1) con las deadzones por defecto.
+/// Consulta el mando `index` (0 o 1) de la vista de dos jugadores.
 pub fn poll_gamepad(index: usize) -> Option<GamepadState> {
     poll_gamepad_with(index, GamepadDeadzone::default())
 }
 
-/// Consulta un mando por índice (0 o 1) con deadzones propias.
+/// Igual que [`poll_gamepad`] pero con deadzones propias.
 pub fn poll_gamepad_with(index: usize, deadzone: GamepadDeadzone) -> Option<GamepadState> {
-    read_raw_gamepad(index).map(|raw| map_raw_state(raw, deadzone))
+    poll_gamepads_with(deadzone).get(index).copied().flatten()
+}
+
+/// Sondea las [`XINPUT_SLOTS`] ranuras XInput con las deadzones por defecto.
+pub fn scan_gamepads() -> GamepadScan {
+    scan_gamepads_with(GamepadDeadzone::default())
+}
+
+/// Sondea las [`XINPUT_SLOTS`] ranuras XInput y conserva la ranura de cada mando.
+///
+/// No guarda resultados negativos: cada llamada vuelve a preguntarle a la
+/// plataforma, así que conectar un mando con el juego abierto se ve en el
+/// siguiente cuadro.
+pub fn scan_gamepads_with(deadzone: GamepadDeadzone) -> GamepadScan {
+    let mut raw = [None; XINPUT_SLOTS];
+    let mut status = [SlotStatus::Empty; XINPUT_SLOTS];
+    for (slot, entry) in raw.iter_mut().enumerate() {
+        match probe_raw_slot(slot) {
+            SlotProbe::Connected(state) => {
+                *entry = Some(state);
+                status[slot] = SlotStatus::Connected;
+            }
+            SlotProbe::Empty => status[slot] = SlotStatus::Empty,
+            SlotProbe::Unavailable => status[slot] = SlotStatus::Unavailable,
+            SlotProbe::Error(code) => status[slot] = SlotStatus::Error(code),
+        }
+    }
+    let mut scan = GamepadScan::from_raw_slots(raw, deadzone);
+    scan.status = status;
+    scan
+}
+
+/// Resultado de preguntarle a la plataforma por una ranura.
+enum SlotProbe {
+    /// Hay un mando y este es su estado crudo.
+    Connected(RawGamepadState),
+    /// La ranura está vacía (`ERROR_DEVICE_NOT_CONNECTED`, 1167).
+    Empty,
+    /// La API de mandos no está disponible en esta máquina.
+    Unavailable,
+    /// La API respondió con otro código de error.
+    Error(u32),
 }
 
 #[cfg(windows)]
-fn read_raw_gamepad(index: usize) -> Option<RawGamepadState> {
-    platform::read_raw_gamepad(index)
+fn probe_raw_slot(slot: usize) -> SlotProbe {
+    platform::probe_slot(slot)
 }
 
 #[cfg(target_os = "linux")]
-fn read_raw_gamepad(index: usize) -> Option<RawGamepadState> {
-    platform_linux::read_raw_gamepad(index)
+fn probe_raw_slot(slot: usize) -> SlotProbe {
+    platform_linux::probe_slot(slot)
 }
 
 #[cfg(not(any(windows, target_os = "linux")))]
-fn read_raw_gamepad(_index: usize) -> Option<RawGamepadState> {
-    None
+fn probe_raw_slot(_slot: usize) -> SlotProbe {
+    SlotProbe::Unavailable
 }
 
 #[cfg(windows)]
@@ -453,7 +640,7 @@ mod platform {
     use std::cell::Cell;
     use std::ffi::c_void;
 
-    use super::{RawGamepadState, MAX_GAMEPADS};
+    use super::{RawGamepadState, SlotProbe, XINPUT_SLOTS};
 
     type Hmodule = *mut c_void;
     type XInputGetStateFn = unsafe extern "system" fn(u32, *mut XInputState) -> u32;
@@ -461,6 +648,9 @@ mod platform {
 
     /// Código de retorno de éxito de XInput.
     const ERROR_SUCCESS: u32 = 0;
+
+    /// `ERROR_DEVICE_NOT_CONNECTED`: no hay mando en esa ranura.
+    const ERROR_DEVICE_NOT_CONNECTED: u32 = 1167;
 
     /// `XINPUT_GAMEPAD` de `xinput.h`.
     #[repr(C)]
@@ -514,7 +704,15 @@ mod platform {
 
     thread_local! {
         static BACKEND: Cell<Backend> = const { Cell::new(Backend::Unloaded) };
+        /// Consultas que faltan para reintentar cargar XInput tras un fallo.
+        static RETRY_IN: Cell<u32> = const { Cell::new(0) };
     }
+
+    /// Cada cuántas consultas se reintenta cargar XInput si no estaba.
+    ///
+    /// Es un tope para no llamar `LoadLibraryW` en cada cuadro, no una caché del
+    /// resultado: un XInput que aparece tarde se toma sin reiniciar el juego.
+    const RETRY_EVERY: u32 = 120;
 
     fn wide(text: &str) -> Vec<u16> {
         text.encode_utf16().chain(std::iter::once(0)).collect()
@@ -523,8 +721,9 @@ mod platform {
     /// Resuelve `XInputGetState` y `XInputSetState` probando las versiones
     /// conocidas de la DLL.
     fn load_xinput() -> Option<(XInputGetStateFn, Option<XInputSetStateFn>)> {
-        // xinput1_4 es la versión actual; 1_3 cubre Windows 7/8.
-        const DLLS: [&str; 2] = ["xinput1_4.dll", "xinput1_3.dll"];
+        // xinput1_4 es la versión actual; 1_3 cubre Windows 7/8 y 9_1_0 es la
+        // que existe en todas las versiones de Windows.
+        const DLLS: [&str; 3] = ["xinput1_4.dll", "xinput1_3.dll", "xinput9_1_0.dll"];
         const GET_STATE: &[u8] = b"XInputGetState\0";
         const SET_STATE: &[u8] = b"XInputSetState\0";
 
@@ -556,10 +755,29 @@ mod platform {
         }
     }
 
-    /// Devuelve las funciones de XInput, cargando la DLL la primera vez.
+    /// Devuelve las funciones de XInput, cargando la DLL cuando hace falta.
+    ///
+    /// Sólo se cachea el éxito: si la carga falló, se reintenta cada
+    /// [`RETRY_EVERY`] consultas en vez de quedar sin mandos para siempre.
     fn xinput_api() -> Option<(XInputGetStateFn, Option<XInputSetStateFn>)> {
         BACKEND.with(|backend| {
             let mut current = backend.get();
+            if let Backend::Unavailable = current {
+                let retry = RETRY_IN.with(|retry| {
+                    let left = retry.get();
+                    if left == 0 {
+                        retry.set(RETRY_EVERY);
+                        true
+                    } else {
+                        retry.set(left - 1);
+                        false
+                    }
+                });
+                if !retry {
+                    return None;
+                }
+                current = Backend::Unloaded;
+            }
             if let Backend::Unloaded = current {
                 current = match load_xinput() {
                     Some((get_state, set_state)) => Backend::Loaded {
@@ -580,19 +798,27 @@ mod platform {
         })
     }
 
-    pub fn read_raw_gamepad(index: usize) -> Option<RawGamepadState> {
-        if index >= MAX_GAMEPADS {
-            return None;
+    /// Estado de la ranura `index`, o por qué no hay uno.
+    pub fn probe_slot(index: usize) -> SlotProbe {
+        if index >= XINPUT_SLOTS {
+            return SlotProbe::Empty;
         }
-        let (get_state, _) = xinput_api()?;
+        let Some((get_state, _)) = xinput_api() else {
+            return SlotProbe::Unavailable;
+        };
         let mut state = XInputState::default();
         // SAFETY: `state` es válido y XInputGetState solo escribe en él.
         let result = unsafe { get_state(index as u32, &mut state) };
-        if result != ERROR_SUCCESS {
-            return None;
+        match result {
+            ERROR_SUCCESS => SlotProbe::Connected(raw_from(state.gamepad)),
+            ERROR_DEVICE_NOT_CONNECTED => SlotProbe::Empty,
+            code => SlotProbe::Error(code),
         }
-        let gamepad = state.gamepad;
-        Some(RawGamepadState {
+    }
+
+    /// Traduce un `XINPUT_GAMEPAD` a [`RawGamepadState`].
+    fn raw_from(gamepad: XInputGamepad) -> RawGamepadState {
+        RawGamepadState {
             buttons: gamepad.buttons,
             left_trigger: gamepad.left_trigger,
             right_trigger: gamepad.right_trigger,
@@ -600,11 +826,11 @@ mod platform {
             left_thumb_y: gamepad.left_thumb_y,
             right_thumb_x: gamepad.right_thumb_x,
             right_thumb_y: gamepad.right_thumb_y,
-        })
+        }
     }
 
     pub fn set_vibration(index: usize, left: u16, right: u16) -> bool {
-        if index >= MAX_GAMEPADS {
+        if index >= XINPUT_SLOTS {
             return false;
         }
         let Some((_, Some(set_state))) = xinput_api() else {
@@ -642,9 +868,10 @@ mod platform_linux {
     use std::path::{Path, PathBuf};
 
     use super::{
-        RawGamepadState, BUTTON_A, BUTTON_B, BUTTON_BACK, BUTTON_DPAD_DOWN, BUTTON_DPAD_LEFT,
-        BUTTON_DPAD_RIGHT, BUTTON_DPAD_UP, BUTTON_LEFT_SHOULDER, BUTTON_LEFT_THUMB,
-        BUTTON_RIGHT_SHOULDER, BUTTON_RIGHT_THUMB, BUTTON_START, BUTTON_X, BUTTON_Y, MAX_GAMEPADS,
+        RawGamepadState, SlotProbe, BUTTON_A, BUTTON_B, BUTTON_BACK, BUTTON_DPAD_DOWN,
+        BUTTON_DPAD_LEFT, BUTTON_DPAD_RIGHT, BUTTON_DPAD_UP, BUTTON_LEFT_SHOULDER,
+        BUTTON_LEFT_THUMB, BUTTON_RIGHT_SHOULDER, BUTTON_RIGHT_THUMB, BUTTON_START, BUTTON_X,
+        BUTTON_Y, XINPUT_SLOTS,
     };
 
     /// `O_NONBLOCK`: las lecturas no frenan el bucle del juego.
@@ -1020,14 +1247,14 @@ mod platform_linux {
         /// Reescanea `/dev/input` al arrancar y cada ~2 s si faltan mandos.
         fn refresh(&mut self) {
             let rescan =
-                !self.scanned || (self.pads.len() < MAX_GAMEPADS && self.scans % 120 == 0);
+                !self.scanned || (self.pads.len() < XINPUT_SLOTS && self.scans % 120 == 0);
             self.scans = self.scans.wrapping_add(1);
             if !rescan {
                 return;
             }
             self.scanned = true;
             for path in event_devices() {
-                if self.pads.len() >= MAX_GAMEPADS {
+                if self.pads.len() >= XINPUT_SLOTS {
                     break;
                 }
                 if self.pads.iter().any(|pad| pad.path == path) {
@@ -1069,6 +1296,14 @@ mod platform_linux {
             }
             state
         })
+    }
+
+    /// Estado de la ranura `index`, o por qué no hay uno.
+    pub(super) fn probe_slot(index: usize) -> SlotProbe {
+        match read_raw_gamepad(index) {
+            Some(raw) => SlotProbe::Connected(raw),
+            None => SlotProbe::Empty,
+        }
     }
 
     #[cfg(test)]
@@ -1567,6 +1802,110 @@ mod tests {
     #[test]
     fn vibration_without_windows_is_a_no_op() {
         assert!(!set_gamepad_vibration(0, 10_000, 10_000));
-        assert!(!set_gamepad_vibration(MAX_GAMEPADS, 10_000, 10_000));
+        assert!(!set_gamepad_vibration(GAMEPLAY_PADS, 10_000, 10_000));
+        assert!(!set_gamepad_vibration_slot(0, 10_000, 10_000));
+    }
+
+    #[test]
+    fn empty_scan_reports_no_pads() {
+        let scan = GamepadScan::from_raw_slots([None; XINPUT_SLOTS], GamepadDeadzone::default());
+        assert_eq!(scan.count(), 0);
+        assert!(!scan.any());
+        assert!(scan.connected_slots().is_empty());
+        assert_eq!(scan.gameplay_pads(), [None; GAMEPLAY_PADS]);
+        for slot in 0..XINPUT_SLOTS {
+            assert_eq!(scan.slot_status(slot), SlotStatus::Empty);
+        }
+    }
+
+    #[test]
+    fn scan_sees_a_pad_in_the_last_slot() {
+        // El caso que reportaba "SIN GAMEPAD": el mando está en la ranura 3.
+        let mut raw = [None; XINPUT_SLOTS];
+        raw[XINPUT_SLOTS - 1] = Some(RawGamepadState::default());
+        let scan = GamepadScan::from_raw_slots(raw, GamepadDeadzone::default());
+        assert_eq!(scan.count(), 1);
+        assert!(scan.any());
+        assert!(scan.is_connected(XINPUT_SLOTS - 1));
+        assert_eq!(scan.connected_slots(), vec![XINPUT_SLOTS - 1]);
+        assert_eq!(scan.pad_slot(0), Some(XINPUT_SLOTS - 1));
+        assert_eq!(scan.slot_status(XINPUT_SLOTS - 1), SlotStatus::Connected);
+        assert_eq!(scan.slot_status(0), SlotStatus::Empty);
+    }
+
+    #[test]
+    fn scan_keeps_slot_order_and_skips_holes() {
+        let mut raw = [None; XINPUT_SLOTS];
+        raw[0] = Some(RawGamepadState {
+            buttons: BUTTON_A,
+            ..Default::default()
+        });
+        raw[2] = Some(RawGamepadState {
+            buttons: BUTTON_B,
+            ..Default::default()
+        });
+        let scan = GamepadScan::from_raw_slots(raw, GamepadDeadzone::default());
+        assert_eq!(scan.connected_slots(), vec![0, 2]);
+        assert_eq!(scan.pad_slot(0), Some(0));
+        assert_eq!(scan.pad_slot(1), Some(2));
+        assert_eq!(scan.pad_slot(2), None);
+        assert!(scan.pad(1).expect("segundo mando").1.buttons.b);
+    }
+
+    #[test]
+    fn gameplay_view_compacts_the_slots() {
+        let mut raw = [None; XINPUT_SLOTS];
+        raw[2] = Some(RawGamepadState::default());
+        raw[3] = Some(RawGamepadState::default());
+        let scan = GamepadScan::from_raw_slots(raw, GamepadDeadzone::default());
+        let pads = scan.gameplay_pads();
+        assert_eq!(pads.len(), GAMEPLAY_PADS);
+        // Los dos mandos de las ranuras altas llegan a la vista de juego.
+        assert!(pads.iter().all(Option::is_some));
+    }
+
+    #[test]
+    fn scan_maps_buttons_and_axes_in_any_slot() {
+        let raw_state = RawGamepadState {
+            buttons: BUTTON_X | BUTTON_DPAD_LEFT,
+            left_trigger: u8::MAX,
+            right_trigger: 0,
+            left_thumb_x: i16::MAX,
+            left_thumb_y: 0,
+            right_thumb_x: 0,
+            right_thumb_y: i16::MIN,
+        };
+        let mut raw = [None; XINPUT_SLOTS];
+        raw[1] = Some(raw_state);
+        let scan = GamepadScan::from_raw_slots(raw, GamepadDeadzone::default());
+        let pad = scan.slot(1).expect("mando en la ranura 1");
+        assert_eq!(pad, map_raw_state(raw_state, GamepadDeadzone::default()));
+        assert!(pad.buttons.x && pad.buttons.dpad_left);
+        assert_eq!(pad.left_stick, (1.0, 0.0));
+        assert_eq!(pad.right_stick, (0.0, -1.0));
+        assert_eq!(pad.left_trigger, 1.0);
+    }
+
+    #[test]
+    fn scan_honours_the_deadzone() {
+        let raw_state = RawGamepadState {
+            left_thumb_x: 1000,
+            ..Default::default()
+        };
+        let mut raw = [None; XINPUT_SLOTS];
+        raw[0] = Some(raw_state);
+        let filtered = GamepadScan::from_raw_slots(raw, GamepadDeadzone::default());
+        assert_eq!(filtered.slot(0).expect("mando").left_stick, (0.0, 0.0));
+        let raw_values = GamepadScan::from_raw_slots(raw, GamepadDeadzone::NONE);
+        assert!(raw_values.slot(0).expect("mando").left_stick.0 > 0.0);
+    }
+
+    #[test]
+    fn out_of_range_slots_are_empty() {
+        let scan = GamepadScan::EMPTY;
+        assert_eq!(scan.slot(XINPUT_SLOTS), None);
+        assert_eq!(scan.slot_status(XINPUT_SLOTS), SlotStatus::Empty);
+        assert_eq!(scan.pad_slot(0), None);
+        assert_eq!(SlotStatus::default(), SlotStatus::Empty);
     }
 }

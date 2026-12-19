@@ -12,8 +12,14 @@
 
 use rb_sim::MAX_HUMAN_SLOTS;
 
-/// Cantidad de gamepads que se pueden conectar a la vez.
+/// Cantidad de gamepads que pueden jugar a la vez (dos jugadores con mando).
 pub const MAX_GAMEPADS: usize = 2;
+
+/// Ranuras XInput donde Windows puede tener un mando (índice 0 a 3).
+///
+/// Un mando puede estar en cualquier ranura: el jugador elige con
+/// [`MultiplayerSetup::assign_gamepad`] cuál usa.
+pub const GAMEPAD_SLOTS: usize = 4;
 
 /// Bloque de teclas de un jugador de teclado.
 ///
@@ -243,9 +249,11 @@ impl MatchMode {
 pub struct MultiplayerSetup {
     mode: MatchMode,
     devices: [Option<SlotDevice>; MAX_HUMAN_SLOTS],
-    /// Mandos conectados en esta sesión. Un pad ausente no se ofrece: la
-    /// ventana actualiza esto con lo que detecta al entrar a los controles.
-    gamepads: [bool; MAX_GAMEPADS],
+    /// Ranuras XInput conectadas en esta sesión (índice = ranura). Un pad
+    /// ausente no se ofrece: la ventana actualiza esto con lo que detecta.
+    slots: [bool; GAMEPAD_SLOTS],
+    /// Ranura XInput asignada a cada mando de jugador, si hay una conectada.
+    pad_slots: [Option<usize>; MAX_GAMEPADS],
 }
 
 impl Default for MultiplayerSetup {
@@ -261,13 +269,16 @@ impl MultiplayerSetup {
         for seat in mode.seats() {
             devices[seat.slot] = Some(SlotDevice::ALL[seat.slot.min(SlotDevice::ALL.len() - 1)]);
         }
-        Self {
+        let mut setup = Self {
             mode,
             devices,
             // Sin información de hardware se ofrecen todos: la app avisa los
             // que realmente detecta.
-            gamepads: [true; MAX_GAMEPADS],
-        }
+            slots: [true, true, false, false],
+            pad_slots: [None; MAX_GAMEPADS],
+        };
+        setup.assign_pads();
+        setup
     }
 
     pub fn mode(&self) -> MatchMode {
@@ -299,14 +310,30 @@ impl MultiplayerSetup {
         self.devices.get(slot).copied().flatten()
     }
 
-    /// Marca qué mandos están conectados. Si un mando dejó de estar
-    /// disponible y había ranuras asignadas, se pasan a teclado y el modo baja
-    /// al mayor que se pueda jugar con los dispositivos presentes.
+    /// Vista legada de dos mandos: marca las ranuras XInput 0 y 1.
+    ///
+    /// Las ranuras 2 y 3 se conservan, así un mando conectado ahí sigue
+    /// contando. Para informar las cuatro de una vez,
+    /// [`Self::set_gamepad_slots`].
     pub fn set_gamepads_available(&mut self, available: [bool; MAX_GAMEPADS]) {
-        if self.gamepads == available {
+        let mut slots = self.slots;
+        for (slot, connected) in available.into_iter().enumerate() {
+            slots[slot] = connected;
+        }
+        self.set_gamepad_slots(slots);
+    }
+
+    /// Marca qué ranuras XInput están conectadas (las cuatro).
+    ///
+    /// Reasigna los mandos de jugador a ranuras conectadas y, si un mando dejó
+    /// de estar disponible, las ranuras pasan a teclado y el modo baja al mayor
+    /// que se pueda jugar con los dispositivos presentes.
+    pub fn set_gamepad_slots(&mut self, available: [bool; GAMEPAD_SLOTS]) {
+        if self.slots == available {
             return;
         }
-        self.gamepads = available;
+        self.slots = available;
+        self.assign_pads();
         // Un modo de 2v2 no se puede jugar sin dos mandos: se baja al modo
         // más grande que entre en los dispositivos conectados.
         self.mode = self.largest_mode_fitting(self.mode);
@@ -328,14 +355,85 @@ impl MultiplayerSetup {
         }
     }
 
-    /// ¿El mando `index` está conectado?
-    pub fn gamepad_available(&self, index: usize) -> bool {
-        self.gamepads.get(index).copied().unwrap_or(false)
+    /// Reacomoda la ranura de cada mando de jugador entre las conectadas.
+    ///
+    /// Va en orden de jugador: el jugador 1 tiene prioridad sobre el 2 cuando
+    /// queda un solo mando.
+    fn assign_pads(&mut self) {
+        let mut used: Vec<usize> = Vec::new();
+        for pad in 0..MAX_GAMEPADS {
+            let current =
+                self.pad_slots[pad].filter(|slot| self.slots[*slot] && !used.contains(slot));
+            let slot = current.or_else(|| {
+                (0..GAMEPAD_SLOTS).find(|slot| self.slots[*slot] && !used.contains(slot))
+            });
+            self.pad_slots[pad] = slot;
+            if let Some(slot) = slot {
+                used.push(slot);
+            }
+        }
     }
 
-    /// ¿Hay algún mando conectado?
+    /// ¿El mando de jugador `index` tiene una ranura conectada?
+    pub fn gamepad_available(&self, index: usize) -> bool {
+        self.pad_slots.get(index).copied().flatten().is_some()
+    }
+
+    /// ¿Hay algún mando conectado en cualquiera de las cuatro ranuras?
     pub fn any_gamepad(&self) -> bool {
-        self.gamepads.iter().any(|available| *available)
+        self.slots.iter().any(|connected| *connected)
+    }
+
+    /// ¿Está conectada la ranura XInput `slot`?
+    pub fn gamepad_slot_available(&self, slot: usize) -> bool {
+        self.slots.get(slot).copied().unwrap_or(false)
+    }
+
+    /// Ranuras XInput conectadas, en orden.
+    pub fn connected_pad_slots(&self) -> Vec<usize> {
+        (0..GAMEPAD_SLOTS)
+            .filter(|slot| self.slots[*slot])
+            .collect()
+    }
+
+    /// Cuántos mandos hay conectados (en las cuatro ranuras).
+    pub fn connected_pad_count(&self) -> usize {
+        self.slots.iter().filter(|connected| **connected).count()
+    }
+
+    /// Ranura XInput asignada al mando de jugador `index`.
+    pub fn gamepad_slot(&self, index: usize) -> Option<usize> {
+        self.pad_slots.get(index).copied().flatten()
+    }
+
+    /// Elige qué mando (ranura XInput) usa el jugador `index` (0 o 1).
+    ///
+    /// Si otro jugador tenía esa ranura, se intercambian: nunca dos jugadores
+    /// comparten mando. Devuelve `false` si el jugador no existe, la ranura no
+    /// existe o no está conectada.
+    pub fn assign_gamepad(&mut self, index: usize, slot: usize) -> bool {
+        if index >= MAX_GAMEPADS || slot >= GAMEPAD_SLOTS || !self.slots[slot] {
+            return false;
+        }
+        if let Some(other) =
+            (0..MAX_GAMEPADS).find(|other| *other != index && self.pad_slots[*other] == Some(slot))
+        {
+            self.pad_slots[other] = self.pad_slots[index];
+        }
+        self.pad_slots[index] = Some(slot);
+        true
+    }
+
+    /// Líneas de los mandos conectados con el jugador que usa cada uno.
+    ///
+    /// Vacío si no hay ninguno: es lo que decide si mostrar "SIN GAMEPAD".
+    pub fn gamepads_summary(&self) -> Vec<String> {
+        (0..MAX_GAMEPADS)
+            .filter_map(|pad| {
+                self.gamepad_slot(pad)
+                    .map(|slot| format!("PAD {} (ranura {})", pad + 1, slot + 1))
+            })
+            .collect()
     }
 
     /// Dispositivos que se pueden ofrecer ahora mismo.
@@ -752,5 +850,64 @@ mod tests {
         setup.set_gamepads_available([true, true]);
         setup.set_mode(MatchMode::TwoVsTwo);
         assert_eq!(setup.mode(), MatchMode::TwoVsTwo);
+    }
+
+    #[test]
+    fn a_pad_in_any_slot_counts_as_connected() {
+        let mut setup = MultiplayerSetup::new(MatchMode::TwoPlayers);
+        // El caso que reportaba "SIN GAMEPAD": el mando está en la ranura 4.
+        setup.set_gamepad_slots([false, false, false, true]);
+        assert!(setup.any_gamepad(), "un mando en la ranura 4 tiene que contar");
+        assert_eq!(setup.connected_pad_slots(), vec![3]);
+        assert_eq!(setup.connected_pad_count(), 1);
+        assert!(setup.gamepad_slot_available(3));
+        assert_eq!(setup.gamepad_slot(0), Some(3));
+        assert!(setup.gamepad_available(0));
+        let summary = setup.gamepads_summary();
+        assert_eq!(summary.len(), 1, "{summary:?}");
+        assert!(summary[0].contains("PAD 1") && summary[0].contains("ranura 4"));
+    }
+
+    #[test]
+    fn no_pad_in_any_slot_leaves_the_summary_empty() {
+        let mut setup = MultiplayerSetup::new(MatchMode::TwoPlayers);
+        setup.set_gamepad_slots([false; GAMEPAD_SLOTS]);
+        assert!(!setup.any_gamepad());
+        assert_eq!(setup.connected_pad_count(), 0);
+        assert!(setup.connected_pad_slots().is_empty());
+        assert!(setup.gamepads_summary().is_empty());
+        assert!(!setup.gamepad_available(0));
+    }
+
+    #[test]
+    fn each_player_can_choose_its_pad_slot() {
+        let mut setup = MultiplayerSetup::new(MatchMode::TwoPlayers);
+        setup.set_gamepad_slots([true, true, true, false]);
+        assert_eq!(setup.gamepad_slot(0), Some(0));
+        assert_eq!(setup.gamepad_slot(1), Some(1));
+        assert!(setup.assign_gamepad(0, 2));
+        assert_eq!(setup.gamepad_slot(0), Some(2));
+        // Elegir la ranura que ya usa el otro jugador los intercambia.
+        let other = setup.gamepad_slot(1).expect("el jugador 2 tiene mando");
+        assert!(setup.assign_gamepad(0, other));
+        assert_eq!(setup.gamepad_slot(0), Some(other));
+        assert_eq!(setup.gamepad_slot(1), Some(2));
+        // Ranuras inválidas o desconectadas no se asignan.
+        assert!(!setup.assign_gamepad(0, GAMEPAD_SLOTS));
+        assert!(!setup.assign_gamepad(0, 3));
+        assert!(!setup.assign_gamepad(MAX_GAMEPADS, 0));
+    }
+
+    #[test]
+    fn disconnecting_a_pad_reassigns_the_player() {
+        let mut setup = MultiplayerSetup::new(MatchMode::TwoPlayers);
+        setup.set_gamepad_slots([true, true, false, false]);
+        assert!(setup.assign_gamepad(0, 1));
+        setup.set_gamepad_slots([true, false, false, false]);
+        assert_eq!(setup.gamepad_slot(0), Some(0));
+        assert_eq!(setup.connected_pad_count(), 1);
+        assert!(!setup
+            .gamepad_slot(1)
+            .is_some_and(|slot| !setup.gamepad_slot_available(slot)));
     }
 }
