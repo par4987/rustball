@@ -1,21 +1,25 @@
 # Rustball · Estado del proyecto
 
 Resumen verificable del juego de fútbol en Rust con contenido propio.
-Última verificación: **18/12/2026**.
+Última verificación completa: **18/12/2026**. Los números de abajo son el
+**último valor conocido** de esa fecha: la auditoría de arquitectura del
+19/12/2026 no los pudo re-ejecutar porque `cargo` estaba reservado por otros
+agentes en el mismo árbol. Para refrescarlos, correr el comando que acompaña a
+cada número.
 
 ## Verificación
 
 | Comprobación | Resultado |
 |---|---|
-| `cargo test --workspace --offline -- --list` | **2.636 tests** listados |
-| `cargo run -p rb-app --offline -- demo` | `Temporada 2026 · 734 equipos · 13212 jugadores · 70 competiciones` · Validación: OK |
-| `cargo run -p rb-app --offline -- snapshot target\shots_final` | **195 capturas BMP** en la raíz (menú, partido, HUD, tácticas, playbook, pelota parada, festejo, resumen, 13 cámaras y 3D) más una secuencia de 40 cuadros en `motion/` |
+| `cargo test --workspace --offline -- --list` | **2.636 tests** listados · último valor conocido 18/12/2026 |
+| `cargo run -p rb-app --offline -- demo` | `Temporada 2026 · 734 equipos · 13212 jugadores · 70 competiciones` · Validación: OK · último valor conocido 18/12/2026 |
+| `cargo run -p rb-app --offline -- snapshot target\shots_final` | **195 capturas BMP** en la raíz (menú, partido, HUD, tácticas, playbook, pelota parada, festejo, resumen, 13 cámaras y 3D) más una secuencia de 40 cuadros en `motion/` · último valor conocido 18/12/2026 |
 
 La suite completa se corre con `cargo test --workspace --offline`.
 
 ### Tests por crate
 
-| crate | tests listados |
+| crate | tests listados (último valor conocido 18/12/2026, de `cargo test --workspace --offline -- --list`) |
 |---|---|
 | `rb-core` | 16 |
 | `rb-data` | 187 |

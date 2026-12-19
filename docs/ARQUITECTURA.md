@@ -12,8 +12,10 @@ Convenciones de este documento:
 - Cada afirmación está respaldada por el código; se cita `archivo:línea` o el
   módulo/función que lo implementa.
 - Los números de línea son una foto del código leído al escribir este documento
-  (18/12/2026): varios crates están en edición concurrente, así que el nombre
-  del módulo o de la función citada al lado es la referencia estable.
+  (18/12/2026; los conteos de módulos, pantallas y submódulos del motor se
+  revisaron contra el código el 19/12/2026): varios crates están en edición
+  concurrente, así que el nombre del módulo o de la función citada al lado es
+  la referencia estable.
 - Lo que no se pudo determinar leyendo el código se marca explícitamente como
   **desconocido** en la última sección, en vez de inventarlo.
 - El detalle del motor de partido tiene su propio documento:
@@ -52,7 +54,7 @@ Cada arista sale del `Cargo.toml` del crate consumidor:
 | `rb-data` | `rb-core` | `crates/rb-data/Cargo.toml` |
 | `rb-comp` | `rb-core`, `rb-data` | `crates/rb-comp/Cargo.toml` |
 | `rb-sim` | `rb-core`, `rb-data`, `rb-comp` | `crates/rb-sim/Cargo.toml` |
-| `rb-render` | `rb-core` (+ `wgpu`, `winit`, `glam`, `pollster` de crates.io) | `crates/rb-render/Cargo.toml` |
+| `rb-render` | `rb-core` (+ `wgpu`, `winit` para el backend Linux, `glam` declarada sin uso, `pollster` y `softbuffer` no-Windows, de crates.io) | `crates/rb-render/Cargo.toml` |
 | `rb-audio` | *nadie* (sólo `std`) | `crates/rb-audio/Cargo.toml` |
 | `rb-ui` | `rb-core`, `rb-data`, `rb-comp`, `rb-sim` | `crates/rb-ui/Cargo.toml` |
 | `rb-app` | los 7 crates anteriores | `crates/rb-app/Cargo.toml` |
@@ -182,11 +184,14 @@ tácticos. Es el crate más grande y el corazón jugable
 | `training` | entrenamiento jugable y academia (`TrainingAcademy`, drills, arena libre) con la misma física | `crates/rb-sim/src/training.rs` |
 | `events` | eventos del partido (`MatchEventKind`, `CardKind`, `CardReason`, `GoalDisallowedReason`) | `crates/rb-sim/src/events.rs:8`, `:88`, `:105`, `:139` |
 
-El motor tiene tres submódulos privados que comparten sus campos internos,
-declarados con `#[path]` en `crates/rb-sim/src/engine.rs:40-49`:
+El motor tiene cinco submódulos privados que comparten sus campos internos,
+declarados con `#[path]` en `crates/rb-sim/src/engine.rs:51-72`:
 `engine_actions.rs` (acciones estilo PES), `engine_realism.rs` (recepción de
-pases, arqueros, apoyo y presión) y `engine_wave6.rs` (árbitro, precisión de
-pases, barridas, apuntado, saque del medio).
+pases, arqueros, apoyo y presión), `engine_wave6.rs` (árbitro, precisión de
+pases, barridas, apuntado, saque del medio), `engine_contact.rs` (barridas que
+tocan, separación de cuerpos y faltas derivadas del contacto real) y
+`scenario.rs` (estado inicial, objetivos y código de los escenarios de
+práctica).
 
 `rb-sim` depende de `rb-comp` porque el marcador del motor se convierte en
 `rb_comp::MatchResult` (`MatchScore::to_result`, `crates/rb-sim/src/engine.rs:256-263`).
@@ -198,11 +203,13 @@ software, armar la escena del partido, el HUD y los menús, abrir la ventana
 nativa y presentar el resultado por software o por GPU (`crates/rb-render/src/lib.rs:1-16`).
 
 Depende sólo de `rb-core` a nivel de crates del juego, más `wgpu`, `winit`,
-`glam` y `pollster` de crates.io (`crates/rb-render/Cargo.toml`). Importante:
-en el código actual **`winit` y `glam` están declarados pero no se usan** (no
-aparecen en `src/` ni en `examples/`); la ventana es Win32 por FFI directa y la
-GPU es `wgpu`. El comentario de `lib.rs` que dice "sin crates externos" quedó
-desactualizado respecto de `gpu.rs`.
+`glam`, `pollster` y `softbuffer` (sólo no-Windows) de crates.io
+(`crates/rb-render/Cargo.toml`). En el código actual `winit` y `softbuffer` sí
+se usan, en el backend de ventana de Linux (`crates/rb-render/src/window.rs:1409-1430`);
+**`glam` está declarada y no se usa** (no aparece en `src/` ni en `examples/`).
+En Windows la ventana es Win32 por FFI directa y la GPU es `wgpu`. El comentario
+de `lib.rs` que dice "sin crates externos" quedó desactualizado respecto de
+`gpu.rs` y del backend Linux.
 
 | módulo | qué aporta | referencias |
 |---|---|---|
@@ -213,7 +220,7 @@ desactualizado respecto de `gpu.rs`.
 | `raster3d` | rasterizador 3D por software: mallas, z-buffer, culling, iluminación, recorte del plano cercano | `crates/rb-render/src/raster3d.rs:165`, `:454`, `:880` |
 | `model3d` | modelos low-poly desde primitivas (jugador humanoide) | `crates/rb-render/src/model3d.rs` |
 | `gpu` | contexto `wgpu`: `GpuContext`, `GpuPresenter`, `GpuVertex`, conversión de mallas y post-proceso en el shader de presentación | `crates/rb-render/src/gpu.rs:7`, `:672`, `:903`, `:1053`, `:1341`, `:1584`, `:484` |
-| `window` | ventana Win32 nativa (FFI `user32`/`gdi32`/`kernel32`), eventos de entrada, presentación DIB | `crates/rb-render/src/window.rs:18`, `:162`, `:189`, `:195`, `:1188` |
+| `window` | ventana nativa: Win32 por FFI (`user32`/`gdi32`/`kernel32`) con presentación DIB, y backend Linux sobre `winit`/`softbuffer`; eventos de entrada | `crates/rb-render/src/window.rs:18`, `:162`, `:189`, `:195`, `:1188`, `:1409-1430` |
 | `hud`, `hud_modern` | HUD por widgets y HUD híbrido moderno (cursor, anillo, radar) | `crates/rb-render/src/hud.rs`, `crates/rb-render/src/hud_modern.rs` |
 | `menu`, `menu_match` | lenguaje visual de menús y fondo animado de fútbol | `crates/rb-render/src/menu.rs`, `crates/rb-render/src/menu_match.rs` |
 | `presentation` | festejo, tarjetas, sustitución, flash de gol, transición, intro, repetición, momentos | `crates/rb-render/src/presentation.rs:66`, `:227`, `:564`, `:727`, `:1015`, `:1369` |
@@ -250,7 +257,7 @@ mundo, la pantalla actual y los borradores; `ScreenView` describe qué mostrar
 
 | módulo | qué aporta | referencias |
 |---|---|---|
-| `screen` | `Mode`, `Screen` (47 pantallas), `AppState`, `Action`/`Command`/`MenuItem`, `activate`, `ALL_SCREENS` | `crates/rb-ui/src/screen.rs:39`, `:77`, `:311`, `:239`, `:414`, `:438`, `:567`, `:2063` |
+| `screen` | `Mode`, `Screen` (55 pantallas), `AppState`, `Action`/`Command`/`MenuItem`, `activate`, `ALL_SCREENS` | `crates/rb-ui/src/screen.rs:39`, `:77`, `:311`, `:239`, `:414`, `:438`, `:567`, `:2063` |
 | `view` | `ScreenView`: contrato entre la lógica y cualquier frontend (título, detalle, menú, mensaje, prompt) | `crates/rb-ui/src/view.rs:21`, `:76` |
 | `hub`, `main_menu` | modelo visual de menús: tarjetas, grilla, foco, transición, panel de estado y atajos | `crates/rb-ui/src/hub.rs:15`, `:425`; `crates/rb-ui/src/main_menu.rs:295` |
 | `career`, `career_events` | carrera de técnico multi-temporada (avance por jornadas, mercado, objetivos, pasaje de temporada) y la semana de trabajo: decisiones, charla, cuerpo técnico, confianza de la dirigencia y ofertas de selecciones | `crates/rb-ui/src/career.rs`; `crates/rb-ui/src/career_events.rs` |
@@ -262,7 +269,7 @@ mundo, la pantalla actual y los borradores; `ScreenView` describe qué mostrar
 | `editor`, `edit_fields`, `fields` | operaciones de edición sobre `World`, catálogos de campos editables y parseo/validación de valores | `crates/rb-ui/src/editor.rs`; `crates/rb-ui/src/edit_fields.rs`; `crates/rb-ui/src/fields.rs` |
 | `picker`, `save`, `settings`, `kits`, `coach`, `text` | selectores masivos, guardado/carga, ajustes, elección de kits, entrenador rival y utilidades de texto | `crates/rb-ui/src/picker.rs`; `crates/rb-ui/src/save.rs`; `crates/rb-ui/src/settings.rs`; `crates/rb-ui/src/kits.rs`; `crates/rb-ui/src/coach.rs` |
 
-Los 34 módulos se declaran en `crates/rb-ui/src/lib.rs:7-40` y se reexportan en
+Los 38 módulos se declaran en `crates/rb-ui/src/lib.rs:7-44` y se reexportan en
 el resto del archivo; el frontend sólo consume esa API pública.
 
 ### 3.8 `rb-app` — el binario
@@ -284,7 +291,7 @@ la CLI.
 | `player_model`, `player_rig`, `player_anim`, `player_layers`, `scene3d` | malla 3D del jugador, esqueleto, animación, capas y dibujo 3D compartido entre escenas | `crates/rb-app/src/player_model.rs`; `crates/rb-app/src/player_rig.rs`; `crates/rb-app/src/player_anim.rs`; `crates/rb-app/src/player_layers.rs`; `crates/rb-app/src/scene3d.rs` |
 | `hud_rules`, `setpiece_ui`, `kit_setup`, `formation_screen`, `display`, `audio_settings` | HUD de reglamento, UI de pelota parada, editor de equipaciones, pantalla de formación, configuración de pantalla y de audio | `crates/rb-app/src/hud_rules.rs`; `crates/rb-app/src/setpiece_ui.rs`; `crates/rb-app/src/kit_setup.rs`; `crates/rb-app/src/formation_screen.rs`; `crates/rb-app/src/display.rs`; `crates/rb-app/src/audio_settings.rs` |
 
-Los 19 módulos se declaran en `crates/rb-app/src/main.rs:3-21`.
+Los 20 módulos se declaran en `crates/rb-app/src/main.rs:3-22`.
 
 ---
 
@@ -503,7 +510,7 @@ para el partido del equipo propio y el rápido para el resto
 
 ### 6.4 UI (`rb-ui` + frontends en `rb-app`)
 
-- **Máquina de estados.** `AppState` + `Screen` (47 pantallas) + `Mode`
+- **Máquina de estados.** `AppState` + `Screen` (55 pantallas) + `Mode`
   (`crates/rb-ui/src/screen.rs:39-109`, `:567`), resuelta en `activate`
   (`:2063`).
 - **Contrato de vista.** `ScreenView` (`crates/rb-ui/src/view.rs:21`) permite
@@ -558,9 +565,11 @@ para el partido del equipo propio y el rápido para el resto
   bucle principal. El comportamiento fino de funciones internas gigantes
   (`compute_target`, `owner_decision`, `move_players`) está documentado por sus
   comentarios y por los tests del propio archivo, no por una lectura completa.
-- **Uso real de todas las dependencias declaradas**: `winit` y `glam` figuran en
-  `crates/rb-render/Cargo.toml` pero no se encontraron usos en `src/` ni en
-  `examples/`; si algún build o feature las usa, no se pudo determinar.
+- **Uso real de todas las dependencias declaradas**: `glam` figura en
+  `crates/rb-render/Cargo.toml` sin usos en `src/` ni en `examples/`; `winit` y
+  `softbuffer` sí se usan, en el backend de ventana de Linux
+  (`crates/rb-render/src/window.rs:1409-1430`). Si algún build o feature usa
+  `glam`, no se pudo determinar.
 - **Comentarios desactualizados**: `crates/rb-render/src/lib.rs:3-5` dice que el
   render no usa crates externos, pero `gpu.rs` usa `wgpu`; este documento sigue
   al código, no al comentario.
