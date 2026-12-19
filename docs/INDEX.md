@@ -3,6 +3,10 @@
 Todo lo que vive en `docs/`. Las capturas y GIFs están en `media/` (GIFs
 cortos para redes en `media/social/`). Estado revisado: 18/12/2026.
 
+## Historial del proyecto
+
+- [CHANGELOG.md](../CHANGELOG.md) — **en la raíz del repositorio**: evolución del proyecto por área a partir del historial de git (motor, reglas, IA, render, audio, UI, datos, modos, selecciones, plataforma y documentación) y estado actual.
+
 ## Arquitectura y motor
 
 - [ARQUITECTURA.md](ARQUITECTURA.md) — los 8 crates, dependencias sin ciclos, módulos principales y flujo de datos de un frame y de un partido completo.
