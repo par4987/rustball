@@ -14044,7 +14044,12 @@ mod tests {
     #[test]
     fn a_breaking_forward_attacks_beyond_the_offside_line() {
         let mut e = offside_scene(104);
-        let runner = 1;
+        // Un delantero de verdad: con un defensor la línea se coordina con el
+        // balón en campo propio y el arranque no llega al espacio.
+        let runner = (0..e.teams[0].players.len())
+            .find(|&i| e.teams[0].players[i].position.is_forward())
+            .expect("el plantel tiene delanteros");
+        e.teams[0].players[runner].on_pitch = true;
         e.teams[0].players[runner].role = crate::ai::AiRole::Attacker;
         e.teams[0].players[runner].formation_slot = 9;
         e.teams[0].players[runner].pos = Vec2::new(70.0, 34.0);
@@ -21774,11 +21779,22 @@ mod tests {
         e.keeper_backpass = [true, true];
         // Un cabezazo en el área: el arquero puede tomarla con las manos.
         let player = e.pick_player(0, |p| !p.is_goalkeeper()).unwrap();
-        e.teams[0].players[player].pos = Vec2::new(50.0, 34.0);
-        e.ball.pos = Vec2::new(50.2, 34.0);
-        e.ball.height = 1.8;
-        e.ball.velocity = Vec2::new(2.0, 0.0);
-        e.try_header();
+        // La ejecución del cabezazo es probabilística: se insiste (acotado)
+        // hasta que conecte, que es lo que la prueba mira. Un intento fallido
+        // no toca el balón y no cambia nada.
+        let mut headed = false;
+        for _ in 0..64 {
+            e.teams[0].players[player].pos = Vec2::new(50.0, 34.0);
+            e.ball.pos = Vec2::new(50.2, 34.0);
+            e.ball.height = 1.8;
+            e.ball.velocity = Vec2::new(2.0, 0.0);
+            e.try_header();
+            if e.stats.headers[0] > 0 {
+                headed = true;
+                break;
+            }
+        }
+        assert!(headed, "algún intento debe conectar el cabezazo");
         assert_eq!(e.keeper_backpass, [false, false]);
     }
 
