@@ -817,4 +817,195 @@ mod tests {
         assert_eq!(e.teams[0].subs_used, 1);
         assert_eq!(e.remaining_substitutions(0), e.teams[0].max_subs - 1);
     }
+
+    /// Un suplente de campo del banco.
+    fn bench_outfield(e: &MatchEngine, team: usize) -> usize {
+        *e.teams[team]
+            .bench_indices()
+            .iter()
+            .find(|i| !e.teams[team].players[**i].is_goalkeeper())
+            .expect("hay suplentes de campo")
+    }
+
+    #[test]
+    fn standard_rules_give_five_changes_and_one_leaves_four() {
+        let mut e = engine(15);
+        assert_eq!(e.teams[0].max_subs, 5, "reglas estándar: 5 cambios");
+        assert_eq!(e.teams[0].bench_size, 12, "banco de 12");
+        assert_eq!(e.remaining_substitutions(0), 5);
+        let out = outfield(&e, 0);
+        let incoming = bench_outfield(&e, 0);
+        e.substitute(
+            0,
+            e.teams[0].players[out].player_id,
+            e.teams[0].players[incoming].player_id,
+        )
+        .unwrap();
+        // Un cambio consume UN cupo, no la ventana entera.
+        assert_eq!(e.teams[0].subs_used, 1);
+        assert_eq!(e.remaining_substitutions(0), 4);
+    }
+
+    #[test]
+    fn five_changes_are_accepted_and_the_sixth_is_rejected() {
+        let mut e = engine(16);
+        for expected_remaining in (0..5).rev() {
+            let out = outfield(&e, 0);
+            let incoming = bench_outfield(&e, 0);
+            e.substitute(
+                0,
+                e.teams[0].players[out].player_id,
+                e.teams[0].players[incoming].player_id,
+            )
+            .unwrap();
+            assert_eq!(e.remaining_substitutions(0), expected_remaining);
+        }
+        let out = outfield(&e, 0);
+        let incoming = bench_outfield(&e, 0);
+        let error = e
+            .substitute(
+                0,
+                e.teams[0].players[out].player_id,
+                e.teams[0].players[incoming].player_id,
+            )
+            .unwrap_err();
+        assert!(error.contains("no quedan sustituciones"), "{error}");
+        assert_eq!(e.teams[0].subs_used, 5);
+    }
+
+    #[test]
+    fn a_keeper_comes_in_only_for_the_keeper() {
+        let mut e = engine(17);
+        let keeper = e.teams[0].goalkeeper_index().unwrap();
+        let bench_keeper = e.teams[0]
+            .bench_indices()
+            .into_iter()
+            .find(|i| e.teams[0].players[*i].is_goalkeeper())
+            .expect("el banco tiene un arquero");
+        e.substitute(
+            0,
+            e.teams[0].players[keeper].player_id,
+            e.teams[0].players[bench_keeper].player_id,
+        )
+        .unwrap();
+        assert_eq!(e.teams[0].goalkeepers_on_pitch(), 1);
+        assert_eq!(e.teams[0].subs_used, 1);
+        // Otro arquero del banco no entra por un jugador de campo.
+        let Some(other_keeper) = e.teams[0]
+            .bench_indices()
+            .into_iter()
+            .find(|i| e.teams[0].players[*i].is_goalkeeper())
+        else {
+            return;
+        };
+        let field_out = outfield(&e, 0);
+        assert!(e
+            .substitute(
+                0,
+                e.teams[0].players[field_out].player_id,
+                e.teams[0].players[other_keeper].player_id,
+            )
+            .is_err());
+        assert_eq!(e.teams[0].subs_used, 1, "el rechazo no consume un cambio");
+    }
+
+    #[test]
+    fn a_change_with_the_ball_in_play_is_rejected() {
+        let mut e = engine(18);
+        e.phase = MatchPhase::Playing;
+        let out = outfield(&e, 0);
+        let incoming = bench_outfield(&e, 0);
+        let error = e
+            .substitute(
+                0,
+                e.teams[0].players[out].player_id,
+                e.teams[0].players[incoming].player_id,
+            )
+            .unwrap_err();
+        assert!(error.contains("detenido"), "{error}");
+        assert_eq!(e.teams[0].subs_used, 0);
+        assert!(e.quick_substitution(0).is_none());
+    }
+
+    #[test]
+    fn a_change_at_a_stoppage_is_accepted() {
+        let mut e = engine(19);
+        e.phase = MatchPhase::Restart {
+            kind: RestartKind::ThrowIn,
+            team: 0,
+        };
+        assert!(e.substitutions_allowed());
+        let out = outfield(&e, 0);
+        let incoming = bench_outfield(&e, 0);
+        e.substitute(
+            0,
+            e.teams[0].players[out].player_id,
+            e.teams[0].players[incoming].player_id,
+        )
+        .unwrap();
+        assert_eq!(e.teams[0].subs_used, 1);
+        // El entretiempo también es una interrupción.
+        e.phase = MatchPhase::HalfTime;
+        assert!(e.substitutions_allowed());
+        // Y la pausa previa al alargue.
+        e.phase = MatchPhase::ExtraTimeBreak;
+        assert!(e.substitutions_allowed());
+    }
+
+    #[test]
+    fn the_ai_never_rotates_the_human_team() {
+        let mut e = engine(5);
+        assert!(e.set_human_team_slot(0, Some(0)));
+        let team_id = e.teams[0].team_id;
+        let mut seen = 0usize;
+        let mut forced = 0usize;
+        while !e.finished() {
+            let hurt_before: Vec<_> = e.teams[0]
+                .players
+                .iter()
+                .filter(|p| p.on_pitch && !p.sent_off && p.must_leave())
+                .map(|p| p.player_id)
+                .collect();
+            e.step(FIXED_DT);
+            for event in &e.events[seen..] {
+                let MatchEventKind::Substitution { team, out, .. } = &event.kind else {
+                    continue;
+                };
+                if *team != team_id {
+                    continue;
+                }
+                let was_forced = hurt_before.contains(out)
+                    || e.teams[0]
+                        .players
+                        .iter()
+                        .find(|p| p.player_id == *out)
+                        .map(|p| p.must_leave())
+                        .unwrap_or(false);
+                assert!(
+                    was_forced,
+                    "cambio automático no pedido del equipo humano: {event:?}"
+                );
+                forced += 1;
+            }
+            seen = e.events.len();
+        }
+        assert_eq!(usize::from(e.teams[0].subs_used), forced);
+    }
+
+    #[test]
+    fn the_ai_still_rotates_a_team_without_humans() {
+        let mut e = engine(5);
+        e.simulate_to_end();
+        assert!(e.teams[0].subs_used > 0, "la IA rival sigue rotando");
+    }
+
+    #[test]
+    fn attach_ai_coach_refuses_the_human_team() {
+        let mut e = engine(21);
+        assert!(e.set_human_team_slot(0, Some(0)));
+        assert!(!e.attach_ai_coach(0), "el equipo humano no recibe IA");
+        assert!(!e.has_ai_coach(0));
+        assert!(e.attach_ai_coach(1));
+        assert!(e.has_ai_coach(1));
+    }
 }

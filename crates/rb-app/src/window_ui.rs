@@ -7689,7 +7689,9 @@ impl PauseMenu {
             PauseView::Main => match self.cursor {
                 0 => PauseAction::Resume,
                 1 => {
-                    if engine.remaining_substitutions(team) == 0 {
+                    if !engine.substitutions_allowed() {
+                        self.message = Some("Sólo se puede cambiar con el juego detenido.".into());
+                    } else if engine.remaining_substitutions(team) == 0 {
                         self.message = Some("No quedan sustituciones.".into());
                     } else if engine.teams[team].bench_indices().is_empty() {
                         self.message = Some("No hay jugadores en el banco.".into());
@@ -22022,7 +22024,6 @@ mod tests {
     #[test]
     fn pause_menu_navigates_and_subs() {
         let mut engine = engine_for_pause();
-        engine.phase = rb_sim::MatchPhase::Playing;
         let mut menu = PauseMenu::new();
         assert_eq!(menu.view, PauseView::Main);
         menu.cursor = 1;
@@ -22035,6 +22036,69 @@ mod tests {
         assert_eq!(engine.teams[0].subs_used, subs_before + 1);
         assert_eq!(menu.view, PauseView::Main);
         assert!(menu.back());
+    }
+
+    #[test]
+    fn pause_menu_refuses_subs_while_the_ball_is_in_play() {
+        let mut engine = engine_for_pause();
+        engine.phase = rb_sim::MatchPhase::Playing;
+        let mut menu = PauseMenu::new();
+        menu.cursor = 1;
+        menu.activate(&mut engine);
+        assert_eq!(menu.view, PauseView::Main, "no abre la lista de cambios");
+        assert_eq!(
+            menu.message.as_deref(),
+            Some("Sólo se puede cambiar con el juego detenido.")
+        );
+    }
+
+    #[test]
+    fn pause_menu_allows_subs_at_a_stoppage() {
+        let mut engine = engine_for_pause();
+        // Entretiempo: interrupción del juego.
+        engine.phase = rb_sim::MatchPhase::HalfTime;
+        let mut menu = PauseMenu::new();
+        menu.cursor = 1;
+        menu.activate(&mut engine);
+        assert_eq!(menu.view, PauseView::SubsOut);
+        assert!(menu.message.is_none());
+    }
+
+    #[test]
+    fn pause_menu_keeps_the_remaining_changes_count_after_one_sub() {
+        let mut engine = engine_for_pause();
+        let before = engine.remaining_substitutions(0);
+        assert!(before >= 2);
+        let out = subs_out_indices(&engine, 0)
+            .into_iter()
+            .find(|index| !engine.teams[0].players[*index].is_goalkeeper())
+            .expect("hay jugadores de campo");
+        let incoming = engine.teams[0]
+            .bench_indices()
+            .into_iter()
+            .find(|index| !engine.teams[0].players[*index].is_goalkeeper())
+            .expect("hay suplentes de campo");
+        let mut menu = PauseMenu::new();
+        menu.cursor = 1;
+        menu.activate(&mut engine); // Main -> elegir quién sale
+        menu.cursor = subs_out_indices(&engine, 0)
+            .iter()
+            .position(|index| *index == out)
+            .unwrap();
+        menu.activate(&mut engine); // elegir quién entra
+        menu.cursor = engine.teams[0]
+            .bench_indices()
+            .iter()
+            .position(|index| *index == incoming)
+            .unwrap();
+        let subs_before = engine.teams[0].subs_used;
+        menu.activate(&mut engine); // cambio
+        assert_eq!(engine.teams[0].subs_used, subs_before + 1);
+        assert_eq!(engine.remaining_substitutions(0), before - 1);
+        // Y todavía se puede volver a entrar al menú de cambios.
+        menu.cursor = 1;
+        menu.activate(&mut engine);
+        assert_eq!(menu.view, PauseView::SubsOut);
     }
 
     #[test]
@@ -22196,7 +22260,42 @@ mod tests {
         menu.cursor = 1;
         menu.activate(&mut engine);
         assert_eq!(menu.view, PauseView::Main);
-        assert!(menu.message.is_some());
+        assert_eq!(
+            menu.message.as_deref(),
+            Some("No quedan sustituciones.")
+        );
+    }
+
+    #[test]
+    fn pause_menu_reports_no_subs_left_after_five_changes() {
+        let mut engine = engine_for_pause();
+        for expected_remaining in (0..5).rev() {
+            let out = subs_out_indices(&engine, 0)
+                .into_iter()
+                .find(|index| !engine.teams[0].players[*index].is_goalkeeper())
+                .expect("hay jugadores de campo");
+            let incoming = engine.teams[0]
+                .bench_indices()
+                .into_iter()
+                .find(|index| !engine.teams[0].players[*index].is_goalkeeper())
+                .expect("hay suplentes de campo");
+            engine
+                .substitute(
+                    0,
+                    engine.teams[0].players[out].player_id,
+                    engine.teams[0].players[incoming].player_id,
+                )
+                .unwrap();
+            assert_eq!(engine.remaining_substitutions(0), expected_remaining);
+        }
+        let mut menu = PauseMenu::new();
+        menu.cursor = 1;
+        menu.activate(&mut engine);
+        assert_eq!(menu.view, PauseView::Main);
+        assert_eq!(
+            menu.message.as_deref(),
+            Some("No quedan sustituciones.")
+        );
     }
 
     #[test]

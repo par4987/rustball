@@ -2182,6 +2182,23 @@ impl MatchEngine {
             .unwrap_or(0)
     }
 
+    /// ¿Se puede hacer un cambio ahora mismo?
+    ///
+    /// En fútbol sólo se cambia con el juego detenido: balón fuera de juego,
+    /// pelota parada, saque de inicio o entretiempo. Con el balón en juego no
+    /// hay cambio, y tampoco en la tanda de penales ni con el partido terminado.
+    pub fn substitutions_allowed(&self) -> bool {
+        match self.phase {
+            MatchPhase::Kickoff { .. }
+            | MatchPhase::Restart { .. }
+            | MatchPhase::Penalty { .. }
+            | MatchPhase::SetPiece { .. }
+            | MatchPhase::HalfTime
+            | MatchPhase::ExtraTimeBreak => true,
+            MatchPhase::Playing | MatchPhase::Shootout | MatchPhase::Finished => false,
+        }
+    }
+
     /// Jugadores disponibles en el banco de un equipo.
     pub fn bench_players(&self, team: usize) -> Vec<PlayerId> {
         self.teams
@@ -2204,6 +2221,9 @@ impl MatchEngine {
     ) -> Result<(), String> {
         if team >= 2 {
             return Err("equipo inválido".into());
+        }
+        if !self.substitutions_allowed() {
+            return Err("sólo se puede cambiar con el juego detenido".into());
         }
         let out_index = self.teams[team]
             .players
@@ -2243,7 +2263,10 @@ impl MatchEngine {
     /// Sustitución automática razonable: el más cansado por el mejor del banco.
     /// Devuelve (sale, entra) si se hizo.
     pub fn quick_substitution(&mut self, team: usize) -> Option<(PlayerId, PlayerId)> {
-        if team >= 2 || self.teams[team].subs_used >= self.teams[team].max_subs {
+        if team >= 2
+            || !self.substitutions_allowed()
+            || self.teams[team].subs_used >= self.teams[team].max_subs
+        {
             return None;
         }
         let bench = self.teams[team].bench_indices();
@@ -12965,6 +12988,13 @@ impl MatchEngine {
                 .enumerate()
                 .find(|(_, p)| p.on_pitch && !p.sent_off && p.must_leave())
                 .map(|(i, p)| (i, p.stamina, p.overall()));
+            // El equipo humano decide sus propios cambios: la IA no le toca el
+            // banco por cansancio ni por rotación. La única excepción es la
+            // sustitución forzada por lesión grave, que el jugador no puede
+            // evitar y se avisa con su evento.
+            if hurt.is_none() && self.team_is_human(t) {
+                continue;
+            }
             let tired = hurt.or_else(|| {
                 self.teams[t]
                     .players
@@ -16001,7 +16031,6 @@ mod tests {
     fn substituted_human_player_is_replaced() {
         let mut e = engine(CompetitionRules::standard(), 85);
         assert!(e.set_human_slot(0, 0, None));
-        e.phase = MatchPhase::Playing;
         let out = e.controlled_player(0).unwrap();
         let incoming = e
             .bench_players(0)
@@ -16016,6 +16045,7 @@ mod tests {
             })
             .expect("hay suplente de campo");
         e.substitute(0, out, incoming).unwrap();
+        e.phase = MatchPhase::Playing;
         e.apply_human(0.0);
         let now = e.controlled_player(0).expect("hay jugador controlado");
         assert_ne!(now, out, "el control sigue a un jugador en cancha");
