@@ -115,6 +115,7 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use crate::commentary::CommentaryLine;
+use crate::lines::{Json, JsonParser};
 use crate::narrative::NarrativeCategory;
 use crate::settings::{DEFAULT_COMMENTARY_SPEED, MAX_COMMENTARY_SPEED, MIN_COMMENTARY_SPEED};
 use crate::stadium::StadiumEvent;
@@ -361,6 +362,247 @@ impl TtsProvider for SilentTts {
     fn synthesize(&mut self, _text: &str, _sample_rate: u32) -> Option<Vec<f32>> {
         None
     }
+}
+
+/// Voz pregrabada: frases ya grabadas en WAV, elegidas por un manifiesto.
+///
+/// Es un [`TtsProvider`] más: `synthesize` normaliza el texto con
+/// [`normalize_text`], busca la clave en el manifiesto, carga y decodifica el
+/// WAV (o los WAV de sus fragmentos, en secuencia) y devuelve el PCM listo para
+/// el mezclador. Si la frase no está (o el WAV falta o no es válido), delega en
+/// el proveedor de respaldo, que es el motor que ya hubiera elegido el juego
+/// (Piper, SAPI o texto): la voz pregrabada se suma, nunca rompe el relato.
+///
+/// # Manifiesto
+///
+/// `manifest.json` dentro de la carpeta de clips: un objeto JSON que mapea la
+/// frase a un archivo WAV, o a una lista de WAV que se reproducen en secuencia
+/// (útil para frases armadas con fragmentos, como un apellido):
+///
+/// ```json
+/// {
+///   "¡Gol!": "gol.wav",
+///   "Gol de Pérez": ["gol_de.wav", "perez.wav"],
+///   "Pérez": "nombres/perez.wav"
+/// }
+/// ```
+///
+/// Las claves se normalizan al cargar, así que el manifiesto puede escribirse
+/// con espacios de más. Las rutas son relativas a la carpeta de clips y no
+/// pueden salirse de ella (`..`, absolutas o unidades se ignoran). Un
+/// manifiesto ausente o inválido deja el proveedor vacío sin entrar en pánico;
+/// las entradas inválidas se ignoran una por una.
+///
+/// # Uso
+///
+/// ```no_run
+/// use rb_audio::{PrerecordedVoice, TtsProvider};
+///
+/// // La carpeta por defecto es tools/voice/clips (relativa al directorio actual).
+/// let mut voice = PrerecordedVoice::from_default_dir();
+/// if let Some(samples) = voice.synthesize("¡Gol!", 44_100) {
+///     // samples es PCM mono en [-1, 1] listo para el bus de voz.
+///     assert!(!samples.is_empty());
+/// }
+/// ```
+pub struct PrerecordedVoice {
+    /// Carpeta donde viven el manifiesto y los WAV.
+    clips_dir: PathBuf,
+    /// Frase normalizada -> archivos WAV, en orden de reproducción.
+    entries: HashMap<String, Vec<String>>,
+    /// Motor que sintetiza cuando la frase no está pregrabada.
+    fallback: Option<Box<dyn TtsProvider>>,
+}
+
+impl PrerecordedVoice {
+    /// Carpeta por defecto de los clips, relativa al directorio actual.
+    pub const DEFAULT_DIR: &'static str = "tools/voice/clips";
+
+    /// Nombre del manifiesto dentro de la carpeta de clips.
+    pub const MANIFEST_FILE: &'static str = "manifest.json";
+
+    /// Carga el manifiesto de `clips_dir` (vacío si no existe o es inválido).
+    ///
+    /// Los WAV no se leen acá: se cargan al pedir la frase, así cambiar un clip
+    /// no obliga a recargar el manifiesto.
+    pub fn new(clips_dir: impl Into<PathBuf>) -> Self {
+        let mut voice = Self {
+            clips_dir: clips_dir.into(),
+            entries: HashMap::new(),
+            fallback: None,
+        };
+        voice.reload();
+        voice
+    }
+
+    /// Proveedor con la carpeta por defecto ([`Self::DEFAULT_DIR`]).
+    pub fn from_default_dir() -> Self {
+        Self::new(Self::DEFAULT_DIR)
+    }
+
+    /// Agrega el motor de respaldo (lo que se usa cuando la frase no está).
+    pub fn with_fallback(mut self, fallback: Box<dyn TtsProvider>) -> Self {
+        self.fallback = Some(fallback);
+        self
+    }
+
+    /// Cambia el motor de respaldo.
+    pub fn set_fallback(&mut self, fallback: Box<dyn TtsProvider>) {
+        self.fallback = Some(fallback);
+    }
+
+    /// Carpeta de clips configurada.
+    pub fn clips_dir(&self) -> &Path {
+        &self.clips_dir
+    }
+
+    /// Ruta del manifiesto dentro de la carpeta de clips.
+    pub fn manifest_path(&self) -> PathBuf {
+        self.clips_dir.join(Self::MANIFEST_FILE)
+    }
+
+    /// Frases pregrabadas disponibles.
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    /// ¿No hay ninguna frase cargada?
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    /// ¿La frase está pregrabada? (se normaliza igual que al buscar)
+    pub fn contains(&self, phrase: &str) -> bool {
+        self.entries.contains_key(&normalize_text(phrase))
+    }
+
+    /// Frases pregrabadas (ya normalizadas), en orden arbitrario.
+    pub fn phrases(&self) -> impl Iterator<Item = &str> {
+        self.entries.keys().map(String::as_str)
+    }
+
+    /// Vuelve a leer el manifiesto desde disco.
+    ///
+    /// Nunca falla: si el archivo no está o no es un manifiesto válido queda
+    /// vacío. Es lo que se llama al arrancar o al cambiar la carpeta de clips.
+    pub fn reload(&mut self) {
+        self.entries = load_prerecorded_manifest(&self.manifest_path());
+    }
+
+    /// Cambia la carpeta de clips y recarga su manifiesto.
+    pub fn set_clips_dir(&mut self, clips_dir: impl Into<PathBuf>) {
+        self.clips_dir = clips_dir.into();
+        self.reload();
+    }
+
+    /// Sintetiza sólo con los clips, sin tocar el respaldo.
+    ///
+    /// Devuelve `None` si la frase no está o si algún WAV de la secuencia no se
+    /// puede leer o decodificar: mejor el respaldo que una frase a medias.
+    pub fn synthesize_clip(&self, text: &str, sample_rate: u32) -> Option<Vec<f32>> {
+        let files = self.entries.get(&normalize_text(text))?;
+        let sample_rate = sample_rate.max(1);
+        // Silencio entre fragmentos, como entre el prefijo y la frase.
+        let gap = (VOICE_SEGMENT_GAP_SECONDS * sample_rate as f32).round() as usize;
+        let mut samples = Vec::new();
+        for (index, file) in files.iter().enumerate() {
+            let relative = relative_clip_path(file)?;
+            let bytes = std::fs::read(self.clips_dir.join(relative)).ok()?;
+            let decoded = decode_wav(&bytes)?;
+            if index > 0 && gap > 0 {
+                samples.extend(std::iter::repeat(0.0).take(gap));
+            }
+            samples.extend(resample_linear(
+                &decoded.samples,
+                decoded.sample_rate,
+                sample_rate,
+            ));
+        }
+        (!samples.is_empty()).then_some(samples)
+    }
+}
+
+impl TtsProvider for PrerecordedVoice {
+    fn name(&self) -> &'static str {
+        "prerecorded"
+    }
+
+    fn synthesize(&mut self, text: &str, sample_rate: u32) -> Option<Vec<f32>> {
+        if let Some(samples) = self.synthesize_clip(text, sample_rate) {
+            return Some(samples);
+        }
+        self.fallback.as_mut()?.synthesize(text, sample_rate)
+    }
+}
+
+impl std::fmt::Debug for PrerecordedVoice {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PrerecordedVoice")
+            .field("clips_dir", &self.clips_dir)
+            .field("phrases", &self.entries.len())
+            .field("fallback", &self.fallback.as_ref().map(|fallback| fallback.name()))
+            .finish()
+    }
+}
+
+/// Lee y valida el manifiesto de voz pregrabada.
+///
+/// Es tolerante a propósito: sin archivo, JSON roto, raíz que no es objeto o
+/// entradas con valores que no son texto/lista de texto devuelven lo que se
+/// pudo leer (posiblemente nada). Nunca entra en pánico por contenido.
+fn load_prerecorded_manifest(path: &Path) -> HashMap<String, Vec<String>> {
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return HashMap::new();
+    };
+    let Ok(root) = JsonParser::parse(&text) else {
+        return HashMap::new();
+    };
+    let Some(entries) = root.as_object() else {
+        return HashMap::new();
+    };
+    let mut manifest = HashMap::new();
+    for (phrase, value) in entries {
+        let key = normalize_text(phrase);
+        if key.is_empty() {
+            continue;
+        }
+        let files: Option<Vec<String>> = match value {
+            Json::String(file) => Some(vec![file.clone()]),
+            Json::Array(items) => items
+                .iter()
+                .map(|item| item.as_str().map(str::to_string))
+                .collect(),
+            _ => None,
+        };
+        let Some(files) = files.filter(|files| !files.is_empty()) else {
+            continue;
+        };
+        // Una ruta que se sale de la carpeta invalida la entrada entera.
+        if files.iter().any(|file| relative_clip_path(file).is_none()) {
+            continue;
+        }
+        manifest.insert(key, files);
+    }
+    manifest
+}
+
+/// Convierte un nombre del manifiesto en una ruta relativa segura.
+///
+/// Sólo acepta componentes normales: ni absolutas, ni `..`, ni unidades de
+/// Windows. Así un manifiesto no puede hacer leer archivos fuera de la carpeta
+/// de clips.
+fn relative_clip_path(name: &str) -> Option<PathBuf> {
+    if name.trim().is_empty() {
+        return None;
+    }
+    let mut path = PathBuf::new();
+    for component in Path::new(name).components() {
+        match component {
+            std::path::Component::Normal(part) => path.push(part),
+            _ => return None,
+        }
+    }
+    (!path.as_os_str().is_empty()).then_some(path)
 }
 
 /// Caché LRU de PCM sintetizado, por texto normalizado.
@@ -3825,5 +4067,201 @@ mod tests {
         assert_eq!(engine.prewarm(&plan), 0);
         assert_eq!(engine.prewarm_stats(), PrewarmStats::default());
         assert!(engine.cache().is_empty());
+    }
+
+    // -----------------------------------------------------------------------
+    // Voz pregrabada
+    // -----------------------------------------------------------------------
+
+    /// Escribe un WAV sintético de 4 muestras constantes a 8 kHz.
+    fn write_clip(dir: &Path, name: &str, value: f32) {
+        let path = dir.join(name);
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).expect("carpeta del clip");
+        }
+        let wav = crate::wav::encode_wav(&[value; 4], 8_000);
+        std::fs::write(path, wav).expect("WAV sintético");
+    }
+
+    /// Escribe el manifiesto de la carpeta de clips.
+    fn write_manifest(dir: &Path, json: &str) {
+        std::fs::write(dir.join(PrerecordedVoice::MANIFEST_FILE), json)
+            .expect("manifiesto de voz");
+    }
+
+    #[test]
+    fn prerecorded_manifest_loads_from_a_configurable_folder() {
+        assert_eq!(PrerecordedVoice::DEFAULT_DIR, "tools/voice/clips");
+        let temp = TempDir::new("prerecorded_manifest");
+        write_clip(temp.path(), "gol.wav", 0.5);
+        write_manifest(temp.path(), r#"{"¡Gol!": "gol.wav"}"#);
+        let voice = PrerecordedVoice::new(temp.path());
+        assert_eq!(voice.clips_dir(), temp.path());
+        assert_eq!(voice.manifest_path(), temp.path().join("manifest.json"));
+        assert_eq!(voice.len(), 1);
+        assert!(!voice.is_empty());
+        assert!(voice.contains("¡Gol!"));
+        assert_eq!(voice.phrases().collect::<Vec<_>>(), vec!["¡Gol!"]);
+    }
+
+    #[test]
+    fn prerecorded_exact_phrase_is_decoded_and_normalized() {
+        let temp = TempDir::new("prerecorded_exact");
+        write_clip(temp.path(), "gol.wav", 0.5);
+        write_manifest(temp.path(), r#"{"  ¡Gol!   de Pérez ": "gol.wav"}"#);
+        let voice = PrerecordedVoice::new(temp.path());
+        let samples = voice
+            .synthesize_clip("¡Gol! de Pérez", 8_000)
+            .expect("la frase está pregrabada");
+        assert_eq!(samples.len(), 4);
+        for sample in samples {
+            assert!((sample - 0.5).abs() < 1e-3, "{sample}");
+        }
+        // La clave se normaliza al cargar y al buscar: cambia el espaciado, no
+        // el resultado.
+        assert!(voice.contains("  ¡Gol! de Pérez"));
+        assert!(!voice.contains("Otra cosa"));
+        assert!(voice.synthesize_clip("Otra cosa", 8_000).is_none());
+    }
+
+    #[test]
+    fn prerecorded_missing_phrase_falls_back_to_the_next_provider() {
+        let temp = TempDir::new("prerecorded_fallback");
+        write_clip(temp.path(), "gol.wav", 0.5);
+        write_manifest(temp.path(), r#"{"¡Gol!": "gol.wav"}"#);
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let fallback = FakeTts::new(log.clone(), vec![0.25; 8]);
+        let mut voice = PrerecordedVoice::new(temp.path()).with_fallback(Box::new(fallback));
+        let samples = voice
+            .synthesize("frase desconocida", 8_000)
+            .expect("respaldo");
+        assert_eq!(samples, vec![0.25; 8]);
+        assert_eq!(log.lock().expect("log").as_slice(), ["frase desconocida"]);
+        // Lo pregrabado no toca el respaldo.
+        let samples = voice.synthesize("¡Gol!", 8_000).expect("clip");
+        assert!(samples.iter().all(|sample| (sample - 0.5).abs() < 1e-3));
+        assert_eq!(log.lock().expect("log").len(), 1);
+        // Sin respaldo, lo desconocido simplemente no tiene voz.
+        let mut alone = PrerecordedVoice::new(temp.path());
+        assert!(alone.synthesize("frase desconocida", 8_000).is_none());
+    }
+
+    #[test]
+    fn prerecorded_fragments_play_in_sequence() {
+        let temp = TempDir::new("prerecorded_fragments");
+        write_clip(temp.path(), "gol_de.wav", 0.5);
+        write_clip(temp.path(), "perez.wav", -0.5);
+        write_manifest(
+            temp.path(),
+            r#"{"Gol de Pérez": ["gol_de.wav", "perez.wav"]}"#,
+        );
+        let voice = PrerecordedVoice::new(temp.path());
+        let samples = voice
+            .synthesize_clip("Gol de Pérez", 8_000)
+            .expect("secuencia");
+        let gap = (VOICE_SEGMENT_GAP_SECONDS * 8_000.0).round() as usize;
+        assert!(gap > 0);
+        assert_eq!(samples.len(), 4 + gap + 4);
+        assert!(samples[..4].iter().all(|sample| (sample - 0.5).abs() < 1e-3));
+        assert!(samples[4..4 + gap].iter().all(|sample| *sample == 0.0));
+        assert!(samples[4 + gap..]
+            .iter()
+            .all(|sample| (sample + 0.5).abs() < 1e-3));
+    }
+
+    #[test]
+    fn prerecorded_invalid_manifest_is_ignored_without_panicking() {
+        let temp = TempDir::new("prerecorded_invalid");
+        write_clip(temp.path(), "ok.wav", 0.5);
+        let cases = [
+            "{",
+            "[1, 2]",
+            r#"{"a": 3}"#,
+            r#"{"a": []}"#,
+            r#"{"a": ["ok.wav", 7]}"#,
+            r#"{"a": "../ok.wav"}"#,
+            r#"{"": "ok.wav"}"#,
+        ];
+        for json in cases {
+            write_manifest(temp.path(), json);
+            let voice = PrerecordedVoice::new(temp.path());
+            assert!(voice.is_empty(), "no debería cargar nada de {json}");
+            assert!(voice.synthesize_clip("a", 8_000).is_none(), "{json}");
+        }
+        // Una entrada inválida no tira abajo a las válidas.
+        write_manifest(temp.path(), r#"{"buena": "ok.wav", "mala": 3}"#);
+        let voice = PrerecordedVoice::new(temp.path());
+        assert_eq!(voice.len(), 1);
+        assert!(voice.contains("buena"));
+        // Sin manifiesto tampoco pasa nada.
+        std::fs::remove_file(temp.path().join(PrerecordedVoice::MANIFEST_FILE))
+            .expect("manifiesto");
+        let voice = PrerecordedVoice::new(temp.path());
+        assert!(voice.is_empty());
+        assert!(voice.synthesize_clip("a", 8_000).is_none());
+    }
+
+    #[test]
+    fn prerecorded_missing_or_broken_wav_falls_back() {
+        let temp = TempDir::new("prerecorded_broken_wav");
+        std::fs::write(temp.path().join("roto.wav"), b"no es un wav").expect("wav roto");
+        write_manifest(
+            temp.path(),
+            r#"{"falta": "no_existe.wav", "roto": "roto.wav"}"#,
+        );
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let fallback = FakeTts::new(log.clone(), vec![0.25; 8]);
+        let mut voice = PrerecordedVoice::new(temp.path()).with_fallback(Box::new(fallback));
+        assert_eq!(voice.synthesize("falta", 8_000), Some(vec![0.25; 8]));
+        assert_eq!(voice.synthesize("roto", 8_000), Some(vec![0.25; 8]));
+        assert_eq!(log.lock().expect("log").len(), 2);
+        // Sin respaldo no hay clip: un WAV roto no entrega basura.
+        let mut alone = PrerecordedVoice::new(temp.path());
+        assert!(alone.synthesize("roto", 8_000).is_none());
+    }
+
+    #[test]
+    fn prerecorded_wav_is_resampled_to_the_engine_rate() {
+        let temp = TempDir::new("prerecorded_resample");
+        write_clip(temp.path(), "gol.wav", 0.5); // 8 kHz, 4 muestras
+        write_manifest(temp.path(), r#"{"¡Gol!": "gol.wav"}"#);
+        let voice = PrerecordedVoice::new(temp.path());
+        let samples = voice.synthesize_clip("¡Gol!", 16_000).expect("clip");
+        assert_eq!(samples.len(), 8);
+        assert!(samples.iter().all(|sample| (sample - 0.5).abs() < 1e-3));
+    }
+
+    #[test]
+    fn prerecorded_paths_stay_inside_the_clips_folder() {
+        assert_eq!(relative_clip_path("gol.wav"), Some(PathBuf::from("gol.wav")));
+        assert_eq!(
+            relative_clip_path("nombres/perez.wav"),
+            Some(PathBuf::from("nombres").join("perez.wav"))
+        );
+        assert!(relative_clip_path("../fuera.wav").is_none());
+        assert!(relative_clip_path("a/../../fuera.wav").is_none());
+        assert!(relative_clip_path("/absoluta.wav").is_none());
+        assert!(relative_clip_path("").is_none());
+        assert!(relative_clip_path("   ").is_none());
+    }
+
+    #[test]
+    fn prerecorded_voice_feeds_the_engine_and_falls_back() {
+        let temp = TempDir::new("prerecorded_engine");
+        write_clip(temp.path(), "gol.wav", 0.5);
+        write_manifest(temp.path(), r#"{"¡Gol!": "gol.wav"}"#);
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let fallback = FakeTts::new(log.clone(), vec![0.25; 8]);
+        let voice = PrerecordedVoice::new(temp.path()).with_fallback(Box::new(fallback));
+        let mut engine =
+            VoiceEngine::with_provider(VoiceBackend::Piper, Box::new(voice), 8_000);
+        engine.set_speed(1.0);
+        assert!(engine.enqueue_text("¡Gol!", 100));
+        let clip = engine.next_clip().expect("clip pregrabado");
+        assert!(clip.samples.iter().all(|sample| (sample - 0.5).abs() < 1e-3));
+        assert!(engine.enqueue_text("sin clip", 100));
+        let clip = engine.next_clip().expect("respaldo");
+        assert_eq!(clip.samples, vec![0.25; 8]);
+        assert_eq!(log.lock().expect("log").as_slice(), ["sin clip"]);
     }
 }

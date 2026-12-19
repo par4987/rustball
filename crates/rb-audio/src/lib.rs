@@ -121,9 +121,9 @@ pub use synth::{
 pub use voice::SapiTts;
 pub use voice::{
     choose_backend, line_priority, model_sample_rate, normalize_text, parse_model_sample_rate,
-    pick_model, speed_pcm, surname, PiperTts, PrewarmStats, Prosody, SilentTts, TtsPreference,
-    TtsProvider, VoiceBackend, VoiceCache, VoiceClip, VoiceEngine, VoicePrewarm, VoiceQueue,
-    VoiceRequest, FREQUENT_CALLS, PIPER_DEFAULT_SAMPLE_RATE, VOICE_CACHE_CAPACITY,
+    pick_model, speed_pcm, surname, PiperTts, PrerecordedVoice, PrewarmStats, Prosody, SilentTts,
+    TtsPreference, TtsProvider, VoiceBackend, VoiceCache, VoiceClip, VoiceEngine, VoicePrewarm,
+    VoiceQueue, VoiceRequest, FREQUENT_CALLS, PIPER_DEFAULT_SAMPLE_RATE, VOICE_CACHE_CAPACITY,
     VOICE_EXPIRY_GRACE, VOICE_MAX_FAILURES, VOICE_PREWARM_CAPACITY, VOICE_PRIORITY_NORMAL,
     VOICE_PRIORITY_PREWARM, VOICE_QUEUE_CAPACITY, VOICE_READY_CAPACITY, VOICE_SEGMENT_GAP_SECONDS,
 };

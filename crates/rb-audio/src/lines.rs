@@ -108,9 +108,9 @@ pub const KNOWN_PLACEHOLDERS: &[&str] = &[
 // Parser JSON mínimo
 // ---------------------------------------------------------------------------
 
-/// Valor JSON (solo lo que usan los archivos del paquete).
+/// Valor JSON (solo lo que usan los archivos del paquete y el manifest de voz).
 #[derive(Debug, Clone, PartialEq)]
-enum Json {
+pub(crate) enum Json {
     Null,
     Bool(bool),
     Number(f64),
@@ -120,7 +120,7 @@ enum Json {
 }
 
 impl Json {
-    fn get(&self, key: &str) -> Option<&Json> {
+    pub(crate) fn get(&self, key: &str) -> Option<&Json> {
         match self {
             Json::Object(entries) => entries
                 .iter()
@@ -130,21 +130,21 @@ impl Json {
         }
     }
 
-    fn as_str(&self) -> Option<&str> {
+    pub(crate) fn as_str(&self) -> Option<&str> {
         match self {
             Json::String(text) => Some(text),
             _ => None,
         }
     }
 
-    fn as_array(&self) -> Option<&[Json]> {
+    pub(crate) fn as_array(&self) -> Option<&[Json]> {
         match self {
             Json::Array(items) => Some(items),
             _ => None,
         }
     }
 
-    fn as_object(&self) -> Option<&[(String, Json)]> {
+    pub(crate) fn as_object(&self) -> Option<&[(String, Json)]> {
         match self {
             Json::Object(entries) => Some(entries),
             _ => None,
@@ -153,14 +153,14 @@ impl Json {
 }
 
 /// Parser JSON descendente sobre un `&str` ya válido en UTF-8.
-struct JsonParser<'a> {
+pub(crate) struct JsonParser<'a> {
     input: &'a str,
     pos: usize,
 }
 
 impl<'a> JsonParser<'a> {
     /// Parsea un documento JSON completo.
-    fn parse(input: &'a str) -> Result<Json, String> {
+    pub(crate) fn parse(input: &'a str) -> Result<Json, String> {
         let mut parser = Self { input, pos: 0 };
         let value = parser.value()?;
         parser.skip_ws();
