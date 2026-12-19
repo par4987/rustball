@@ -16,6 +16,81 @@ use rb_ui::{
     FormationEditor, FormationEditorLayout, FormationHit, FormationInput, FormationOutcome,
 };
 
+/// Distancia en píxeles a partir de la cual un clic sobre un token pasa a ser
+/// un arrastre.
+pub const DRAG_THRESHOLD: i32 = 5;
+
+/// Qué dejó soltar el botón izquierdo sobre la cancha.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PitchRelease {
+    /// No había nada apretado.
+    None,
+    /// Fue un clic sobre el token `index` (sin arrastrar).
+    Click(usize),
+    /// Terminó el arrastre del token `index`: su posición ya se actualizó.
+    Dropped(usize),
+}
+
+/// Máquina de estados del clic y arrastre de un token de la cancha.
+///
+/// Un clic y un arrastre empiezan igual (botón apretado sobre el token). El
+/// arrastre arranca recién cuando el mouse se movió más de [`DRAG_THRESHOLD`]
+/// píxeles: así un clic sigue eligiendo/intercambiando jugador y un arrastre
+/// mueve el puesto, sin que uno se coma al otro.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct PitchDrag {
+    /// Token apretado que todavía no se movió: al soltar es un clic.
+    pending: Option<(usize, i32, i32)>,
+    /// Token que se está arrastrando.
+    dragging: Option<usize>,
+}
+
+impl PitchDrag {
+    /// Botón izquierdo apretado sobre el token `index`.
+    pub fn press(&mut self, index: usize, x: i32, y: i32) {
+        self.pending = Some((index, x, y));
+        self.dragging = None;
+    }
+
+    /// Movimiento del mouse. Devuelve el token que se arrastra, si hay uno.
+    pub fn moved(&mut self, x: i32, y: i32) -> Option<usize> {
+        if let Some(index) = self.dragging {
+            return Some(index);
+        }
+        let (index, start_x, start_y) = self.pending?;
+        if (x - start_x).abs() >= DRAG_THRESHOLD || (y - start_y).abs() >= DRAG_THRESHOLD {
+            self.pending = None;
+            self.dragging = Some(index);
+        }
+        self.dragging
+    }
+
+    /// Token que se está arrastrando.
+    #[cfg(test)]
+    pub fn dragging(&self) -> Option<usize> {
+        self.dragging
+    }
+
+    /// Botón izquierdo soltado: resuelve si fue clic o fin de arrastre.
+    pub fn release(&mut self) -> PitchRelease {
+        if let Some(index) = self.dragging.take() {
+            self.pending = None;
+            return PitchRelease::Dropped(index);
+        }
+        match self.pending.take() {
+            Some((index, _, _)) => PitchRelease::Click(index),
+            None => PitchRelease::None,
+        }
+    }
+
+    /// Cancela lo apretado o arrastrado (cambio de pantalla, foco, etc.).
+    #[cfg(test)]
+    pub fn cancel(&mut self) {
+        self.pending = None;
+        self.dragging = None;
+    }
+}
+
 /// Editor de formación con su layout y el estado del mouse.
 ///
 /// El layout se recalcula después de cada cambio: cambiar de contexto cambia
@@ -204,6 +279,42 @@ mod tests {
         World::sample()
     }
 
+    #[test]
+    fn a_press_and_a_small_move_stays_a_click() {
+        let mut drag = PitchDrag::default();
+        assert_eq!(drag.moved(10, 10), None);
+        drag.press(4, 10, 10);
+        assert_eq!(drag.moved(12, 12), None, "dentro del umbral todavía no arrastra");
+        assert_eq!(drag.dragging(), None);
+        assert_eq!(drag.release(), PitchRelease::Click(4));
+        assert_eq!(drag.release(), PitchRelease::None);
+    }
+
+    #[test]
+    fn moving_past_the_threshold_starts_the_drag_and_release_drops_it() {
+        let mut drag = PitchDrag::default();
+        drag.press(7, 100, 100);
+        assert_eq!(drag.moved(100 + DRAG_THRESHOLD, 100), Some(7));
+        assert_eq!(drag.dragging(), Some(7));
+        // Los movimientos siguientes siguen el arrastre sin volver a empezar.
+        assert_eq!(drag.moved(140, 130), Some(7));
+        assert_eq!(drag.release(), PitchRelease::Dropped(7));
+        assert_eq!(drag.dragging(), None);
+    }
+
+    #[test]
+    fn cancel_discards_both_states() {
+        let mut drag = PitchDrag::default();
+        drag.press(1, 0, 0);
+        drag.cancel();
+        assert_eq!(drag.release(), PitchRelease::None);
+        drag.press(2, 0, 0);
+        drag.moved(20, 0);
+        drag.cancel();
+        assert_eq!(drag.dragging(), None);
+        assert_eq!(drag.release(), PitchRelease::None);
+    }
+
     fn team(world: &World) -> TeamId {
         *world.teams.keys().next().expect("el mundo tiene equipos")
     }
@@ -300,6 +411,46 @@ mod tests {
             .editor()
             .formation()
             .has_context_override(FormationContext::WithoutBall));
+    }
+
+    #[test]
+    fn the_three_contexts_keep_distinct_positions() {
+        let world = world();
+        let mut screen = screen(&world);
+        // Cada contexto mueve el mismo puesto una cantidad distinta.
+        let mut expected = Vec::new();
+        for (index, context) in FormationContext::ALL.iter().enumerate() {
+            screen.set_context(*context);
+            for _ in 0..=index {
+                screen.input(FormationInput::Up);
+            }
+            expected.push(screen.editor().slots()[0].clone());
+        }
+        // Recorrer los contextos en cualquier orden devuelve cada posición.
+        for (context, slot) in FormationContext::ALL.iter().rev().zip(expected.iter().rev()) {
+            screen.set_context(*context);
+            assert_eq!(screen.editor().slots()[0], *slot, "contexto {context:?}");
+        }
+        assert_ne!(expected[0].x, expected[1].x);
+        assert_ne!(expected[1].x, expected[2].x);
+    }
+
+    #[test]
+    fn dragging_a_token_onto_another_reports_the_overlap() {
+        let world = world();
+        let mut screen = screen(&world);
+        let first = screen.layout().token(0).expect("token 0").center();
+        let second = screen.layout().token(1).expect("token 1").center();
+        // Arrastra el token 1 encima del 0.
+        screen.mouse_down(second.x as i32, second.y as i32);
+        screen.mouse_move(first.x as i32, first.y as i32);
+        let issues = screen.issues();
+        assert!(
+            issues.iter().any(|issue| issue.contains("se superponen")),
+            "{issues:?}"
+        );
+        assert!(!screen.editor().is_valid());
+        screen.mouse_up();
     }
 
     #[test]

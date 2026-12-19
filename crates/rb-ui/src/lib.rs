@@ -37,6 +37,7 @@ pub mod scoreboard;
 pub mod screen;
 pub mod setpiece;
 pub mod settings;
+pub mod strategy;
 pub mod subs;
 pub mod text;
 pub mod training;
@@ -180,6 +181,7 @@ pub use setpiece::{
     LATERAL_SPEED, POWER_FULL_SECONDS, POWER_MIN,
 };
 pub use settings::{difficulties, difficulty_options, SettingsField, SETTINGS_FIELDS};
+pub use strategy::{StrategyHit, StrategyLayout, StrategyTab};
 pub use subs::{
     evaluate, fit_score, row_text, SubsHit, SubsLayout, SubsPlayer, SubsRect, SubsVerdict,
 };

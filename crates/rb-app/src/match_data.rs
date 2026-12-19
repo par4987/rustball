@@ -213,9 +213,8 @@ pub fn snapshot(engine: &MatchEngine) -> MatchDataSnapshot {
 
 /// Charla de entretiempo: qué le dice el técnico al plantel.
 ///
-/// El motor todavía no expone una API para ajustar el momentum desde afuera;
-/// [`TeamTalk::momentum_delta`] documenta el ajuste que pediría cada opción el
-/// día que exista (ver [`TEAM_TALK_API`]).
+/// Cada opción ajusta el momentum del equipo en el motor con
+/// `MatchEngine::apply_team_talk` (ver [`TeamTalk::momentum_delta`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum TeamTalk {
     /// Calma: bajar el ritmo y ordenar.
@@ -225,12 +224,6 @@ pub enum TeamTalk {
     /// Exigencia: apretar fuerte, con más riesgo.
     Demand,
 }
-
-/// API que le faltaría al motor para que la charla ajuste el momentum.
-///
-/// Algo como `pub fn apply_team_talk(&mut self, team: usize, delta: f32)` que
-/// sume `delta` al momentum del equipo (y reste al rival), clampeado a -1..=1.
-pub const TEAM_TALK_API: &str = "MatchEngine::apply_team_talk(team, delta)";
 
 impl TeamTalk {
     /// Las tres opciones, en el orden en que se muestran.
@@ -254,19 +247,31 @@ impl TeamTalk {
         }
     }
 
-    /// Ajuste de momentum que pediría al motor (si la API existiera).
+    /// Ajuste de momentum que aplica al motor.
     pub fn momentum_delta(self) -> f32 {
         match self {
             TeamTalk::Calm => -0.05,
-            TeamTalk::Push => 0.12,
-            TeamTalk::Demand => 0.2,
+            TeamTalk::Push => 0.05,
+            TeamTalk::Demand => 0.10,
         }
     }
 
-    /// Mensaje que muestra el panel cuando el motor no puede aplicar la charla.
-    pub fn unavailable_message(self) -> String {
+    /// Mensaje del panel cuando la charla ya se aplicó: qué eligió y cómo
+    /// cambió el momentum del equipo.
+    pub fn applied_message(self, before: f32, after: f32) -> String {
         format!(
-            "Charla {}: el motor no expone ajuste de momento todavía (falta {TEAM_TALK_API}).",
+            "Charla {}: momento {:+.2} → {:+.2} ({:+.2}).",
+            self.label(),
+            before,
+            after,
+            after - before
+        )
+    }
+
+    /// Mensaje cuando se vuelve a elegir una charla en el mismo entretiempo.
+    pub fn already_applied_message(self) -> String {
+        format!(
+            "La charla {} ya se aplicó en este entretiempo.",
             self.label()
         )
     }
@@ -442,7 +447,8 @@ mod tests {
         for talk in TeamTalk::ALL {
             assert!(!talk.label().is_empty());
             assert!(!talk.description().is_empty());
-            assert!(talk.unavailable_message().contains(talk.label()));
+            assert!(talk.applied_message(0.0, talk.momentum_delta()).contains(talk.label()));
+            assert!(talk.already_applied_message().contains(talk.label()));
             labels.push(talk.label());
             deltas.push(talk.momentum_delta());
         }
@@ -454,5 +460,10 @@ mod tests {
         deltas.dedup();
         assert_eq!(deltas.len(), TeamTalk::ALL.len());
         assert_eq!(TeamTalk::Demand.momentum_delta(), deltas[2]);
+        // Calma baja el momento; empuje y exigencia lo suben, y exigencia es
+        // la más fuerte.
+        assert_eq!(TeamTalk::Calm.momentum_delta(), -0.05);
+        assert_eq!(TeamTalk::Push.momentum_delta(), 0.05);
+        assert_eq!(TeamTalk::Demand.momentum_delta(), 0.10);
     }
 }

@@ -19,6 +19,7 @@ mod player_model;
 mod player_rig;
 mod scene3d;
 mod setpiece_ui;
+mod team_card;
 mod window_ui;
 
 fn main() {

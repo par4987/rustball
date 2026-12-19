@@ -50,7 +50,8 @@ use rb_ui::{
 };
 
 use crate::assist::AssistSettings;
-use crate::formation_screen::FormationScreen;
+use crate::formation_screen::{FormationScreen, PitchDrag, PitchRelease};
+use crate::team_card::{TeamCardZone, TeamCardZones};
 use crate::input_buffer::{InputBuffer, IntentKind, INPUT_BUFFER_WINDOW};
 
 use crate::controls::{
@@ -672,6 +673,37 @@ fn navigate_main_menu(state: &mut AppState, fb: &Framebuffer, key: Key) -> bool 
     true
 }
 
+/// En el amistoso, Tab (y Shift+Tab) recorre sólo las zonas de las dos
+/// tarjetas: franja del equipo, cancha y ONCE INICIAL. Las flechas siguen
+/// recorriendo todos los ítems del menú. Devuelve `true` si consumió la tecla.
+fn friendly_tab(state: &mut AppState, shift: bool) -> bool {
+    if state.screen != Screen::FriendlySetup {
+        return false;
+    }
+    let items = state.menu_items();
+    let mut zones: Vec<usize> = Vec::new();
+    for column in 0..2usize {
+        for zone in [TeamCardZone::Header, TeamCardZone::Pitch] {
+            if let Some(index) = crate::team_card::zone_menu_index(&items, column, zone) {
+                zones.push(index);
+            }
+        }
+    }
+    zones.sort_unstable();
+    zones.dedup();
+    if zones.is_empty() {
+        return false;
+    }
+    let next = match zones.iter().position(|index| *index == state.cursor) {
+        Some(position) if shift => (position + zones.len() - 1) % zones.len(),
+        Some(position) => (position + 1) % zones.len(),
+        None if shift => zones.len() - 1,
+        None => 0,
+    };
+    state.set_cursor(zones[next]);
+    true
+}
+
 fn handle_key(
     state: &mut AppState,
     key: Key,
@@ -708,6 +740,11 @@ fn handle_key(
     }
 
     match key {
+        Key::Tab => {
+            // En el amistoso la tabulación recorre las zonas de las tarjetas
+            // (franja del equipo, cancha y ONCE INICIAL), igual que las flechas.
+            friendly_tab(state, shift);
+        }
         Key::Up | Key::W => state.cursor_up(),
         Key::Down | Key::S => state.cursor_down(),
         Key::Enter | Key::Space => {
@@ -1253,6 +1290,26 @@ pub fn snapshot(world: World, dir: &str) -> io::Result<()> {
         rb_render::Motion::settled(),
     );
     write_bmp(&fb, &format!("{dir}/friendly.bmp"))?;
+    // Zonas de la tarjeta resaltadas: la franja (cambia el equipo) y la cancha
+    // con ONCE INICIAL (abre la alineación).
+    for (name, prefix) in [
+        ("friendly_zone_header", "Local:"),
+        ("friendly_zone_eleven", "Once inicial local"),
+    ] {
+        if let Some(index) = menu_index_of(&state.menu_items(), prefix) {
+            state.set_cursor(index);
+            let _ = render_screen(
+                &mut fb,
+                &state,
+                &theme,
+                "",
+                LaunchOptions::default(),
+                rb_render::Motion::settled(),
+            );
+            write_bmp(&fb, &format!("{dir}/{name}.bmp"))?;
+        }
+    }
+    state.set_cursor(0);
     // Modos conectados: amistoso 4v4, draft, escalera y torneo local.
     snapshot_connected_modes(&mut fb, &mut state, &theme, dir)?;
 
@@ -1416,6 +1473,28 @@ pub fn snapshot(world: World, dir: &str) -> io::Result<()> {
             );
             write_bmp(&fb, &format!("{dir}/{name}.bmp"))?;
         }
+        // Un puesto movido: la placa de coordenadas muestra la posición nueva
+        // del puesto elegido (lo mismo que se ve al arrastrarlo en el editor).
+        let mut moved = formation.clone();
+        moved.slots[6].x = (moved.slots[6].x - 0.18).clamp(0.0, 1.0);
+        moved.slots[6].y = (moved.slots[6].y + 0.15).clamp(0.0, 1.0);
+        let _ = render_lineup_editor(
+            &mut fb,
+            &world,
+            team,
+            &moved,
+            rb_data::FormationContext::Kickoff,
+            &lineup,
+            LineupFocus::Formation,
+            6,
+            0,
+            None,
+            None,
+            kit,
+            &theme,
+            None,
+        );
+        write_bmp(&fb, &format!("{dir}/lineup_formation_moved.bmp"))?;
     }
 
     // Pantallas del editor para QA visual.
@@ -1882,11 +1961,30 @@ pub fn snapshot(world: World, dir: &str) -> io::Result<()> {
                 );
                 write_bmp(&match_fb, &format!("{dir}/{name}.bmp"))?;
             }
+            // Pantalla Estrategia unificada: una captura por pestaña.
+            pause_menu.view = PauseView::Strategy;
+            pause_menu.strategy = Some(rb_ui::StrategyTab::OnceInicial);
+            for tab in rb_ui::StrategyTab::ALL {
+                pause_menu.cursor = tab.index();
+                draw_pause_menu(
+                    &mut match_fb,
+                    &engine,
+                    &pause_menu,
+                    &theme,
+                    ControlProfile::default(),
+                    &rb_ui::MultiplayerSetup::default(),
+                );
+                write_bmp(
+                    &mut match_fb,
+                    &format!("{dir}/strategy_{}.bmp", tab.slug()),
+                )?;
+            }
             // Entretiempo: resumen de datos y charla antes de reanudar, con
-            // "Empuje" resaltado y una charla ya elegida.
+            // "Empuje" resaltado y la charla ya aplicada al motor (el momento
+            // del panel muestra el efecto).
             let mut halftime_menu = PauseMenu::halftime();
             halftime_menu.cursor = 1;
-            halftime_menu.talk = Some(crate::match_data::TeamTalk::Push);
+            halftime_menu.activate(&mut engine);
             draw_pause_menu(
                 &mut match_fb,
                 &engine,
@@ -7157,6 +7255,7 @@ fn draw_team_card(
     side: &str,
     lineup: &rb_ui::Lineup,
     selected: bool,
+    highlight: Option<TeamCardZone>,
 ) {
     let Some(team) = world.team(team_id) else {
         return;
@@ -7173,6 +7272,21 @@ fn draw_team_card(
     // Franja del color del club.
     fb.fill_rect(x + 1, y + 1, w - 2, 5, primary);
     fb.fill_rect(x + 1, y + 6, w - 2, 2, secondary);
+
+    // Zona enfocada (teclado o mouse): la franja cambia de equipo, la cancha
+    // abre el once inicial. El borde dorado doble marca exactamente la zona.
+    match highlight {
+        Some(TeamCardZone::Header) => {
+            let header_h = crate::team_card::HEADER_HEIGHT.min(h);
+            fb.draw_rect(x + 2, y + 2, w - 4, header_h - 4, GOLD);
+            fb.draw_rect(x + 3, y + 3, w - 6, header_h - 6, GOLD.shade(0.75));
+        }
+        Some(TeamCardZone::Pitch) => {
+            fb.draw_rect(x + 16, y + 144, w - 32, (h - 216).max(1), GOLD);
+            fb.draw_rect(x + 17, y + 145, w - 34, (h - 218).max(1), GOLD.shade(0.75));
+        }
+        _ => {}
+    }
 
     // El equipo en foco se marca en la propia tarjeta: el editor que se abre
     // (formación o alineación) es siempre el de este equipo.
@@ -7459,25 +7573,29 @@ fn render_friendly_setup(
     let card_h = (height - 360).clamp(260, 336);
     let card_y = header_y + 4;
     // Columna de cada equipo: local a la izquierda, visitante a la derecha.
-    for (side, prefix, team, column) in [
-        ("LOCAL", "Local", state.friendly_home, 0),
-        ("VISITANTE", "Visitante", state.friendly_away, 1),
+    for (side, team, column) in [
+        ("LOCAL", state.friendly_home, 0),
+        ("VISITANTE", state.friendly_away, 1),
     ] {
         let x = 40 + column * (card_w + gap);
-        let team_prefix = format!("{prefix}:");
-        let eleven_prefix = format!("Once inicial {}", prefix.to_lowercase());
-        // Foco del equipo: el cursor está en su tarjeta o en su botón.
-        let selected = [team_prefix.as_str(), eleven_prefix.as_str()]
-            .iter()
-            .any(|prefix| {
-                menu_index_of(&items, prefix)
-                    .map(|index| index == state.cursor)
-                    .unwrap_or(false)
-            });
+        // Cada zona de la tarjeta tiene su ítem: la franja elige el equipo y la
+        // cancha (con el botón ONCE INICIAL) abre el editor de once inicial.
+        let team_index =
+            crate::team_card::zone_menu_index(&items, column as usize, TeamCardZone::Header);
+        let eleven_index =
+            crate::team_card::zone_menu_index(&items, column as usize, TeamCardZone::Pitch);
+        let header_selected = team_index
+            .map(|index| index == state.cursor)
+            .unwrap_or(false);
+        let lineup_selected = eleven_index
+            .map(|index| index == state.cursor)
+            .unwrap_or(false);
+        let selected = header_selected || lineup_selected;
         let Some(team) = team else {
             continue;
         };
         let lineup = state.lineup(team);
+        let zones = TeamCardZones::new(x, card_y, card_w, card_h, 8, 28);
         draw_team_card(
             fb,
             theme,
@@ -7490,12 +7608,20 @@ fn render_friendly_setup(
             side,
             &lineup,
             selected,
+            if header_selected {
+                Some(TeamCardZone::Header)
+            } else if lineup_selected {
+                Some(TeamCardZone::Pitch)
+            } else {
+                None
+            },
         );
-        // El mouse puede clickear toda la tarjeta para cambiar el equipo.
-        if let Some(index) = menu_index_of(&items, &team_prefix) {
+        // Zonas de hit-test separadas: franja -> equipo, cancha -> alineación.
+        if let Some(index) = team_index {
+            let (zx, zy, zw, zh) = zones.header;
             hits.push(MenuHit {
                 index,
-                rect: (x, card_y, card_w, card_h),
+                rect: (zx, zy, zw, zh),
             });
         }
 
@@ -7503,7 +7629,13 @@ fn render_friendly_setup(
         // formación (3 contextos) + alineación + banco + capitán.
         let button_y = card_y + card_h + 8;
         let button_h = 28;
-        if let Some(index) = menu_index_of(&items, &eleven_prefix) {
+        if let Some(index) = eleven_index {
+            // La cancha y el botón abren el mismo editor.
+            let (px, py, pw, ph) = zones.pitch;
+            hits.push(MenuHit {
+                index,
+                rect: (px, py, pw, ph),
+            });
             let formation_name = state
                 .world
                 .team(team)
@@ -7533,6 +7665,23 @@ fn render_friendly_setup(
 
     // Medallón VS central.
     vmenu::draw_versus(fb, width / 2, card_y + 92, 34, GOLD);
+    // Pista de las zonas: qué hace cada bloque de la tarjeta.
+    let zone_hint = format!(
+        "{}: {} · {} / {}: {} · TAB: zona · ENTER: abrir",
+        TeamCardZone::Header.label(),
+        TeamCardZone::Header.hint(),
+        TeamCardZone::Pitch.label(),
+        TeamCardZone::Eleven.label(),
+        TeamCardZone::Pitch.hint(),
+    );
+    text::draw_text(
+        fb,
+        40,
+        card_y + card_h + 40,
+        &zone_hint,
+        theme.dim,
+        1,
+    );
 
     // Bloque general del partido: modo y controles, separado de los equipos.
     let team_button_y = card_y + card_h + 8;
@@ -7914,6 +8063,9 @@ fn team_name(world: &World, team: TeamId) -> String {
 #[derive(Debug, Clone, PartialEq)]
 enum PauseView {
     Main,
+    /// Pantalla Estrategia unificada: pestañas de once inicial, sustituciones,
+    /// instrucciones, órdenes por jugador y balón parado.
+    Strategy,
     SubsOut,
     SubsIn {
         out: usize,
@@ -7962,6 +8114,13 @@ struct PauseMenu {
     lineup_pick: Option<usize>,
     /// Charla elegida en el entretiempo.
     talk: Option<crate::match_data::TeamTalk>,
+    /// Charlas ya aplicadas en este entretiempo, por ranura de equipo: cada
+    /// equipo recibe una sola charla por descanso.
+    talk_history: Vec<(usize, crate::match_data::TeamTalk)>,
+    /// Pestaña de la Estrategia desde la que se abrió el editor actual. `Some`
+    /// mientras se está dentro de la pantalla unificada: al volver se regresa a
+    /// la pestaña en vez de a la pausa común.
+    strategy: Option<rb_ui::StrategyTab>,
     /// Puestos secundarios por jugador del partido, copiados del mundo al abrir
     /// la pausa: `rb-data` los tiene y [`MatchPlayer`] no, y el menú de
     /// sustituciones los muestra con el puesto natural.
@@ -8016,6 +8175,8 @@ impl PauseMenu {
             pad_stick: (0, 0),
             lineup_pick: None,
             talk: None,
+            talk_history: Vec::new(),
+            strategy: None,
             secondary_positions: Vec::new(),
         }
     }
@@ -8062,28 +8223,58 @@ impl PauseMenu {
     fn halftime() -> Self {
         let mut menu = Self::new();
         menu.view = PauseView::Halftime;
+        // Un entretiempo nuevo habilita una charla por equipo otra vez.
+        menu.talk_history.clear();
+        menu.talk = None;
         menu.cursor = 0;
         menu
     }
 
-    fn main_items() -> [&'static str; 9] {
+    fn main_items() -> [&'static str; 5] {
         [
             "Continuar",
-            "Sustituciones",
-            "Táctica rápida",
-            "Estrategia completa",
-            "Controles",
-            "Formación",
-            "Alineación",
+            "Estrategia",
             "Datos",
+            "Controles",
             "Salir del partido",
         ]
+    }
+
+    /// Abre la pantalla Estrategia unificada en su primera pestaña.
+    fn open_strategy(&mut self) {
+        self.view = PauseView::Strategy;
+        self.cursor = 0;
+        self.message = None;
+        self.strategy = Some(rb_ui::StrategyTab::OnceInicial);
+    }
+
+    /// Cambia de pestaña en la Estrategia (`direction` positivo = siguiente).
+    fn strategy_step(&mut self, direction: i32) {
+        let count = rb_ui::StrategyTab::ALL.len();
+        self.cursor = if direction >= 0 {
+            (self.cursor + 1) % count
+        } else {
+            (self.cursor + count - 1) % count
+        };
+        self.message = None;
+    }
+
+    /// Charla ya aplicada al equipo administrado en este entretiempo, si la hay.
+    ///
+    /// Cada ranura tiene la suya: al cambiar de equipo no se muestra la del otro.
+    fn applied_talk(&self) -> Option<crate::match_data::TeamTalk> {
+        self.talk_history
+            .iter()
+            .find(|(slot, _)| *slot == self.team_slot)
+            .map(|(_, talk)| *talk)
     }
 
     fn list_len(&self, engine: &MatchEngine) -> usize {
         let team = engine.human_team_slot(self.team_slot).unwrap_or(0);
         match self.view {
             PauseView::Main => Self::main_items().len(),
+            // En la Estrategia la lista es la de pestañas.
+            PauseView::Strategy => rb_ui::StrategyTab::ALL.len(),
             PauseView::SubsOut => subs_out_indices(engine, team).len(),
             PauseView::SubsIn { .. } => engine.teams[team].bench_indices().len(),
             PauseView::Lineup => lineup_rows(engine, team).len(),
@@ -8128,51 +8319,57 @@ impl PauseMenu {
             PauseView::Main => match self.cursor {
                 0 => PauseAction::Resume,
                 1 => {
-                    if !engine.substitutions_allowed() {
-                        self.message = Some("Sólo se puede cambiar con el juego detenido.".into());
-                    } else if engine.remaining_substitutions(team) == 0 {
-                        self.message = Some("No quedan sustituciones.".into());
-                    } else if engine.teams[team].bench_indices().is_empty() {
-                        self.message = Some("No hay jugadores en el banco.".into());
-                    } else {
-                        self.view = PauseView::SubsOut;
-                        self.cursor = 0;
-                        self.message = None;
-                    }
+                    self.open_strategy();
                     PauseAction::Redraw
                 }
                 2 => {
-                    self.view = PauseView::Tactics;
+                    self.view = PauseView::Data;
                     self.cursor = 0;
                     self.message = None;
                     PauseAction::Redraw
                 }
                 3 => {
-                    self.open_plan(engine);
-                    PauseAction::Redraw
-                }
-                4 => {
                     self.view = PauseView::Controls;
-                    self.cursor = 0;
-                    self.message = None;
-                    PauseAction::Redraw
-                }
-                5 => PauseAction::Formation,
-                6 => {
-                    self.view = PauseView::Lineup;
-                    self.cursor = 0;
-                    self.lineup_pick = None;
-                    self.message = None;
-                    PauseAction::Redraw
-                }
-                7 => {
-                    self.view = PauseView::Data;
                     self.cursor = 0;
                     self.message = None;
                     PauseAction::Redraw
                 }
                 _ => PauseAction::Quit,
             },
+            PauseView::Strategy => {
+                let tab = rb_ui::StrategyTab::ALL[self.cursor.min(rb_ui::StrategyTab::ALL.len() - 1)];
+                self.strategy = Some(tab);
+                match tab {
+                    rb_ui::StrategyTab::OnceInicial => {
+                        self.view = PauseView::Lineup;
+                        self.cursor = 0;
+                        self.lineup_pick = None;
+                        self.message = None;
+                    }
+                    rb_ui::StrategyTab::Subs => {
+                        if !engine.substitutions_allowed() {
+                            self.message =
+                                Some("Sólo se puede cambiar con el juego detenido.".into());
+                        } else if engine.remaining_substitutions(team) == 0 {
+                            self.message = Some("No quedan sustituciones.".into());
+                        } else if engine.teams[team].bench_indices().is_empty() {
+                            self.message = Some("No hay jugadores en el banco.".into());
+                        } else {
+                            self.view = PauseView::SubsOut;
+                            self.cursor = 0;
+                            self.message = None;
+                        }
+                    }
+                    rb_ui::StrategyTab::Instructions => {
+                        self.view = PauseView::Tactics;
+                        self.cursor = 0;
+                        self.message = None;
+                    }
+                    rb_ui::StrategyTab::Orders => self.open_plan(engine),
+                    rb_ui::StrategyTab::SetPiece => self.open_playbook(engine),
+                }
+                PauseAction::Redraw
+            }
             PauseView::SubsOut => {
                 self.open_subs_in(engine);
                 PauseAction::Redraw
@@ -8196,8 +8393,13 @@ impl PauseMenu {
                     match engine.substitute(team, out_id, in_id) {
                         Ok(()) => {
                             self.message = Some("Cambio realizado.".into());
-                            self.view = PauseView::Main;
-                            self.cursor = 1;
+                            if let Some(tab) = self.strategy {
+                                self.view = PauseView::Strategy;
+                                self.cursor = tab.index();
+                            } else {
+                                self.view = PauseView::Main;
+                                self.cursor = 1;
+                            }
                         }
                         Err(error) => self.message = Some(error),
                     }
@@ -8290,10 +8492,23 @@ impl PauseMenu {
                 let talks = crate::match_data::TeamTalk::ALL;
                 match talks.get(self.cursor).copied() {
                     Some(talk) => {
-                        self.talk = Some(talk);
-                        // El motor todavía no expone un ajuste de momento:
-                        // se registra la charla y se avisa qué falta.
-                        self.message = Some(talk.unavailable_message());
+                        // La charla va al equipo administrado y se aplica una
+                        // sola vez por entretiempo: el motor ya expone
+                        // `apply_team_talk` y el momentum del HUD la refleja.
+                        if self
+                            .talk_history
+                            .iter()
+                            .any(|(slot, _)| *slot == self.team_slot)
+                        {
+                            self.message = Some(talk.already_applied_message());
+                        } else {
+                            let before = engine.team_momentum(team);
+                            engine.apply_team_talk(team, talk.momentum_delta());
+                            let after = engine.team_momentum(team);
+                            self.talk = Some(talk);
+                            self.talk_history.push((self.team_slot, talk));
+                            self.message = Some(talk.applied_message(before, after));
+                        }
                         PauseAction::Redraw
                     }
                     None => PauseAction::Resume,
@@ -8303,6 +8518,11 @@ impl PauseMenu {
     }
 
     fn adjust(&mut self, engine: &mut MatchEngine, delta: i32) {
+        // En la Estrategia, izquierda/derecha recorren las pestañas.
+        if self.view == PauseView::Strategy {
+            self.strategy_step(delta);
+            return;
+        }
         // En sustituciones las flechas laterales cambian de lado: sale ↔ entra.
         match self.view.clone() {
             PauseView::SubsOut if delta > 0 => {
@@ -8424,6 +8644,30 @@ impl PauseMenu {
         }
     }
 
+    /// Clic del mouse en la pantalla Estrategia: una pestaña la elige y el
+    /// contenido abre su editor. Usa el mismo layout que el dibujo.
+    fn strategy_click(
+        &mut self,
+        engine: &mut MatchEngine,
+        width: i32,
+        height: i32,
+        x: i32,
+        y: i32,
+    ) {
+        let (px, py, pw, ph) = pause_panel_rect_for(width, height);
+        let layout = rb_ui::StrategyLayout::new(px + 32, py + 100, pw - 64, ph - 170);
+        match layout.hit(x, y) {
+            Some(rb_ui::StrategyHit::Tab(tab)) => {
+                self.cursor = tab.index();
+                self.message = None;
+            }
+            Some(rb_ui::StrategyHit::Content) => {
+                self.activate(engine);
+            }
+            _ => {}
+        }
+    }
+
     /// Procesa una acción del Game Plan y sincroniza el motor.
     fn plan_input(&mut self, engine: &mut MatchEngine, input: PlanInput) {
         let outcome = match self.plan.as_mut() {
@@ -8498,8 +8742,13 @@ impl PauseMenu {
             PlanOutcome::Close => {
                 self.plan_save();
                 self.plan = None;
-                self.view = PauseView::Main;
-                self.cursor = 3;
+                if let Some(tab) = self.strategy {
+                    self.view = PauseView::Strategy;
+                    self.cursor = tab.index();
+                } else {
+                    self.view = PauseView::Main;
+                    self.cursor = 1;
+                }
             }
         }
     }
@@ -8567,7 +8816,12 @@ impl PauseMenu {
             PlaybookOutcome::Load => self.playbook_load(engine),
             PlaybookOutcome::Close => {
                 self.playbook = None;
-                self.view = PauseView::GamePlan;
+                if let Some(tab) = self.strategy {
+                    self.view = PauseView::Strategy;
+                    self.cursor = tab.index();
+                } else {
+                    self.view = PauseView::GamePlan;
+                }
             }
         }
     }
@@ -8636,7 +8890,11 @@ impl PauseMenu {
                 .unwrap_or(slots[0]);
             // El entretiempo conserva su panel: cambiar de equipo no debe
             // tirar al jugador a la pausa común.
-            if self.view != PauseView::Halftime {
+            if self.strategy.is_some() {
+                // La Estrategia también conserva su pestaña al cambiar equipo.
+                self.view = PauseView::Strategy;
+                self.cursor = self.strategy.map(|tab| tab.index()).unwrap_or(0);
+            } else if self.view != PauseView::Halftime {
                 self.view = PauseView::Main;
                 self.cursor = 0;
             }
@@ -8648,10 +8906,21 @@ impl PauseMenu {
     fn back(&mut self) -> bool {
         self.message = None;
         self.lineup_pick = None;
+        // Desde una pestaña de la Estrategia se vuelve a la barra de pestañas.
+        if self.view == PauseView::Strategy {
+            self.view = PauseView::Main;
+            self.strategy = None;
+            self.cursor = 0;
+            return false;
+        }
         // El entretiempo se cierra para volver al juego: no tiene sentido
         // caer en la pausa común estando entre tiempos.
         if matches!(self.view, PauseView::Main | PauseView::Halftime) {
             true
+        } else if let Some(tab) = self.strategy {
+            self.view = PauseView::Strategy;
+            self.cursor = tab.index();
+            false
         } else {
             self.view = PauseView::Main;
             self.cursor = 0;
@@ -9381,6 +9650,16 @@ fn draw_pause_menu(
                 2,
             );
         }
+        PauseView::Strategy => draw_strategy_hub(
+            fb,
+            engine,
+            menu,
+            theme,
+            content_x,
+            content_y,
+            w - 64,
+            h - 170,
+        ),
         PauseView::SubsOut => draw_subs_view(
             fb,
             engine,
@@ -9612,6 +9891,25 @@ fn draw_pause_menu(
                 theme.accent,
                 1,
             );
+            // Indicador de momento del equipo administrado: es el mismo valor
+            // que muestra el HUD y el que mueve la charla.
+            text::draw_text(
+                fb,
+                talk_x,
+                content_y + 34,
+                &text::truncate(
+                    &format!(
+                        "MOMENTO {} {} {:+.2}",
+                        engine.teams[team].short_name,
+                        crate::match_data::MatchDataSnapshot::arrow(data.momentum[team]),
+                        data.momentum[team]
+                    ),
+                    column_w,
+                    1,
+                ),
+                theme.text,
+                1,
+            );
             let options: Vec<(String, &str)> = TeamTalk::ALL
                 .iter()
                 .map(|talk| (talk.label().to_string(), talk.description()))
@@ -9621,7 +9919,7 @@ fn draw_pause_menu(
                 )))
                 .collect();
             for (index, (label, description)) in options.iter().enumerate() {
-                let y = content_y + 44 + index as i32 * 36;
+                let y = content_y + 56 + index as i32 * 36;
                 if index == menu.cursor {
                     fb.fill_rounded_rect(
                         talk_x - 8,
@@ -9653,17 +9951,20 @@ fn draw_pause_menu(
                     1,
                 );
             }
-            if let Some(talk) = menu.talk {
-                let y = content_y + 44 + options.len() as i32 * 36 + 6;
+            // La charla aplicada se muestra sólo para el equipo que la recibió:
+            // al cambiar de ranura no se hereda la del otro equipo.
+            if let Some(applied) = menu.applied_talk() {
+                let y = content_y + 56 + options.len() as i32 * 36 + 6;
                 text::draw_text(
                     fb,
                     talk_x,
                     y,
                     &text::truncate(
                         &format!(
-                            "Elegida: {} · pediría {:+.2} de momento",
-                            talk.label(),
-                            talk.momentum_delta()
+                            "Aplicada: {} · momento {:+.2} ({:+.2})",
+                            applied.label(),
+                            data.momentum[team],
+                            applied.momentum_delta()
                         ),
                         column_w,
                         1,
@@ -9771,6 +10072,12 @@ fn draw_pause_menu(
         PauseView::Halftime => {
             "W/S elegir charla · Enter confirmar · Esc reanudar".to_string()
         }
+        PauseView::Strategy => format!(
+            "{} · Q/E o LB/RB: pestaña",
+            active_strategy_tab(menu)
+                .map(|tab| tab.hint())
+                .unwrap_or("")
+        ),
         PauseView::SubsOut => {
             "W/S elegir quién sale · Enter pasa a quién entra · → entra directo · Esc volver"
                 .to_string()
@@ -9785,6 +10092,211 @@ fn draw_pause_menu(
         ),
     };
     text::draw_text(fb, content_x, y + h - 36, &footer, theme.dim, 1);
+}
+
+/// Pestaña activa de la Estrategia según el cursor del menú.
+fn active_strategy_tab(menu: &PauseMenu) -> Option<rb_ui::StrategyTab> {
+    rb_ui::StrategyTab::ALL
+        .get(menu.cursor.min(rb_ui::StrategyTab::ALL.len() - 1))
+        .copied()
+}
+
+/// Líneas de resumen de cada pestaña de la Estrategia: `(etiqueta, valor)`.
+fn strategy_lines(
+    engine: &MatchEngine,
+    team: usize,
+    tab: rb_ui::StrategyTab,
+) -> Vec<(String, String)> {
+    let side = &engine.teams[team];
+    match tab {
+        rb_ui::StrategyTab::OnceInicial => {
+            let on_pitch: Vec<&MatchPlayer> = side.on_pitch().map(|(_, player)| player).collect();
+            let overall: f32 = if on_pitch.is_empty() {
+                0.0
+            } else {
+                on_pitch.iter().map(|player| player.overall() as f32).sum::<f32>()
+                    / on_pitch.len() as f32
+            };
+            vec![
+                ("Formación".into(), side.formation.name.clone()),
+                (
+                    "Contexto activo".into(),
+                    side.formation_context.label().to_string(),
+                ),
+                (
+                    "Once".into(),
+                    format!("{} en cancha · OVR medio {overall:.0}", on_pitch.len()),
+                ),
+                (
+                    "Banco".into(),
+                    format!("{} jugadores disponibles", side.bench_indices().len()),
+                ),
+                (
+                    "Posiciones".into(),
+                    "mové cada puesto en la cancha con F (flechas, mouse o stick)".into(),
+                ),
+            ]
+        }
+        rb_ui::StrategyTab::Subs => vec![
+            (
+                "Cambios restantes".into(),
+                format!("{}", engine.remaining_substitutions(team)),
+            ),
+            (
+                "Usados".into(),
+                format!("{} de {}", side.subs_used, side.max_subs),
+            ),
+            (
+                "Banco".into(),
+                format!("{} jugadores", side.bench_indices().len()),
+            ),
+            (
+                "Disponible".into(),
+                if engine.substitutions_allowed() {
+                    "sí: el juego está detenido".into()
+                } else {
+                    "no: sólo con el juego detenido".into()
+                },
+            ),
+        ],
+        rb_ui::StrategyTab::Instructions => quick_tactic_rows(engine, team)
+            .into_iter()
+            .map(|(label, value, _)| (label, value))
+            .collect(),
+        rb_ui::StrategyTab::Orders => {
+            let instructions = engine.instructions(team);
+            vec![
+                (
+                    "Estilo".into(),
+                    format!("{:?}", instructions.style),
+                ),
+                (
+                    "Marcaje".into(),
+                    format!("{:?}", instructions.marking),
+                ),
+                (
+                    "Línea defensiva".into(),
+                    format!("{}", side.tactics.defensive_line),
+                ),
+                (
+                    "Apoyo al ataque".into(),
+                    format!("{}", instructions.support_level()),
+                ),
+                (
+                    "Fluidez".into(),
+                    format!("{}", instructions.fluidity),
+                ),
+            ]
+        }
+        rb_ui::StrategyTab::SetPiece => {
+            let takers = engine.set_piece_takers();
+            let mut lines = vec![
+                (
+                    "Ejecutores".into(),
+                    format!("{} cargados del motor", takers.len()),
+                ),
+                (
+                    "Roles".into(),
+                    "tiros libres, córners, penales y saques".into(),
+                ),
+            ];
+            for taker in takers.iter().take(4) {
+                let player = side
+                    .players
+                    .iter()
+                    .find(|player| player.player_id == taker.player);
+                let who = player
+                    .map(|player| format!("#{} {}", player.number, player.short_name))
+                    .unwrap_or_else(|| format!("jugador {}", taker.player.0));
+                lines.push((
+                    format!("{:?}", taker.skill),
+                    format!(
+                        "{who} · {}{}",
+                        taker.rating,
+                        if taker.is_current { " · actual" } else { "" }
+                    ),
+                ));
+            }
+            lines
+        }
+    }
+}
+
+/// Pantalla Estrategia unificada: barra de pestañas y resumen de la activa.
+fn draw_strategy_hub(
+    fb: &mut Framebuffer,
+    engine: &MatchEngine,
+    menu: &PauseMenu,
+    theme: &Theme,
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+) {
+    let layout = rb_ui::StrategyLayout::new(x, y, w, h);
+    let active = active_strategy_tab(menu).unwrap_or(rb_ui::StrategyTab::OnceInicial);
+    // Barra de pestañas: la activa en dorado, el resto como chips del panel.
+    for (tab, rect) in &layout.tabs {
+        let (tx, ty) = (rect.min.x as i32, rect.min.y as i32);
+        let (tw, th) = (rect.width() as i32, rect.height() as i32);
+        let is_active = *tab == active;
+        fb.fill_rounded_rect(
+            tx,
+            ty,
+            tw,
+            th,
+            6,
+            if is_active {
+                GOLD
+            } else {
+                theme.panel.lerp(theme.background, 0.2)
+            },
+        );
+        if !is_active {
+            fb.draw_rect(tx, ty, tw, th, theme.panel_border);
+        }
+        let label = text::truncate(tab.label(), tw - 10, 1);
+        text::draw_text(
+            fb,
+            tx + (tw - text::text_width(&label, 1)) / 2,
+            ty + (th - text::text_height(1)) / 2,
+            &label,
+            if is_active { Color::BLACK } else { theme.text },
+            1,
+        );
+    }
+
+    // Panel de contenido con el resumen de la pestaña activa.
+    let content = layout.content;
+    let (cx, cy) = (content.min.x as i32, content.min.y as i32);
+    let (cw, ch) = (content.width() as i32, content.height() as i32);
+    draw_pes_panel(fb, theme, cx, cy, cw, ch, Some("ESTRATEGIA"));
+    text::draw_text(fb, cx + 18, cy + 42, active.title(), theme.accent, 2);
+    let team = engine.human_team_slot(menu.team_slot).unwrap_or(0);
+    let mut line_y = cy + 74;
+    for (label, value) in strategy_lines(engine, team, active) {
+        if line_y + 16 > cy + ch - 40 {
+            break;
+        }
+        text::draw_text(fb, cx + 18, line_y, &label, theme.dim, 1);
+        text::draw_text(
+            fb,
+            cx + 18 + 150,
+            line_y,
+            &text::truncate(&value, cw - 190, 1),
+            theme.text,
+            1,
+        );
+        line_y += 20;
+    }
+    let action = match active {
+        rb_ui::StrategyTab::OnceInicial => "ENTER · alineación y banco · F · formación y posiciones",
+        rb_ui::StrategyTab::Subs => "ENTER · cambios",
+        rb_ui::StrategyTab::Instructions => "ENTER · estrategia completa · A/D ajusta la fila",
+        rb_ui::StrategyTab::Orders => "ENTER · editor de órdenes por jugador",
+        rb_ui::StrategyTab::SetPiece => "ENTER · editor de balón parado",
+    };
+    text::draw_text(fb, cx + 18, cy + ch - 30, action, theme.success, 1);
 }
 
 /// Rectángulo opaco del menú de pausa `(x, y, ancho, alto)`.
@@ -11889,6 +12401,16 @@ fn pause_pad_action(
         }
         return PauseAction::Redraw;
     }
+    // En la Estrategia, LB/RB cambian de pestaña; la cruceta, A y B siguen el
+    // camino común de abajo.
+    if menu.view == PauseView::Strategy {
+        if buttons.left_shoulder && !previous.left_shoulder {
+            menu.strategy_step(-1);
+        }
+        if buttons.right_shoulder && !previous.right_shoulder {
+            menu.strategy_step(1);
+        }
+    }
     if buttons.dpad_up && !previous.dpad_up {
         menu.up(engine);
     }
@@ -12979,6 +13501,15 @@ fn play_match(
                         continue;
                     }
                     let pause_action = pause.as_mut().map(|menu| match key {
+                        Key::Q | Key::E if menu.view == PauseView::Strategy => {
+                            menu.strategy_step(if key == Key::Q { -1 } else { 1 });
+                            PauseAction::Redraw
+                        }
+                        Key::F
+                            if matches!(menu.view, PauseView::Strategy | PauseView::Lineup) =>
+                        {
+                            PauseAction::Formation
+                        }
                         Key::Up | Key::W => {
                             menu.up(&engine);
                             PauseAction::Redraw
@@ -13282,7 +13813,15 @@ fn play_match(
                     mouse_click = Some(button);
                     if button == MouseButton::Left {
                         if let Some(menu) = pause.as_mut() {
-                            if menu.view == PauseView::GamePlan {
+                            if menu.view == PauseView::Strategy {
+                                menu.strategy_click(
+                                    &mut engine,
+                                    fb.width() as i32,
+                                    fb.height() as i32,
+                                    x,
+                                    y,
+                                );
+                            } else if menu.view == PauseView::GamePlan {
                                 menu.plan_click(
                                     &mut engine,
                                     fb.width() as i32,
@@ -18506,8 +19045,10 @@ fn lineup_editor(
     let mut picked: Option<PlayerId> = None;
     let mut hover: Option<LineupTarget> = None;
     let mut pad_buttons = GamepadButtons::NONE;
-    // Arrastre de un puesto con el mouse en el modo formación.
-    let mut dragging_slot = false;
+    // Última dirección del stick: mover por cambio de dirección, no por cuadro.
+    let mut pad_stick = (0i32, 0i32);
+    // Clic contra arrastre de un token: el clic elige/intercambia, el arrastre mueve.
+    let mut pitch_drag = PitchDrag::default();
     let kit = kit_color(world, team_id, false);
 
     loop {
@@ -18516,6 +19057,14 @@ fn lineup_editor(
         // igual que el editor de formación del partido.
         let context_slots = formation.context_slots(formation_editor.context()).to_vec();
         formation.slots = context_slots;
+        // Validación del contexto: primero los problemas (límites o solape) y,
+        // si no hay, el último aviso del editor (borde de la cancha, sugerencia
+        // de puesto por zona).
+        let issue = formation_editor
+            .issues()
+            .first()
+            .cloned()
+            .or_else(|| formation_editor.message().map(str::to_string));
         let LineupEditorLayout { hits, pitch } = render_lineup_editor(
             fb,
             world,
@@ -18530,7 +19079,7 @@ fn lineup_editor(
             hover,
             kit,
             theme,
-            formation_editor.issues().first().cloned(),
+            issue,
         );
         window.present(fb);
 
@@ -18546,15 +19095,50 @@ fn lineup_editor(
                 }
                 InputEvent::Resize { .. } => {}
                 InputEvent::MouseMove { x, y } => {
-                    if dragging_slot {
+                    if let Some(index) = pitch_drag.moved(x, y) {
                         // Arrastre libre del puesto elegido dentro de la cancha.
+                        // El foco pasa a formación para que las flechas sigan
+                        // moviendo el mismo puesto y la placa de coordenadas
+                        // muestre el token que se arrastra.
+                        pitch_cursor = index;
+                        formation_editor.select(index);
+                        focus = LineupFocus::Formation;
                         let (nx, ny) = pitch_fraction(pitch, x, y);
                         formation_editor.place_selected(nx, ny);
                     } else {
                         hover = lineup_hit_test(&hits, x, y);
                     }
                 }
-                InputEvent::MouseUp { .. } => dragging_slot = false,
+                InputEvent::MouseUp { .. } => match pitch_drag.release() {
+                    PitchRelease::Click(index) => {
+                        // Sin arrastre fue un clic normal sobre el token.
+                        if focus == LineupFocus::Formation {
+                            pitch_cursor = index;
+                            formation_editor.select(index);
+                            audio.play(Sound::UiMove);
+                        } else if let Some(id) = lineup.starters.get(index).copied() {
+                            focus = LineupFocus::Pitch;
+                            pitch_cursor = index;
+                            if lineup_pick_or_swap(
+                                &mut lineup,
+                                world,
+                                team_id,
+                                &formation,
+                                &mut picked,
+                                id,
+                            ) {
+                                audio.play(Sound::UiSelect);
+                            } else {
+                                audio.play(Sound::UiMove);
+                            }
+                        } else {
+                            focus = LineupFocus::Pitch;
+                            pitch_cursor = index;
+                        }
+                    }
+                    PitchRelease::Dropped(_) => audio.play(Sound::UiMove),
+                    PitchRelease::None => {}
+                },
                 InputEvent::MouseDown {
                     button: rb_render::MouseButton::Left,
                     x,
@@ -18566,30 +19150,12 @@ fn lineup_editor(
                     hover = Some(target);
                     match target {
                         LineupTarget::Pitch(index) => {
+                            // Se resuelve al soltar: clic (elegir) o arrastre (mover).
+                            pitch_cursor = index;
                             if focus == LineupFocus::Formation {
-                                pitch_cursor = index;
                                 formation_editor.select(index);
-                                dragging_slot = true;
-                                audio.play(Sound::UiMove);
-                            } else if let Some(id) = lineup.starters.get(index).copied() {
-                                focus = LineupFocus::Pitch;
-                                pitch_cursor = index;
-                                if lineup_pick_or_swap(
-                                    &mut lineup,
-                                    world,
-                                    team_id,
-                                    &formation,
-                                    &mut picked,
-                                    id,
-                                ) {
-                                    audio.play(Sound::UiSelect);
-                                } else {
-                                    audio.play(Sound::UiMove);
-                                }
-                            } else {
-                                focus = LineupFocus::Pitch;
-                                pitch_cursor = index;
                             }
+                            pitch_drag.press(index, x, y);
                         }
                         LineupTarget::List(index) => {
                             focus = LineupFocus::List;
@@ -18836,6 +19402,48 @@ fn lineup_editor(
                     LineupFocus::List => {}
                 }
             }
+            // Stick izquierdo: misma acción que la cruceta, repetida sólo al
+            // cambiar de dirección (no en cada cuadro).
+            let stick = (
+                if pad.left_stick.0 > 0.5 {
+                    1
+                } else if pad.left_stick.0 < -0.5 {
+                    -1
+                } else {
+                    0
+                },
+                if pad.left_stick.1 > 0.5 {
+                    1
+                } else if pad.left_stick.1 < -0.5 {
+                    -1
+                } else {
+                    0
+                },
+            );
+            if stick != pad_stick {
+                if stick != (0, 0) {
+                    match focus {
+                        LineupFocus::Formation => {
+                            formation_editor.move_selected(
+                                -stick.1 as f32 * 0.02,
+                                stick.0 as f32 * 0.02,
+                            );
+                        }
+                        LineupFocus::Pitch => {
+                            pitch_cursor = step_pitch_slot(
+                                &formation,
+                                pitch_cursor,
+                                stick.0 as isize,
+                                -stick.1 as isize,
+                            );
+                        }
+                        LineupFocus::List => {
+                            list_cursor = scroll_index(list_cursor, list_len, -stick.1 as isize);
+                        }
+                    }
+                }
+                pad_stick = stick;
+            }
             if edge(buttons.left_shoulder, pad_buttons.left_shoulder)
                 || edge(buttons.right_shoulder, pad_buttons.right_shoulder)
             {
@@ -19068,6 +19676,28 @@ fn render_lineup_editor(
             target: LineupTarget::Pitch(index),
             rect: (px - 28, py - 28, 56, 76),
         });
+    }
+
+    // Coordenadas del puesto elegido: se actualizan al mover con el mouse
+    // (arrastre), las flechas o el stick.
+    if let Some(slot) = formation.slots.get(pitch_cursor) {
+        let label = format!(
+            "PUESTO {} · {} · x {:.2} · y {:.2}",
+            pitch_cursor + 1,
+            slot.position.short(),
+            slot.x,
+            slot.y
+        );
+        let plate_w = text::text_width(&label, 1) + 14;
+        fb.fill_rounded_rect(
+            pitch_x + 8,
+            pitch_y + 8,
+            plate_w,
+            18,
+            4,
+            Color::rgb(8, 16, 24),
+        );
+        text::draw_text(fb, pitch_x + 15, pitch_y + 13, &label, GOLD, 1);
     }
 
     // Panel derecho: banco y estadísticas.
@@ -19433,6 +20063,7 @@ fn render_lineup_editor(
             ("SPACE", "CAMBIAR"),
             ("C", "CAPITÁN"),
             ("Z", "AUTO"),
+            ("ARRASTRAR", "MOVER PUESTO"),
             ("TAB", "SECCIÓN"),
             ("ENTER", "GUARDAR"),
             ("ESC", "CANCELAR"),
@@ -23203,6 +23834,13 @@ mod tests {
         engine
     }
 
+    /// Abre la Estrategia y entra a una pestaña (deja `view` en su editor).
+    fn open_strategy_tab(menu: &mut PauseMenu, engine: &mut MatchEngine, tab: rb_ui::StrategyTab) {
+        menu.open_strategy();
+        menu.cursor = tab.index();
+        menu.activate(engine);
+    }
+
     #[test]
     fn pause_menu_navigates_and_subs() {
         let mut engine = engine_for_pause();
@@ -23210,12 +23848,21 @@ mod tests {
         assert_eq!(menu.view, PauseView::Main);
         menu.cursor = 1;
         assert_eq!(menu.activate(&mut engine), PauseAction::Redraw);
+        assert_eq!(menu.view, PauseView::Strategy);
+        // Pestaña "Sustituciones".
+        menu.cursor = rb_ui::StrategyTab::Subs.index();
+        menu.activate(&mut engine);
         assert_eq!(menu.view, PauseView::SubsOut);
         assert_eq!(menu.activate(&mut engine), PauseAction::Redraw);
         assert!(matches!(menu.view, PauseView::SubsIn { .. }));
         let subs_before = engine.teams[0].subs_used;
         menu.activate(&mut engine);
         assert_eq!(engine.teams[0].subs_used, subs_before + 1);
+        // El cambio vuelve a la Estrategia, en su pestaña.
+        assert_eq!(menu.view, PauseView::Strategy);
+        assert_eq!(menu.cursor, rb_ui::StrategyTab::Subs.index());
+        // Desde la Estrategia, Esc vuelve a la pausa y después la cierra.
+        assert!(!menu.back());
         assert_eq!(menu.view, PauseView::Main);
         assert!(menu.back());
     }
@@ -23225,9 +23872,8 @@ mod tests {
         let mut engine = engine_for_pause();
         engine.phase = rb_sim::MatchPhase::Playing;
         let mut menu = PauseMenu::new();
-        menu.cursor = 1;
-        menu.activate(&mut engine);
-        assert_eq!(menu.view, PauseView::Main, "no abre la lista de cambios");
+        open_strategy_tab(&mut menu, &mut engine, rb_ui::StrategyTab::Subs);
+        assert_eq!(menu.view, PauseView::Strategy, "no abre la lista de cambios");
         assert_eq!(
             menu.message.as_deref(),
             Some("Sólo se puede cambiar con el juego detenido.")
@@ -23240,8 +23886,7 @@ mod tests {
         // Entretiempo: interrupción del juego.
         engine.phase = rb_sim::MatchPhase::HalfTime;
         let mut menu = PauseMenu::new();
-        menu.cursor = 1;
-        menu.activate(&mut engine);
+        open_strategy_tab(&mut menu, &mut engine, rb_ui::StrategyTab::Subs);
         assert_eq!(menu.view, PauseView::SubsOut);
         assert!(menu.message.is_none());
     }
@@ -23261,8 +23906,7 @@ mod tests {
             .find(|index| !engine.teams[0].players[*index].is_goalkeeper())
             .expect("hay suplentes de campo");
         let mut menu = PauseMenu::new();
-        menu.cursor = 1;
-        menu.activate(&mut engine); // Main -> elegir quién sale
+        open_strategy_tab(&mut menu, &mut engine, rb_ui::StrategyTab::Subs);
         menu.cursor = subs_out_indices(&engine, 0)
             .iter()
             .position(|index| *index == out)
@@ -23278,8 +23922,7 @@ mod tests {
         assert_eq!(engine.teams[0].subs_used, subs_before + 1);
         assert_eq!(engine.remaining_substitutions(0), before - 1);
         // Y todavía se puede volver a entrar al menú de cambios.
-        menu.cursor = 1;
-        menu.activate(&mut engine);
+        open_strategy_tab(&mut menu, &mut engine, rb_ui::StrategyTab::Subs);
         assert_eq!(menu.view, PauseView::SubsOut);
     }
 
@@ -23287,8 +23930,7 @@ mod tests {
     fn pause_menu_adjusts_tactics() {
         let mut engine = engine_for_pause();
         let mut menu = PauseMenu::new();
-        menu.cursor = 2;
-        menu.activate(&mut engine);
+        open_strategy_tab(&mut menu, &mut engine, rb_ui::StrategyTab::Instructions);
         assert_eq!(menu.view, PauseView::Tactics);
         let before = engine.teams[0].tactics.attacking;
         menu.cursor = 0;
@@ -23439,9 +24081,8 @@ mod tests {
         let mut engine = engine_for_pause();
         engine.teams[0].max_subs = 0;
         let mut menu = PauseMenu::new();
-        menu.cursor = 1;
-        menu.activate(&mut engine);
-        assert_eq!(menu.view, PauseView::Main);
+        open_strategy_tab(&mut menu, &mut engine, rb_ui::StrategyTab::Subs);
+        assert_eq!(menu.view, PauseView::Strategy);
         assert_eq!(
             menu.message.as_deref(),
             Some("No quedan sustituciones.")
@@ -23471,9 +24112,8 @@ mod tests {
             assert_eq!(engine.remaining_substitutions(0), expected_remaining);
         }
         let mut menu = PauseMenu::new();
-        menu.cursor = 1;
-        menu.activate(&mut engine);
-        assert_eq!(menu.view, PauseView::Main);
+        open_strategy_tab(&mut menu, &mut engine, rb_ui::StrategyTab::Subs);
+        assert_eq!(menu.view, PauseView::Strategy);
         assert_eq!(
             menu.message.as_deref(),
             Some("No quedan sustituciones.")
@@ -23507,7 +24147,7 @@ mod tests {
     fn pause_menu_opens_the_controls_page() {
         let mut engine = engine_for_pause();
         let mut menu = PauseMenu::new();
-        menu.cursor = 4;
+        menu.cursor = 3;
         assert_eq!(menu.activate(&mut engine), PauseAction::Redraw);
         assert_eq!(menu.view, PauseView::Controls);
         // La página es sólo informativa: no tiene lista navegable.
@@ -23523,8 +24163,8 @@ mod tests {
         let mut engine = engine_for_pause();
         engine.phase = rb_sim::MatchPhase::Playing;
         let mut menu = PauseMenu::new();
-        // "Datos" es la fila 7 del menú principal (antes de salir).
-        menu.cursor = 7;
+        // "Datos" es la tercera fila del menú principal.
+        menu.cursor = 2;
         assert_eq!(menu.activate(&mut engine), PauseAction::Redraw);
         assert_eq!(menu.view, PauseView::Data);
         // Es informativo: no hay lista navegable.
@@ -23588,13 +24228,25 @@ mod tests {
             menu.list_len(&engine),
             crate::match_data::TeamTalk::ALL.len() + 1
         );
-        // Elegir "Empuje": queda registrada y avisa qué le falta al motor.
+        // Elegir "Empuje": se aplica al motor y el texto dice el efecto.
         menu.cursor = 1;
+        let before = engine.team_momentum(0);
         assert_eq!(menu.activate(&mut engine), PauseAction::Redraw);
         assert_eq!(menu.talk, Some(crate::match_data::TeamTalk::Push));
+        let after = engine.team_momentum(0);
+        assert!((after - (before + 0.05)).abs() < 1e-5, "{before} -> {after}");
         let message = menu.message.as_deref().unwrap_or("");
         assert!(message.contains("Empuje"), "{message}");
-        assert!(message.contains("apply_team_talk"), "{message}");
+        assert!(message.contains("→"), "{message}");
+        // El momentum del panel de datos (y del HUD) refleja el cambio.
+        let data = crate::match_data::snapshot(&engine);
+        assert!((data.momentum[0] - after).abs() < 1e-5);
+        let row = data
+            .rows
+            .iter()
+            .find(|row| row.label == "Momento")
+            .expect("fila de momento");
+        assert!(row.home.contains("+0.05"), "{}", row.home);
         // El panel completo se dibuja sin ventana.
         let mut fb = Framebuffer::new(1280, 720);
         draw_pause_menu(
@@ -23614,11 +24266,73 @@ mod tests {
     }
 
     #[test]
+    fn halftime_talk_each_option_applies_its_delta() {
+        for (index, talk) in crate::match_data::TeamTalk::ALL.iter().enumerate() {
+            let mut engine = engine_for_pause();
+            engine.phase = rb_sim::MatchPhase::HalfTime;
+            let mut menu = PauseMenu::halftime();
+            menu.cursor = index;
+            let before = engine.team_momentum(0);
+            menu.activate(&mut engine);
+            let after = engine.team_momentum(0);
+            assert!(
+                (after - (before + talk.momentum_delta())).abs() < 1e-5,
+                "{}: {before} -> {after}",
+                talk.label()
+            );
+            assert_eq!(menu.talk, Some(*talk));
+            let message = menu.message.as_deref().unwrap_or("");
+            assert!(message.contains(talk.label()), "{message}");
+        }
+    }
+
+    #[test]
+    fn halftime_talk_is_applied_only_once_per_break() {
+        let mut engine = engine_for_pause();
+        engine.phase = rb_sim::MatchPhase::HalfTime;
+        let mut menu = PauseMenu::halftime();
+        menu.cursor = 2;
+        menu.activate(&mut engine);
+        let after_first = engine.team_momentum(0);
+        // Otra charla en el mismo entretiempo: no se vuelve a aplicar.
+        menu.cursor = 1;
+        assert_eq!(menu.activate(&mut engine), PauseAction::Redraw);
+        assert_eq!(engine.team_momentum(0), after_first);
+        let message = menu.message.as_deref().unwrap_or("");
+        assert!(message.contains("ya se aplicó"), "{message}");
+        // Un entretiempo nuevo (otro partido) vuelve a habilitarla.
+        let mut next = PauseMenu::halftime();
+        assert!(next.talk_history.is_empty());
+        next.cursor = 0;
+        let before = engine.team_momentum(0);
+        next.activate(&mut engine);
+        assert!((engine.team_momentum(0) - (before - 0.05)).abs() < 1e-5);
+    }
+
+    #[test]
+    fn applied_talk_belongs_to_the_slot_that_received_it() {
+        let mut menu = PauseMenu::halftime();
+        menu.talk = Some(crate::match_data::TeamTalk::Push);
+        menu.talk_history
+            .push((0, crate::match_data::TeamTalk::Push));
+        // La ranura 0 ve su charla; la 1 no hereda la del otro equipo.
+        menu.team_slot = 0;
+        assert_eq!(menu.applied_talk(), Some(crate::match_data::TeamTalk::Push));
+        menu.team_slot = 1;
+        assert_eq!(menu.applied_talk(), None);
+        // Y cada ranura registra la suya por separado.
+        menu.talk_history
+            .push((1, crate::match_data::TeamTalk::Calm));
+        assert_eq!(menu.applied_talk(), Some(crate::match_data::TeamTalk::Calm));
+        menu.team_slot = 0;
+        assert_eq!(menu.applied_talk(), Some(crate::match_data::TeamTalk::Push));
+    }
+
+    #[test]
     fn pause_quick_tactics_edits_advanced_instructions() {
         let mut engine = engine_for_pause();
         let mut menu = PauseMenu::new();
-        menu.cursor = 2;
-        menu.activate(&mut engine);
+        open_strategy_tab(&mut menu, &mut engine, rb_ui::StrategyTab::Instructions);
         assert_eq!(menu.view, PauseView::Tactics);
         assert_eq!(menu.list_len(&engine), TACTIC_ROWS.len());
         assert_eq!(quick_tactic_rows(&engine, 0).len(), TACTIC_ROWS.len());
@@ -23665,8 +24379,7 @@ mod tests {
     fn pause_opens_the_full_strategy_screen_and_closes_back_to_pause() {
         let mut engine = engine_for_pause();
         let mut menu = PauseMenu::new();
-        menu.cursor = 3;
-        assert_eq!(menu.activate(&mut engine), PauseAction::Redraw);
+        open_strategy_tab(&mut menu, &mut engine, rb_ui::StrategyTab::Orders);
         assert_eq!(menu.view, PauseView::GamePlan);
         let plan = menu.plan.as_ref().expect("plan abierto");
         assert_eq!(plan.team, 0);
@@ -23674,9 +24387,184 @@ mod tests {
         assert_eq!(plan.rivals.len(), 10);
 
         menu.plan_input(&mut engine, PlanInput::Back);
-        assert_eq!(menu.view, PauseView::Main);
+        // Vuelve a la Estrategia, en la pestaña de órdenes.
+        assert_eq!(menu.view, PauseView::Strategy);
         assert!(menu.plan.is_none());
-        assert_eq!(menu.cursor, 3);
+        assert_eq!(menu.cursor, rb_ui::StrategyTab::Orders.index());
+    }
+
+    #[test]
+    fn pause_main_menu_has_only_the_five_entries() {
+        assert_eq!(
+            PauseMenu::main_items(),
+            [
+                "Continuar",
+                "Estrategia",
+                "Datos",
+                "Controles",
+                "Salir del partido"
+            ]
+        );
+        let mut engine = engine_for_pause();
+        let mut menu = PauseMenu::new();
+        menu.cursor = 4;
+        assert_eq!(menu.activate(&mut engine), PauseAction::Quit);
+        menu.cursor = 0;
+        assert_eq!(menu.activate(&mut engine), PauseAction::Resume);
+    }
+
+    #[test]
+    fn strategy_hub_cycles_tabs_with_keys_and_steps() {
+        let mut engine = engine_for_pause();
+        let mut menu = PauseMenu::new();
+        menu.open_strategy();
+        assert_eq!(menu.view, PauseView::Strategy);
+        assert_eq!(menu.cursor, 0);
+        assert_eq!(menu.list_len(&engine), rb_ui::StrategyTab::ALL.len());
+        menu.strategy_step(1);
+        assert_eq!(menu.cursor, 1);
+        menu.strategy_step(-1);
+        assert_eq!(menu.cursor, 0);
+        menu.strategy_step(-1);
+        assert_eq!(
+            menu.cursor,
+            rb_ui::StrategyTab::ALL.len() - 1,
+            "da la vuelta"
+        );
+        // Izquierda/derecha en la Estrategia también cambian de pestaña.
+        menu.adjust(&mut engine, -5);
+        assert_eq!(menu.cursor, rb_ui::StrategyTab::ALL.len() - 2);
+        // Arriba/abajo recorren la lista de pestañas.
+        menu.down(&engine);
+        assert_eq!(menu.cursor, rb_ui::StrategyTab::ALL.len() - 1);
+        menu.up(&engine);
+        assert_eq!(menu.cursor, rb_ui::StrategyTab::ALL.len() - 2);
+    }
+
+    #[test]
+    fn strategy_tabs_open_their_editors_and_back_returns_to_the_tab() {
+        for (tab, expected) in [
+            (rb_ui::StrategyTab::OnceInicial, PauseView::Lineup),
+            (rb_ui::StrategyTab::Subs, PauseView::SubsOut),
+            (rb_ui::StrategyTab::Instructions, PauseView::Tactics),
+        ] {
+            let mut engine = engine_for_pause();
+            let mut menu = PauseMenu::new();
+            open_strategy_tab(&mut menu, &mut engine, tab);
+            assert_eq!(menu.view, expected, "{tab:?}");
+            assert!(!menu.back(), "{tab:?}");
+            assert_eq!(menu.view, PauseView::Strategy, "{tab:?}");
+            assert_eq!(menu.cursor, tab.index(), "{tab:?}");
+        }
+        // Órdenes y balón parado abren sus editores completos y vuelven.
+        let mut engine = engine_for_pause();
+        let mut menu = PauseMenu::new();
+        open_strategy_tab(&mut menu, &mut engine, rb_ui::StrategyTab::Orders);
+        assert_eq!(menu.view, PauseView::GamePlan);
+        menu.plan_input(&mut engine, PlanInput::Back);
+        assert_eq!(menu.view, PauseView::Strategy);
+        open_strategy_tab(&mut menu, &mut engine, rb_ui::StrategyTab::SetPiece);
+        assert_eq!(menu.view, PauseView::Playbook);
+        menu.playbook_input(&mut engine, PlaybookInput::Back);
+        assert_eq!(menu.view, PauseView::Strategy);
+    }
+
+    #[test]
+    fn strategy_subs_and_instructions_apply_to_the_engine() {
+        let mut engine = engine_for_pause();
+        let mut menu = PauseMenu::new();
+        open_strategy_tab(&mut menu, &mut engine, rb_ui::StrategyTab::Subs);
+        let out = subs_out_indices(&engine, 0)
+            .into_iter()
+            .find(|index| !engine.teams[0].players[*index].is_goalkeeper())
+            .expect("jugador de campo");
+        let incoming = engine.teams[0]
+            .bench_indices()
+            .into_iter()
+            .find(|index| !engine.teams[0].players[*index].is_goalkeeper())
+            .expect("suplente de campo");
+        menu.cursor = subs_out_indices(&engine, 0)
+            .iter()
+            .position(|index| *index == out)
+            .unwrap();
+        menu.activate(&mut engine);
+        menu.cursor = engine.teams[0]
+            .bench_indices()
+            .iter()
+            .position(|index| *index == incoming)
+            .unwrap();
+        let subs_before = engine.teams[0].subs_used;
+        menu.activate(&mut engine);
+        assert_eq!(engine.teams[0].subs_used, subs_before + 1);
+        assert_eq!(menu.view, PauseView::Strategy);
+
+        open_strategy_tab(&mut menu, &mut engine, rb_ui::StrategyTab::Instructions);
+        menu.cursor = 0;
+        let before = engine.teams[0].tactics.attacking;
+        menu.adjust(&mut engine, 5);
+        assert_eq!(engine.teams[0].tactics.attacking, (before + 5).min(100));
+    }
+
+    #[test]
+    fn strategy_mouse_click_selects_tabs_and_opens_content() {
+        let mut engine = engine_for_pause();
+        let mut menu = PauseMenu::new();
+        menu.open_strategy();
+        let (px, py, pw, ph) = pause_panel_rect_for(1280, 720);
+        let layout = rb_ui::StrategyLayout::new(px + 32, py + 100, pw - 64, ph - 170);
+        let tab = layout.tab(rb_ui::StrategyTab::Instructions).unwrap();
+        let center = tab.center();
+        menu.strategy_click(&mut engine, 1280, 720, center.x as i32, center.y as i32);
+        assert_eq!(menu.cursor, rb_ui::StrategyTab::Instructions.index());
+        let content = layout.content.center();
+        menu.strategy_click(&mut engine, 1280, 720, content.x as i32, content.y as i32);
+        assert_eq!(menu.view, PauseView::Tactics);
+        // Un clic fuera del layout no cambia nada.
+        menu.open_strategy();
+        menu.strategy_click(&mut engine, 1280, 720, 5, 5);
+        assert_eq!(menu.view, PauseView::Strategy);
+    }
+
+    #[test]
+    fn strategy_gamepad_shoulders_switch_tabs() {
+        let mut engine = engine_for_pause();
+        let mut menu = PauseMenu::new();
+        menu.open_strategy();
+        let pad = |buttons: GamepadButtons| rb_render::GamepadState {
+            buttons,
+            ..Default::default()
+        };
+        let right = pad(GamepadButtons {
+            right_shoulder: true,
+            ..GamepadButtons::NONE
+        });
+        pause_pad_action(&mut menu, &mut engine, &right, GamepadButtons::NONE);
+        assert_eq!(menu.cursor, 1);
+        let left = pad(GamepadButtons {
+            left_shoulder: true,
+            ..GamepadButtons::NONE
+        });
+        pause_pad_action(&mut menu, &mut engine, &left, GamepadButtons::NONE);
+        assert_eq!(menu.cursor, 0);
+    }
+
+    #[test]
+    fn strategy_hub_draws_every_tab() {
+        let engine = engine_for_pause();
+        let mut menu = PauseMenu::new();
+        menu.open_strategy();
+        let mut fb = Framebuffer::new(1280, 720);
+        for tab in rb_ui::StrategyTab::ALL {
+            menu.cursor = tab.index();
+            draw_pause_menu(
+                &mut fb,
+                &engine,
+                &menu,
+                &menu_theme(),
+                ControlProfile::default(),
+                &rb_ui::MultiplayerSetup::default(),
+            );
+        }
     }
 
     #[test]
@@ -25677,6 +26565,50 @@ mod tests {
     }
 
     #[test]
+    fn lineup_pitch_projection_maps_the_field_and_shows_coordinates() {
+        let world = World::sample();
+        let team = *world.teams.keys().next().unwrap();
+        let formation = rb_ui::formation_of(&world, team);
+        let lineup = rb_ui::Lineup::auto(&world, team, &formation);
+        let mut fb = Framebuffer::new(1280, 720);
+        let theme = menu_theme();
+        let kit = kit_color(&world, team, false);
+        let layout = render_lineup_editor(
+            &mut fb,
+            &world,
+            team,
+            &formation,
+            rb_data::FormationContext::Kickoff,
+            &lineup,
+            LineupFocus::Formation,
+            3,
+            0,
+            None,
+            None,
+            kit,
+            &theme,
+            None,
+        );
+        let (px, py, pw, ph) = layout.pitch;
+        // La proyección del puesto coincide con la del dibujo: el centro de la
+        // cancha es el centro táctico y las esquinas dan (1,0)/(0,1).
+        let (cx, cy) = (px + pw / 2, py + ph / 2);
+        let (nx, ny) = pitch_fraction(layout.pitch, cx, cy);
+        assert!((nx - 0.5).abs() < 0.01 && (ny - 0.5).abs() < 0.01, "{nx} {ny}");
+        assert_eq!(pitch_fraction(layout.pitch, px, py), (1.0, 0.0));
+        assert_eq!(pitch_fraction(layout.pitch, px + pw, py + ph), (0.0, 1.0));
+        // El puesto se ubica en la cancha con la misma transformación.
+        let (sx, sy) = lineup_slot_xy(&formation, 0, px, py, pw, ph);
+        assert!(px <= sx && sx <= px + pw && py <= sy && sy <= py + ph);
+        // La placa de coordenadas del puesto elegido se pinta arriba a la
+        // izquierda de la cancha.
+        assert_eq!(
+            fb.get_pixel(px + 10, py + 10).map(|pixel| (pixel.r(), pixel.g(), pixel.b())),
+            Some((8, 16, 24))
+        );
+    }
+
+    #[test]
     fn formation_editor_draws_and_layout_hits_tokens_tabs_presets_and_buttons() {
         let world = World::sample();
         let team = *world.teams.keys().next().unwrap();
@@ -26820,6 +27752,92 @@ mod tests {
                 "zona fuera de pantalla: {hit:?}"
             );
         }
+    }
+
+    #[test]
+    fn friendly_card_zones_are_separate_targets() {
+        let mut state = AppState::sample();
+        let ids: Vec<TeamId> = state.world.teams.keys().copied().collect();
+        state.friendly_home = Some(ids[0]);
+        state.friendly_away = Some(ids[1]);
+        state.navigate(Screen::FriendlySetup);
+        let theme = menu_theme();
+        let mut fb = Framebuffer::new(1280, 720);
+        let hits = render_screen(
+            &mut fb,
+            &state,
+            &theme,
+            "",
+            LaunchOptions::default(),
+            rb_render::Motion::settled(),
+        );
+        let team_index = menu_index_of(&state.menu_items(), "Local:").unwrap();
+        let eleven_index = menu_index_of(&state.menu_items(), "Once inicial local").unwrap();
+        let team_rects: Vec<_> = hits.iter().filter(|hit| hit.index == team_index).collect();
+        let eleven_rects: Vec<_> = hits.iter().filter(|hit| hit.index == eleven_index).collect();
+        // La franja es una sola zona; el once inicial tiene cancha y botón.
+        assert_eq!(team_rects.len(), 1);
+        assert_eq!(eleven_rects.len(), 2, "cancha + ONCE INICIAL");
+        let header = team_rects[0].rect;
+        let pitch = eleven_rects[0].rect;
+        let button = eleven_rects[1].rect;
+        // La franja termina antes de la cancha: no se pisan.
+        assert!(header.1 + header.3 <= pitch.1);
+        let center = |rect: (i32, i32, i32, i32)| (rect.0 + rect.2 / 2, rect.1 + rect.3 / 2);
+        // Cada zona activa su ítem: franja -> equipo, cancha y botón -> alineación.
+        assert_eq!(
+            menu_hit_test(&hits, center(header).0, center(header).1),
+            Some(team_index)
+        );
+        assert_eq!(
+            menu_hit_test(&hits, center(pitch).0, center(pitch).1),
+            Some(eleven_index)
+        );
+        assert_eq!(
+            menu_hit_test(&hits, center(button).0, center(button).1),
+            Some(eleven_index)
+        );
+        // Un clic fuera de las tarjetas y botones no hace nada.
+        assert_eq!(menu_hit_test(&hits, 5, 5), None);
+    }
+
+    #[test]
+    fn friendly_tab_cycles_the_zone_items_and_shift_goes_back() {
+        let mut state = AppState::sample();
+        state.navigate(Screen::FriendlySetup);
+        state.set_cursor(0);
+        let start = state.menu_items()[0].label.clone();
+        assert!(friendly_tab(&mut state, false));
+        assert_ne!(state.menu_items()[state.cursor].label, start);
+        let second = state.menu_items()[state.cursor].label.clone();
+        assert!(friendly_tab(&mut state, true));
+        assert_eq!(state.menu_items()[state.cursor].label, start);
+        assert!(friendly_tab(&mut state, false));
+        assert_eq!(state.menu_items()[state.cursor].label, second);
+        // Sólo recorre las cuatro zonas de las tarjetas: nunca cae en un ítem
+        // del bloque de partido ni en Jugar/Volver.
+        let mut seen = Vec::new();
+        for _ in 0..4 {
+            let label = state.menu_items()[state.cursor].label.clone();
+            assert!(
+                label.starts_with("Local:")
+                    || label.starts_with("Visitante:")
+                    || label.starts_with("Once inicial"),
+                "{label}"
+            );
+            seen.push(label);
+            friendly_tab(&mut state, false);
+        }
+        assert_eq!(seen.len(), 4);
+        let mut unique = seen.clone();
+        unique.sort();
+        unique.dedup();
+        assert_eq!(unique.len(), 4, "{seen:?}");
+        // Vuelve al primero: el ciclo da la vuelta.
+        assert_eq!(state.menu_items()[state.cursor].label, seen[0]);
+        // Otra pantalla: Tab no se consume.
+        state.navigate(Screen::Settings);
+        assert!(!friendly_tab(&mut state, false));
     }
 
     #[test]
