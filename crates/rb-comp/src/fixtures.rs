@@ -19,7 +19,9 @@ pub fn round_robin(teams: &[TeamId], double: bool) -> Vec<Vec<Fixture>> {
         return Vec::new();
     }
 
-    let mut slots: Vec<Option<TeamId>> = teams.iter().map(|t| Some(*t)).collect();
+    // Los puestos guardan índices dentro de `teams`, no equipos: la localía se
+    // decide por la paridad entre índices y así no depende de los ids reales.
+    let mut slots: Vec<Option<usize>> = (0..teams.len()).map(Some).collect();
     if slots.len() % 2 == 1 {
         slots.push(None);
     }
@@ -32,13 +34,23 @@ pub fn round_robin(teams: &[TeamId], double: bool) -> Vec<Vec<Fixture>> {
         let mut round = Vec::new();
         for i in 0..half {
             if let (Some(a), Some(b)) = (slots[i], slots[n - 1 - i]) {
-                // Alterna localía para que no sea siempre el mismo local.
-                let (home, away) = if (r + i) % 2 == 0 { (a, b) } else { (b, a) };
+                // Localía pareja: entre índices de distinta paridad juega de
+                // local el menor y entre los de la misma paridad el mayor. Sobre
+                // un todos-contra-todos completo esto deja a cada equipo con
+                // (n-2)/2 o n/2 partidos de local cuando n es par (desbalance
+                // 1, el mínimo posible con n-1 partidos) y exactamente
+                // (n-1)/2 cuando n es impar (desbalance 0).
+                let (low, high) = if a < b { (a, b) } else { (b, a) };
+                let (home, away) = if (high - low) % 2 == 1 {
+                    (low, high)
+                } else {
+                    (high, low)
+                };
                 round.push(Fixture {
                     round: r as u32,
                     leg: 0,
-                    home,
-                    away,
+                    home: teams[home],
+                    away: teams[away],
                 });
             }
         }
@@ -133,6 +145,81 @@ mod tests {
             .find(|f| f.leg == 1 && f.home == first.away && f.away == first.home)
             .copied();
         assert!(revancha.is_some());
+    }
+
+    /// Una sola rueda: todas las localías repartidas. Con n par el desbalance
+    /// mínimo posible es 1 (n-1 partidos), con n impar es 0.
+    #[test]
+    fn single_round_robin_balances_home_and_away() {
+        for n in 4..=10u32 {
+            let teams: Vec<TeamId> = (1..=n).map(TeamId).collect();
+            let rounds = round_robin(&teams, false);
+            let mut home = vec![0i32; n as usize];
+            let mut away = vec![0i32; n as usize];
+            let mut pairs = BTreeSet::new();
+            for round in &rounds {
+                let mut playing = BTreeSet::new();
+                for f in round {
+                    assert!(playing.insert(f.home), "n={n}: {} juega dos veces", f.home);
+                    assert!(playing.insert(f.away), "n={n}: {} juega dos veces", f.away);
+                    let key = if f.home.0 < f.away.0 {
+                        (f.home.0, f.away.0)
+                    } else {
+                        (f.away.0, f.home.0)
+                    };
+                    assert!(pairs.insert(key), "n={n}: cruce repetido {key:?}");
+                    home[(f.home.0 - 1) as usize] += 1;
+                    away[(f.away.0 - 1) as usize] += 1;
+                }
+            }
+            assert_eq!(
+                pairs.len(),
+                (n * (n - 1) / 2) as usize,
+                "n={n}: no se jugaron todos los cruces"
+            );
+            let max_imbalance = (0..n as usize)
+                .map(|t| (home[t] - away[t]).abs())
+                .max()
+                .unwrap();
+            if n % 2 == 0 {
+                assert!(
+                    max_imbalance <= 1,
+                    "n={n}: desbalance de localía {max_imbalance} (local {home:?}, visitante {away:?})"
+                );
+            } else {
+                assert_eq!(
+                    max_imbalance, 0,
+                    "n={n}: desbalance de localía {max_imbalance} (local {home:?}, visitante {away:?})"
+                );
+            }
+        }
+    }
+
+    /// Ida y vuelta: la revancha invierte la localía, así que cada equipo juega
+    /// n-1 partidos de local en total.
+    #[test]
+    fn double_round_robin_gives_every_team_the_same_home_games() {
+        for n in 4..=9u32 {
+            let teams: Vec<TeamId> = (1..=n).map(TeamId).collect();
+            let mut home = vec![0i32; n as usize];
+            let mut directed = BTreeSet::new();
+            for f in all_fixtures(&teams, true) {
+                directed.insert((f.home, f.away));
+                home[(f.home.0 - 1) as usize] += 1;
+            }
+            assert_eq!(
+                directed.len(),
+                (n * (n - 1)) as usize,
+                "n={n}: falta alguna vuelta"
+            );
+            for (t, count) in home.iter().enumerate() {
+                assert_eq!(
+                    *count,
+                    n as i32 - 1,
+                    "n={n}: el equipo {t} juega {count} de local"
+                );
+            }
+        }
     }
 
     #[test]

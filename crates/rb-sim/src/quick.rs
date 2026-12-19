@@ -7,7 +7,7 @@
 use rb_core::rng::Rng;
 use rb_data::{CompetitionRules, TeamId, World};
 
-use crate::engine::MatchScore;
+use crate::engine::{shootout_winner, MatchScore};
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct TeamStrength {
@@ -136,7 +136,7 @@ pub fn quick_simulate(
     let mut home_penalties = None;
     let mut away_penalties = None;
     if home_goals == away_goals && rules.penalties {
-        let (hp, ap) = quick_shootout(&mut rng, h.overall, a.overall);
+        let (_, [hp, ap]) = quick_shootout(&mut rng, h.overall, a.overall);
         home_penalties = Some(hp);
         away_penalties = Some(ap);
     }
@@ -162,7 +162,11 @@ fn poisson(rng: &mut Rng, lambda: f32) -> u8 {
     }
 }
 
-fn quick_shootout(rng: &mut Rng, home: f32, away: f32) -> (u8, u8) {
+/// Tanda rápida: devuelve los remates y los goles de cada equipo.
+///
+/// La decisión usa la misma regla que el motor ([`shootout_winner`]): no se
+/// cierra en muerte súbita hasta que los dos patearon la misma cantidad.
+fn quick_shootout(rng: &mut Rng, home: f32, away: f32) -> ([u8; 2], [u8; 2]) {
     let h_prob = (0.76 + (home - away) / 400.0).clamp(0.55, 0.9);
     let a_prob = (0.76 + (away - home) / 400.0).clamp(0.55, 0.9);
     let mut h = 0u8;
@@ -181,17 +185,8 @@ fn quick_shootout(rng: &mut Rng, home: f32, away: f32) -> (u8, u8) {
                 a += 1;
             }
         }
-        let h_rem = 5u8.saturating_sub(h_att);
-        let a_rem = 5u8.saturating_sub(a_att);
-        let decided = h > a + a_rem
-            || a > h + h_rem
-            || (h_att >= 5 && a_att >= 5 && h_att == a_att && h != a);
-        if decided {
-            if h == a {
-                // no debería pasar, pero evitamos penales empatados
-                h += 1;
-            }
-            return (h, a);
+        if shootout_winner([h_att, a_att], [h, a]).is_some() {
+            return ([h_att, a_att], [h, a]);
         }
     }
 }
@@ -244,6 +239,31 @@ mod tests {
             if c.home_goals == c.away_goals {
                 assert!(c.home_penalties.is_some());
                 assert_ne!(c.home_penalties, c.away_penalties);
+            }
+        }
+    }
+
+    #[test]
+    fn quick_shootout_never_ends_with_the_other_team_pending() {
+        let mut rng = Rng::new(7);
+        for _ in 0..2000 {
+            let (attempts, goals) = quick_shootout(&mut rng, 80.0, 75.0);
+            assert_ne!(goals[0], goals[1], "tanda empatada {goals:?}");
+            if attempts[0] != attempts[1] {
+                let less = if attempts[0] < attempts[1] { 0 } else { 1 };
+                let more = 1 - less;
+                // En muerte súbita no se cierra hasta que ambos patean; en las
+                // cinco rondas, o el que patea ya gana, o el otro no alcanza a
+                // empatar con lo que le queda.
+                assert!(
+                    attempts[less] < 5,
+                    "se cerró en muerte súbita sin que el rival patee: {attempts:?} {goals:?}"
+                );
+                assert!(
+                    goals[less] > goals[more]
+                        || goals[more] > goals[less] + (5 - attempts[less]),
+                    "el rival podía empatar: {attempts:?} {goals:?}"
+                );
             }
         }
     }

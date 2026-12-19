@@ -1027,6 +1027,9 @@ pub struct MatchEngine {
     pub stats: MatchStats,
     pub time_scale: f32,
     pub finished: bool,
+    /// La última [`MatchEngine::simulate_to_end`] agotó su presupuesto de pasos
+    /// sin que el partido terminara.
+    simulation_exhausted: bool,
     rng: Rng,
     fixed: FixedStep,
     restart_kind: RestartKind,
@@ -1267,6 +1270,7 @@ impl MatchEngine {
             stats: MatchStats::default(),
             time_scale: DEFAULT_TIME_SCALE,
             finished: false,
+            simulation_exhausted: false,
             rng: Rng::new(0),
             fixed: FixedStep::new(FIXED_DT),
             restart_kind: RestartKind::Kickoff,
@@ -2893,12 +2897,55 @@ impl MatchEngine {
         }
     }
 
-    pub fn simulate_to_end(&mut self) {
-        let mut guard = 0u32;
-        while !self.finished && guard < 400_000 {
+    /// Pasos de simulación que puede necesitar el partido completo.
+    ///
+    /// Se deriva de su duración real (reglamentaria, más alargue y descuentos
+    /// máximos si las reglas los permiten) dividida por el reloj comprimido
+    /// ([`MatchEngine::time_scale`]), más el tiempo real que no corre el reloj
+    /// de juego (entretiempo, carteles de los reinicios, ventanas de decisión y
+    /// tanda), con un margen. Un guard fijo se quedaba corto con partidos largos
+    /// o a ritmo 1x y [`MatchEngine::simulate_to_end`] volvía en silencio.
+    pub fn simulation_step_budget(&self) -> u32 {
+        let extra_time = if self.config.rules.extra_time {
+            2.0 * self.extra_part_seconds()
+        } else {
+            0.0
+        };
+        // Tope de descuento (300 s) por cada mitad que se pueda jugar.
+        let halves = if self.config.rules.extra_time { 4.0 } else { 2.0 };
+        let game_seconds = 2.0 * self.half_seconds() + extra_time + 300.0 * halves;
+        // Pausas a ritmo real: entretiempo, carteles de los reinicios, tanda y
+        // ventanas de decisión del humano.
+        let real_seconds = 600.0;
+        let steps = (game_seconds / self.time_scale.max(1.0) + real_seconds) / FIXED_DT;
+        (steps * 1.5).ceil() as u32
+    }
+
+    /// Simula el resto del partido.
+    ///
+    /// Devuelve `true` si el partido terminó. Si se agota el presupuesto de
+    /// pasos ([`MatchEngine::simulation_step_budget`]) devuelve `false` y queda
+    /// avisado en [`MatchEngine::simulation_exhausted`]: antes volvía en
+    /// silencio y el partido quedaba a medias sin que nadie lo supiera.
+    pub fn simulate_to_end(&mut self) -> bool {
+        let budget = self.simulation_step_budget();
+        self.simulate_steps(budget)
+    }
+
+    fn simulate_steps(&mut self, budget: u32) -> bool {
+        let mut steps = 0u32;
+        while !self.finished && steps < budget {
             self.fixed_update();
-            guard += 1;
+            steps += 1;
         }
+        self.simulation_exhausted = !self.finished;
+        self.finished
+    }
+
+    /// `true` si la última [`MatchEngine::simulate_to_end`] se quedó sin
+    /// presupuesto antes de terminar el partido.
+    pub fn simulation_exhausted(&self) -> bool {
+        self.simulation_exhausted
     }
 
     pub fn finished(&self) -> bool {
@@ -13739,14 +13786,24 @@ pub fn penalty_goal_probability(
 }
 
 /// Ganador de una tanda de penales, si ya está definida.
+///
+/// En las cinco rondas reglamentarias gana el que saca una diferencia que el
+/// rival ya no puede alcanzar con los remates que le quedan. En muerte súbita
+/// no alcanza con ir adelante: la Ley 10 pide la misma cantidad de remates para
+/// los dos, así que recién se define cuando ambos patearon igual.
 pub fn shootout_winner(attempts: [u8; 2], goals: [u8; 2]) -> Option<usize> {
     let remaining = |t: usize| 5u8.saturating_sub(attempts[t]);
-    if goals[0] > goals[1] + remaining(1) {
-        return Some(0);
+    // Mientras a alguno le queden remates de las cinco rondas, la diferencia se
+    // mide contra esos remates pendientes.
+    if attempts[0] < 5 || attempts[1] < 5 {
+        if goals[0] > goals[1] + remaining(1) {
+            return Some(0);
+        }
+        if goals[1] > goals[0] + remaining(0) {
+            return Some(1);
+        }
     }
-    if goals[1] > goals[0] + remaining(0) {
-        return Some(1);
-    }
+    // Muerte súbita: sólo con la misma cantidad de remates de los dos lados.
     if attempts[0] >= 5 && attempts[1] >= 5 && attempts[0] == attempts[1] && goals[0] != goals[1] {
         return Some(if goals[0] > goals[1] { 0 } else { 1 });
     }
@@ -13817,6 +13874,45 @@ mod tests {
             .events()
             .iter()
             .any(|ev| matches!(ev.kind, MatchEventKind::FullTime)));
+    }
+
+    #[test]
+    fn simulation_budget_scales_with_match_length_and_time_scale() {
+        let mut rules = CompetitionRules::standard();
+        rules.match_minutes = 120;
+        let mut e = engine(rules, 2);
+        e.set_time_scale(1.0);
+        let long_match = e.simulation_step_budget();
+        // Con el guard fijo de 400000 pasos este partido no terminaba a 1x.
+        assert!(
+            long_match > 400_000,
+            "presupuesto para 120' a ritmo 1x: {long_match}"
+        );
+        e.set_time_scale(120.0);
+        assert!(
+            e.simulation_step_budget() < long_match,
+            "más ritmo, menos pasos"
+        );
+        let mut short = engine(CompetitionRules::standard(), 2);
+        short.set_time_scale(1.0);
+        assert!(
+            short.simulation_step_budget() < long_match,
+            "90' necesita menos que 120'"
+        );
+    }
+
+    #[test]
+    fn simulate_to_end_reports_exhaustion_instead_of_going_silent() {
+        let mut e = engine(CompetitionRules::standard(), 4);
+        assert!(!e.simulate_steps(10));
+        assert!(!e.finished());
+        assert!(
+            e.simulation_exhausted(),
+            "agotar el presupuesto tiene que quedar avisado"
+        );
+        assert!(e.simulate_to_end());
+        assert!(e.finished());
+        assert!(!e.simulation_exhausted());
     }
 
     #[test]
@@ -14321,6 +14417,18 @@ mod tests {
         // Muerte súbita.
         assert_eq!(shootout_winner([6, 6], [5, 4]), Some(0));
         assert_eq!(shootout_winner([6, 6], [5, 5]), None);
+        // Tras 5 rondas 4-4 el local convierte el 6º: el visitante todavía tiene
+        // derecho a su 6º penal (Ley 10: misma cantidad de remates).
+        assert_eq!(shootout_winner([6, 5], [5, 4]), None);
+        assert_eq!(shootout_winner([5, 6], [4, 4]), None);
+        // Con diferencia de uno en muerte súbita tampoco está definida.
+        assert_eq!(shootout_winner([7, 6], [6, 5]), None);
+        // En las cinco rondas sí se define por diferencia inalcanzable.
+        assert_eq!(shootout_winner([5, 4], [4, 1]), Some(0));
+        assert_eq!(shootout_winner([4, 5], [1, 4]), Some(1));
+        // Y en muerte súbita con la misma cantidad de remates.
+        assert_eq!(shootout_winner([7, 7], [6, 5]), Some(0));
+        assert_eq!(shootout_winner([7, 7], [5, 6]), Some(1));
     }
 
     #[test]
