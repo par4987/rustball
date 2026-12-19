@@ -1657,13 +1657,26 @@ pub fn draw_pitch_field_styled_with(
         Vec2::new(PITCH_LENGTH - 11.0, PITCH_WIDTH * 0.5),
     ] {
         if let Some(p) = camera.project(spot, vp) {
-            let r = (0.25 * p.scale).max(1.0) as i32;
+            let r = spot_radius(p.scale);
             fb.fill_circle(p.x.round() as i32, p.y.round() as i32, r, line_color);
         }
     }
 
     draw_goal(fb, camera, 0.0, 1.0, line_color, thickness);
     draw_goal(fb, camera, PITCH_LENGTH, -1.0, line_color, thickness);
+}
+
+/// Radio en píxeles de los puntos de la cancha (central y penales).
+///
+/// Crece con la escala proyectada pero con techo: en un plano muy cercano la
+/// escala llega a cientos de píxeles por metro y el punto se convertía en un
+/// disco blanco gigante sobre el césped.
+fn spot_radius(scale: f32) -> i32 {
+    if scale.is_finite() {
+        (0.25 * scale).clamp(1.0, 3.5) as i32
+    } else {
+        1
+    }
 }
 
 /// Ancho reglamentario del arco (metros).
@@ -2755,8 +2768,32 @@ fn draw_pitch_details_at(
     referee: Option<RefereeLook>,
     time: f32,
 ) {
+    draw_pitch_details_scene_at(fb, camera, referee, time, true);
+}
+
+/// Detalles de presentación sin árbitro ni banderines 2D: el llamador dibuja
+/// ambos en 3D (partido y repetición ponen la malla del jugador y la del
+/// banderín de córner, así no se duplican).
+pub fn draw_pitch_details_without_referee_or_flags_at(
+    fb: &mut Framebuffer,
+    camera: &Camera,
+    time: f32,
+) {
+    draw_pitch_details_scene_at(fb, camera, None, time, false);
+}
+
+/// Capas de presentación; `corner_flags` decide si se dibujan los banderines 2D.
+fn draw_pitch_details_scene_at(
+    fb: &mut Framebuffer,
+    camera: &Camera,
+    referee: Option<RefereeLook>,
+    time: f32,
+    corner_flags: bool,
+) {
     draw_technical_area_at(fb, camera, time);
-    draw_corner_flags(fb, camera);
+    if corner_flags {
+        draw_corner_flags(fb, camera);
+    }
     draw_stadium_periphery(fb, camera, time);
     if let Some(look) = referee {
         draw_referee_look(fb, camera, look);
@@ -3762,6 +3799,18 @@ mod tests {
     }
 
     #[test]
+    fn pitch_spots_stay_small_when_the_camera_is_close() {
+        // De cerca la escala proyectada crece mucho: el punto no puede volverse
+        // un disco blanco gigante sobre el césped.
+        assert_eq!(spot_radius(0.0), 1);
+        assert_eq!(spot_radius(4.0), 1);
+        assert_eq!(spot_radius(8.0), 2);
+        assert_eq!(spot_radius(1_000.0), 3);
+        assert_eq!(spot_radius(f32::NAN), 1);
+        assert_eq!(spot_radius(f32::INFINITY), 1);
+    }
+
+    #[test]
     fn draw_pitch_paints_grass_and_lines() {
         let mut fb = Framebuffer::new(640, 360);
         let camera = Camera::broadcast(Vec2::new(PITCH_LENGTH * 0.5, PITCH_WIDTH * 0.5));
@@ -4406,6 +4455,24 @@ mod tests {
         );
         // Banderines y banco siguen presentes.
         assert!(without.pixels().contains(&CORNER_FLAG_POLE_COLOR.0));
+        assert!(without.pixels().contains(&DUGOUT_BENCH.0));
+    }
+
+    #[test]
+    fn details_without_flags_leave_the_corner_flag_to_the_3d_mesh() {
+        // Partido y repetición dibujan el banderín como malla 3D: la variante
+        // que usan no debe pintar además el banderín 2D (sería doble).
+        let camera = Camera::broadcast(Vec2::new(PITCH_LENGTH * 0.5, PITCH_WIDTH * 0.5));
+        let mut with_flags = Framebuffer::new(640, 360);
+        draw_pitch_details_without_referee(&mut with_flags, &camera);
+        let mut without = Framebuffer::new(640, 360);
+        draw_pitch_details_without_referee_or_flags_at(&mut without, &camera, 0.0);
+        assert!(with_flags.pixels().contains(&CORNER_FLAG_CLOTH_COLOR.0));
+        assert!(
+            !without.pixels().contains(&CORNER_FLAG_CLOTH_COLOR.0),
+            "el banderín 2D se dibuja además del 3D"
+        );
+        // El resto de la presentación (banco, periferia) sigue en su lugar.
         assert!(without.pixels().contains(&DUGOUT_BENCH.0));
     }
 

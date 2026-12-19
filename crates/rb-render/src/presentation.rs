@@ -1114,7 +1114,7 @@ pub fn replay_camera(ball: Vec2, scorer: Option<Vec2>, progress: f32) -> Camera 
     let shot = replay_angle_index(p);
     // Progreso dentro del plano 0..1: cada corte arranca de cero.
     let local = (p * REPLAY_ANGLES as f32 - shot as f32).clamp(0.0, 1.0);
-    match shot {
+    let camera = match shot {
         // Detrás del arco: cámara baja sobre la línea de fondo del lado del
         // que se ataca, mirando la jugada de frente (plano de gol).
         0 => {
@@ -1139,7 +1139,23 @@ pub fn replay_camera(ball: Vec2, scorer: Option<Vec2>, progress: f32) -> Camera 
             let eye = Vec3::new(focus.x + local * 2.0 - 1.0, -26.0, 13.0);
             Camera::new(eye, Vec3::new(focus.x, focus.y, 1.0), 22f32.to_radians())
         }
-    }
+    };
+    clamp_replay_camera(camera)
+}
+
+/// Límites del ojo de una cámara de repetición.
+///
+/// Ningún plano puede quedar debajo del césped ni perderse lejos del recinto:
+/// si la geometría del encuadre lo empuja, se acota en vez de dejar el cuadro
+/// sin cancha. Los valores actuales de los cuatro planos ya caen dentro, así que
+/// el acotado sólo actúa como red de seguridad ante cambios futuros.
+fn clamp_replay_camera(camera: Camera) -> Camera {
+    let eye = Vec3::new(
+        camera.eye.x.clamp(-30.0, PITCH_LENGTH + 30.0),
+        camera.eye.y.clamp(-30.0, PITCH_WIDTH + 30.0),
+        camera.eye.z.clamp(1.6, 40.0),
+    );
+    Camera { eye, ..camera }
 }
 
 /// Cámara de repetición que además encuadra el tamaño del grupo.
@@ -1169,12 +1185,12 @@ pub fn replay_camera_framed(
         return base;
     }
     let direction = (base.eye - base.target) * (1.0 / current);
-    Camera {
-        eye: base.target + direction * needed,
+    clamp_replay_camera(Camera {
+        eye: base.target + direction * needed.min(80.0),
         target: base.target,
         fov_y: base.fov_y,
         near: base.near,
-    }
+    })
 }
 
 /// Datos del cartel de repetición.

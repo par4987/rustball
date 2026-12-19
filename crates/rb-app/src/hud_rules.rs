@@ -147,6 +147,11 @@ pub fn draw_event_feed(fb: &mut Framebuffer, feed: &[(String, f32)]) {
     let mut y = fb.height() as i32 - 48;
     for (text_value, age) in feed.iter().rev().take(FEED_LINES) {
         let fade = (1.0 - (age / FEED_LIFETIME)).clamp(0.0, 1.0);
+        // Cumplida la vida del aviso ya no se dibuja nada: el feed conserva la
+        // entrada un rato más pero el texto apagado era una mancha permanente.
+        if fade <= 0.0 {
+            continue;
+        }
         let color = Color::rgb(40, 70, 55).lerp(Color::rgb(235, 244, 240), fade);
         text::draw_text(fb, 16, y, text_value, color, 1);
         y -= 14;
@@ -158,7 +163,12 @@ pub fn draw_event_feed(fb: &mut Framebuffer, feed: &[(String, f32)]) {
 /// Misma geometría que [`draw_event_feed`]: una línea cada 14 píxeles desde el
 /// pie, con el ancho de la línea más larga que se va a dibujar.
 pub fn event_feed_rect(fb: &Framebuffer, feed: &[(String, f32)]) -> Option<(i32, i32, i32, i32)> {
-    let lines: Vec<&(String, f32)> = feed.iter().rev().take(FEED_LINES).collect();
+    let lines: Vec<&(String, f32)> = feed
+        .iter()
+        .rev()
+        .take(FEED_LINES)
+        .filter(|(_, age)| *age < FEED_LIFETIME)
+        .collect();
     if lines.is_empty() {
         return None;
     }
@@ -1131,11 +1141,19 @@ mod tests {
         assert!(x + w < 1280);
         // Muchas líneas: se recortan a las que se dibujan.
         let crowded: Vec<(String, f32)> = (0..12)
-            .map(|index| (format!("Evento {index}"), index as f32))
+            .map(|index| (format!("Evento {index}"), index as f32 * 0.1))
             .collect();
         let (_, y2, _, h2) = event_feed_rect(&fb, &crowded).unwrap();
         assert_eq!(h2, (FEED_LINES as i32 - 1) * 14 + text::text_height(1) + 4);
         assert_eq!(y2, 720 - 48 - (FEED_LINES as i32 - 1) * 14 - 2);
+        // Una entrada que ya cumplió su vida no se dibuja ni agranda el rect.
+        let expired = vec![
+            ("Viejo".to_string(), FEED_LIFETIME),
+            ("Nuevo".to_string(), 0.0),
+        ];
+        let (_, y3, _, h3) = event_feed_rect(&fb, &expired).unwrap();
+        assert_eq!(h3, text::text_height(1) + 4);
+        assert_eq!(y3, 720 - 48 - 2);
     }
 
     #[test]

@@ -22,7 +22,8 @@ use rb_render::{
     apply_camera_fx, apply_edge_aa, apply_edge_aa_in, apply_post, draw_background, draw_ball_trail,
     draw_footer,
     draw_header, draw_hud, draw_hud_modern, draw_lines, draw_match_view, draw_match_view_at,
-    draw_match_view_full_without_referee, draw_menu, draw_message, draw_overlay, draw_panel,
+    draw_match_view_full_without_referee_or_flags, draw_menu, draw_message, draw_overlay,
+    draw_panel,
     draw_prompt, draw_weather, text, BallTrailStyle, Camera, CelebrationAnim, CelebrationPlan,
     CelebrationShot, Color, Framebuffer, GamepadButtons, GoalFacts, GoalSituation, HudState,
     InputEvent, Key, MouseButton, PlayerSprite, PostStyle, RefereeLook, StadiumStyle, Theme,
@@ -1641,6 +1642,38 @@ pub fn snapshot(world: World, dir: &str) -> io::Result<()> {
             );
             write_bmp(&match_fb, &format!("{dir}/{name}.bmp"))?;
         }
+        // Amonestado: el estado de la tarjeta vive en la placa del nombre y en
+        // el HUD (y en el aviso breve del momento), no como tarjeta flotante
+        // permanente sobre la cabeza.
+        if let Some(player) = engine.teams[0]
+            .players
+            .iter_mut()
+            .find(|player| player.on_pitch && !player.sent_off)
+        {
+            player.yellow_cards = 1;
+        }
+        let mut booked_animator = PoseAnimator::new();
+        warm_up_animator(&mut booked_animator, &engine, 45);
+        render_match(
+            &mut match_fb,
+            &engine,
+            &engine.teams[0].name,
+            &engine.teams[1].name,
+            kit_colors,
+            CameraMode::Broadcast,
+            world.settings.camera_height,
+            engine.ball.pos,
+            ControlProfile::default(),
+            &rb_ui::MultiplayerSetup::default(),
+            elapsed as f32 * 0.6,
+            &[],
+            &mut booked_animator,
+            1.0 / 60.0,
+            0.0,
+            0.0,
+            None,
+        );
+        write_bmp(&match_fb, &format!("{dir}/match_booked.bmp"))?;
 
         // Banco de suplentes: la estructura de banda no puede tapar la cancha
         // en ninguna cámara. Se repite el cuadro con el foco sobre el banco y
@@ -2442,6 +2475,206 @@ pub fn snapshot(world: World, dir: &str) -> io::Result<()> {
                 None,
             );
             write_bmp(&match_fb, &format!("{dir}/replay_card_{slug}.bmp"))?;
+        }
+        // Secuencia completa de la repetición: ocho cuadros repartidos en el
+        // clip con el fundido de entrada del partido. Ninguno queda negro y la
+        // cancha se ve en los cuatro planos de cámara.
+        let mut sequence_history: VecDeque<ReplayFrame> = VecDeque::new();
+        for _ in 0..CARD_REPLAY_FRAMES {
+            sequence_history.push_back(capture_frame(&replay_engine));
+            replay_engine.step(1.0 / 60.0);
+        }
+        let sequence = ReplayState {
+            frames: sequence_history.into_iter().collect(),
+            index: 0,
+            timer: 0.5,
+            scorer: replay.scorer.clone(),
+            team_name: replay.team_name.clone(),
+            team_color: replay.team_color,
+            minute: replay.minute,
+            scorer_team: replay.scorer_team,
+            scorer_number: replay.scorer_number,
+            kind: ReplayKind::Goal,
+            note: String::new(),
+            note_color: Color::rgb(255, 210, 60),
+        };
+        let sequence_frames = sequence.frames.len();
+        for step in 0..8usize {
+            let index = (sequence_frames * step / 8).min(sequence_frames.saturating_sub(1));
+            let mut shot = sequence.clone();
+            shot.index = index;
+            shot.timer = 0.5;
+            // Tiempo transcurrido dentro del clip: la repetición anda a ~30 fps.
+            let mut veil = replay_entry_transition(REPLAY_ENTRY_FADE);
+            veil.update(index as f32 / 30.0);
+            render_replay(
+                &mut match_fb,
+                &shot,
+                &replay_engine.teams[0].name,
+                &replay_engine.teams[1].name,
+                home_color,
+                away_color,
+                home_gk,
+                away_gk,
+                &replay_engine,
+                8.0 + index as f32 / 30.0,
+                None,
+            );
+            veil.draw(&mut match_fb, Color::BLACK);
+            write_bmp(&match_fb, &format!("{dir}/replay_sequence_{step}.bmp"))?;
+        }
+        // Repetición de falta con contacto: se juega hasta un choque real y se
+        // guardan los cuadros alrededor. Tres instantes del mismo clip (entrada,
+        // impacto y separación) muestran a los dos cuerpos acercarse y chocar.
+        let mut contact_engine = MatchEngine::new(
+            &world,
+            MatchConfig {
+                home: ids[0],
+                away: ids[1],
+                rules: CompetitionRules::standard(),
+                physics: world.physics,
+                seed: 29,
+            },
+        );
+        // Escala moderada: los cuadros quedan a menos de 0.1 s del choque, así
+        // el clip muestra la entrada, el impacto y la separación de verdad.
+        contact_engine.set_time_scale(5.0);
+        let mut contact_history: VecDeque<ReplayFrame> = VecDeque::new();
+        let mut foul_contact = None;
+        let mut any_contact = None;
+        for _ in 0..20000 {
+            contact_history.push_back(capture_frame(&contact_engine));
+            if contact_history.len() > CARD_REPLAY_FRAMES {
+                contact_history.pop_front();
+            }
+            contact_engine.step(1.0 / 60.0);
+            if let Some(last) = contact_engine.last_contact() {
+                any_contact = Some(last);
+            }
+            // Se busca una falta (contacto marcado como tal), no un roce.
+            if let Some(found) = contact_engine
+                .contacts()
+                .iter()
+                .rev()
+                .find(|contact| contact.foul)
+                .copied()
+            {
+                foul_contact = Some(found);
+                break;
+            }
+        }
+        // La falta es lo ideal; si el partido no cobró ninguna en la ventana,
+        // el choque más reciente igual sirve para mostrar el contacto.
+        let found_contact = foul_contact.or(any_contact);
+        if let (Some(found), Some(stored)) = (
+            found_contact,
+            found_contact.and_then(|contact| replay_contact_of(&contact_engine, &contact)),
+        ) {
+            // Unos cuadros después del choque: la separación posterior.
+            for _ in 0..36 {
+                contact_history.push_back(capture_frame(&contact_engine));
+                if contact_history.len() > CARD_REPLAY_FRAMES {
+                    contact_history.pop_front();
+                }
+                contact_engine.step(1.0 / 60.0);
+            }
+            let mut contact_frames: Vec<ReplayFrame> = contact_history.into_iter().collect();
+            let base = stored;
+            // Posición de los dos participantes en un cuadro del clip.
+            let pair_at = |frame: &ReplayFrame| -> Option<(Vec2, Vec2)> {
+                let at = |actor: ReplayActor| {
+                    frame
+                        .players
+                        .iter()
+                        .find(|player| player.team == actor.team && player.number == actor.number)
+                        .map(|player| player.pos)
+                };
+                Some((at(base.attacker)?, at(base.victim)?))
+            };
+            // Cuadro donde los dos cuerpos están más cerca: es el impacto real
+            // del clip (el motor registra el contacto unos cuadros después).
+            let impact = (0..contact_frames.len())
+                .min_by(|a, b| {
+                    let distance = |index: usize| {
+                        pair_at(&contact_frames[index])
+                            .map(|(one, other)| (one - other).length())
+                            .unwrap_or(f32::MAX)
+                    };
+                    distance(*a)
+                        .partial_cmp(&distance(*b))
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                })
+                .unwrap_or(contact_frames.len() / 2);
+            // El reloj del contacto se alinea con ese cuadro: la pose dibujada
+            // es la del impacto y no una de separación.
+            let stored = ReplayContact {
+                minute: contact_frames[impact].minute,
+                ..base
+            };
+            // El clip entero es de esa falta: mismo contacto en todos los
+            // cuadros (el motor lo registra recién en el impacto).
+            for frame in contact_frames.iter_mut() {
+                frame.contact = Some(stored);
+            }
+            let focus = pair_at(&contact_frames[impact])
+                .map(|(one, other)| (one + other) * 0.5)
+                .unwrap_or(stored.position);
+            let involved = stored.victim;
+            let involved_name = contact_engine.teams[involved.team]
+                .players
+                .iter()
+                .find(|player| player.number == involved.number)
+                .map(|player| format!("Nº {} {}", player.number, player.name))
+                .unwrap_or_default();
+            for (slug, offset) in [("before", -18i32), ("hit", 0), ("after", 18)] {
+                let index =
+                    (impact as i32 + offset).clamp(0, contact_frames.len() as i32 - 1) as usize;
+                let state = ReplayState {
+                    frames: contact_frames.clone(),
+                    index,
+                    timer: 0.5,
+                    scorer: involved_name.clone(),
+                    team_name: contact_engine.teams[involved.team].name.clone(),
+                    team_color: if involved.team == 0 {
+                        home_color
+                    } else {
+                        away_color
+                    },
+                    minute: stored.minute,
+                    scorer_team: involved.team,
+                    scorer_number: Some(involved.number),
+                    kind: ReplayKind::Card {
+                        card: MatchCardKind::Yellow,
+                        second_yellow: false,
+                    },
+                    note: if found.foul {
+                        "AMARILLA · falta".to_string()
+                    } else {
+                        "AMARILLA · contacto".to_string()
+                    },
+                    note_color: card_replay_color(MatchCardKind::Yellow),
+                };
+                // Encuadre sobre el choque: la cámara sigue el contacto, no el
+                // grupo entero, así se ven los dos cuerpos.
+                render_replay_framed(
+                    &mut match_fb,
+                    &state,
+                    &contact_engine.teams[0].name,
+                    &contact_engine.teams[1].name,
+                    home_color,
+                    away_color,
+                    home_gk,
+                    away_gk,
+                    &contact_engine,
+                    9.0 + index as f32 / 30.0,
+                    None,
+                    Some((focus, 5.0)),
+                );
+                write_bmp(
+                    &match_fb,
+                    &format!("{dir}/replay_contact_{slug}.bmp"),
+                )?;
+            }
         }
 
         // Captura de la tanda de penales interactiva.
@@ -12940,7 +13173,9 @@ fn play_match(
                             note_color: Color::rgb(255, 210, 60),
                         });
                     }
-                    transition.trigger(0.6);
+                    // La repetición entra con velo parcial: nunca desde negro
+                    // pleno (el cuadro de la repetición ya es la imagen).
+                    transition = replay_entry_transition(0.6);
                 }
             }
         } else if pause.is_none() && !engine.finished() && replay.is_some() {
@@ -13320,7 +13555,7 @@ fn play_match(
                             &mut pending_replay,
                             &history,
                         );
-                        transition.trigger(0.7);
+                        transition.trigger_soft(0.7);
                     }
                     MatchEventKind::PenaltyGoal { team } => {
                         audio.play(Sound::Goal);
@@ -13346,7 +13581,7 @@ fn play_match(
                             &mut pending_replay,
                             &history,
                         );
-                        transition.trigger(0.7);
+                        transition.trigger_soft(0.7);
                     }
                     MatchEventKind::Save { .. } => {
                         audio.play(Sound::Save);
@@ -13456,7 +13691,7 @@ fn play_match(
                 replay = Some(state);
                 // El cartel del árbitro ya está en el cartel de la repetición.
                 card_overlay = None;
-                transition.trigger(0.45);
+                transition = replay_entry_transition(REPLAY_ENTRY_FADE);
             }
             mood_timer = (mood_timer - dt).max(0.0);
             if mood_timer <= 0.0 {
@@ -13863,6 +14098,12 @@ struct ReplayFrame {
     /// Árbitro del cuadro: la repetición lo dibuja con la misma malla 3D que el
     /// partido en vivo, en su posición y orientación reales.
     referee: ReplayReferee,
+    /// Minuto de juego al capturar el cuadro: ubica el contacto en el tiempo.
+    minute: f32,
+    /// Último contacto real registrado por el motor al capturar el cuadro (si
+    /// fue hace pocos segundos): la repetición de una falta lo dibuja como
+    /// entrada, choque y separación.
+    contact: Option<ReplayContact>,
 }
 
 /// Árbitro guardado en un cuadro de repetición.
@@ -13870,6 +14111,129 @@ struct ReplayFrame {
 struct ReplayReferee {
     pos: Vec2,
     facing: Vec2,
+}
+
+/// Jugador que participa de un contacto, por equipo y dorsal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ReplayActor {
+    team: usize,
+    number: u8,
+}
+
+/// Contacto real del motor guardado en el cuadro: el choque que explica la falta.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct ReplayContact {
+    kind: rb_sim::ContactKind,
+    position: Vec2,
+    intensity: f32,
+    attacker: ReplayActor,
+    victim: ReplayActor,
+    minute: f32,
+}
+
+impl ReplayContact {
+    /// Distancia de contacto (m) del tipo de entrada: de pie, barrida o estirada.
+    fn distance(&self) -> f32 {
+        self.kind.contact_distance()
+    }
+
+    /// Segundos entre el contacto y el minuto dado (negativo = antes del choque).
+    fn age_at(&self, minute: f32) -> f32 {
+        if minute.is_finite() && self.minute.is_finite() {
+            (minute - self.minute) * 60.0
+        } else {
+            0.0
+        }
+    }
+
+    /// Rol del jugador en el choque: 0 no participa, 1 llega y 2 recibe.
+    fn role_of(&self, team: usize, number: u8) -> u8 {
+        let actor = ReplayActor { team, number };
+        if actor == self.attacker {
+            1
+        } else if actor == self.victim {
+            2
+        } else {
+            0
+        }
+    }
+}
+
+/// Ventana (minutos) en la que un contacto todavía explica la jugada repetida.
+const CONTACT_REPLAY_WINDOW: f32 = 0.25;
+
+/// Duración del fundido de entrada a una repetición de tarjeta.
+const REPLAY_ENTRY_FADE: f32 = 0.45;
+
+/// Fundido de entrada a una repetición: velo parcial, nunca negro pleno.
+///
+/// Lo usan el bucle del partido y el test de secuencia completa, así el test
+/// mide exactamente la transición que corre en el juego.
+fn replay_entry_transition(duration: f32) -> rb_render::SceneTransition {
+    let mut transition = rb_render::SceneTransition::new();
+    transition.trigger_soft(if duration.is_finite() {
+        duration.max(0.0)
+    } else {
+        0.0
+    });
+    transition
+}
+
+/// Contacto reciente del motor, traducido a equipos y dorsales del cuadro.
+fn replay_contact(engine: &MatchEngine) -> Option<ReplayContact> {
+    let minute = engine.minute();
+    // El más reciente dentro de la ventana: un choque viejo no se dibuja en una
+    // repetición de otra jugada.
+    let contact = engine.contacts().iter().rev().find(|contact| {
+        contact.minute <= minute + 1.0e-3
+            && (minute - contact.minute).abs() <= CONTACT_REPLAY_WINDOW
+    })?;
+    replay_contact_of(engine, contact)
+}
+
+/// Traduce un contacto del motor a equipos y dorsales del cuadro.
+fn replay_contact_of(
+    engine: &MatchEngine,
+    contact: &rb_sim::PlayerContact,
+) -> Option<ReplayContact> {
+    let actor = |team: TeamId, player: PlayerId| {
+        let index = engine.team_index(team)?;
+        let number = engine.teams[index]
+            .players
+            .iter()
+            .find(|candidate| candidate.player_id == player)?
+            .number;
+        Some(ReplayActor { team: index, number })
+    };
+    Some(ReplayContact {
+        kind: contact.kind,
+        position: contact.position,
+        intensity: contact.intensity,
+        attacker: actor(contact.team, contact.player)?,
+        victim: actor(contact.victim_team, contact.victim)?,
+        minute: contact.minute,
+    })
+}
+
+/// Propaga el contacto del clip a los cuadros previos.
+///
+/// El motor lo registra recién cuando los cuerpos se chocan, así que los
+/// cuadros anteriores no lo tienen: se copia el del primero que lo trae (si el
+/// choque cae dentro de la ventana del clip) para que la repetición muestre la
+/// entrada acercándose en vez de aparecer de golpe en el impacto.
+fn backfill_contact(frames: &mut [ReplayFrame]) {
+    let Some(contact) = frames.iter().find_map(|frame| frame.contact) else {
+        return;
+    };
+    let first_minute = frames.first().map(|frame| frame.minute).unwrap_or(0.0);
+    if contact.minute < first_minute - 0.01 {
+        return;
+    }
+    for frame in frames.iter_mut() {
+        if frame.contact.is_none() {
+            frame.contact = Some(contact);
+        }
+    }
 }
 
 /// Jugador guardado en un frame de repetición: todo lo que hace falta para
@@ -14270,13 +14634,14 @@ fn card_replay_state(
     if history.is_empty() {
         return None;
     }
-    let frames: Vec<ReplayFrame> = history
+    let mut frames: Vec<ReplayFrame> = history
         .iter()
         .rev()
         .take(CARD_REPLAY_FRAMES)
         .rev()
         .cloned()
         .collect();
+    backfill_contact(&mut frames);
     let team_index = engine.team_index(plan.team)?;
     let team_name = engine.teams[team_index].name.clone();
     let team_color = if team_index == 0 {
@@ -14374,6 +14739,8 @@ fn capture_frame(engine: &MatchEngine) -> ReplayFrame {
             pos: referee_pos,
             facing: referee_facing.normalized_or(Vec2::X),
         },
+        minute: engine.minute(),
+        contact: replay_contact(engine),
     }
 }
 
@@ -14512,6 +14879,262 @@ fn running_referee_figure(
     .with_referee(true)
 }
 
+/// Peso de acción de una pose: las de gesto (remate, cabezazo, barrida,
+/// estirada) necesitan la fase completa del movimiento.
+fn pose_action_weight(pose: rb_sim::PlayerPose) -> f32 {
+    if matches!(
+        pose,
+        rb_sim::PlayerPose::Kick
+            | rb_sim::PlayerPose::Header
+            | rb_sim::PlayerPose::Slide
+            | rb_sim::PlayerPose::Dive
+    ) {
+        1.0
+    } else {
+        0.0
+    }
+}
+
+/// Pose, posición y orientación de un jugador dentro del contacto guardado.
+///
+/// `age` son los segundos desde el choque (negativo = todavía se acerca): los
+/// dos jugadores vienen al cruce, en el impacto el que llega barre o patea y el
+/// otro frena seco, y después se separan. Devuelve posición, orientación, pose y
+/// peso de acción.
+fn contact_player_pose(
+    contact: &ReplayContact,
+    role: u8,
+    age: f32,
+    position: Vec2,
+    facing: Vec2,
+    rival: Option<Vec2>,
+) -> (Vec2, Vec2, rb_sim::PlayerPose, f32) {
+    let age = if age.is_finite() { age } else { 0.0 };
+    let rival = rival.unwrap_or(contact.position);
+    let toward = (rival - position)
+        .normalized_or((contact.position - position).normalized_or(facing));
+    // Cercanía al impacto 0..1: crece al acercarse y decae corta al separarse.
+    let closeness = if age <= 0.0 {
+        (1.0 + age / 0.45).clamp(0.0, 1.0)
+    } else {
+        (1.0 - age / 0.6).clamp(0.0, 1.0)
+    };
+    // Empujón visual hacia el punto de choque: chico, pero suficiente para que
+    // en el cuadro del impacto las siluetas se crucen en vez de quedar justo
+    // separadas por el radio del cuerpo. Escala con el tipo de entrada (la
+    // barrida llega más lejos) y con la intensidad del choque.
+    let intensity = if contact.intensity.is_finite() {
+        contact.intensity.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let base = contact.distance() * 0.12 * closeness * (0.7 + 0.6 * intensity);
+    let pull = if role == 1 { base * 1.2 } else { base };
+    let to_contact = contact.position - position;
+    let distance = to_contact.length();
+    let position = if distance > 1.0e-3 {
+        position + to_contact * (pull / distance).min(1.0)
+    } else {
+        position
+    };
+    if age < -0.08 {
+        // Entrada: el que llega corre al rival y el otro intenta eludirlo.
+        (
+            position,
+            toward,
+            if role == 1 {
+                rb_sim::PlayerPose::Sprint
+            } else {
+                rb_sim::PlayerPose::Run
+            },
+            0.0,
+        )
+    } else if age <= 0.12 {
+        // Impacto: barrida o remate del que llega; el que recibe frena seco.
+        if role == 1 {
+            let pose = match contact.kind {
+                rb_sim::ContactKind::Sliding => rb_sim::PlayerPose::Slide,
+                _ => rb_sim::PlayerPose::Kick,
+            };
+            (position, toward, pose, 1.0)
+        } else {
+            (position, -toward, rb_sim::PlayerPose::Brake, 1.0)
+        }
+    } else if role == 1 && age < 0.5 {
+        // Separación: el que barrió sigue en el piso un instante.
+        (position, toward, rb_sim::PlayerPose::Slide, 1.0)
+    } else {
+        // Se recompone; ya sin gesto.
+        (position, facing, rb_sim::PlayerPose::Idle, 0.0)
+    }
+}
+
+/// Figuras 3D y sprites de un cuadro de repetición.
+///
+/// Usa el mismo modelo 3D que el partido y, si el cuadro guarda un contacto, lo
+/// dibuja: los dos jugadores se acercan, chocan con pose de entrada o barrida y
+/// se separan. El árbitro entra exactamente una vez, con su malla 3D (nunca
+/// como figura 2D además).
+#[allow(clippy::too_many_arguments)]
+fn replay_figures(
+    frame: &ReplayFrame,
+    next: Option<&ReplayFrame>,
+    mix: f32,
+    index: usize,
+    home_color: Color,
+    away_color: Color,
+    home_gk: Color,
+    away_gk: Color,
+    engine: &MatchEngine,
+    ball: Vec2,
+) -> (Vec<Figure3D>, Vec<PlayerSprite>) {
+    let minute = next
+        .map(|next| frame.minute + (next.minute - frame.minute) * mix)
+        .unwrap_or(frame.minute);
+    // El contacto se registra al chocarse: para dibujar la entrada completa se
+    // toma el del cuadro o el del siguiente (los previos lo reciben al armar el
+    // clip, ver `card_replay_state`).
+    let contact = frame.contact.or_else(|| next.and_then(|next| next.contact));
+    // Posiciones y orientaciones interpoladas: el contacto necesita la del rival.
+    let spots: Vec<(Vec2, Vec2)> = frame
+        .players
+        .iter()
+        .map(|player| {
+            let following = next.and_then(|next| {
+                next.players
+                    .iter()
+                    .find(|other| other.team == player.team && other.number == player.number)
+            });
+            let position = following
+                .map(|other| player.pos.lerp(other.pos, mix))
+                .unwrap_or(player.pos);
+            let facing = following
+                .map(|other| {
+                    player
+                        .facing
+                        .lerp(other.facing, mix)
+                        .normalized_or(player.facing)
+                })
+                .unwrap_or(player.facing);
+            (position, facing)
+        })
+        .collect();
+    let mut figures: Vec<Figure3D> = Vec::with_capacity(frame.players.len() + 1);
+    let sprites: Vec<PlayerSprite> = frame
+        .players
+        .iter()
+        .enumerate()
+        .map(|(player_index, player)| {
+            let color = match (player.team, player.keeper) {
+                (0, true) => home_gk,
+                (0, false) => home_color,
+                (_, true) => away_gk,
+                (_, false) => away_color,
+            };
+            let following = next.and_then(|next| {
+                next.players
+                    .iter()
+                    .find(|other| other.team == player.team && other.number == player.number)
+            });
+            let (mut position, mut facing) = spots[player_index];
+            let mut pose = player.pose;
+            let mut action_weight = pose_action_weight(pose);
+            let mut in_contact = false;
+            if let Some(contact) = contact {
+                let role = contact.role_of(player.team, player.number);
+                if role != 0 {
+                    in_contact = true;
+                    let age = contact.age_at(minute);
+                    let rival = if role == 1 {
+                        contact.victim
+                    } else {
+                        contact.attacker
+                    };
+                    let rival_pos = frame
+                        .players
+                        .iter()
+                        .position(|other| other.team == rival.team && other.number == rival.number)
+                        .map(|other| spots[other].0);
+                    let (new_position, new_facing, new_pose, new_weight) =
+                        contact_player_pose(&contact, role, age, position, facing, rival_pos);
+                    position = new_position;
+                    facing = new_facing;
+                    pose = new_pose;
+                    action_weight = new_weight;
+                }
+            }
+            let context = following
+                .map(|other| PoseContext {
+                    speed: player.context.speed
+                        + (other.context.speed - player.context.speed) * mix,
+                    lateral: player.context.lateral
+                        + (other.context.lateral - player.context.lateral) * mix,
+                    move_dir: player.context.move_dir.lerp(other.context.move_dir, mix),
+                    dive_side: player.context.dive_side
+                        + (other.context.dive_side - player.context.dive_side) * mix,
+                    action: player.context.action
+                        + (other.context.action - player.context.action) * mix,
+                    ball: player.context.ball.lerp(other.context.ball, mix),
+                    close_control: player.context.close_control
+                        + (other.context.close_control - player.context.close_control) * mix,
+                    dribble_phase: player.context.dribble_phase
+                        + (other.context.dribble_phase - player.context.dribble_phase) * mix,
+                    ..player.context
+                })
+                .unwrap_or(player.context);
+            let mut context = context;
+            if in_contact {
+                // La velocidad y la fase del gesto salen del momento del choque.
+                let age = contact.map(|contact| contact.age_at(minute)).unwrap_or(0.0);
+                context.speed = if age < 0.0 { 6.0 } else { 3.0 };
+                context.action = if age < 0.0 {
+                    0.0
+                } else {
+                    (age / 0.7).clamp(0.0, 1.0)
+                };
+            }
+            let phase = index as f32 * 0.26 + player.number as f32 * 0.7;
+            let mut rig = rig_from_context(pose, &context, phase, action_weight);
+            // Transición entre cuadros: la pose del cuadro siguiente pesa como
+            // la interpolación de posiciones, así un cambio de pose
+            // (correr → remate) se funde en vez de cortar a 30 cuadros por
+            // segundo. Es sólo matemática de rigs: no agrega mallas. En un
+            // contacto manda la pose del choque, no la del cuadro guardado.
+            if !in_contact {
+                if let Some(other) = following {
+                    let other_rig = rig_from_context(
+                        other.pose,
+                        &context,
+                        phase + 0.26,
+                        pose_action_weight(other.pose),
+                    );
+                    rig = crate::player_rig::lerp_rig(rig, other_rig, mix * 0.65);
+                }
+            }
+            figures.push(Figure3D::new(
+                position,
+                facing,
+                color,
+                crate::player_model::skin_tone(player.number, player_index as u32),
+                player.build,
+                rig,
+            ));
+            // El marcador y el radar siguen usando el sprite plano.
+            PlayerSprite::new(position, player.number, color).with_facing(facing)
+        })
+        .collect();
+    // Árbitro: una sola figura, con la misma malla y rig 3D que el partido.
+    figures.push(replay_referee_figure(
+        frame,
+        next,
+        mix,
+        ball,
+        referee_shirt_color(engine),
+        index as f32 * 0.26,
+    ));
+    (figures, sprites)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn render_replay(
     fb: &mut Framebuffer,
@@ -14636,110 +15259,32 @@ fn render_replay_framed(
         fb.width() as u32,
         fb.height() as u32,
     );
-    draw_match_view_at(fb, &camera, &StadiumStyle::default(), time);
+    // Sin árbitro ni banderines 2D: la repetición los dibuja en 3D con el mismo
+    // modelo que el partido (una sola representación por elemento).
+    draw_match_view_full_without_referee_or_flags(
+        fb,
+        &camera,
+        &StadiumStyle::default(),
+        &rb_render::SurfaceStyle::default(),
+        Weather::Clear,
+        &WeatherStyle::default(),
+        time,
+    );
 
     // La repetición usa el mismo modelo 3D que el partido: nada de figuras 2D
-    // deformes. La fase del ciclo sale del cuadro reproducido y del dorsal.
-    let mut figures: Vec<Figure3D> = Vec::with_capacity(frame.players.len());
-    let sprites: Vec<PlayerSprite> = frame
-        .players
-        .iter()
-        .enumerate()
-        .map(|(index, player)| {
-            let color = match (player.team, player.keeper) {
-                (0, true) => home_gk,
-                (0, false) => home_color,
-                (_, true) => away_gk,
-                (_, false) => away_color,
-            };
-            let following = next.and_then(|next| {
-                next.players
-                    .iter()
-                    .find(|other| other.team == player.team && other.number == player.number)
-            });
-            let position = following
-                .map(|other| player.pos.lerp(other.pos, mix))
-                .unwrap_or(player.pos);
-            let facing = following
-                .map(|other| {
-                    player
-                        .facing
-                        .lerp(other.facing, mix)
-                        .normalized_or(player.facing)
-                })
-                .unwrap_or(player.facing);
-            let context = following
-                .map(|other| PoseContext {
-                    speed: player.context.speed
-                        + (other.context.speed - player.context.speed) * mix,
-                    lateral: player.context.lateral
-                        + (other.context.lateral - player.context.lateral) * mix,
-                    move_dir: player.context.move_dir.lerp(other.context.move_dir, mix),
-                    dive_side: player.context.dive_side
-                        + (other.context.dive_side - player.context.dive_side) * mix,
-                    action: player.context.action
-                        + (other.context.action - player.context.action) * mix,
-                    ball: player.context.ball.lerp(other.context.ball, mix),
-                    close_control: player.context.close_control
-                        + (other.context.close_control - player.context.close_control) * mix,
-                    dribble_phase: player.context.dribble_phase
-                        + (other.context.dribble_phase - player.context.dribble_phase) * mix,
-                    ..player.context
-                })
-                .unwrap_or(player.context);
-            let action_weight = if matches!(
-                player.pose,
-                rb_sim::PlayerPose::Kick
-                    | rb_sim::PlayerPose::Header
-                    | rb_sim::PlayerPose::Slide
-                    | rb_sim::PlayerPose::Dive
-            ) {
-                1.0
-            } else {
-                0.0
-            };
-            let phase = state.index as f32 * 0.26 + player.number as f32 * 0.7;
-            let mut rig = rig_from_context(player.pose, &context, phase, action_weight);
-            // Transición entre cuadros: la pose del cuadro siguiente pesa como
-            // la interpolación de posiciones, así un cambio de pose
-            // (correr → remate) se funde en vez de cortar a 30 cuadros por
-            // segundo. Es sólo matemática de rigs: no agrega mallas.
-            if let Some(other) = following {
-                let other_weight = if matches!(
-                    other.pose,
-                    rb_sim::PlayerPose::Kick
-                        | rb_sim::PlayerPose::Header
-                        | rb_sim::PlayerPose::Slide
-                        | rb_sim::PlayerPose::Dive
-                ) {
-                    1.0
-                } else {
-                    0.0
-                };
-                let other_rig = rig_from_context(other.pose, &context, phase + 0.26, other_weight);
-                rig = crate::player_rig::lerp_rig(rig, other_rig, mix * 0.65);
-            }
-            figures.push(Figure3D::new(
-                position,
-                facing,
-                color,
-                crate::player_model::skin_tone(player.number, index as u32),
-                player.build,
-                rig,
-            ));
-            // El marcador y el radar siguen usando el sprite plano.
-            PlayerSprite::new(position, player.number, color).with_facing(facing)
-        })
-        .collect();
-    // Árbitro: misma malla y rig 3D que el partido en vivo (no la figura 2D).
-    figures.push(replay_referee_figure(
+    // deformes. El árbitro entra una sola vez, con su malla 3D.
+    let (figures, sprites) = replay_figures(
         frame,
         next,
         mix,
+        state.index,
+        home_color,
+        away_color,
+        home_gk,
+        away_gk,
+        engine,
         ball,
-        referee_shirt_color(engine),
-        state.index as f32 * 0.26,
-    ));
+    );
     let scene_bounds = {
         let mut scene = Scene3D::new(fb, camera, gpu_meshes.as_deref_mut())
             .with_lighting(rb_render::Lighting::for_weather(engine.weather()))
@@ -16354,7 +16899,7 @@ fn render_match(
     stadium_style.camera_flash =
         crate::match_wire::goal_flash_intensity(engine.events(), engine.clock.elapsed);
     // El árbitro 2D queda afuera: se dibuja en 3D con la malla del jugador.
-    draw_match_view_full_without_referee(
+    draw_match_view_full_without_referee_or_flags(
         fb,
         &camera,
         &stadium_style,
@@ -16582,10 +17127,6 @@ fn render_match(
             rb_render::draw_pass_target_marker(fb, &camera, &marker);
         }
     }
-    // Amonestados: una tarjeta sobre la cabeza de cada jugador con amarilla,
-    // para que el riesgo de expulsión se lea en la cancha y no sólo en el HUD.
-    draw_booking_marks(fb, &camera, engine);
-
     // Mira de la pelota parada sobre la cancha: flecha en la dirección actual,
     // retícula en el objetivo y destinos numerados (al arquero humano no se le
     // muestra la dirección del pateador: sería regalar el remate).
@@ -16670,38 +17211,6 @@ fn render_match(
     let hint = match_hud_hint(engine, profile, controls);
     let bottom = fb.height() as i32 - 19;
     text::draw_text(fb, 16, bottom, &hint, Color::rgb(230, 240, 235), 1);
-}
-
-/// Tarjeta sobre la cabeza de cada jugador amonestado que está en cancha.
-///
-/// El tamaño sale de la escala proyectada (LOD): se lee en el plano general y
-/// no tapa la figura en un primer plano. Un jugador expulsado no se dibuja
-/// porque ya no está en cancha.
-fn draw_booking_marks(fb: &mut Framebuffer, camera: &Camera, engine: &MatchEngine) {
-    let viewport = (fb.width() as u32, fb.height() as u32);
-    for team in &engine.teams {
-        for player in &team.players {
-            if !player.on_pitch || player.sent_off || player.yellow_cards == 0 {
-                continue;
-            }
-            // A la altura de la cabeza, apenas corrido para no tapar el dorsal.
-            let Some(head) = camera.project_point(
-                rb_render::Vec3::new(player.pos.x, player.pos.y, 2.35),
-                viewport,
-            ) else {
-                continue;
-            };
-            if !head.x.is_finite() || !head.y.is_finite() {
-                continue;
-            }
-            let width = ((head.scale * 0.22).round() as i32).clamp(5, 13);
-            let height = (width * 3 / 2).max(7);
-            let x = head.x.round() as i32 - width / 2;
-            let y = head.y.round() as i32 - height - 2;
-            fb.fill_rounded_rect(x, y, width, height, 1, Color::rgb(250, 210, 56));
-            fb.draw_rect(x, y, width, height, Color::rgb(16, 16, 16));
-        }
-    }
 }
 
 /// Línea corta de ayuda del HUD del partido.
@@ -22043,6 +22552,233 @@ mod tests {
         assert_eq!(render(&card), with_note);
     }
 
+    /// Colores de kit de prueba para las escenas de repetición.
+    const REPLAY_TEST_KITS: (Color, Color, Color, Color) = (
+        Color::rgb(210, 40, 40),
+        Color::rgb(40, 70, 210),
+        Color::rgb(0, 170, 90),
+        Color::rgb(255, 136, 0),
+    );
+
+    /// Figuras del cuadro con los kits de prueba.
+    fn replay_test_figures(
+        frame: &ReplayFrame,
+        next: Option<&ReplayFrame>,
+        mix: f32,
+        index: usize,
+        engine: &MatchEngine,
+    ) -> Vec<Figure3D> {
+        let (home, away, home_gk, away_gk) = REPLAY_TEST_KITS;
+        replay_figures(
+            frame,
+            next,
+            mix,
+            index,
+            home,
+            away,
+            home_gk,
+            away_gk,
+            engine,
+            frame.ball,
+        )
+        .0
+    }
+
+    #[test]
+    fn replay_stores_the_real_contact_and_draws_the_clash() {
+        // Un choque real del motor: el cuadro guarda el evento y la repetición
+        // lo dibuja como entrada, impacto y separación.
+        let mut engine = engine_for_pause();
+        engine.set_time_scale(20.0);
+        let mut last = None;
+        for _ in 0..4000 {
+            engine.step(1.0 / 60.0);
+            if let Some(contact) = engine.last_contact() {
+                last = Some(contact);
+                break;
+            }
+        }
+        let contact = last.expect("el motor registra contactos en juego");
+        let frame = capture_frame(&engine);
+        let stored = frame
+            .contact
+            .expect("el cuadro guarda el contacto del motor");
+        assert_eq!(stored.kind, contact.kind);
+        assert_eq!(stored.minute, contact.minute);
+        let number_of = |team: TeamId, player: PlayerId| {
+            let index = engine.team_index(team).expect("equipo del motor");
+            engine.teams[index]
+                .players
+                .iter()
+                .find(|candidate| candidate.player_id == player)
+                .expect("jugador del motor")
+                .number
+        };
+        assert_eq!(
+            stored.attacker.number,
+            number_of(contact.team, contact.player)
+        );
+        assert_eq!(
+            stored.victim.number,
+            number_of(contact.victim_team, contact.victim)
+        );
+        let index_of = |actor: ReplayActor| {
+            frame
+                .players
+                .iter()
+                .position(|player| player.team == actor.team && player.number == actor.number)
+                .expect("los dos participantes están en el cuadro")
+        };
+        let attacker = index_of(stored.attacker);
+        let victim = index_of(stored.victim);
+        // En el cuadro del impacto los cuerpos se cruzan: menos distancia que
+        // el radio de contacto del tipo de entrada.
+        let mut impact = frame.clone();
+        impact.minute = contact.minute;
+        let figures = replay_test_figures(&impact, None, 0.0, 0, &engine);
+        let distance = figures[attacker].position.distance(figures[victim].position);
+        assert!(
+            distance < stored.distance(),
+            "no hay contacto dibujado: {distance} >= {}",
+            stored.distance()
+        );
+        // Antes vienen separados y después se sueltan: hay animación de entrada
+        // y de separación, no una pose fija.
+        let mut before = frame.clone();
+        before.minute = contact.minute - 0.2 / 60.0;
+        let mut after = frame.clone();
+        after.minute = contact.minute + 0.9 / 60.0;
+        let before_figures = replay_test_figures(&before, None, 0.0, 0, &engine);
+        let after_figures = replay_test_figures(&after, None, 0.0, 0, &engine);
+        let before_distance = before_figures[attacker]
+            .position
+            .distance(before_figures[victim].position);
+        assert!(
+            before_distance > distance,
+            "la entrada no se acerca: {before_distance} <= {distance}"
+        );
+        assert_ne!(figures[attacker].rig, before_figures[attacker].rig);
+        assert_ne!(figures[victim].rig, after_figures[victim].rig);
+    }
+
+    #[test]
+    fn replay_draws_exactly_one_referee_with_the_3d_model() {
+        let engine = engine_for_pause();
+        let frame = capture_frame(&engine);
+        for (index, mix) in [(0usize, 0.0f32), (0, 0.5), (1, 0.25)] {
+            let figures =
+                replay_test_figures(&frame, Some(&frame), mix, index, &engine);
+            let referees: Vec<&Figure3D> =
+                figures.iter().filter(|figure| figure.referee).collect();
+            assert_eq!(referees.len(), 1, "un solo árbitro por cuadro");
+            let referee = referees[0];
+            // La representación es la malla 3D del partido, en su posición real.
+            assert_eq!(referee.build, crate::player_model::referee_build());
+            assert_eq!(referee.position, frame.referee.pos);
+        }
+    }
+
+    #[test]
+    fn full_replay_sequence_has_no_black_frames() {
+        // Secuencia completa: todos los cuadros de un clip, con el fundido de
+        // entrada del partido. Ningún plano puede quedar negro ni sin cancha.
+        let mut engine = engine_for_pause();
+        engine.set_time_scale(20.0);
+        let mut steps = 0;
+        while (engine.ball.pos.x < 30.0 || engine.ball.pos.x > 75.0) && steps < 2400 {
+            engine.step(1.0 / 60.0);
+            steps += 1;
+        }
+        let mut frames = Vec::with_capacity(CARD_REPLAY_FRAMES);
+        for _ in 0..CARD_REPLAY_FRAMES {
+            frames.push(capture_frame(&engine));
+            engine.step(1.0 / 60.0);
+        }
+        let state = ReplayState {
+            frames,
+            index: 0,
+            timer: 0.0,
+            scorer: String::new(),
+            team_name: engine.teams[0].name.clone(),
+            team_color: Color::RED,
+            minute: 30.0,
+            scorer_team: 0,
+            scorer_number: None,
+            kind: ReplayKind::Goal,
+            note: String::new(),
+            note_color: Color::rgb(255, 210, 60),
+        };
+        let mut transition = replay_entry_transition(REPLAY_ENTRY_FADE);
+        assert!(
+            transition.peak() <= rb_render::SOFT_TRANSITION_PEAK + 1e-6,
+            "la entrada a la repetición vuelve a fundir a negro pleno"
+        );
+        let mut fb = Framebuffer::new(320, 180);
+        let mut angles = [false; 4];
+        let mut worst = (0.0f32, 0usize);
+        for index in 0..state.frames.len() {
+            let mut current = state.clone();
+            current.index = index;
+            current.timer = 0.5;
+            render_replay(
+                &mut fb,
+                &current,
+                "LOCAL",
+                "VISITANTE",
+                Color::RED,
+                Color::BLUE,
+                Color::GREEN,
+                Color::rgb(255, 136, 0),
+                &engine,
+                index as f32 / 30.0,
+                None,
+            );
+            transition.update(0.016);
+            transition.draw(&mut fb, Color::BLACK);
+            angles[rb_render::replay_angle_index(current.progress())] = true;
+            let mut dark = 0usize;
+            let mut grass = 0usize;
+            for pixel in fb.pixels() {
+                let color = Color(*pixel);
+                let luma = 0.2126 * color.r() as f32
+                    + 0.7152 * color.g() as f32
+                    + 0.0722 * color.b() as f32;
+                if luma < 24.0 {
+                    dark += 1;
+                }
+                if color.g() as i32 > color.r() as i32 + 18
+                    && color.g() as i32 > color.b() as i32 + 18
+                {
+                    grass += 1;
+                }
+            }
+            let total = fb.pixels().len() as f32;
+            let dark_fraction = dark as f32 / total;
+            if dark_fraction > worst.0 {
+                worst = (dark_fraction, index);
+            }
+            assert!(
+                dark_fraction < 0.95,
+                "cuadro {index} casi negro: {:.1}% oscuro",
+                dark_fraction * 100.0
+            );
+            assert!(
+                grass as f32 / total > 0.02,
+                "cuadro {index} sin cancha visible"
+            );
+        }
+        assert!(
+            angles.iter().all(|drawn| *drawn),
+            "la secuencia no pasó por los cuatro planos de cámara"
+        );
+        assert!(
+            worst.0 < 0.9,
+            "peor cuadro {}: {:.1}% oscuro",
+            worst.1,
+            worst.0 * 100.0
+        );
+    }
+
     #[test]
     fn describe_event_covers_rule_events() {
         let engine = engine_for_pause();
@@ -25983,24 +26719,91 @@ mod tests {
     }
 
     #[test]
-    fn booking_marks_follow_the_booked_players() {
-        let yellow = Color::rgb(250, 210, 56);
-        let mut engine = engine_for_pause();
-        let camera = Camera::broadcast(engine.teams[0].players[0].pos);
-        let mut fb = Framebuffer::new(640, 360);
-        draw_booking_marks(&mut fb, &camera, &engine);
-        assert!(!fb.pixels().iter().any(|pixel| *pixel == yellow.0));
-        let anchor = engine.teams[0].players[0].pos;
-        if let Some(player) = engine.teams[0]
+    fn booked_players_add_no_permanent_mark_over_the_head() {
+        // La amonestación vive en la placa del nombre y en el aviso del
+        // momento, no como tarjeta flotante permanente sobre el jugador: dos
+        // cuadros idénticos salvo por `yellow_cards` deben dar los mismos
+        // píxeles.
+        let world = World::sample();
+        let mut engine = engine_pair(&world);
+        engine.set_human_team(Some(0));
+        let kits = MatchKitColors::from_colors(
+            Color::rgb(200, 48, 48),
+            Color::rgb(48, 96, 200),
+            Color::rgb(0, 170, 0),
+            Color::rgb(255, 136, 0),
+        );
+        let render = |engine: &MatchEngine| {
+            let mut fb = Framebuffer::new(640, 360);
+            let mut animator = PoseAnimator::new();
+            warm_up_animator(&mut animator, engine, 30);
+            render_match(
+                &mut fb,
+                engine,
+                &engine.teams[0].name,
+                &engine.teams[1].name,
+                kits,
+                CameraMode::Broadcast,
+                world.settings.camera_height,
+                engine.ball.pos,
+                ControlProfile::default(),
+                &rb_ui::MultiplayerSetup::default(),
+                1.0,
+                &[],
+                &mut animator,
+                1.0 / 60.0,
+                0.0,
+                0.0,
+                None,
+            );
+            fb.pixels().to_vec()
+        };
+        let clean = render(&engine);
+        // Un jugador del equipo visitante: no es el controlado, así la placa del
+        // cursor no cambia. La tarjeta del marcador vive arriba, en el HUD.
+        let booked = engine.teams[1]
             .players
-            .iter_mut()
-            .find(|player| player.on_pitch && !player.sent_off)
-        {
-            player.yellow_cards = 1;
-            player.pos = anchor;
-        }
-        draw_booking_marks(&mut fb, &camera, &engine);
-        assert!(fb.pixels().iter().any(|pixel| *pixel == yellow.0));
+            .iter()
+            .position(|player| player.on_pitch && !player.sent_off)
+            .expect("hay jugador en cancha");
+        engine.teams[1].players[booked].yellow_cards = 1;
+        let booked_frame = render(&engine);
+        // Se compara la cancha (sin las franjas del HUD): ahí es donde estaba la
+        // tarjeta flotante sobre la cabeza.
+        let pitch_area = |pixels: &[u32]| -> Vec<u32> {
+            (90..300)
+                .flat_map(|y| pixels[y * 640..(y + 1) * 640].iter().copied())
+                .collect()
+        };
+        assert_eq!(
+            pitch_area(&clean),
+            pitch_area(&booked_frame),
+            "la tarjeta se sigue dibujando de forma permanente sobre la cabeza"
+        );
+    }
+
+    #[test]
+    fn card_notice_in_the_feed_appears_and_fades_away() {
+        // El aviso de la tarjeta es transitorio: entra al feed al mostrarse y se
+        // apaga con el tiempo (no queda pegado al jugador).
+        let engine = engine_for_pause();
+        let team = engine.teams[0].team_id;
+        let player = engine.teams[0].players[0].player_id;
+        let (notice, important) =
+            describe_event(&engine, &MatchEventKind::YellowCard { team, player })
+                .expect("la tarjeta tiene texto");
+        assert!(important, "la tarjeta merece cartel");
+        let mut fresh = Framebuffer::new(320, 180);
+        draw_event_feed(&mut fresh, &[(notice.clone(), 0.0)]);
+        let mut old = Framebuffer::new(320, 180);
+        draw_event_feed(&mut old, &[(notice, FEED_LIFETIME)]);
+        assert_ne!(
+            fresh.pixels(),
+            old.pixels(),
+            "el aviso del feed no se apaga con el tiempo"
+        );
+        // Y ya viejo no deja nada encendido.
+        assert!(old.pixels().iter().all(|pixel| *pixel == 0));
     }
 
     #[test]

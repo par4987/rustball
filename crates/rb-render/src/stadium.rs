@@ -2940,6 +2940,7 @@ pub fn draw_match_view_full(
         weather_style,
         time_seconds,
         Some(referee),
+        true,
     );
 }
 
@@ -2965,6 +2966,34 @@ pub fn draw_match_view_full_without_referee(
         weather_style,
         time_seconds,
         None,
+        true,
+    );
+}
+
+/// Igual que [`draw_match_view_full_without_referee`] pero tampoco dibuja los
+/// banderines 2D: el llamador pone árbitro y banderines como mallas 3D. Es la
+/// composición del partido y de la repetición, donde todo lo que se mueve va en
+/// 3D y el dibujo 2D sería un duplicado.
+#[allow(clippy::too_many_arguments)]
+pub fn draw_match_view_full_without_referee_or_flags(
+    fb: &mut Framebuffer,
+    camera: &Camera,
+    style: &StadiumStyle,
+    surface: &SurfaceStyle,
+    weather: Weather,
+    weather_style: &WeatherStyle,
+    time_seconds: f32,
+) {
+    draw_match_view_layers(
+        fb,
+        camera,
+        style,
+        surface,
+        weather,
+        weather_style,
+        time_seconds,
+        None,
+        false,
     );
 }
 
@@ -2980,13 +3009,17 @@ fn draw_match_view_layers(
     weather_style: &WeatherStyle,
     time_seconds: f32,
     referee: Option<Option<RefereeLook>>,
+    corner_flags: bool,
 ) {
     draw_stadium_at(fb, camera, style, time_seconds);
     draw_ground(fb, camera, style);
     crate::pitch::draw_pitch_field_styled(fb, camera, surface);
-    match referee {
-        Some(referee) => crate::pitch::draw_pitch_details_with(fb, camera, referee),
-        None => crate::pitch::draw_pitch_details_without_referee_at(fb, camera, time_seconds),
+    match (referee, corner_flags) {
+        (Some(referee), _) => crate::pitch::draw_pitch_details_with(fb, camera, referee),
+        (None, true) => crate::pitch::draw_pitch_details_without_referee_at(fb, camera, time_seconds),
+        (None, false) => {
+            crate::pitch::draw_pitch_details_without_referee_or_flags_at(fb, camera, time_seconds)
+        }
     }
     draw_weather(fb, weather, weather_style, time_seconds);
 }
