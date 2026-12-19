@@ -534,17 +534,24 @@ pub fn apply_edge_aa_in(
         *slot = (1 << 16) / value as u32;
     }
     let weight = (strength * 16.0).round() as u32;
+    // Ventana de columnas: la región a procesar más un vecino de cada lado.
+    // Sólo se copian y recorren esas columnas, no la fila entera: el AA
+    // selectivo cuesta lo que mide la zona de figuras, no lo que mide la
+    // pantalla.
+    let col0 = x0 as usize - 1;
+    let span = x1 as usize + 2 - col0;
     // Tres filas rodantes: se lee siempre el cuadro original (las filas que
     // faltan procesar todavía no se tocaron) sin copiar el framebuffer entero.
     let source = fb.pixels();
     let row = |index: usize| index * width;
-    let mut prev = source[row(y0 as usize - 1)..row(y0 as usize)].to_vec();
-    let mut curr = source[row(y0 as usize)..row(y0 as usize + 1)].to_vec();
-    let mut next = source[row(y0 as usize + 1)..row(y0 as usize + 2)].to_vec();
+    let take = |y: usize| source[row(y) + col0..row(y) + col0 + span].to_vec();
+    let mut prev = take(y0 as usize - 1);
+    let mut curr = take(y0 as usize);
+    let mut next = take(y0 as usize + 1);
     let mut prev_luma: Vec<u8> = prev.iter().map(|pixel| luma(*pixel)).collect();
     let mut curr_luma: Vec<u8> = curr.iter().map(|pixel| luma(*pixel)).collect();
     let mut next_luma: Vec<u8> = next.iter().map(|pixel| luma(*pixel)).collect();
-    let mut out = vec![0u32; width];
+    let mut out = vec![0u32; span];
     // Mezcla entera de dos píxeles empaquetados (t en 0..=16, punto fijo).
     let mix = |a: u32, b: u32, t: u32| -> u32 {
         let channel = |shift: u32| -> u32 {
@@ -558,11 +565,12 @@ pub fn apply_edge_aa_in(
     for y in y0 as usize..=y1 as usize {
         out.copy_from_slice(&curr);
         for x in x0 as usize..=x1 as usize {
-            let lc = curr_luma[x] as i32;
-            let ln = prev_luma[x] as i32;
-            let ls = next_luma[x] as i32;
-            let lw = curr_luma[x - 1] as i32;
-            let le = curr_luma[x + 1] as i32;
+            let local = x - col0;
+            let lc = curr_luma[local] as i32;
+            let ln = prev_luma[local] as i32;
+            let ls = next_luma[local] as i32;
+            let lw = curr_luma[local - 1] as i32;
+            let le = curr_luma[local + 1] as i32;
             let lmin = lc.min(ln).min(ls).min(lw).min(le);
             let lmax = lc.max(ln).max(ls).max(lw).max(le);
             if lmax - lmin < THRESHOLD {
@@ -571,9 +579,9 @@ pub fn apply_edge_aa_in(
             // El borde corre a lo largo del eje donde la luma casi no cambia:
             // se mezcla al otro lado.
             let (a, b, la, lb) = if (le - lw).abs() >= (ln - ls).abs() {
-                (curr[x - 1], curr[x + 1], lw, le)
+                (curr[local - 1], curr[local + 1], lw, le)
             } else {
-                (prev[x], next[x], ln, ls)
+                (prev[local], next[local], ln, ls)
             };
             let grad = (lb - la).abs();
             if grad < THRESHOLD {
@@ -588,16 +596,16 @@ pub fn apply_edge_aa_in(
                 continue;
             }
             let average = mix(a, b, 8);
-            out[x] = mix(curr[x], average, amount);
+            out[local] = mix(curr[local], average, amount);
         }
-        pixels[row(y)..row(y + 1)].copy_from_slice(&out);
+        pixels[row(y) + col0..row(y) + col0 + span].copy_from_slice(&out);
         // Rotar las filas rodantes y traer la siguiente del cuadro original.
         std::mem::swap(&mut prev, &mut curr);
         std::mem::swap(&mut curr, &mut next);
         std::mem::swap(&mut prev_luma, &mut curr_luma);
         std::mem::swap(&mut curr_luma, &mut next_luma);
         if y + 2 < height {
-            next.copy_from_slice(&pixels[row(y + 2)..row(y + 3)]);
+            next.copy_from_slice(&pixels[row(y + 2) + col0..row(y + 2) + col0 + span]);
             for (slot, pixel) in next_luma.iter_mut().zip(next.iter()) {
                 *slot = luma(*pixel);
             }

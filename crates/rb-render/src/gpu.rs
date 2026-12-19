@@ -2172,7 +2172,7 @@ impl GpuContext {
 }
 
 use crate::pitch::{Camera, Vec3};
-use crate::raster3d::{corner_color, rotate_normal, Lighting, Mesh3, Transform3};
+use crate::raster3d::{rotate_normal_with, shade_corner, Lighting, Mesh3, ShadingContext, Transform3};
 
 /// Convierte una malla 3D transformada a vértices listos para el pipeline GPU.
 pub fn mesh_to_gpu_vertices(
@@ -2202,15 +2202,28 @@ pub fn mesh_to_gpu_vertices_with_alpha(
         1.0
     };
     let (width, height) = (viewport.0 as f32, viewport.1 as f32);
-    let mut out = Vec::new();
+    // Capacidad exacta: un vértice por esquina de cada triángulo.
+    let mut out = Vec::with_capacity(mesh.triangles.len() * 3);
     // Normales suavizadas cacheadas en la malla (mismo criterio que el
     // rasterizador por software).
     let vertex_normals = mesh.vertex_normals();
     let forward = (camera.target - camera.eye).normalized_or(Vec3::new(0.0, 1.0, 0.0));
+    // Base de la cámara, focal y giro de la transformación una sola vez por
+    // malla: proyectar cada vértice no necesita recalcularlos.
+    let frame = camera.frame();
+    let Some(focal) = camera.focal_length(viewport) else {
+        return out;
+    };
+    let (sin_yaw, cos_yaw) = transform.yaw.sin_cos();
+    let light = lighting.direction.normalized_or(Vec3::new(0.0, 0.0, 1.0));
     for (triangle, color) in mesh.triangles.iter().zip(mesh.colors.iter()) {
         let points = [triangle[0], triangle[1], triangle[2]]
-            .map(|index| transform.apply(mesh.vertices[index as usize]));
-        let projected = points.map(|point| camera.project_point(point, viewport));
+            .map(|index| transform.apply_with(mesh.vertices[index as usize], sin_yaw, cos_yaw));
+        let camera_points =
+            points.map(|point| camera.world_to_camera_with(point, &frame));
+        let projected = camera_points.map(|point| {
+            camera.project_camera_space_with_focal(point, viewport, focal)
+        });
         let (Some(a), Some(b), Some(c)) = (projected[0], projected[1], projected[2]) else {
             continue;
         };
@@ -2237,21 +2250,27 @@ pub fn mesh_to_gpu_vertices_with_alpha(
         );
         let view = (camera.eye - centroid).normalized_or(Vec3::new(0.0, 0.0, 1.0));
         let fog = lighting.fog_factor((centroid - camera.eye).dot(forward));
+        let context = ShadingContext {
+            light,
+            view,
+            half: (light + view).normalized_or(Vec3::new(0.0, 0.0, 1.0)),
+            detail: true,
+        };
         for (corner, point) in [a, b, c].into_iter().enumerate() {
             let vertex_normal = vertex_normals
                 .get(triangle[corner] as usize)
                 .copied()
-                .map(|n| rotate_normal(n, transform.yaw))
+                .map(|n| rotate_normal_with(n, sin_yaw, cos_yaw))
                 .unwrap_or(normal);
-            let shaded = corner_color(vertex_normal, normal, view, lighting, *color, fog);
+            let shaded = shade_corner(vertex_normal, normal, &context, lighting, *color, fog);
             let rgba = [
                 shaded[0] / 255.0,
                 shaded[1] / 255.0,
                 shaded[2] / 255.0,
                 alpha,
             ];
-            let ndc_x = (point.x as f32 / width) * 2.0 - 1.0;
-            let ndc_y = 1.0 - (point.y as f32 / height) * 2.0;
+            let ndc_x = (point.x / width) * 2.0 - 1.0;
+            let ndc_y = 1.0 - (point.y / height) * 2.0;
             let ndc_z = (point.depth / 600.0).clamp(0.0, 1.0);
             out.push(GpuVertex::new([ndc_x, ndc_y, ndc_z, 1.0], rgba));
         }

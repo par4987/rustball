@@ -68,6 +68,65 @@ const SPECULAR_SHININESS: f32 = 22.0;
 /// Fuerza del aro de luz en el borde de la silueta (rim light).
 const RIM_STRENGTH: f32 = 0.10;
 
+/// Área proyectada (píxeles²) por debajo de la cual el brillo especular y el
+/// aro de silueta no se notan: un triángulo de pocos píxeles no paga el
+/// `powf`/`powi` por esquina. Es el presupuesto de píxeles del sombreado.
+const SPECULAR_MIN_AREA: f32 = 48.0;
+
+/// Área proyectada (píxeles²) por debajo de la cual se usa sombreado plano con
+/// la normal de la cara: en triángulos de un par de píxeles el degradado de
+/// Gouraud no se distingue y el rasterizador puede tomar su camino rápido.
+const FLAT_MIN_AREA: f32 = 10.0;
+
+/// Lo que comparten las tres esquinas de un triángulo para sombrear: luz,
+/// vista y semivector ya normalizados una sola vez.
+#[derive(Clone, Copy)]
+pub(crate) struct ShadingContext {
+    pub(crate) light: Vec3,
+    pub(crate) view: Vec3,
+    pub(crate) half: Vec3,
+    /// El triángulo ocupa lo suficiente como para pagar el especular.
+    pub(crate) detail: bool,
+}
+
+/// Color sombreado de una esquina, con los vectores del contexto ya listos.
+///
+/// Hace la misma cuenta que [`Lighting::shade_with_specular`] pero sin volver a
+/// normalizar en cada esquina: normal de vértice y de cara ya son unitarias y
+/// la luz, la vista y el semivector vienen del [`ShadingContext`].
+#[inline]
+pub(crate) fn shade_corner(
+    vertex_normal: Vec3,
+    face_normal: Vec3,
+    context: &ShadingContext,
+    lighting: &Lighting,
+    base: Color,
+    fog: f32,
+) -> [f32; 3] {
+    let normal = if dot(vertex_normal, face_normal) >= CREASE_COS {
+        vertex_normal
+    } else {
+        face_normal
+    };
+    let lambert = dot(normal, context.light).max(0.0);
+    let up = (normal.z * 0.5 + 0.5).clamp(0.0, 1.0);
+    let ambient = lighting.ambient.clamp(0.0, 1.0) * (0.82 + 0.36 * up);
+    let intensity = (ambient + lighting.diffuse.clamp(0.0, 2.0) * lambert).clamp(0.0, 1.6);
+    let mut shaded = base.shade(intensity);
+    if context.detail {
+        let specular =
+            dot(normal, context.half).max(0.0).powf(SPECULAR_SHININESS) * SPECULAR_STRENGTH;
+        let rim = (1.0 - dot(normal, context.view).abs()).clamp(0.0, 1.0).powi(3) * RIM_STRENGTH;
+        let boost = (specular + rim) * 255.0;
+        if boost > 0.5 {
+            let channel = |v: u8| (v as f32 + boost).clamp(0.0, 255.0) as u8;
+            shaded = Color::rgb(channel(shaded.r()), channel(shaded.g()), channel(shaded.b()));
+        }
+    }
+    let shaded = shaded.lerp(lighting.fog_color, fog);
+    [shaded.r() as f32, shaded.g() as f32, shaded.b() as f32]
+}
+
 /// Interpola un color en coma flotante (canales 0..255).
 fn lerp_rgb(a: [f32; 3], b: [f32; 3], t: f32) -> [f32; 3] {
     [
@@ -118,38 +177,15 @@ pub(crate) fn smooth_vertex_normals(mesh: &Mesh3) -> Vec<Vec3> {
     accum.into_iter().map(normalize).collect()
 }
 
-/// Rota una normal por el `yaw` de una [`Transform3`] rígida.
-pub(crate) fn rotate_normal(normal: Vec3, yaw: f32) -> Vec3 {
-    let (sin, cos) = yaw.sin_cos();
+/// Rota una normal por el `yaw` de una [`Transform3`] rígida con el seno y
+/// coseno del giro ya calculados: el rasterizador lo reusa para todos los
+/// vértices de una malla.
+pub(crate) fn rotate_normal_with(normal: Vec3, sin: f32, cos: f32) -> Vec3 {
     Vec3::new(
         normal.x * cos - normal.y * sin,
         normal.x * sin + normal.y * cos,
         normal.z,
     )
-}
-
-/// Color sombreado de una esquina de triángulo (canales 0..255).
-///
-/// Usa la normal suavizada del vértice salvo que forme una arista viva con la
-/// cara (se conserva el plano), le suma el especular suave y aplica la niebla.
-/// Compartida entre software y GPU.
-pub(crate) fn corner_color(
-    vertex_normal: Vec3,
-    face_normal: Vec3,
-    view: Vec3,
-    lighting: &Lighting,
-    base: Color,
-    fog: f32,
-) -> [f32; 3] {
-    let corner_normal = if dot(vertex_normal, face_normal) >= CREASE_COS {
-        vertex_normal
-    } else {
-        face_normal
-    };
-    let shaded = lighting
-        .shade_with_specular(corner_normal, view, base)
-        .lerp(lighting.fog_color, fog);
-    [shaded.r() as f32, shaded.g() as f32, shaded.b() as f32]
 }
 
 // ---------------------------------------------------------------------------
@@ -517,16 +553,14 @@ impl DepthBuffer {
         Some(self.data[y as usize * self.width + x as usize])
     }
 
-    /// Registra una profundidad si es más cercana que la existente.
-    /// Devuelve true si ganó el test (y por lo tanto hay que pintar el píxel).
-    fn test_and_set(&mut self, x: i32, y: i32, depth: f32) -> bool {
+    /// Como el test de profundidad clásico pero sin comprobar límites: el
+    /// rasterizador ya recortó el píxel contra el tamaño del framebuffer y del
+    /// z-buffer. Es la ruta más caliente del render por software.
+    #[inline]
+    fn test_and_set_unchecked(&mut self, index: usize, depth: f32) -> bool {
         if !depth.is_finite() || depth <= 0.0 {
             return false;
         }
-        if x < 0 || y < 0 || x as usize >= self.width || y as usize >= self.height {
-            return false;
-        }
-        let index = y as usize * self.width + x as usize;
         if depth < self.data[index] {
             self.data[index] = depth;
             true
@@ -535,24 +569,18 @@ impl DepthBuffer {
         }
     }
 
-    /// Como [`DepthBuffer::test_and_set`] pero tolera una diferencia relativa
-    /// `tolerance`: una superficie que coincide con la ya dibujada (fundido de
-    /// LOD entre dos mallas del mismo cuerpo) gana el test en vez de perderse
-    /// por z-fighting. Guarda siempre la profundidad más cercana.
-    fn test_and_set_tolerant(&mut self, x: i32, y: i32, depth: f32, tolerance: f32) -> bool {
+    /// Variante tolerante de [`DepthBuffer::test_and_set_unchecked`].
+    #[inline]
+    fn test_and_set_tolerant_unchecked(
+        &mut self,
+        index: usize,
+        depth: f32,
+        tolerance: f32,
+    ) -> bool {
         if !depth.is_finite() || depth <= 0.0 {
             return false;
         }
-        if x < 0 || y < 0 || x as usize >= self.width || y as usize >= self.height {
-            return false;
-        }
-        let index = y as usize * self.width + x as usize;
         let stored = self.data[index];
-        let tolerance = if tolerance.is_finite() {
-            tolerance.clamp(0.0, 1.0)
-        } else {
-            0.0
-        };
         if depth <= stored * (1.0 + tolerance) {
             if depth < stored {
                 self.data[index] = depth;
@@ -611,6 +639,13 @@ impl Transform3 {
 
     pub fn apply(&self, point: Vec3) -> Vec3 {
         let (sin, cos) = self.yaw.sin_cos();
+        self.apply_with(point, sin, cos)
+    }
+
+    /// Igual que [`Transform3::apply`] con el seno y coseno del giro ya
+    /// calculados: transformar cientos de vértices de una malla no necesita
+    /// recalcularlos por vértice.
+    pub(crate) fn apply_with(&self, point: Vec3, sin: f32, cos: f32) -> Vec3 {
         let scaled = Vec3::new(
             point.x * self.scale,
             point.y * self.scale,
@@ -849,109 +884,166 @@ fn clip_near(points: &[ShadedPoint; 3], clip_z: f32) -> ClippedPolygon {
     out
 }
 
-/// Rasteriza un triángulo ya expresado en espacio de cámara.
+/// Rasteriza un triángulo ya proyectado a píxeles.
 ///
-/// `colors` es el color sombreado de cada esquina; se interpola por píxel con
-/// pesos perspectiva-correctos (el atributo se divide por `z`, igual que la
-/// profundidad). Con las tres esquinas del mismo color se toma el camino
-/// rápido plano, que da exactamente el mismo píxel que el sombreado plano
-/// clásico.
+/// `points` son las esquinas en pantalla con su profundidad de cámara
+/// `(x, y, z)` y `colors` el color sombreado de cada esquina. La perspectiva se
+/// resuelve con el atributo dividido por `z` (interpolación perspectiva-
+/// correcta), igual que la profundidad. Con las tres esquinas del mismo color
+/// se toma el camino rápido plano, que da exactamente el mismo píxel que el
+/// sombreado plano clásico.
+///
+/// El recorrido se limita a la franja que el triángulo puede cubrir en cada
+/// fila y las funciones de arista avanzan de forma incremental (una suma por
+/// píxel): sin multiplicaciones ni divisiones por píxel salvo un único
+/// recíproco en los que ganan el z-test.
+///
+/// Escribe sin comprobar límites (ya se recortó contra framebuffer y z-buffer),
+/// que es lo que hace que esta ruta sea la más caliente del render.
 ///
 /// Devuelve el rectángulo que ocupó en pantalla si al menos un píxel pasó el
 /// test del z-buffer.
 fn raster_triangle(
     fb: &mut Framebuffer,
     depth: &mut DepthBuffer,
-    camera: &Camera,
-    viewport: (u32, u32),
-    focal: f32,
-    points: [Vec3; 3],
+    points: [(f32, f32, f32); 3],
     colors: [[f32; 3]; 3],
     alpha: f32,
 ) -> Option<(i32, i32, i32, i32)> {
-    // La focal se calcula una vez por malla y se reusa en cada triángulo.
-    let projected =
-        points.map(|point| camera.project_camera_space_with_focal(point, viewport, focal));
-    let (Some(pa), Some(pb), Some(pc)) = (projected[0], projected[1], projected[2]) else {
+    let [(ax, ay, az), (bx, by, bz), (cx, cy, cz)] = points;
+    if !(az > 0.0 && bz > 0.0 && cz > 0.0) {
         return None;
-    };
-
-    let a = (pa.x, pa.y);
-    let b = (pb.x, pb.y);
-    let c = (pc.x, pc.y);
+    }
+    let a = (ax, ay);
+    let b = (bx, by);
+    let c = (cx, cy);
     let area = edge(a, b, c);
     if !area.is_finite() || area.abs() < 1e-4 {
         return None;
     }
 
+    // Límites efectivos: lo que se ve y lo que el z-buffer puede escribir
+    // (podría ser más chico si no coinciden sus tamaños).
+    let x_limit = fb.width().min(depth.width()) as i32 - 1;
+    let y_limit = fb.height().min(depth.height()) as i32 - 1;
     let min_x = a.0.min(b.0).min(c.0).floor().max(0.0) as i32;
-    let max_x = a.0.max(b.0).max(c.0).ceil().min(fb.width() as f32 - 1.0) as i32;
+    let max_x = a.0.max(b.0).max(c.0).ceil().min(x_limit as f32) as i32;
     let min_y = a.1.min(b.1).min(c.1).floor().max(0.0) as i32;
-    let max_y = a.1.max(b.1).max(c.1).ceil().min(fb.height() as f32 - 1.0) as i32;
+    let max_y = a.1.max(b.1).max(c.1).ceil().min(y_limit as f32) as i32;
     if min_x > max_x || min_y > max_y {
         return None;
     }
 
-    let inv_depth = [
-        1.0 / pa.depth.max(1e-4),
-        1.0 / pb.depth.max(1e-4),
-        1.0 / pc.depth.max(1e-4),
+    let sign = if area > 0.0 { 1.0 } else { -1.0 };
+    // Cada arista como función lineal del píxel (centro en +0.5):
+    // `e(x, y) = m·x + n·y + k`. `m` es el paso por columna.
+    let planes = [(b, c), (c, a), (a, b)].map(|(from, to)| {
+        let m = to.1 - from.1;
+        let n = from.0 - to.0;
+        let k = from.1 * to.0 - from.0 * to.1 + 0.5 * (m + n);
+        (m, n, k)
+    });
+
+    let inv_depth = [1.0 / az, 1.0 / bz, 1.0 / cz];
+    // Atributos por esquina ya multiplicados por 1/z: el color por píxel queda
+    // en una suma y un producto por el recíproco común.
+    let attributes = [
+        [
+            colors[0][0] * inv_depth[0],
+            colors[0][1] * inv_depth[0],
+            colors[0][2] * inv_depth[0],
+        ],
+        [
+            colors[1][0] * inv_depth[1],
+            colors[1][1] * inv_depth[1],
+            colors[1][2] * inv_depth[1],
+        ],
+        [
+            colors[2][0] * inv_depth[2],
+            colors[2][1] * inv_depth[2],
+            colors[2][2] * inv_depth[2],
+        ],
     ];
-    // Camino rápido: caras planas (la enorme mayoría de los cubos y paneles).
     let flat = colors[0] == colors[1] && colors[1] == colors[2];
-    let flat_color = color_from_rgb(colors[0]);
+    let flat_color = if flat {
+        color_from_rgb(colors[0])
+    } else {
+        Color::BLACK
+    };
     let mut painted = false;
 
     for y in min_y..=max_y {
-        for x in min_x..=max_x {
-            let p = (x as f32 + 0.5, y as f32 + 0.5);
-            let w0 = edge(b, c, p);
-            let w1 = edge(c, a, p);
-            let w2 = edge(a, b, p);
-            let inside = if area > 0.0 {
-                w0 >= 0.0 && w1 >= 0.0 && w2 >= 0.0
-            } else {
-                w0 <= 0.0 && w1 <= 0.0 && w2 <= 0.0
-            };
-            if !inside {
-                continue;
+        // Franja de la fila: intersección de las tres semiplanos del triángulo.
+        let mut lo = min_x;
+        let mut hi = max_x;
+        let mut empty = false;
+        for (m, n, k) in planes {
+            let q = n * y as f32 + k; // e(x, y) = m·x + q
+            let signed = sign * m;
+            if signed > 0.0 {
+                lo = lo.max((-q / m).floor() as i32);
+            } else if signed < 0.0 {
+                hi = hi.min((-q / m).ceil() as i32);
+            } else if sign * q < 0.0 {
+                empty = true;
+                break;
             }
-            let l0 = w0 / area;
-            let l1 = w1 / area;
-            let l2 = w2 / area;
-            let inv = l0 * inv_depth[0] + l1 * inv_depth[1] + l2 * inv_depth[2];
-            if inv <= 0.0 {
-                continue;
-            }
-            let z = 1.0 / inv;
-            // Una malla semitransparente (fundido de LOD) tolera coincidir con
-            // la superficie ya dibujada y se mezcla en vez de reemplazarla.
-            let won = if alpha >= 1.0 {
-                depth.test_and_set(x, y, z)
-            } else {
-                depth.test_and_set_tolerant(x, y, z, 0.0012)
-            };
-            if won {
-                let color = if flat {
-                    flat_color
-                } else {
-                    // Atributo perspectiva-correcto: (Σ λᵢ·aᵢ/zᵢ) / (Σ λᵢ/zᵢ).
-                    let mut rgb = [0.0f32; 3];
-                    for (channel, slot) in rgb.iter_mut().enumerate() {
-                        *slot = (l0 * colors[0][channel] * inv_depth[0]
-                            + l1 * colors[1][channel] * inv_depth[1]
-                            + l2 * colors[2][channel] * inv_depth[2])
-                            / inv;
+        }
+        if empty || lo > hi {
+            continue;
+        }
+        let mut w0 = planes[0].0 * lo as f32 + planes[0].1 * y as f32 + planes[0].2;
+        let mut w1 = planes[1].0 * lo as f32 + planes[1].1 * y as f32 + planes[1].2;
+        let mut w2 = planes[2].0 * lo as f32 + planes[2].1 * y as f32 + planes[2].2;
+        for x in lo..=hi {
+            if sign * w0 >= 0.0 && sign * w1 >= 0.0 && sign * w2 >= 0.0 {
+                let wsum = w0 * inv_depth[0] + w1 * inv_depth[1] + w2 * inv_depth[2];
+                // `wsum / area` es la profundidad inversa: > 0 delante.
+                if wsum * area > 0.0 {
+                    let index = y as usize * depth.width + x as usize;
+                    let recip = 1.0 / wsum;
+                    let z = area * recip;
+                    // Una malla semitransparente (fundido de LOD) tolera
+                    // coincidir con la superficie ya dibujada y se mezcla en
+                    // vez de reemplazarla.
+                    let won = if alpha >= 1.0 {
+                        depth.test_and_set_unchecked(index, z)
+                    } else {
+                        depth.test_and_set_tolerant_unchecked(index, z, 0.0012)
+                    };
+                    if won {
+                        let color = if flat {
+                            flat_color
+                        } else {
+                            // Atributo perspectiva-correcto:
+                            // (Σ λᵢ·aᵢ/zᵢ) / (Σ λᵢ/zᵢ).
+                            color_from_rgb([
+                                (w0 * attributes[0][0]
+                                    + w1 * attributes[1][0]
+                                    + w2 * attributes[2][0])
+                                    * recip,
+                                (w0 * attributes[0][1]
+                                    + w1 * attributes[1][1]
+                                    + w2 * attributes[2][1])
+                                    * recip,
+                                (w0 * attributes[0][2]
+                                    + w1 * attributes[1][2]
+                                    + w2 * attributes[2][2])
+                                    * recip,
+                            ])
+                        };
+                        if alpha >= 1.0 {
+                            fb.put_pixel(x, y, color);
+                        } else {
+                            fb.blend_pixel(x, y, color, alpha);
+                        }
+                        painted = true;
                     }
-                    color_from_rgb(rgb)
-                };
-                if alpha >= 1.0 {
-                    fb.put_pixel(x, y, color);
-                } else {
-                    fb.blend_pixel(x, y, color, alpha);
                 }
-                painted = true;
             }
+            w0 += planes[0].0;
+            w1 += planes[1].0;
+            w2 += planes[2].0;
         }
     }
     if painted {
@@ -1037,14 +1129,22 @@ fn draw_mesh_with_alpha(
         return stats;
     };
     let forward = normalize(sub(camera.target, camera.eye));
+    // Dirección de luz normalizada una sola vez por malla.
+    let light = normalize(lighting.direction);
+    // Giro de la transformación una sola vez por malla: aplicarlo a cada
+    // vértice no necesita recalcular seno y coseno.
+    let (sin_yaw, cos_yaw) = transform.yaw.sin_cos();
+    let width = fb.width() as f32;
+    let height = fb.height() as f32;
 
+    // Vértices en un arreglo fijo reusado entre triángulos: sin reservar un Vec
+    // por triángulo.
+    let mut points = [Vec3::new(0.0, 0.0, 0.0); 3];
     for (triangle, color) in mesh.triangles.iter().zip(mesh.colors.iter()) {
         let Some(&i0) = triangle.first() else {
             continue;
         };
         let indices = [i0, triangle[1], triangle[2]];
-        // Vértices en un arreglo fijo: sin reservar un Vec por triángulo.
-        let mut points = [Vec3::new(0.0, 0.0, 0.0); 3];
         let mut valid = true;
         for (slot, index) in points.iter_mut().zip(indices.iter()) {
             match mesh.vertices.get(*index as usize) {
@@ -1058,23 +1158,43 @@ fn draw_mesh_with_alpha(
         if !valid {
             continue;
         }
-        let world = [
-            transform.apply(points[0]),
-            transform.apply(points[1]),
-            transform.apply(points[2]),
-        ];
+        let world = points.map(|point| transform.apply_with(point, sin_yaw, cos_yaw));
 
-        // Normal de la cara y culling de caras traseras.
-        let normal = normalize(cross(sub(world[1], world[0]), sub(world[2], world[0])));
+        // Culling de caras traseras con la normal sin normalizar: el signo del
+        // producto punto es el mismo y se ahorra la raíz.
+        let normal_raw = cross(sub(world[1], world[0]), sub(world[2], world[0]));
         let centroid = Vec3::new(
             (world[0].x + world[1].x + world[2].x) / 3.0,
             (world[0].y + world[1].y + world[2].y) / 3.0,
             (world[0].z + world[1].z + world[2].z) / 3.0,
         );
         let to_camera = sub(camera.eye, centroid);
-        if dot(normal, to_camera) <= 0.0 {
+        if dot(normal_raw, to_camera) <= 0.0 {
             stats.culled += 1;
             continue;
+        }
+        let normal = normalize(normal_raw);
+
+        // Espacio de cámara y proyección de las tres esquinas.
+        let camera_points = [
+            camera.world_to_camera_with(world[0], &frame),
+            camera.world_to_camera_with(world[1], &frame),
+            camera.world_to_camera_with(world[2], &frame),
+        ];
+        let projected = camera_points
+            .map(|point| camera.project_camera_space_with_focal(point, viewport, focal));
+
+        // Descarte temprano fuera de pantalla: si las tres esquinas proyectan
+        // y el rectángulo no toca el framebuffer, no se sombrea nada.
+        if let [Some(pa), Some(pb), Some(pc)] = projected {
+            let min_x = pa.x.min(pb.x).min(pc.x);
+            let max_x = pa.x.max(pb.x).max(pc.x);
+            let min_y = pa.y.min(pb.y).min(pc.y);
+            let max_y = pa.y.max(pb.y).max(pc.y);
+            if max_x < 0.0 || max_y < 0.0 || min_x >= width || min_y >= height {
+                stats.culled += 1;
+                continue;
+            }
         }
 
         // Color por esquina: normal suavizada si no hay arista viva, más
@@ -1082,22 +1202,68 @@ fn draw_mesh_with_alpha(
         let view = normalize(to_camera);
         let view_depth = dot(sub(centroid, camera.eye), forward);
         let fog = lighting.fog_factor(view_depth);
+        // Presupuesto de píxeles: el área del rectángulo proyectado decide si
+        // el especular se nota y si el degradado por esquina aporta algo.
+        let area_budget = match projected {
+            [Some(pa), Some(pb), Some(pc)] => {
+                let w = pa.x.max(pb.x).max(pc.x) - pa.x.min(pb.x).min(pc.x);
+                let h = pa.y.max(pb.y).max(pc.y) - pa.y.min(pb.y).min(pc.y);
+                (w.max(0.0)) * (h.max(0.0))
+            }
+            _ => f32::INFINITY,
+        };
+        let context = ShadingContext {
+            light,
+            view,
+            half: normalize(light + view),
+            detail: area_budget >= SPECULAR_MIN_AREA,
+        };
         let mut colors = [[0.0f32; 3]; 3];
-        for (corner, slot) in colors.iter_mut().enumerate() {
-            let vertex_normal = vertex_normals
-                .get(indices[corner] as usize)
-                .copied()
-                .map(|n| rotate_normal(n, transform.yaw))
-                .unwrap_or(normal);
-            *slot = corner_color(vertex_normal, normal, view, lighting, *color, fog);
+        if area_budget < FLAT_MIN_AREA {
+            // Un par de píxeles: una sola esquina sombreada y camino plano.
+            let flat = shade_corner(
+                normal,
+                normal,
+                &ShadingContext {
+                    detail: false,
+                    ..context
+                },
+                lighting,
+                *color,
+                fog,
+            );
+            colors = [flat; 3];
+        } else {
+            for (corner, slot) in colors.iter_mut().enumerate() {
+                let vertex_normal = vertex_normals
+                    .get(indices[corner] as usize)
+                    .copied()
+                    .map(|n| rotate_normal_with(n, sin_yaw, cos_yaw))
+                    .unwrap_or(normal);
+                *slot = shade_corner(vertex_normal, normal, &context, lighting, *color, fog);
+            }
         }
 
-        // Espacio de cámara y recorte contra el plano cercano.
-        let camera_points = [
-            camera.world_to_camera_with(world[0], &frame),
-            camera.world_to_camera_with(world[1], &frame),
-            camera.world_to_camera_with(world[2], &frame),
-        ];
+        // Sin cruzar el plano cercano, el triángulo ya proyectado va directo
+        // al rasterizador.
+        if let [Some(pa), Some(pb), Some(pc)] = projected {
+            let bounds = raster_triangle(
+                fb,
+                depth,
+                [(pa.x, pa.y, pa.depth), (pb.x, pb.y, pb.depth), (pc.x, pc.y, pc.depth)],
+                colors,
+                alpha,
+            );
+            if let Some(rect) = bounds {
+                stats.drawn += 1;
+                stats.bounds = union_bounds(stats.bounds, Some(rect));
+            } else {
+                stats.culled += 1;
+            }
+            continue;
+        }
+
+        // Recorte contra el plano cercano y rasterizado del abanico.
         let polygon = clip_near(
             &[
                 ShadedPoint {
@@ -1124,22 +1290,22 @@ fn draw_mesh_with_alpha(
         let mut triangle_bounds = None;
         // Abanico: un polígono convexo de n vértices son n-2 triángulos.
         for i in 1..polygon.len - 1 {
+            let corners = [
+                polygon.points[0],
+                polygon.points[i],
+                polygon.points[i + 1],
+            ];
+            let fan = corners.map(|corner| {
+                camera.project_camera_space_with_focal(corner.position, viewport, focal)
+            });
+            let (Some(pa), Some(pb), Some(pc)) = (fan[0], fan[1], fan[2]) else {
+                continue;
+            };
             let bounds = raster_triangle(
                 fb,
                 depth,
-                camera,
-                viewport,
-                focal,
-                [
-                    polygon.points[0].position,
-                    polygon.points[i].position,
-                    polygon.points[i + 1].position,
-                ],
-                [
-                    polygon.points[0].color,
-                    polygon.points[i].color,
-                    polygon.points[i + 1].color,
-                ],
+                [(pa.x, pa.y, pa.depth), (pb.x, pb.y, pb.depth), (pc.x, pc.y, pc.depth)],
+                corners.map(|corner| corner.color),
                 alpha,
             );
             triangle_bounds = union_bounds(triangle_bounds, bounds);
@@ -1157,6 +1323,8 @@ fn draw_mesh_with_alpha(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    use crate::model3d::PlayerPose;
 
     fn camera() -> Camera {
         Camera::broadcast(Vec2::new(52.5, 34.0))
@@ -1470,6 +1638,102 @@ mod tests {
         // Mirando en contra de la luz no hay brillo especular.
         let away = light.shade_with_specular(normal, Vec3::new(0.0, 0.0, -1.0), base);
         assert!(away.r() <= glossy.r());
+    }
+
+    #[test]
+    fn tiny_triangles_take_the_flat_lod_path() {
+        // Figura muy lejana: cada triángulo ocupa un par de píxeles, así que el
+        // presupuesto de píxeles apaga el especular y el degradado por esquina.
+        // Con sombreado plano cada triángulo aporta un solo tono: el total de
+        // tonos nunca puede superar los triángulos dibujados (con Gouraud cada
+        // triángulo produce varios).
+        let camera = camera();
+        let mesh = Mesh3::sphere(1.0, 8, 12, Color::rgb(180, 180, 180));
+        let mut fb = Framebuffer::new(320, 180);
+        let mut depth = DepthBuffer::new(320, 180);
+        let stats = draw_mesh(
+            &mut fb,
+            &mut depth,
+            &camera,
+            &mesh,
+            &Transform3::at(Vec3::new(52.5, 5.0, 0.5)),
+            &Lighting::default(),
+        );
+        assert!(stats.drawn > 0, "{stats:?}");
+        let tones = distinct_tones(&fb);
+        assert!(
+            tones <= stats.drawn,
+            "el LOD por píxeles no se aplicó: {tones} tonos para {} triángulos",
+            stats.drawn
+        );
+    }
+
+    /// Test de costo, a demanda: `cargo test -p rb-render --offline
+    /// figure_raster_cost_report -- --ignored --nocapture`.
+    ///
+    /// Mide el rasterizado de 1/11/22/40 mallas de jugador a 720p y 1080p (el
+    /// mínimo de varias pasadas, para que un pico de la máquina no lo arruine)
+    /// y lo imprime como tabla: es el control de que el costo por figura y la
+    /// pendiente por píxel no se disparen.
+    #[test]
+    #[ignore]
+    fn figure_raster_cost_report() {
+        let poses = [
+            PlayerPose::IDLE,
+            PlayerPose::running(1.0),
+            PlayerPose {
+                kick: 1.0,
+                ..PlayerPose::IDLE
+            },
+            PlayerPose {
+                dive: 1.0,
+                ..PlayerPose::IDLE
+            },
+        ];
+        let lighting = Lighting::default();
+        for (width, height) in [(1280usize, 720usize), (1920, 1080)] {
+            let camera = Camera::broadcast(rb_core::math::Vec2::new(52.5, 34.0));
+            let mut fb = Framebuffer::new(width, height);
+            let mut depth = DepthBuffer::new(width, height);
+            let meshes: Vec<_> = (0..40)
+                .map(|index| {
+                    crate::model3d::player_mesh(
+                        &poses[index % poses.len()],
+                        Color::rgb(200, 48, 48),
+                        Color::rgb(214, 164, 124),
+                    )
+                })
+                .collect();
+            let transforms: Vec<_> = (0..40)
+                .map(|index| {
+                    Transform3::new(
+                        Vec3::new(
+                            30.0 + (index % 8) as f32 * 6.0,
+                            18.0 + (index / 8) as f32 * 8.0,
+                            0.0,
+                        ),
+                        index as f32 * 0.7,
+                        1.0,
+                    )
+                })
+                .collect();
+            println!("{width}x{height}");
+            for count in [1usize, 11, 22, 40] {
+                let mut best = f64::INFINITY;
+                for _ in 0..7 {
+                    depth.clear();
+                    let start = std::time::Instant::now();
+                    for (mesh, transform) in meshes.iter().take(count).zip(&transforms) {
+                        draw_mesh(&mut fb, &mut depth, &camera, mesh, transform, &lighting);
+                    }
+                    best = best.min(start.elapsed().as_secs_f64() * 1000.0);
+                }
+                println!(
+                    "  {count:>2} figuras: {best:7.3} ms  ({:6.1} µs/figura)",
+                    best * 1000.0 / count as f64
+                );
+            }
+        }
     }
 
     #[test]

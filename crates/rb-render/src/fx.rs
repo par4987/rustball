@@ -811,6 +811,7 @@ pub fn draw_ground_contact_shadow(
     {
         return;
     }
+    // Penumbra, núcleo y núcleo duro: tres elipses concéntricas.
     fb.blend_ellipse(
         cx,
         cy,

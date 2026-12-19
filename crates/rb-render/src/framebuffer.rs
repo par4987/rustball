@@ -614,19 +614,58 @@ impl Framebuffer {
 
     /// Elipse rellena semitransparente (misma aproximación por filas que
     /// [`Framebuffer::fill_ellipse`]).
+    ///
+    /// La mezcla se hace en el mismo recorrido de filas, en punto fijo: antes
+    /// cada fila llamaba a `blend_rect`, que recalculaba el color, el alpha y
+    /// el recorte. Es una de las rutas más usadas por las sombras de figuras,
+    /// así que el ahorro por fila se nota.
     pub fn blend_ellipse(&mut self, cx: i32, cy: i32, rx: i32, ry: i32, color: Color, alpha: f32) {
         if rx <= 0 || ry <= 0 || alpha.is_nan() || alpha <= 0.0 {
             return;
         }
+        let alpha = alpha.clamp(0.0, 1.0);
+        let a = (alpha * 256.0).round() as i32;
+        if a <= 0 {
+            return;
+        }
+        if a >= 256 {
+            self.fill_ellipse(cx, cy, rx, ry, color);
+            return;
+        }
+        let inv = 256 - a;
+        let sr = color.r() as i32;
+        let sg = color.g() as i32;
+        let sb = color.b() as i32;
         let rx2 = (rx * rx) as f32;
         let ry2 = (ry * ry) as f32;
+        let x_limit = self.width as i32 - 1;
+        let height = self.height as i32;
         for dy in -ry..=ry {
             let rest = 1.0 - (dy * dy) as f32 / ry2;
             if rest <= 0.0 {
                 continue;
             }
             let span = (rx2 * rest).sqrt() as i32;
-            self.blend_rect(cx - span, cy + dy, span * 2 + 1, 1, color, alpha);
+            let y = cy + dy;
+            if y < 0 || y >= height {
+                continue;
+            }
+            let x0 = (cx - span).max(0);
+            let x1 = (cx + span).min(x_limit);
+            if x0 > x1 {
+                continue;
+            }
+            let row = y as usize * self.width;
+            for pixel in &mut self.pixels[row + x0 as usize..row + x1 as usize + 1] {
+                let dst = *pixel;
+                let dr = ((dst >> 16) & 0xFF) as i32;
+                let dg = ((dst >> 8) & 0xFF) as i32;
+                let db = (dst & 0xFF) as i32;
+                let r = (dr * inv + sr * a + 128) >> 8;
+                let g = (dg * inv + sg * a + 128) >> 8;
+                let b = (db * inv + sb * a + 128) >> 8;
+                *pixel = ((r as u32) << 16) | ((g as u32) << 8) | b as u32;
+            }
         }
     }
 
