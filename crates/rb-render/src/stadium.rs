@@ -858,7 +858,10 @@ fn draw_crowd_face(
             }
             // Ola triangular (sin trigonometría por asiento) que recorre la
             // tribuna; el brillo de cada persona sigue la misma fase.
-            let phase = (seat as f32 * 0.55 - time * 1.6) * 0.318_309_9;
+            // `FRAC_1_PI` es el factor de escala de la fase (antes el literal
+            // aproximado 0.318_309_9).
+            let phase =
+                (seat as f32 * 0.55 - time * 1.6) * std::f32::consts::FRAC_1_PI;
             let tri = phase.rem_euclid(2.0);
             let wave = if tri > 1.0 { 2.0 - tri } else { tri };
             // Agrupación por sectores: cada bloque tiene un color dominante y

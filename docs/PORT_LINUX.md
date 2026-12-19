@@ -147,6 +147,26 @@ firma o semántica debe acordarse entre ambas ramas.
 7. **CI**: no hay workflows; conviene un job Linux (`cargo test --workspace`).
    `rb-ui` tarda ~40 min y `rb-sim` ~13 min en esta PC.
 
+## Pendientes de diseño (auditoría 18/12/2026, requieren coordinación)
+
+Estos hallazgos son lógica **compartida** entre Windows y Linux: cambiarlos
+altera el juego en ambas plataformas, así que se acuerdan entre ramas y se
+prueban jugando antes de tocar código.
+
+- **Bloque "numpad" del 2° teclado**: la UI lo llama numpad, pero el mapeo de
+  controles usa la fila superior de dígitos (`Key::Num0..Num9`); el teclado
+  numérico físico llega como `Key::Other(VK_NUMPAD*)` y no dispara acciones.
+  Pasa igual en Windows; es una decisión de diseño (remapear o renombrar la UI).
+- **Doble deadzone en sticks**: el movimiento usa la calibración del usuario y
+  las acciones vuelven a aplicar `STICK_DEADZONE` fijo (0.35) sobre el valor
+  ya calibrado (`controls.rs:384-398`, `window_ui.rs:12458`).
+- **Barra de potencia cruzada**: `pad_shoot_hold` se indexa por pad pero el HUD
+  de la ranura 0 lee el índice 0 (`window_ui.rs:12829-12832` vs `:12396-12420`).
+- **Layout de teclado US-only**: `Key` se arma con códigos virtuales de Win32
+  (y `KeyCode` físico en Linux), así que la entrada de texto asume QWERTY US.
+- **Enter+Escape en el mismo lote** del menú de pantalla: el Enter se descarta
+  en silencio (benigno, pero ambiguo).
+
 ## Verificación en Linux
 
 ```bash

@@ -118,7 +118,9 @@ use crate::commentary::CommentaryLine;
 use crate::narrative::NarrativeCategory;
 use crate::settings::{DEFAULT_COMMENTARY_SPEED, MAX_COMMENTARY_SPEED, MIN_COMMENTARY_SPEED};
 use crate::stadium::StadiumEvent;
-use crate::wav::{decode_wav, pcm16le_to_f32, resample_linear};
+use crate::wav::{pcm16le_to_f32, resample_linear};
+#[cfg(windows)]
+use crate::wav::decode_wav;
 
 /// Frases (y prefijos) que la caché de voz recuerda a la vez.
 pub const VOICE_CACHE_CAPACITY: usize = 64;
@@ -177,6 +179,8 @@ pub const FREQUENT_CALLS: [&str; 6] = [
 pub const PIPER_DEFAULT_SAMPLE_RATE: u32 = 22_050;
 
 /// Milisegundos que se espera a un motor TTS externo antes de matarlo.
+/// Hoy solo lo usa el puente a SAPI (Windows).
+#[cfg(windows)]
 const TTS_TIMEOUT_MS: u64 = 5_000;
 
 /// Motor de síntesis de voz elegido.
