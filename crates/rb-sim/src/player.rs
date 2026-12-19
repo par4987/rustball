@@ -2,8 +2,8 @@
 
 use rb_core::math::Vec2;
 use rb_data::{
-    Attributes, Formation, FormationSlot, Player as DataPlayer, PlayerId, Position, Tactics,
-    TeamId, World,
+    Attributes, Formation, FormationContext, FormationSlot, Player as DataPlayer, PlayerId,
+    Position, Tactics, TeamId, World,
 };
 
 use crate::ai::AiRole;
@@ -352,6 +352,11 @@ pub struct MatchTeam {
     pub bench_size: u8,
     pub tactics: Tactics,
     pub formation: Formation,
+    /// Contexto de formación vigente (inicio / con pelota / sin pelota): el
+    /// motor lo mantiene al día desde su estado sin balón y [`Self::formation_base`]
+    /// elige los puestos de ese contexto. Es un valor por equipo, no por
+    /// jugador: no se arma ninguna estructura por cuadro.
+    pub formation_context: FormationContext,
     pub players: Vec<MatchPlayer>,
 }
 
@@ -406,9 +411,19 @@ impl MatchTeam {
             .map(|(i, _)| i)
     }
 
-    /// Base de formación en metros para un jugador.
+    /// Base de formación en metros para un jugador, con el contexto vigente
+    /// del equipo ([`Self::formation_context`]).
     pub fn formation_base(&self, player: &MatchPlayer) -> Vec2 {
-        let slots = &self.formation.slots;
+        self.formation_base_for(player, self.formation_context)
+    }
+
+    /// Base de formación en metros para un jugador en un contexto explícito.
+    ///
+    /// Usa [`Formation::context_slots`]: una variante vacía (o el contexto de
+    /// inicio) cae en la alineación base, así que los datos viejos juegan
+    /// exactamente como antes.
+    pub fn formation_base_for(&self, player: &MatchPlayer, context: FormationContext) -> Vec2 {
+        let slots = self.formation.context_slots(context);
         if slots.is_empty() {
             return self.pitch.center();
         }
@@ -424,6 +439,12 @@ impl MatchTeam {
             1.0 - slot.y
         };
         Vec2::new(x * self.pitch.length, y * self.pitch.width)
+    }
+
+    /// Fija el contexto de formación del equipo. El motor lo llama al cambiar de
+    /// posesión o al reanudar; también sirve para probar un contexto a mano.
+    pub fn set_formation_context(&mut self, context: FormationContext) {
+        self.formation_context = context;
     }
 
     /// Cantidad de arqueros en cancha (posición natural `Gk`).
@@ -681,6 +702,7 @@ pub fn build_match_team_for_format(
         bench_size,
         tactics,
         formation,
+        formation_context: FormationContext::Kickoff,
         players,
     };
     // Un equipo sale a la cancha con exactamente un arquero, aunque la
@@ -797,6 +819,53 @@ mod tests {
             assert!(p.pos.x >= 0.0 && p.pos.x <= geometry::PITCH_LENGTH);
             assert!(p.pos.y >= 0.0 && p.pos.y <= geometry::PITCH_WIDTH);
         }
+    }
+
+    #[test]
+    fn formation_base_follows_the_context() {
+        let world = World::sample();
+        let team_id = *world.teams.keys().next().unwrap();
+        let mut team = build_match_team(&world, team_id, 1.0, 7);
+        let index = team
+            .on_pitch_indices()
+            .into_iter()
+            .find(|i| team.players[*i].formation_slot == 10)
+            .expect("titular en el puesto 10");
+        let player = team.players[index].clone();
+        let base = team.formation_base(&player);
+        // Sin variantes guardadas, los tres contextos usan la base.
+        for context in FormationContext::ALL {
+            assert_eq!(
+                team.formation_base_for(&player, context),
+                base,
+                "{context:?} debería caer en la base"
+            );
+        }
+        // Con variantes distintas, la alineación cambia según el contexto.
+        let mut with_ball = team.formation.slots.clone();
+        with_ball[10].x = (with_ball[10].x - 0.3).clamp(0.05, 0.95);
+        with_ball[10].y = (with_ball[10].y + 0.15).clamp(0.05, 0.95);
+        let mut without_ball = team.formation.slots.clone();
+        without_ball[10].x = (without_ball[10].x + 0.15).clamp(0.05, 0.95);
+        assert!(team
+            .formation
+            .set_context_slots(FormationContext::WithBall, with_ball));
+        assert!(team
+            .formation
+            .set_context_slots(FormationContext::WithoutBall, without_ball));
+        let attacking = team.formation_base_for(&player, FormationContext::WithBall);
+        let defending = team.formation_base_for(&player, FormationContext::WithoutBall);
+        assert!(
+            attacking.distance(defending) > 5.0,
+            "con pelota {attacking:?} vs sin pelota {defending:?}"
+        );
+        // `formation_base` usa el contexto vigente que fija el motor.
+        team.set_formation_context(FormationContext::WithBall);
+        assert_eq!(team.formation_base(&player), attacking);
+        team.set_formation_context(FormationContext::WithoutBall);
+        assert_eq!(team.formation_base(&player), defending);
+        team.set_formation_context(FormationContext::Kickoff);
+        assert_eq!(team.formation_base(&player), base);
     }
 
     #[test]

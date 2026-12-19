@@ -30,7 +30,7 @@ use crate::injury;
 use crate::input::{KeeperAction, KeeperActionOption, PlayerInput, ShotKind};
 use crate::kits::{self, Rgb};
 use crate::modifiers::{MatchModifiers, WinCondition};
-use crate::offball::{self, AttributeEffects, FormationContext};
+use crate::offball::{self, AttributeEffects, ShapeContext};
 use crate::player::{
     build_match_team_for_format, MatchPlayer, MatchTeam, BURST_SPEED_FACTOR, DIVE_SPEED_FACTOR,
     SPRINT_SPEED_FACTOR,
@@ -1511,8 +1511,38 @@ impl MatchEngine {
     }
 
     /// Contexto de forma del equipo (inicio/ataque/defensa) en este instante.
-    pub fn formation_context(&self, team: usize) -> FormationContext {
+    ///
+    /// Es el estado de la IA sin balón ([`offball::ShapeContext`]); para la
+    /// alineación editable que le corresponde usar
+    /// [`Self::formation_context_data`].
+    pub fn formation_context(&self, team: usize) -> ShapeContext {
         self.offball_context[team.min(1)].context
+    }
+
+    /// Contexto de alineación (`rb_data`) que el motor está aplicando al equipo:
+    /// `Kickoff` en las reanudaciones y el mapeado del estado sin balón en juego
+    /// abierto. Es lo que la UI puede mostrar sin repetir el mapeo.
+    pub fn formation_context_data(&self, team: usize) -> rb_data::FormationContext {
+        self.teams[team.min(1)].formation_context
+    }
+
+    /// Vuelca el estado sin balón a la alineación de cada equipo.
+    ///
+    /// En juego abierto el contexto de la IA elige los puestos editables
+    /// (`Attack` -> con pelota, `Defence` -> sin pelota, ver
+    /// [`offball::ShapeContext::data_context`]). En una reanudación manda la
+    /// base (`Kickoff`), como siempre: el acomodo de los reinicios tiene su
+    /// propia puesta en escena y no debe cambiar de forma. Es O(1) por equipo:
+    /// no arma ninguna estructura por cuadro.
+    fn sync_formation_contexts(&mut self, restarting: bool) {
+        for t in 0..2 {
+            let context = if restarting {
+                rb_data::FormationContext::Kickoff
+            } else {
+                self.offball_context[t].context.data_context()
+            };
+            self.teams[t].formation_context = context;
+        }
     }
 
     /// Calificaciones de los jugadores que sumaron minutos, ordenadas de mejor
@@ -3155,6 +3185,9 @@ impl MatchEngine {
         } else {
             hold
         };
+        // La reanudación se acomoda con la formación base (inicio): el contexto
+        // sin balón queda congelado hasta que el juego vuelve a correr.
+        self.sync_formation_contexts(true);
         self.phase = match kind {
             RestartKind::Kickoff => MatchPhase::Kickoff { team },
             RestartKind::Penalty => MatchPhase::Penalty { team },
@@ -5846,6 +5879,7 @@ impl MatchEngine {
         for t in 0..2 {
             self.offball_context[t].update(dt, possession_now, t, restarting);
         }
+        self.sync_formation_contexts(restarting);
         // Rearme defensivo: cierra la transición abierta por una pérdida en
         // cuanto el bloque vuelve a su forma (o vence la ventana).
         self.update_defensive_recovery(dt);
@@ -21437,6 +21471,67 @@ mod tests {
             staying.x < neutral.x,
             "quedarse atrás repliega: {staying:?} vs {neutral:?}"
         );
+    }
+
+    #[test]
+    fn contextual_formations_change_the_lineup_during_a_match() {
+        use rb_data::FormationContext as DataContext;
+        let mut e = engine(CompetitionRules::standard(), 90210);
+        // Variantes bien distintas en el puesto 10 del equipo 0: con pelota baja
+        // a recibir, sin pelota se queda arriba.
+        let mut formation = e.teams[0].formation.clone();
+        let mut with_ball = formation.slots.clone();
+        with_ball[10].x = (with_ball[10].x - 0.25).clamp(0.05, 0.95);
+        with_ball[10].y = (with_ball[10].y - 0.2).clamp(0.05, 0.95);
+        assert!(formation.set_context_slots(DataContext::WithBall, with_ball));
+        let mut without_ball = formation.slots.clone();
+        without_ball[10].x = (without_ball[10].x + 0.2).clamp(0.05, 0.95);
+        assert!(formation.set_context_slots(DataContext::WithoutBall, without_ball));
+        e.teams[0].formation = formation;
+        let index = e.teams[0]
+            .on_pitch_indices()
+            .into_iter()
+            .find(|i| e.teams[0].players[*i].formation_slot == 10)
+            .expect("titular en el puesto 10");
+        let mut attacking: Option<Vec2> = None;
+        let mut defending: Option<Vec2> = None;
+        while !e.finished() && (attacking.is_none() || defending.is_none()) {
+            e.step(1.0 / 60.0);
+            let base = e.teams[0].formation_base(&e.teams[0].players[index]);
+            match e.formation_context_data(0) {
+                DataContext::WithBall => {
+                    if attacking.is_none() {
+                        attacking = Some(base);
+                    }
+                }
+                DataContext::WithoutBall => {
+                    if defending.is_none() {
+                        defending = Some(base);
+                    }
+                }
+                DataContext::Kickoff => {}
+            }
+        }
+        let attacking = attacking.expect("el equipo atacó en algún momento");
+        let defending = defending.expect("el equipo defendió en algún momento");
+        assert!(
+            attacking.distance(defending) > 5.0,
+            "la alineación cambia: con pelota {attacking:?}, sin pelota {defending:?}"
+        );
+    }
+
+    #[test]
+    fn restarts_line_up_with_the_base_formation() {
+        use rb_data::FormationContext as DataContext;
+        let mut e = engine(CompetitionRules::standard(), 90211);
+        e.phase = MatchPhase::Playing;
+        e.offball_context[0].force(offball::ShapeContext::Attack);
+        e.sync_formation_contexts(false);
+        assert_eq!(e.formation_context_data(0), DataContext::WithBall);
+        assert_eq!(e.formation_context_data(1), DataContext::Kickoff);
+        e.begin_restart(RestartKind::ThrowIn, 0, Vec2::new(50.0, 0.0));
+        assert_eq!(e.formation_context_data(0), DataContext::Kickoff);
+        assert_eq!(e.formation_context_data(1), DataContext::Kickoff);
     }
 
     #[test]

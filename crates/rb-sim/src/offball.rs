@@ -441,10 +441,18 @@ impl AttributeEffects {
 // 3. Contextos con histéresis
 // ---------------------------------------------------------------------------
 
-/// Contexto de forma del equipo: equivale a los tres grupos de alineación de
-/// PES 2017 (`kickoff` / `attack` / `defence`).
+/// Contexto de forma del equipo para la IA sin balón: equivale a los tres
+/// grupos de alineación de PES 2017 (`kickoff` / `attack` / `defence`).
+///
+/// Es el estado con histéresis que deciden los comportamientos sin balón
+/// ([`ContextState`]). La alineación editable de cada grupo vive en
+/// [`rb_data::FormationContext`] (`Formation::contexts`), y el único mapeo
+/// entre ambos enums es [`ShapeContext::data_context`] (también como
+/// `From<ShapeContext> for rb_data::FormationContext`). No son el mismo
+/// concepto: éste es un estado de IA que cambia solo durante el partido;
+/// aquél es el conjunto de puestos que el usuario edita.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum FormationContext {
+pub enum ShapeContext {
     /// Saque o reanudación: se congelan los otros dos.
     #[default]
     Kickoff,
@@ -454,13 +462,39 @@ pub enum FormationContext {
     Defence,
 }
 
-impl FormationContext {
+/// Alias de compatibilidad del nombre anterior de [`ShapeContext`].
+///
+/// Se mantiene porque `rb-app` todavía lo nombra así; el nombre propio del
+/// concepto es `ShapeContext`. No agregar usos nuevos: para pasar a la
+/// formación editable está [`ShapeContext::data_context`].
+pub type FormationContext = ShapeContext;
+
+impl ShapeContext {
     pub fn label(self) -> &'static str {
         match self {
-            FormationContext::Kickoff => "inicio",
-            FormationContext::Attack => "ataque",
-            FormationContext::Defence => "defensa",
+            ShapeContext::Kickoff => "inicio",
+            ShapeContext::Attack => "ataque",
+            ShapeContext::Defence => "defensa",
         }
+    }
+
+    /// Contexto de alineación de [`rb_data`] equivalente.
+    ///
+    /// Único mapeo entre los dos enums, en un solo lugar:
+    /// `Kickoff -> Kickoff`, `Attack -> WithBall` (el equipo tiene la pelota) y
+    /// `Defence -> WithoutBall` (no la tiene).
+    pub fn data_context(self) -> rb_data::FormationContext {
+        match self {
+            ShapeContext::Kickoff => rb_data::FormationContext::Kickoff,
+            ShapeContext::Attack => rb_data::FormationContext::WithBall,
+            ShapeContext::Defence => rb_data::FormationContext::WithoutBall,
+        }
+    }
+}
+
+impl From<ShapeContext> for rb_data::FormationContext {
+    fn from(context: ShapeContext) -> Self {
+        context.data_context()
     }
 }
 
@@ -479,7 +513,7 @@ pub const COUNTER_WINDOW: f32 = 4.0;
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ContextState {
     /// Contexto confirmado.
-    pub context: FormationContext,
+    pub context: ShapeContext,
     /// Segundos desde el último cambio de contexto.
     since_change: f32,
     /// Segundos de posesión (+ propia) o de falta de posesión (-).
@@ -501,7 +535,7 @@ impl Default for ContextState {
 impl ContextState {
     pub fn new() -> Self {
         Self {
-            context: FormationContext::Kickoff,
+            context: ShapeContext::Kickoff,
             since_change: 0.0,
             possession_streak: 0.0,
             counter_until: 0.0,
@@ -518,7 +552,7 @@ impl ContextState {
         possession: Option<usize>,
         team: usize,
         restart: bool,
-    ) -> FormationContext {
+    ) -> ShapeContext {
         self.changed = false;
         self.since_change += dt;
         self.counter_until = (self.counter_until - dt).max(0.0);
@@ -544,9 +578,9 @@ impl ContextState {
             }
         }
         let target = if self.possession_streak >= ATTACK_CONFIRM {
-            FormationContext::Attack
+            ShapeContext::Attack
         } else if self.possession_streak <= -DEFENCE_CONFIRM {
-            FormationContext::Defence
+            ShapeContext::Defence
         } else {
             self.context
         };
@@ -560,7 +594,7 @@ impl ContextState {
 
     /// Fuerza el contexto (por ejemplo al reanudar un saque) y reinicia la
     /// permanencia.
-    pub fn force(&mut self, context: FormationContext) {
+    pub fn force(&mut self, context: ShapeContext) {
         if self.context != context {
             self.context = context;
             self.since_change = 0.0;
@@ -655,7 +689,7 @@ pub struct AttackInput {
     pub role: AiRole,
     /// Se suma al ataque (nivel de apoyo del equipo, instrucción individual).
     pub joiner: bool,
-    pub context: FormationContext,
+    pub context: ShapeContext,
     pub countering: bool,
     pub instructions: TeamInstructions,
     pub effects: AttributeEffects,
@@ -1158,7 +1192,7 @@ pub struct DefenceInput {
     pub cover_rank: Option<usize>,
     /// Es el jugador más cercano al portador rival.
     pub is_chaser: bool,
-    pub context: FormationContext,
+    pub context: ShapeContext,
     /// Ventana de contra-presión tras perder el balón.
     pub counter_pressing: bool,
     pub instructions: TeamInstructions,
@@ -1195,7 +1229,7 @@ pub fn defence_decision(input: &DefenceInput) -> DefenceDecision {
 
     // 1) Contra-presión: el que perdió el balón va a recuperarlo ya.
     if input.counter_pressing
-        && input.context == FormationContext::Defence
+        && input.context == ShapeContext::Defence
         && input.role != AiRole::Goalkeeper
         && input.pos.distance(input.ball) < 22.0
         && input.stamina > 0.12
@@ -1301,7 +1335,7 @@ pub fn defence_decision(input: &DefenceInput) -> DefenceDecision {
                 mark_gap: gap,
             };
         }
-        if input.context == FormationContext::Defence && input.pos.distance(input.ball) > 30.0 {
+        if input.context == ShapeContext::Defence && input.pos.distance(input.ball) > 30.0 {
             return DefenceDecision {
                 intent: DefenceIntent::Drop,
                 target: input.base - Vec2::new(dir, 0.0) * 2.0,
@@ -1309,7 +1343,7 @@ pub fn defence_decision(input: &DefenceInput) -> DefenceDecision {
                 mark_gap: gap,
             };
         }
-        if input.context == FormationContext::Defence
+        if input.context == ShapeContext::Defence
             && (input.pos.x - input.offside_line) * dir < -2.0
             && pressing > 1.0
         {
@@ -1324,7 +1358,7 @@ pub fn defence_decision(input: &DefenceInput) -> DefenceDecision {
 
     // 6) Repliegue ordenado: lejos del balón y sin contra-presión, se ordena
     // detrás de la línea sin romper la forma.
-    if input.context == FormationContext::Defence
+    if input.context == ShapeContext::Defence
         && input.pos.distance(input.ball) > 26.0
         && input.stamina < 0.8
     {
@@ -1354,16 +1388,12 @@ pub fn defence_decision(input: &DefenceInput) -> DefenceDecision {
 /// Marcaje bajo = marca floja (hasta ~2,8 m); marcaje alto = pegada (0,6 m).
 /// El esquema al hombre aprieta y el zonal suelta; en contexto de defensa se
 /// aprieta un poco más.
-pub fn marking_gap(
-    effects: AttributeEffects,
-    scheme: MarkingScheme,
-    context: FormationContext,
-) -> f32 {
+pub fn marking_gap(effects: AttributeEffects, scheme: MarkingScheme, context: ShapeContext) -> f32 {
     let scheme_factor = match scheme {
         MarkingScheme::Man => 0.8,
         MarkingScheme::Zonal => 1.35,
     };
-    let urgency = if context == FormationContext::Defence {
+    let urgency = if context == ShapeContext::Defence {
         0.9
     } else {
         1.0
@@ -1509,7 +1539,7 @@ mod tests {
             third_man: None,
             role: AiRole::Midfielder,
             joiner: true,
-            context: FormationContext::Attack,
+            context: ShapeContext::Attack,
             countering: false,
             instructions: instructions(TacticalPreset::Balanced),
             effects: AttributeEffects::from_attributes(&attrs(60)),
@@ -1536,7 +1566,7 @@ mod tests {
             mark: None,
             cover_rank: None,
             is_chaser: false,
-            context: FormationContext::Defence,
+            context: ShapeContext::Defence,
             counter_pressing: false,
             instructions: instructions(TacticalPreset::Balanced),
             effects: AttributeEffects::from_attributes(&attrs(60)),
@@ -1674,7 +1704,7 @@ mod tests {
         while t < 1.0 {
             state.update(1.0 / 60.0, Some(0), 0, false);
             t += 1.0 / 60.0;
-            if state.context == FormationContext::Attack {
+            if state.context == ShapeContext::Attack {
                 reached = Some(t);
                 break;
             }
@@ -1687,7 +1717,7 @@ mod tests {
         while t < 1.2 {
             state.update(1.0 / 60.0, Some(1), 0, false);
             t += 1.0 / 60.0;
-            if state.context == FormationContext::Defence {
+            if state.context == ShapeContext::Defence {
                 reached = Some(t);
                 break;
             }
@@ -1716,7 +1746,7 @@ mod tests {
         for _ in 0..120 {
             state.update(1.0 / 60.0, Some(0), 0, false);
         }
-        assert_eq!(state.context, FormationContext::Attack);
+        assert_eq!(state.context, ShapeContext::Attack);
     }
 
     #[test]
@@ -1754,9 +1784,28 @@ mod tests {
         for _ in 0..120 {
             state.update(1.0 / 60.0, None, 0, true);
         }
-        assert_eq!(state.context, FormationContext::Kickoff);
-        state.force(FormationContext::Defence);
-        assert_eq!(state.context, FormationContext::Defence);
+        assert_eq!(state.context, ShapeContext::Kickoff);
+        state.force(ShapeContext::Defence);
+        assert_eq!(state.context, ShapeContext::Defence);
+    }
+
+    #[test]
+    fn shape_context_maps_to_the_editable_formation_context() {
+        use rb_data::FormationContext as DataContext;
+        assert_eq!(ShapeContext::Kickoff.data_context(), DataContext::Kickoff);
+        assert_eq!(ShapeContext::Attack.data_context(), DataContext::WithBall);
+        assert_eq!(
+            ShapeContext::Defence.data_context(),
+            DataContext::WithoutBall
+        );
+        // El mapeo también está como `From`, en el mismo lugar.
+        assert_eq!(
+            DataContext::from(ShapeContext::Attack),
+            DataContext::WithBall
+        );
+        // El alias de compatibilidad es el mismo tipo.
+        let legacy: FormationContext = ShapeContext::Defence;
+        assert_eq!(legacy, ShapeContext::Defence);
     }
 
     #[test]
@@ -1875,7 +1924,7 @@ mod tests {
         let strong = AttributeEffects::from_attributes(&attrs(95));
         let zonal = MarkingScheme::Zonal;
         let man = MarkingScheme::Man;
-        let context = FormationContext::Defence;
+        let context = ShapeContext::Defence;
         assert!(marking_gap(weak, zonal, context) > marking_gap(strong, zonal, context));
         assert!(marking_gap(weak, man, context) > marking_gap(strong, man, context));
         assert!(marking_gap(strong, man, context) < marking_gap(strong, zonal, context));
