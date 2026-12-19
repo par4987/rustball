@@ -37,6 +37,7 @@ pub mod scoreboard;
 pub mod screen;
 pub mod setpiece;
 pub mod settings;
+pub mod subs;
 pub mod text;
 pub mod training;
 pub mod transfers;
@@ -179,6 +180,9 @@ pub use setpiece::{
     LATERAL_SPEED, POWER_FULL_SECONDS, POWER_MIN,
 };
 pub use settings::{difficulties, difficulty_options, SettingsField, SETTINGS_FIELDS};
+pub use subs::{
+    evaluate, fit_score, row_text, SubsHit, SubsLayout, SubsPlayer, SubsRect, SubsVerdict,
+};
 pub use text::{
     bar, divider, header, ordinal, pad_right, table_lines, team_name, team_short, wrap,
 };

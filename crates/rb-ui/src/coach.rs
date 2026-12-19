@@ -450,7 +450,18 @@ mod tests {
         assert_eq!(coach.manual_orders(), &plan.orders);
         assert_eq!(engine.instructions(1), coach.instructions());
         for order in plan.orders.entries() {
-            assert_eq!(coach.orders().duty(order.player), order.duty);
+            // Las órdenes del plan mandan. Un jugador sin deber fijo (por
+            // ejemplo, sólo con rol de balón parado) lo puede completar el
+            // entrenador: eso no pisa nada.
+            if order.duty == rb_sim::PlayerDuty::Default {
+                continue;
+            }
+            assert_eq!(
+                coach.orders().duty(order.player),
+                order.duty,
+                "deber del plan perdido para {:?}",
+                order.player
+            );
         }
         assert!(setup.decision.is_some(), "el plan inicial se aplica ya");
     }

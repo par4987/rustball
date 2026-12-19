@@ -1796,7 +1796,19 @@ pub fn snapshot(world: World, dir: &str) -> io::Result<()> {
                 .position(|player| player.on_pitch && !player.sent_off)
                 .unwrap_or(0);
             let mut pause_menu = PauseMenu::new();
-            for (name, view, cursor) in [
+            pause_menu.attach_positions(&world, &engine);
+            let bench = engine.teams[team].bench_indices();
+            let keeper_row = bench
+                .iter()
+                .position(|index| engine.teams[team].players[*index].is_goalkeeper());
+            let field_out = engine.teams[team]
+                .players
+                .iter()
+                .position(|player| {
+                    player.on_pitch && !player.sent_off && !player.is_goalkeeper()
+                })
+                .unwrap_or(out);
+            let mut pages = vec![
                 ("pause_main", PauseView::Main, 0usize),
                 ("pause_subs_out", PauseView::SubsOut, 0),
                 ("pause_subs_in", PauseView::SubsIn { out }, 0),
@@ -1804,7 +1816,17 @@ pub fn snapshot(world: World, dir: &str) -> io::Result<()> {
                 ("pause_tactics", PauseView::Tactics, 1),
                 ("pause_controls", PauseView::Controls, 0),
                 ("pause_data", PauseView::Data, 0),
-            ] {
+            ];
+            // Arquero del banco elegido para reemplazar a un jugador de campo:
+            // la captura del aviso de cambio inválido.
+            if let Some(row) = keeper_row {
+                pages.push((
+                    "pause_subs_in_gk",
+                    PauseView::SubsIn { out: field_out },
+                    row,
+                ));
+            }
+            for (name, view, cursor) in pages {
                 pause_menu.view = view;
                 pause_menu.cursor = cursor;
                 draw_pause_menu(
@@ -7501,6 +7523,10 @@ struct PauseMenu {
     lineup_pick: Option<usize>,
     /// Charla elegida en el entretiempo.
     talk: Option<crate::match_data::TeamTalk>,
+    /// Puestos secundarios por jugador del partido, copiados del mundo al abrir
+    /// la pausa: `rb-data` los tiene y [`MatchPlayer`] no, y el menú de
+    /// sustituciones los muestra con el puesto natural.
+    secondary_positions: Vec<(PlayerId, Vec<rb_data::Position>)>,
 }
 
 /// Filas del panel rápido de pausa: las cinco clásicas y las instrucciones
@@ -7551,18 +7577,43 @@ impl PauseMenu {
             pad_stick: (0, 0),
             lineup_pick: None,
             talk: None,
+            secondary_positions: Vec::new(),
         }
     }
 
     /// Menú de pausa de un partido real: carga y guarda el Game Plan en
     /// `saves/gameplans.txt`.
-    fn in_match() -> Self {
+    fn in_match(world: &World, engine: &MatchEngine) -> Self {
         let dir = rb_ui::saves_dir();
         let mut menu = Self::new();
         menu.plan_book = GamePlanBook::load(&dir);
         menu.playbook_book = PlaybookBook::load(&dir);
         menu.save_dir = Some(dir);
+        menu.attach_positions(world, engine);
         menu
+    }
+
+    /// Copia los puestos secundarios de los jugadores del partido desde el
+    /// mundo. Es un dato de `rb-data` que el motor de partido no guarda.
+    fn attach_positions(&mut self, world: &World, engine: &MatchEngine) {
+        self.secondary_positions.clear();
+        for team in &engine.teams {
+            for player in &team.players {
+                if let Some(data) = world.player(player.player_id) {
+                    self.secondary_positions
+                        .push((player.player_id, data.secondary_positions.clone()));
+                }
+            }
+        }
+    }
+
+    /// Puestos alternativos guardados de un jugador.
+    fn secondary_of(&self, id: PlayerId) -> &[rb_data::Position] {
+        self.secondary_positions
+            .iter()
+            .find(|(player, _)| *player == id)
+            .map(|(_, positions)| positions.as_slice())
+            .unwrap_or(&[])
     }
 
     /// Panel de entretiempo: datos del partido y charla antes de reanudar.
@@ -7594,11 +7645,7 @@ impl PauseMenu {
         let team = engine.human_team_slot(self.team_slot).unwrap_or(0);
         match self.view {
             PauseView::Main => Self::main_items().len(),
-            PauseView::SubsOut => engine.teams[team]
-                .players
-                .iter()
-                .filter(|p| p.on_pitch && !p.sent_off)
-                .count(),
+            PauseView::SubsOut => subs_out_indices(engine, team).len(),
             PauseView::SubsIn { .. } => engine.teams[team].bench_indices().len(),
             PauseView::Lineup => lineup_rows(engine, team).len(),
             PauseView::Tactics => TACTIC_ROWS.len(),
@@ -7686,22 +7733,23 @@ impl PauseMenu {
                 _ => PauseAction::Quit,
             },
             PauseView::SubsOut => {
-                let outfield: Vec<usize> = engine.teams[team]
-                    .players
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, p)| p.on_pitch && !p.sent_off)
-                    .map(|(index, _)| index)
-                    .collect();
-                if let Some(out) = outfield.get(self.cursor).copied() {
-                    self.view = PauseView::SubsIn { out };
-                    self.cursor = 0;
-                }
+                self.open_subs_in(engine);
                 PauseAction::Redraw
             }
             PauseView::SubsIn { out } => {
                 let bench: Vec<usize> = engine.teams[team].bench_indices();
                 if let Some(incoming) = bench.get(self.cursor).copied() {
+                    // El mismo chequeo que hace el motor, adelantado para
+                    // avisar antes de intentar el cambio.
+                    let verdict = rb_ui::evaluate(
+                        &subs_player(engine, team, out, self),
+                        &subs_player(engine, team, incoming, self),
+                        covered_slot(engine, team, out),
+                    );
+                    if !verdict.valid() {
+                        self.message = Some(verdict.label());
+                        return PauseAction::Redraw;
+                    }
                     let out_id = engine.teams[team].players[out].player_id;
                     let in_id = engine.teams[team].players[incoming].player_id;
                     match engine.substitute(team, out_id, in_id) {
@@ -7814,6 +7862,18 @@ impl PauseMenu {
     }
 
     fn adjust(&mut self, engine: &mut MatchEngine, delta: i32) {
+        // En sustituciones las flechas laterales cambian de lado: sale ↔ entra.
+        match self.view.clone() {
+            PauseView::SubsOut if delta > 0 => {
+                self.open_subs_in(engine);
+                return;
+            }
+            PauseView::SubsIn { .. } if delta < 0 => {
+                self.back_to_subs_out(engine);
+                return;
+            }
+            _ => {}
+        }
         if self.view != PauseView::Tactics {
             return;
         }
@@ -7862,6 +7922,65 @@ impl PauseMenu {
         self.view = PauseView::GamePlan;
         self.cursor = 0;
         self.message = None;
+    }
+
+    /// Pasa de elegir quién sale a elegir quién entra por el jugador del cursor.
+    fn open_subs_in(&mut self, engine: &MatchEngine) -> bool {
+        let team = engine.human_team_slot(self.team_slot).unwrap_or(0);
+        let outfield = subs_out_indices(engine, team);
+        match outfield.get(self.cursor).copied() {
+            Some(out) => {
+                self.view = PauseView::SubsIn { out };
+                self.cursor = 0;
+                self.message = None;
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Vuelve a elegir quién sale, con el cursor sobre el jugador elegido.
+    fn back_to_subs_out(&mut self, engine: &MatchEngine) {
+        let PauseView::SubsIn { out } = self.view.clone() else {
+            return;
+        };
+        let team = engine.human_team_slot(self.team_slot).unwrap_or(0);
+        let outfield = subs_out_indices(engine, team);
+        self.cursor = outfield.iter().position(|index| *index == out).unwrap_or(0);
+        self.view = PauseView::SubsOut;
+        self.message = None;
+    }
+
+    /// Clic del mouse en las listas de sustitución: elige la fila bajo el
+    /// cursor y, si ya estaba elegida, la confirma. La zona se calcula con el
+    /// mismo reparto que dibuja [`draw_subs_view`].
+    fn subs_click(
+        &mut self,
+        engine: &mut MatchEngine,
+        width: i32,
+        height: i32,
+        x: i32,
+        y: i32,
+    ) {
+        let team = engine.human_team_slot(self.team_slot).unwrap_or(0);
+        let rows = match self.view {
+            PauseView::SubsOut => subs_out_indices(engine, team).len(),
+            PauseView::SubsIn { .. } => engine.teams[team].bench_indices().len(),
+            _ => return,
+        };
+        let (panel_x, panel_y, panel_w, panel_h) = pause_panel_rect_for(width, height);
+        let layout = rb_ui::SubsLayout::new(
+            rb_ui::SubsRect::new(panel_x + 32, panel_y + 100, panel_w - 64, panel_h - 170),
+            rows.max(1),
+        );
+        if let Some(rb_ui::SubsHit::Row(row)) = layout.hit(x, y, rows) {
+            let index = layout.window_start(self.cursor, rows) + row;
+            if index == self.cursor {
+                self.activate(engine);
+            } else {
+                self.cursor = index;
+            }
+        }
     }
 
     /// Procesa una acción del Game Plan y sincroniza el motor.
@@ -8291,6 +8410,429 @@ fn auto_lineup(engine: &mut MatchEngine, team: usize) {
     engine.teams[team].normalize_goalkeepers();
 }
 
+/// Lado del menú de sustituciones que se está mostrando.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SubsSide {
+    /// Eligiendo quién sale.
+    Out,
+    /// Eligiendo quién entra por el jugador `out` (índice en el equipo).
+    In { out: usize },
+}
+
+/// Índices de los jugadores en cancha que pueden salir (mismo filtro que usa
+/// la lista de la pausa).
+fn subs_out_indices(engine: &MatchEngine, team: usize) -> Vec<usize> {
+    engine.teams[team]
+        .players
+        .iter()
+        .enumerate()
+        .filter(|(_, p)| p.on_pitch && !p.sent_off)
+        .map(|(index, _)| index)
+        .collect()
+}
+
+/// Puestos de la formación activa (el contexto que juega el equipo ahora).
+fn active_formation_slots<'a>(
+    engine: &'a MatchEngine,
+    team: usize,
+) -> &'a [rb_data::FormationSlot] {
+    let context = data_formation_context(engine.formation_context(team));
+    engine.teams[team].formation.context_slots(context)
+}
+
+/// Puesto que cubre un jugador: el de su slot en la formación activa.
+fn covered_slot(engine: &MatchEngine, team: usize, index: usize) -> rb_data::Position {
+    let player = &engine.teams[team].players[index];
+    active_formation_slots(engine, team)
+        .get(player.formation_slot)
+        .map(|slot| slot.position)
+        .unwrap_or(player.position)
+}
+
+/// Ficha de un jugador para el menú de sustituciones: lo del motor más los
+/// puestos secundarios que guarda el mundo.
+fn subs_player(
+    engine: &MatchEngine,
+    team: usize,
+    index: usize,
+    menu: &PauseMenu,
+) -> rb_ui::SubsPlayer {
+    let player = &engine.teams[team].players[index];
+    rb_ui::SubsPlayer {
+        number: player.number,
+        name: player.short_name.clone(),
+        position: player.position,
+        secondary: menu.secondary_of(player.player_id).to_vec(),
+        overall: player.overall(),
+        stamina: player.stamina,
+        yellow: player.yellow_cards > 0,
+        injury: player.injury,
+        slot: if player.on_pitch {
+            Some(player.formation_slot)
+        } else {
+            None
+        },
+    }
+}
+
+/// Dibuja el menú de sustituciones: lista a la izquierda, mini cancha con el
+/// puesto que se cubre y veredicto del cambio a la derecha.
+#[allow(clippy::too_many_arguments)]
+fn draw_subs_view(
+    fb: &mut Framebuffer,
+    engine: &MatchEngine,
+    menu: &PauseMenu,
+    theme: &Theme,
+    side: SubsSide,
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+) {
+    let team = engine.human_team_slot(menu.team_slot).unwrap_or(0);
+    let outfield = subs_out_indices(engine, team);
+    let bench = engine.teams[team].bench_indices();
+    let rows = match side {
+        SubsSide::Out => outfield.len(),
+        SubsSide::In { .. } => bench.len(),
+    };
+    let layout = rb_ui::SubsLayout::new(rb_ui::SubsRect::new(x, y, w, h), rows.max(1));
+
+    let out_index = match side {
+        SubsSide::Out => outfield.get(menu.cursor).copied(),
+        SubsSide::In { out } => Some(out),
+    };
+    let in_index = match side {
+        SubsSide::In { .. } => bench.get(menu.cursor).copied(),
+        SubsSide::Out => None,
+    };
+    let slot = out_index.map(|index| covered_slot(engine, team, index));
+    let out_player = out_index.map(|index| subs_player(engine, team, index, menu));
+    let in_player = in_index.map(|index| subs_player(engine, team, index, menu));
+    let verdict = match (&out_player, &in_player, slot) {
+        (Some(out), Some(incoming), Some(slot)) => Some(rb_ui::evaluate(out, incoming, slot)),
+        _ => None,
+    };
+
+    let subtitle = match side {
+        SubsSide::Out => "Elegí quién sale · ENTER pasa a elegir quién entra".to_string(),
+        SubsSide::In { .. } => {
+            "Elegí quién entra · arquero sólo por arquero · <-/-> cambia de lado".to_string()
+        }
+    };
+    text::draw_text(
+        fb,
+        x,
+        y - 12,
+        &text::truncate(&subtitle, w, 1),
+        theme.dim,
+        1,
+    );
+
+    // Encabezado de columnas: el doble de ancho que la fila (escala 1 contra 2).
+    // El doble de ancho por columna: la fila se dibuja a escala 2 y el
+    // encabezado a escala 1.
+    let header = format!(
+        "{:<8}{:<20}{:<14}{:<4}{:<8}{:<6}{}",
+        "#", "JUGADOR", "PUESTO", "OVR", "ENERGIA", "ENCAJE", "AVISOS"
+    );
+    text::draw_text(
+        fb,
+        layout.header.x,
+        layout.header.y,
+        &text::truncate(&header, layout.header.w, 1),
+        theme.dim,
+        1,
+    );
+
+    let start = layout.window_start(menu.cursor, rows);
+    let visible = layout.visible_rows.min(rows);
+    for row in 0..visible {
+        let index = start + row;
+        let rect = layout.row(row);
+        let selected = index == menu.cursor;
+        let (player, row_verdict) = match side {
+            SubsSide::Out => (
+                outfield.get(index).map(|i| subs_player(engine, team, *i, menu)),
+                None,
+            ),
+            SubsSide::In { .. } => {
+                let incoming = bench.get(index).map(|i| subs_player(engine, team, *i, menu));
+                let verdict = match (&incoming, &out_player, slot) {
+                    (Some(incoming), Some(out), Some(slot)) => {
+                        Some(rb_ui::evaluate(out, incoming, slot))
+                    }
+                    _ => None,
+                };
+                (incoming, verdict)
+            }
+        };
+        let Some(player) = player else {
+            continue;
+        };
+        let invalid = row_verdict.map(|verdict| !verdict.valid()).unwrap_or(false);
+        if selected {
+            fb.fill_rounded_rect(
+                rect.x - 10,
+                rect.y - 3,
+                rect.w + 20,
+                rect.h - 4,
+                6,
+                theme.accent.shade(0.28),
+            );
+            fb.fill_rect(rect.x - 10, rect.y - 3, 4, rect.h - 4, theme.accent);
+        }
+        let color = if invalid {
+            theme.error
+        } else if selected {
+            theme.text
+        } else {
+            theme.dim
+        };
+        text::draw_text(
+            fb,
+            rect.x,
+            rect.y + 6,
+            &rb_ui::row_text(&player, row_verdict),
+            color,
+            2,
+        );
+    }
+    if start > 0 {
+        text::draw_text(fb, layout.list.x - 2, layout.list.y - 12, "^", theme.dim, 2);
+    }
+    if start + visible < rows {
+        text::draw_text(
+            fb,
+            layout.list.x - 2,
+            layout.list.y + visible as i32 * layout.row_height,
+            "v",
+            theme.dim,
+            2,
+        );
+    }
+
+    draw_subs_pitch(
+        fb,
+        engine,
+        team,
+        &layout,
+        out_index,
+        in_index,
+        verdict.map(|verdict| verdict.valid()).unwrap_or(true),
+    );
+    text::draw_text(
+        fb,
+        layout.legend.x,
+        layout.legend.y,
+        "rojo: sale · verde: entra",
+        theme.dim,
+        1,
+    );
+    draw_subs_card(
+        fb,
+        theme,
+        layout.out_card,
+        "SALE",
+        out_player.as_ref(),
+        Color::rgb(230, 80, 70),
+    );
+    draw_subs_card(
+        fb,
+        theme,
+        layout.in_card,
+        "ENTRA",
+        in_player.as_ref(),
+        Color::rgb(90, 200, 120),
+    );
+    draw_subs_verdict(
+        fb,
+        theme,
+        layout.verdict,
+        verdict,
+        out_player.as_ref(),
+        in_player.as_ref(),
+        slot,
+    );
+}
+
+/// Mini cancha del menú de sustituciones: formación activa tenue, el puesto que
+/// se cubre en rojo y el que entra en verde (rojo si el cambio es inválido).
+fn draw_subs_pitch(
+    fb: &mut Framebuffer,
+    engine: &MatchEngine,
+    team: usize,
+    layout: &rb_ui::SubsLayout,
+    out: Option<usize>,
+    incoming: Option<usize>,
+    valid: bool,
+) {
+    let pitch = layout.pitch;
+    draw_formation_pitch(fb, pitch.x, pitch.y, pitch.w, pitch.h);
+    let slots = active_formation_slots(engine, team);
+    for slot in slots.iter().take(11) {
+        let (px, py) = layout.pitch_point(slot.x, slot.y);
+        fb.fill_circle(px, py, 2, Color::rgb(210, 230, 210));
+    }
+    let out_slot = out.and_then(|index| {
+        let player = &engine.teams[team].players[index];
+        slots
+            .get(player.formation_slot)
+            .map(|slot| (player.number, slot.x, slot.y))
+    });
+    let Some((out_number, slot_x, slot_y)) = out_slot else {
+        return;
+    };
+    let (px, py) = layout.pitch_point(slot_x, slot_y);
+    fb.fill_circle(px, py, 5, Color::rgb(230, 80, 70));
+    fb.draw_circle(px, py, 6, Color::rgb(255, 220, 210));
+    let out_label = format!("#{out_number}");
+    text::draw_text(
+        fb,
+        px - text::text_width(&out_label, 1) / 2,
+        py - 14,
+        &out_label,
+        Color::rgb(255, 170, 160),
+        1,
+    );
+    if let Some(index) = incoming {
+        let player = &engine.teams[team].players[index];
+        let color = if valid {
+            Color::rgb(90, 200, 120)
+        } else {
+            Color::rgb(240, 90, 80)
+        };
+        fb.draw_circle(px, py, 10, color);
+        fb.draw_circle(px, py, 11, color);
+        let in_label = format!("#{}", player.number);
+        text::draw_text(
+            fb,
+            px - text::text_width(&in_label, 1) / 2,
+            py + 12,
+            &in_label,
+            color,
+            1,
+        );
+    }
+}
+
+/// Ficha de una línea del menú de sustituciones (quién sale o quién entra).
+fn draw_subs_card(
+    fb: &mut Framebuffer,
+    theme: &Theme,
+    rect: rb_ui::SubsRect,
+    title: &str,
+    player: Option<&rb_ui::SubsPlayer>,
+    accent: Color,
+) {
+    if rect.is_empty() {
+        return;
+    }
+    fb.fill_rounded_rect(rect.x, rect.y, rect.w, rect.h, 5, Color::rgb(16, 26, 22));
+    fb.draw_rect(rect.x, rect.y, rect.w, rect.h, accent.shade(0.6));
+    text::draw_text(fb, rect.x + 8, rect.y + 5, title, accent, 1);
+    let Some(player) = player else {
+        text::draw_text(fb, rect.x + 8, rect.y + 16, "sin elegir", theme.dim, 1);
+        return;
+    };
+    let line = format!(
+        "#{} {} · {}",
+        player.number,
+        player.name,
+        player.positions_label()
+    );
+    text::draw_text(
+        fb,
+        rect.x + 8,
+        rect.y + 15,
+        &text::truncate(&line, rect.w - 16, 1),
+        theme.text,
+        1,
+    );
+    let marks = player.marks();
+    let detail = format!(
+        "OVR {} · {}%{}",
+        player.overall,
+        player.stamina_percent(),
+        if marks.is_empty() {
+            String::new()
+        } else {
+            format!(" · {marks}")
+        }
+    );
+    text::draw_text(
+        fb,
+        rect.x + 8,
+        rect.y + 24,
+        &text::truncate(&detail, rect.w - 16, 1),
+        theme.dim,
+        1,
+    );
+}
+
+/// Veredicto del cambio: validez, mejora del encaje y ayuda de navegación.
+fn draw_subs_verdict(
+    fb: &mut Framebuffer,
+    theme: &Theme,
+    rect: rb_ui::SubsRect,
+    verdict: Option<rb_ui::SubsVerdict>,
+    out: Option<&rb_ui::SubsPlayer>,
+    incoming: Option<&rb_ui::SubsPlayer>,
+    slot: Option<rb_data::Position>,
+) {
+    if rect.is_empty() {
+        return;
+    }
+    fb.fill_rounded_rect(rect.x, rect.y, rect.w, rect.h, 5, Color::rgb(14, 22, 20));
+    let text_w = (rect.w - 16).max(20);
+    let mut line_y = rect.y + 6;
+    let line_h = 11;
+    let mut line = |fb: &mut Framebuffer, value: &str, color: Color| {
+        for part in rb_ui::text::wrap(value, (text_w / 6).max(4) as usize) {
+            if line_y + line_h > rect.bottom() {
+                return;
+            }
+            text::draw_text(fb, rect.x + 8, line_y, &part, color, 1);
+            line_y += line_h;
+        }
+    };
+    match verdict {
+        Some(verdict) => {
+            let color = if !verdict.valid() {
+                theme.error
+            } else if verdict.delta() > 0 {
+                theme.success
+            } else if verdict.delta() < 0 {
+                theme.error
+            } else {
+                theme.text
+            };
+            line(fb, &verdict.label(), color);
+            if let (Some(out), Some(incoming), Some(slot)) = (out, incoming, slot) {
+                line(
+                    fb,
+                    &format!(
+                        "Encaje en {}: {} -> {} (puesto natural {})",
+                        slot.short(),
+                        out.fit(slot),
+                        incoming.fit(slot),
+                        incoming.positions_label()
+                    ),
+                    theme.dim,
+                );
+            }
+            if incoming.map(|p| p.is_goalkeeper()).unwrap_or(false) {
+                line(fb, "Arquero: sólo puede entrar por el arquero.", theme.dim);
+            }
+        }
+        None => {
+            line(fb, "Elegí un jugador de la lista.", theme.text);
+            line(fb, "ENTER confirma · <-/-> cambia de lado.", theme.dim);
+            line(fb, "ESC vuelve a la pausa.", theme.dim);
+        }
+    }
+}
+
 fn draw_pause_menu(
     fb: &mut Framebuffer,
     engine: &MatchEngine,
@@ -8398,109 +8940,28 @@ fn draw_pause_menu(
                 2,
             );
         }
-        PauseView::SubsOut => {
-            text::draw_text(
-                fb,
-                content_x,
-                content_y - 12,
-                "Elegí quién sale",
-                theme.dim,
-                1,
-            );
-            let mut cards = Vec::new();
-            let items: Vec<String> = engine.teams[team]
-                .players
-                .iter()
-                .filter(|p| p.on_pitch && !p.sent_off)
-                .map(|p| {
-                    cards.push(p.yellow_cards > 0);
-                    let injury = match p.injury {
-                        0 => "",
-                        1 => " [LES]",
-                        _ => " [LES GRAVE]",
-                    };
-                    format!(
-                        "#{:>2} {:<14} OVR {:>2}  ENERGÍA {:>3}%{}",
-                        p.number,
-                        p.short_name,
-                        p.overall(),
-                        (p.stamina * 100.0) as u32,
-                        injury
-                    )
-                })
-                .collect();
-            draw_menu(
-                fb,
-                theme,
-                content_x,
-                content_y,
-                w - 64,
-                line_height,
-                &items,
-                menu.cursor,
-                12,
-                2,
-            );
-            draw_menu_card_marks(
-                fb,
-                content_x,
-                w - 64,
-                content_y,
-                line_height,
-                items.len(),
-                menu.cursor,
-                12,
-                &cards,
-            );
-        }
-        PauseView::SubsIn { .. } => {
-            text::draw_text(
-                fb,
-                content_x,
-                content_y - 12,
-                "Elegí quién entra",
-                theme.dim,
-                1,
-            );
-            let mut cards = Vec::new();
-            let items: Vec<String> = engine.teams[team]
-                .bench_indices()
-                .into_iter()
-                .map(|index| {
-                    let p = &engine.teams[team].players[index];
-                    cards.push(p.yellow_cards > 0);
-                    format!(
-                        "#{:>2} {:<14} OVR {:>2}",
-                        p.number,
-                        p.short_name,
-                        p.overall()
-                    )
-                })
-                .collect();
-            draw_menu(
-                fb,
-                theme,
-                content_x,
-                content_y,
-                w - 64,
-                line_height,
-                &items,
-                menu.cursor,
-                12,
-                2,
-            );
-            draw_menu_card_marks(
-                fb,
-                content_x,
-                w - 64,
-                content_y,
-                line_height,
-                items.len(),
-                menu.cursor,
-                12,
-                &cards,
-            );
-        }
+        PauseView::SubsOut => draw_subs_view(
+            fb,
+            engine,
+            menu,
+            theme,
+            SubsSide::Out,
+            content_x,
+            content_y,
+            w - 64,
+            h - 170,
+        ),
+        PauseView::SubsIn { out } => draw_subs_view(
+            fb,
+            engine,
+            menu,
+            theme,
+            SubsSide::In { out },
+            content_x,
+            content_y,
+            w - 64,
+            h - 170,
+        ),
         PauseView::Lineup => {
             text::draw_text(
                 fb,
@@ -8849,6 +9310,14 @@ fn draw_pause_menu(
         PauseView::Halftime => {
             "W/S elegir charla · Enter confirmar · Esc reanudar".to_string()
         }
+        PauseView::SubsOut => {
+            "W/S elegir quién sale · Enter pasa a quién entra · → entra directo · Esc volver"
+                .to_string()
+        }
+        PauseView::SubsIn { .. } => {
+            "W/S elegir quién entra · Enter confirmar · <-/-> cambia de lado · Esc volver"
+                .to_string()
+        }
         _ => format!(
             "Perfil {} (P/Back cambia) · W/S mover · Enter elegir · Esc volver",
             profile.label()
@@ -8862,14 +9331,14 @@ fn draw_pause_menu(
 /// Es la misma zona que pinta [`draw_pause_menu`]: la capa de ventana la usa
 /// para recortar las mallas 3D y que los jugadores no tapen el panel.
 fn pause_panel_rect(fb: &Framebuffer) -> (i32, i32, i32, i32) {
-    let w = (fb.width() as i32 * 7) / 10;
-    let h = (fb.height() as i32 * 7) / 10;
-    (
-        (fb.width() as i32 - w) / 2,
-        (fb.height() as i32 - h) / 2,
-        w,
-        h,
-    )
+    pause_panel_rect_for(fb.width() as i32, fb.height() as i32)
+}
+
+/// Rectángulo opaco del menú de pausa para un tamaño de pantalla dado.
+fn pause_panel_rect_for(width: i32, height: i32) -> (i32, i32, i32, i32) {
+    let w = (width * 7) / 10;
+    let h = (height * 7) / 10;
+    ((width - w) / 2, (height - h) / 2, w, h)
 }
 
 /// Carteles del HUD que se dibujan sobre la escena 3D.
@@ -10319,7 +10788,7 @@ fn pre_match_screen(
 ) -> io::Result<PreMatchChoice> {
     let mut engine = pre_match_engine(world, lineups, info);
     // La pausa en partido ya administra el libro de planes del usuario.
-    let mut menu = PauseMenu::in_match();
+    let mut menu = PauseMenu::in_match(world, &engine);
     let mut sources =
         rb_ui::apply_match_plans(&mut engine, world, &menu.plan_book, &[info.human_team()]);
     // Entrenador dinámico del rival: se engancha sobre el plan ya aplicado,
@@ -12096,7 +12565,7 @@ fn play_match(
                     if engine.set_piece_state().is_some() {
                         match key {
                             Key::Escape => {
-                                pause = Some(PauseMenu::in_match());
+                                pause = Some(PauseMenu::in_match(world, &engine));
                                 shoot_hold = [0.0; rb_sim::MAX_HUMAN_SLOTS];
                                 input_buffer.clear_all();
                             }
@@ -12134,7 +12603,7 @@ fn play_match(
                             if engine.finished() {
                                 break 'match_loop engine.result().unwrap_or_default();
                             }
-                            pause = Some(PauseMenu::in_match());
+                            pause = Some(PauseMenu::in_match(world, &engine));
                             shoot_hold = [0.0; rb_sim::MAX_HUMAN_SLOTS];
                             input_buffer.clear_all();
                         }
@@ -12339,6 +12808,17 @@ fn play_match(
                                 );
                             } else if menu.view == PauseView::Playbook {
                                 menu.playbook_click(
+                                    &mut engine,
+                                    fb.width() as i32,
+                                    fb.height() as i32,
+                                    x,
+                                    y,
+                                );
+                            } else if matches!(
+                                menu.view,
+                                PauseView::SubsOut | PauseView::SubsIn { .. }
+                            ) {
+                                menu.subs_click(
                                     &mut engine,
                                     fb.width() as i32,
                                     fb.height() as i32,
@@ -12707,7 +13187,7 @@ fn play_match(
                     }
                     // El botón de pausa de cualquier pad abre la pausa.
                     if now.buttons.start && !previous.buttons.start && pause.is_none() {
-                        pause = Some(PauseMenu::in_match());
+                        pause = Some(PauseMenu::in_match(world, &engine));
                         shoot_hold = [0.0; rb_sim::MAX_HUMAN_SLOTS];
                         input_buffer.clear_all();
                     }
@@ -21574,6 +22054,138 @@ mod tests {
             menu.adjust(&mut engine, 5);
         }
         assert_eq!(engine.teams[0].tactics.attacking, 100);
+    }
+
+    #[test]
+    fn pause_subs_switches_sides_with_left_and_right() {
+        let mut engine = engine_for_pause();
+        let mut menu = PauseMenu::new();
+        menu.view = PauseView::SubsOut;
+        menu.cursor = 2;
+        // Derecha entra a elegir quién entra; izquierda vuelve al mismo lugar.
+        menu.adjust(&mut engine, 5);
+        assert!(matches!(menu.view, PauseView::SubsIn { .. }));
+        assert_eq!(menu.cursor, 0);
+        menu.adjust(&mut engine, -5);
+        assert_eq!(menu.view, PauseView::SubsOut);
+        assert_eq!(menu.cursor, 2);
+    }
+
+    #[test]
+    fn pause_subs_refuses_an_incoming_keeper_for_a_field_player() {
+        let mut engine = engine_for_pause();
+        let team = 0;
+        let field_out = subs_out_indices(&engine, team)
+            .into_iter()
+            .find(|index| !engine.teams[team].players[*index].is_goalkeeper())
+            .expect("hay jugadores de campo");
+        let incoming = engine.teams[team].bench_indices()[0];
+        engine.teams[team].players[incoming].position = rb_data::Position::Gk;
+        let mut menu = PauseMenu::new();
+        menu.view = PauseView::SubsIn { out: field_out };
+        let subs_before = engine.teams[team].subs_used;
+        menu.activate(&mut engine);
+        assert_eq!(engine.teams[team].subs_used, subs_before, "no se hizo el cambio");
+        assert!(
+            menu.message
+                .as_deref()
+                .unwrap_or("")
+                .to_lowercase()
+                .contains("arquero"),
+            "{:?}",
+            menu.message
+        );
+    }
+
+    #[test]
+    fn pause_subs_rows_show_position_energy_and_marks() {
+        let mut engine = engine_for_pause();
+        let team = 0;
+        let first = subs_out_indices(&engine, team)[0];
+        engine.teams[team].players[first].yellow_cards = 1;
+        engine.teams[team].players[first].injury = 1;
+        engine.teams[team].players[first].stamina = 0.5;
+        let menu = PauseMenu::new();
+        let player = subs_player(&engine, team, first, &menu);
+        assert!(player.yellow);
+        assert!(player.is_injured());
+        assert_eq!(player.stamina_percent(), 50);
+        assert!(player.positions_label().starts_with(player.position.short()));
+        let line = rb_ui::row_text(&player, None);
+        assert!(line.contains("50%"), "{line}");
+        assert!(line.contains(player.position.short()), "{line}");
+        assert!(line.ends_with("YL"), "{line}");
+    }
+
+    #[test]
+    fn pause_subs_uses_the_active_formation_slot() {
+        let engine = engine_for_pause();
+        let team = 0;
+        let out = subs_out_indices(&engine, team)[0];
+        let slot_index = engine.teams[team].players[out].formation_slot;
+        let slots = active_formation_slots(&engine, team);
+        assert_eq!(covered_slot(&engine, team, out), slots[slot_index].position);
+    }
+
+    #[test]
+    fn pause_subs_click_selects_the_row_and_confirms_it() {
+        let mut engine = engine_for_pause();
+        let mut menu = PauseMenu::new();
+        menu.view = PauseView::SubsOut;
+        let rows = subs_out_indices(&engine, 0).len();
+        let (px, py, pw, ph) = pause_panel_rect_for(1280, 720);
+        let layout = rb_ui::SubsLayout::new(
+            rb_ui::SubsRect::new(px + 32, py + 100, pw - 64, ph - 170),
+            rows,
+        );
+        let (x, y) = layout.row(2).center();
+        menu.subs_click(&mut engine, 1280, 720, x, y);
+        assert_eq!(menu.cursor, 2);
+        // El segundo clic sobre la fila ya elegida la confirma.
+        menu.subs_click(&mut engine, 1280, 720, x, y);
+        assert!(matches!(menu.view, PauseView::SubsIn { .. }));
+    }
+
+    #[test]
+    fn pause_subs_view_draws_the_list_and_the_pitch() {
+        let engine = engine_for_pause();
+        let team = 0;
+        let out = subs_out_indices(&engine, team)[0];
+        let mut menu = PauseMenu::new();
+        menu.view = PauseView::SubsIn { out };
+        menu.attach_positions(&World::sample(), &engine);
+        let mut fb = Framebuffer::new(1280, 720);
+        draw_pause_menu(
+            &mut fb,
+            &engine,
+            &menu,
+            &menu_theme(),
+            ControlProfile::default(),
+            &rb_ui::MultiplayerSetup::default(),
+        );
+        // El césped de la mini cancha se pintó: una esquina libre de líneas y
+        // de fichas es verde cancha, no el fondo oscuro del panel.
+        let rows = engine.teams[team].bench_indices().len();
+        let (px, py, pw, ph) = pause_panel_rect_for(1280, 720);
+        let layout = rb_ui::SubsLayout::new(
+            rb_ui::SubsRect::new(px + 32, py + 100, pw - 64, ph - 170),
+            rows,
+        );
+        let (cx, cy) = layout.pitch_point(0.05, 0.95);
+        let pixel = fb.get_pixel(cx, cy).expect("pixel dentro de la cancha");
+        assert_eq!(
+            (pixel.r(), pixel.g(), pixel.b()),
+            (28, 96, 52),
+            "la esquina de la cancha es césped"
+        );
+        // Y la segunda fila de la lista dibujó texto sobre el fondo.
+        if rows > 1 {
+            let row = layout.row(1);
+            let painted = (row.x..row.right()).step_by(3).any(|x| {
+                fb.get_pixel(x, row.y + 8) != Some(Color::rgb(8, 16, 14))
+            });
+            assert!(painted, "la fila tiene texto dibujado");
+        }
     }
 
     #[test]

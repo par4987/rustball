@@ -36,11 +36,17 @@ pub const LOAN_FEE_PERCENT: u32 = 10;
 /// Porcentaje del sueldo que paga el club que recibe al cedido por defecto.
 pub const LOAN_WAGE_SHARE: u8 = 50;
 /// Tope de plantel blando del mercado (las reglas de la liga mandan si es menor).
-pub const MAX_SQUAD_TARGET: usize = 30;
+///
+/// El mundo arma planteles de 30 jugadores, así que el tope tiene que dejarlos
+/// fichar algo: con el tope igual al plantel generado no queda ningún comprador.
+pub const MAX_SQUAD_TARGET: usize = 32;
 /// Objetivo blando de plantel de un club de IA (el prestigio sube el objetivo).
-pub const AI_SQUAD_TARGET_MIN: usize = 20;
+///
+/// Es el tamaño de plantel del mundo: un club de 30 no tiene excedente que
+/// liberar; sólo suelta veteranos o lo que supere el objetivo.
+pub const AI_SQUAD_TARGET_MIN: usize = 30;
 /// Tope del objetivo blando de plantel de un club de IA.
-pub const AI_SQUAD_TARGET_MAX: usize = 23;
+pub const AI_SQUAD_TARGET_MAX: usize = 31;
 /// Fichajes de agentes libres que puede hacer un club en una ronda.
 pub const MAX_FREE_AGENT_SIGNINGS_PER_CLUB: usize = 2;
 /// Fichajes de agentes libres totales de una ronda.

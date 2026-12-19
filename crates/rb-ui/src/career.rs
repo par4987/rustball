@@ -92,7 +92,7 @@ use crate::transfers::{
     generate_incoming_offers, negotiate_contract, negotiate_fee, performance_index,
     ContractDemand, ContractOffer, FeeReply, LoanDeal, NegotiationReply, OfferKind, OfferStatus,
     PendingRenewal, PendingTransfer, TransferMarket, TransferOffer, TransferWindow,
-    LOAN_FEE_PERCENT, LOAN_WAGE_SHARE, MAX_AI_DEALS, MAX_INCOMING_OFFERS,
+    LOAN_FEE_PERCENT, LOAN_WAGE_SHARE, MAX_AI_DEALS, MAX_INCOMING_OFFERS, MAX_SQUAD_TARGET,
 };
 
 // ---------------------------------------------------------------------------
@@ -114,9 +114,13 @@ pub const CAREER_MANAGER_START_YEARS: u8 = 2;
 /// Años que se firman al renovar a un jugador.
 pub const CAREER_RENEWAL_YEARS: u8 = 3;
 /// Ingreso base de una temporada (taquilla, TV, camiseta) que paga los sueldos.
-pub const CAREER_BASE_INCOME: u32 = 4_000;
+///
+/// Un plantel de 30 jugadores con los atributos del mundo actual cuesta unos
+/// 20 000 de sueldos por temporada: el ingreso base tiene que cubrirlo para que
+/// el premio de la dirigencia sea ganancia y no rescate.
+pub const CAREER_BASE_INCOME: u32 = 9_000;
 /// Ingreso extra por punto de reputación del club.
-pub const CAREER_INCOME_PER_REPUTATION: u32 = 100;
+pub const CAREER_INCOME_PER_REPUTATION: u32 = 150;
 /// Ofertas de trabajo que se muestran como máximo.
 pub const CAREER_JOB_OFFER_LIMIT: usize = 3;
 /// Subdirectorio de `saves/` donde viven las carreras guardadas.
@@ -2297,8 +2301,11 @@ impl Career {
         let mut buyers: Vec<TeamId> = world
             .teams
             .values()
-            .filter(|club| club.id != self.team)
-            .filter(|club| club.budget >= fee && club.squad.len() < 32)
+            // Una selección no ficha: sería un error venderle un jugador.
+            .filter(|club| {
+                club.id != self.team && !rb_data::international::is_national_team(world, club.id)
+            })
+            .filter(|club| club.budget >= fee && club.squad.len() < MAX_SQUAD_TARGET)
             .map(|club| club.id)
             .collect();
         buyers.sort_by_key(|id| {
@@ -4182,7 +4189,15 @@ mod tests {
         assert!(!career.finished);
         assert_eq!(career.history.len(), 1);
         assert_eq!(career.last_summary().unwrap().season, season);
-        assert!(world.team(career.team).unwrap().budget > budget);
+        let after = world.team(career.team).unwrap().budget;
+        let review = career.last_review().unwrap();
+        assert!(
+            after > budget,
+            "presupuesto {budget} -> {after} (sueldos {}, ingresos {}, premio {})",
+            review.wage_bill,
+            review.season_income,
+            review.budget_award
+        );
         assert!(career.last_review().is_some());
         assert!(!career.objectives.is_empty());
     }
@@ -4216,7 +4231,8 @@ mod tests {
         assert_eq!(career.history.len(), 1);
         assert_eq!(career.reviews.len(), 1);
         assert_eq!(career.round, 0);
-        assert!(world.team(team).unwrap().budget > budget);
+        let after = world.team(team).unwrap().budget;
+        assert!(after > budget, "presupuesto {budget} -> {after}");
         assert!(career.season_state().competitions.len() >= 3);
 
         // Segunda temporada seguida: la carrera sigue siendo coherente.
@@ -4550,14 +4566,24 @@ mod tests {
         assert!(!review.board_message.is_empty());
         assert!(review.board_message.contains("dirigencia"));
         // Ingresos + premio superan los sueldos en el mundo de ejemplo.
-        assert!(world.team(career.team).unwrap().budget > budget);
+        let after = world.team(career.team).unwrap().budget;
+        assert!(
+            after > budget,
+            "presupuesto {budget} -> {after} (sueldos {}, ingresos {}, premio {})",
+            review.wage_bill,
+            review.season_income,
+            review.budget_award
+        );
     }
 
     #[test]
     fn availability_handicap_reduces_goals_only_with_bajas() {
         let (world, mut career) = career_for_sample();
         let squad = career.squad_players(&world);
-        for player in squad.iter().take(10) {
+        // El castigo aparece con menos de 11 jugadores disponibles: con un
+        // plantel de 30 hacen falta muchas bajas para caer ahí.
+        let to_injure = squad.len().saturating_sub(9);
+        for player in squad.iter().take(to_injure) {
             career.status.injuries.insert(
                 *player,
                 Injury {
@@ -4815,16 +4841,30 @@ mod tests {
     fn loan_moves_the_player_and_returns_him_next_season() {
         let (mut world, mut career) = career_for_sample();
         world.team_mut(career.team).unwrap().budget = 1_000_000;
+        // Un cedido joven y bueno: no lo liberan por veterano ni lo compra el
+        // mercado, así el test mide la cesión y no el mercado de la temporada.
         let player = world
             .teams
             .values()
             .filter(|club| club.id != career.team && club.squad.len() >= 18)
             .find_map(|club| {
                 let mut squad = club.squad.clone();
-                squad.sort_by_key(|id| world.player(*id).map(|p| p.overall()).unwrap_or(0));
-                squad.first().copied()
+                squad.sort_by_key(|id| {
+                    std::cmp::Reverse(world.player(*id).map(|p| p.overall()).unwrap_or(0))
+                });
+                squad
+                    .into_iter()
+                    .find(|id| world.player(*id).map(|p| p.age <= 27).unwrap_or(false))
             })
             .unwrap();
+        let origin = world.player(player).unwrap().team.unwrap();
+        // Sin plata en los clubes de IA no hay fichajes ni ventas que se lleven
+        // al jugador después de volver.
+        for club in world.teams.values_mut() {
+            if club.id != career.team {
+                club.budget = 0;
+            }
+        }
         career.request_loan(&mut world, player).unwrap();
         assert_eq!(world.player(player).unwrap().team, Some(career.team));
         assert!(career.market.loans.iter().any(|loan| loan.player == player));
@@ -4832,9 +4872,11 @@ mod tests {
         career.simulate_rest(&mut world, 5).unwrap();
         career.next_season(&mut world).unwrap();
         assert!(career.market.loans.is_empty());
-        let returned = world.player(player).unwrap().team.expect("vuelve a un club");
-        assert!(world.team(returned).is_some());
-        assert_ne!(returned, career.team);
+        assert_eq!(
+            world.player(player).unwrap().team,
+            Some(origin),
+            "vuelve a su club de origen"
+        );
     }
 
     #[test]

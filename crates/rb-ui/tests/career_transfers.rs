@@ -79,6 +79,9 @@ fn career_incoming_offer_through_public_api() {
     let value = rb_ui::player_value(state.world.player(player).unwrap());
     let name = state.world.player(player).unwrap().name.clone();
     let buyer_short = state.world.team(buyer).unwrap().short_name.clone();
+    // La carrera puede arrancar con ofertas propias: se vacían para que la
+    // oferta armada acá sea la que muestra el menú.
+    state.career.as_mut().unwrap().market.incoming.clear();
     state.career.as_mut().unwrap().market.incoming.push(MarketOffer {
         player,
         club: buyer,
