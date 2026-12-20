@@ -155,8 +155,6 @@ pub struct SetPieceView {
     pub keeper_dive: Vec2,
     /// Acciones del motor: disponibilidad, recomendación y tecla de pad.
     pub options: Vec<SetPieceOption>,
-    /// Opción que manda la mira: la recomendada por el motor (o la primera).
-    pub focus: Option<SetPieceAction>,
     pub targets: Vec<SetPieceTargetHint>,
     /// El humano que ejecuta puede cambiar de ejecutor.
     pub taker_can_change: bool,
@@ -290,7 +288,6 @@ impl SetPieceView {
             zone_label: rb_ui::zone_label(hud.zone()),
             keeper_dive: hud.keeper_dive,
             options,
-            focus,
             targets,
             taker_can_change: role == SetPieceRoleView::Shooter
                 && engine.set_piece_taker_slot().is_some(),
@@ -1483,7 +1480,6 @@ mod tests {
             zone_label: rb_ui::zone_label(zone),
             keeper_dive: Vec2::ZERO,
             options,
-            focus,
             targets,
             taker_can_change: role == SetPieceRoleView::Shooter,
             devices: SetPieceDevices::ALL,
@@ -1572,7 +1568,10 @@ mod tests {
             SetPieceView::from_engine(&engine, Some(0), 0.6, SetPieceDevices::keyboard_and_mouse())
                 .expect("penal en curso");
         assert_eq!(view.options, engine.set_piece_options());
-        assert_eq!(view.focus, Some(SetPieceAction::Penalty));
+        assert_eq!(
+            focus_action(&view.options),
+            Some(SetPieceAction::Penalty)
+        );
         // El penal sólo ofrece rematar (la opción del motor que apunta al arco).
         assert_eq!(view.options.len(), 1);
         assert!(view.options[0].aims_at_goal);

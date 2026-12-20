@@ -1737,7 +1737,6 @@ mod tests {
                 pattern.motors_at(Duration::ZERO),
                 Some((pattern.left, pattern.right))
             );
-            assert!(pattern.motors_at(Duration::ZERO).unwrap().0 <= u16::MAX);
         }
     }
 

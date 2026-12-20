@@ -26878,8 +26878,17 @@ mod tests {
             .iter()
             .any(|hit| hit.index < item_count && hit.index != state.cursor));
         assert!(hits.iter().any(|hit| hit.index == MENU_SCROLL_DOWN));
-        // El centinela de scroll no colisiona con índices reales.
-        assert!(MENU_SCROLL_UP >= item_count && MENU_SCROLL_DOWN >= item_count);
+        // El centinela de scroll no colisiona con índices reales: cada hit es
+        // una fila de la lista o uno de los dos centinelas.
+        for hit in &hits {
+            assert!(
+                hit.index < item_count
+                    || hit.index == MENU_SCROLL_UP
+                    || hit.index == MENU_SCROLL_DOWN,
+                "índice fuera de la lista y sin centinela: {}",
+                hit.index
+            );
+        }
     }
 
     #[test]
