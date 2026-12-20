@@ -23,6 +23,7 @@ cortos para redes en `media/social/`). Estado revisado: 18/12/2026.
 - [PUBLICACION.md](PUBLICACION.md) — checklist de publicación en la competencia.
 - [REGLAS_Y_REFERENCIAS.md](REGLAS_Y_REFERENCIAS.md) — reglamento FIFA/IFAB (las 17 leyes) traducido al motor, con checklist priorizado.
 - [ESTRATEGIAS.md](ESTRATEGIAS.md) — sistemas tácticos de PES, FIFA y Football Manager, y diseño de la estrategia de Rustball.
+- [SUGERENCIAS_MEJORA_GRAFICA.md](SUGERENCIAS_MEJORA_GRAFICA.md) — diagnóstico de lo ya implementado en gráficos y presentación, brechas por categoría con esfuerzo estimado y roadmap por fases. Es análisis y recomendación: no cambia código por sí solo.
 
 ## Datos y contenido
 
