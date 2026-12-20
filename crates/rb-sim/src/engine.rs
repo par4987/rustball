@@ -1188,6 +1188,8 @@ pub struct MatchEngine {
     off_ball_intents: [Vec<std::cell::Cell<offball::AttackIntentState>>; 2],
     /// Tipo de partido: amistoso (lesiones raras) o competición.
     match_kind: injury::MatchKind,
+    /// Lesiones nuevas de este partido, en orden de producción.
+    match_injuries: Vec<injury::MatchInjury>,
     /// Contactos físicos entre jugadores registrados en el partido: la
     /// repetición de una tarjeta puede mostrar los cuerpos que chocaron.
     contacts: Vec<PlayerContact>,
@@ -1337,6 +1339,7 @@ impl MatchEngine {
             pitch_control_timer: 0.0,
             off_ball_intents,
             match_kind: injury::MatchKind::Competitive,
+            match_injuries: Vec::new(),
             contacts: Vec::new(),
             playbooks: [PlayLibrary::new(), PlayLibrary::new()],
             play_assignments: [PlayAssignments::new(), PlayAssignments::new()],
@@ -1459,6 +1462,32 @@ impl MatchEngine {
         } else {
             injury::MatchKind::Competitive
         };
+    }
+
+    /// Lesiones nuevas producidas en este partido, en orden cronológico.
+    ///
+    /// El motor no las persiste: quien guarda el parte médico entre partidos
+    /// (carrera, torneo) las lee al terminar y decide qué hacer con ellas. En un
+    /// amistoso simplemente se descartan.
+    pub fn match_injury_report(&self) -> &[injury::MatchInjury] {
+        &self.match_injuries
+    }
+
+    /// Marca como no disponibles a jugadores que ya están en cancha.
+    ///
+    /// Red de seguridad para una baja que venía de antes del partido (el libro
+    /// médico de la carrera): el jugador arrastra una lesión grave y el motor lo
+    /// sustituye en la primera ventana. Lo correcto igual es no convocarlo: la
+    /// alineación debería filtrarlo antes, y el banco no se toca acá.
+    pub fn set_unavailable_players(&mut self, players: &[rb_data::PlayerId]) {
+        for team in 0..2 {
+            for index in 0..self.teams[team].players.len() {
+                let player = &mut self.teams[team].players[index];
+                if player.on_pitch && players.contains(&player.player_id) {
+                    player.injury = player.injury.max(2);
+                }
+            }
+        }
     }
 
     /// Métricas de la IA sin balón del partido.
@@ -10310,6 +10339,12 @@ impl MatchEngine {
         self.stats.injuries[team] += 1;
         self.add_stoppage(if severe { 30.0 } else { 15.0 });
         let pid = self.player_id(team, player);
+        self.match_injuries.push(injury::MatchInjury {
+            team: self.team_id(team),
+            player: pid,
+            severe,
+            minute: self.clock.minute(),
+        });
         self.event(MatchEventKind::Injury {
             team: self.team_id(team),
             player: pid,
@@ -23281,6 +23316,53 @@ mod tests {
             e.match_kind().injury_risk_factor()
                 < injury::MatchKind::Competitive.injury_risk_factor() * 0.25
         );
+    }
+
+    #[test]
+    fn a_match_injury_is_reported_with_team_player_and_minute() {
+        let mut e = engine(CompetitionRules::standard(), 41);
+        e.phase = MatchPhase::Playing;
+        let index = e.teams[0]
+            .on_pitch_indices()
+            .into_iter()
+            .find(|i| !e.teams[0].players[*i].is_goalkeeper())
+            .unwrap();
+        let player_id = e.teams[0].players[index].player_id;
+        assert!(e.injure_player(0, index, true));
+        let report = e.match_injury_report();
+        assert_eq!(report.len(), 1, "una lesión deja un registro");
+        assert_eq!(report[0].player, player_id);
+        assert_eq!(report[0].team, e.teams[0].team_id);
+        assert!(report[0].severe);
+        assert!(report[0].minute >= 0.0);
+        // Una lesión que no empeora no agrega otro registro.
+        assert!(!e.injure_player(0, index, false));
+        assert_eq!(e.match_injury_report().len(), 1);
+    }
+
+    #[test]
+    fn an_unavailable_player_reaches_the_pitch_and_is_substituted() {
+        let mut e = engine(CompetitionRules::standard(), 412);
+        e.phase = MatchPhase::Playing;
+        let index = e.teams[0]
+            .on_pitch_indices()
+            .into_iter()
+            .find(|i| !e.teams[0].players[*i].is_goalkeeper())
+            .unwrap();
+        let player_id = e.teams[0].players[index].player_id;
+        e.set_unavailable_players(&[player_id]);
+        assert_eq!(e.teams[0].players[index].injury, 2);
+        assert!(e.teams[0].players[index].must_leave());
+        for p in e.teams[0].players.iter_mut() {
+            if p.on_pitch && !p.is_goalkeeper() {
+                p.stamina = 0.95;
+            }
+        }
+        let subs_before = e.teams[0].subs_used;
+        e.sub_check_timer = 0.0;
+        e.update_substitutions(1.0);
+        assert!(e.teams[0].subs_used > subs_before);
+        assert!(!e.teams[0].players[index].on_pitch);
     }
 
     /// Escena de pérdida: el equipo 0 ataca con tres jugadores adelantados y

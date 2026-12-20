@@ -9,6 +9,24 @@
 //! quedan y recuperación) vive en la capa de carrera (`rb-ui::contracts`), no
 //! en la simulación del partido.
 
+use rb_data::{PlayerId, TeamId};
+
+/// Lesión producida durante el partido, tal como la reporta el motor.
+///
+/// Es el puente hacía quien persiste las lesiones entre partidos (carrera,
+/// torneo): el motor sólo dice quién se lesionó, cuán grave fue y cuándo. El
+/// tipo clínico y los partidos de baja los decide la capa que guarda el parte
+/// médico, que es la que conoce el contexto (amistoso, carrera, torneo).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MatchInjury {
+    pub team: TeamId,
+    pub player: PlayerId,
+    /// Lesión grave: el jugador tuvo que salir y suele costar varios partidos.
+    pub severe: bool,
+    /// Minuto del partido en que se produjo.
+    pub minute: f32,
+}
+
 /// Tipo de partido: las lesiones son raras en amistoso.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum MatchKind {
