@@ -1,7 +1,7 @@
 //! Fútbol reducido (Rush/Rematch): 4v4 en cancha escalada, reglas
 //! simplificadas y una IA que sigue jugando. El 11v11 queda intacto.
 
-use rb_data::{TeamId, World};
+use rb_data::{FormationContext, FormationSlot, TeamId, World};
 use rb_sim::geometry::PitchGeometry;
 use rb_sim::{MatchConfig, MatchEngine, MatchFormat, MatchModifiers};
 
@@ -60,6 +60,55 @@ fn rush_starts_four_a_side_on_a_scaled_pitch() {
     for team in 0..2 {
         assert!(e.teams[team].goalkeeper_index().unwrap() < e.teams[team].players.len());
     }
+}
+
+#[test]
+fn rush_keeps_the_formation_context_overrides() {
+    let mut world = World::sample();
+    let ids = sample_ids(&world);
+    // El local lleva una variante "con pelota" propia de 11 puestos...
+    let home = &mut world.teams.get_mut(&ids[0]).unwrap().tactics.formation;
+    let with_ball: Vec<FormationSlot> = home
+        .slots
+        .iter()
+        .map(|slot| FormationSlot {
+            position: slot.position,
+            x: if slot.position.is_goalkeeper() {
+                slot.x
+            } else {
+                (slot.x + 0.1).min(0.95)
+            },
+            y: slot.y,
+        })
+        .collect();
+    assert!(home.set_context_slots(FormationContext::WithBall, with_ball));
+    // ...y el visitante no tiene ninguna.
+    let away = world.teams.get_mut(&ids[1]).unwrap();
+    away.tactics.formation.contexts = Default::default();
+
+    let e = engine_with_format(&world, MatchFormat::rush(), 7);
+    for team in 0..2 {
+        assert_eq!(e.teams[team].formation.slots.len(), 4);
+    }
+    let with_ball = e.teams[0]
+        .formation
+        .context_slots(FormationContext::WithBall);
+    assert_eq!(with_ball.len(), 4, "la variante se recorta al 4v4");
+    assert!(with_ball[0].position.is_goalkeeper());
+    assert_ne!(
+        with_ball,
+        e.teams[0].formation.slots.as_slice(),
+        "el reducido no juega siempre la forma base"
+    );
+    // Sin variante, el contexto sigue cayendo en la base.
+    assert_eq!(
+        e.teams[0]
+            .formation
+            .context_slots(FormationContext::WithoutBall),
+        e.teams[0].formation.slots.as_slice()
+    );
+    // El equipo sin overrides conserva los contextos vacíos.
+    assert!(e.teams[1].formation.contexts.is_empty());
 }
 
 #[test]

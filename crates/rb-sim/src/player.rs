@@ -2,8 +2,8 @@
 
 use rb_core::math::Vec2;
 use rb_data::{
-    Attributes, Formation, FormationContext, FormationSlot, Player as DataPlayer, PlayerId,
-    Position, Tactics, TeamId, World,
+    Attributes, Formation, FormationContext, FormationContexts, FormationSlot,
+    Player as DataPlayer, PlayerId, Position, Tactics, TeamId, World,
 };
 
 use crate::ai::AiRole;
@@ -718,13 +718,37 @@ pub fn build_match_team_for_format(
 /// con arquero, un defensor, un volante y un delantero. Los puestos se acotan
 /// lejos de las líneas para que el equipo reducido no arranque pegado a la
 /// banda. Con `per_side >= 11` devuelve la formación original sin tocarla.
+///
+/// Las variantes de contexto ("con pelota" / "sin pelota") se recortan con la
+/// misma regla: si el equipo las tiene editadas, el reducido las conserva en vez
+/// de jugar siempre la base. Sin variantes los contextos quedan vacíos, como
+/// antes.
 fn reduced_formation(base: &Formation, per_side: usize) -> Formation {
     if per_side >= 11 {
         return base.clone();
     }
-    let mut slots = Vec::with_capacity(per_side);
-    let keeper = base
-        .slots
+    let mut reduced = Formation {
+        name: format!("{per_side}v{per_side}"),
+        slots: reduced_slots(&base.slots, per_side),
+        contexts: FormationContexts::default(),
+    };
+    // `FormationContexts::get` devuelve `None` para inicio y para variantes
+    // vacías, así que sólo se copian los contextos con override propio.
+    for context in FormationContext::ALL {
+        if let Some(variant) = base.contexts.get(context) {
+            reduced
+                .contexts
+                .set(context, reduced_slots(variant, per_side));
+        }
+    }
+    reduced
+}
+
+/// Núcleo de [`reduced_formation`]: recorta una alineación a `per_side`
+/// puestos (arquero incluido), con el arquero fijo en su lugar.
+fn reduced_slots(slots: &[FormationSlot], per_side: usize) -> Vec<FormationSlot> {
+    let mut reduced = Vec::with_capacity(per_side);
+    let keeper = slots
         .iter()
         .find(|slot| slot.position.is_goalkeeper())
         .cloned()
@@ -733,13 +757,12 @@ fn reduced_formation(base: &Formation, per_side: usize) -> Formation {
             x: 0.04,
             y: 0.5,
         });
-    slots.push(FormationSlot {
+    reduced.push(FormationSlot {
         position: keeper.position,
         x: 0.04,
         y: 0.5,
     });
-    let mut outfield: Vec<FormationSlot> = base
-        .slots
+    let mut outfield: Vec<FormationSlot> = slots
         .iter()
         .filter(|slot| !slot.position.is_goalkeeper())
         .cloned()
@@ -765,17 +788,13 @@ fn reduced_formation(base: &Formation, per_side: usize) -> Formation {
             i * (outfield.len() - 1) / (needed - 1)
         };
         let source = outfield[index.min(outfield.len() - 1)].clone();
-        slots.push(FormationSlot {
+        reduced.push(FormationSlot {
             position: source.position,
             x: source.x.clamp(0.12, 0.88),
             y: source.y.clamp(0.10, 0.90),
         });
     }
-    Formation {
-        name: format!("{per_side}v{per_side}"),
-        slots,
-        contexts: Default::default(),
-    }
+    reduced
 }
 
 /// Jugador de relleno para equipos con plantel incompleto.
@@ -866,6 +885,40 @@ mod tests {
         assert_eq!(team.formation_base(&player), defending);
         team.set_formation_context(FormationContext::Kickoff);
         assert_eq!(team.formation_base(&player), base);
+    }
+
+    #[test]
+    fn reduced_formation_keeps_context_overrides() {
+        let mut base = Formation::preset("4-3-3").expect("4-3-3");
+        // Sin variantes el resultado queda como siempre: contextos vacíos.
+        assert!(reduced_formation(&base, 4).contexts.is_empty());
+        // Una variante "con pelota" propia se recorta con la misma regla.
+        let with_ball: Vec<FormationSlot> = base
+            .slots
+            .iter()
+            .map(|slot| FormationSlot {
+                position: slot.position,
+                x: if slot.position.is_goalkeeper() {
+                    slot.x
+                } else {
+                    (slot.x + 0.1).min(0.95)
+                },
+                y: slot.y,
+            })
+            .collect();
+        assert!(base.set_context_slots(FormationContext::WithBall, with_ball));
+        let reduced = reduced_formation(&base, 4);
+        assert_eq!(reduced.slots.len(), 4);
+        let with_ball = reduced.context_slots(FormationContext::WithBall);
+        assert_eq!(with_ball.len(), 4);
+        // El arquero se fuerza igual que en la base.
+        assert!(with_ball[0].position.is_goalkeeper());
+        assert_eq!(with_ball[0].x, 0.04);
+        assert_eq!(with_ball[0].y, 0.5);
+        assert_ne!(with_ball, reduced.slots.as_slice());
+        assert!(!reduced.has_context_override(FormationContext::WithoutBall));
+        // El 11v11 no toca nada.
+        assert_eq!(reduced_formation(&base, 11), base);
     }
 
     #[test]

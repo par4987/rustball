@@ -462,13 +462,6 @@ pub enum ShapeContext {
     Defence,
 }
 
-/// Alias de compatibilidad del nombre anterior de [`ShapeContext`].
-///
-/// Se mantiene porque `rb-app` todavía lo nombra así; el nombre propio del
-/// concepto es `ShapeContext`. No agregar usos nuevos: para pasar a la
-/// formación editable está [`ShapeContext::data_context`].
-pub type FormationContext = ShapeContext;
-
 impl ShapeContext {
     pub fn label(self) -> &'static str {
         match self {
@@ -1803,9 +1796,6 @@ mod tests {
             DataContext::from(ShapeContext::Attack),
             DataContext::WithBall
         );
-        // El alias de compatibilidad es el mismo tipo.
-        let legacy: FormationContext = ShapeContext::Defence;
-        assert_eq!(legacy, ShapeContext::Defence);
     }
 
     #[test]

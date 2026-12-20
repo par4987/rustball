@@ -9029,18 +9029,6 @@ fn lineup_substitute(
     engine.substitute(team, out_id, in_id)
 }
 
-/// Contexto de formación del motor traducido al de los datos.
-///
-/// El motor usa `Kickoff/Attack/Defence` y la formación guardada del equipo
-/// `Kickoff/WithBall/WithoutBall`: son los mismos tres grupos de PES.
-fn data_formation_context(context: rb_sim::offball::FormationContext) -> rb_data::FormationContext {
-    match context {
-        rb_sim::offball::FormationContext::Kickoff => rb_data::FormationContext::Kickoff,
-        rb_sim::offball::FormationContext::Attack => rb_data::FormationContext::WithBall,
-        rb_sim::offball::FormationContext::Defence => rb_data::FormationContext::WithoutBall,
-    }
-}
-
 /// Rango de la línea de un puesto: 0 arquero, 1 defensa, 2 medio, 3 ataque.
 fn position_line_rank(position: rb_data::Position) -> i32 {
     if position.is_goalkeeper() {
@@ -9061,7 +9049,9 @@ fn position_line_rank(position: rb_data::Position) -> i32 {
 /// el resto se asigna al puesto libre más parecido (misma posición, después
 /// misma línea, y la distancia al puesto viejo desempata).
 fn auto_lineup(engine: &mut MatchEngine, team: usize) {
-    let context = data_formation_context(engine.formation_context(team));
+    // El contexto aplicado por el motor (no el estado de la IA): en una
+    // reanudación juega la base aunque la IA siga en ataque o defensa.
+    let context = engine.formation_context_data(team);
     let slots = engine.teams[team].formation.context_slots(context).to_vec();
     if slots.is_empty() {
         return;
@@ -9150,7 +9140,7 @@ fn active_formation_slots<'a>(
     engine: &'a MatchEngine,
     team: usize,
 ) -> &'a [rb_data::FormationSlot] {
-    let context = data_formation_context(engine.formation_context(team));
+    let context = engine.formation_context_data(team);
     engine.teams[team].formation.context_slots(context)
 }
 
@@ -28057,6 +28047,35 @@ mod tests {
         slots.sort_unstable();
         slots.dedup();
         assert_eq!(slots.len(), total, "dos jugadores en el mismo puesto");
+    }
+
+    #[test]
+    fn formation_ui_reads_the_applied_context_not_the_ai_state() {
+        let mut engine = engine_for_pause();
+        // Variante "con pelota" con el primer puesto en una coordenada única.
+        let mut with_ball = engine.teams[0].formation.slots.clone();
+        with_ball[0].x = 0.123;
+        with_ball[0].y = 0.456;
+        engine.teams[0].formation.contexts.with_ball = with_ball;
+        // El motor aplica "con pelota" mientras la IA sin balón sigue en el
+        // inicio: la UI tiene que mostrar la variante aplicada.
+        engine.teams[0].formation_context = rb_data::FormationContext::WithBall;
+        assert_eq!(
+            engine.formation_context(0),
+            rb_sim::offball::ShapeContext::Kickoff
+        );
+        let slots = active_formation_slots(&engine, 0);
+        assert_eq!((slots[0].x, slots[0].y), (0.123, 0.456));
+        // En una reanudación el contexto aplicado es la base, y la UI la lee.
+        engine.teams[0].formation_context = rb_data::FormationContext::Kickoff;
+        let slots = active_formation_slots(&engine, 0);
+        assert_eq!(
+            (slots[0].x, slots[0].y),
+            (
+                engine.teams[0].formation.slots[0].x,
+                engine.teams[0].formation.slots[0].y
+            )
+        );
     }
 
     #[test]
