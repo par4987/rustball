@@ -18,7 +18,7 @@ use std::collections::BTreeMap;
 
 use rb_core::json::Json;
 use rb_core::rng::Rng;
-use rb_data::{Player, PlayerId};
+use rb_data::{Player, PlayerId, TeamId};
 
 /// Años máximos de un contrato.
 pub const CONTRACT_MAX_YEARS: u8 = 5;
@@ -552,6 +552,131 @@ pub fn availability_penalty(available: usize) -> u8 {
     ((missing / 2) as u8).min(3)
 }
 
+/// Libro de lesiones en memoria de los torneos y competiciones multi-partido.
+///
+/// Es el parte médico de un torneo: guarda por equipo la lesión en curso de
+/// cada jugador (el mismo [`Injury`] que la carrera) y sobrevive entre los
+/// partidos del mismo torneo. Se vacía al iniciar o terminar el torneo.
+///
+/// No se persiste: si el torneo se guarda y se retoma, el libro vuelve vacío
+/// (limitación conocida; los guardados no cambian en esta pasada).
+///
+/// Ciclo por partido (siempre en este orden):
+///
+/// 1. antes: [`InjuryBook::unavailable_for`] da los jugadores que no pueden
+///    jugar y se excluyen de la alineación;
+/// 2. después: [`InjuryBook::record_match`] descuenta un partido a las bajas
+///    vigentes de los equipos que jugaron y registra las lesiones nuevas, que
+///    así no se descuentan en el partido en que ocurrieron.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct InjuryBook {
+    teams: BTreeMap<TeamId, BTreeMap<PlayerId, Injury>>,
+}
+
+/// Mapa vacío compartido por [`InjuryBook::injuries`] para un equipo sin bajas.
+static NO_INJURIES: BTreeMap<PlayerId, Injury> = BTreeMap::new();
+
+impl InjuryBook {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Vacía el libro: al iniciar o terminar un torneo o competición.
+    pub fn clear(&mut self) {
+        self.teams.clear();
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.teams.values().all(BTreeMap::is_empty)
+    }
+
+    /// Lesiones vigentes de un equipo, por jugador.
+    pub fn injuries(&self, team: TeamId) -> &BTreeMap<PlayerId, Injury> {
+        self.teams.get(&team).unwrap_or(&NO_INJURIES)
+    }
+
+    /// Lesión vigente de un jugador, si la tiene.
+    pub fn injury(&self, team: TeamId, player: PlayerId) -> Option<Injury> {
+        self.teams
+            .get(&team)
+            .and_then(|squad| squad.get(&player))
+            .copied()
+    }
+
+    /// Jugadores del equipo que no pueden jugar el próximo partido.
+    pub fn unavailable(&self, team: TeamId) -> Vec<PlayerId> {
+        self.injuries(team)
+            .iter()
+            .filter(|(_, injury)| injury.matches_out > 0)
+            .map(|(player, _)| *player)
+            .collect()
+    }
+
+    /// Jugadores de varios equipos que no pueden jugar, sin repetir.
+    pub fn unavailable_for(&self, teams: &[TeamId]) -> Vec<PlayerId> {
+        let mut out: Vec<PlayerId> = Vec::new();
+        for team in teams {
+            for player in self.unavailable(*team) {
+                if !out.contains(&player) {
+                    out.push(player);
+                }
+            }
+        }
+        out
+    }
+
+    /// Suma una lesión conservando lo peor de cada eje: si el jugador ya tenía
+    /// una, se queda con la mayor cantidad de partidos y el tipo más grave.
+    pub fn register(&mut self, team: TeamId, player: PlayerId, injury: Injury) {
+        if injury.matches_out == 0 {
+            return;
+        }
+        let squad = self.teams.entry(team).or_default();
+        squad
+            .entry(player)
+            .and_modify(|current| {
+                current.matches_out = current.matches_out.max(injury.matches_out);
+                current.kind = current.kind.max(injury.kind);
+            })
+            .or_insert(injury);
+    }
+
+    /// Descuenta un partido a las bajas de un equipo (el equipo jugó) y da de
+    /// alta a las que se recuperaron. Un equipo sin bajas no deja rastro.
+    pub fn tick(&mut self, team: TeamId) {
+        let Some(squad) = self.teams.get_mut(&team) else {
+            return;
+        };
+        for injury in squad.values_mut() {
+            injury.matches_out = injury.matches_out.saturating_sub(1);
+        }
+        squad.retain(|_, injury| injury.matches_out > 0);
+        if squad.is_empty() {
+            self.teams.remove(&team);
+        }
+    }
+
+    /// Cierra un partido: descuenta las bajas vigentes de los equipos que lo
+    /// jugaron y después registra las lesiones nuevas que reportó el motor.
+    ///
+    /// `teams` son los equipos cuyo parte médico se sigue (los humanos del
+    /// torneo); las lesiones de otros equipos se descartan.
+    pub fn record_match(&mut self, teams: &[TeamId], injuries: &[rb_sim::MatchInjury]) {
+        for team in teams {
+            self.tick(*team);
+        }
+        for injury in injuries {
+            if teams.contains(&injury.team) {
+                self.register(
+                    injury.team,
+                    injury.player,
+                    Injury::from_match_injury(injury.severe),
+                );
+            }
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // JSON helpers
 // ---------------------------------------------------------------------------
@@ -758,5 +883,133 @@ mod tests {
         assert!(cleared.injuries.is_empty());
         assert!(cleared.suspensions.is_empty());
         assert!(cleared.yellows.is_empty());
+    }
+
+    #[test]
+    fn injury_book_registers_and_lists_unavailable_players() {
+        let mut book = InjuryBook::new();
+        assert!(book.is_empty());
+        assert!(book.unavailable(TeamId(1)).is_empty());
+        let light = Injury {
+            kind: InjuryKind::Knock,
+            matches_out: 1,
+        };
+        let long = Injury {
+            kind: InjuryKind::Ligament,
+            matches_out: 5,
+        };
+        book.register(TeamId(1), PlayerId(7), light);
+        book.register(TeamId(1), PlayerId(9), long);
+        book.register(TeamId(2), PlayerId(3), light);
+        assert!(!book.is_empty());
+        assert_eq!(book.injury(TeamId(1), PlayerId(7)), Some(light));
+        assert_eq!(book.unavailable(TeamId(1)), vec![PlayerId(7), PlayerId(9)]);
+        assert_eq!(
+            book.unavailable_for(&[TeamId(1), TeamId(2)]),
+            vec![PlayerId(7), PlayerId(9), PlayerId(3)]
+        );
+        // Una lesión menor no acorta la que ya está en curso y viceversa.
+        book.register(TeamId(1), PlayerId(9), light);
+        assert_eq!(book.injury(TeamId(1), PlayerId(9)), Some(long));
+        book.register(
+            TeamId(1),
+            PlayerId(7),
+            Injury {
+                kind: InjuryKind::Fracture,
+                matches_out: 1,
+            },
+        );
+        assert_eq!(
+            book.injury(TeamId(1), PlayerId(7)).map(|injury| injury.kind),
+            Some(InjuryKind::Fracture),
+            "se conserva el tipo más grave"
+        );
+        // Un alta anticipada quita al jugador cuando cumple la baja.
+        book.tick(TeamId(1));
+        assert_eq!(book.unavailable(TeamId(1)), vec![PlayerId(9)]);
+        assert!(book.injuries(TeamId(1)).contains_key(&PlayerId(9)));
+    }
+
+    #[test]
+    fn injury_book_ticks_only_the_teams_that_played() {
+        let mut book = InjuryBook::new();
+        let injury = Injury {
+            kind: InjuryKind::Muscle,
+            matches_out: 2,
+        };
+        book.register(TeamId(1), PlayerId(7), injury);
+        book.register(TeamId(2), PlayerId(8), injury);
+        // Sólo jugó el equipo 1: el 2 conserva su baja intacta.
+        book.tick(TeamId(1));
+        assert_eq!(book.injury(TeamId(1), PlayerId(7)).unwrap().matches_out, 1);
+        assert_eq!(book.injury(TeamId(2), PlayerId(8)).unwrap().matches_out, 2);
+        book.tick(TeamId(1));
+        assert_eq!(book.injury(TeamId(1), PlayerId(7)), None);
+        assert!(book.injuries(TeamId(1)).is_empty());
+        // Descontar a un equipo sin bajas no deja entradas vacías.
+        book.tick(TeamId(3));
+        assert_eq!(book.injuries(TeamId(3)).len(), 0);
+    }
+
+    #[test]
+    fn injury_book_clears_between_tournaments() {
+        let mut book = InjuryBook::new();
+        book.register(
+            TeamId(1),
+            PlayerId(7),
+            Injury {
+                kind: InjuryKind::Knock,
+                matches_out: 2,
+            },
+        );
+        assert!(!book.is_empty());
+        book.clear();
+        assert!(book.is_empty());
+        assert!(book.unavailable(TeamId(1)).is_empty());
+    }
+
+    #[test]
+    fn injury_book_records_a_match_without_double_counting() {
+        let team = TeamId(1);
+        let rival = TeamId(2);
+        let mut book = InjuryBook::new();
+        book.register(
+            team,
+            PlayerId(1),
+            Injury {
+                kind: InjuryKind::Muscle,
+                matches_out: 2,
+            },
+        );
+        // El partido reporta una lesión grave nueva del mismo equipo y una del
+        // rival (que no se sigue): la vigente baja a 1 y la nueva queda entera.
+        let injuries = [
+            rb_sim::MatchInjury {
+                team,
+                player: PlayerId(2),
+                severe: true,
+                minute: 30.0,
+            },
+            rb_sim::MatchInjury {
+                team: rival,
+                player: PlayerId(3),
+                severe: false,
+                minute: 40.0,
+            },
+        ];
+        book.record_match(&[team], &injuries);
+        assert_eq!(book.injury(team, PlayerId(1)).unwrap().matches_out, 1);
+        let fresh = book.injury(team, PlayerId(2)).unwrap();
+        assert_eq!(fresh.matches_out, Injury::from_match_injury(true).matches_out);
+        assert_eq!(book.injury(rival, PlayerId(3)), None);
+        // Disponible para el partido siguiente: sólo el de la baja en curso.
+        assert_eq!(book.unavailable(team), vec![PlayerId(1), PlayerId(2)]);
+        // Segundo partido: la vieja se cura y la nueva baja uno (no dos).
+        book.record_match(&[team], &[]);
+        assert_eq!(book.injury(team, PlayerId(1)), None);
+        assert_eq!(
+            book.injury(team, PlayerId(2)).unwrap().matches_out,
+            fresh.matches_out - 1
+        );
     }
 }

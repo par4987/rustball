@@ -862,6 +862,10 @@ pub struct AppState {
     pub ladder: crate::modes::LadderMode,
     /// Torneo local de 2 a 4 humanos.
     pub local: crate::modes::LocalMode,
+    /// Parte médico en memoria de los torneos y competiciones multi-partido:
+    /// las lesiones de un partido dejan fuera de los siguientes. Se vacía al
+    /// iniciar o terminar el torneo y no se guarda (al retomar, vuelve vacío).
+    pub tournament_injuries: crate::contracts::InjuryBook,
     /// Modo multijugador local y dispositivos asignados por ranura.
     pub multiplayer: MultiplayerSetup,
     /// Alineaciones elegidas por el usuario (once, banco y capitán).
@@ -924,6 +928,7 @@ impl AppState {
             draft: crate::modes::DraftMode::new(),
             ladder: crate::modes::LadderMode::new(),
             local: crate::modes::LocalMode::new(),
+            tournament_injuries: crate::contracts::InjuryBook::new(),
             multiplayer: MultiplayerSetup::default(),
             lineups: LineupBook::new(),
             gameplans: GamePlanBook::new(),
@@ -4596,6 +4601,8 @@ impl AppState {
             }
             Command::LocalStart => match self.local.start(&self.world) {
                 Ok(message) => {
+                    // Torneo nuevo: el parte médico arranca vacío.
+                    self.tournament_injuries.clear();
                     self.navigate(Screen::LocalTable);
                     self.info(message)
                 }
@@ -4603,15 +4610,31 @@ impl AppState {
             },
             Command::LocalPlayNext => {
                 let seed = self.next_seed();
-                match self.local.play_next(&self.world, seed) {
-                    Ok(message) => self.info(message),
+                match self
+                    .local
+                    .play_next(&self.world, seed, &mut self.tournament_injuries)
+                {
+                    Ok(message) => {
+                        if self.local.finished() {
+                            self.tournament_injuries.clear();
+                        }
+                        self.info(message)
+                    }
                     Err(error) => self.error(error),
                 }
             }
             Command::LocalPlayRound => {
                 let seed = self.next_seed();
-                match self.local.play_round(&self.world, seed) {
-                    Ok(message) => self.info(message),
+                match self
+                    .local
+                    .play_round(&self.world, seed, &mut self.tournament_injuries)
+                {
+                    Ok(message) => {
+                        if self.local.finished() {
+                            self.tournament_injuries.clear();
+                        }
+                        self.info(message)
+                    }
                     Err(error) => self.error(error),
                 }
             }
@@ -4621,6 +4644,8 @@ impl AppState {
             },
             Command::LocalLoad => match self.local.load(&self.save_dir) {
                 Ok(message) => {
+                    // El libro no se guarda: al retomar, arranca vacío.
+                    self.tournament_injuries.clear();
                     self.navigate(Screen::LocalTable);
                     self.info(message)
                 }
@@ -6034,5 +6059,51 @@ mod tests {
         assert!(!labels
             .iter()
             .any(|label| label.contains("Fichar agente libre")));
+    }
+
+    #[test]
+    fn friendly_does_not_touch_the_tournament_injury_book() {
+        use crate::contracts::{Injury, InjuryKind};
+
+        let mut state = AppState::sample();
+        let team = state.friendly_home.expect("hay equipo local");
+        let player = state.world.team(team).unwrap().squad[0];
+        state.tournament_injuries.register(
+            team,
+            player,
+            Injury {
+                kind: InjuryKind::Knock,
+                matches_out: 2,
+            },
+        );
+        let before = state.tournament_injuries.clone();
+        state.run_command(Command::PlayFriendly);
+        assert_eq!(
+            state.tournament_injuries, before,
+            "el amistoso no toca el parte médico del torneo"
+        );
+    }
+
+    #[test]
+    fn starting_a_local_tournament_clears_the_injury_book() {
+        use crate::contracts::{Injury, InjuryKind};
+
+        let mut state = AppState::sample();
+        let team = state.local.spec.players[0].team;
+        let player = state.world.team(team).unwrap().squad[0];
+        state.tournament_injuries.register(
+            team,
+            player,
+            Injury {
+                kind: InjuryKind::Muscle,
+                matches_out: 3,
+            },
+        );
+        state.run_command(Command::LocalStart);
+        assert!(
+            state.tournament_injuries.is_empty(),
+            "un torneo nuevo arranca sin bajas"
+        );
+        assert!(state.local.state.is_some(), "el torneo quedó iniciado");
     }
 }

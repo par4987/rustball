@@ -1085,10 +1085,7 @@ fn play_career_round(
             &narrative,
             audio,
         )?,
-        PreMatchChoice::Simulate(score) => PlayedMatch {
-            score,
-            injuries: Vec::new(),
-        },
+        PreMatchChoice::Simulate(played) => played,
     };
     // La carrera lee el libro de planes al jugar la fecha.
     state.gameplans = GamePlanBook::load(&state.save_dir);
@@ -5458,8 +5455,11 @@ fn snapshot_connected_modes(
     state.navigate(Screen::LocalSetup);
     shot(fb, state, theme, dir, "local_setup")?;
     let _ = state.local.start(&state.world);
+    state.tournament_injuries.clear();
     for _ in 0..6 {
-        let _ = state.local.play_next(&state.world, 7);
+        let _ = state
+            .local
+            .play_next(&state.world, 7, &mut state.tournament_injuries);
     }
     state.navigate(Screen::LocalTable);
     shot(fb, state, theme, dir, "local_table")?;
@@ -11735,10 +11735,13 @@ fn career_match_rules(
 }
 
 /// Resultado de la previa.
-#[derive(Debug, Clone, Copy, PartialEq)]
+///
+/// Simular también deja lesiones: el resumen del partido simulado las registra
+/// igual que uno jugado.
+#[derive(Debug, Clone, PartialEq)]
 enum PreMatchChoice {
     Play,
-    Simulate(MatchScore),
+    Simulate(PlayedMatch),
     Back,
 }
 
@@ -11927,9 +11930,10 @@ fn activate_pre_match_row(
             // vez de cortar por cantidad de pasos (cortaba a los 36 minutos de
             // juego y devolvía un 0-0 por defecto).
             engine.simulate_to_end();
-            Ok(Some(PreMatchChoice::Simulate(
-                engine.result().unwrap_or_default(),
-            )))
+            Ok(Some(PreMatchChoice::Simulate(PlayedMatch {
+                score: engine.result().unwrap_or_default(),
+                injuries: engine.match_injury_report().to_vec(),
+            })))
         }
         PreMatchRow::Back => {
             save_plan_book(menu);
@@ -13225,6 +13229,7 @@ fn attach_match_coaches(
 
 /// Resultado de un partido jugado en la ventana: el marcador y las lesiones
 /// nuevas que reportó el motor (vacío si no hubo).
+#[derive(Debug, Clone, PartialEq)]
 struct PlayedMatch {
     score: MatchScore,
     injuries: Vec<rb_sim::MatchInjury>,
@@ -21306,6 +21311,9 @@ fn play_competition_mode(
     }
     let rules = competition.rules.clone();
     let save_dir = state.save_dir.clone();
+    // Competición en curso: el parte médico del torneo arranca vacío (no se
+    // guarda; si se retoma una competición guardada, vuelve vacío).
+    state.tournament_injuries.clear();
     let fresh_seed = || {
         SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -21394,6 +21402,7 @@ fn play_competition_mode(
         if complete {
             if enter || simulate_all {
                 clear_competition_progress(&save_dir, competition_id);
+                state.tournament_injuries.clear();
                 return Ok(());
             }
             std::thread::sleep(Duration::from_millis(16));
@@ -21416,6 +21425,20 @@ fn play_competition_mode(
                         continue;
                     }
                     let human_side = if scheduled.home == human { 0 } else { 1 };
+                    // Bajas del torneo: el equipo humano no alinea a sus
+                    // lesionados. La previa y el partido usan la misma
+                    // alineación ya corregida.
+                    let unavailable = state.tournament_injuries.unavailable(human);
+                    let mut lineups = state.lineups.clone();
+                    if let Some(formation) = state
+                        .world
+                        .team(human)
+                        .map(|team| team.tactics.formation.clone())
+                    {
+                        let mut lineup = lineups.get_or_auto(&state.world, human);
+                        lineup.fix_with(&state.world, human, &formation, &unavailable);
+                        lineups.set(human, lineup);
+                    }
                     // Previa: estrategia del equipo, plan del rival y resumen
                     // táctico antes de jugar (o simular) el partido.
                     let mut info = PreMatchInfo {
@@ -21450,11 +21473,11 @@ fn play_competition_mode(
                         round_label(&scheduled),
                         competition.name.clone(),
                     );
-                    let score = match pre_match_screen(
+                    let played = match pre_match_screen(
                         window,
                         fb,
                         &state.world,
-                        &state.lineups,
+                        &lineups,
                         &info,
                         state.coach.enabled(CoachMode::Competition),
                         theme,
@@ -21464,7 +21487,7 @@ fn play_competition_mode(
                             window,
                             fb,
                             &state.world,
-                            &state.lineups,
+                            &lineups,
                             scheduled.home,
                             scheduled.away,
                             &rules,
@@ -21474,20 +21497,24 @@ fn play_competition_mode(
                             &rb_ui::MultiplayerSetup::default(),
                             false,
                             false,
-                            &[],
+                            &unavailable,
                             state.coach.enabled(CoachMode::Competition),
                             &narrative,
                             audio,
-                        )?
-                        .score,
-                        PreMatchChoice::Simulate(score) => score,
+                        )?,
+                        PreMatchChoice::Simulate(played) => played,
                         PreMatchChoice::Back => {
                             message = Some("Partido postergado.".into());
                             continue;
                         }
                     };
+                    // El libro del torneo: descuenta las bajas vigentes de los
+                    // equipos que jugaron y suma las lesiones nuevas.
+                    state
+                        .tournament_injuries
+                        .record_match(&[human], &played.injuries);
                     seed = seed.wrapping_add(1);
-                    let mut result = score.to_result();
+                    let mut result = played.score.to_result();
                     match season.record_result(competition_id, index, result) {
                         Ok(()) => {
                             message = Some(format!(

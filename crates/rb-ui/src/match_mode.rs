@@ -7,7 +7,7 @@
 
 use rb_comp::MatchResult;
 use rb_core::rng::Rng;
-use rb_data::{CompetitionRules, TeamId, World};
+use rb_data::{CompetitionRules, PlayerId, TeamId, World};
 use rb_sim::{MatchFormat, MatchModifiers};
 
 use crate::coach::attach_coach_to_opponents;
@@ -102,7 +102,72 @@ pub fn simulate_match(
     seed: u64,
 ) -> MatchReport {
     let engine = match_engine(world, home, away, rules, seed);
-    report_from_engine(engine, world, home, away, seed, MAX_STEPS)
+    report_from_engine(engine, world, home, away, seed, MAX_STEPS).0
+}
+
+/// Como [`simulate_match`], pero con jugadores que no pueden jugar (lesiones o
+/// sanciones del torneo) y devolviendo también las lesiones nuevas del motor.
+///
+/// Los no disponibles se sacan del once antes de empezar y el motor los marca
+/// igual como red de seguridad. Corre un partido completo de verdad (reloj
+/// normal y tope detallado): sólo tiene sentido para los partidos de los
+/// equipos cuyo parte médico se sigue, no para simular un torneo entero.
+pub fn simulate_match_with_unavailable(
+    world: &World,
+    home: TeamId,
+    away: TeamId,
+    rules: &CompetitionRules,
+    seed: u64,
+    unavailable: &[PlayerId],
+) -> (MatchReport, Vec<rb_sim::MatchInjury>) {
+    let mut engine = match_engine(world, home, away, rules, seed);
+    engine.set_time_scale(rb_sim::DEFAULT_TIME_SCALE);
+    exclude_unavailable(&mut engine, unavailable);
+    report_from_engine(engine, world, home, away, seed, MAX_DETAILED_STEPS)
+}
+
+/// Saca del once a los jugadores no disponibles, mandando al banco a quienes
+/// estén en cancha (mismo puesto: un arquero por otro arquero).
+///
+/// No consume cambios ni deja eventos: es una decisión previa al partido. Si
+/// no hay reemplazo en el banco, el jugador queda marcado con lesión grave para
+/// que el motor lo sustituya en la primera ventana.
+fn exclude_unavailable(engine: &mut rb_sim::MatchEngine, unavailable: &[PlayerId]) {
+    if unavailable.is_empty() {
+        return;
+    }
+    for team in 0..engine.teams.len() {
+        loop {
+            let out = (0..engine.teams[team].players.len()).find(|&index| {
+                let player = &engine.teams[team].players[index];
+                player.on_pitch && !player.sent_off && unavailable.contains(&player.player_id)
+            });
+            let Some(out) = out else { break };
+            let keeper = engine.teams[team].players[out].is_goalkeeper();
+            let incoming = (0..engine.teams[team].players.len()).find(|&index| {
+                let player = &engine.teams[team].players[index];
+                !player.on_pitch
+                    && !player.sent_off
+                    && !player.has_played
+                    && player.is_goalkeeper() == keeper
+                    && !unavailable.contains(&player.player_id)
+            });
+            let Some(incoming) = incoming else { break };
+            let pos = engine.teams[team].players[out].pos;
+            let slot = engine.teams[team].players[out].formation_slot;
+            let incoming_player = &mut engine.teams[team].players[incoming];
+            incoming_player.on_pitch = true;
+            incoming_player.pos = pos;
+            incoming_player.target = pos;
+            incoming_player.formation_slot = slot;
+            let outgoing = &mut engine.teams[team].players[out];
+            outgoing.on_pitch = false;
+            // Ya jugó su partido desde el punto de vista del motor: no puede
+            // volver a entrar como suplente.
+            outgoing.has_played = true;
+        }
+    }
+    engine.set_unavailable_players(unavailable);
 }
 
 /// Como [`simulate_match`], pero con modificadores de reglas y balón
@@ -123,7 +188,7 @@ pub fn simulate_match_with_modifiers(
         seed,
     };
     let engine = config.with_modifiers(modifiers).engine(world);
-    report_from_engine(engine, world, home, away, seed, MAX_STEPS)
+    report_from_engine(engine, world, home, away, seed, MAX_STEPS).0
 }
 
 /// Como [`simulate_match_with_modifiers`], pero con un formato de partido:
@@ -156,7 +221,7 @@ pub fn simulate_match_with_format(
     // Igual que la simulación con planes: al reloj normal para que la IA tenga
     // pasos suficientes y el partido termine de verdad.
     engine.set_time_scale(rb_sim::DEFAULT_TIME_SCALE);
-    report_from_engine(engine, world, home, away, seed, MAX_DETAILED_STEPS)
+    report_from_engine(engine, world, home, away, seed, MAX_DETAILED_STEPS).0
 }
 
 /// Como [`simulate_match`], pero aplica antes los planes tácticos guardados:
@@ -185,7 +250,7 @@ pub fn simulate_match_with_plans(
     if coach {
         attach_coach_to_opponents(&mut engine, world, human_teams);
     }
-    report_from_engine(engine, world, home, away, seed, MAX_DETAILED_STEPS)
+    report_from_engine(engine, world, home, away, seed, MAX_DETAILED_STEPS).0
 }
 
 /// Motor listo para jugar un partido entre dos equipos del mundo.
@@ -214,13 +279,14 @@ fn report_from_engine(
     away: TeamId,
     seed: u64,
     max_steps: u32,
-) -> MatchReport {
+) -> (MatchReport, Vec<rb_sim::MatchInjury>) {
     let mut steps = 0;
     while !engine.finished() && steps < max_steps {
         engine.step(STEP_DT);
         steps += 1;
     }
-    match engine.result() {
+    let injuries = engine.match_injury_report().to_vec();
+    let report = match engine.result() {
         Some(score) => MatchReport {
             home,
             away,
@@ -242,7 +308,8 @@ fn report_from_engine(
             seed,
         }
         .with_fallback_score(world),
-    }
+    };
+    (report, injuries)
 }
 
 impl MatchReport {
@@ -539,5 +606,62 @@ mod tests {
         );
         assert_eq!(first, again, "el 4v4 también es determinista");
         assert!(first.from_sim, "el partido reducido termina en el motor");
+    }
+
+    #[test]
+    fn unavailable_players_leave_the_eleven_before_kickoff() {
+        let world = World::sample();
+        let teams: Vec<TeamId> = world.teams.keys().take(2).copied().collect();
+        let rules = CompetitionRules::standard();
+        let mut engine = match_engine(&world, teams[0], teams[1], &rules, 3);
+        let starter = engine.teams[0]
+            .players
+            .iter()
+            .find(|p| p.on_pitch && !p.is_goalkeeper())
+            .unwrap()
+            .player_id;
+        let keeper = engine.teams[0]
+            .players
+            .iter()
+            .find(|p| p.on_pitch && p.is_goalkeeper())
+            .unwrap()
+            .player_id;
+        let before = engine.teams[0]
+            .players
+            .iter()
+            .filter(|p| p.on_pitch)
+            .count();
+        exclude_unavailable(&mut engine, &[starter, keeper]);
+        assert!(
+            !engine.teams[0]
+                .players
+                .iter()
+                .any(|p| p.on_pitch && [starter, keeper].contains(&p.player_id)),
+            "los no disponibles salen del once"
+        );
+        assert_eq!(
+            engine.teams[0].players.iter().filter(|p| p.on_pitch).count(),
+            before,
+            "el once sigue completo"
+        );
+        assert!(
+            engine.teams[0]
+                .players
+                .iter()
+                .any(|p| p.on_pitch && p.is_goalkeeper()),
+            "y con un arquero"
+        );
+    }
+
+    #[test]
+    fn unavailable_simulation_is_deterministic_and_reports_injuries() {
+        let world = World::sample();
+        let teams: Vec<TeamId> = world.teams.keys().take(2).copied().collect();
+        let mut rules = CompetitionRules::standard();
+        rules.match_minutes = 10;
+        let first = simulate_match_with_unavailable(&world, teams[0], teams[1], &rules, 5, &[]);
+        let again = simulate_match_with_unavailable(&world, teams[0], teams[1], &rules, 5, &[]);
+        assert_eq!(first, again, "la simulación detallada es determinista");
+        assert!(first.0.from_sim, "el camino detallado termina el partido");
     }
 }
