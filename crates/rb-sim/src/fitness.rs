@@ -16,9 +16,9 @@ pub const SPRINT_DRAIN_FACTOR: f32 = 1.6;
 /// Peso de la aceleración/frenada en el gasto: un cambio de ritmo cuesta.
 pub const ACCEL_DRAIN_FACTOR: f32 = 0.06;
 /// Recuperación por segundo caminando (esfuerzo apenas por encima de cero).
-pub const WALK_RECOVERY: f32 = 0.00045;
+pub const WALK_RECOVERY: f32 = 0.00011;
 /// Recuperación por segundo parado.
-pub const REST_RECOVERY: f32 = 0.0011;
+pub const REST_RECOVERY: f32 = 0.00028;
 /// Esfuerzo por debajo del cual el jugador recupera energía (trote suave).
 pub const RECOVERY_EFFORT: f32 = 0.30;
 
