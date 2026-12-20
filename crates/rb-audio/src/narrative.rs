@@ -24,8 +24,7 @@ use std::collections::VecDeque;
 use crate::commentary::{phrase, CommentaryLine};
 use crate::lines::{self, ContextKey};
 use crate::numbers::{
-    counted, number_to_words, ordinal_to_words, percent_from_fraction, percent_number_to_words,
-    SPOKEN_PERCENT_MAX,
+    counted, number_to_words, ordinal_to_words, percent_number_to_words, percent_rounded,
 };
 use crate::stadium::{Scoreline, Side, StadiumEvent};
 
@@ -523,16 +522,19 @@ impl NarrativeContext {
         Some(completed as f32 / attempted as f32)
     }
 
-    /// Porcentaje entero de precisión de pases, si hay muestra suficiente.
+    /// Porcentaje entero de precisión de pases, si se puede afirmar.
     ///
-    /// Nunca devuelve 100: con pocos pases la precisión perfecta es
-    /// anecdótica y con muchos sigue siendo un redondeo.
+    /// Usa el mismo redondeo que el resumen del partido (`{:.0}`), así que el
+    /// número que dice el relato es el que muestra el resumen. Devuelve `None`
+    /// con muestra insuficiente, con datos inconsistentes o cuando el
+    /// porcentaje redondea a 100: no se anuncia una precisión perfecta.
     pub fn pass_accuracy_percent(&self, side: Side) -> Option<u32> {
         if self.passes_attempted[side.index()] < PASS_MIN_ATTEMPTS_PER_SIDE {
             return None;
         }
         let accuracy = self.pass_accuracy(side)?;
-        Some(percent_from_fraction(accuracy, SPOKEN_PERCENT_MAX))
+        let percent = percent_rounded(accuracy);
+        (percent < 100).then_some(percent)
     }
 
     /// Precisión de tiro del lado indicado (tiros al arco / tiros), si tiró.
@@ -1068,6 +1070,8 @@ impl NarrativeEngine {
             reliable.push((side, accuracy, pct));
         }
         if reliable.is_empty() {
+            // Sin porcentaje respaldado no se dice cifra: mejor no hablar de
+            // pases que afirmar un número que el resumen no muestra igual.
             return None;
         }
         // El equipo con peor precisión es el que recibe la crítica.
@@ -1385,6 +1389,54 @@ mod tests {
             .find(|line| line.category == NarrativeCategory::Passing)
             .expect("la imprecisión debe comentarse");
         assert!(line.text.contains("Río Plate"), "{}", line.text);
+    }
+
+    #[test]
+    fn pass_accuracy_percent_is_the_summary_number_and_never_perfect() {
+        let context = NarrativeContext::new("Río Plate", "Boca del Sur");
+        // Los números del pedido: 23/66 y 72/116.
+        let requested = context.clone().with_passes([66, 116], [23, 72]);
+        assert_eq!(requested.pass_accuracy_percent(Side::Home), Some(35));
+        assert_eq!(requested.pass_accuracy_percent(Side::Away), Some(62));
+        // Una precisión perfecta no se anuncia: se omite la cifra.
+        let perfect = context.clone().with_passes([100, 100], [100, 99]);
+        assert_eq!(perfect.pass_accuracy_percent(Side::Home), None);
+        assert_eq!(perfect.pass_accuracy_percent(Side::Away), Some(99));
+        // Dato inconsistente (más completados que intentos) o sin muestra.
+        let broken = context.clone().with_passes([30, 30], [31, 5]);
+        assert_eq!(broken.pass_accuracy_percent(Side::Home), None);
+        let few = context.with_passes([10, 19], [5, 10]);
+        assert_eq!(few.pass_accuracy_percent(Side::Home), None);
+        assert_eq!(few.pass_accuracy_percent(Side::Away), None);
+    }
+
+    #[test]
+    fn passing_line_names_the_worst_team_and_never_exaggerates() {
+        let mut engine = NarrativeEngine::new();
+        let lines = engine.observe(&context(1200.0).with_passes([60, 60], [45, 30]));
+        let line = lines
+            .iter()
+            .find(|line| line.category == NarrativeCategory::Passing)
+            .expect("la imprecisión debe comentarse");
+        // El 50% del visitante es el peor dato: la frase es sobre él.
+        assert!(line.text.contains("Boca del Sur"), "{}", line.text);
+        assert!(!line.text.contains("cien por ciento"), "{}", line.text);
+        assert!(
+            !line.text.contains("noventa y nueve por ciento"),
+            "{}",
+            line.text
+        );
+    }
+
+    #[test]
+    fn perfect_passing_is_never_narrated_as_ninety_nine() {
+        let mut engine = NarrativeEngine::new();
+        let lines = engine.observe(&context(1200.0).with_passes([100, 100], [100, 100]));
+        let passing: Vec<_> = lines
+            .iter()
+            .filter(|line| line.category == NarrativeCategory::Passing)
+            .collect();
+        assert!(passing.is_empty(), "{passing:?}");
     }
 
     #[test]
@@ -1789,22 +1841,23 @@ mod tests {
     #[test]
     fn passing_line_never_claims_full_accuracy() {
         let mut engine = NarrativeEngine::new();
-        // Cuarenta de cuarenta para cada equipo: el caso que decía 100/100.
-        let context = context(1200.0).with_passes([40, 40], [40, 40]);
-        let mut texts = Vec::new();
+        // Cuarenta de cuarenta para cada equipo: el caso que decía 99%.
+        let perfect = context(1200.0).with_passes([40, 40], [40, 40]);
         for _ in 0..8 {
-            if let Some(text) = engine.passing_line(&context) {
-                texts.push(text);
-            }
+            // Sin cifra respaldada no hay frase de pases: todas llevan número
+            // y el resumen mostraría cien por ciento.
+            assert_eq!(engine.passing_line(&perfect), None);
         }
-        assert!(!texts.is_empty());
-        for text in &texts {
-            assert!(!text.contains("cien por ciento"), "{text}");
-            assert!(
-                text.matches("por ciento").count() <= 1,
-                "un solo porcentaje por frase: {text}"
-            );
-        }
+        // Un equipo perfecto y otro flojo: se habla del flojo, sin cifras del
+        // perfecto que no se puedan respaldar.
+        let mixed = context(1200.0).with_passes([40, 40], [40, 20]);
+        let text = engine.passing_line(&mixed).expect("el flojo se comenta");
+        assert!(text.contains("Boca del Sur"), "{text}");
+        assert!(!text.contains("cien por ciento"), "{text}");
+        assert!(
+            text.matches("por ciento").count() <= 1,
+            "un solo porcentaje por frase: {text}"
+        );
     }
 
     #[test]

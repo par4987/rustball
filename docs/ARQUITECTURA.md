@@ -288,10 +288,11 @@ la CLI.
 | `controls` | perfiles de control de teclado y gamepad (PES por defecto, Clásico) | `crates/rb-app/src/controls.rs` |
 | `match_wire` | conexión partido ↔ presentación: kits, carteles de reglamento, relato, subtítulos y voz | `crates/rb-app/src/match_wire.rs` |
 | `match_data`, `input_buffer` | datos del panel de pausa/entretiempo (estadísticas, fatiga, momentum) y buffer de intenciones por ranura | `crates/rb-app/src/match_data.rs`; `crates/rb-app/src/input_buffer.rs` |
+| `summary_data` | detalle de los cambios para el resumen final: resuelve los eventos de sustitución contra el plantel y clasifica el motivo (táctico, lesión, arquero expulsado) | `crates/rb-app/src/summary_data.rs` |
 | `player_model`, `player_rig`, `player_anim`, `player_layers`, `scene3d` | malla 3D del jugador, esqueleto, animación, capas y dibujo 3D compartido entre escenas | `crates/rb-app/src/player_model.rs`; `crates/rb-app/src/player_rig.rs`; `crates/rb-app/src/player_anim.rs`; `crates/rb-app/src/player_layers.rs`; `crates/rb-app/src/scene3d.rs` |
 | `hud_rules`, `setpiece_ui`, `kit_setup`, `formation_screen`, `display`, `audio_settings` | HUD de reglamento, UI de pelota parada, editor de equipaciones, pantalla de formación, configuración de pantalla y de audio | `crates/rb-app/src/hud_rules.rs`; `crates/rb-app/src/setpiece_ui.rs`; `crates/rb-app/src/kit_setup.rs`; `crates/rb-app/src/formation_screen.rs`; `crates/rb-app/src/display.rs`; `crates/rb-app/src/audio_settings.rs` |
 
-Los 20 módulos se declaran en `crates/rb-app/src/main.rs:3-22`.
+Los 22 módulos se declaran en `crates/rb-app/src/main.rs:3-24`.
 
 ---
 

@@ -76,6 +76,10 @@ use crate::player_anim::{apply_pose, PoseAnimator, PoseContext};
 use crate::player_rig::{celebration_rig, rig_from_context, CelebrationGait};
 use crate::scene3d::{Figure3D, Scene3D};
 use crate::setpiece_ui::{self, SetPieceDevices, SetPieceHit, SetPieceRoleView, SetPieceView};
+use crate::summary_data::{
+    compact_tally, substitution_tallies, summary_substitutions, SubstitutionTally,
+    SummarySubstitution,
+};
 
 /// Fuerza del anti-aliasing de borde que se aplica a las vistas 3D antes del HUD.
 ///
@@ -2836,8 +2840,8 @@ pub fn snapshot(world: World, dir: &str) -> io::Result<()> {
         summary_engine.set_time_scale(rb_sim::DEFAULT_TIME_SCALE);
         summary_engine.simulate_to_end();
         // Una captura por pestaña del resumen: general, valoraciones, goles y
-        // asistencias, y estadísticas detalladas.
-        for (index, slug) in ["general", "valoraciones", "goles", "estadisticas"]
+        // asistencias, cambios y estadísticas detalladas.
+        for (index, slug) in ["general", "valoraciones", "goles", "cambios", "estadisticas"]
             .iter()
             .enumerate()
         {
@@ -16477,7 +16481,13 @@ fn render_celebration(
 }
 
 /// Pestañas del resumen final del partido.
-const SUMMARY_TABS: [&str; 4] = ["GENERAL", "VALORACIONES", "GOLES Y ASIST.", "ESTADÍSTICAS"];
+const SUMMARY_TABS: [&str; 5] = [
+    "GENERAL",
+    "VALORACIONES",
+    "GOLES Y ASIST.",
+    "CAMBIOS",
+    "ESTADÍSTICAS",
+];
 
 /// Resumen final con pestañas: general, valoraciones de todos los jugadores,
 /// goles y asistencias, y estadísticas detalladas.
@@ -16592,7 +16602,25 @@ fn draw_match_summary(
             fb, engine, theme, x, top, w, bottom, home_name, away_name, home_color, away_color,
         ),
         2 => draw_summary_goals(fb, engine, theme, x, top, w, bottom, home_color, away_color),
-        3 => draw_summary_stats(
+        3 => {
+            let changes = summary_substitutions(engine);
+            let tallies = substitution_tallies(&changes);
+            draw_summary_changes(
+                fb,
+                &changes,
+                tallies,
+                theme,
+                x,
+                top,
+                w,
+                bottom,
+                home_name,
+                away_name,
+                home_color,
+                away_color,
+            );
+        }
+        4 => draw_summary_stats(
             fb, engine, theme, x, top, w, bottom, home_name, away_name, home_color, away_color,
         ),
         _ => {}
@@ -16683,6 +16711,9 @@ fn draw_summary_general(
 ) {
     let stats = engine.stats();
     let possession = stats.possession_percent();
+    // Los cambios se cuentan una vez y se comparten con la pestaña Cambios:
+    // el resumen compacto y el detalle no pueden discrepar.
+    let tallies = substitution_tallies(&summary_substitutions(engine));
     let rows: Vec<(&str, String, String)> = vec![
         (
             "Posesión",
@@ -16723,8 +16754,8 @@ fn draw_summary_general(
         ),
         (
             "Cambios",
-            engine.teams[0].subs_used.to_string(),
-            engine.teams[1].subs_used.to_string(),
+            compact_tally(tallies[0]),
+            compact_tally(tallies[1]),
         ),
     ];
     let mut row_y = y;
@@ -17087,6 +17118,92 @@ fn draw_summary_stats(
         summary_stat_row(fb, theme, x, row_y, w, label, &home, &away);
         row_y += 22;
     }
+}
+
+/// Encabezado compacto de un equipo en la pestaña Cambios.
+fn summary_changes_header(team_name: &str, tally: SubstitutionTally) -> String {
+    let name = team_name.to_uppercase();
+    if tally.total == 0 {
+        format!("{name} · sin cambios")
+    } else if tally.forced == 0 {
+        format!(
+            "{name} · {} cambio{}",
+            tally.total,
+            if tally.total == 1 { "" } else { "s" }
+        )
+    } else {
+        format!(
+            "{name} · {} cambio{} ({} forzado{})",
+            tally.total,
+            if tally.total == 1 { "" } else { "s" },
+            tally.forced,
+            if tally.forced == 1 { "" } else { "s" }
+        )
+    }
+}
+
+/// Línea de detalle de un cambio: minuto, quién sale, quién entra y motivo.
+fn summary_change_line(change: &SummarySubstitution) -> String {
+    format!(
+        "{}  #{:>2} {} -> #{:>2} {}  ({})",
+        change.minute_label(),
+        change.out_number,
+        summary_name_column(&change.out_name, 16),
+        change.in_number,
+        summary_name_column(&change.in_name, 16),
+        change.reason.label()
+    )
+}
+
+/// Pestaña Cambios: detalle de las sustituciones de los dos equipos, en orden
+/// cronológico y con el motivo cuando se conoce. Devuelve cuántos cambios entraron
+/// en el panel (los tests verifican que una lista larga se recorta sin desbordar).
+#[allow(clippy::too_many_arguments)]
+fn draw_summary_changes(
+    fb: &mut Framebuffer,
+    changes: &[SummarySubstitution],
+    tallies: [SubstitutionTally; 2],
+    theme: &Theme,
+    x: i32,
+    y: i32,
+    w: i32,
+    bottom: i32,
+    home_name: &str,
+    away_name: &str,
+    home_color: Color,
+    away_color: Color,
+) -> usize {
+    let mut row_y = y;
+    for team in 0..2 {
+        let color = if team == 0 { home_color } else { away_color };
+        let name = if team == 0 { home_name } else { away_name };
+        let header = summary_changes_header(name, tallies[team]);
+        summary_line(fb, x, row_y, w, &header, color, 1);
+        row_y += 16;
+    }
+    row_y += 4;
+    fb.fill_rect(x, row_y, w, 1, theme.panel_border);
+    row_y += 10;
+    if changes.is_empty() {
+        summary_line(fb, x, row_y, w, "No hubo cambios en el partido.", theme.dim, 1);
+        return 0;
+    }
+    let mut drawn = 0;
+    for change in changes {
+        if row_y + 12 > bottom {
+            break;
+        }
+        let color = if change.team == 0 {
+            home_color
+        } else {
+            away_color
+        };
+        let line = summary_change_line(change);
+        summary_line(fb, x, row_y, w, &line, color, 1);
+        row_y += 14;
+        drawn += 1;
+    }
+    drawn
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -28059,6 +28176,142 @@ mod tests {
                 scale,
             );
             assert!(rb_render::text::text_width(&drawn, scale) <= 120);
+        }
+    }
+
+    /// Cambio sintético para probar el layout sin depender de un partido.
+    fn summary_change(index: usize) -> SummarySubstitution {
+        SummarySubstitution {
+            minute: (index * 7) as f32,
+            team: index % 2,
+            out_number: (index % 30) as u8 + 1,
+            out_name: format!("JUGADOR QUE SALE {index}"),
+            in_number: (index % 25) as u8 + 1,
+            in_name: format!("JUGADOR QUE ENTRA {index}"),
+            reason: match index % 3 {
+                0 => crate::summary_data::SubstitutionReason::Injury,
+                1 => crate::summary_data::SubstitutionReason::KeeperSentOff,
+                _ => crate::summary_data::SubstitutionReason::Tactical,
+            },
+        }
+    }
+
+    #[test]
+    fn summary_changes_long_list_never_draws_outside_the_panel() {
+        let changes: Vec<SummarySubstitution> = (0..40).map(summary_change).collect();
+        let tallies = substitution_tallies(&changes);
+        let theme = menu_theme();
+        for (width, height) in [(1280, 720), (800, 600)] {
+            let mut fb = Framebuffer::new(width, height);
+            let background = fb.pixels()[0];
+            let bottom = height as i32 - 60;
+            let drawn = draw_summary_changes(
+                &mut fb,
+                &changes,
+                tallies,
+                &theme,
+                40,
+                80,
+                width as i32 - 80,
+                bottom,
+                "Local",
+                "Visitante",
+                Color::RED,
+                Color::BLUE,
+            );
+            assert!(drawn > 0, "la lista se dibuja a {width}x{height}");
+            assert!(
+                drawn < changes.len(),
+                "la lista larga se recorta a {width}x{height}"
+            );
+            // Ninguna fila se dibuja por debajo del límite del panel.
+            let row_width = fb.width();
+            for (index, pixel) in fb.pixels().iter().enumerate() {
+                let row = index / row_width;
+                if row >= bottom as usize {
+                    assert_eq!(
+                        *pixel, background,
+                        "dibujo fuera del panel en {width}x{height}, fila {row}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn summary_changes_lines_name_players_and_reasons() {
+        let injured = SummarySubstitution {
+            minute: 63.4,
+            team: 0,
+            out_number: 7,
+            out_name: "GARCÍA".into(),
+            in_number: 18,
+            in_name: "PÉREZ".into(),
+            reason: crate::summary_data::SubstitutionReason::Injury,
+        };
+        let line = summary_change_line(&injured);
+        assert!(line.starts_with("63'"), "{line}");
+        assert!(line.contains("# 7"), "{line}");
+        assert!(line.contains("GARCÍA"), "{line}");
+        assert!(line.contains("-> #18"), "{line}");
+        assert!(line.contains("PÉREZ"), "{line}");
+        assert!(line.contains("(lesión)"), "{line}");
+        // El cambio táctico también dice su motivo.
+        let tactical = SummarySubstitution {
+            reason: crate::summary_data::SubstitutionReason::Tactical,
+            ..injured
+        };
+        assert!(summary_change_line(&tactical).contains("(táctico)"));
+        // Encabezados compactos por equipo.
+        assert_eq!(
+            summary_changes_header("Local", SubstitutionTally { total: 0, forced: 0 }),
+            "LOCAL · sin cambios"
+        );
+        assert_eq!(
+            summary_changes_header("Local", SubstitutionTally { total: 3, forced: 0 }),
+            "LOCAL · 3 cambios"
+        );
+        assert_eq!(
+            summary_changes_header("Local", SubstitutionTally { total: 1, forced: 0 }),
+            "LOCAL · 1 cambio"
+        );
+        assert_eq!(
+            summary_changes_header("Local", SubstitutionTally { total: 3, forced: 1 }),
+            "LOCAL · 3 cambios (1 forzado)"
+        );
+        assert_eq!(
+            summary_changes_header("Local", SubstitutionTally { total: 3, forced: 2 }),
+            "LOCAL · 3 cambios (2 forzados)"
+        );
+    }
+
+    #[test]
+    fn summary_changes_come_from_a_simulated_match() {
+        let world = World::sample();
+        let ids: Vec<TeamId> = world.teams.keys().copied().collect();
+        let mut engine = MatchEngine::new(
+            &world,
+            MatchConfig {
+                home: ids[0],
+                away: ids[1],
+                rules: CompetitionRules::standard(),
+                physics: world.physics,
+                seed: 9,
+            },
+        );
+        engine.set_time_scale(rb_sim::DEFAULT_TIME_SCALE);
+        engine.simulate_to_end();
+        let changes = summary_substitutions(&engine);
+        assert!(
+            !changes.is_empty(),
+            "un partido completo de la IA hace cambios"
+        );
+        for change in &changes {
+            assert!(change.team < 2);
+            assert!(!change.out_name.is_empty() && !change.in_name.is_empty());
+            let roster = &engine.teams[change.team].players;
+            assert!(roster.iter().any(|player| player.name == change.out_name));
+            assert!(roster.iter().any(|player| player.name == change.in_name));
         }
     }
 

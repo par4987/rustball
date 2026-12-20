@@ -1217,12 +1217,11 @@ pub fn narrative_context(
     let minutes = (engine.clock.elapsed / 60.0).max(1.0);
     // Ritmo: recuperaciones por minuto (cada recuperación inicia un ataque).
     let tempo = (stats.recoveries[0] + stats.recoveries[1]) as f32 / minutes;
-    // rb-sim cuenta pases intentados; las recepciones completadas son la
-    // mejor aproximación disponible de pases logrados.
-    let passes_completed = [
-        stats.receptions[0].min(stats.passes[0]),
-        stats.receptions[1].min(stats.passes[1]),
-    ];
+    // El relato usa exactamente la misma métrica que la pausa y el resumen del
+    // partido: pases completados por el motor (llegaron a un compañero).
+    // "Recepción" no es "pase completado" (incluye despejes e intercepciones),
+    // así que no se deriva de `receptions`.
+    let passes_completed = stats.passes_completed;
     let mut context = NarrativeContext::new(&engine.teams[0].name, &engine.teams[1].name);
     context.clock = engine.clock.elapsed;
     context.scoreline = Scoreline::new(engine.teams[0].score, engine.teams[1].score);
@@ -2185,11 +2184,42 @@ mod tests {
         let share = context.possession_share(rb_audio::Side::Home);
         assert!((0.0..=1.0).contains(&share));
         for side in 0..2 {
-            assert!(context.passes_completed[side] <= context.passes_attempted[side]);
+            // El relato recibe los pases completados del motor, no una
+            // aproximación por recepciones: es el dato del resumen.
+            assert_eq!(context.passes_completed[side], stats.passes_completed[side]);
+            assert_eq!(context.passes_attempted[side], stats.passes[side]);
         }
         assert_eq!(context.scoreline.home(), engine.teams[0].score);
         assert_eq!(context.scoreline.away(), engine.teams[1].score);
         assert!(context.tournament.is_none());
+    }
+
+    #[test]
+    fn narrative_pass_accuracy_never_contradicts_the_summary() {
+        // Varios partidos simulados: si el relato afirma un porcentaje, es
+        // exactamente el que muestra el resumen (mismo dato y mismo redondeo)
+        // y nunca el cien por ciento.
+        for seed in [11u64, 23, 41] {
+            let mut engine = sample_engine(seed);
+            engine.set_time_scale(rb_sim::DEFAULT_TIME_SCALE);
+            engine.simulate_to_end();
+            let stats = engine.stats();
+            let context = narrative_context(&engine, &MatchNarrative::friendly(), Vec::new());
+            let summary = stats.pass_accuracy();
+            let mut checked = 0;
+            for (index, side) in [rb_audio::Side::Home, rb_audio::Side::Away]
+                .into_iter()
+                .enumerate()
+            {
+                let shown: u32 = format!("{:.0}", summary[index]).parse().unwrap();
+                if let Some(pct) = context.pass_accuracy_percent(side) {
+                    assert_eq!(pct, shown, "semilla {seed}, lado {index}");
+                    assert!(pct < 100, "el relato nunca afirma el cien por ciento");
+                    checked += 1;
+                }
+            }
+            assert!(checked >= 1, "el partido {seed} no dio muestra de pases");
+        }
     }
 
     #[test]

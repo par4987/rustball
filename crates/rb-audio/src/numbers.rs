@@ -184,6 +184,23 @@ pub fn percent_from_fraction(fraction: f32, max: u32) -> u32 {
     (percent as u32).min(max.min(100))
 }
 
+/// Porcentaje entero de una fracción con el mismo redondeo que el resumen del
+/// partido (`{:.0}` sobre `fracción * 100`), acotado a `[0, 100]`.
+///
+/// El resumen muestra la precisión de pases con `format!("{:.0}%", ...)`, que
+/// redondea al entero par más cercano. El relato tiene que decir exactamente
+/// el mismo número, así que comparte este redondeo en vez del de
+/// [`percent_from_fraction`] (que redondea medio hacia arriba).
+pub fn percent_rounded(fraction: f32) -> u32 {
+    if !fraction.is_finite() {
+        return 0;
+    }
+    // f32 -> f64 es exacto: el valor binario no cambia y `round_ties_even`
+    // reproduce el redondeo decimal de `{:.0}`.
+    let percent = (fraction.clamp(0.0, 1.0) * 100.0) as f64;
+    percent.round_ties_even().clamp(0.0, 100.0) as u32
+}
+
 /// Porcentaje ya calculado, en palabras ("sesenta y ocho por ciento").
 pub fn percent_number_to_words(percent: u32) -> String {
     format!("{} por ciento", number_to_words(percent.min(100)))
@@ -346,6 +363,26 @@ mod tests {
         for fraction in [0.0, 0.01, 0.5, 0.68, 0.88, 0.99, 1.0] {
             assert!(percent_from_fraction(fraction, SPOKEN_PERCENT_MAX) <= 99);
         }
+    }
+
+    #[test]
+    fn rounded_percent_matches_the_summary_format() {
+        // El resumen muestra la precisión con `{:.0}`: el relato redondea
+        // igual para no contradecirlo con el mismo dato.
+        for attempted in 1..=100u32 {
+            for completed in 0..=attempted {
+                let fraction = completed as f32 / attempted as f32;
+                let expected: u32 = format!("{:.0}", fraction * 100.0).parse().unwrap();
+                assert_eq!(
+                    percent_rounded(fraction),
+                    expected,
+                    "{completed}/{attempted}"
+                );
+            }
+        }
+        assert_eq!(percent_rounded(f32::NAN), 0);
+        assert_eq!(percent_rounded(-1.0), 0);
+        assert_eq!(percent_rounded(2.0), 100);
     }
 
     #[test]
