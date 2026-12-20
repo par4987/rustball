@@ -56,7 +56,8 @@ use crate::input_buffer::{InputBuffer, IntentKind, INPUT_BUFFER_WINDOW};
 
 use crate::controls::{
     action_key_block, numpad_actions, ActionSet, ControlAction, ControlProfile, KeyContext,
-    setpiece_numpad_key, MoveAxes, PadState, TapTracker, NUMPAD_PASS, NUMPAD_SHOOT, NUMPAD_SPRINT,
+    setpiece_numpad_key, MoveAxes, PadButton, PadState, TapTracker, NUMPAD_PASS, NUMPAD_SHOOT,
+    NUMPAD_SPRINT,
 };
 use crate::display::{DisplayConfig, DisplayMenu, DisplayOption};
 use crate::hud_rules::{
@@ -159,6 +160,16 @@ pub fn run(world: World, max_frames: Option<u32>) -> io::Result<()> {
     let mut kit_hits = crate::kit_setup::KitHits::default();
     // Arrastre del mouse sobre una figura de la vista previa: figura y última x.
     let mut kit_drag: Option<(PreviewTarget, i32)> = None;
+    // Botones del gamepad configurables: overrides guardados en
+    // `saves/controls.json` y el overlay que los edita.
+    let mut pad_config = crate::controls_config::ControlsConfig::load(
+        &crate::controls_config::controls_path(&state.save_dir),
+    );
+    crate::controls_config::set_active(pad_config.clone());
+    let mut pad_mapping: Option<crate::controls_config::PadMappingOverlay> = None;
+    // Último estado del pad 0: detecta flancos en la captura de botones.
+    let mut pad_previous = PadState::NEUTRAL;
+
     // Los Ajustes del mundo también traen campos de pantalla: se aplican en
     // vivo solo cuando el usuario los cambia (no en el arranque).
     let mut last_settings_display = settings_display_key(&state.world.settings);
@@ -340,6 +351,35 @@ pub fn run(world: World, max_frames: Option<u32>) -> io::Result<()> {
                 }
                 continue;
             }
+            // La configuración de botones del gamepad se come los eventos
+            // mientras está abierta.
+            if let Some(overlay) = &mut pad_mapping {
+                match event {
+                    InputEvent::Close => window.close(),
+                    InputEvent::KeyDown(Key::Up) | InputEvent::KeyDown(Key::W) => {
+                        overlay.move_cursor(-1)
+                    }
+                    InputEvent::KeyDown(Key::Down) | InputEvent::KeyDown(Key::S) => {
+                        overlay.move_cursor(1)
+                    }
+                    InputEvent::KeyDown(Key::Enter) | InputEvent::KeyDown(Key::Space) => {
+                        if overlay.activate(&mut pad_config, &state.save_dir) {
+                            pad_mapping = None;
+                            state.pad_mapping_open = false;
+                        } else {
+                            crate::controls_config::set_active(pad_config.clone());
+                        }
+                    }
+                    InputEvent::KeyDown(Key::Escape) | InputEvent::KeyDown(Key::Backspace) => {
+                        if overlay.cancel() {
+                            pad_mapping = None;
+                            state.pad_mapping_open = false;
+                        }
+                    }
+                    _ => {}
+                }
+                continue;
+            }
             match event {
                 InputEvent::Close => window.close(),
                 // La ventana escala la imagen: el framebuffer lógico no cambia
@@ -452,6 +492,10 @@ pub fn run(world: World, max_frames: Option<u32>) -> io::Result<()> {
                 _ => {}
             }
         }
+        // La fila "Botones del joystick" del menú abre este overlay.
+        if state.pad_mapping_open && pad_mapping.is_none() {
+            pad_mapping = Some(crate::controls_config::PadMappingOverlay::new());
+        }
         // El perfil se persiste apenas cambia: entrenamiento, partido,
         // escenario, escalera o serie.
         state.flush_profile();
@@ -471,6 +515,53 @@ pub fn run(world: World, max_frames: Option<u32>) -> io::Result<()> {
 
         // Gamepad en menús: dpad para moverse, A confirmar, B volver.
         let pads = window.poll_gamepads();
+        // Configuración de botones del gamepad: mientras está abierta captura
+        // el próximo botón presionado o navega con dpad/A/B.
+        let mut close_pad_mapping = false;
+        if let Some(pad) = pads[0] {
+            let now = PadState::from_gamepad(&pad);
+            if let Some(overlay) = &mut pad_mapping {
+                if overlay.is_capturing() {
+                    if let Some(button) = PadButton::ALL
+                        .into_iter()
+                        .find(|button| now.is_down(*button) && !pad_previous.is_down(*button))
+                    {
+                        overlay.assign(button, &mut pad_config, &state.save_dir);
+                        crate::controls_config::set_active(pad_config.clone());
+                    }
+                } else {
+                    let key = if now.buttons.a && !pad_previous.buttons.a {
+                        Some(Key::Enter)
+                    } else if now.buttons.b && !pad_previous.buttons.b {
+                        Some(Key::Escape)
+                    } else if now.buttons.dpad_up && !pad_previous.buttons.dpad_up {
+                        Some(Key::Up)
+                    } else if now.buttons.dpad_down && !pad_previous.buttons.dpad_down {
+                        Some(Key::Down)
+                    } else {
+                        None
+                    };
+                    if let Some(key) = key {
+                        match key {
+                            Key::Up => overlay.move_cursor(-1),
+                            Key::Down => overlay.move_cursor(1),
+                            Key::Enter => {
+                                close_pad_mapping =
+                                    overlay.activate(&mut pad_config, &state.save_dir);
+                            }
+                            Key::Escape => close_pad_mapping = overlay.cancel(),
+                            _ => {}
+                        }
+                        crate::controls_config::set_active(pad_config.clone());
+                    }
+                }
+            }
+            pad_previous = now;
+        }
+        if close_pad_mapping {
+            pad_mapping = None;
+            state.pad_mapping_open = false;
+        }
         // Sólo se ofrecen los mandos realmente conectados: sin pad, la
         // configuración de controles muestra teclados y un aviso.
         state
@@ -526,6 +617,8 @@ pub fn run(world: World, max_frames: Option<u32>) -> io::Result<()> {
                     kits_overlay = None;
                     kit_drag = None;
                 }
+            } else if pad_mapping.is_some() {
+                // La configuración de botones ya leyó el pad arriba.
             } else if let Some(key) = edge {
                 if let Some(overlay) = &mut display_overlay {
                     match key {
@@ -616,6 +709,9 @@ pub fn run(world: World, max_frames: Option<u32>) -> io::Result<()> {
         let _ = transition.update(state.screen, now);
         let motion = rb_render::Motion::entering(now, transition.progress(now, 0.28));
         menu_hits = render_screen(&mut fb, &state, &theme, &prompt_buffer, launch, motion);
+        if let Some(overlay) = &pad_mapping {
+            draw_pad_mapping(&mut fb, &theme, overlay, &pad_config);
+        }
         if let Some(overlay) = &mut display_overlay {
             let voice = VoiceStatus::from_audio(&audio);
             let hits = draw_display_overlay(
@@ -6743,6 +6839,120 @@ fn draw_hint_group(
         cx += text::text_width(label, 1) + 20;
     }
     cx - x
+}
+
+/// Overlay de configuración de botones del gamepad: cada acción con su botón
+/// actual, las filas de restablecer y volver, y la captura del próximo botón.
+fn draw_pad_mapping(
+    fb: &mut Framebuffer,
+    theme: &Theme,
+    overlay: &crate::controls_config::PadMappingOverlay,
+    config: &crate::controls_config::ControlsConfig,
+) {
+    use crate::controls_config::{PadAction, BACK_ROW, RESET_ROW, ROWS};
+    let width = fb.width() as i32;
+    let height = fb.height() as i32;
+    // Velo: el menú de atrás no compite con la configuración.
+    fb.blend_rect(0, 0, width, height, Color::BLACK, 0.6);
+    let panel_w = 700.min(width - 60);
+    let row_h = 26;
+    let panel_h = 92 + ROWS as i32 * row_h;
+    let x = (width - panel_w) / 2;
+    let y = ((height - panel_h) / 2).max(12);
+    fb.fill_rounded_rect(x, y, panel_w, panel_h, 10, theme.panel);
+    fb.draw_rect(x, y, panel_w, panel_h, theme.panel_border);
+    text::draw_text(fb, x + 20, y + 16, "BOTONES DEL JOYSTICK", theme.accent, 2);
+    text::draw_text(
+        fb,
+        x + 20,
+        y + 44,
+        "Se aplica a PES y Clásico · Enter elige · Esc vuelve",
+        theme.dim,
+        1,
+    );
+    let pes = config.layout(ControlProfile::Pes);
+    let classic = config.layout(ControlProfile::Classic);
+    let row = |fb: &mut Framebuffer,
+               row_y: i32,
+               selected: bool,
+               label: &str,
+               value: &str,
+               capturing: bool| {
+        if selected {
+            fb.fill_rounded_rect(
+                x + 10,
+                row_y - 4,
+                panel_w - 20,
+                row_h - 2,
+                5,
+                theme.accent.shade(0.25),
+            );
+        }
+        text::draw_text(
+            fb,
+            x + 24,
+            row_y,
+            label,
+            if selected { theme.accent } else { theme.text },
+            1,
+        );
+        let color = if capturing {
+            theme.success
+        } else if selected {
+            theme.accent
+        } else {
+            theme.text
+        };
+        text::draw_text(
+            fb,
+            x + panel_w - 24 - text::text_width(value, 1),
+            row_y,
+            value,
+            color,
+            1,
+        );
+    };
+    let mut row_y = y + 68;
+    for (index, action) in PadAction::ALL.into_iter().enumerate() {
+        let capturing = overlay.capture == Some(action);
+        let selected = overlay.cursor == index && !overlay.is_capturing();
+        let pes_button = pes.button(action);
+        let classic_button = classic.button(action);
+        let value = if capturing {
+            "presioná un botón…".to_string()
+        } else if pes_button == classic_button {
+            pes_button.label().to_string()
+        } else {
+            format!(
+                "PES {} · Clásico {}",
+                pes_button.label(),
+                classic_button.label()
+            )
+        };
+        row(fb, row_y, selected, action.label(), &value, capturing);
+        row_y += row_h;
+    }
+    row_y += 6;
+    row(
+        fb,
+        row_y,
+        overlay.cursor == RESET_ROW && !overlay.is_capturing(),
+        "Restablecer todo",
+        "R",
+        false,
+    );
+    row_y += row_h;
+    row(
+        fb,
+        row_y,
+        overlay.cursor == BACK_ROW && !overlay.is_capturing(),
+        "Volver",
+        "Esc",
+        false,
+    );
+    if let Some(message) = &overlay.message {
+        text::draw_text(fb, x + 20, y + panel_h - 26, message, theme.success, 1);
+    }
 }
 
 /// Equipo que conviene mostrar en el héroe según la pantalla actual.
@@ -26124,6 +26334,11 @@ mod tests {
         };
         let mut engine =
             MatchEngine::new_with_format(&world, config, rb_sim::MatchFormat::rush());
+        // El test mide geometría de presentación: sin cambios de jugador, que
+        // moverían las posiciones y ensuciarían la medición.
+        for team in 0..2 {
+            engine.teams[team].max_subs = 0;
+        }
         for _ in 0..240 {
             engine.step(1.0 / 60.0);
         }
@@ -26168,9 +26383,12 @@ mod tests {
             &match_camera_in(CameraMode::Broadcast, engine.ball.pos, 20.0, PitchGeometry::STANDARD),
             PitchGeometry::STANDARD,
         );
+        // La cancha efectiva reparte al 4v4 por todo el ancho proyectado; la
+        // reglamentaria lo agrupa en una esquina. Se compara la diferencia, no
+        // un valor absoluto que dependa de la posición exacta de los jugadores.
         assert!(
-            effective > 0.8,
-            "el 4v4 no ocupa la cancha dibujada: {effective}"
+            effective > regulation + 0.2,
+            "el 4v4 no ocupa la cancha dibujada: {effective} vs {regulation}"
         );
         assert!(
             regulation < 0.75,

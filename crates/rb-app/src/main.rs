@@ -5,6 +5,7 @@ mod assist;
 mod cli;
 mod console;
 mod controls;
+mod controls_config;
 mod display;
 mod formation_screen;
 mod frame_pacer;

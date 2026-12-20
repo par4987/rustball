@@ -495,6 +495,55 @@ impl PadButton {
         PadButton::Start,
         PadButton::Back,
     ];
+
+    /// Clave estable en `saves/controls.json` (no cambia con las etiquetas).
+    pub fn key(self) -> &'static str {
+        match self {
+            PadButton::A => "A",
+            PadButton::B => "B",
+            PadButton::X => "X",
+            PadButton::Y => "Y",
+            PadButton::LeftShoulder => "LB",
+            PadButton::RightShoulder => "RB",
+            PadButton::LeftTrigger => "LT",
+            PadButton::RightTrigger => "RT",
+            PadButton::DpadUp => "UP",
+            PadButton::DpadDown => "DOWN",
+            PadButton::DpadLeft => "LEFT",
+            PadButton::DpadRight => "RIGHT",
+            PadButton::LeftThumb => "L3",
+            PadButton::RightThumb => "R3",
+            PadButton::Start => "START",
+            PadButton::Back => "BACK",
+        }
+    }
+
+    /// Nombre corto que muestra la pantalla de configuración.
+    pub fn label(self) -> &'static str {
+        match self {
+            PadButton::A => "A",
+            PadButton::B => "B",
+            PadButton::X => "X",
+            PadButton::Y => "Y",
+            PadButton::LeftShoulder => "LB",
+            PadButton::RightShoulder => "RB",
+            PadButton::LeftTrigger => "LT",
+            PadButton::RightTrigger => "RT",
+            PadButton::DpadUp => "D-pad arriba",
+            PadButton::DpadDown => "D-pad abajo",
+            PadButton::DpadLeft => "D-pad izquierda",
+            PadButton::DpadRight => "D-pad derecha",
+            PadButton::LeftThumb => "L3",
+            PadButton::RightThumb => "R3",
+            PadButton::Start => "Start",
+            PadButton::Back => "Back",
+        }
+    }
+
+    /// Botón a partir de su clave estable.
+    pub fn from_key(key: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|button| button.key() == key)
+    }
 }
 
 /// Estado del gamepad que consume el mapeo.
@@ -572,6 +621,90 @@ pub enum ControlProfile {
     Pes,
     /// Mapeo histórico de Rustball.
     Classic,
+}
+
+/// Botones del gamepad por rol semántico.
+///
+/// Es la capa que hace configurable el mapeo: el código de acciones usa estos
+/// roles (`pass`, `shoot`, …) en vez de botones concretos, y cada perfil trae su
+/// mapa por defecto. El usuario puede cambiar cualquiera desde la pantalla de
+/// controles; sin cambios, el mapa es exactamente el de siempre.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PadLayout {
+    pub pass: PadButton,
+    pub shoot: PadButton,
+    pub through: PadButton,
+    pub tackle: PadButton,
+    pub switch: PadButton,
+    pub sprint: PadButton,
+    pub left_modifier: PadButton,
+    pub right_modifier: PadButton,
+}
+
+impl PadLayout {
+    /// Esquema PES: A pasa, X remata y quita, Y hueco, LB cambia, RB sprint,
+    /// LT apuntado manual, RT freno/control cerrado.
+    pub const PES: PadLayout = PadLayout {
+        pass: PadButton::A,
+        shoot: PadButton::X,
+        through: PadButton::Y,
+        tackle: PadButton::X,
+        switch: PadButton::LeftShoulder,
+        sprint: PadButton::RightShoulder,
+        left_modifier: PadButton::LeftTrigger,
+        right_modifier: PadButton::RightTrigger,
+    };
+
+    /// Esquema clásico: A pasa, B remata, X quita, Y hueco, LB cambia, RT
+    /// sprint, LT freno/control, RB supercancelación.
+    pub const CLASSIC: PadLayout = PadLayout {
+        pass: PadButton::A,
+        shoot: PadButton::B,
+        through: PadButton::Y,
+        tackle: PadButton::X,
+        switch: PadButton::LeftShoulder,
+        sprint: PadButton::RightTrigger,
+        left_modifier: PadButton::LeftTrigger,
+        right_modifier: PadButton::RightTrigger,
+    };
+
+    /// Mapa por defecto del perfil.
+    pub fn for_profile(profile: ControlProfile) -> PadLayout {
+        match profile {
+            ControlProfile::Pes => PadLayout::PES,
+            ControlProfile::Classic => PadLayout::CLASSIC,
+        }
+    }
+
+    /// Botón de un rol.
+    pub fn button(self, action: crate::controls_config::PadAction) -> PadButton {
+        use crate::controls_config::PadAction;
+        match action {
+            PadAction::Pass => self.pass,
+            PadAction::Shoot => self.shoot,
+            PadAction::Through => self.through,
+            PadAction::Tackle => self.tackle,
+            PadAction::Switch => self.switch,
+            PadAction::Sprint => self.sprint,
+            PadAction::LeftModifier => self.left_modifier,
+            PadAction::RightModifier => self.right_modifier,
+        }
+    }
+
+    /// Cambia el botón de un rol.
+    pub fn set(&mut self, action: crate::controls_config::PadAction, button: PadButton) {
+        use crate::controls_config::PadAction;
+        match action {
+            PadAction::Pass => self.pass = button,
+            PadAction::Shoot => self.shoot = button,
+            PadAction::Through => self.through = button,
+            PadAction::Tackle => self.tackle = button,
+            PadAction::Switch => self.switch = button,
+            PadAction::Sprint => self.sprint = button,
+            PadAction::LeftModifier => self.left_modifier = button,
+            PadAction::RightModifier => self.right_modifier = button,
+        }
+    }
 }
 
 /// Ayuda del HUD por perfil: resumen de acciones de ataque, defensa y arquero.
@@ -1063,7 +1196,7 @@ impl ControlProfile {
     /// Botón de gamepad que cuenta para el doble toque (centro raso).
     pub fn pad_double_tap_button(self) -> PadButton {
         match self {
-            ControlProfile::Classic => PadButton::A,
+            ControlProfile::Classic => self.pad_layout().pass,
             ControlProfile::Pes => PadButton::B,
         }
     }
@@ -1108,24 +1241,23 @@ impl ControlProfile {
     /// Botón del gamepad que dispara una acción base (`None` si es una
     /// combinación o la maneja el stick derecho).
     pub fn pad_binding(self, action: ControlAction) -> Option<PadButton> {
-        match self {
-            ControlProfile::Classic => match action {
-                ControlAction::Pass => Some(PadButton::A),
-                ControlAction::Through => Some(PadButton::Y),
-                ControlAction::Shoot => Some(PadButton::B),
-                ControlAction::Tackle => Some(PadButton::X),
-                ControlAction::Switch => Some(PadButton::LeftShoulder),
-                _ => None,
-            },
-            ControlProfile::Pes => match action {
-                ControlAction::Pass => Some(PadButton::A),
-                ControlAction::Through => Some(PadButton::Y),
-                ControlAction::Shoot => Some(PadButton::X),
-                ControlAction::Tackle => Some(PadButton::X),
-                ControlAction::Switch => Some(PadButton::LeftShoulder),
-                _ => None,
-            },
+        let layout = self.pad_layout();
+        match action {
+            ControlAction::Pass => Some(layout.pass),
+            ControlAction::Through => Some(layout.through),
+            ControlAction::Shoot => Some(layout.shoot),
+            ControlAction::Tackle => Some(layout.tackle),
+            ControlAction::Switch => Some(layout.switch),
+            _ => None,
         }
+    }
+
+    /// Mapa de botones del perfil con los overrides del usuario aplicados.
+    ///
+    /// Es el punto único de consulta: partido, previa y pausa leen de acá, así
+    /// un remapeo se ve en todos lados sin pasarlo de mano en mano.
+    pub fn pad_layout(self) -> PadLayout {
+        crate::controls_config::active_layout(self)
     }
 
     /// Acciones disparadas por flancos de botones del gamepad (mapeo base).
@@ -1149,21 +1281,34 @@ impl ControlProfile {
         previous: PadState,
         context: KeyContext,
     ) -> ActionSet {
-        use PadButton as P;
         let mut actions = ActionSet::NONE;
-        let pressed = |button: P| now.is_down(button) && !previous.is_down(button);
-        let held = |button: P| now.is_down(button);
+        let pressed = |button: PadButton| now.is_down(button) && !previous.is_down(button);
+        let held = |button: PadButton| now.is_down(button);
+        // Roles configurables. Las referencias que no son uno de los ocho roles
+        // (B auxiliar de PES, botón de soltar del arquero, RB del supercancel de
+        // Clásico) quedan literales: remapearlas rompería combinaciones que
+        // mezclan un modificador con dos botones a la vez.
+        let layout = self.pad_layout();
+        let pass = layout.pass;
+        let shoot = layout.shoot;
+        let through = layout.through;
+        let tackle = layout.tackle;
+        let switch = layout.switch;
+        let sprint = layout.sprint;
+        let left_modifier = layout.left_modifier;
+        let right_modifier = layout.right_modifier;
+        use PadButton as P;
 
         if context == KeyContext::Keeper {
             match self {
                 ControlProfile::Classic => {
-                    if pressed(P::A) {
+                    if pressed(pass) {
                         actions.set(ControlAction::KeeperThrowShort);
                     }
-                    if pressed(P::Y) {
+                    if pressed(through) {
                         actions.set(ControlAction::KeeperThrowThrough);
                     }
-                    if pressed(P::B) {
+                    if pressed(shoot) {
                         actions.set(ControlAction::KeeperPunt);
                     }
                     if pressed(P::RightShoulder) {
@@ -1171,13 +1316,13 @@ impl ControlProfile {
                     }
                 }
                 ControlProfile::Pes => {
-                    if pressed(P::A) {
+                    if pressed(pass) {
                         actions.set(ControlAction::KeeperThrowShort);
                     }
-                    if pressed(P::Y) {
+                    if pressed(through) {
                         actions.set(ControlAction::KeeperThrowThrough);
                     }
-                    if pressed(P::X) {
+                    if pressed(shoot) {
                         actions.set(ControlAction::KeeperPunt);
                     }
                     if pressed(P::RightShoulder) {
@@ -1187,124 +1332,129 @@ impl ControlProfile {
             }
             return actions;
         }
-        if context == KeyContext::KeeperRush && pressed(P::Y) {
+        if context == KeyContext::KeeperRush && pressed(through) {
             actions.set(ControlAction::KeeperRush);
         }
         match self {
             ControlProfile::Classic => {
-                if pressed(P::A) {
+                if pressed(pass) {
                     actions.set(ControlAction::Pass);
                 }
-                if pressed(P::B) {
+                if pressed(shoot) {
                     actions.set(ControlAction::Shoot);
                 }
-                if pressed(P::X) {
+                if pressed(tackle) {
                     actions.set(ControlAction::Tackle);
                 }
-                if pressed(P::Y) {
+                if pressed(through) {
                     actions.set(ControlAction::Through);
                 }
-                if pressed(P::LeftShoulder) {
+                if pressed(switch) {
                     actions.set(ControlAction::Switch);
                 }
-                if pressed(P::A) {
-                    if held(P::LeftShoulder) {
+                if pressed(pass) {
+                    if held(switch) {
                         actions.set(ControlAction::OneTwo);
                     }
-                    if held(P::RightTrigger) {
+                    if held(right_modifier) {
                         actions.set(ControlAction::PassDriven);
                     }
-                    if held(P::LeftTrigger) {
+                    if held(left_modifier) {
                         actions.set(ControlAction::PassGround);
                         actions.set(ControlAction::ManualAim);
                     }
                 }
-                if pressed(P::Y) && held(P::LeftShoulder) {
+                if pressed(through) && held(switch) {
                     actions.through = false;
                     actions.set(ControlAction::PassLofted);
                 }
-                if pressed(P::B) {
-                    if held(P::LeftShoulder) {
+                if pressed(shoot) {
+                    if held(switch) {
                         actions.set(ControlAction::CrossEarly);
                     }
-                    if held(P::LeftTrigger) {
+                    if held(left_modifier) {
                         actions.set(ControlAction::Fake);
                     }
                 }
-                if pressed(P::X) && held(P::LeftTrigger) {
+                if pressed(tackle) && held(left_modifier) {
                     actions.set(ControlAction::SecondPress);
                 }
                 // En Clásico `LT` hace de `Ctrl`: freno o control cerrado.
-                if pressed(P::LeftTrigger) {
+                if pressed(left_modifier) {
                     if now.left_dir().is_zero() {
                         actions.set(ControlAction::Stop);
                     } else {
                         actions.set(ControlAction::ClosedControl);
                     }
                 }
-                if (pressed(P::RightShoulder) && held(P::RightTrigger))
-                    || (pressed(P::RightTrigger) && held(P::RightShoulder))
+                // RB es literal en Clásico: el combo usa tres botones y el
+                // modificador derecho es el único rol remapeable.
+                if (pressed(P::RightShoulder) && held(right_modifier))
+                    || (pressed(right_modifier) && held(P::RightShoulder))
                 {
                     actions.set(ControlAction::SuperCancel);
                 }
             }
             ControlProfile::Pes => {
-                if pressed(P::A) || pressed(P::B) {
+                if pressed(pass) || pressed(P::B) {
                     actions.set(ControlAction::Pass);
                     if matches!(context, KeyContext::Defending | KeyContext::KeeperRush) {
                         actions.set(ControlAction::Tackle);
                     }
                 }
-                if pressed(P::Y) {
+                if pressed(through) {
                     actions.set(ControlAction::Through);
                 }
-                if pressed(P::X) {
-                    if matches!(context, KeyContext::Defending | KeyContext::KeeperRush) {
-                        actions.set(ControlAction::SecondPress);
-                    } else {
-                        actions.set(ControlAction::Shoot);
-                    }
+                if pressed(tackle)
+                    && matches!(context, KeyContext::Defending | KeyContext::KeeperRush)
+                {
+                    actions.set(ControlAction::SecondPress);
                 }
-                if pressed(P::LeftShoulder)
+                if pressed(shoot)
+                    && !matches!(context, KeyContext::Defending | KeyContext::KeeperRush)
+                {
+                    actions.set(ControlAction::Shoot);
+                }
+                if pressed(switch)
                     && matches!(context, KeyContext::Defending | KeyContext::KeeperRush)
                 {
                     actions.set(ControlAction::Switch);
                 }
-                if pressed(P::A) {
-                    if held(P::LeftShoulder) {
+                if pressed(pass) {
+                    if held(switch) {
                         actions.set(ControlAction::OneTwo);
                     }
-                    if held(P::RightTrigger) {
+                    if held(right_modifier) {
                         actions.set(ControlAction::PassDriven);
                     }
-                    if held(P::LeftTrigger) {
+                    if held(left_modifier) {
                         actions.set(ControlAction::PassGround);
                     }
                 }
-                if pressed(P::Y) && held(P::LeftShoulder) {
+                if pressed(through) && held(switch) {
                     actions.through = false;
                     actions.set(ControlAction::PassLofted);
                 }
-                if pressed(P::B) && held(P::LeftShoulder) {
+                if pressed(P::B) && held(switch) {
                     actions.set(ControlAction::CrossEarly);
                 }
-                if (pressed(P::X) && held(P::A)) || (pressed(P::A) && held(P::X)) {
+                if (pressed(shoot) && held(pass)) || (pressed(pass) && held(shoot)) {
                     actions.set(ControlAction::Fake);
                 }
-                if held(P::LeftTrigger)
-                    && (pressed(P::A) || pressed(P::B) || pressed(P::X) || pressed(P::Y))
+                if held(left_modifier)
+                    && (pressed(pass) || pressed(P::B) || pressed(shoot) || pressed(through))
                 {
                     actions.set(ControlAction::ManualAim);
                 }
-                if pressed(P::RightTrigger) {
+                if pressed(right_modifier) {
                     if now.left_dir().is_zero() {
                         actions.set(ControlAction::Stop);
                     } else {
                         actions.set(ControlAction::ClosedControl);
                     }
                 }
-                if (pressed(P::RightShoulder) && held(P::RightTrigger))
-                    || (pressed(P::RightTrigger) && held(P::RightShoulder))
+                if (pressed(sprint) && held(right_modifier))
+                    || (pressed(right_modifier) && held(sprint))
                 {
                     actions.set(ControlAction::SuperCancel);
                 }
@@ -1337,22 +1487,17 @@ impl ControlProfile {
 
     /// Sprint del gamepad: `RT` en Clásico, `RB` en PES (R1).
     pub fn pad_sprint(self, state: PadState) -> bool {
-        match self {
-            ControlProfile::Classic => state.is_down(PadButton::RightTrigger),
-            ControlProfile::Pes => state.is_down(PadButton::RightShoulder),
-        }
+        state.is_down(self.pad_layout().sprint)
     }
 
     /// Si el botón de remate está apretado (se mantiene para cargar).
     pub fn pad_shoot_held(self, state: PadState) -> bool {
-        self.pad_binding(ControlAction::Shoot)
-            .map(|button| state.is_down(button))
-            .unwrap_or(false)
+        state.is_down(self.pad_layout().shoot)
     }
 
     /// Si el gamepad pide apuntado manual (`LT`).
     pub fn pad_manual_aim(self, state: PadState) -> bool {
-        state.is_down(PadButton::LeftTrigger)
+        state.is_down(self.pad_layout().left_modifier)
     }
 
     /// Tipo de remate según los modificadores del gamepad.
@@ -1362,7 +1507,7 @@ impl ControlProfile {
             ControlProfile::Pes => {
                 if state.is_down(PadButton::B) {
                     ShotKind::Chip
-                } else if state.is_down(PadButton::LeftTrigger) {
+                } else if state.is_down(self.pad_layout().left_modifier) {
                     ShotKind::Low
                 } else {
                     ShotKind::Normal
@@ -2300,6 +2445,35 @@ mod tests {
         assert!(!tap.tap(1.6));
         tap.reset();
         assert!(!tap.tap(3.0));
+    }
+
+    #[test]
+    fn a_remapped_pad_button_reaches_the_game() {
+        use crate::controls_config::{ControlsConfig, PadAction};
+        let profile = ControlProfile::Pes;
+        // Por defecto X remata...
+        let x_pressed = pad_state(&[PadButton::X], (0.0, 0.0));
+        assert!(profile
+            .pad_action_set(x_pressed, PadState::NEUTRAL, KeyContext::Attacking)
+            .shoot);
+        // ...y con Tiro remapeado a A, A remata...
+        let mut config = ControlsConfig::new();
+        config.assign(PadAction::Shoot, PadButton::A);
+        crate::controls_config::set_active(config);
+        let a_pressed = pad_state(&[PadButton::A], (0.0, 0.0));
+        let actions = profile.pad_action_set(a_pressed, PadState::NEUTRAL, KeyContext::Attacking);
+        assert!(actions.shoot, "el botón remapeado llega al juego");
+        // ...y X ya no remata (sigue siendo quite/segundo en defensa).
+        let actions = profile.pad_action_set(x_pressed, PadState::NEUTRAL, KeyContext::Attacking);
+        assert!(!actions.shoot, "el botón anterior ya no remata");
+        // El sprint sigue el mismo layout.
+        let mut config = ControlsConfig::new();
+        config.assign(PadAction::Sprint, PadButton::A);
+        crate::controls_config::set_active(config);
+        assert!(profile.pad_sprint(a_pressed));
+        assert!(!profile.pad_sprint(pad_state(&[PadButton::RightShoulder], (0.0, 0.0))));
+        // Se restaura para no afectar a otros tests del mismo hilo.
+        crate::controls_config::set_active(ControlsConfig::new());
     }
 
     #[test]

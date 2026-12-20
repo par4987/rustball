@@ -609,6 +609,8 @@ pub enum Command {
     CycleMatchMode,
     /// Rota el dispositivo asignado a una ranura humana.
     CycleSlotDevice(usize),
+    /// Abre la configuración de botones del gamepad (la dibuja la ventana).
+    OpenPadMapping,
     PlayCompetition(CompetitionId),
     DeleteTeam(TeamId),
     DeletePlayer(PlayerId),
@@ -866,6 +868,8 @@ pub struct AppState {
     /// las lesiones de un partido dejan fuera de los siguientes. Se vacía al
     /// iniciar o terminar el torneo y no se guarda (al retomar, vuelve vacío).
     pub tournament_injuries: crate::contracts::InjuryBook,
+    /// La ventana debe abrir la configuración de botones del gamepad.
+    pub pad_mapping_open: bool,
     /// Modo multijugador local y dispositivos asignados por ranura.
     pub multiplayer: MultiplayerSetup,
     /// Alineaciones elegidas por el usuario (once, banco y capitán).
@@ -929,6 +933,7 @@ impl AppState {
             ladder: crate::modes::LadderMode::new(),
             local: crate::modes::LocalMode::new(),
             tournament_injuries: crate::contracts::InjuryBook::new(),
+            pad_mapping_open: false,
             multiplayer: MultiplayerSetup::default(),
             lineups: LineupBook::new(),
             gameplans: GamePlanBook::new(),
@@ -1336,6 +1341,10 @@ impl AppState {
                         Action::Run(Command::CycleSlotDevice(seat.slot)),
                     ));
                 }
+                items.push(item(
+                    "Botones del joystick",
+                    Action::Run(Command::OpenPadMapping),
+                ));
                 items.push(item("Volver", Action::Back));
                 items
             }
@@ -3786,6 +3795,10 @@ impl AppState {
                 Some(device) => self.info(format!("P{}: {}", slot + 1, device.label())),
                 None => self.error("no hay otro dispositivo libre para esa ranura"),
             },
+            Command::OpenPadMapping => {
+                self.pad_mapping_open = true;
+                Outcome::Redraw
+            }
             Command::PlayFriendly => {
                 let (Some(mut home), Some(mut away)) = (self.friendly_home, self.friendly_away)
                 else {
@@ -5052,6 +5065,21 @@ mod tests {
         state.set_cursor(back);
         state.activate();
         assert_eq!(state.screen, Screen::FriendlySetup);
+    }
+
+    #[test]
+    fn controls_menu_opens_the_pad_button_mapping() {
+        let mut state = AppState::sample();
+        state.navigate(Screen::ControlsSetup);
+        assert!(!state.pad_mapping_open);
+        let index = state
+            .menu_items()
+            .iter()
+            .position(|item| matches!(item.action, Action::Run(Command::OpenPadMapping)))
+            .expect("la fila de botones del joystick está en el menú");
+        state.set_cursor(index);
+        state.activate();
+        assert!(state.pad_mapping_open);
     }
 
     #[test]

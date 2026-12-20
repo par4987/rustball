@@ -256,6 +256,10 @@ fn detail_lines(state: &AppState) -> Vec<String> {
                 "En co-op y 2v2 dos ranuras comparten equipo: cada una controla un jugador distinto."
                     .into(),
             );
+            lines.push(
+                "Botones del joystick: remapea cada acción del pad; al elegir una, el próximo botón que presiones se asigna."
+                    .into(),
+            );
             lines
         }
         crate::screen::Screen::MatchResult => {

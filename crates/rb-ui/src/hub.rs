@@ -205,6 +205,7 @@ pub fn kind_for_command(command: &Command) -> CardKind {
         | Command::CycleFriendlyFormat
         | Command::CycleMatchMode
         | Command::CycleSlotDevice(_)
+        | Command::OpenPadMapping
         | Command::CyclePartyRule(_)
         | Command::RandomizeFriendlyTeams
         | Command::ResetPartySeries => CardKind::Play,
@@ -399,6 +400,7 @@ pub fn hint_for_command(command: &Command) -> &'static str {
         Command::PlayFriendly => "Jugá el amistoso",
         Command::CycleMatchMode => "Cambiá el modo de juego",
         Command::CycleSlotDevice(_) => "Cambiá el dispositivo",
+        Command::OpenPadMapping => "Configurá los botones del joystick",
         Command::CyclePartyRule(_) => "Cambiá la regla party",
         Command::RandomizeFriendlyTeams => "Sorteá los equipos",
         Command::ResetPartySeries => "Reiniciá la serie",
