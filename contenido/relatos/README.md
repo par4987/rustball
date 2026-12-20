@@ -151,7 +151,9 @@ pueden usar como segunda etapa sin romper lo existente.
 
 El proyecto ya tiene Piper TTS offline con la voz `es_AR-daniela-high`
 (22.050 Hz, CC BY-SA 4.0; ver `tools/tts/README.md`). Las muestras del paquete
-se generaron con ese binario y modelo, sin tocar `rb-audio`:
+se generaron con ese binario y modelo, sin tocar `rb-audio`. Se evaluaron
+voces alternativas y hay muestras en `muestras/voces_alt/`; ver
+[`VOCES_ALTERNATIVAS.md`](VOCES_ALTERNATIVAS.md).
 
 | Muestra | Duración |
 |---|---:|
