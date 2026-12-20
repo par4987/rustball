@@ -9291,7 +9291,19 @@ impl MatchEngine {
         let shot_error = self.difficulty_params(owner.team).shot_error;
         let offset = open * (0.7 / shot_error.max(0.5)).clamp(0.3, 1.0)
             + self.rng.range_f32(-0.15, 0.15) * shot_error;
-        self.shoot_aimed(owner, distance, power, offset);
+        // La puntería de la IA cae con la distancia: de cerca define, de lejos
+        // se va afuera seguido. Sin esto casi todos los remates iban al arco
+        // (93%) y el arquero acumulaba atajadas irreales. A quemarropa el
+        // factor es 1: un mano a mano no se vuelve errático.
+        let distance_spread = 1.0 + ((distance - 6.0).max(0.0) / 18.0) * 1.8;
+        self.shoot_aimed_kind(
+            owner,
+            distance,
+            power,
+            offset,
+            ShotKind::Normal,
+            distance_spread,
+        );
     }
 
     /// Corrimiento lateral (-1..1) hacia el palo libre del arco: el opuesto al
@@ -9379,7 +9391,7 @@ impl MatchEngine {
             * self.difficulty_params(team).shot_error
             * (1.0 - self.momentum(team) * 0.12)
             * self.teams[team].players[owner.player].error_factor()
-            * spread_scale.clamp(0.1, 2.0)
+            * spread_scale.clamp(0.1, 2.6)
             * skills.shot_spread_scale();
         if skills.shot_spread_scale() < 1.0 {
             self.stats.skill_usage[team].record(PlayerSkill::FinesseShot);
@@ -12325,15 +12337,31 @@ impl MatchEngine {
             // Atajada con despeje: el balón sigue vivo (a diferencia de la
             // atajada que queda en las manos).
             self.stats.keeper_parries[t] += 1;
-            // Desviar el balón lejos del arco y hacia la banda: un despeje al
-            // centro del área le deja el rebote al rival.
-            let away = (self.ball.pos - goal).normalized_or(Vec2::X);
-            let lateral = if self.ball.pos.y < goal.y { -1.0 } else { 1.0 };
-            let parry = (away * 0.75 + Vec2::new(0.0, lateral * 0.5)).normalized_or(away);
-            self.ball.velocity = parry * speed * 0.5;
-            self.ball.vertical_velocity = 3.0;
-            self.ball.height = 0.4;
-            self.ball.last_touch = Some(PlayerRef { team: t, player: gk });
+            // Un despeje puede quedarse en la cancha o salir por detrás de la
+            // línea de fondo: el desvío corto de una atajada muchas veces
+            // termina en córner. La decisión depende de lo cerca que está el
+            // arquero de su línea y de la potencia del remate, con el RNG
+            // determinista del motor.
+            let deflected_out = self
+                .parry_out_distance(t)
+                .map(|distance_to_line| {
+                    self.rng
+                        .chance(parry_out_probability(distance_to_line, speed))
+                })
+                .unwrap_or(false);
+            if deflected_out {
+                self.deflect_parry_behind_goal_line(t, gk, speed);
+            } else {
+                // Desviar el balón lejos del arco y hacia la banda: un despeje
+                // al centro del área le deja el rebote al rival.
+                let away = (self.ball.pos - goal).normalized_or(Vec2::X);
+                let lateral = if self.ball.pos.y < goal.y { -1.0 } else { 1.0 };
+                let parry = (away * 0.75 + Vec2::new(0.0, lateral * 0.5)).normalized_or(away);
+                self.ball.velocity = parry * speed * 0.5;
+                self.ball.vertical_velocity = 3.0;
+                self.ball.height = 0.4;
+                self.ball.last_touch = Some(PlayerRef { team: t, player: gk });
+            }
             // El despeje no cambia de dueño: si el balón termina saliendo por la
             // línea de fondo, la regla del último toque lo resuelve sola
             // (`check_ball_rules`): córner sólo si fue del equipo que defiende.
@@ -12355,6 +12383,56 @@ impl MatchEngine {
             }
             return;
         }
+    }
+
+    /// Distancia del balón a la línea de fondo que defiende el arquero, si está
+    /// en condiciones de que un despeje suyo salga por ahí: dentro de su área y
+    /// con el balón delante de la línea.
+    fn parry_out_distance(&self, team: usize) -> Option<f32> {
+        let side = self.defending_goal_side(team);
+        if !self.pitch.in_penalty_area(self.ball.pos, side) {
+            return None;
+        }
+        let line_x = self.pitch.goal_x(side);
+        let distance = (self.ball.pos.x - line_x).abs();
+        if distance <= 0.2 || distance > 14.0 {
+            return None;
+        }
+        Some(distance)
+    }
+
+    /// Despeje del arquero que sale por detrás de la línea de fondo: el desvío
+    /// corto de una atajada, no un puñetazo al centro del área. Apunta afuera
+    /// del palo más cercano, con velocidad de sobra para que ningún jugador lo
+    /// controle antes de cruzar, y deja el último toque en el arquero: la regla
+    /// del último toque (`check_ball_rules`) lo resuelve como córner para el
+    /// rival (o saque de arco si correspondiera).
+    fn deflect_parry_behind_goal_line(&mut self, team: usize, gk: usize, speed: f32) {
+        let side = self.defending_goal_side(team);
+        let goal = self.pitch.goal_center(side);
+        let line_x = self.pitch.goal_x(side);
+        let outward = match side {
+            GoalSide::Left => -1.0,
+            GoalSide::Right => 1.0,
+        };
+        let (mouth_min, mouth_max) = self.pitch.goal_mouth_y();
+        // Sale por el lado del arco en el que venía el balón, bien afuera del
+        // palo: la trayectoria cruza la línea fuera de la boca del arco y lejos
+        // del caño (un desvío que pega en el poste no es un despeje limpio).
+        let target_y = if self.ball.pos.y < goal.y {
+            mouth_min - 5.0
+        } else {
+            mouth_max + 5.0
+        };
+        let target = Vec2::new(line_x + outward * 0.2, target_y);
+        let dir = (target - self.ball.pos).normalized_or(Vec2::new(outward, 0.0));
+        // Rápido: update_possession no deja que nadie la juegue por encima de
+        // 22 m/s, así que el balón llega a la línea sin que lo controlen.
+        self.ball.velocity = dir * speed.max(26.0);
+        self.ball.vertical_velocity = 0.8;
+        self.ball.height = 0.5;
+        self.ball.spin = 0.0;
+        self.ball.last_touch = Some(PlayerRef { team, player: gk });
     }
 
     /// El arquero se queda con el balón en las manos: posesión suya, pose de
@@ -13731,6 +13809,19 @@ fn set_piece_input_used(input: &PlayerInput) -> bool {
 pub fn shootout_dive_bonus(dive: Vec2, aim: Vec2) -> f32 {
     let distance = (dive.y - aim.y).abs().min(2.0);
     (1.0 - distance / 2.0).clamp(0.0, 1.0) * 0.35
+}
+
+/// Probabilidad de que un despeje del arquero salga por detrás de la línea de
+/// fondo en vez de quedar en juego.
+///
+/// `distance_to_line` es lo que le falta al balón para cruzar la línea de fondo
+/// del arco que defiende y `speed` la velocidad del remate atajado. Cerca de la
+/// línea el desvío corto se va afuera casi la mitad de las veces; lejos, el
+/// arquero alcanza a despejar hacia la cancha. Un remate fuerte se desvía más.
+pub fn parry_out_probability(distance_to_line: f32, speed: f32) -> f32 {
+    let near = (1.0 - distance_to_line / 12.0).clamp(0.0, 1.0);
+    let pace = (speed / 30.0).clamp(0.0, 1.0);
+    (0.10 + near * 0.32 + pace * 0.10).clamp(0.0, 0.55)
 }
 
 /// Probabilidad de atajada de un penal en ejecución.
@@ -18502,6 +18593,108 @@ mod tests {
             }
         }
         assert!(checked, "alguna semilla debe producir un despeje del arquero");
+    }
+
+    #[test]
+    fn parry_out_probability_grows_near_the_line_and_with_pace() {
+        assert!(
+            parry_out_probability(1.0, 30.0) > parry_out_probability(10.0, 30.0),
+            "más cerca de la línea, más probable el desvío afuera"
+        );
+        assert!(
+            parry_out_probability(5.0, 30.0) > parry_out_probability(5.0, 10.0),
+            "un remate más fuerte se desvía más"
+        );
+        // Acotada: ni nunca ni siempre.
+        assert!(parry_out_probability(0.0, 60.0) < 1.0);
+        assert!(parry_out_probability(20.0, 0.0) > 0.0);
+    }
+
+    #[test]
+    fn a_parry_deflected_behind_the_line_is_a_corner() {
+        let mut e = engine(CompetitionRules::standard(), 228);
+        e.phase = MatchPhase::Playing;
+        let gk = e.teams[0].goalkeeper_index().unwrap();
+        e.ball.owner = None;
+        e.ball.pos = Vec2::new(5.5, 34.0);
+        e.ball.height = 0.5;
+        e.ball.velocity = Vec2::new(-12.0, 0.0);
+        e.ball.vertical_velocity = 0.0;
+        e.ball.last_touch = Some(PlayerRef {
+            team: 0,
+            player: gk,
+        });
+        e.deflect_parry_behind_goal_line(0, gk, 28.0);
+        assert_eq!(
+            e.ball.last_touch,
+            Some(PlayerRef {
+                team: 0,
+                player: gk
+            }),
+            "el desvío queda a nombre del arquero"
+        );
+        let mut resolved = false;
+        for _ in 0..40 {
+            let physics = e.effective_physics();
+            e.ball.step_substepped(FIXED_DT, &physics);
+            e.check_ball_rules();
+            if e.restart_kind == RestartKind::Corner || e.teams[0].score + e.teams[1].score > 0 {
+                resolved = true;
+                break;
+            }
+        }
+        assert!(resolved, "el balón debe salir");
+        assert_eq!(e.restart_kind, RestartKind::Corner);
+        assert_eq!(e.restart_team, 1, "el córner es del rival del arquero");
+        assert_eq!(e.stats.corners[1], 1);
+        assert_eq!(e.teams[0].score + e.teams[1].score, 0, "nunca es gol en contra");
+    }
+
+    #[test]
+    fn a_parry_deflected_behind_the_line_crosses_outside_the_mouth() {
+        // Cualquier punto del área y cualquier altura razonable: el desvío cruza
+        // la línea fuera de la boca del arco (córner), no dentro (gol).
+        for y in [30.0, 32.0, 34.0, 36.0, 37.5] {
+            for depth in [0.5f32, 2.0, 6.0, 12.0] {
+                let mut e = engine(CompetitionRules::standard(), 229);
+                e.phase = MatchPhase::Playing;
+                let gk = e.teams[0].goalkeeper_index().unwrap();
+                e.ball.owner = None;
+                e.ball.pos = Vec2::new(depth, y);
+                e.ball.height = 0.5;
+                e.ball.velocity = Vec2::new(-10.0, 0.0);
+                e.ball.vertical_velocity = 0.0;
+                e.ball.last_touch = Some(PlayerRef {
+                    team: 0,
+                    player: gk,
+                });
+                e.deflect_parry_behind_goal_line(0, gk, 28.0);
+                let mut resolved = false;
+                for _ in 0..60 {
+                    let physics = e.effective_physics();
+                    e.ball.step_substepped(FIXED_DT, &physics);
+                    e.check_ball_rules();
+                    if e.restart_kind == RestartKind::Corner
+                        || e.restart_kind == RestartKind::GoalKick
+                        || e.teams[0].score + e.teams[1].score > 0
+                    {
+                        resolved = true;
+                        break;
+                    }
+                }
+                assert!(resolved, "y {y} profundidad {depth}: el balón debe salir");
+                assert_eq!(
+                    e.teams[0].score + e.teams[1].score,
+                    0,
+                    "y {y} profundidad {depth}: el desvío no puede ser gol"
+                );
+                assert_eq!(
+                    e.restart_kind,
+                    RestartKind::Corner,
+                    "y {y} profundidad {depth}: debe salir de córner"
+                );
+            }
+        }
     }
 
     #[test]
