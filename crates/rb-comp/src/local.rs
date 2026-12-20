@@ -28,7 +28,9 @@ use std::collections::BTreeSet;
 use rb_core::json::Json;
 use rb_core::rng::Rng;
 use rb_core::time::GameDate;
-use rb_data::{Competition, CompetitionId, CompetitionKind, CompetitionRules, TeamId, World};
+use rb_data::{
+    Competition, CompetitionId, CompetitionKind, CompetitionRules, InjuryBook, TeamId, World,
+};
 
 use crate::custom::CustomCompetitionSpec;
 use crate::knockout::KnockoutBracket;
@@ -476,8 +478,8 @@ impl LocalMatch {
 /// Estado completo de un torneo local.
 ///
 /// Se puede guardar y recuperar en cualquier momento: la especificación, los
-/// participantes y la temporada interna (calendario, resultados, tablas y
-/// llave) viajan en el JSON.
+/// participantes, el parte médico del torneo y la temporada interna
+/// (calendario, resultados, tablas y llave) viajan en el JSON.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LocalTournamentState {
     pub spec: LocalTournamentSpec,
@@ -485,6 +487,11 @@ pub struct LocalTournamentState {
     pub participants: Vec<LocalParticipant>,
     /// Id de la competición interna dentro de [`Self::season`].
     pub competition: CompetitionId,
+    /// Parte médico del torneo: lesiones en curso y partidos que le quedan a
+    /// cada jugador de los equipos humanos. Sobrevive entre partidos y se
+    /// guarda con el torneo, así al reanudarlo las bajas siguen dejando fuera a
+    /// los jugadores.
+    pub injuries: InjuryBook,
     /// Temporada interna: calendario, resultados, tablas y llave.
     pub season: Season,
 }
@@ -503,6 +510,7 @@ impl LocalTournamentState {
             spec,
             participants,
             competition: LOCAL_COMPETITION_ID,
+            injuries: InjuryBook::new(),
             season,
         })
     }
@@ -699,6 +707,7 @@ impl LocalTournamentState {
                 "competition".into(),
                 Json::Num(self.competition.0 as f64),
             ),
+            ("injuries".into(), self.injuries.to_json()),
             ("season".into(), self.season.to_json()),
         ])
     }
@@ -724,6 +733,11 @@ impl LocalTournamentState {
             Some(value) => CompetitionId(json_u32(value)?),
         };
         let season = Season::from_json(json_field(j, "season")?)?;
+        // Guardados viejos sin parte médico: libro vacío.
+        let injuries = match j.get("injuries") {
+            Some(value) => InjuryBook::from_json(value)?,
+            None => InjuryBook::new(),
+        };
         if season.competitions.len() != 1 {
             return Err(format!(
                 "el torneo local guarda una sola competición (hay {})",
@@ -751,6 +765,7 @@ impl LocalTournamentState {
             spec,
             participants,
             competition,
+            injuries,
             season,
         })
     }
@@ -1546,6 +1561,37 @@ mod tests {
         // También se acepta una semilla numérica.
         let numeric = rb_core::json::parse(r#"{"seed":12345}"#).unwrap();
         assert_eq!(LocalTournamentSpec::from_json(&numeric).unwrap().seed, 12345);
+    }
+
+    #[test]
+    fn json_roundtrip_keeps_injuries_and_old_saves_load_empty() {
+        use rb_data::{Injury, InjuryKind, PlayerId};
+
+        let mut state = started(LocalTournamentFormat::League, 2, false, 1, 7);
+        let team = state.participants[0].team;
+        let player = PlayerId(1);
+        state.injuries.register(
+            team,
+            player,
+            Injury {
+                kind: InjuryKind::Muscle,
+                matches_out: 3,
+            },
+        );
+        let parsed = rb_core::json::parse(&state.to_json().to_string_pretty()).unwrap();
+        let back = LocalTournamentState::from_json(&parsed).unwrap();
+        assert_eq!(back.injuries, state.injuries);
+        assert_eq!(back.injuries.injury(team, player).unwrap().matches_out, 3);
+
+        // Guardado viejo sin el campo: libro vacío y el resto intacto.
+        let mut old = state.to_json();
+        if let Json::Obj(fields) = &mut old {
+            fields.retain(|(key, _)| key != "injuries");
+        }
+        let back = LocalTournamentState::from_json(&old).unwrap();
+        assert!(back.injuries.is_empty());
+        assert_eq!(back.season, state.season);
+        assert_eq!(back.participants, state.participants);
     }
 
     #[test]

@@ -33,7 +33,7 @@
 use rb_core::json::Json;
 use rb_core::rng::Rng;
 use rb_data::jsonable::Jsonable;
-use rb_data::Difficulty;
+use rb_data::{Difficulty, InjuryBook};
 
 // ---------------------------------------------------------------------------
 // Límites y constantes
@@ -389,7 +389,8 @@ impl LadderSeasonRecord {
 /// Progreso completo de una escalera: temporada actual e historial.
 ///
 /// Se puede guardar y recuperar en cualquier momento; los resultados jugados y
-/// las temporadas cerradas se conservan en el JSON.
+/// las temporadas cerradas se conservan en el JSON, junto al parte médico de
+/// los partidos de escalera.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LadderState {
     /// Configuración de la escalera.
@@ -414,6 +415,10 @@ pub struct LadderState {
     pub results: Vec<LadderResult>,
     /// Temporadas cerradas, de la más vieja a la más nueva.
     pub history: Vec<LadderSeasonRecord>,
+    /// Lesiones en curso del jugador y sus equipos de escalera. Se guarda con
+    /// la escalera para que las bajas sigan dejando fuera a los jugadores al
+    /// reanudar una temporada.
+    pub injuries: InjuryBook,
 }
 
 impl LadderState {
@@ -435,6 +440,7 @@ impl LadderState {
             played: 0,
             results: Vec::new(),
             history: Vec::new(),
+            injuries: InjuryBook::new(),
         })
     }
 
@@ -583,6 +589,7 @@ impl LadderState {
                 "history".into(),
                 Json::Arr(self.history.iter().map(|r| r.to_json()).collect()),
             ),
+            ("injuries".into(), self.injuries.to_json()),
         ])
     }
 
@@ -629,6 +636,11 @@ impl LadderState {
                     .map(LadderSeasonRecord::from_json)
                     .collect::<Result<_, _>>()?,
                 None => Vec::new(),
+            },
+            // Guardados viejos sin parte médico: libro vacío.
+            injuries: match j.get("injuries") {
+                Some(value) => InjuryBook::from_json(value)?,
+                None => InjuryBook::new(),
             },
         })
     }
@@ -1024,6 +1036,32 @@ mod tests {
         assert_eq!(state.division, 3);
         assert_eq!(state.played, 1);
         assert_eq!(state.spec.matches_per_season, 10);
+    }
+
+    #[test]
+    fn json_roundtrip_keeps_injuries_and_old_saves_load_empty() {
+        use rb_data::{Injury, InjuryKind, PlayerId, TeamId};
+
+        let mut state = state(2017);
+        let team = TeamId(1);
+        let player = PlayerId(4);
+        state.injuries.register(
+            team,
+            player,
+            Injury {
+                kind: InjuryKind::Ligament,
+                matches_out: 5,
+            },
+        );
+        state.record_next(LadderResult::Win).unwrap();
+        let parsed = rb_core::json::parse(&state.to_json().to_string_pretty()).unwrap();
+        let back = LadderState::from_json(&parsed).unwrap();
+        assert_eq!(back, state);
+        assert_eq!(back.injuries.injury(team, player).unwrap().matches_out, 5);
+
+        // Un guardado viejo (sin parte médico) carga con el libro vacío.
+        let old = rb_core::json::parse(r#"{"spec":{},"played":2}"#).unwrap();
+        assert!(LadderState::from_json(&old).unwrap().injuries.is_empty());
     }
 
     #[test]

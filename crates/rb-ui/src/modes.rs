@@ -9,6 +9,7 @@
 //! Todos los modos se pueden guardar y recuperar en disco dentro del
 //! directorio de partidas: `draft.json`, `ladder.json` y `local.json`.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use rb_comp::draft::{
@@ -24,7 +25,7 @@ use rb_core::json::Json;
 use rb_core::rng::Rng;
 use rb_data::{CompetitionId, PlayerId, Position, TeamId, World};
 
-use crate::contracts::InjuryBook;
+use crate::contracts::{Injury, InjuryBook, InjuryBookMatchExt};
 use crate::match_mode::{
     shootout, simulate_match, simulate_match_with_unavailable, team_strength,
 };
@@ -349,12 +350,15 @@ impl DraftMode {
 
     /// Arma el torneo posterior: 2 = final única, 4 u 8 = mini torneo.
     pub fn build_tournament(&mut self, teams: u8) -> Result<String, String> {
-        let state = self.state.as_ref().ok_or("no hay draft en curso")?;
+        let state = self.state.as_mut().ok_or("no hay draft en curso")?;
         let tournament = match teams {
             2 => state.build_final()?,
             4 | 8 => state.build_tournament(teams)?,
             other => return Err(format!("torneo de {other} equipos no soportado")),
         };
+        // Torneo nuevo: el parte médico arranca vacío (los ids sintéticos se
+        // reutilizan entre torneos y las bajas viejas no aplican).
+        state.injuries.clear();
         let label = tournament.format.label();
         self.tournament = Some(tournament);
         Ok(format!("torneo armado: {label}"))
@@ -362,6 +366,7 @@ impl DraftMode {
 
     /// Juega la ronda actual del torneo posterior (todas sus series).
     pub fn play_tournament_round(&mut self, seed: u64) -> Result<String, String> {
+        let state = self.state.as_mut().ok_or("no hay draft en curso")?;
         let tournament = self.tournament.as_mut().ok_or("no hay torneo en curso")?;
         let round = tournament.bracket.current_round();
         let ties = tournament
@@ -370,9 +375,26 @@ impl DraftMode {
             .get(round)
             .map(|round| round.ties.len())
             .unwrap_or(0);
+        let human_team = tournament.human().map(|participant| participant.team);
+        // Media de cada jugador del pool: con ella se recalcula la fuerza del
+        // once humano cuando tiene bajas.
+        let overalls: BTreeMap<PlayerId, u8> = state
+            .pool
+            .iter()
+            .map(|player| (player.id, player.overall))
+            .collect();
         let mut played = 0;
         for tie in 0..ties {
-            if play_bracket_tie(&mut tournament.bracket, &tournament.participants, round, tie, seed)? {
+            if play_bracket_tie(
+                &mut tournament.bracket,
+                &tournament.participants,
+                &mut state.injuries,
+                human_team,
+                &overalls,
+                round,
+                tie,
+                seed,
+            )? {
                 played += 1;
             }
         }
@@ -658,9 +680,21 @@ fn first_competition(world: &World) -> Option<CompetitionId> {
 
 /// Juega la serie `tie` de la ronda `round` de una llave con un modelo por
 /// fuerza de plantel y semilla. Devuelve `true` si jugó algún partido.
+///
+/// El torneo posterior del draft no juega con el motor de partidos: resuelve
+/// cada cruce por la fuerza del once. El parte médico se aplica igual, adaptado:
+///
+/// - antes del partido, los lesionados del equipo humano no suman a su fuerza;
+/// - después, se descuenta el partido a sus bajas vigentes y se sortea una
+///   lesión nueva de forma determinista (misma semilla, mismo resultado), que es
+///   el parte que el motor no puede dar acá.
+#[allow(clippy::too_many_arguments)]
 fn play_bracket_tie(
     bracket: &mut KnockoutBracket,
     participants: &[DraftParticipant],
+    book: &mut InjuryBook,
+    human_team: Option<TeamId>,
+    overalls: &BTreeMap<PlayerId, u8>,
     round: usize,
     tie: usize,
     seed: u64,
@@ -679,12 +713,29 @@ fn play_bracket_tie(
     let (Some(team_a), Some(team_b)) = (team_a, team_b) else {
         return Err("serie sin ambos equipos".into());
     };
-    let strength = |team: TeamId| {
-        participants
+    // Si el humano juega esta serie se sigue su parte médico.
+    let tracked = human_team.filter(|team| *team == team_a || *team == team_b);
+    let unavailable = tracked
+        .map(|team| book.unavailable(team))
+        .unwrap_or_default();
+    let strength = |team: TeamId| -> u32 {
+        let Some(participant) = participants
             .iter()
             .find(|participant| participant.team == team)
-            .map(|participant| participant.strength)
-            .unwrap_or(0)
+        else {
+            return 0;
+        };
+        if Some(team) == tracked && !unavailable.is_empty() {
+            participant
+                .players
+                .iter()
+                .filter(|id| !unavailable.contains(id))
+                .filter_map(|id| overalls.get(id))
+                .map(|overall| *overall as u32)
+                .sum()
+        } else {
+            participant.strength
+        }
     };
     let (home, away) = if played % 2 == 0 {
         (team_a, team_b)
@@ -705,7 +756,51 @@ fn play_bracket_tie(
         result
     };
     bracket.record_leg(round, tie, result)?;
+    if let Some(team) = tracked {
+        // Primero descuenta el partido jugado y después registra la lesión
+        // nueva: así no se descuenta en el mismo partido en que ocurrió.
+        book.tick(team);
+        register_postseason_injury(book, participants, overalls, team, seed, round, tie, played);
+    }
     Ok(true)
+}
+
+/// Registra una lesión nueva del equipo humano en una serie del torneo
+/// posterior, sorteada de forma determinista a partir de la semilla de la serie.
+fn register_postseason_injury(
+    book: &mut InjuryBook,
+    participants: &[DraftParticipant],
+    overalls: &BTreeMap<PlayerId, u8>,
+    team: TeamId,
+    seed: u64,
+    round: usize,
+    tie: usize,
+    leg: usize,
+) {
+    let Some(participant) = participants
+        .iter()
+        .find(|participant| participant.team == team)
+    else {
+        return;
+    };
+    let healthy: Vec<PlayerId> = participant
+        .players
+        .iter()
+        .filter(|id| overalls.contains_key(id) && book.injury(team, **id).is_none())
+        .copied()
+        .collect();
+    if healthy.is_empty() {
+        return;
+    }
+    let mut rng = Rng::from_parts(
+        seed.wrapping_add((round as u64) * 101 + tie as u64),
+        leg as u64 + 1,
+    );
+    if let Some(injury) = Injury::roll(&mut rng, 0.20) {
+        if let Some(player) = rng.pick(&healthy) {
+            book.register(team, *player, injury);
+        }
+    }
 }
 
 /// Marcador determinista a partir de la fuerza de cada equipo.
@@ -851,6 +946,11 @@ impl LadderMode {
     }
 
     /// Juega el próximo partido del calendario con el motor de partidos.
+    ///
+    /// Antes de jugar, los lesionados del parte médico de la escalera
+    /// ([`LadderState::injuries`]) quedan fuera de la alineación; después se
+    /// descuenta el partido a las bajas vigentes y se registran las lesiones
+    /// nuevas. El libro se guarda con la escalera, así sobrevive a reanudar.
     pub fn play_next(&mut self, world: &World) -> Result<String, String> {
         let next = self
             .state
@@ -863,7 +963,13 @@ impl LadderMode {
             .rival(world)
             .ok_or("no hay rival disponible en el mundo")?;
         let rules = rb_data::CompetitionRules::standard();
-        let report = simulate_match(world, home, away, &rules, next.seed);
+        let unavailable = self
+            .state
+            .as_ref()
+            .map(|state| state.injuries.unavailable(home))
+            .unwrap_or_default();
+        let (report, injuries) =
+            simulate_match_with_unavailable(world, home, away, &rules, next.seed, &unavailable);
         let result = if report.home_goals > report.away_goals {
             LadderResult::Win
         } else if report.home_goals < report.away_goals {
@@ -874,6 +980,7 @@ impl LadderMode {
         let index = next.index;
         let state = self.state.as_mut().ok_or("no hay escalera en curso")?;
         state.record_result(index, result)?;
+        state.injuries.record_match(&[home], &injuries);
         let message = format!(
             "{} {} {} {} · {} · {}/{} pts",
             team_name(world, home),
@@ -1123,15 +1230,12 @@ impl LocalMode {
 
     /// Juega el próximo partido pendiente (lo simula el motor de partidos).
     ///
-    /// Los equipos humanos juegan con su parte médico del torneo
-    /// ([`InjuryBook`]): los lesionados no entran y las lesiones del partido
-    /// quedan para los siguientes. Un amistoso no toca el libro.
-    pub fn play_next(
-        &mut self,
-        world: &World,
-        seed: u64,
-        book: &mut InjuryBook,
-    ) -> Result<String, String> {
+    /// Los equipos humanos juegan con el parte médico del torneo, que viaja en
+    /// el estado ([`LocalTournamentState::injuries`]): los lesionados no entran
+    /// y las lesiones del partido quedan para los siguientes. Como el libro es
+    /// parte del estado guardado, al reanudar un torneo las bajas siguen
+    /// dejando fuera a los jugadores. Un amistoso no toca el libro.
+    pub fn play_next(&mut self, world: &World, seed: u64) -> Result<String, String> {
         let state = self.state.as_mut().ok_or("no hay torneo en curso")?;
         let next = state.next_match().ok_or("el torneo ya terminó")?;
         // Equipos humanos que juegan este partido: los únicos cuyo parte
@@ -1145,7 +1249,7 @@ impl LocalMode {
             })
             .map(|participant| participant.team)
             .collect();
-        let unavailable = book.unavailable_for(&human_teams);
+        let unavailable = state.injuries.unavailable_for(&human_teams);
         let rules = rb_data::CompetitionRules::standard();
         // Un partido con humanos corre el motor completo para que haya
         // lesiones reales que registrar; los de la IA van por el camino barato.
@@ -1174,7 +1278,7 @@ impl LocalMode {
         // El libro se cierra al registrar el partido: descuenta las bajas
         // vigentes de los equipos humanos que jugaron y suma las nuevas (que
         // no se descuentan en el partido en que ocurrieron).
-        book.record_match(&human_teams, &injuries);
+        state.injuries.record_match(&human_teams, &injuries);
         let message = format!(
             "{} {} {} {}",
             team_name(world, played.home),
@@ -1194,12 +1298,7 @@ impl LocalMode {
     }
 
     /// Juega todos los partidos pendientes de la ronda actual.
-    pub fn play_round(
-        &mut self,
-        world: &World,
-        seed: u64,
-        book: &mut InjuryBook,
-    ) -> Result<String, String> {
+    pub fn play_round(&mut self, world: &World, seed: u64) -> Result<String, String> {
         let Some(state) = &self.state else {
             return Err("no hay torneo en curso".into());
         };
@@ -1217,7 +1316,7 @@ impl LocalMode {
             if current != Some(round) {
                 break;
             }
-            self.play_next(world, seed.wrapping_add(played as u64), book)?;
+            self.play_next(world, seed.wrapping_add(played as u64))?;
             played += 1;
         }
         Ok(format!("{} partido(s) jugados de la fecha {}", played, round + 1))
@@ -1476,7 +1575,7 @@ mod tests {
     }
 
     #[test]
-    fn local_tournament_injuries_carry_into_the_next_match() {
+    fn local_tournament_injuries_carry_into_the_next_match_after_reload() {
         use crate::contracts::{Injury, InjuryKind};
 
         let world = World::sample();
@@ -1485,8 +1584,8 @@ mod tests {
         // Ida y vuelta: cada humano juega dos partidos seguidos.
         mode.cycle_legs();
         mode.start(&world).unwrap();
-        let mut book = InjuryBook::new();
-        // Una baja de tres partidos para un jugador de cada equipo humano.
+        // Una baja de tres partidos para un jugador de cada equipo humano, en
+        // el parte médico que viaja dentro del estado del torneo.
         let seeded: Vec<(TeamId, PlayerId)> = mode
             .state
             .as_ref()
@@ -1497,7 +1596,7 @@ mod tests {
             .map(|participant| (participant.team, world.team(participant.team).unwrap().squad[0]))
             .collect();
         for (team, player) in &seeded {
-            book.register(
+            mode.state.as_mut().unwrap().injuries.register(
                 *team,
                 *player,
                 Injury {
@@ -1506,11 +1605,25 @@ mod tests {
                 },
             );
         }
+        // Se guarda y se reanuda antes de jugar: el libro viaja en local.json.
+        let dir = temp_dir("local-injuries");
+        mode.save(&dir).unwrap();
+        let saved_book = mode.state.as_ref().unwrap().injuries.clone();
+        let mut resumed = LocalMode::new();
+        resumed.load(&dir).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(
+            resumed.state.as_ref().unwrap().injuries,
+            saved_book,
+            "las lesiones se conservan al guardar y recargar"
+        );
+        assert_eq!(resumed.state.as_ref().unwrap().played_count(), 0);
+
         // Se juegan partidos hasta que cada humano haya jugado al menos dos.
         let mut played_by: std::collections::BTreeMap<TeamId, u8> =
             std::collections::BTreeMap::new();
         for _ in 0..6 {
-            let Some(next) = mode.state.as_ref().unwrap().next_match() else {
+            let Some(next) = resumed.state.as_ref().unwrap().next_match() else {
                 break;
             };
             for team in [next.home, next.away] {
@@ -1518,21 +1631,72 @@ mod tests {
                     *played_by.entry(team).or_insert(0) += 1;
                 }
             }
-            mode.play_next(&world, 17, &mut book).unwrap();
+            resumed.play_next(&world, 17).unwrap();
         }
         assert!(
             played_by.values().any(|count| *count >= 2),
             "algún humano juega dos partidos: {played_by:?}"
         );
+        let book = &resumed.state.as_ref().unwrap().injuries;
         for (team, player) in &seeded {
             let Some(count) = played_by.get(team) else {
                 continue;
             };
             assert_eq!(
-                book.injury(*team, *player).map(|injury| injury.matches_out),
-                Some(3u8.saturating_sub(*count)),
+                book.injury(*team, *player)
+                    .map(|injury| injury.matches_out)
+                    .unwrap_or(0),
+                3u8.saturating_sub(*count),
                 "la baja de {team:?} se descuenta una vez por partido jugado"
             );
         }
+    }
+
+    #[test]
+    fn ladder_injuries_persist_and_are_discounted() {
+        use crate::contracts::{Injury, InjuryKind};
+
+        let world = World::sample();
+        let dir = temp_dir("ladder-injuries");
+        let mut mode = LadderMode::new();
+        mode.start(&world, None, 9).unwrap();
+        let team = mode.team(&world).unwrap();
+        let player = world.team(team).unwrap().squad[0];
+        mode.state.as_mut().unwrap().injuries.register(
+            team,
+            player,
+            Injury {
+                kind: InjuryKind::Muscle,
+                matches_out: 3,
+            },
+        );
+        mode.save(&dir).unwrap();
+
+        let mut loaded = LadderMode::new();
+        loaded.load(&dir).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(
+            loaded
+                .state
+                .as_ref()
+                .unwrap()
+                .injuries
+                .injury(team, player)
+                .map(|injury| injury.matches_out),
+            Some(3),
+            "la lesión se conserva al reanudar"
+        );
+        loaded.play_next(&world).unwrap();
+        assert_eq!(
+            loaded
+                .state
+                .as_ref()
+                .unwrap()
+                .injuries
+                .injury(team, player)
+                .map(|injury| injury.matches_out),
+            Some(2),
+            "el partido jugado descuenta la baja"
+        );
     }
 }

@@ -864,9 +864,11 @@ pub struct AppState {
     pub ladder: crate::modes::LadderMode,
     /// Torneo local de 2 a 4 humanos.
     pub local: crate::modes::LocalMode,
-    /// Parte médico en memoria de los torneos y competiciones multi-partido:
-    /// las lesiones de un partido dejan fuera de los siguientes. Se vacía al
-    /// iniciar o terminar el torneo y no se guarda (al retomar, vuelve vacío).
+    /// Parte médico en memoria de la competición jugable en ventana: las
+    /// lesiones de un partido dejan fuera de los siguientes. Se vacía al
+    /// iniciar o terminar la competición y no se guarda (al retomar, vuelve
+    /// vacío). Los modos de `rb-ui` (torneo local, escalera y draft) llevan su
+    /// propio libro dentro del estado guardado.
     pub tournament_injuries: crate::contracts::InjuryBook,
     /// La ventana debe abrir la configuración de botones del gamepad.
     pub pad_mapping_open: bool,
@@ -4614,8 +4616,6 @@ impl AppState {
             }
             Command::LocalStart => match self.local.start(&self.world) {
                 Ok(message) => {
-                    // Torneo nuevo: el parte médico arranca vacío.
-                    self.tournament_injuries.clear();
                     self.navigate(Screen::LocalTable);
                     self.info(message)
                 }
@@ -4623,31 +4623,15 @@ impl AppState {
             },
             Command::LocalPlayNext => {
                 let seed = self.next_seed();
-                match self
-                    .local
-                    .play_next(&self.world, seed, &mut self.tournament_injuries)
-                {
-                    Ok(message) => {
-                        if self.local.finished() {
-                            self.tournament_injuries.clear();
-                        }
-                        self.info(message)
-                    }
+                match self.local.play_next(&self.world, seed) {
+                    Ok(message) => self.info(message),
                     Err(error) => self.error(error),
                 }
             }
             Command::LocalPlayRound => {
                 let seed = self.next_seed();
-                match self
-                    .local
-                    .play_round(&self.world, seed, &mut self.tournament_injuries)
-                {
-                    Ok(message) => {
-                        if self.local.finished() {
-                            self.tournament_injuries.clear();
-                        }
-                        self.info(message)
-                    }
+                match self.local.play_round(&self.world, seed) {
+                    Ok(message) => self.info(message),
                     Err(error) => self.error(error),
                 }
             }
@@ -4657,8 +4641,6 @@ impl AppState {
             },
             Command::LocalLoad => match self.local.load(&self.save_dir) {
                 Ok(message) => {
-                    // El libro no se guarda: al retomar, arranca vacío.
-                    self.tournament_injuries.clear();
                     self.navigate(Screen::LocalTable);
                     self.info(message)
                 }
@@ -6113,7 +6095,7 @@ mod tests {
     }
 
     #[test]
-    fn starting_a_local_tournament_clears_the_injury_book() {
+    fn local_tournament_uses_its_own_injury_book() {
         use crate::contracts::{Injury, InjuryKind};
 
         let mut state = AppState::sample();
@@ -6127,11 +6109,20 @@ mod tests {
                 matches_out: 3,
             },
         );
+        let window_book = state.tournament_injuries.clone();
         state.run_command(Command::LocalStart);
+        // El torneo local ya no toca el parte médico de la competición en
+        // ventana: cada modo guarda el suyo.
+        assert_eq!(state.tournament_injuries, window_book);
         assert!(
-            state.tournament_injuries.is_empty(),
+            state
+                .local
+                .state
+                .as_ref()
+                .expect("el torneo quedó iniciado")
+                .injuries
+                .is_empty(),
             "un torneo nuevo arranca sin bajas"
         );
-        assert!(state.local.state.is_some(), "el torneo quedó iniciado");
     }
 }

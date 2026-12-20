@@ -4,6 +4,7 @@
 //! editor del juego pueda tocar cualquier campo sin tocar código.
 
 pub mod import;
+pub mod injury;
 pub mod international;
 pub mod jsonable;
 pub mod kit;
@@ -21,6 +22,7 @@ pub mod training;
 pub mod world;
 
 pub use import::*;
+pub use injury::{Injury, InjuryBook, InjuryKind, LONG_TERM_INJURY};
 pub use kit::*;
 pub use model::*;
 pub use formation::*;

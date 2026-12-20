@@ -42,7 +42,7 @@ use std::collections::BTreeSet;
 
 use rb_core::json::Json;
 use rb_core::rng::Rng;
-use rb_data::{CompetitionId, Player, PlayerId, Position, TeamId, World};
+use rb_data::{CompetitionId, InjuryBook, Player, PlayerId, Position, TeamId, World};
 
 use crate::knockout::KnockoutBracket;
 
@@ -699,8 +699,9 @@ impl DraftTeam {
 /// Estado completo de un draft en curso.
 ///
 /// Se puede guardar y retomar en cualquier momento: [`DraftState::to_json`]
-/// serializa especificación, pool y picks, y [`DraftState::from_json`]
-/// reconstruye los dos equipos re-aplicando los picks.
+/// serializa especificación, pool, picks y el parte médico del torneo
+/// posterior, y [`DraftState::from_json`] reconstruye los dos equipos
+/// re-aplicando los picks.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DraftState {
     pub spec: DraftSpec,
@@ -710,6 +711,10 @@ pub struct DraftState {
     pub ai: DraftTeam,
     /// Picks en orden.
     pub picks: Vec<DraftPick>,
+    /// Parte médico del torneo posterior del draft: lesiones en curso de los
+    /// equipos sintéticos. Se guarda con el draft para que las bajas sigan
+    /// aplicándose al reanudar.
+    pub injuries: InjuryBook,
 }
 
 impl DraftState {
@@ -783,6 +788,7 @@ impl DraftState {
             human: DraftTeam::new(DraftSide::Human, slots),
             ai: DraftTeam::new(DraftSide::Ai, slots),
             picks: Vec::new(),
+            injuries: InjuryBook::new(),
         })
     }
 
@@ -1136,6 +1142,7 @@ impl DraftState {
                 "picks".into(),
                 Json::Arr(self.picks.iter().map(DraftPick::to_json).collect()),
             ),
+            ("injuries".into(), self.injuries.to_json()),
         ])
     }
 
@@ -1182,6 +1189,11 @@ impl DraftState {
             human: DraftTeam::new(DraftSide::Human, slots),
             ai: DraftTeam::new(DraftSide::Ai, slots),
             picks: Vec::new(),
+            // Guardados viejos sin parte médico: libro vacío.
+            injuries: match j.get("injuries") {
+                Some(value) => InjuryBook::from_json(value)?,
+                None => InjuryBook::new(),
+            },
         };
         for pick in picks {
             state.replay_pick(pick)?;
@@ -2377,11 +2389,26 @@ mod tests {
                 }
             }
         }
+        // El parte médico del torneo posterior viaja con el draft guardado.
+        state.injuries.register(
+            TeamId(TOURNAMENT_TEAM_BASE),
+            state.human.players()[0],
+            rb_data::Injury {
+                kind: rb_data::InjuryKind::Muscle,
+                matches_out: 4,
+            },
+        );
 
         let text = state.to_json().to_string_pretty();
         let parsed = rb_core::json::parse(&text).unwrap();
         let mut back = DraftState::from_json(&parsed).unwrap();
         assert_eq!(state, back);
+        assert_eq!(
+            back.injuries
+                .injury(TeamId(TOURNAMENT_TEAM_BASE), state.human.players()[0])
+                .map(|injury| injury.matches_out),
+            Some(4)
+        );
 
         // Los dos retoman y terminan igual.
         while !state.is_finished() {
@@ -2399,6 +2426,20 @@ mod tests {
             assert_eq!(state, back);
         }
         assert!(state.squads_are_valid());
+    }
+
+    #[test]
+    fn old_saved_json_without_injuries_loads_empty() {
+        let world = draft_world();
+        let state = DraftState::start(&world, draft_spec()).unwrap();
+        let mut old = state.to_json();
+        if let Json::Obj(fields) = &mut old {
+            fields.retain(|(key, _)| key != "injuries");
+        }
+        let back = DraftState::from_json(&old).unwrap();
+        assert!(back.injuries.is_empty());
+        assert_eq!(back.spec, state.spec);
+        assert_eq!(back.pool, state.pool);
     }
 
     #[test]

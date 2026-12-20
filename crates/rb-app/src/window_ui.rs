@@ -37,6 +37,7 @@ use rb_sim::{
 };
 // La tarjeta del partido no es la tarjeta de los menús (`rb_ui::hub::CardKind`).
 use rb_sim::{CardKind as MatchCardKind, CardReason};
+use rb_ui::contracts::InjuryBookMatchExt;
 use rb_ui::hub::{CardKind, MenuCard};
 use rb_ui::main_menu::{
     ControlProfile as MenuControlProfile, Device, HintGroup, MainMenuLayout, ScreenInfo, StatusTone,
@@ -5551,11 +5552,8 @@ fn snapshot_connected_modes(
     state.navigate(Screen::LocalSetup);
     shot(fb, state, theme, dir, "local_setup")?;
     let _ = state.local.start(&state.world);
-    state.tournament_injuries.clear();
     for _ in 0..6 {
-        let _ = state
-            .local
-            .play_next(&state.world, 7, &mut state.tournament_injuries);
+        let _ = state.local.play_next(&state.world, 7);
     }
     state.navigate(Screen::LocalTable);
     shot(fb, state, theme, dir, "local_table")?;

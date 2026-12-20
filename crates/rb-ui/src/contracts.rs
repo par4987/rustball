@@ -1,9 +1,14 @@
 //! Contratos, salarios, lesiones y sanciones de los modos carrera.
 //!
-//! Estas estructuras viven en `rb-ui` (no en `rb-data`) a propósito: el modelo
-//! del mundo guarda planteles y presupuesto, pero el contrato de un jugador es
-//! estado de la carrera. Así el editor del mundo no se contamina con años
-//! restantes ni sueldos.
+//! Los contratos y el estado de disponibilidad del plantel viven en `rb-ui` (no
+//! en `rb-data`) a propósito: el modelo del mundo guarda planteles y
+//! presupuesto, pero el contrato de un jugador es estado de la carrera. Así el
+//! editor del mundo no se contamina con años restantes ni sueldos.
+//!
+//! Las lesiones ([`Injury`], [`InjuryKind`] y el [`InjuryBook`] de los torneos)
+//! sí son compartidas: viven en `rb_data::injury` porque también las usan los
+//! modos multi-partido de `rb-comp`. Acá se re-exportan con los mismos nombres y
+//! se agrega el puente con el motor de partidos ([`InjuryBookMatchExt`]).
 //!
 //! Convenciones:
 //!
@@ -17,8 +22,9 @@
 use std::collections::BTreeMap;
 
 use rb_core::json::Json;
-use rb_core::rng::Rng;
 use rb_data::{Player, PlayerId, TeamId};
+
+pub use rb_data::injury::{Injury, InjuryBook, InjuryKind, LONG_TERM_INJURY};
 
 /// Años máximos de un contrato.
 pub const CONTRACT_MAX_YEARS: u8 = 5;
@@ -26,8 +32,6 @@ pub const CONTRACT_MAX_YEARS: u8 = 5;
 pub const YELLOW_SUSPENSION_THRESHOLD: u8 = 5;
 /// Partidos de sanción por roja directa si las reglas no dicen otra cosa.
 pub const DEFAULT_RED_SUSPENSION: u8 = 1;
-/// Partidos mínimos de una lesión de largo plazo.
-pub const LONG_TERM_INJURY: u8 = 3;
 
 // ---------------------------------------------------------------------------
 // Contratos
@@ -257,130 +261,6 @@ pub fn renewal_wage(player: &Player, years: u8) -> u32 {
 }
 
 // ---------------------------------------------------------------------------
-// Lesiones
-// ---------------------------------------------------------------------------
-
-/// Tipo de lesión. El orden es de menor a mayor gravedad.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Default)]
-pub enum InjuryKind {
-    #[default]
-    Knock,
-    Muscle,
-    Ligament,
-    Fracture,
-}
-
-impl InjuryKind {
-    pub fn label(self) -> &'static str {
-        match self {
-            InjuryKind::Knock => "golpe",
-            InjuryKind::Muscle => "desgarro",
-            InjuryKind::Ligament => "ligamentos",
-            InjuryKind::Fracture => "fractura",
-        }
-    }
-
-    /// Partidos de baja típicos (mínimo, máximo) de este tipo de lesión.
-    pub fn matches_out_range(self) -> (u8, u8) {
-        match self {
-            InjuryKind::Knock => (1, 2),
-            InjuryKind::Muscle => (2, 4),
-            InjuryKind::Ligament => (4, 8),
-            InjuryKind::Fracture => (8, 14),
-        }
-    }
-}
-
-/// Lesión con partidos estimados de recuperación.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Injury {
-    pub kind: InjuryKind,
-    pub matches_out: u8,
-}
-
-impl Injury {
-    /// ¿Es de largo plazo? (3 partidos o más)
-    pub fn is_long_term(&self) -> bool {
-        self.matches_out >= LONG_TERM_INJURY
-    }
-
-    pub fn label(&self) -> String {
-        format!(
-            "{} · {} partido{}{}",
-            self.kind.label(),
-            self.matches_out,
-            if self.matches_out == 1 { "" } else { "s" },
-            if self.is_long_term() {
-                " (largo plazo)"
-            } else {
-                ""
-            }
-        )
-    }
-
-    /// Lesión determinista: la mayoría son leves y las graves son raras.
-    pub fn roll(rng: &mut Rng, risk: f32) -> Option<Self> {
-        if !rng.chance(risk.clamp(0.0, 1.0)) {
-            return None;
-        }
-        let roll = rng.next_f32();
-        let kind = if roll < 0.55 {
-            InjuryKind::Knock
-        } else if roll < 0.85 {
-            InjuryKind::Muscle
-        } else if roll < 0.96 {
-            InjuryKind::Ligament
-        } else {
-            InjuryKind::Fracture
-        };
-        let (min, max) = kind.matches_out_range();
-        Some(Self {
-            kind,
-            matches_out: rng.range_u32(min as u32, max as u32) as u8,
-        })
-    }
-
-    /// Lesión del parte médico a partir de una lesión del partido.
-    ///
-    /// Determinista, sin azar: una grave cuesta varios partidos y una leve uno.
-    /// El tipo clínico acompaña la gravedad y la baja es el mínimo del rango de
-    /// ese tipo, que es lo mismo que ya usa la carrera al sortear lesiones.
-    pub fn from_match_injury(severe: bool) -> Self {
-        let kind = if severe {
-            InjuryKind::Ligament
-        } else {
-            InjuryKind::Knock
-        };
-        let (matches_out, _) = kind.matches_out_range();
-        Self { kind, matches_out }
-    }
-
-    pub fn to_json(self) -> Json {
-        Json::Obj(vec![
-            ("kind".into(), Json::Str(self.kind.label().into())),
-            ("matches_out".into(), Json::Num(self.matches_out as f64)),
-        ])
-    }
-
-    pub fn from_json(j: &Json) -> Result<Self, String> {
-        let raw = jstr_of(j, "kind")?;
-        let kind = [
-            InjuryKind::Knock,
-            InjuryKind::Muscle,
-            InjuryKind::Ligament,
-            InjuryKind::Fracture,
-        ]
-        .into_iter()
-        .find(|kind| kind.label() == raw)
-        .ok_or_else(|| format!("lesión desconocida '{raw}'"))?;
-        Ok(Self {
-            kind,
-            matches_out: ju8_of(j, "matches_out")?,
-        })
-    }
-}
-
-// ---------------------------------------------------------------------------
 // Disponibilidad del plantel
 // ---------------------------------------------------------------------------
 
@@ -552,116 +432,21 @@ pub fn availability_penalty(available: usize) -> u8 {
     ((missing / 2) as u8).min(3)
 }
 
-/// Libro de lesiones en memoria de los torneos y competiciones multi-partido.
+/// Cierre de partido del [`InjuryBook`] con lo que reporta el motor.
 ///
-/// Es el parte médico de un torneo: guarda por equipo la lesión en curso de
-/// cada jugador (el mismo [`Injury`] que la carrera) y sobrevive entre los
-/// partidos del mismo torneo. Se vacía al iniciar o terminar el torneo.
+/// El libro vive en `rb-data`, que no depende de `rb-sim`; este trait de
+/// `rb-ui` le agrega el único método que necesita el parte médico del motor:
+/// descuenta las bajas de los equipos que jugaron y después registra las
+/// lesiones nuevas del partido (que no se descuentan en el mismo partido).
 ///
-/// No se persiste: si el torneo se guarda y se retoma, el libro vuelve vacío
-/// (limitación conocida; los guardados no cambian en esta pasada).
-///
-/// Ciclo por partido (siempre en este orden):
-///
-/// 1. antes: [`InjuryBook::unavailable_for`] da los jugadores que no pueden
-///    jugar y se excluyen de la alineación;
-/// 2. después: [`InjuryBook::record_match`] descuenta un partido a las bajas
-///    vigentes de los equipos que jugaron y registra las lesiones nuevas, que
-///    así no se descuentan en el partido en que ocurrieron.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct InjuryBook {
-    teams: BTreeMap<TeamId, BTreeMap<PlayerId, Injury>>,
+/// `teams` son los equipos cuyo parte médico se sigue (los humanos del
+/// torneo); las lesiones de otros equipos se descartan.
+pub trait InjuryBookMatchExt {
+    fn record_match(&mut self, teams: &[TeamId], injuries: &[rb_sim::MatchInjury]);
 }
 
-/// Mapa vacío compartido por [`InjuryBook::injuries`] para un equipo sin bajas.
-static NO_INJURIES: BTreeMap<PlayerId, Injury> = BTreeMap::new();
-
-impl InjuryBook {
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// Vacía el libro: al iniciar o terminar un torneo o competición.
-    pub fn clear(&mut self) {
-        self.teams.clear();
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.teams.values().all(BTreeMap::is_empty)
-    }
-
-    /// Lesiones vigentes de un equipo, por jugador.
-    pub fn injuries(&self, team: TeamId) -> &BTreeMap<PlayerId, Injury> {
-        self.teams.get(&team).unwrap_or(&NO_INJURIES)
-    }
-
-    /// Lesión vigente de un jugador, si la tiene.
-    pub fn injury(&self, team: TeamId, player: PlayerId) -> Option<Injury> {
-        self.teams
-            .get(&team)
-            .and_then(|squad| squad.get(&player))
-            .copied()
-    }
-
-    /// Jugadores del equipo que no pueden jugar el próximo partido.
-    pub fn unavailable(&self, team: TeamId) -> Vec<PlayerId> {
-        self.injuries(team)
-            .iter()
-            .filter(|(_, injury)| injury.matches_out > 0)
-            .map(|(player, _)| *player)
-            .collect()
-    }
-
-    /// Jugadores de varios equipos que no pueden jugar, sin repetir.
-    pub fn unavailable_for(&self, teams: &[TeamId]) -> Vec<PlayerId> {
-        let mut out: Vec<PlayerId> = Vec::new();
-        for team in teams {
-            for player in self.unavailable(*team) {
-                if !out.contains(&player) {
-                    out.push(player);
-                }
-            }
-        }
-        out
-    }
-
-    /// Suma una lesión conservando lo peor de cada eje: si el jugador ya tenía
-    /// una, se queda con la mayor cantidad de partidos y el tipo más grave.
-    pub fn register(&mut self, team: TeamId, player: PlayerId, injury: Injury) {
-        if injury.matches_out == 0 {
-            return;
-        }
-        let squad = self.teams.entry(team).or_default();
-        squad
-            .entry(player)
-            .and_modify(|current| {
-                current.matches_out = current.matches_out.max(injury.matches_out);
-                current.kind = current.kind.max(injury.kind);
-            })
-            .or_insert(injury);
-    }
-
-    /// Descuenta un partido a las bajas de un equipo (el equipo jugó) y da de
-    /// alta a las que se recuperaron. Un equipo sin bajas no deja rastro.
-    pub fn tick(&mut self, team: TeamId) {
-        let Some(squad) = self.teams.get_mut(&team) else {
-            return;
-        };
-        for injury in squad.values_mut() {
-            injury.matches_out = injury.matches_out.saturating_sub(1);
-        }
-        squad.retain(|_, injury| injury.matches_out > 0);
-        if squad.is_empty() {
-            self.teams.remove(&team);
-        }
-    }
-
-    /// Cierra un partido: descuenta las bajas vigentes de los equipos que lo
-    /// jugaron y después registra las lesiones nuevas que reportó el motor.
-    ///
-    /// `teams` son los equipos cuyo parte médico se sigue (los humanos del
-    /// torneo); las lesiones de otros equipos se descartan.
-    pub fn record_match(&mut self, teams: &[TeamId], injuries: &[rb_sim::MatchInjury]) {
+impl InjuryBookMatchExt for InjuryBook {
+    fn record_match(&mut self, teams: &[TeamId], injuries: &[rb_sim::MatchInjury]) {
         for team in teams {
             self.tick(*team);
         }
@@ -680,13 +465,6 @@ impl InjuryBook {
 // ---------------------------------------------------------------------------
 // JSON helpers
 // ---------------------------------------------------------------------------
-
-fn jstr_of(j: &Json, key: &str) -> Result<String, String> {
-    j.get(key)
-        .and_then(|value| value.as_str())
-        .map(|value| value.to_string())
-        .ok_or_else(|| format!("'{key}' no es texto"))
-}
 
 fn ju8_of(j: &Json, key: &str) -> Result<u8, String> {
     Ok(ju32_of(j, key)? as u8)
@@ -719,6 +497,7 @@ fn map_to_json<T>(map: &BTreeMap<PlayerId, T>, value: impl Fn(&T) -> Json) -> Js
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rb_core::rng::Rng;
     use rb_data::World;
 
     fn sample_player() -> Player {
