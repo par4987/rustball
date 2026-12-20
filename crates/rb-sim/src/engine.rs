@@ -1188,10 +1188,6 @@ pub struct MatchEngine {
     off_ball_intents: [Vec<std::cell::Cell<offball::AttackIntentState>>; 2],
     /// Tipo de partido: amistoso (lesiones raras) o competición.
     match_kind: injury::MatchKind,
-    /// Parte médico que venía de antes del partido (lo carga la carrera).
-    injury_list: injury::InjuryList,
-    /// Lesiones nuevas de este partido, en orden de producción.
-    match_injuries: Vec<injury::InjuryRecord>,
     /// Contactos físicos entre jugadores registrados en el partido: la
     /// repetición de una tarjeta puede mostrar los cuerpos que chocaron.
     contacts: Vec<PlayerContact>,
@@ -1341,8 +1337,6 @@ impl MatchEngine {
             pitch_control_timer: 0.0,
             off_ball_intents,
             match_kind: injury::MatchKind::Competitive,
-            injury_list: injury::InjuryList::new(),
-            match_injuries: Vec::new(),
             contacts: Vec::new(),
             playbooks: [PlayLibrary::new(), PlayLibrary::new()],
             play_assignments: [PlayAssignments::new(), PlayAssignments::new()],
@@ -1465,48 +1459,6 @@ impl MatchEngine {
         } else {
             injury::MatchKind::Competitive
         };
-    }
-
-    /// Parte médico previo al partido (bajas de la carrera).
-    pub fn injury_list(&self) -> &injury::InjuryList {
-        &self.injury_list
-    }
-
-    /// Carga el parte médico de la carrera. Los jugadores en cancha que
-    /// figuran de baja arrastran su lesión al partido: la grave fuerza el
-    /// cambio, la leve lo deja mermado.
-    pub fn set_injury_list(&mut self, list: injury::InjuryList) {
-        self.injury_list = list;
-        for team in 0..2 {
-            for index in 0..self.teams[team].players.len() {
-                let player_id = self.teams[team].players[index].player_id;
-                let Some(record) = self.injury_list.record(player_id) else {
-                    continue;
-                };
-                if record.is_healed() {
-                    continue;
-                }
-                let level = if record.kind.forces_substitution() { 2 } else { 1 };
-                let current = self.teams[team].players[index].injury;
-                self.teams[team].players[index].injury = current.max(level);
-            }
-        }
-    }
-
-    /// Lesiones nuevas producidas en este partido, en orden cronológico.
-    pub fn match_injury_report(&self) -> &[injury::InjuryRecord] {
-        &self.match_injuries
-    }
-
-    /// Parte médico para guardar al terminar: las bajas previas más las
-    /// lesiones de este partido. No descuenta partidos; eso lo hace
-    /// [`injury::InjuryList::advance_match`] en la carrera.
-    pub fn post_match_injury_list(&self) -> injury::InjuryList {
-        let mut list = self.injury_list.clone();
-        for record in &self.match_injuries {
-            list.register(*record);
-        }
-        list
     }
 
     /// Métricas de la IA sin balón del partido.
@@ -10358,18 +10310,6 @@ impl MatchEngine {
         self.stats.injuries[team] += 1;
         self.add_stoppage(if severe { 30.0 } else { 15.0 });
         let pid = self.player_id(team, player);
-        // La lesión queda en el parte médico del partido para que la carrera
-        // la guarde: leve = molestia, grave = varios partidos de baja.
-        let kind = if severe {
-            injury::InjuryKind::Serious
-        } else {
-            injury::InjuryKind::Minor
-        };
-        let matches_out = kind.matches_out(self.rng.next_f32());
-        self.match_injuries.push(
-            injury::InjuryRecord::new(pid, Some(self.team_id(team)), kind, matches_out)
-                .with_minute(self.clock.minute()),
-        );
         self.event(MatchEventKind::Injury {
             team: self.team_id(team),
             player: pid,
@@ -23329,70 +23269,6 @@ mod tests {
             "la IA debe rotar al cansado"
         );
         assert!(!e.teams[0].players[tired].on_pitch);
-    }
-
-    #[test]
-    fn a_match_injury_is_saved_in_the_persistent_medical_list() {
-        let mut e = engine(CompetitionRules::standard(), 41);
-        e.phase = MatchPhase::Playing;
-        let index = e.teams[0]
-            .on_pitch_indices()
-            .into_iter()
-            .find(|i| !e.teams[0].players[*i].is_goalkeeper())
-            .unwrap();
-        let player_id = e.teams[0].players[index].player_id;
-        assert!(e.injure_player(0, index, true));
-        let report = e.match_injury_report();
-        assert_eq!(report.len(), 1, "una lesión deja un registro");
-        assert_eq!(report[0].player, player_id);
-        assert_eq!(report[0].kind, injury::InjuryKind::Serious);
-        assert!(report[0].matches_remaining >= 3, "{:?}", report[0]);
-
-        // El parte médico sobrevive al partido y se recupera tras la baja.
-        let mut list = e.post_match_injury_list();
-        assert!(!list.is_available(player_id));
-        let remaining = list.matches_remaining(player_id);
-        for _ in 0..remaining {
-            list.advance_match();
-        }
-        assert!(list.is_available(player_id), "cumplida la baja, se recupera");
-        // Guardar y cargar no pierde nada.
-        assert_eq!(
-            injury::InjuryList::from_entries(&e.post_match_injury_list().entries()),
-            e.post_match_injury_list()
-        );
-    }
-
-    #[test]
-    fn a_preexisting_injury_reaches_the_pitch_and_forces_a_substitution() {
-        let mut e = engine(CompetitionRules::standard(), 412);
-        e.phase = MatchPhase::Playing;
-        let index = e.teams[0]
-            .on_pitch_indices()
-            .into_iter()
-            .find(|i| !e.teams[0].players[*i].is_goalkeeper())
-            .unwrap();
-        let player_id = e.teams[0].players[index].player_id;
-        let mut list = injury::InjuryList::new();
-        list.register(injury::InjuryRecord::new(
-            player_id,
-            Some(e.teams[0].team_id),
-            injury::InjuryKind::Serious,
-            3,
-        ));
-        e.set_injury_list(list);
-        assert_eq!(e.teams[0].players[index].injury, 2);
-        assert!(e.teams[0].players[index].must_leave());
-        for p in e.teams[0].players.iter_mut() {
-            if p.on_pitch && !p.is_goalkeeper() {
-                p.stamina = 0.95;
-            }
-        }
-        let subs_before = e.teams[0].subs_used;
-        e.sub_check_timer = 0.0;
-        e.update_substitutions(1.0);
-        assert!(e.teams[0].subs_used > subs_before);
-        assert!(!e.teams[0].players[index].on_pitch);
     }
 
     #[test]
