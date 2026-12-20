@@ -14,6 +14,9 @@ use rb_core::math::Vec2;
 use rb_core::rng::Rng;
 use rb_data::{PhysicsSettings, PlayerId, TeamId, World};
 
+pub use rb_data::training::TrainingDifficulty as Difficulty;
+pub use rb_data::training::{Medal, TrainingDrill};
+
 use crate::ball::{MatchBall, PlayerRef};
 use crate::geometry::{self, GoalSide};
 use crate::input::PlayerInput;
@@ -24,169 +27,76 @@ pub const SESSION_SECONDS: f32 = 60.0;
 /// Semilla por defecto: explícita y reproducible (nunca el reloj).
 pub const DEFAULT_TRAINING_SEED: u64 = 0x5EED_2017;
 
-/// Ejercicios de la academia.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub enum TrainingDrill {
-    Shooting,
-    FreeKick,
-    Passing,
-    Dribbling,
-    Sprint,
-    Goalkeeping,
-    /// Definición desde el punto penal contra el arquero.
-    Penalty,
-    /// Remate con rivales que se acercan a presionar.
-    FinishingPressure,
-    /// Cancha libre: sin reloj, se reinicia a mano.
-    FreeArena,
-}
-
-impl TrainingDrill {
-    pub const ALL: [TrainingDrill; 9] = [
-        TrainingDrill::Shooting,
-        TrainingDrill::FreeKick,
-        TrainingDrill::Passing,
-        TrainingDrill::Dribbling,
-        TrainingDrill::Sprint,
-        TrainingDrill::Goalkeeping,
-        TrainingDrill::Penalty,
-        TrainingDrill::FinishingPressure,
-        TrainingDrill::FreeArena,
-    ];
-
-    pub fn label(self) -> &'static str {
-        match self {
-            TrainingDrill::Shooting => "Remate",
-            TrainingDrill::FreeKick => "Tiro libre",
-            TrainingDrill::Passing => "Pases",
-            TrainingDrill::Dribbling => "Gambeta",
-            TrainingDrill::Sprint => "Velocidad",
-            TrainingDrill::Goalkeeping => "Arquero",
-            TrainingDrill::Penalty => "Penal",
-            TrainingDrill::FinishingPressure => "Definición con presión",
-            TrainingDrill::FreeArena => "Arena libre",
-        }
-    }
-
-    /// Duración por defecto: la arena libre no tiene reloj.
-    pub fn default_duration(self) -> Option<f32> {
-        match self {
-            TrainingDrill::FreeArena => None,
-            _ => Some(SESSION_SECONDS),
-        }
-    }
-
-    pub fn is_timed_by_default(self) -> bool {
-        self.default_duration().is_some()
-    }
-
-    fn uses_goalkeeper(self) -> bool {
-        matches!(
-            self,
-            TrainingDrill::Shooting
-                | TrainingDrill::FreeKick
-                | TrainingDrill::Goalkeeping
-                | TrainingDrill::Penalty
-                | TrainingDrill::FinishingPressure
-        )
+/// Duración por defecto de un ejercicio: la arena libre no tiene reloj.
+pub fn default_duration(drill: TrainingDrill) -> Option<f32> {
+    match drill {
+        TrainingDrill::FreeArena => None,
+        _ => Some(SESSION_SECONDS),
     }
 }
 
-/// Exigencia de la sesión: cambia el escenario y los umbrales de medalla.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
-pub enum Difficulty {
-    Easy,
-    #[default]
-    Normal,
-    Hard,
+/// ¿El ejercicio compite contra el reloj?
+pub fn is_timed_by_default(drill: TrainingDrill) -> bool {
+    default_duration(drill).is_some()
 }
 
-impl Difficulty {
-    pub const ALL: [Difficulty; 3] = [Difficulty::Easy, Difficulty::Normal, Difficulty::Hard];
+fn uses_goalkeeper(drill: TrainingDrill) -> bool {
+    matches!(
+        drill,
+        TrainingDrill::Shooting
+            | TrainingDrill::FreeKick
+            | TrainingDrill::Goalkeeping
+            | TrainingDrill::Penalty
+            | TrainingDrill::FinishingPressure
+    )
+}
 
-    pub fn label(self) -> &'static str {
-        match self {
-            Difficulty::Easy => "Fácil",
-            Difficulty::Normal => "Normal",
-            Difficulty::Hard => "Difícil",
-        }
-    }
-
-    /// Multiplicador de los umbrales de medalla: más difícil, más exigencia.
-    pub fn threshold_scale(self) -> f32 {
-        match self {
-            Difficulty::Easy => 0.8,
-            Difficulty::Normal => 1.0,
-            Difficulty::Hard => 1.25,
-        }
-    }
-
-    fn keeper_scale(self) -> f32 {
-        match self {
-            Difficulty::Easy => 0.8,
-            Difficulty::Normal => 1.0,
-            Difficulty::Hard => 1.2,
-        }
-    }
-
-    fn gate_radius_scale(self) -> f32 {
-        match self {
-            Difficulty::Easy => 1.15,
-            Difficulty::Normal => 1.0,
-            Difficulty::Hard => 0.85,
-        }
-    }
-
-    fn pressure_defenders(self) -> usize {
-        match self {
-            Difficulty::Easy => 1,
-            Difficulty::Normal => 2,
-            Difficulty::Hard => 3,
-        }
-    }
-
-    fn pressure_speed_scale(self) -> f32 {
-        match self {
-            Difficulty::Easy => 0.85,
-            Difficulty::Normal => 1.0,
-            Difficulty::Hard => 1.15,
-        }
-    }
-
-    fn machine_shot_scale(self) -> f32 {
-        match self {
-            Difficulty::Easy => 0.85,
-            Difficulty::Normal => 1.0,
-            Difficulty::Hard => 1.15,
-        }
+/// Multiplicador de los umbrales de medalla: más difícil, más exigencia.
+pub fn threshold_scale(difficulty: Difficulty) -> f32 {
+    match difficulty {
+        Difficulty::Easy => 0.8,
+        Difficulty::Normal => 1.0,
+        Difficulty::Hard => 1.25,
     }
 }
 
-/// Medalla de una sesión. El orden de declaración es el orden de valor.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub enum Medal {
-    Bronze,
-    Silver,
-    Gold,
+fn keeper_scale(difficulty: Difficulty) -> f32 {
+    match difficulty {
+        Difficulty::Easy => 0.8,
+        Difficulty::Normal => 1.0,
+        Difficulty::Hard => 1.2,
+    }
 }
 
-impl Medal {
-    pub const ALL: [Medal; 3] = [Medal::Bronze, Medal::Silver, Medal::Gold];
-
-    pub fn label(self) -> &'static str {
-        match self {
-            Medal::Bronze => "Bronce",
-            Medal::Silver => "Plata",
-            Medal::Gold => "Oro",
-        }
+fn gate_radius_scale(difficulty: Difficulty) -> f32 {
+    match difficulty {
+        Difficulty::Easy => 1.15,
+        Difficulty::Normal => 1.0,
+        Difficulty::Hard => 0.85,
     }
+}
 
-    pub fn stars(self) -> u8 {
-        match self {
-            Medal::Bronze => 1,
-            Medal::Silver => 2,
-            Medal::Gold => 3,
-        }
+fn pressure_defenders(difficulty: Difficulty) -> usize {
+    match difficulty {
+        Difficulty::Easy => 1,
+        Difficulty::Normal => 2,
+        Difficulty::Hard => 3,
+    }
+}
+
+fn pressure_speed_scale(difficulty: Difficulty) -> f32 {
+    match difficulty {
+        Difficulty::Easy => 0.85,
+        Difficulty::Normal => 1.0,
+        Difficulty::Hard => 1.15,
+    }
+}
+
+fn machine_shot_scale(difficulty: Difficulty) -> f32 {
+    match difficulty {
+        Difficulty::Easy => 0.85,
+        Difficulty::Normal => 1.0,
+        Difficulty::Hard => 1.15,
     }
 }
 
@@ -207,7 +117,7 @@ pub fn base_medal_thresholds(drill: TrainingDrill) -> [u32; 3] {
 
 /// Umbrales (bronce, plata, oro) de un ejercicio según la dificultad.
 pub fn medal_thresholds(drill: TrainingDrill, difficulty: Difficulty) -> [u32; 3] {
-    let scale = difficulty.threshold_scale();
+    let scale = threshold_scale(difficulty);
     let base = base_medal_thresholds(drill);
     let mut thresholds = [
         (base[0] as f32 * scale).round() as u32,
@@ -248,7 +158,7 @@ impl TrainingSpec {
     pub fn new(drill: TrainingDrill) -> Self {
         Self {
             drill,
-            duration: drill.default_duration(),
+            duration: default_duration(drill),
             seed: DEFAULT_TRAINING_SEED,
             difficulty: Difficulty::Normal,
         }
@@ -478,7 +388,7 @@ impl TrainingEngine {
         let mut engine = Self {
             drill,
             player: chosen,
-            goalkeeper: if drill.uses_goalkeeper() && drill != TrainingDrill::Goalkeeping {
+            goalkeeper: if uses_goalkeeper(drill) && drill != TrainingDrill::Goalkeeping {
                 goalkeeper_data
             } else {
                 None
@@ -640,7 +550,7 @@ impl TrainingEngine {
                 self.player.pos = Vec2::new(40.0, 34.0);
                 self.ball.pos = self.player.pos + Vec2::new(0.6, 0.0);
                 self.player.facing = Vec2::X;
-                let radius = 2.6 * self.difficulty.gate_radius_scale();
+                let radius = 2.6 * gate_radius_scale(self.difficulty);
                 for _ in 0..5 {
                     self.gates.push(TrainingGate {
                         pos: Vec2::new(
@@ -661,7 +571,7 @@ impl TrainingEngine {
                 } else {
                     7
                 };
-                let radius = 2.4 * self.difficulty.gate_radius_scale();
+                let radius = 2.4 * gate_radius_scale(self.difficulty);
                 for i in 0..gates {
                     self.gates.push(TrainingGate {
                         pos: Vec2::new(34.0 + i as f32 * 8.0, if i % 2 == 0 { 22.0 } else { 46.0 }),
@@ -686,7 +596,7 @@ impl TrainingEngine {
                 self.player.pos = Vec2::new(74.0, 34.0);
                 self.player.facing = Vec2::X;
                 self.ball.pos = self.player.pos + Vec2::new(0.6, 0.0);
-                let count = self.difficulty.pressure_defenders();
+                let count = pressure_defenders(self.difficulty);
                 for i in 0..count {
                     let mut defender = self.player.clone();
                     defender.number = (i + 2) as u8;
@@ -796,7 +706,7 @@ impl TrainingEngine {
         }
 
         if self.drill == TrainingDrill::FinishingPressure {
-            let scale = self.difficulty.pressure_speed_scale();
+            let scale = pressure_speed_scale(self.difficulty);
             for defender in self.wall.iter_mut() {
                 defender.target = self.player.pos;
                 defender.sprint = true;
@@ -871,7 +781,7 @@ impl TrainingEngine {
         if self.ball.speed() > 5.0 && self.ball.height < 2.2 && self.ball.pos.distance(gk.pos) < 1.9
         {
             let chance = ((0.35 + gk.attributes.gk_reflexes as f32 / 240.0)
-                * self.difficulty.keeper_scale())
+                * keeper_scale(self.difficulty))
             .clamp(0.2, 0.9);
             if self.rng.chance(chance) {
                 let away = (self.ball.pos - goal).normalized_or(Vec2::X);
@@ -1037,7 +947,7 @@ impl TrainingEngine {
             self.ball.vertical_velocity = 0.0;
             self.ball.velocity = (target - from).normalized_or(Vec2::X)
                 * self.rng.range_f32(20.0, 28.0)
-                * self.difficulty.machine_shot_scale();
+                * machine_shot_scale(self.difficulty);
             self.attempts += 1;
         }
         self.ball.step(dt, &self.physics);
@@ -1253,7 +1163,7 @@ mod tests {
         for drill in TrainingDrill::ALL {
             let engine = training(drill, 1);
             assert!(!engine.finished(), "{drill:?} arrancó terminado");
-            match drill.default_duration() {
+            match default_duration(drill) {
                 Some(duration) => assert!(
                     (engine.time_left - duration).abs() < 1e-3,
                     "{drill:?}: {} vs {duration}",

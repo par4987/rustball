@@ -121,14 +121,16 @@ editar y serializar (`crates/rb-data/src/lib.rs:1-4`).
 | `stadium` | modelo de estadio: gradas, asientos, techo, césped, instalaciones, mejoras, economía e hinchada | `crates/rb-data/src/stadium.rs:262`, `:649`, `:732` |
 | `lifecycle` | desarrollo, retiro y camada de juveniles entre temporadas | `crates/rb-data/src/lifecycle.rs:159`, `:192`, `:1015` |
 | `positions` | posiciones secundarias: afinidad entre puestos, consultas y generación determinista | `crates/rb-data/src/positions.rs` |
+| `kit` | identidad y resolución de equipaciones: color (`Rgb`, `Lab`, ΔE00), alternativas, elección de los cuatro kits del partido y del árbitro | `crates/rb-data/src/kit.rs` |
+| `training` | catálogo único de entrenamiento compartido con `rb-sim` y `rb-ui`: `TrainingDrill`, `TrainingDifficulty` y `Medal` | `crates/rb-data/src/training.rs` |
 | `sample` | mundo de ejemplo determinista (`World::sample`) | `crates/rb-data/src/sample.rs`; `crates/rb-data/src/world.rs:75-77` |
-| `league_data`, `pyramid`, `presets`, `international`, `modern` | datos y construcción de ligas, pirámide de competiciones, presets, selecciones y equipos modernos | declarados en `crates/rb-data/src/lib.rs:6-18` |
+| `league_data`, `pyramid`, `presets`, `international`, `modern` | datos y construcción de ligas, pirámide de competiciones, presets, selecciones y equipos modernos | declarados en `crates/rb-data/src/lib.rs:6-21` |
 | `import` | importación de planteles desde JSON/CSV provistos por el usuario | `crates/rb-data/src/import.rs:85`, `:149` |
 | `jsonable` | macros y helpers de serialización (`impl_json_struct!`, `field`) | `crates/rb-data/src/jsonable.rs:10`, `:19` |
 
 `league_data` es el único módulo privado (`mod league_data` en
-`crates/rb-data/src/lib.rs:9`); el resto es público y se reexporta en
-`crates/rb-data/src/lib.rs:20-24`.
+`crates/rb-data/src/lib.rs:10`); el resto es público y se reexporta en
+`crates/rb-data/src/lib.rs:23-28`.
 
 `World` es la fuente de verdad del juego: se guarda y carga como JSON y es lo
 que edita el editor (`crates/rb-data/src/world.rs:39-52`).

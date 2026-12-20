@@ -1,74 +1,67 @@
 //! Modo entrenamiento: ejercicios cortos y deterministas para practicar.
+//!
+//! El catálogo de ejercicios es único y vive en [`rb_data::training`]: este
+//! módulo lo re-exporta tal cual y sólo agrega lo que es propio de la UI (el
+//! atributo principal y la posición sugerida de cada ejercicio). La sesión
+//! simple no juega física: simula intentos con una semilla estable derivada de
+//! la clave del ejercicio, no de su posición en el enum.
 
 use rb_core::rng::Rng;
 use rb_data::{Player, PlayerId, Position};
 
-/// Ejercicio disponible.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum TrainingDrill {
-    Shooting,
-    Passing,
-    Dribbling,
-    FreeKick,
-    Sprint,
-    Goalkeeping,
+use crate::editor::AttributeKind;
+
+pub use rb_data::training::TrainingDrill;
+
+/// Catálogo completo, en el orden del catálogo común.
+///
+/// El modo simple no filtra ejercicios: los nueve tienen metadatos de UI y la
+/// sesión jugable de `rb-sim` implementa los nueve, así que mantener un
+/// subconjunto aparte sólo volvería a dividir el catálogo.
+pub const TRAINING_DRILLS: [TrainingDrill; 9] = TrainingDrill::ALL;
+
+/// Atributo principal del ejercicio.
+pub fn primary_attribute(drill: TrainingDrill) -> AttributeKind {
+    use AttributeKind::*;
+    match drill {
+        TrainingDrill::Shooting => Finishing,
+        TrainingDrill::FreeKick => Shooting,
+        TrainingDrill::Passing => Passing,
+        TrainingDrill::Dribbling => Dribbling,
+        TrainingDrill::Sprint => Pace,
+        TrainingDrill::Goalkeeping => GkReflexes,
+        TrainingDrill::Penalty => Finishing,
+        TrainingDrill::FinishingPressure => Finishing,
+        TrainingDrill::FreeArena => BallControl,
+    }
 }
 
-pub const TRAINING_DRILLS: [TrainingDrill; 6] = [
-    TrainingDrill::Shooting,
-    TrainingDrill::Passing,
-    TrainingDrill::Dribbling,
-    TrainingDrill::FreeKick,
-    TrainingDrill::Sprint,
-    TrainingDrill::Goalkeeping,
-];
-
-impl TrainingDrill {
-    pub fn label(self) -> &'static str {
-        match self {
-            TrainingDrill::Shooting => "Remate",
-            TrainingDrill::Passing => "Pases",
-            TrainingDrill::Dribbling => "Gambeta",
-            TrainingDrill::FreeKick => "Tiro libre",
-            TrainingDrill::Sprint => "Velocidad",
-            TrainingDrill::Goalkeeping => "Arquero",
-        }
+/// Posición sugerida para el ejercicio.
+pub fn suggested_position(drill: TrainingDrill) -> Position {
+    match drill {
+        TrainingDrill::Shooting | TrainingDrill::FreeKick => Position::Cf,
+        TrainingDrill::Passing => Position::Cmf,
+        TrainingDrill::Dribbling => Position::Amf,
+        TrainingDrill::Sprint => Position::Rwf,
+        TrainingDrill::Goalkeeping => Position::Gk,
+        TrainingDrill::Penalty | TrainingDrill::FinishingPressure => Position::Cf,
+        TrainingDrill::FreeArena => Position::Cmf,
     }
+}
 
-    pub fn description(self) -> &'static str {
-        match self {
-            TrainingDrill::Shooting => "Definí al ángulo: cuenta la definición y el remate.",
-            TrainingDrill::Passing => "Rondos de precisión: cuenta el pase y la visión.",
-            TrainingDrill::Dribbling => "Eludí rivales: cuenta la gambeta y el control.",
-            TrainingDrill::FreeKick => "Barrera y efecto: cuenta el remate y la visión.",
-            TrainingDrill::Sprint => "Arranque y velocidad sostenida: ritmo y aceleración.",
-            TrainingDrill::Goalkeeping => "Voladas y manos: reflejos y manos del arquero.",
-        }
-    }
-
-    /// Atributo principal del ejercicio.
-    pub fn primary_attribute(self) -> crate::editor::AttributeKind {
-        use crate::editor::AttributeKind::*;
-        match self {
-            TrainingDrill::Shooting => Finishing,
-            TrainingDrill::Passing => Passing,
-            TrainingDrill::Dribbling => Dribbling,
-            TrainingDrill::FreeKick => Shooting,
-            TrainingDrill::Sprint => Pace,
-            TrainingDrill::Goalkeeping => GkReflexes,
-        }
-    }
-
-    /// Posición sugerida para el ejercicio.
-    pub fn suggested_position(self) -> Position {
-        match self {
-            TrainingDrill::Shooting | TrainingDrill::FreeKick => Position::Cf,
-            TrainingDrill::Passing => Position::Cmf,
-            TrainingDrill::Dribbling => Position::Amf,
-            TrainingDrill::Sprint => Position::Rwf,
-            TrainingDrill::Goalkeeping => Position::Gk,
-        }
-    }
+/// Semilla estable del ejercicio dentro de un intento.
+///
+/// Sale de la clave del catálogo (FNV-1a de 64 bits), no del discriminante del
+/// enum: ampliar o reordenar las variantes no cambia los resultados de una
+/// sesión reproducible. Antes se usaba `drill as u64`, que se movía con el
+/// orden del enum.
+fn drill_seed(drill: TrainingDrill) -> u64 {
+    const OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+    const PRIME: u64 = 0x0000_0100_0000_01b3;
+    drill
+        .key()
+        .bytes()
+        .fold(OFFSET, |hash, byte| (hash ^ u64::from(byte)).wrapping_mul(PRIME))
 }
 
 /// Resultado de un intento.
@@ -133,10 +126,11 @@ impl TrainingSession {
         let Some(player) = player else {
             return 60;
         };
-        let primary = self.drill.primary_attribute().get(&player.attributes) as i32;
-        let position_bonus = if player.position == self.drill.suggested_position() {
+        let primary = primary_attribute(self.drill).get(&player.attributes) as i32;
+        let suggested = suggested_position(self.drill);
+        let position_bonus = if player.position == suggested {
             8
-        } else if player.position.line() == self.drill.suggested_position().line() {
+        } else if player.position.line() == suggested.line() {
             3
         } else {
             0
@@ -149,7 +143,7 @@ impl TrainingSession {
         let ability = self.ability(player) as f32;
         let mut rng = Rng::from_parts(
             self.seed,
-            (self.attempts as u64 + 1) * 0x9E37_79B9 + self.drill as u64,
+            (self.attempts as u64 + 1) * 0x9E37_79B9 + drill_seed(self.drill),
         );
         let chance = (0.15 + ability / 130.0).clamp(0.2, 0.9);
         let success = rng.chance(chance);
@@ -162,20 +156,26 @@ impl TrainingSession {
         let text = if success {
             match self.drill {
                 TrainingDrill::Shooting => "¡Gol al ángulo!",
+                TrainingDrill::FreeKick => "¡Tiro libre al ángulo!",
                 TrainingDrill::Passing => "Pase filtrado perfecto.",
                 TrainingDrill::Dribbling => "Caño y salida limpia.",
-                TrainingDrill::FreeKick => "¡Tiro libre al ángulo!",
                 TrainingDrill::Sprint => "Arranque explosivo.",
                 TrainingDrill::Goalkeeping => "¡Volada y atajada!",
+                TrainingDrill::Penalty => "¡Penal convertido!",
+                TrainingDrill::FinishingPressure => "¡Definición bajo presión!",
+                TrainingDrill::FreeArena => "¡Gol en la arena!",
             }
         } else {
             match self.drill {
                 TrainingDrill::Shooting => "Remate desviado.",
+                TrainingDrill::FreeKick => "La barrera despejó.",
                 TrainingDrill::Passing => "Pase interceptado.",
                 TrainingDrill::Dribbling => "Te sacaron la pelota.",
-                TrainingDrill::FreeKick => "La barrera despejó.",
                 TrainingDrill::Sprint => "Te ganaron la posición.",
                 TrainingDrill::Goalkeeping => "La pelota se te escapó.",
+                TrainingDrill::Penalty => "El arquero lo atajó.",
+                TrainingDrill::FinishingPressure => "Te presionaron y fallaste.",
+                TrainingDrill::FreeArena => "La pelota se fue.",
             }
         }
         .to_string();
@@ -212,13 +212,51 @@ mod tests {
     use super::*;
     use rb_data::World;
 
+    /// FNV-1a de 64 bits, reimplementado acá como especificación: la semilla de
+    /// la sesión depende de la clave del ejercicio, no de su variante.
+    fn fnv1a(text: &str) -> u64 {
+        let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+        for byte in text.bytes() {
+            hash ^= u64::from(byte);
+            hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        hash
+    }
+
     #[test]
     fn drills_have_metadata() {
         for drill in TRAINING_DRILLS {
             assert!(!drill.label().is_empty());
             assert!(!drill.description().is_empty());
-            assert!(!drill.primary_attribute().label().is_empty());
+            assert!(!primary_attribute(drill).label().is_empty());
+            assert!(Position::ALL.contains(&suggested_position(drill)));
         }
+    }
+
+    #[test]
+    fn ui_catalog_is_the_sim_catalog() {
+        assert_eq!(TRAINING_DRILLS.len(), rb_sim::TrainingDrill::ALL.len());
+        for (ui, sim) in TRAINING_DRILLS.into_iter().zip(rb_sim::TrainingDrill::ALL) {
+            assert_eq!(ui.key(), sim.key());
+            assert_eq!(ui.label(), sim.label());
+            assert_eq!(ui.description(), sim.description());
+            assert_eq!(format!("{ui:?}"), format!("{sim:?}"));
+        }
+    }
+
+    #[test]
+    fn attempt_seed_is_key_based_not_variant_index() {
+        for drill in TrainingDrill::ALL {
+            assert_eq!(drill_seed(drill), fnv1a(drill.key()));
+        }
+        let mut seeds: Vec<u64> = TrainingDrill::ALL
+            .iter()
+            .map(|drill| drill_seed(*drill))
+            .collect();
+        let total = seeds.len();
+        seeds.sort_unstable();
+        seeds.dedup();
+        assert_eq!(seeds.len(), total, "claves distintas, semillas distintas");
     }
 
     #[test]

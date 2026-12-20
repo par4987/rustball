@@ -20187,18 +20187,6 @@ fn render_lineup_editor(
 // Entrenamiento jugable
 // ---------------------------------------------------------------------------
 
-fn map_training_drill(drill: rb_ui::TrainingDrill) -> rb_sim::TrainingDrill {
-    use rb_ui::TrainingDrill as Ui;
-    match drill {
-        Ui::Shooting => rb_sim::TrainingDrill::Shooting,
-        Ui::Passing => rb_sim::TrainingDrill::Passing,
-        Ui::Dribbling => rb_sim::TrainingDrill::Dribbling,
-        Ui::FreeKick => rb_sim::TrainingDrill::FreeKick,
-        Ui::Sprint => rb_sim::TrainingDrill::Sprint,
-        Ui::Goalkeeping => rb_sim::TrainingDrill::Goalkeeping,
-    }
-}
-
 fn training_mode(
     state: &mut AppState,
     window: &mut Window,
@@ -20233,7 +20221,7 @@ fn training_mode(
             fb,
             world,
             team,
-            map_training_drill(drill),
+            drill,
             player_id,
             seed,
             audio,

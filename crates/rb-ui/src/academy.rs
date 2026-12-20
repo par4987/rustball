@@ -12,7 +12,7 @@
 
 use rb_sim::{Difficulty, Medal, TrainingDrill, TrainingResult, TrainingSpec};
 
-use crate::profile::{AcademyRecord, LocalProfile, Medal as ProfileMedal};
+use crate::profile::{AcademyRecord, LocalProfile};
 
 /// Duraciones ofrecidas para los ejercicios con reloj, en segundos.
 pub const ACADEMY_DURATIONS: [f32; 4] = [30.0, 60.0, 90.0, 120.0];
@@ -87,7 +87,7 @@ impl AcademySetup {
     /// Duraciones disponibles para el ejercicio elegido: la arena libre solo
     /// tiene «sin reloj».
     pub fn duration_options(&self) -> Vec<Option<f32>> {
-        if self.drill.is_timed_by_default() {
+        if rb_sim::is_timed_by_default(self.drill) {
             ACADEMY_DURATIONS.into_iter().map(Some).collect()
         } else {
             vec![None]
@@ -153,7 +153,7 @@ impl AcademySetup {
 
     /// Línea con los umbrales de medalla (o el aviso de arena libre).
     pub fn thresholds_line(&self) -> String {
-        if !self.drill.is_timed_by_default() {
+        if !rb_sim::is_timed_by_default(self.drill) {
             return "Arena libre: sin reloj ni medallas; terminá cuando quieras.".into();
         }
         let [bronze, silver, gold] = self.thresholds();
@@ -183,7 +183,7 @@ impl AcademySetup {
                 record.best_stars,
                 record
                     .medal
-                    .map(ProfileMedal::label)
+                    .map(Medal::label)
                     .unwrap_or("sin medalla")
             ),
             None => "Tu récord: todavía sin sesiones en esta combinación.".into(),
@@ -209,8 +209,8 @@ impl AcademySetup {
     ) -> AcademyResult {
         let key = self.record_key();
         let previous = profile.academy_record(&key).copied();
-        let medal = result.medal.map(profile_medal);
-        let improved = profile.record_academy_result(&key, result.score, result.stars, medal);
+        let improved =
+            profile.record_academy_result(&key, result.score, result.stars, result.medal);
         profile.record_training_result(self.drill.label(), result.score, result.medal.is_some());
         let best = profile.academy_record(&key).copied().unwrap_or_default();
         AcademyResult {
@@ -294,34 +294,12 @@ pub fn stars_ascii(stars: u8) -> String {
 
 /// Clave estable de un ejercicio (sin depender de la etiqueta traducida).
 pub fn drill_key(drill: TrainingDrill) -> &'static str {
-    match drill {
-        TrainingDrill::Shooting => "shooting",
-        TrainingDrill::FreeKick => "free-kick",
-        TrainingDrill::Passing => "passing",
-        TrainingDrill::Dribbling => "dribbling",
-        TrainingDrill::Sprint => "sprint",
-        TrainingDrill::Goalkeeping => "goalkeeping",
-        TrainingDrill::Penalty => "penalty",
-        TrainingDrill::FinishingPressure => "finishing-pressure",
-        TrainingDrill::FreeArena => "free-arena",
-    }
+    drill.key()
 }
 
 /// Clave estable de una dificultad.
 pub fn difficulty_key(difficulty: Difficulty) -> &'static str {
-    match difficulty {
-        Difficulty::Easy => "easy",
-        Difficulty::Normal => "normal",
-        Difficulty::Hard => "hard",
-    }
-}
-
-fn profile_medal(medal: Medal) -> ProfileMedal {
-    match medal {
-        Medal::Bronze => ProfileMedal::Bronze,
-        Medal::Silver => ProfileMedal::Silver,
-        Medal::Gold => ProfileMedal::Gold,
-    }
+    difficulty.key()
 }
 
 /// Avanza `delta` posiciones con vuelta en una lista de `len`.
@@ -415,7 +393,7 @@ mod tests {
 
         let record = profile.academy_record(&setup.record_key()).unwrap();
         assert_eq!(record.best_score, 500);
-        assert_eq!(record.medal, Some(ProfileMedal::Gold));
+        assert_eq!(record.medal, Some(Medal::Gold));
         // También suma al récord de entrenamiento de la actividad.
         assert_eq!(
             profile
@@ -436,7 +414,7 @@ mod tests {
         assert_eq!(worse.previous_best, 500);
         assert_eq!(
             profile.academy_record(&setup.record_key()).unwrap().medal,
-            Some(ProfileMedal::Gold)
+            Some(Medal::Gold)
         );
     }
 
@@ -449,5 +427,14 @@ mod tests {
         assert_ne!(setup.record_key(), first);
         assert_eq!(drill_key(TrainingDrill::FreeArena), "free-arena");
         assert_eq!(difficulty_key(Difficulty::Hard), "hard");
+    }
+
+    #[test]
+    fn medal_is_shared_with_the_profile_and_the_sim() {
+        // Ya no hay dos enums de medalla ni conversión a mano: el perfil, la
+        // simulación y la UI usan el mismo tipo del catálogo.
+        let shared: Medal = crate::profile::Medal::Gold;
+        assert_eq!(shared, rb_sim::Medal::Gold);
+        assert_eq!(Medal::ALL, crate::profile::Medal::ALL);
     }
 }

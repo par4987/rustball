@@ -68,72 +68,12 @@ pub fn activity_thresholds(activity: &str) -> [u32; 3] {
 // Medallas
 // ---------------------------------------------------------------------------
 
-/// Medalla de una actividad. El orden de declaración es el orden de valor:
-/// `Bronze < Silver < Gold`, así una medalla nunca baja.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub enum Medal {
-    Bronze,
-    Silver,
-    Gold,
-}
-
-impl Medal {
-    pub const ALL: [Medal; 3] = [Medal::Bronze, Medal::Silver, Medal::Gold];
-
-    /// Posición de la medalla (0 = bronce).
-    pub fn rank(self) -> u8 {
-        match self {
-            Medal::Bronze => 0,
-            Medal::Silver => 1,
-            Medal::Gold => 2,
-        }
-    }
-
-    pub fn label(self) -> &'static str {
-        match self {
-            Medal::Bronze => "Bronce",
-            Medal::Silver => "Plata",
-            Medal::Gold => "Oro",
-        }
-    }
-
-    /// Clave estable en el JSON.
-    pub fn key(self) -> &'static str {
-        match self {
-            Medal::Bronze => "bronze",
-            Medal::Silver => "silver",
-            Medal::Gold => "gold",
-        }
-    }
-
-    pub fn from_key(key: &str) -> Option<Self> {
-        match key {
-            "bronze" | "bronce" => Some(Medal::Bronze),
-            "silver" | "plata" => Some(Medal::Silver),
-            "gold" | "oro" => Some(Medal::Gold),
-            _ => None,
-        }
-    }
-
-    /// Medalla alcanzada por un valor con umbrales `[bronce, plata, oro]`.
-    pub fn for_value(value: u32, thresholds: [u32; 3]) -> Option<Medal> {
-        let mut reached = None;
-        for (medal, threshold) in Self::ALL.into_iter().zip(thresholds) {
-            if value >= threshold {
-                reached = Some(medal);
-            }
-        }
-        reached
-    }
-
-    pub fn to_json(self) -> Json {
-        Json::Str(self.key().into())
-    }
-
-    pub fn from_json(value: &Json) -> Option<Self> {
-        value.as_str().and_then(Self::from_key)
-    }
-}
+/// Medalla de una actividad: el mismo tipo que otorga la simulación.
+///
+/// El catálogo es único (`rb_data::training::Medal`), así que la medalla que
+/// devuelve `rb-sim` al terminar una sesión es exactamente la que guarda el
+/// perfil, sin conversiones intermedias.
+pub use rb_data::training::Medal;
 
 // ---------------------------------------------------------------------------
 // Récords

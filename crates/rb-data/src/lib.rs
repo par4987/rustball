@@ -17,6 +17,7 @@ pub mod presets;
 pub mod pyramid;
 pub mod sample;
 pub mod stadium;
+pub mod training;
 pub mod world;
 
 pub use import::*;
