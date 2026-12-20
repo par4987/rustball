@@ -13200,10 +13200,13 @@ impl MatchEngine {
                 continue;
             };
             let in_overall = self.teams[t].players[incoming].overall();
+            // La mejora por media sola sólo cuenta si el que sale ya está
+            // gastado: con el equipo fresco el banco no se toca, y así la IA no
+            // quema los cambios en el minuto 0 y los tiene para rotar cansados.
             if forced
                 || urgency >= crate::fitness::ROTATION_THRESHOLD
                 || stamina < 0.45
-                || in_overall > out_overall + 2
+                || (stamina < 0.65 && in_overall > out_overall + 2)
             {
                 self.do_substitution(t, out, incoming);
             }
@@ -23304,6 +23307,28 @@ mod tests {
             "la IA debe rotar al cansado"
         );
         assert!(!e.teams[0].players[tired].on_pitch);
+    }
+
+    #[test]
+    fn the_ai_does_not_burn_changes_at_kickoff() {
+        let mut e = engine(CompetitionRules::standard(), 411);
+        e.phase = MatchPhase::Playing;
+        // Equipo fresco: aunque haya suplentes con mejor media, no se gasta
+        // ningún cambio en los primeros minutos.
+        assert!(e
+            .teams
+            .iter()
+            .all(|team| team.players.iter().filter(|p| p.on_pitch).all(|p| p.stamina >= 0.95)));
+        let before = [e.teams[0].subs_used, e.teams[1].subs_used];
+        for _ in 0..5 {
+            e.sub_check_timer = 0.0;
+            e.update_substitutions(1.0);
+        }
+        assert_eq!(
+            [e.teams[0].subs_used, e.teams[1].subs_used],
+            before,
+            "un equipo fresco no rota"
+        );
     }
 
     #[test]
