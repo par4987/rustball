@@ -92,7 +92,7 @@ pub fn resolution_options(monitor: &[(u32, u32)], native: (u32, u32)) -> Vec<(u3
     for mode in TYPICAL_RESOLUTIONS {
         push(&mut all, mode);
     }
-    all.sort_by(|a, b| (b.0 * b.1, b.0).cmp(&(a.0 * a.1, a.0)));
+    all.sort_by_key(|a| std::cmp::Reverse((a.0 * a.1, a.0)));
     all
 }
 
@@ -167,7 +167,7 @@ mod tests {
         assert_eq!(unique, options, "sin repetidos");
         // Orden descendente por cantidad de píxeles.
         let mut sorted = options.clone();
-        sorted.sort_by(|a, b| (b.0 * b.1, b.0).cmp(&(a.0 * a.1, a.0)));
+        sorted.sort_by_key(|a| std::cmp::Reverse((a.0 * a.1, a.0)));
         assert_eq!(options, sorted);
         // Las típicas faltantes del monitor también aparecen.
         for typical in TYPICAL_RESOLUTIONS {

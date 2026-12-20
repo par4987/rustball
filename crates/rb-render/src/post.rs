@@ -555,9 +555,9 @@ pub fn apply_edge_aa_in(
     const THRESHOLD: i32 = 10;
     // Luminancia entera (pesos de BT.601 en punto fijo) de un píxel empaquetado.
     let luma = |pixel: u32| -> u8 {
-        let r = ((pixel >> 16) & 0xFF) as u32;
-        let g = ((pixel >> 8) & 0xFF) as u32;
-        let b = (pixel & 0xFF) as u32;
+        let r = (pixel >> 16) & 0xFF;
+        let g = (pixel >> 8) & 0xFF;
+        let b = pixel & 0xFF;
         ((r * 54 + g * 183 + b * 19) >> 8) as u8
     };
     // Recíprocos en punto fijo: evita una división por píxel de borde.
@@ -622,7 +622,7 @@ pub fn apply_edge_aa_in(
             }
             // Peso de mezcla en punto fijo 0..16: cobertura fraccional estimada
             // por la asimetría del centro respecto de sus dos vecinos.
-            let offset = ((2 * lc - la - lb).abs() as u32).min(grad as u32);
+            let offset = (2 * lc - la - lb).unsigned_abs().min(grad as u32);
             let amount = ((offset * weight * reciprocal[grad as usize]) >> 16).min(16);
             if amount == 0 {
                 continue;

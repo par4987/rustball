@@ -263,6 +263,9 @@ pub fn draw_message(
     y + height
 }
 
+// Firma de dibujo con geometría y estilo explícitos, igual que las funciones
+// de arriba en este módulo: se mantiene para no tocar a sus llamadores.
+#[allow(clippy::too_many_arguments)]
 pub fn draw_prompt(
     fb: &mut Framebuffer,
     theme: &Theme,

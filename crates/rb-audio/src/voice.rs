@@ -510,7 +510,7 @@ impl PrerecordedVoice {
             let bytes = std::fs::read(self.clips_dir.join(relative)).ok()?;
             let decoded = decode_wav(&bytes)?;
             if index > 0 && gap > 0 {
-                samples.extend(std::iter::repeat(0.0).take(gap));
+                samples.extend(std::iter::repeat_n(0.0, gap));
             }
             samples.extend(resample_linear(
                 &decoded.samples,

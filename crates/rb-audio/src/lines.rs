@@ -933,7 +933,7 @@ pub fn extended_phrase(kind: ExtendedEvent, variant: usize, cast: &LineCast) -> 
         }
     };
     for required in kind.required() {
-        if field(required).map_or(true, str::is_empty) {
+        if field(required).is_none_or(str::is_empty) {
             return None;
         }
     }

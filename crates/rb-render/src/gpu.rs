@@ -439,7 +439,7 @@ mod tests {
             return;
         };
         // Framebuffer 2x2 de un color uniforme (no depende de la orientación).
-        let source = vec![128u8, 64, 32, 255].repeat(4);
+        let source = [128u8, 64, 32, 255].repeat(4);
         let out = gpu.present_framebuffer(&source, 2, 2);
         assert_eq!(out.len(), 16, "debe devolver el mismo tamaño");
         for (a, b) in source.iter().zip(out.iter()) {
@@ -452,7 +452,7 @@ mod tests {
         let Some(gpu) = GpuContext::new_headless() else {
             return;
         };
-        let source = vec![128u8, 128, 128, 255].repeat(4);
+        let source = [128u8, 128, 128, 255].repeat(4);
         let neutral = gpu.present_framebuffer(&source, 2, 2);
         for (a, b) in source.iter().zip(neutral.iter()) {
             assert!((*a as i32 - *b as i32).abs() <= 2, "neutro {a} vs {b}");
@@ -1466,7 +1466,7 @@ impl GpuPresenter {
             &PostUniforms::new(&self.post, (width, height)),
         );
         self.rgba.resize((width * height * 4) as usize, 0);
-        for (chunk, pixel) in self.rgba.chunks_exact_mut(4).zip(fb.pixels()) {
+        for (chunk, pixel) in self.rgba.as_chunks_mut::<4>().0.iter_mut().zip(fb.pixels()) {
             let value = *pixel;
             chunk[0] = (value >> 16) as u8;
             chunk[1] = (value >> 8) as u8;
@@ -1585,7 +1585,7 @@ impl GpuPresenter {
 
     /// Sube el lote de mallas al vertex buffer, recreándolo solo si no cabe.
     fn ensure_vertices(&mut self, vertices: &[GpuVertex]) {
-        let bytes = (vertices.len() * std::mem::size_of::<GpuVertex>()) as u64;
+        let bytes = std::mem::size_of_val(vertices) as u64;
         let capacity = match &self.vertex_buffer {
             Some((_, capacity)) if *capacity >= bytes => *capacity,
             _ => bytes.next_power_of_two().max(4096),
@@ -1649,7 +1649,7 @@ impl GpuPresenter {
             &PostUniforms::new(&self.post, (width, height)),
         );
         self.rgba.resize((width * height * 4) as usize, 0);
-        for (chunk, pixel) in self.rgba.chunks_exact_mut(4).zip(fb.pixels()) {
+        for (chunk, pixel) in self.rgba.as_chunks_mut::<4>().0.iter_mut().zip(fb.pixels()) {
             let value = *pixel;
             chunk[0] = (value >> 16) as u8;
             chunk[1] = (value >> 8) as u8;
@@ -2025,14 +2025,14 @@ impl GpuContext {
         let depth_view = depth.create_view(&wgpu::TextureViewDescriptor::default());
         let vertex_buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("mesh-vertices"),
-            size: (vertices.len() * std::mem::size_of::<GpuVertex>()) as wgpu::BufferAddress,
+            size: std::mem::size_of_val(vertices) as wgpu::BufferAddress,
             usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
         self.queue.write_buffer(&vertex_buffer, 0, unsafe {
             std::slice::from_raw_parts(
                 vertices.as_ptr() as *const u8,
-                vertices.len() * std::mem::size_of::<GpuVertex>(),
+                std::mem::size_of_val(vertices),
             )
         });
         let shader = self

@@ -771,8 +771,8 @@ mod tests {
         // La esfera genera muchos triangulos con colores alternados.
         assert!(mesh.triangles.len() > 20, "triangulos: {}", mesh.triangles.len());
         assert_eq!(mesh.colors.len(), mesh.triangles.len());
-        let has_black = mesh.colors.iter().any(|c| *c == Color::BLACK);
-        let has_white = mesh.colors.iter().any(|c| *c == Color::WHITE);
+        let has_black = mesh.colors.contains(&Color::BLACK);
+        let has_white = mesh.colors.contains(&Color::WHITE);
         assert!(has_black && has_white, "debe tener paneles blanco y negro");
     }
 

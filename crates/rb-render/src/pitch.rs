@@ -1622,7 +1622,7 @@ impl MowingStyle {
     pub fn shading(&self, stripe: u32) -> StripeShading {
         let count = self.stripe_count();
         let index = stripe % count;
-        let alternating = if index % 2 == 0 { 1.0f32 } else { -1.0 };
+        let alternating = if index.is_multiple_of(2) { 1.0f32 } else { -1.0 };
         // Variación fina estable: la misma franja siempre da el mismo valor.
         let noise = (mix32(self.seed ^ mix32(index)) >> 8 & 0xFF) as f32 / 255.0 - 0.5;
         let albedo = (alternating * 0.75 + noise * 0.5) * self.albedo.clamp(0.0, 1.0);
@@ -1648,7 +1648,7 @@ pub fn draw_mowing_stripes(
     let mut drawn = 0;
     // Color base de cada franja (antes de la humedad y el albedo del corte).
     let stripe_base = |index: u32| {
-        if index % 2 == 0 {
+        if index.is_multiple_of(2) {
             Color::rgb(46, 132, 60)
         } else {
             Color::rgb(38, 118, 52)
@@ -2613,6 +2613,9 @@ fn draw_dugout_people(
 /// está entre la cámara de banda y el campo, así que con cámaras bajas o muy
 /// cercanas taparía media pantalla. Cuando queda detrás de la jugada se dibuja
 /// completo y el estadio conserva su aspecto.
+// Firma de dibujo con geometría explícita; se mantiene tal cual para no tocar
+// a sus llamadores dentro del mismo pipeline de la cancha.
+#[allow(clippy::too_many_arguments)]
 fn draw_dugout(
     fb: &mut Framebuffer,
     camera: &Camera,
@@ -3079,7 +3082,7 @@ pub fn draw_stadium_periphery(fb: &mut Framebuffer, camera: &Camera, time: f32) 
         if visible {
             fb.fill_polygon(&screen, Color::rgb(8, 18, 12));
             // Dígitos LED simplificados: dos bloques de siete segmentos.
-            let out = ((tick / 3) % 90 + 1) as u32;
+            let out = (tick / 3) % 90 + 1;
             for (slot, digit) in [out / 10 % 10, out % 10].into_iter().enumerate() {
                 let x = screen[0].0 + 6 + slot as i32 * 12;
                 let y = screen[0].1 - 10;
@@ -3790,7 +3793,7 @@ mod tests {
         // Dentro crece con la cercanía al arco, con tope leve.
         let edge = final_third_zoom(Vec2::new(70.0, 34.0), 1);
         let deep = final_third_zoom(Vec2::new(100.0, 34.0), 1);
-        assert!(edge >= 1.0 && edge < 1.01, "entrada suave: {edge}");
+        assert!((1.0..1.01).contains(&edge), "entrada suave: {edge}");
         assert!(deep > edge && deep <= 1.08 + 1e-5, "tope del zoom: {deep}");
 
         // Simétrico según el sentido de ataque.

@@ -290,9 +290,9 @@ fn run_resolution(width: usize, height: usize, iterations: usize) -> Vec<Row> {
         ms: bench(iterations, || {
             for pixel in fb.pixels_mut() {
                 let value = *pixel;
-                let r = (((value >> 16) & 0xFF) as u32 * 9) / 10;
-                let g = (((value >> 8) & 0xFF) as u32 * 9) / 10;
-                let b = ((value & 0xFF) as u32 * 9) / 10;
+                let r = (((value >> 16) & 0xFF) * 9) / 10;
+                let g = (((value >> 8) & 0xFF) * 9) / 10;
+                let b = ((value & 0xFF) * 9) / 10;
                 *pixel = (r << 16) | (g << 8) | b;
             }
         }),

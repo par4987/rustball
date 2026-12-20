@@ -1557,14 +1557,16 @@ mod tests {
     #[test]
     fn back_faces_are_culled() {
         // Un único triángulo mirando hacia atrás respecto de la cámara.
-        let mut mesh = Mesh3::default();
-        mesh.vertices = vec![
-            Vec3::new(-2.0, 0.0, 0.0),
-            Vec3::new(0.0, 2.0, 0.0),
-            Vec3::new(2.0, 0.0, 0.0),
-        ];
-        mesh.triangles = vec![[0, 1, 2]];
-        mesh.colors = vec![Color::GREEN];
+        let mesh = Mesh3 {
+            vertices: vec![
+                Vec3::new(-2.0, 0.0, 0.0),
+                Vec3::new(0.0, 2.0, 0.0),
+                Vec3::new(2.0, 0.0, 0.0),
+            ],
+            triangles: vec![[0, 1, 2]],
+            colors: vec![Color::GREEN],
+            ..Default::default()
+        };
         // La cámara mira desde y negativa: el triángulo en el plano z=1 con
         // normal -z queda de espaldas.
         let (_fb, _depth, stats) = render(&mesh, Transform3::at(Vec3::new(52.5, 34.0, 1.0)));
@@ -1750,15 +1752,17 @@ mod tests {
 
     #[test]
     fn degenerate_and_offscreen_geometry_does_not_panic() {
-        let mut mesh = Mesh3::default();
-        mesh.vertices = vec![
-            Vec3::new(0.0, 0.0, 0.0),
-            Vec3::new(0.0, 0.0, 0.0),
-            Vec3::new(0.0, 0.0, 0.0),
-            Vec3::new(5000.0, 5000.0, 0.0),
-        ];
-        mesh.triangles = vec![[0, 1, 2], [0, 1, 3]];
-        mesh.colors = vec![Color::WHITE, Color::WHITE];
+        let mesh = Mesh3 {
+            vertices: vec![
+                Vec3::new(0.0, 0.0, 0.0),
+                Vec3::new(0.0, 0.0, 0.0),
+                Vec3::new(0.0, 0.0, 0.0),
+                Vec3::new(5000.0, 5000.0, 0.0),
+            ],
+            triangles: vec![[0, 1, 2], [0, 1, 3]],
+            colors: vec![Color::WHITE, Color::WHITE],
+            ..Default::default()
+        };
         let mut fb = Framebuffer::new(8, 8);
         let mut depth = DepthBuffer::new(8, 8);
         let stats = draw_mesh(

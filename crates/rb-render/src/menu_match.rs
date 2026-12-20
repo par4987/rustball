@@ -240,7 +240,7 @@ fn draw_stands(fb: &mut Framebuffer, view: &View, theme: &Theme, time: f32, hype
         let dot = 1 + (f * 2.0) as i32;
         let spacing = dot * 2 + 3;
         let mut col = 0;
-        let mut x = -((row as i32 * 7) % spacing);
+        let mut x = -((row * 7) % spacing);
         while x < w {
             let noise = hash01(col as u32 * 37 + row as u32 * 211);
             let wave = (time * (1.4 + noise) + col as f32 * 0.23 + row as f32).sin() * 0.5

@@ -749,7 +749,8 @@ fn draw_crowd_face(
     // bandejas laterales no quedan vacías cuando la cámara se abre.
     let span = along_end - along_start;
     let stand_span = span.length();
-    if !(stand_span > 0.0) {
+    // `!(x > 0.0)` a propósito: también corta con NaN, y `x <= 0.0` no lo haría.
+    if stand_span.is_nan() || stand_span <= 0.0 {
         return;
     }
     // Asientos cada 1.05 m y nueve filas por grada: la tribuna se lee llena a
@@ -1156,6 +1157,7 @@ fn draw_end_stand(
 
 /// Techo en voladizo de la tribuna de fondo, con celosía, columnas y la sombra
 /// que proyecta sobre el último anillo.
+#[allow(clippy::too_many_arguments)]
 fn draw_end_roof(
     fb: &mut Framebuffer,
     camera: &Camera,
@@ -1796,7 +1798,7 @@ fn draw_jumbotron(
     // Resultado grande y minuto debajo, centrados en la pantalla.
     let inner_w = (x1 - x0 - inset * 4).max(1);
     let score = board.score_text();
-    let scale = ((inner_w / text::text_width(&score, 1).max(1)).clamp(1, 4)) as i32;
+    let scale = (inner_w / text::text_width(&score, 1).max(1)).clamp(1, 4);
     let score_x = (x0 + x1) / 2 - text::text_width(&score, scale) / 2;
     let score_y = (y0 + y1) / 2 - text::text_height(scale) / 2 - scale * 2;
     text::draw_text(fb, score_x, score_y, &score, Color::rgb(240, 246, 230), scale);
@@ -2515,7 +2517,7 @@ fn draw_floodlights(
                 while dx <= half {
                     let falloff = 1.0 - (dx.abs() as f32 / half.max(1) as f32) * 0.55;
                     let a = alpha * falloff;
-                    if a > 0.004 && (dx + step as i32).rem_euclid(3) == 0 {
+                    if a > 0.004 && (dx + step).rem_euclid(3) == 0 {
                         fb.blend_pixel(top.0 + dx + drift, top.1 + step, mist, a);
                     }
                     dx += 1;
@@ -2595,7 +2597,7 @@ fn draw_stadium_fog(
         fb.blend_row_dithered(y, color, alpha);
         // Deriva vertical lenta: la banda se mece con el viento.
         let drift = ((time * 0.4 + row as f32 * 0.37).sin() * 1.5) as i32;
-        y += 3 + drift.max(0) as i32;
+        y += 3 + drift.max(0);
         row += 1;
     }
 }
@@ -2802,10 +2804,10 @@ struct StadiumBand {
 thread_local! {
     /// Última franja dibujada de este hilo (una entrada alcanza: el partido
     /// alterna entre cuadros de la misma cámara).
-    static STADIUM_BAND: RefCell<Option<StadiumBand>> = RefCell::new(None);
+    static STADIUM_BAND: RefCell<Option<StadiumBand>> = const { RefCell::new(None) };
     /// Clave del último cuadro dibujado, para no copiar la franja mientras la
     /// cámara se mueve.
-    static STADIUM_LAST: RefCell<Option<(Camera, StadiumStyle, u32)>> = RefCell::new(None);
+    static STADIUM_LAST: RefCell<Option<(Camera, StadiumStyle, u32)>> = const { RefCell::new(None) };
 }
 
 /// Copia la franja cacheada si coincide cámara, estilo, tick y tamaño.

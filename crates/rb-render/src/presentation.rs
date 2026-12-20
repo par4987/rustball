@@ -1401,7 +1401,7 @@ pub fn draw_celebration_overlay(
 
     // "¡GOL!" que entra desde la izquierda y late.
     let title = "¡GOL!";
-    let title_scale = ((band_h / 26).clamp(3, 8)) as i32;
+    let title_scale = (band_h / 26).clamp(3, 8);
     let title_w = text::text_width(title, title_scale);
     let title_x = 34 - ((1.0 - enter) * title_w as f32) as i32;
     let beat = 0.85 + 0.15 * (elapsed * 8.0).sin().abs();

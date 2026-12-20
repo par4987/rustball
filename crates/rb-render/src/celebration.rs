@@ -1134,8 +1134,8 @@ pub fn draw_flare_smoke(fb: &mut Framebuffer, time: f32, intensity: f32, tint: C
             }
             soft_disc(
                 fb,
-                x as i32 + (puff as i32 - 1) * 2,
-                y as i32 + puff as i32 * 3,
+                x as i32 + (puff - 1) * 2,
+                y as i32 + puff * 3,
                 radius,
                 Color::rgb(168, 172, 180),
                 alpha,

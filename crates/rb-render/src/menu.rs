@@ -329,6 +329,10 @@ pub fn draw_stadium_backdrop(fb: &mut Framebuffer, theme: &Theme, motion: Motion
 // ---------------------------------------------------------------------------
 
 /// Rectángulo redondeado semitransparente (mezcla real con el fondo).
+// Las funciones de dibujo de este módulo exponen geometría y estilo como
+// parámetros sueltos (es la API que consume rb-ui): agruparlos en structs sólo
+// movería el ruido a cada llamada, así que el lint se permite firma por firma.
+#[allow(clippy::too_many_arguments)]
 pub fn blend_rounded_rect(
     fb: &mut Framebuffer,
     x: i32,
@@ -375,6 +379,7 @@ pub fn blend_rounded_rect(
 }
 
 /// Sombra difusa por capas debajo de un panel.
+#[allow(clippy::too_many_arguments)]
 pub fn draw_soft_shadow(
     fb: &mut Framebuffer,
     x: i32,
@@ -403,6 +408,7 @@ pub fn draw_soft_shadow(
 }
 
 /// Panel de vidrio: sombra, borde, relleno translúcido y brillo superior.
+#[allow(clippy::too_many_arguments)]
 pub fn draw_glass_panel(
     fb: &mut Framebuffer,
     x: i32,
@@ -1730,6 +1736,7 @@ mod tests {
 // ---------------------------------------------------------------------------
 
 /// Barra de progreso redondeada; `value` va de 0 a 1.
+#[allow(clippy::too_many_arguments)]
 pub fn draw_meter(
     fb: &mut Framebuffer,
     x: i32,
@@ -1760,6 +1767,7 @@ pub fn draw_meter(
 }
 
 /// Medidor segmentado estilo broadcast deportivo.
+#[allow(clippy::too_many_arguments)]
 pub fn draw_segmented_meter(
     fb: &mut Framebuffer,
     x: i32,
@@ -1783,6 +1791,7 @@ pub fn draw_segmented_meter(
 }
 
 /// Anillo de progreso con pista; `value` va de 0 a 1.
+#[allow(clippy::too_many_arguments)]
 pub fn draw_ring(
     fb: &mut Framebuffer,
     cx: i32,
@@ -1814,6 +1823,7 @@ pub fn draw_ring(
 }
 
 /// Fila de estadística: etiqueta, valor y barra.
+#[allow(clippy::too_many_arguments)]
 pub fn draw_stat_row(
     fb: &mut Framebuffer,
     theme: &Theme,
@@ -1848,6 +1858,7 @@ pub fn draw_stat_row(
 }
 
 /// Estrellas de nivel: `filled` de `count` encendidas.
+#[allow(clippy::too_many_arguments)]
 pub fn draw_stars(
     fb: &mut Framebuffer,
     x: i32,
@@ -1902,6 +1913,7 @@ pub fn draw_level_badge(
 // ---------------------------------------------------------------------------
 
 /// Mini cancha horizontal con césped rayado y líneas.
+#[allow(clippy::too_many_arguments)]
 pub fn draw_mini_pitch(
     fb: &mut Framebuffer,
     x: i32,
@@ -2043,6 +2055,7 @@ fn draw_quarter_arc(
 /// Respeta la proporción reglamentaria (105 m de largo por 68 m de ancho):
 /// áreas grandes y chicas en ambos extremos, línea de medio campo horizontal,
 /// círculo y punto central sobre ella, puntos penales y arcos de esquina.
+#[allow(clippy::too_many_arguments)]
 pub fn draw_mini_pitch_vertical(
     fb: &mut Framebuffer,
     x: i32,
@@ -2109,6 +2122,7 @@ pub fn draw_mini_pitch_vertical(
 /// Usa el mismo rectángulo que las líneas de la cancha: `0` cae sobre el borde
 /// izquierdo/inferior y `1` sobre el derecho/superior, así que un jugador en el
 /// área se ve dentro del área.
+#[allow(clippy::too_many_arguments)]
 pub fn draw_formation_vertical(
     fb: &mut Framebuffer,
     x: i32,
@@ -2130,6 +2144,7 @@ pub fn draw_formation_vertical(
 }
 
 /// Escudo de club con halo; opcionalmente con insignia de nivel.
+#[allow(clippy::too_many_arguments)]
 pub fn draw_team_badge(
     fb: &mut Framebuffer,
     x: i32,
@@ -2265,6 +2280,7 @@ pub fn draw_shortcut_badge(
 
 /// Fila de estado del menú: punto de color, etiqueta tenue y valor a la
 /// derecha (recortado si no entra).
+#[allow(clippy::too_many_arguments)]
 pub fn draw_status_row(
     fb: &mut Framebuffer,
     theme: &Theme,

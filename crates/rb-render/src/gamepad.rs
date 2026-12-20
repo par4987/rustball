@@ -269,22 +269,17 @@ pub fn map_raw_state(raw: RawGamepadState, deadzone: GamepadDeadzone) -> Gamepad
 }
 
 /// Resultado de sondear una ranura XInput.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum SlotStatus {
     /// Hay un mando conectado en la ranura.
     Connected,
     /// La ranura está vacía (`ERROR_DEVICE_NOT_CONNECTED`, 1167).
+    #[default]
     Empty,
     /// XInput no está disponible en esta máquina.
     Unavailable,
     /// XInput respondió con otro código de error.
     Error(u32),
-}
-
-impl Default for SlotStatus {
-    fn default() -> Self {
-        SlotStatus::Empty
-    }
 }
 
 /// Sondeo de las [`XINPUT_SLOTS`] ranuras XInput en un instante.
