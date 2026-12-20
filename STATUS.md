@@ -9,7 +9,7 @@ acompaña a cada número.
 
 | Comprobación | Resultado |
 |---|---|
-| `cargo test --workspace --offline -- --list` | **2.841 tests** listados · 20/12/2026 |
+| `cargo test --workspace --offline -- --list` | **2.858 tests** listados · 20/12/2026 |
 | `cargo run -p rb-app --offline -- demo` | `Temporada 2026 · 734 equipos · 22020 jugadores · 70 competiciones` · Validación: OK · 20/12/2026 |
 | `cargo run -p rb-app --offline -- snapshot target\shots_final` | **237 capturas BMP** en la raíz (menú, partido, HUD, tácticas, playbook, pelota parada, festejo, resumen con sus 5 pestañas, 13 cámaras y 3D) más una secuencia de 40 cuadros en `motion/` · 20/12/2026 |
 
@@ -22,12 +22,12 @@ La suite completa se corre con `cargo test --workspace --offline`.
 | `rb-core` | 24 |
 | `rb-data` | 218 |
 | `rb-comp` | 130 |
-| `rb-sim` | 800 |
+| `rb-sim` | 802 |
 | `rb-render` | 400 |
 | `rb-audio` | 321 |
-| `rb-ui` | 481 |
-| `rb-app` | 467 |
-| **total** | **2.841** |
+| `rb-ui` | 495 |
+| `rb-app` | 468 |
+| **total** | **2.858** |
 
 ## Crates (8)
 
@@ -94,6 +94,11 @@ La suite completa se corre con `cargo test --workspace --offline`.
 - **Reglas de juego (IFAB)**: offside, faltas, tarjetas, expulsiones con
   reacomodo, penales y tanda interactiva, manos (Ley 12), DOGSO, SPA, fuerza
   excesiva, ley de la ventaja, lesiones, alargue y descuento.
+- **Lesiones persistentes**: el parte médico del partido jugado se registra en
+  la carrera (el jugador queda fuera de las fechas siguientes hasta cumplir la
+  baja) y en los torneos multi-partido (libro por equipo humano, descontado
+  partido a partido). La alineación excluye a los no disponibles y el amistoso
+  no deja consecuencias: descarta el parte y corre con riesgo reducido.
 - **Equipaciones**: por equipo con patrón de camiseta, color secundario,
   equipación de arquero y alternativa; resolución de choque entre equipos y
   árbitro manual desde la pantalla de equipaciones.

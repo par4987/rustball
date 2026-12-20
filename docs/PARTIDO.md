@@ -609,6 +609,27 @@ se suman sin duplicar la misma fuente y su efecto es un factor multiplicativo
 leve acotado a `0.97..=1.03` sobre agresividad, precisión de pase, sprint y
 anticipación.
 
+### 7.8 Lesiones del partido
+
+`MatchPlayer.injury` marca la lesión en cancha (0 sano, 1 leve, 2 grave) y el
+motor emite `MatchEventKind::Injury { team, player, severe }`. Cada lesión nueva
+queda además en `match_injury_report()` (`MatchInjury { team, player, severe,
+minute }`): el motor no persiste nada, sólo reporta. El riesgo sube con la fatiga
+(`fatigue_injury_factor`) y es menor en amistoso (`MatchKind`).
+
+Quien guarda el parte médico entre partidos es la capa que sobrevive al motor:
+
+- la **carrera**, en `SquadStatus` (`rb-ui/src/contracts.rs`): registra las
+  lesiones del partido jugado en ventana después de descontar las vigentes y
+  antes del sorteo semanal, así una lesión nueva no pierde una fecha en el mismo
+  partido en que ocurrió y no hay doble descuento;
+- los **torneos multi-partido**, en `InjuryBook`, un libro en memoria por equipo
+  humano que se descuenta partido a partido y se vacía al iniciar o terminar.
+
+`set_unavailable_players` inyecta una baja previa en el motor como red de
+seguridad, y la alineación se filtra antes con `Lineup::fix_with`. Un amistoso
+descarta el parte: no deja consecuencias.
+
 ---
 
 ## 8. Métricas y calificaciones
