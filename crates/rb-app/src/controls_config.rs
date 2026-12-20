@@ -100,6 +100,9 @@ pub struct ControlsConfig {
     pad: BTreeMap<PadAction, PadButton>,
 }
 
+// Varios métodos sólo los usan los tests del módulo: la configuración activa
+// se consulta a través del layout.
+#[allow(dead_code)]
 impl ControlsConfig {
     pub fn new() -> Self {
         Self::default()
@@ -265,11 +268,7 @@ impl PadMappingOverlay {
 
     /// Esc: cancela la captura o pide cerrar. Devuelve `true` si hay que cerrar.
     pub fn cancel(&mut self) -> bool {
-        if self.capture.take().is_some() {
-            false
-        } else {
-            true
-        }
+        self.capture.take().is_none()
     }
 
     fn persist(&self, config: &ControlsConfig, dir: &Path) {
