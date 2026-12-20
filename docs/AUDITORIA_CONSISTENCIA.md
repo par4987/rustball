@@ -223,6 +223,14 @@
 9. **Relato y resumen con la misma métrica de pases** (`stats.passes_completed`) (§2.7).
 10. **Actualizar `ARQUITECTURA.md`/`STATUS.md`** a los conteos reales y consolidar el HUD (estilo elegible o uno solo) (§7.1, §3.1).
 
+**Estado al 20/12/2026 (posterior al informe):** el 3 (kits), el 4 (contextos de
+formación), el 6 (entrenamiento) y el 9 (métrica de pases del relato) quedaron
+resueltos en el árbol; el 5 se resolvió retirando el parte médico persistente
+muerto de `rb-sim` (queda un solo `InjuryKind`, el de la carrera), sin conectar
+las lesiones del partido a la carrera; y del 10 se actualizaron los conteos de
+`STATUS.md`, `README.md` y `ARQUITECTURA.md`, no la consolidación del HUD. El
+resto sigue pendiente.
+
 ---
 
 **Lo que no pude verificar:** compilación, warnings y suite de tests (la tarea prohíbe `cargo` porque otros dos agentes compilan en el mismo árbol); el número de tests de `STATUS.md`; el resultado visual exacto del 4v4 (lo deduzco de las constantes y del flujo, no de una captura); y no revisé línea por línea los 25k de `window_ui.rs` ni los 23k de `engine.rs`, sino sus interfaces, sus módulos y los puntos de integración.

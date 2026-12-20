@@ -1,35 +1,33 @@
 # Rustball · Estado del proyecto
 
 Resumen verificable del juego de fútbol en Rust con contenido propio.
-Última verificación completa: **18/12/2026**. Los números de abajo son el
-**último valor conocido** de esa fecha: la auditoría de arquitectura del
-19/12/2026 no los pudo re-ejecutar porque `cargo` estaba reservado por otros
-agentes en el mismo árbol. Para refrescarlos, correr el comando que acompaña a
-cada número.
+Última verificación completa: **20/12/2026**, corrida entera en este árbol. Los
+números de abajo salen de esa corrida; para refrescarlos, correr el comando que
+acompaña a cada número.
 
 ## Verificación
 
 | Comprobación | Resultado |
 |---|---|
-| `cargo test --workspace --offline -- --list` | **2.636 tests** listados · último valor conocido 18/12/2026 |
-| `cargo run -p rb-app --offline -- demo` | `Temporada 2026 · 734 equipos · 13212 jugadores · 70 competiciones` · Validación: OK · último valor conocido 18/12/2026 |
-| `cargo run -p rb-app --offline -- snapshot target\shots_final` | **195 capturas BMP** en la raíz (menú, partido, HUD, tácticas, playbook, pelota parada, festejo, resumen, 13 cámaras y 3D) más una secuencia de 40 cuadros en `motion/` · último valor conocido 18/12/2026 |
+| `cargo test --workspace --offline -- --list` | **2.841 tests** listados · 20/12/2026 |
+| `cargo run -p rb-app --offline -- demo` | `Temporada 2026 · 734 equipos · 22020 jugadores · 70 competiciones` · Validación: OK · 20/12/2026 |
+| `cargo run -p rb-app --offline -- snapshot target\shots_final` | **237 capturas BMP** en la raíz (menú, partido, HUD, tácticas, playbook, pelota parada, festejo, resumen con sus 5 pestañas, 13 cámaras y 3D) más una secuencia de 40 cuadros en `motion/` · 20/12/2026 |
 
 La suite completa se corre con `cargo test --workspace --offline`.
 
 ### Tests por crate
 
-| crate | tests listados (último valor conocido 18/12/2026, de `cargo test --workspace --offline -- --list`) |
+| crate | tests listados (20/12/2026, de `cargo test --workspace --offline -- --list`) |
 |---|---|
-| `rb-core` | 16 |
-| `rb-data` | 187 |
-| `rb-comp` | 128 |
-| `rb-sim` | 778 |
-| `rb-render` | 354 |
-| `rb-audio` | 307 |
-| `rb-ui` | 463 |
-| `rb-app` | 403 |
-| **total** | **2.636** |
+| `rb-core` | 24 |
+| `rb-data` | 218 |
+| `rb-comp` | 130 |
+| `rb-sim` | 800 |
+| `rb-render` | 400 |
+| `rb-audio` | 321 |
+| `rb-ui` | 481 |
+| `rb-app` | 467 |
+| **total** | **2.841** |
 
 ## Crates (8)
 
@@ -118,7 +116,7 @@ La suite completa se corre con `cargo test --workspace --offline`.
 
 ## Contenido del mundo de ejemplo
 
-`Temporada 2026 · 734 equipos · 13212 jugadores · 70 competiciones`, con
+`Temporada 2026 · 734 equipos · 22020 jugadores · 70 competiciones`, con
 validación OK, según `cargo run -p rb-app -- demo`.
 
 ## Pendientes conocidos
