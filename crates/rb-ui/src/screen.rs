@@ -4646,6 +4646,17 @@ impl AppState {
         &mut self,
         played: Option<(TeamId, rb_comp::MatchResult)>,
     ) -> Outcome {
+        self.advance_career_round_with_team_and_injuries(played, &[])
+    }
+
+    /// Como [`AppState::advance_career_round_with_team`], pero con las lesiones
+    /// que dejó el partido jugado en la ventana: se registran en el parte
+    /// médico de la carrera al cerrar la fecha.
+    pub fn advance_career_round_with_team_and_injuries(
+        &mut self,
+        played: Option<(TeamId, rb_comp::MatchResult)>,
+        injuries: &[rb_sim::MatchInjury],
+    ) -> Outcome {
         let Some(mut career) = self.career.take() else {
             return self.error("no hay carrera activa");
         };
@@ -4660,12 +4671,13 @@ impl AppState {
                     result,
                 })
         });
-        let message = match career.play_next_round_with_window_result(
+        let message = match career.play_next_round_with_window_result_and_injuries(
             &mut self.world,
             seed,
             &self.gameplans,
             self.coach,
             injected,
+            injuries,
         ) {
             Ok(matches) => {
                 let position = career.position(&self.world) as u32;

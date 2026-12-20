@@ -157,7 +157,23 @@ impl Lineup {
     /// once único y completo, arquero presente, capitán titular y banco sin
     /// repetidos ni jugadores de otro equipo.
     pub fn fix(&mut self, world: &World, team: TeamId, formation: &Formation) {
-        let squad = squad_players(world, team);
+        self.fix_with(world, team, formation, &[]);
+    }
+
+    /// Como [`Lineup::fix`], pero nunca elige a los jugadores de `unavailable`
+    /// (lesionados o sancionados): los saca del once y del banco y repone con el
+    /// resto del plantel.
+    pub fn fix_with(
+        &mut self,
+        world: &World,
+        team: TeamId,
+        formation: &Formation,
+        unavailable: &[PlayerId],
+    ) {
+        let squad: Vec<PlayerId> = squad_players(world, team)
+            .into_iter()
+            .filter(|id| !unavailable.contains(id))
+            .collect();
         let in_squad = |id: PlayerId| squad.contains(&id);
 
         let mut starters: Vec<PlayerId> = Vec::with_capacity(STARTERS);
@@ -582,6 +598,21 @@ mod tests {
             assert!(!lineup.bench.contains(id));
         }
         assert!(lineup.overall(&world) > 0);
+    }
+
+    #[test]
+    fn fix_with_never_picks_unavailable_players() {
+        let (world, team) = sample();
+        let formation = formation_of(&world, team);
+        let mut lineup = Lineup::auto(&world, team, &formation);
+        let excluded = [lineup.starters[0], lineup.starters[3], lineup.bench[0]];
+        lineup.fix_with(&world, team, &formation, &excluded);
+        assert!(lineup.is_complete(), "el once se completa con el resto");
+        for id in &excluded {
+            assert!(!lineup.starters.contains(id), "titular no disponible");
+            assert!(!lineup.bench.contains(id), "suplente no disponible");
+        }
+        assert!(lineup.starters.iter().any(|id| is_goalkeeper(&world, *id)));
     }
 
     #[test]

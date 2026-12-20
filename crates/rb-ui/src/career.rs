@@ -65,7 +65,7 @@ use rb_data::jsonable::Jsonable;
 use rb_data::lifecycle::{
     LifecycleConfig, PlayerLifecycle, RetirementRecord, YouthIntake,
 };
-use rb_sim::quick_simulate;
+use rb_sim::{quick_simulate, MatchInjury};
 
 use crate::awards::{league_awards, SeasonAwards};
 use crate::editor::AttributeKind;
@@ -645,7 +645,7 @@ impl Career {
         world: &mut World,
         seed: u64,
     ) -> Result<Vec<CareerMatch>, String> {
-        self.play_next_round_inner(world, seed, None, CoachSettings::default(), None)
+        self.play_next_round_inner(world, seed, None, CoachSettings::default(), None, &[])
     }
 
     /// Como [`Career::play_next_round`], pero con los planes tácticos del
@@ -660,7 +660,7 @@ impl Career {
         plans: &GamePlanBook,
         coach: CoachSettings,
     ) -> Result<Vec<CareerMatch>, String> {
-        self.play_next_round_inner(world, seed, Some(plans), coach, None)
+        self.play_next_round_inner(world, seed, Some(plans), coach, None, &[])
     }
 
     /// Como [`Career::play_next_round_with_plans`], pero inyecta el resultado
@@ -697,7 +697,22 @@ impl Career {
         coach: CoachSettings,
         injected: Option<InjectedResult>,
     ) -> Result<Vec<CareerMatch>, String> {
-        self.play_next_round_inner(world, seed, Some(plans), coach, injected)
+        self.play_next_round_inner(world, seed, Some(plans), coach, injected, &[])
+    }
+
+    /// Como [`Career::play_next_round_with_window_result`], pero además
+    /// registra en el parte médico las lesiones producidas en el partido
+    /// jugado en la ventana.
+    pub fn play_next_round_with_window_result_and_injuries(
+        &mut self,
+        world: &mut World,
+        seed: u64,
+        plans: &GamePlanBook,
+        coach: CoachSettings,
+        injected: Option<InjectedResult>,
+        injuries: &[MatchInjury],
+    ) -> Result<Vec<CareerMatch>, String> {
+        self.play_next_round_inner(world, seed, Some(plans), coach, injected, injuries)
     }
 
     fn play_next_round_inner(
@@ -707,6 +722,7 @@ impl Career {
         plans: Option<&GamePlanBook>,
         coach: CoachSettings,
         injected: Option<InjectedResult>,
+        injuries: &[MatchInjury],
     ) -> Result<Vec<CareerMatch>, String> {
         if self.finished {
             return Err("la temporada ya terminó".into());
@@ -824,6 +840,10 @@ impl Career {
         // sortean las nuevas: una lesión de k partidos hace perder k fechas.
         self.status.tick_match();
         let mut news = availability_news;
+        // Las lesiones del partido jugado en la ventana se registran después de
+        // descontar las bajas vigentes: la lesión nueva no pierde una fecha en
+        // el mismo partido en que ocurrió.
+        news.extend(self.register_window_injuries(world, injuries));
         if team_played {
             news.extend(self.roll_squad_events(world, seed));
             let starters = self.register_appearances(world);
@@ -933,6 +953,40 @@ impl Career {
                 self.status.injuries.insert(player, injury);
                 news.push(format!("{} lesionado: {}", footballer.name, injury.label()));
             }
+        }
+        news
+    }
+
+    /// Registra en el parte médico las lesiones del partido jugado en la ventana.
+    ///
+    /// Sólo toca jugadores del plantel del club del usuario (las de una
+    /// selección se descartan) y conserva la peor lesión si ya había una.
+    /// Devuelve las noticias para el resumen de la fecha.
+    fn register_window_injuries(&mut self, world: &World, injuries: &[MatchInjury]) -> Vec<String> {
+        if injuries.is_empty() {
+            return Vec::new();
+        }
+        let squad = self.squad_players(world);
+        let mut news = Vec::new();
+        for injury in injuries {
+            if !squad.contains(&injury.player) {
+                continue;
+            }
+            let fresh = Injury::from_match_injury(injury.severe);
+            let kept = match self.status.injury(injury.player) {
+                Some(current)
+                    if current.matches_out >= fresh.matches_out && current.kind >= fresh.kind =>
+                {
+                    current
+                }
+                _ => fresh,
+            };
+            self.status.injuries.insert(injury.player, kept);
+            let name = world
+                .player(injury.player)
+                .map(|player| player.name.clone())
+                .unwrap_or_else(|| format!("#{}", injury.player.0));
+            news.push(format!("{name} lesionado en el partido: {}", kept.label()));
         }
         news
     }
@@ -4131,6 +4185,102 @@ mod tests {
         assert_eq!(career.round, 1);
         assert_eq!(career.season_state().played_count(), played.len());
         assert!(played.iter().all(|m| m.round == 0));
+    }
+
+    #[test]
+    fn window_injuries_leave_the_player_out_and_are_discounted_once() {
+        let (mut world, mut career) = career_for_sample();
+        let (competition, index, _) = career
+            .next_match_fixture()
+            .expect("hay próximo partido");
+        let player = career.squad_players(&world)[2];
+        let injury = MatchInjury {
+            team: career.team,
+            player,
+            severe: true,
+            minute: 12.0,
+        };
+        career
+            .play_next_round_with_window_result_and_injuries(
+                &mut world,
+                21,
+                &GamePlanBook::new(),
+                CoachSettings::default(),
+                Some(InjectedResult {
+                    team: career.team,
+                    competition,
+                    index,
+                    result: MatchResult::new(1, 1),
+                }),
+                &[injury],
+            )
+            .unwrap();
+
+        let registered = career
+            .status
+            .injury(player)
+            .expect("la lesión del partido queda registrada");
+        assert_eq!(registered, Injury::from_match_injury(true));
+        assert!(!career.status.is_available(player));
+        // La lesión nueva no se descuenta en el mismo partido en que ocurrió.
+        assert_eq!(
+            registered.matches_out,
+            Injury::from_match_injury(true).matches_out
+        );
+
+        // La fecha siguiente la descuenta exactamente una vez.
+        career.play_next_round(&mut world, 22).unwrap();
+        assert_eq!(
+            career.status.injury(player).map(|injury| injury.matches_out),
+            Some(registered.matches_out - 1),
+            "sin doble descuento"
+        );
+    }
+
+    #[test]
+    fn window_injuries_only_touch_the_users_squad() {
+        let (world, mut career) = career_for_sample();
+        let squad = career.squad_players(&world);
+        let own = squad[3];
+        let outsider = world
+            .teams
+            .values()
+            .find(|team| team.id != career.team)
+            .and_then(|team| team.squad.first())
+            .copied()
+            .expect("otro equipo con plantel");
+        assert!(!squad.contains(&outsider));
+        let injuries = [
+            MatchInjury {
+                team: career.team,
+                player: own,
+                severe: false,
+                minute: 5.0,
+            },
+            MatchInjury {
+                team: career.team,
+                player: outsider,
+                severe: true,
+                minute: 6.0,
+            },
+        ];
+        let news = career.register_window_injuries(&world, &injuries);
+        assert_eq!(news.len(), 1, "sólo se registra la del plantel propio");
+        assert_eq!(
+            career.status.injury(own),
+            Some(Injury::from_match_injury(false))
+        );
+        assert_eq!(career.status.injury(outsider), None);
+    }
+
+    #[test]
+    fn a_round_without_window_injuries_does_not_touch_the_medical_book() {
+        let (world, mut career) = career_for_sample();
+        // Un amistoso (o cualquier partido sin parte de lesiones) llega sin
+        // lesiones: registrar la lista vacía no cambia el parte médico.
+        let before = career.status.clone();
+        assert!(career.register_window_injuries(&world, &[]).is_empty());
+        assert_eq!(career.status, before);
     }
 
     #[test]

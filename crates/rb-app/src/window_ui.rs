@@ -186,7 +186,7 @@ pub fn run(world: World, max_frames: Option<u32>) -> io::Result<()> {
         let ids: Vec<TeamId> = state.world.teams.keys().copied().collect();
         if ids.len() >= 2 {
             let rules = CompetitionRules::standard();
-            let score = play_match(
+            let outcome = play_match(
                 &mut window,
                 &mut fb,
                 &state.world,
@@ -199,11 +199,13 @@ pub fn run(world: World, max_frames: Option<u32>) -> io::Result<()> {
                 setup.seats(),
                 &setup,
                 false,
+                false,
+                &[],
                 state.coach.enabled(CoachMode::Friendly),
                 &MatchNarrative::friendly(),
                 &mut audio,
             )?;
-            state.record_friendly_result(score.home_goals, score.away_goals);
+            state.record_friendly_result(outcome.score.home_goals, outcome.score.away_goals);
             state.flush_profile();
             return Ok(());
         }
@@ -937,7 +939,7 @@ fn play_legend_round(
             },
         }
     };
-    let score = play_match(
+    let outcome = play_match(
         window,
         fb,
         &state.world,
@@ -950,11 +952,13 @@ fn play_legend_round(
         &[rb_ui::Seat::new(0, human_side)],
         &rb_ui::MultiplayerSetup::default(),
         false,
+        false,
+        &[],
         state.coach.enabled(CoachMode::Career),
         &narrative,
         audio,
     )?;
-    let _ = state.advance_legend_round_with(Some(score.to_result()));
+    let _ = state.advance_legend_round_with(Some(outcome.score.to_result()));
     Ok(true)
 }
 
@@ -976,6 +980,27 @@ fn play_career_round(
     let Some((user_team, competition, _, scheduled)) = fixture else {
         return Ok(false);
     };
+    // Bajas del club (lesionados y sancionados): no van ni al once ni al banco.
+    let bajas: Vec<PlayerId> = {
+        let career = state.career.as_ref().expect("carrera activa");
+        let squad = career.squad_players(&state.world);
+        squad
+            .into_iter()
+            .filter(|player| !career.status.is_available(*player))
+            .collect()
+    };
+    // Copia de las alineaciones con el equipo del usuario ya sin bajas: la
+    // previa y el partido muestran la misma alineación.
+    let mut lineups = state.lineups.clone();
+    if let Some(formation) = state
+        .world
+        .team(user_team)
+        .map(|team| team.tactics.formation.clone())
+    {
+        let mut lineup = lineups.get_or_auto(&state.world, user_team);
+        lineup.fix_with(&state.world, user_team, &formation, &bajas);
+        lineups.set(user_team, lineup);
+    }
     let human_side = if scheduled.home == user_team { 0 } else { 1 };
     let rules = {
         let career = state.career.as_ref().expect("carrera activa");
@@ -1033,19 +1058,19 @@ fn play_career_round(
         window,
         fb,
         &state.world,
-        &state.lineups,
+        &lineups,
         &info,
         state.coach.enabled(CoachMode::Career),
         theme,
         audio,
     )?;
-    let score = match choice {
+    let outcome = match choice {
         PreMatchChoice::Back => return Ok(true),
         PreMatchChoice::Play => play_match(
             window,
             fb,
             &state.world,
-            &state.lineups,
+            &lineups,
             scheduled.home,
             scheduled.away,
             &info.rules,
@@ -1054,15 +1079,23 @@ fn play_career_round(
             &[rb_ui::Seat::new(0, human_side)],
             &rb_ui::MultiplayerSetup::default(),
             false,
+            false,
+            &bajas,
             state.coach.enabled(CoachMode::Career),
             &narrative,
             audio,
         )?,
-        PreMatchChoice::Simulate(score) => score,
+        PreMatchChoice::Simulate(score) => PlayedMatch {
+            score,
+            injuries: Vec::new(),
+        },
     };
     // La carrera lee el libro de planes al jugar la fecha.
     state.gameplans = GamePlanBook::load(&state.save_dir);
-    let _ = state.advance_career_round_with_team(Some((user_team, score.to_result())));
+    let _ = state.advance_career_round_with_team_and_injuries(
+        Some((user_team, outcome.score.to_result())),
+        &outcome.injuries,
+    );
     Ok(true)
 }
 
@@ -1089,7 +1122,7 @@ fn launch_friendly(
         .unwrap_or_default()
         .as_nanos() as u64;
     let setup = state.multiplayer;
-    let score = play_match(
+    let outcome = play_match(
         window,
         fb,
         &state.world,
@@ -1102,10 +1135,14 @@ fn launch_friendly(
         setup.seats(),
         &setup,
         launch.player_lock,
+        true,
+        &[],
         state.coach.enabled(CoachMode::Friendly),
         &MatchNarrative::friendly(),
         audio,
     )?;
+    // Un amistoso no deja consecuencias: las lesiones del partido se descartan.
+    let score = outcome.score;
     state.last_match = Some(MatchReport {
         home,
         away,
@@ -11723,7 +11760,7 @@ fn pre_match_engine(
     for slot in 0..2 {
         let team_id = engine.teams[slot].team_id;
         if let Some(lineup) = lineups.get(team_id) {
-            apply_lineup(&mut engine, slot, world, lineup);
+        apply_lineup(&mut engine, slot, world, lineup, &[]);
         }
     }
     engine.set_human_slot(0, info.human_side(), None);
@@ -12433,7 +12470,13 @@ fn pause_pad_action(
 /// titulares en orden de puesto, banco en orden de preferencia. Se hace justo
 /// después de crear el motor y antes del primer paso, cuando todavía no hay
 /// referencias a índices de jugadores.
-fn apply_lineup(engine: &mut MatchEngine, slot: usize, world: &World, lineup: &rb_ui::Lineup) {
+fn apply_lineup(
+    engine: &mut MatchEngine,
+    slot: usize,
+    world: &World,
+    lineup: &rb_ui::Lineup,
+    unavailable: &[PlayerId],
+) {
     if slot >= engine.teams.len() {
         return;
     }
@@ -12448,7 +12491,7 @@ fn apply_lineup(engine: &mut MatchEngine, slot: usize, world: &World, lineup: &r
         let Some(data) = world.player(*id) else {
             continue;
         };
-        if used.contains(id) {
+        if used.contains(id) || unavailable.contains(id) {
             continue;
         }
         used.push(*id);
@@ -12473,7 +12516,7 @@ fn apply_lineup(engine: &mut MatchEngine, slot: usize, world: &World, lineup: &r
         if players.len() >= 11 {
             break;
         }
-        if used.contains(&original.player_id) {
+        if used.contains(&original.player_id) || unavailable.contains(&original.player_id) {
             continue;
         }
         used.push(original.player_id);
@@ -12487,7 +12530,7 @@ fn apply_lineup(engine: &mut MatchEngine, slot: usize, world: &World, lineup: &r
         if on_bench >= bench_size {
             break;
         }
-        if used.contains(id) {
+        if used.contains(id) || unavailable.contains(id) {
             continue;
         }
         let Some(data) = world.player(*id) else {
@@ -12504,7 +12547,7 @@ fn apply_lineup(engine: &mut MatchEngine, slot: usize, world: &World, lineup: &r
         if on_bench >= bench_size {
             break;
         }
-        if used.contains(&original.player_id) {
+        if used.contains(&original.player_id) || unavailable.contains(&original.player_id) {
             continue;
         }
         used.push(original.player_id);
@@ -13180,6 +13223,14 @@ fn attach_match_coaches(
         .collect()
 }
 
+/// Resultado de un partido jugado en la ventana: el marcador y las lesiones
+/// nuevas que reportó el motor (vacío si no hubo).
+struct PlayedMatch {
+    score: MatchScore,
+    injuries: Vec<rb_sim::MatchInjury>,
+}
+
+#[allow(clippy::too_many_arguments)]
 fn play_match(
     window: &mut Window,
     fb: &mut Framebuffer,
@@ -13193,10 +13244,12 @@ fn play_match(
     seats: &[rb_ui::Seat],
     controls: &rb_ui::MultiplayerSetup,
     player_lock: bool,
+    friendly: bool,
+    unavailable: &[PlayerId],
     coach: bool,
     narrative: &MatchNarrative,
     audio: &mut AudioEngine,
-) -> io::Result<MatchScore> {
+) -> io::Result<PlayedMatch> {
     let config = MatchConfig {
         home,
         away,
@@ -13205,6 +13258,8 @@ fn play_match(
         seed,
     };
     let mut engine = MatchEngine::new_with_format(world, config, format);
+    // En amistoso el motor reduce el riesgo de lesión.
+    engine.set_friendly(friendly);
     // La alineación elegida en los menús reemplaza la automática del motor.
     // En fútbol reducido el once lo arma el motor para la formación reducida:
     // la alineación de once puestos no aplica.
@@ -13212,9 +13267,14 @@ fn play_match(
         for slot in 0..2 {
             let team_id = engine.teams[slot].team_id;
             if let Some(lineup) = lineups.get(team_id) {
-                apply_lineup(&mut engine, slot, world, lineup);
+                apply_lineup(&mut engine, slot, world, lineup, unavailable);
             }
         }
+    }
+    // Red de seguridad: una baja que igual quedó en cancha (alineación
+    // incompleta) arrastra lesión grave y el motor la sustituye.
+    if !unavailable.is_empty() {
+        engine.set_unavailable_players(unavailable);
     }
     place_kickoff_kicker(&mut engine, 0);
     // Hasta 4 ranuras humanas; varias pueden compartir equipo (co-op / 2v2).
@@ -14858,7 +14918,12 @@ fn play_match(
     if menu_music_was_playing {
         audio.start_menu_music();
     }
-    Ok(final_score)
+    // El motor no persiste lesiones: se copia el parte antes de cerrarlo.
+    let injuries = engine.match_injury_report().to_vec();
+    Ok(PlayedMatch {
+        score: final_score,
+        injuries,
+    })
 }
 
 /// Duración del cartel de presentación antes del partido, en segundos.
@@ -21408,10 +21473,13 @@ fn play_competition_mode(
                             &[rb_ui::Seat::new(0, human_side)],
                             &rb_ui::MultiplayerSetup::default(),
                             false,
+                            false,
+                            &[],
                             state.coach.enabled(CoachMode::Competition),
                             &narrative,
                             audio,
-                        )?,
+                        )?
+                        .score,
                         PreMatchChoice::Simulate(score) => score,
                         PreMatchChoice::Back => {
                             message = Some("Partido postergado.".into());
@@ -26533,7 +26601,7 @@ mod tests {
             seed: 5,
         };
         let mut engine = MatchEngine::new(&world, config);
-        apply_lineup(&mut engine, 0, &world, &lineup);
+        apply_lineup(&mut engine, 0, &world, &lineup, &[]);
         let on_pitch: Vec<PlayerId> = engine.teams[0]
             .players
             .iter()
@@ -26555,6 +26623,44 @@ mod tests {
         {
             assert_eq!(player.formation_slot, index);
         }
+    }
+
+    #[test]
+    fn apply_lineup_skips_unavailable_players() {
+        let world = World::sample();
+        let ids: Vec<TeamId> = world.teams.keys().copied().collect();
+        let team_id = ids[0];
+        let formation = rb_ui::formation_of(&world, team_id);
+        let mut lineup = rb_ui::Lineup::auto(&world, team_id, &formation);
+        let unavailable = [lineup.starters[0], lineup.bench[0]];
+        lineup.fix_with(&world, team_id, &formation, &unavailable);
+        let config = MatchConfig {
+            home: team_id,
+            away: ids[1],
+            rules: CompetitionRules::standard(),
+            physics: world.physics,
+            seed: 5,
+        };
+        let mut engine = MatchEngine::new(&world, config);
+        apply_lineup(&mut engine, 0, &world, &lineup, &unavailable);
+        let involved: Vec<PlayerId> = engine.teams[0]
+            .players
+            .iter()
+            .map(|player| player.player_id)
+            .collect();
+        assert!(
+            involved.iter().all(|id| !unavailable.contains(id)),
+            "una baja no entra ni al once ni al banco"
+        );
+        assert_eq!(
+            engine.teams[0]
+                .players
+                .iter()
+                .filter(|player| player.on_pitch)
+                .count(),
+            11,
+            "el once queda completo con el resto del plantel"
+        );
     }
 
     #[test]

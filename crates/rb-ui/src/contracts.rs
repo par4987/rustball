@@ -279,6 +279,16 @@ impl InjuryKind {
             InjuryKind::Fracture => "fractura",
         }
     }
+
+    /// Partidos de baja típicos (mínimo, máximo) de este tipo de lesión.
+    pub fn matches_out_range(self) -> (u8, u8) {
+        match self {
+            InjuryKind::Knock => (1, 2),
+            InjuryKind::Muscle => (2, 4),
+            InjuryKind::Ligament => (4, 8),
+            InjuryKind::Fracture => (8, 14),
+        }
+    }
 }
 
 /// Lesión con partidos estimados de recuperación.
@@ -314,16 +324,35 @@ impl Injury {
             return None;
         }
         let roll = rng.next_f32();
-        let (kind, matches_out) = if roll < 0.55 {
-            (InjuryKind::Knock, rng.range_u32(1, 2) as u8)
+        let kind = if roll < 0.55 {
+            InjuryKind::Knock
         } else if roll < 0.85 {
-            (InjuryKind::Muscle, rng.range_u32(2, 4) as u8)
+            InjuryKind::Muscle
         } else if roll < 0.96 {
-            (InjuryKind::Ligament, rng.range_u32(4, 8) as u8)
+            InjuryKind::Ligament
         } else {
-            (InjuryKind::Fracture, rng.range_u32(8, 14) as u8)
+            InjuryKind::Fracture
         };
-        Some(Self { kind, matches_out })
+        let (min, max) = kind.matches_out_range();
+        Some(Self {
+            kind,
+            matches_out: rng.range_u32(min as u32, max as u32) as u8,
+        })
+    }
+
+    /// Lesión del parte médico a partir de una lesión del partido.
+    ///
+    /// Determinista, sin azar: una grave cuesta varios partidos y una leve uno.
+    /// El tipo clínico acompaña la gravedad y la baja es el mínimo del rango de
+    /// ese tipo, que es lo mismo que ya usa la carrera al sortear lesiones.
+    pub fn from_match_injury(severe: bool) -> Self {
+        let kind = if severe {
+            InjuryKind::Ligament
+        } else {
+            InjuryKind::Knock
+        };
+        let (matches_out, _) = kind.matches_out_range();
+        Self { kind, matches_out }
     }
 
     pub fn to_json(self) -> Json {
@@ -678,6 +707,26 @@ mod tests {
         status.tick_match();
         status.tick_match();
         assert!(status.is_available(PlayerId(3)));
+    }
+
+    #[test]
+    fn match_injuries_map_to_a_deterministic_injury() {
+        // Determinista y sin azar: mismo pedido, mismo resultado.
+        assert_eq!(Injury::from_match_injury(false), Injury::from_match_injury(false));
+        let mild = Injury::from_match_injury(false);
+        let severe = Injury::from_match_injury(true);
+        assert_eq!(mild.kind, InjuryKind::Knock);
+        assert_eq!(mild.matches_out, 1);
+        assert_eq!(severe.kind, InjuryKind::Ligament);
+        assert!(
+            severe.matches_out > mild.matches_out,
+            "una grave cuesta más que una leve"
+        );
+        // El rango de cada tipo es el mismo que usa el sorteo.
+        assert_eq!(
+            InjuryKind::Ligament.matches_out_range(),
+            (severe.matches_out, 8)
+        );
     }
 
     #[test]
