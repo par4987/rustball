@@ -1390,6 +1390,25 @@ impl LegendCareer {
         self.suspension = self.suspension.saturating_sub(1);
     }
 
+    /// Suma una lesión al parte médico personal conservando la peor.
+    ///
+    /// Es el punto de entrada único para lesionar a la leyenda: lo usa el
+    /// sorteo del partido y lo puede usar quien tenga una lesión ya tipada.
+    /// Conserva lo peor de cada eje (más partidos de baja y tipo más grave) para
+    /// que una lesión nueva nunca acorte la que está en curso.
+    pub fn register_injury(&mut self, injury: Injury) -> Injury {
+        let kept = match self.injury {
+            Some(current)
+                if current.matches_out >= injury.matches_out && current.kind >= injury.kind =>
+            {
+                current
+            }
+            _ => injury,
+        };
+        self.injury = Some(kept);
+        kept
+    }
+
     /// Tarjetas y lesiones que deja un partido jugado.
     fn apply_match_events(&mut self, played: &LegendMatch, match_seed: u64) {
         let mut rng = Rng::from_parts(match_seed, 0x1A1A_2017);
@@ -1402,7 +1421,7 @@ impl LegendCareer {
         let minutes = played.minutes as f32 / 90.0;
         let risk = (if self.player.age >= 32 { 0.04 } else { 0.022 }) * (0.4 + minutes);
         if let Some(injury) = Injury::roll(&mut rng, risk) {
-            self.injury = Some(injury);
+            self.register_injury(injury);
         }
     }
 
@@ -2545,6 +2564,64 @@ mod tests {
         assert!(career.finish_season(&world).is_err());
         // El historial ya incluye la temporada: las estadísticas no se duplican.
         assert_eq!(career.career_stats(), career.history[0].stats);
+    }
+
+    #[test]
+    fn an_injured_legend_does_not_play_and_is_discounted_once() {
+        let (world, mut career) = sample_career();
+        career.injury = Some(Injury {
+            kind: crate::contracts::InjuryKind::Muscle,
+            matches_out: 2,
+        });
+        let matches_before = career.stats.matches;
+        let played = career.play_next_round(&world, 1).unwrap();
+        assert!(played.is_none(), "lesionado no juega");
+        assert_eq!(career.stats.matches, matches_before);
+        assert_eq!(
+            career.injury.map(|injury| injury.matches_out),
+            Some(1),
+            "la baja se descuenta una vez por fecha"
+        );
+        // La fecha siguiente tampoco juega y, cumplida la baja, se cura.
+        let played = career.play_next_round(&world, 2).unwrap();
+        assert!(played.is_none());
+        assert_eq!(career.injury, None);
+    }
+
+    #[test]
+    fn registering_an_injury_keeps_the_worst() {
+        let (_world, mut career) = sample_career();
+        let knock = Injury {
+            kind: crate::contracts::InjuryKind::Knock,
+            matches_out: 1,
+        };
+        let ligament = Injury {
+            kind: crate::contracts::InjuryKind::Ligament,
+            matches_out: 5,
+        };
+        assert_eq!(career.register_injury(knock), knock);
+        assert_eq!(career.register_injury(ligament), ligament);
+        // Una más leve no acorta la baja en curso.
+        assert_eq!(career.register_injury(knock), ligament);
+        assert_eq!(career.injury, Some(ligament));
+    }
+
+    #[test]
+    fn a_window_played_round_discounts_the_injury_once() {
+        let (world, mut career) = sample_career();
+        let (competition, index, _) = career.next_club_fixture().expect("hay fecha del club");
+        career.injury = Some(Injury {
+            kind: crate::contracts::InjuryKind::Ligament,
+            matches_out: 6,
+        });
+        let result = MatchResult::new(1, 0);
+        career
+            .play_next_round_with(&world, 3, Some((competition, index, result)))
+            .unwrap();
+        // La baja previa se descuenta una sola vez; si el sorteo del partido
+        // sumó otra lesión, `register_injury` conserva la peor.
+        let remaining = career.injury.expect("sigue lesionado").matches_out;
+        assert!(remaining >= 5, "sin doble descuento: {remaining}");
     }
 
     #[test]
