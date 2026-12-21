@@ -623,8 +623,9 @@ Quien guarda el parte médico entre partidos es la capa que sobrevive al motor:
   lesiones del partido jugado en ventana después de descontar las vigentes y
   antes del sorteo semanal, así una lesión nueva no pierde una fecha en el mismo
   partido en que ocurrió y no hay doble descuento;
-- los **torneos multi-partido**, en `InjuryBook`, un libro en memoria por equipo
-  humano que se descuenta partido a partido y se vacía al iniciar o terminar.
+- los **torneos multi-partido** (torneo local, escalera y draft), en
+  `InjuryBook`: un libro por equipo humano que se descuenta partido a partido,
+  se guarda dentro del estado del torneo y se vacía al iniciar o terminar.
 
 `set_unavailable_players` inyecta una baja previa en el motor como red de
 seguridad, y la alineación se filtra antes con `Lineup::fix_with`. Un amistoso

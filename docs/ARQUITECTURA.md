@@ -123,6 +123,7 @@ editar y serializar (`crates/rb-data/src/lib.rs:1-4`).
 | `positions` | posiciones secundarias: afinidad entre puestos, consultas y generación determinista | `crates/rb-data/src/positions.rs` |
 | `kit` | identidad y resolución de equipaciones: color (`Rgb`, `Lab`, ΔE00), alternativas, elección de los cuatro kits del partido y del árbitro | `crates/rb-data/src/kit.rs` |
 | `training` | catálogo único de entrenamiento compartido con `rb-sim` y `rb-ui`: `TrainingDrill`, `TrainingDifficulty` y `Medal` | `crates/rb-data/src/training.rs` |
+| `injury` | parte médico compartido: `InjuryKind`, `Injury` y `InjuryBook` (bajas por equipo y jugador) con el JSON histórico de los guardados | `crates/rb-data/src/injury.rs` |
 | `sample` | mundo de ejemplo determinista (`World::sample`) | `crates/rb-data/src/sample.rs`; `crates/rb-data/src/world.rs:75-77` |
 | `league_data`, `pyramid`, `presets`, `international`, `modern` | datos y construcción de ligas, pirámide de competiciones, presets, selecciones y equipos modernos | declarados en `crates/rb-data/src/lib.rs:6-21` |
 | `import` | importación de planteles desde JSON/CSV provistos por el usuario | `crates/rb-data/src/import.rs:85`, `:149` |

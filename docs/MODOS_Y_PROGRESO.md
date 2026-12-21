@@ -50,7 +50,8 @@ Un torneo entre amigos en la misma máquina (`crates/rb-comp/src/local.rs`):
 - Si una serie de la llave queda empatada se define con penales.
 - Las lesiones de los equipos humanos se arrastran durante el torneo: un
   jugador lesionado no juega los partidos siguientes hasta cumplir su baja. El
-  libro vive en memoria: al guardar y reanudar el torneo se reinicia.
+  parte médico se guarda con el torneo, así al reanudarlo las bajas siguen
+  descontándose.
 - Se puede guardar y reanudar: el JSON guarda especificación, participantes y
   la temporada interna; tablas y llave se reconstruyen al cargar.
 - Mismo mundo + misma semilla ⇒ mismo sorteo y mismo calendario.
