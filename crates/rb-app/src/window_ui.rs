@@ -60,7 +60,9 @@ use crate::controls::{
     setpiece_numpad_key, MoveAxes, PadButton, PadState, TapTracker, NUMPAD_PASS, NUMPAD_SHOOT,
     NUMPAD_SPRINT,
 };
-use crate::display::{DisplayConfig, DisplayMenu, DisplayOption};
+use crate::display::{
+    apply_world_settings, sync_world_settings, DisplayConfig, DisplayMenu, DisplayOption,
+};
 use crate::hud_rules::{
     added_time_banner, clock_added_time, draw_event_banner, draw_event_feed,
     draw_keeper_hold_warning, draw_penalty_execution, draw_penalty_result,
@@ -114,8 +116,6 @@ impl Default for LaunchOptions {
 /// Abre la ventana y corre el juego hasta que el usuario salga.
 /// `max_frames` sirve para pruebas automáticas (se cierra solo).
 pub fn run(world: World, max_frames: Option<u32>) -> io::Result<()> {
-    let sound_enabled = world.settings.sound_enabled;
-    let music_enabled = world.settings.music_enabled;
     let mut state = AppState::new(world);
     state.lineups = rb_ui::LineupBook::load(&state.save_dir);
     // Perfil local único: se carga al iniciar y se guarda al cerrar o después
@@ -175,10 +175,16 @@ pub fn run(world: World, max_frames: Option<u32>) -> io::Result<()> {
     // vivo solo cuando el usuario los cambia (no en el arranque).
     let mut last_settings_display = settings_display_key(&state.world.settings);
     let mut audio = AudioEngine::default();
-    audio.set_muted(max_frames.is_some() || !sound_enabled);
     // Opciones de sonido guardadas (volumen y mute por bus): se aplican antes
     // que los ajustes del relato, que mandan sobre el bus de voz.
     let mut audio_config = crate::audio_settings::load(&state.save_dir);
+    // El mundo guarda un espejo de pantalla y audio por compatibilidad: al
+    // arrancar mandan los dueños (display.json y audio.cfg).
+    sync_world_settings(&mut state.world.settings, &display, &audio_config);
+    // Ya sincronizado, el espejo dice lo mismo que los dueños.
+    let sound_enabled = state.world.settings.sound_enabled;
+    let music_enabled = state.world.settings.music_enabled;
+    audio.set_muted(max_frames.is_some() || !sound_enabled);
     audio.apply_config(&audio_config);
     // Los ajustes guardados del relato (incluida la voz) valen desde el menú.
     apply_commentary_audio(display.commentary, &mut audio);
@@ -679,28 +685,38 @@ pub fn run(world: World, max_frames: Option<u32>) -> io::Result<()> {
             display.fullscreen = window.is_fullscreen();
             let _ = display.save(&state.save_dir);
         }
-        // Cambiar el entrenador rival desde Ajustes se guarda al instante.
-        if state.coach != display.coach {
-            display.coach = state.coach;
-            let _ = display.save(&state.save_dir);
-        }
-        // Editar pantalla desde los Ajustes del juego se aplica en vivo.
+        // Editar pantalla o audio desde los Ajustes del juego se aplica en
+        // vivo: DisplayConfig y AudioConfig son los dueños y el mundo sólo
+        // guarda un espejo por compatibilidad.
         let settings_display = settings_display_key(&state.world.settings);
         if settings_display != last_settings_display {
             last_settings_display = settings_display;
-            let next = DisplayConfig {
-                coach: display.coach,
-                menu_animation: display.menu_animation,
-                render_scale: display.render_scale,
-                ..DisplayConfig::from_settings(&state.world.settings)
-            };
-            if next != display {
-                display = next;
+            let (display_changed, audio_changed) = apply_world_settings(
+                &state.world.settings,
+                &mut display,
+                &mut audio_config,
+            );
+            if display_changed {
                 let (render_width, render_height) = display.render_size();
                 fb.resize(render_width as usize, render_height as usize);
                 display.apply(&mut window);
                 let _ = display.save(&state.save_dir);
             }
+            if audio_changed {
+                audio.apply_config(&audio_config);
+                let _ = crate::audio_settings::save(&state.save_dir, &audio_config);
+            }
+            // El espejo del mundo queda igual a los dueños (valores válidos).
+            sync_world_settings(&mut state.world.settings, &display, &audio_config);
+        }
+        // Y sigue a los dueños cuando cambian por su propio menú (F10, F11,
+        // audio) o por la tecla de mute: la pantalla de Ajustes del mundo nunca
+        // muestra un valor viejo.
+        sync_world_settings(&mut state.world.settings, &display, &audio_config);
+        // Cambiar el entrenador rival desde Ajustes se guarda al instante.
+        if state.coach != display.coach {
+            display.coach = state.coach;
+            let _ = display.save(&state.save_dir);
         }
         audio.update();
         // Reloj de animación y transición entre pantallas: la entrada se

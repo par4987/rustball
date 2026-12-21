@@ -5,6 +5,10 @@
 //! conoce (resoluciones del monitor). Para no mezclar eso con el guardado del
 //! mundo, la elección se persiste aparte en `saves/display.json`:
 //!
+//! `DisplayConfig` es el dueño efectivo de la pantalla y `AudioConfig` el del
+//! audio: [`sync_world_settings`] vuelca ambos sobre `GameSettings`, que
+//! conserva sus campos sólo por compatibilidad de guardados.
+//!
 //! - `F11` o `Alt+Enter` alternan pantalla completa al instante (lo maneja la
 //!   ventana, así funciona en cualquier pantalla del juego).
 //! - `F10` abre el menú de pantalla con las resoluciones del monitor, las
@@ -137,6 +141,47 @@ impl RenderScale {
 /// Piso del escalado interno: por debajo el HUD no entra.
 pub const MIN_RENDER_SCALE: (u32, u32) = (640, 360);
 
+/// Vuelca los dueños efectivos (pantalla y audio) sobre el espejo que guarda el
+/// mundo.
+///
+/// `DisplayConfig` (`display.json`) manda sobre pantalla completa y resolución,
+/// y `AudioConfig` (`audio.cfg`) sobre sonido y música. `GameSettings` conserva
+/// esos campos sólo para que un `world.json` viejo siga cargando: esto los deja
+/// iguales a los dueños para que nunca queden en desacuerdo.
+pub fn sync_world_settings(
+    settings: &mut GameSettings,
+    display: &DisplayConfig,
+    audio: &AudioConfig,
+) {
+    settings.fullscreen = display.fullscreen;
+    settings.resolution_width = display.width;
+    settings.resolution_height = display.height;
+    settings.sound_enabled = !audio.muted(AudioBus::Master);
+    settings.music_enabled = !audio.muted(AudioBus::Music);
+}
+
+/// Dirección inversa: lo que el usuario edita en la pantalla de Ajustes del
+/// mundo se aplica a los dueños efectivos.
+///
+/// Devuelve qué cambió en cada uno para que el bucle aplique y guarde sólo lo
+/// necesario. La resolución se acota a lo que la ventana soporta, igual que
+/// [`DisplayConfig::from_settings`].
+pub fn apply_world_settings(
+    settings: &GameSettings,
+    display: &mut DisplayConfig,
+    audio: &mut AudioConfig,
+) -> (bool, bool) {
+    let display_before = *display;
+    display.fullscreen = settings.fullscreen;
+    display.width = settings.resolution_width.clamp(640, 3840);
+    display.height = settings.resolution_height.clamp(360, 2160);
+    let display_changed = *display != display_before;
+    let audio_before = audio.clone();
+    audio.set_muted(AudioBus::Master, !settings.sound_enabled);
+    audio.set_muted(AudioBus::Music, !settings.music_enabled);
+    (display_changed, *audio != audio_before)
+}
+
 /// Modo, resolución y preferencias de la app que no viven en el mundo.
 ///
 /// El modelo del juego (`rb_data::GameSettings`) guarda lo que afecta a la
@@ -264,6 +309,11 @@ impl DisplayConfig {
 
     /// Configuración inicial a partir de los ajustes del mundo, respetando el
     /// tamaño de ventana que ya usaba el juego.
+    ///
+    /// En el juego manda [`apply_world_settings`] (los dueños son
+    /// `DisplayConfig`/`AudioConfig`); esto queda como conversión directa para
+    /// los tests.
+    #[cfg(test)]
     pub fn from_settings(settings: &GameSettings) -> Self {
         Self {
             fullscreen: settings.fullscreen,
@@ -749,6 +799,47 @@ mod tests {
                 assist: AssistSettings::default(),
             }
         );
+    }
+
+    #[test]
+    fn world_settings_mirror_the_owners_in_both_directions() {
+        use rb_data::jsonable::Jsonable;
+
+        let mut display = DisplayConfig::default();
+        let mut audio = AudioConfig::default();
+        let mut settings = GameSettings::default();
+        // Los dueños mandan: el espejo del mundo se actualiza.
+        display.fullscreen = true;
+        display.width = 1920;
+        display.height = 1080;
+        audio.set_muted(AudioBus::Master, true);
+        audio.set_muted(AudioBus::Music, true);
+        sync_world_settings(&mut settings, &display, &audio);
+        assert!(settings.fullscreen);
+        assert_eq!(
+            (settings.resolution_width, settings.resolution_height),
+            (1920, 1080)
+        );
+        assert!(!settings.sound_enabled);
+        assert!(!settings.music_enabled);
+        // Y al revés: editar el mundo cambia a los dueños.
+        settings.fullscreen = false;
+        settings.resolution_width = 1600;
+        settings.resolution_height = 900;
+        settings.sound_enabled = true;
+        settings.music_enabled = false;
+        let (display_changed, audio_changed) =
+            apply_world_settings(&settings, &mut display, &mut audio);
+        assert!(display_changed && audio_changed);
+        assert!(!display.fullscreen);
+        assert_eq!((display.width, display.height), (1600, 900));
+        assert!(!audio.muted(AudioBus::Master));
+        assert!(audio.muted(AudioBus::Music));
+        // Tras guardar y recargar el mundo, el espejo sigue de acuerdo.
+        let saved = rb_core::json::parse(&settings.to_json().to_string_compact()).unwrap();
+        let mut reloaded = GameSettings::from_json(&saved).unwrap();
+        sync_world_settings(&mut reloaded, &display, &audio);
+        assert_eq!(reloaded, settings);
     }
 
     #[test]

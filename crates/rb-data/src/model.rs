@@ -1259,11 +1259,21 @@ impl Difficulty {
 pub struct GameSettings {
     pub language: String,
     pub difficulty: Difficulty,
+    /// Duración base de una mitad, en minutos, para los partidos que no llevan
+    /// reglas propias (el amistoso). Las competiciones y la carrera definen su
+    /// duración en [`CompetitionRules::match_minutes`]; la presentación y el
+    /// audio no se guardan acá (viven en `display.json` y `audio.cfg`).
     pub half_minutes: u8,
+    /// Espejo de `AudioConfig`: el dueño es `audio.cfg` (ver
+    /// `rb_app::display::sync_world_settings`).
     pub sound_enabled: bool,
+    /// Espejo de `AudioConfig`: el dueño es `audio.cfg`.
     pub music_enabled: bool,
+    /// Espejo de `DisplayConfig`: el dueño es `display.json`.
     pub fullscreen: bool,
+    /// Espejo de `DisplayConfig`: el dueño es `display.json`.
     pub resolution_width: u32,
+    /// Espejo de `DisplayConfig`: el dueño es `display.json`.
     pub resolution_height: u32,
     pub camera_height: f32,
     pub auto_save: bool,
