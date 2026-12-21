@@ -40,16 +40,38 @@ impl Jsonable for bool {
     }
 }
 
+/// Lee un número JSON como el tipo pedido, rechazando lo que no entra.
+///
+/// Un guardado corrupto puede traer `1e308`, `NaN` o un negativo en un campo
+/// que no los admite. El cast `as` satura en silencio, así que antes el juego
+/// arrancaba con valores absurdos; ahora se devuelve error y el llamador
+/// decide (los campos opcionales caen a su valor por defecto).
+trait JsonNumber: Sized {
+    fn from_json_number(n: f64) -> Result<Self, String>;
+}
+
 macro_rules! impl_json_number {
     ($($ty:ty),* $(,)?) => {
         $(
+            impl JsonNumber for $ty {
+                fn from_json_number(n: f64) -> Result<Self, String> {
+                    if !n.is_finite() || n < <$ty>::MIN as f64 || n > <$ty>::MAX as f64 {
+                        return Err(format!(
+                            "número fuera de rango para {}: {n}",
+                            stringify!($ty)
+                        ));
+                    }
+                    Ok(n as $ty)
+                }
+            }
+
             impl Jsonable for $ty {
                 fn to_json(&self) -> Json {
                     Json::Num(*self as f64)
                 }
                 fn from_json(j: &Json) -> Result<Self, String> {
                     let n = j.as_f64().ok_or_else(|| "se esperaba número".to_string())?;
-                    Ok(n as $ty)
+                    JsonNumber::from_json_number(n)
                 }
             }
         )*
@@ -163,8 +185,70 @@ macro_rules! impl_json_id {
                 let n = j
                     .as_f64()
                     .ok_or_else(|| "se esperaba id numérico".to_string())?;
+                if !n.is_finite() || n < 0.0 || n > u32::MAX as f64 {
+                    return Err(format!("id fuera de rango: {n}"));
+                }
                 Ok($ty(n as u32))
             }
         }
     };
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn numbers_roundtrip_within_range() {
+        assert_eq!(u8::from_json(&u8::MAX.to_json()).unwrap(), u8::MAX);
+        assert_eq!(i8::from_json(&i8::MIN.to_json()).unwrap(), i8::MIN);
+        assert_eq!(u32::from_json(&123u32.to_json()).unwrap(), 123);
+        assert_eq!(u64::from_json(&u64::MAX.to_json()).unwrap(), u64::MAX);
+        assert_eq!(f32::from_json(&1.5f32.to_json()).unwrap(), 1.5);
+        assert_eq!(f64::from_json(&(-2.25f64).to_json()).unwrap(), -2.25);
+        assert_eq!(usize::from_json(&7usize.to_json()).unwrap(), 7);
+    }
+
+    #[test]
+    fn out_of_range_numbers_are_errors_not_saturation() {
+        for bad in [
+            Json::Num(1e308),
+            Json::Num(-1.0),
+            Json::Num(f64::NAN),
+            Json::Num(f64::INFINITY),
+        ] {
+            assert!(u8::from_json(&bad).is_err(), "u8 aceptó {bad:?}");
+            assert!(u32::from_json(&bad).is_err(), "u32 aceptó {bad:?}");
+        }
+        // Un entero con signo sí acepta negativos, pero no pasarse del rango.
+        assert_eq!(i8::from_json(&Json::Num(-5.0)).unwrap(), -5);
+        assert!(i8::from_json(&Json::Num(200.0)).is_err());
+        // f32 no puede con un valor de f64 desmedido.
+        assert!(f32::from_json(&Json::Num(1e308)).is_err());
+        // Los bordes exactos entran.
+        assert_eq!(u8::from_json(&Json::Num(255.0)).unwrap(), 255);
+        assert!(u8::from_json(&Json::Num(256.0))
+            .unwrap_err()
+            .contains("fuera de rango"));
+    }
+
+    #[test]
+    fn fractional_numbers_still_truncate_for_integers() {
+        // Comportamiento histórico: el JSON del juego escribe enteros como 5.0.
+        assert_eq!(u8::from_json(&Json::Num(5.0)).unwrap(), 5);
+        assert_eq!(u8::from_json(&Json::Num(5.9)).unwrap(), 5);
+    }
+
+    #[test]
+    fn ids_reject_out_of_range_numbers() {
+        use crate::TeamId;
+        assert_eq!(TeamId::from_json(&TeamId(7).to_json()).unwrap(), TeamId(7));
+        for bad in [
+            Json::Num(-1.0),
+            Json::Num(u32::MAX as f64 + 1.0),
+            Json::Num(f64::NAN),
+        ] {
+            assert!(TeamId::from_json(&bad).is_err(), "TeamId aceptó {bad:?}");
+        }
+    }
 }
