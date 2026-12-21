@@ -93,7 +93,7 @@ cargo test --workspace --offline
 cargo run -p rb-app -- play
 ```
 
-La suite lista **2.890 tests** en los 8 crates (ver [STATUS.md](STATUS.md) para el
+La suite lista **2.903 tests** en los 8 crates (ver [STATUS.md](STATUS.md) para el
 desglose y las cifras verificadas del mundo de ejemplo).
 
 Otros comandos:
