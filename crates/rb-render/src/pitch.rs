@@ -3689,6 +3689,11 @@ pub(crate) fn draw_radar(
 
 /// Dibuja el HUD de partido por widgets: marcador, reloj con descuento,
 /// tarjetas, placa de nombre, stamina, ticker de evento y radar.
+/// HUD del partido con el radar clásico.
+///
+/// El juego (partido en vivo y repetición) dibuja [`draw_hud_modern`], el mismo
+/// HUD con el radar moderno. Este camino se conserva para las capturas de QA y
+/// los benchmarks que comparan ambos estilos de radar.
 pub fn draw_hud(
     fb: &mut Framebuffer,
     hud: &HudState,

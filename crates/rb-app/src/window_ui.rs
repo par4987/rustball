@@ -16404,7 +16404,22 @@ fn render_replay_framed(
     // El cartel de evento del HUD se apaga: la repetición ya tiene su propio
     // cartel con goleador y minuto, y el ticker duplicaba el texto encima.
     hud.event = None;
-    draw_hud(fb, &hud, &sprites, Some(frame.ball));
+    // Mismo HUD que el partido en vivo (radar moderno con estela): la estela
+    // sale de los cuadros ya guardados, de la más vieja a la más nueva.
+    let trail: Vec<Vec2> = state
+        .frames
+        .iter()
+        .take(state.index + 1)
+        .rev()
+        .skip(1)
+        .take(8)
+        .rev()
+        .map(|frame| frame.ball)
+        .collect();
+    // Los sprites salen de `frame.players`, que `capture_frame` arma equipo por
+    // equipo: los del local van primero.
+    let home_count = frame.players.iter().filter(|player| player.team == 0).count();
+    draw_hud_modern(fb, &hud, &sprites, Some(ball), &trail, home_count);
 
     rb_render::draw_replay_badge(
         fb,
