@@ -101,11 +101,9 @@ impl CustomCompetitionSpec {
             format: CompetitionFormat {
                 legs: self.legs,
                 group_count: self.group_count,
-                teams_per_group: if self.group_count > 0 {
-                    self.teams.len() as u8 / self.group_count
-                } else {
-                    0
-                },
+                teams_per_group: (self.teams.len() as u8)
+                    .checked_div(self.group_count)
+                    .unwrap_or(0),
                 qualify_per_group: self.qualify_per_group,
                 knockout_teams: self.group_count * self.qualify_per_group,
                 third_place_match: self.third_place_match,

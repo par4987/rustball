@@ -305,7 +305,7 @@ fn encode_play(play: &SetPlay) -> String {
         play.timing,
         target_role,
         target,
-        play.name.replace(|c: char| c == '\t' || c == '\n', " "),
+        play.name.replace(['\t', '\n'], " "),
         instructions.join(";")
     )
 }

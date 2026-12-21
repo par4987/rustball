@@ -489,11 +489,9 @@ impl LegendStats {
 
     /// Calificación media en décimas (60 = 6.0 si no jugó).
     pub fn average_tenths(&self) -> u32 {
-        if self.matches == 0 {
-            60
-        } else {
-            (self.rating_sum + self.matches / 2) / self.matches
-        }
+        (self.rating_sum + self.matches / 2)
+            .checked_div(self.matches)
+            .unwrap_or(60)
     }
 
     pub fn average_rating(&self) -> f32 {
@@ -528,7 +526,7 @@ impl LegendStats {
         )
     }
 
-    fn to_json(&self) -> Json {
+    fn to_json(self) -> Json {
         jobj(vec![
             ("matches", jnum(self.matches as f64)),
             ("starts", jnum(self.starts as f64)),
@@ -600,7 +598,7 @@ impl LegendMatch {
         )
     }
 
-    fn to_json(&self) -> Json {
+    fn to_json(self) -> Json {
         jobj(vec![
             ("season", jnum(self.season as f64)),
             ("round", jnum(self.round as f64)),
@@ -668,7 +666,7 @@ impl TransferOffer {
         )
     }
 
-    fn to_json(&self) -> Json {
+    fn to_json(self) -> Json {
         jobj(vec![
             ("club", jnum(self.club.0 as f64)),
             ("wage", jnum(self.wage as f64)),
@@ -2083,7 +2081,7 @@ impl LegendCareer {
             ("round", jnum(self.round as f64)),
             (
                 "matches",
-                jarr(self.matches.iter().map(LegendMatch::to_json).collect()),
+                jarr(self.matches.iter().map(|played| played.to_json()).collect()),
             ),
             ("stats", self.stats.to_json()),
             (
@@ -2097,7 +2095,7 @@ impl LegendCareer {
             ),
             (
                 "offers",
-                jarr(self.offers.iter().map(TransferOffer::to_json).collect()),
+                jarr(self.offers.iter().map(|offer| offer.to_json()).collect()),
             ),
             ("national", self.national.to_json()),
             (
@@ -2504,8 +2502,10 @@ mod tests {
         assert!(forward.attributes.shooting > forward.attributes.defending);
         assert!(forward.overall() > 40);
 
-        let mut gk_setup = LegendSetup::default();
-        gk_setup.position = Position::Gk;
+        let gk_setup = LegendSetup {
+            position: Position::Gk,
+            ..Default::default()
+        };
         let goalkeeper = LegendPlayer::from_setup(&gk_setup, 7);
         assert!(goalkeeper.attributes.gk_reflexes > goalkeeper.attributes.finishing);
         assert!(goalkeeper.overall() > 40);

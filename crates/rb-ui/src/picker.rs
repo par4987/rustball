@@ -115,7 +115,7 @@ pub fn matches(haystack: &str, query: &str) -> bool {
 /// Ante empate de nivel gana la liga del país del equipo (si existe) y después
 /// la que se llama primero alfabéticamente, para que el resultado no dependa
 /// del orden de inserción de las competiciones.
-pub fn team_division<'a>(world: &'a World, team: TeamId) -> Option<&'a Competition> {
+pub fn team_division(world: &World, team: TeamId) -> Option<&Competition> {
     let country = world.team(team).map(|t| t.country.trim()).unwrap_or("");
     world
         .competitions

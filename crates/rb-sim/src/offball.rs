@@ -1723,16 +1723,14 @@ mod tests {
     fn a_bouncing_ball_does_not_oscillate_the_context() {
         let mut state = ContextState::new();
         let mut changes = 0;
-        let mut steps = 0u32;
         // 60 s de posesión alternando cada 0,2 s: la histéresis de defensa
         // (0,5 s) no debería dejar que el contexto siga cada rebote.
-        for _ in 0..3600 {
+        for steps in 0..3600u32 {
             let owner = if steps % 10 < 5 { 0 } else { 1 };
             state.update(1.0 / 60.0, Some(owner), 0, false);
             if state.changed {
                 changes += 1;
             }
-            steps += 1;
         }
         assert!(changes <= 2, "demasiados cambios de contexto: {changes}");
         // Con posesión estable y larga, el contexto queda en ataque.

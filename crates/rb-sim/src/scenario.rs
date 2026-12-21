@@ -391,11 +391,11 @@ impl MatchEngine {
 
         // Marcador: motor, equipos y métricas derivadas.
         let goals = [spec.score.0, spec.score.1];
-        for team in 0..2 {
-            self.teams[team].score = goals[team];
-            self.stats.shots[team] = goals[team] as u32;
-            self.stats.shots_on_target[team] = goals[team] as u32;
-            self.stats.off_ball.goals[team] = goals[team] as u32;
+        for (team, goal) in goals.iter().copied().enumerate() {
+            self.teams[team].score = goal;
+            self.stats.shots[team] = goal as u32;
+            self.stats.shots_on_target[team] = goal as u32;
+            self.stats.off_ball.goals[team] = goal as u32;
         }
         self.score.home_goals = goals[0];
         self.score.away_goals = goals[1];
@@ -445,10 +445,10 @@ pub fn evaluate_scenario(engine: &MatchEngine, spec: &ScenarioSpec) -> ScenarioO
         ScenarioGoal::MantenerArcoEnCero => away == 0,
         ScenarioGoal::Remontar => behind_at_start && home > away,
         ScenarioGoal::RemontarEnMinutos => {
-            behind_at_start
-                && home > away
-                // El gol que define la remontada tiene que ser antes del 90'.
-                && last_goal_minute(engine, engine.team_id(0)).map_or(false, |m| m <= 90.0)
+                behind_at_start
+                    && home > away
+                    // El gol que define la remontada tiene que ser antes del 90'.
+                    && last_goal_minute(engine, engine.team_id(0)).is_some_and(|m| m <= 90.0)
         }
         ScenarioGoal::MarcarConJugador => engine.teams[0].players.iter().any(|p| p.goals > 0),
     };

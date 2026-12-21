@@ -100,14 +100,14 @@ macro_rules! impl_json_struct {
     ($ty:ident { $($field:ident),* $(,)? }) => {
         impl $crate::jsonable::Jsonable for $ty {
             fn to_json(&self) -> $crate::jsonable::Json {
-                let mut fields: Vec<(String, $crate::jsonable::Json)> = Vec::new();
-                $(
-                    fields.push((
-                        stringify!($field).to_string(),
-                        $crate::jsonable::Jsonable::to_json(&self.$field),
-                    ));
-                )*
-                $crate::jsonable::Json::Obj(fields)
+                $crate::jsonable::Json::Obj(vec![
+                    $(
+                        (
+                            stringify!($field).to_string(),
+                            $crate::jsonable::Jsonable::to_json(&self.$field),
+                        )
+                    ),*
+                ])
             }
 
             fn from_json(j: &$crate::jsonable::Json) -> Result<Self, String> {

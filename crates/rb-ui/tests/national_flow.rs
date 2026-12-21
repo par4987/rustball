@@ -316,9 +316,8 @@ fn editor_shows_callup_for_selections_and_rejects_transfers_to_them() {
     // Fichar/transferir a una selección falla con un mensaje claro.
     let error = state.transfer_to(club_player, selection).unwrap_err();
     assert!(error.contains("convocatoria"), "{error}");
-    assert_eq!(
+    assert!(
         state.world.player(club_player).unwrap().team.is_some(),
-        true,
         "el jugador no se movió"
     );
 

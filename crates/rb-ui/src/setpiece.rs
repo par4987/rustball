@@ -500,7 +500,7 @@ mod tests {
         assert_eq!(step_lateral(0.3, 0.0, 1.0, LATERAL_SPEED), 0.3);
         assert_eq!(step_lateral(0.0, 1.0, 0.0, LATERAL_SPEED), 0.0);
         // La estirada del arquero llega más rápido al palo.
-        assert!(DIVE_SPEED > LATERAL_SPEED);
+        const { assert!(DIVE_SPEED > LATERAL_SPEED) };
     }
 
     #[test]

@@ -252,8 +252,8 @@ pub fn wear_accessories(number: u8, side: usize, injured: bool) -> (bool, bool) 
     let hash = (number as u32)
         .wrapping_mul(2_654_435_761)
         .wrapping_add(side as u32 * 7919);
-    let bandage = injured || hash % 5 == 0;
-    let ankle_tape = hash % 3 == 0;
+    let bandage = injured || hash.is_multiple_of(5);
+    let ankle_tape = hash.is_multiple_of(3);
     (bandage, ankle_tape)
 }
 
@@ -2353,7 +2353,7 @@ mod tests {
         assert_eq!(feed.len(), 1);
         assert_eq!(feed.texts(), vec!["Se juega el partido."]);
         let lifetime = feed.visible().next().unwrap().lifetime;
-        assert!(lifetime >= SUBTITLE_LIFETIME_MIN && lifetime <= SUBTITLE_LIFETIME_MAX);
+        assert!((SUBTITLE_LIFETIME_MIN..=SUBTITLE_LIFETIME_MAX).contains(&lifetime));
         feed.tick(lifetime * 0.5);
         assert_eq!(feed.len(), 1);
         feed.tick(lifetime);
@@ -2778,7 +2778,7 @@ mod tests {
         // No tapa el marcador: arriba del cartel sólo queda negro.
         for y in 0..RESTART_CARD_Y {
             for x in 0..fb.width() {
-                assert_eq!(fb.get_pixel(x as i32, y as i32), Some(Color::BLACK));
+                assert_eq!(fb.get_pixel(x as i32, y), Some(Color::BLACK));
             }
         }
     }

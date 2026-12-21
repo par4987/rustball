@@ -169,7 +169,7 @@ impl KitSpec {
     /// ¿El texto se lee sobre la camiseta?
     pub fn has_readable_text(&self) -> bool {
         self.text_contrast()
-            .map_or(false, |ratio| ratio >= MIN_CONTRAST_RATIO)
+            .is_some_and(|ratio| ratio >= MIN_CONTRAST_RATIO)
     }
 
     /// Corrige el texto para que contraste (elige negro o blanco si hace falta).
@@ -693,7 +693,7 @@ pub fn contrast_ratio(a: &str, b: &str) -> Option<f32> {
 
 /// ¿El par de colores alcanza el contraste mínimo para texto?
 pub fn is_readable_pair(a: &str, b: &str) -> bool {
-    contrast_ratio(a, b).map_or(false, |ratio| ratio >= MIN_CONTRAST_RATIO)
+    contrast_ratio(a, b).is_some_and(|ratio| ratio >= MIN_CONTRAST_RATIO)
 }
 
 fn normalize_hex(text: &str, fallback: Rgb) -> Rgb {

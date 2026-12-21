@@ -41,7 +41,7 @@ pub fn team_strength(world: &World, team: TeamId) -> TeamStrength {
         let rep = world.team(team).map(|t| t.reputation as f32).unwrap_or(55.0);
         return TeamStrength::from_ratings(rep);
     }
-    squad.sort_by(|a, b| b.overall().cmp(&a.overall()));
+    squad.sort_by_key(|a| std::cmp::Reverse(a.overall()));
     let starters = &squad[..squad.len().min(11)];
 
     let mean = |vals: &[f32]| {

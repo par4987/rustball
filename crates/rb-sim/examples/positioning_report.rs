@@ -39,7 +39,7 @@ fn main() {
     while !engine.finished() && steps < 60 * 60 * 4 {
         engine.step(1.0 / 60.0);
         steps += 1;
-        if steps % 10 != 0 {
+        if !steps.is_multiple_of(10) {
             continue;
         }
         for team in 0..2 {

@@ -667,9 +667,9 @@ fn locomotion_rig(pose: SimPose, gait: &GaitInput) -> PlayerRig {
     // correr y la mano va del pecho (brazo adelante) a detrás de la cadera. En
     // reposo el brazo cuelga con el codo apenas flexionado y la mano cerca del
     // muslo, no como una vara rígida.
-    for index in 0..2 {
+    for (index, leg) in legs.iter().enumerate() {
         let side = side_sign(index);
-        let stride = legs[index].stride * (0.30 + 0.70 * weight);
+        let stride = leg.stride * (0.30 + 0.70 * weight);
         let swing = (-stride).clamp(-1.2, 1.2);
         let run = speed_fraction;
         let rest = 1.0 - weight;
@@ -989,8 +989,8 @@ fn action_rig(base: PlayerRig, pose: SimPose, gait: &GaitInput) -> PlayerRig {
             }
         }
     }
-    for index in 0..2 {
-        rig.knees[index] = leg_chain_pref(rig.hips[index], rig.feet[index], knee_bend[index]);
+    for (index, bend) in knee_bend.iter().enumerate() {
+        rig.knees[index] = leg_chain_pref(rig.hips[index], rig.feet[index], *bend);
         rig.feet[index].z = rig.feet[index].z.max(0.0);
     }
     rig
@@ -1814,8 +1814,8 @@ mod tests {
             };
             let rig = rig_for(SimPose::Run, &gait);
             let legs = leg_targets(&gait);
-            for index in 0..2 {
-                let leg_forward = legs[index].foot.x;
+            for (index, leg) in legs.iter().enumerate() {
+                let leg_forward = leg.foot.x;
                 let hand_forward = rig.hands[index].x - rig.chest.x;
                 assert!(
                     leg_forward * hand_forward <= 0.02,

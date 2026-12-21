@@ -140,10 +140,10 @@ impl KitPattern {
                 // Franjas verticales alternadas: se decide por el índice del
                 // segmento, así se ven igual con 6 lados (LOD bajo) que con 12
                 // (LOD alto) en vez de depender de la resolución del torso.
-                if segment % 2 == 0 { base } else { trim }
+                if segment.is_multiple_of(2) { base } else { trim }
             }
             Self::Hoops => {
-                if band % 2 == 0 {
+                if band.is_multiple_of(2) {
                     base
                 } else {
                     trim
@@ -1229,6 +1229,9 @@ fn hand_openness(hand: Vec3, elbow: Vec3) -> f32 {
 /// mano relajada se recoge hacia la palma y se junta con sus vecinos. El dedo
 /// relajado queda más corto (medido desde la base) que el extendido, como una
 /// mano que descansa.
+// Los argumentos son la geometría de un dedo, uno por dato: una struct no
+// haría la llamada más clara y sólo agregaría un armado en cada uso.
+#[allow(clippy::too_many_arguments)]
 fn finger_tip(
     base: Vec3,
     forward: Vec3,
@@ -1298,7 +1301,7 @@ pub fn player_mesh_with_kit_into(
 }
 
 fn build_player_mesh(
-    mut mesh: &mut Mesh3,
+    mesh: &mut Mesh3,
     rig: &PlayerRig,
     kit: &PlayerKit,
     skin: Color,
@@ -1434,7 +1437,7 @@ fn build_player_mesh(
                 // Vistos desde atrás, +y queda a la izquierda de la pantalla:
                 // las decenas van en +y para leerse "27" y no "72".
                 draw_dorsal_digit(
-                    &mut mesh,
+                    mesh,
                     Vec3::new(face_x, panel_center.y + 0.026, panel_center.z),
                     half_width,
                     half_height,
@@ -1442,7 +1445,7 @@ fn build_player_mesh(
                     digit_color,
                 );
                 draw_dorsal_digit(
-                    &mut mesh,
+                    mesh,
                     Vec3::new(face_x, panel_center.y - 0.026, panel_center.z),
                     half_width,
                     half_height,
@@ -1451,7 +1454,7 @@ fn build_player_mesh(
                 );
             } else {
                 draw_dorsal_digit(
-                    &mut mesh,
+                    mesh,
                     Vec3::new(face_x, panel_center.y, panel_center.z),
                     half_width * 1.18,
                     half_height * 1.12,
@@ -1465,7 +1468,7 @@ fn build_player_mesh(
         // ahí el que identifica es el dorsal, que se dibuja en los dos niveles.
         if high {
             draw_shirt_name(
-                &mut mesh,
+                mesh,
                 Vec3::new(face_x, panel_center.y, panel_center.z + 0.052),
                 0.0030,
                 b.name,
@@ -1714,10 +1717,10 @@ fn build_player_mesh(
     ));
     if high {
         let params = FaceParams::from_build(&b);
-        face_features(&mut mesh, head, h, jaw, skin, hair, &params, head_seg);
+        face_features(mesh, head, h, jaw, skin, hair, &params, head_seg);
         if closeup {
             face_closeup_details(
-                &mut mesh,
+                mesh,
                 head,
                 h,
                 jaw,
@@ -1741,7 +1744,7 @@ fn build_player_mesh(
             let x = head.x + 0.084 * h;
             let z = head.z + 0.002 * h;
             quad(
-                &mut mesh,
+                mesh,
                 Vec3::new(x, head.y + y - 0.012 * h, z - half),
                 Vec3::new(x, head.y + y + 0.012 * h, z - half),
                 Vec3::new(x, head.y + y + 0.012 * h, z + half),
@@ -1752,8 +1755,8 @@ fn build_player_mesh(
     }
 
     // Pelo y barba como volúmenes sobre el cráneo.
-    hair_volume(&mut mesh, head, h, &b, detail);
-    beard_volume(&mut mesh, head, h, jaw, hair, &b, detail);
+    hair_volume(mesh, head, h, &b, detail);
+    beard_volume(mesh, head, h, jaw, hair, &b, detail);
 
     // --- Brazos: deltoides, bíceps, codo, antebrazo y mano con dedos ---
     let long_sleeve = b.sleeve >= 0.9;
@@ -1861,9 +1864,7 @@ fn build_player_mesh(
         ));
         // Puño de la manga: una banda fina al final del tramo de tela.
         if high {
-            let cuff_band = (0..arm_rings.len() - 1)
-                .filter(|band| sleeve_band(*band))
-                .last();
+            let cuff_band = (0..arm_rings.len() - 1).rfind(|band| sleeve_band(*band));
             if let Some(band) = cuff_band {
                 let ring = arm_rings[band + 1];
                 let ring_before = arm_rings[band];
@@ -2534,6 +2535,8 @@ fn head_surface(
 /// Rasgos de la cara para el nivel de detalle alto: ojos con mirada, cejas
 /// inclinadas, nariz con fosa, boca con labios y expresión, pómulos, mentón y
 /// orejas.
+// Firma de dibujo: malla, anclaje y parámetros de la cara van explícitos.
+#[allow(clippy::too_many_arguments)]
 fn face_features(
     mesh: &mut Mesh3,
     head: Vec3,

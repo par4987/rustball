@@ -602,7 +602,7 @@ impl CardGrid {
             .min(max_cols)
             .min(count);
         let card_w = ((area.w - gap * (cols as i32 - 1)) / cols as i32).max(1);
-        let rows = (count + cols - 1) / cols;
+        let rows = count.div_ceil(cols);
         let row_h = ((area.h - gap * (rows as i32 - 1)) / rows as i32)
             .max(1)
             .min(card_height.max(1));
@@ -640,11 +640,7 @@ impl CardGrid {
 
     /// Fila de una tarjeta.
     pub fn row_of(&self, index: usize) -> usize {
-        if self.cols == 0 {
-            0
-        } else {
-            index / self.cols
-        }
+        index.checked_div(self.cols).unwrap_or(0)
     }
 
     /// Avanza `delta` posiciones salteando las tarjetas deshabilitadas, con
@@ -711,13 +707,14 @@ impl CardGrid {
             return current;
         }
         if dy != 0 {
-            let rows = (n + self.cols.max(1) - 1) / self.cols.max(1);
+            let cols = self.cols.max(1);
+            let rows = n.div_ceil(cols);
             let row = self.row_of(current);
-            let col = current % self.cols.max(1);
+            let col = current % cols;
             let mut target_row = row as isize;
             for _ in 0..rows {
                 target_row = (target_row + dy.signum()).rem_euclid(rows as isize);
-                let candidate = (target_row as usize * self.cols.max(1) + col).min(n - 1);
+                let candidate = (target_row as usize * cols + col).min(n - 1);
                 if enabled.get(candidate).copied().unwrap_or(true) {
                     return candidate;
                 }

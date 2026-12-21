@@ -1354,10 +1354,12 @@ mod tests {
 
     #[test]
     fn overall_depends_on_position() {
-        let mut attrs = Attributes::default();
-        attrs.gk_reflexes = 95;
-        attrs.gk_handling = 95;
-        attrs.finishing = 50;
+        let attrs = Attributes {
+            gk_reflexes: 95,
+            gk_handling: 95,
+            finishing: 50,
+            ..Attributes::default()
+        };
         let gk = Player {
             id: PlayerId(1),
             name: "Test".into(),
@@ -1551,8 +1553,10 @@ mod tests {
 
     #[test]
     fn rules_validate_checks_windows_against_substitutions() {
-        let mut rules = CompetitionRules::default();
-        rules.substitution_windows = 0;
+        let mut rules = CompetitionRules {
+            substitution_windows: 0,
+            ..CompetitionRules::default()
+        };
         assert!(!rules.validate().is_empty());
 
         rules.substitution_windows = 6; // más ventanas que cambios

@@ -82,7 +82,7 @@ fn main() {
         while !engine.finished() {
             engine.step(dt);
             step += 1;
-            if step % 60 != 0 {
+            if !step.is_multiple_of(60) {
                 continue;
             }
             for team in 0..2 {

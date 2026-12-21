@@ -56,7 +56,6 @@ fn main() {
             let before = e.score();
             let before_ball = e.ball.pos;
             let before_speed = e.ball.speed();
-            let before_owner = e.ball.owner;
             e.step(1.0 / 60.0);
             steps_since_shot = steps_since_shot.saturating_add(1);
             steps_since_save = steps_since_save.saturating_add(1);
@@ -95,8 +94,6 @@ fn main() {
                     }
                 } else if steps_since_corner <= 90 {
                     after_corner += 1;
-                } else if before_owner.is_some() {
-                    carry += 1;
                 } else {
                     carry += 1;
                 }

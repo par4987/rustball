@@ -772,13 +772,15 @@ impl AiCoach {
             .collect();
         let mut taken: Vec<SetPieceRole> = used.iter().filter_map(|id| manual_role(*id)).collect();
 
-        let taker_score: fn(&CoachPlayer) -> f32 = if corner {
+        // Rol y función que puntúa a los candidatos: el alias mantiene corta
+        // la firma de la lista sin cambiar nada de lo que se guarda en ella.
+        type RoleScore = fn(&CoachPlayer) -> f32;
+        let taker_score: RoleScore = if corner {
             crossing_score
         } else {
             free_kick_score
         };
-        let mut wanted: Vec<(SetPieceRole, fn(&CoachPlayer) -> f32)> =
-            vec![(SetPieceRole::Taker, taker_score)];
+        let mut wanted: Vec<(SetPieceRole, RoleScore)> = vec![(SetPieceRole::Taker, taker_score)];
         for role in SetPieceRole::BOX_ROLES
             .iter()
             .take(corner_box_runners(instructions.support_level()))

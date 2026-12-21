@@ -76,11 +76,7 @@ pub fn bar(value: u32, max: u32, width: usize) -> String {
         "[{}{}] {}%",
         "█".repeat(filled),
         "░".repeat(width - filled),
-        if max == 0 {
-            0
-        } else {
-            (value.min(max) * 100) / max
-        }
+        (value.min(max) * 100).checked_div(max).unwrap_or(0)
     )
 }
 

@@ -328,6 +328,8 @@ impl Jsonable for PotentialBook {
 /// La semilla hace que dos jugadores iguales no compartan destino.
 pub fn derive_potential(player: &Player, seed: u64) -> u8 {
     let overall = player.overall() as i32;
+    // Agrupación deliberada: A11CE_2017 se lee como mnemónico.
+    #[allow(clippy::unusual_byte_groupings)]
     let mut rng = Rng::from_parts(seed, player.id.0 as u64 ^ 0xA11CE_2017);
     let room = match player.age {
         0..=17 => 20,
@@ -1412,7 +1414,7 @@ mod tests {
                     "plantel de {} excede el límite",
                     team.squad.len()
                 );
-                assert!(team.squad.len() >= 1);
+                assert!(!team.squad.is_empty());
                 for player in &team.squad {
                     assert!(world.player(*player).is_some());
                 }

@@ -275,8 +275,7 @@ pub fn keeper_decision(s: &KeeperSituation) -> KeeperDecision {
     // Bloqueo: el balón entra en el volumen del cuerpo.
     if facing_ball
         && lateral <= th::BLOCK_LATERAL
-        && forward >= -0.2
-        && forward <= th::BLOCK_FORWARD
+        && (-0.2..=th::BLOCK_FORWARD).contains(&forward)
         && s.height <= th::BLOCK_HEIGHT
         && s.distance <= 1.5
     {
@@ -284,8 +283,7 @@ pub fn keeper_decision(s: &KeeperSituation) -> KeeperDecision {
     }
     // Bloqueo tardío: pasó el eje pero sigue cerca.
     if lateral <= late_lateral
-        && forward >= -0.5
-        && forward <= th::LATE_FORWARD
+        && (-0.5..=th::LATE_FORWARD).contains(&forward)
         && s.height <= late_height
         && s.distance <= 3.0
     {

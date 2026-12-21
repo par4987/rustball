@@ -117,7 +117,7 @@ impl SeriesSpec {
     /// Problemas de configuración (vacío si la serie es jugable).
     pub fn validate(&self) -> Vec<String> {
         let mut problems = Vec::new();
-        if self.best_of % 2 == 0 {
+        if self.best_of.is_multiple_of(2) {
             problems.push(format!(
                 "best_of debe ser impar y >= 1 (es {})",
                 self.best_of

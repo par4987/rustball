@@ -1144,14 +1144,14 @@ impl GamePlanState {
     /// Resumen de una línea para la cabecera.
     pub fn summary(&self) -> String {
         format!(
-            "{} · {} · {} · {}",
+            "{} · {} · {} · {} órdenes",
             self.team_name,
             self.instructions.summary(),
             match self.active_preset() {
                 Some(preset) => format!("preset {}", preset.label()),
                 None => "personalizado".into(),
             },
-            format!("{} órdenes", self.orders.len())
+            self.orders.len()
         )
     }
 

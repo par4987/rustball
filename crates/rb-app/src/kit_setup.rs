@@ -120,7 +120,7 @@ impl KitPreferences {
         referee_color: DEFAULT_REFEREE,
     };
 
-    pub fn to_json(&self) -> Json {
+    pub fn to_json(self) -> Json {
         Json::Obj(vec![
             ("home_field".into(), color_json(self.home_field)),
             ("home_goalkeeper".into(), color_json(self.home_goalkeeper)),
@@ -1527,9 +1527,11 @@ mod tests {
     #[test]
     fn manual_colors_override_the_automatic_ones() {
         let (world, home, away) = teams();
-        let mut preferences = KitPreferences::default();
-        preferences.home_field = Some(Rgb::new(10, 20, 30));
-        preferences.away_goalkeeper = Some(Rgb::new(200, 10, 40));
+        let preferences = KitPreferences {
+            home_field: Some(Rgb::new(10, 20, 30)),
+            away_goalkeeper: Some(Rgb::new(200, 10, 40)),
+            ..KitPreferences::default()
+        };
         let resolved = resolve_kits(&world, home, away, &preferences);
         assert_eq!(resolved.home, Color::rgb(10, 20, 30));
         assert_eq!(resolved.away_goalkeeper, Color::rgb(200, 10, 40));
@@ -1538,10 +1540,12 @@ mod tests {
     #[test]
     fn validation_reports_clashes_and_referee_contrast() {
         let (world, home, away) = teams();
-        let mut preferences = KitPreferences::default();
         // Las dos camisetas de campo iguales: choque seguro.
-        preferences.home_field = Some(Rgb::RED);
-        preferences.away_field = Some(Rgb::RED);
+        let preferences = KitPreferences {
+            home_field: Some(Rgb::RED),
+            away_field: Some(Rgb::RED),
+            ..KitPreferences::default()
+        };
         let colors = resolve_kits(&world, home, away, &preferences);
         let validation = validate(&colors, preferences.referee_color);
         assert!(!validation.clashes.is_empty());
@@ -1553,12 +1557,14 @@ mod tests {
 
     #[test]
     fn preferences_round_trip_through_json() {
-        let mut preferences = KitPreferences::default();
-        preferences.home_field = Some(Rgb::new(1, 2, 3));
-        preferences.away_goalkeeper = Some(Rgb::new(250, 240, 230));
-        preferences.priority = KitPriority::Away;
-        preferences.referee_mode = RefereeMode::Manual;
-        preferences.referee_color = Rgb::new(9, 8, 7);
+        let preferences = KitPreferences {
+            home_field: Some(Rgb::new(1, 2, 3)),
+            away_goalkeeper: Some(Rgb::new(250, 240, 230)),
+            priority: KitPriority::Away,
+            referee_mode: RefereeMode::Manual,
+            referee_color: Rgb::new(9, 8, 7),
+            ..KitPreferences::default()
+        };
         let json = preferences.to_json();
         let text = json.to_string_pretty();
         let parsed = rb_core::json::parse(&text).unwrap();
@@ -1745,8 +1751,10 @@ mod tests {
     fn active_preferences_are_thread_local_state() {
         set_active_preferences(KitPreferences::default());
         assert_eq!(active_preferences(), KitPreferences::default());
-        let mut changed = KitPreferences::default();
-        changed.referee_mode = RefereeMode::Manual;
+        let changed = KitPreferences {
+            referee_mode: RefereeMode::Manual,
+            ..KitPreferences::default()
+        };
         set_active_preferences(changed);
         assert_eq!(active_preferences(), changed);
         set_active_preferences(KitPreferences::default());
@@ -1828,8 +1836,10 @@ mod tests {
             );
         }
         // Una preferencia manual del arquero también llega a la figura.
-        let mut preferences = KitPreferences::default();
-        preferences.home_goalkeeper = Some(Rgb::new(3, 4, 5));
+        let preferences = KitPreferences {
+            home_goalkeeper: Some(Rgb::new(3, 4, 5)),
+            ..KitPreferences::default()
+        };
         let state = KitSetupState::new(preferences, home, away);
         assert_eq!(
             state.wear_of(&world, PreviewTarget::HomeGoalkeeper).shirt,

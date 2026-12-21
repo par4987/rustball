@@ -302,7 +302,7 @@ pub fn keeper_hold_warning_for(
     team_name: &str,
     held: f32,
 ) -> Option<KeeperHoldWarning> {
-    if !(held > 0.0) || !held.is_finite() {
+    if !held.is_finite() || held <= 0.0 {
         return None;
     }
     let held = held.min(KEEPER_HOLD_LIMIT_SECONDS);

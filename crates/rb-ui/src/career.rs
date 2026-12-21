@@ -1246,14 +1246,12 @@ impl Career {
                 count += 1;
             }
         }
-        let (condition, form) = if count == 0 {
-            (0u8, 0i8)
-        } else {
-            (
-                (condition_total / count) as u8,
-                (form_total / count as i32) as i8,
-            )
-        };
+        // Sin jugadores (count == 0) los totales quedan en 0, que es lo mismo
+        // que devuelve checked_div: idéntico a la guarda que había antes.
+        let (condition, form) = (
+            condition_total.checked_div(count).unwrap_or(0) as u8,
+            form_total.checked_div(count as i32).unwrap_or(0) as i8,
+        );
         let mut lines = vec![
             format!(
                 "Dirigencia: confianza {} ({})",
@@ -3080,7 +3078,7 @@ impl Career {
             ("round", jnum(self.round as f64)),
             (
                 "results",
-                jarr(self.results.iter().map(CareerMatch::to_json).collect()),
+                jarr(self.results.iter().map(|result| result.to_json()).collect()),
             ),
             ("finished", jbool(self.finished)),
             (
@@ -3088,7 +3086,7 @@ impl Career {
                 jarr(
                     self.history
                         .iter()
-                        .map(CareerSeasonSummary::to_json)
+                        .map(|summary| summary.to_json())
                         .collect(),
                 ),
             ),
@@ -3121,7 +3119,7 @@ impl Career {
             ),
             (
                 "job_offers",
-                jarr(self.job_offers.iter().map(JobOffer::to_json).collect()),
+                jarr(self.job_offers.iter().map(|offer| offer.to_json()).collect()),
             ),
             (
                 "last_news",
@@ -3660,7 +3658,7 @@ pub fn initial_contracts(world: &World, team: TeamId, seed: u64) -> ContractBook
 // ---------------------------------------------------------------------------
 
 impl CareerMatch {
-    fn to_json(&self) -> Json {
+    fn to_json(self) -> Json {
         jobj(vec![
             ("round", jnum(self.round as f64)),
             ("home", jnum(self.home.0 as f64)),
@@ -3682,7 +3680,7 @@ impl CareerMatch {
 }
 
 impl CareerSeasonSummary {
-    fn to_json(&self) -> Json {
+    fn to_json(self) -> Json {
         jobj(vec![
             ("season", jnum(self.season as f64)),
             ("position", jnum(self.position as f64)),
@@ -3803,7 +3801,7 @@ impl CareerTrophy {
 }
 
 impl JobOffer {
-    fn to_json(&self) -> Json {
+    fn to_json(self) -> Json {
         jobj(vec![
             ("club", jnum(self.club.0 as f64)),
             ("competition", jnum(self.competition.0 as f64)),

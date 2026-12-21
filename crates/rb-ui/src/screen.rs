@@ -4654,9 +4654,7 @@ impl AppState {
     /// el resto de la fecha se simula igual.
     pub fn advance_career_round_with(&mut self, played: Option<rb_comp::MatchResult>) -> Outcome {
         let team = self.career.as_ref().map(|career| career.team);
-        self.advance_career_round_with_team(
-            played.and_then(|result| team.map(|team| (team, result))),
-        )
+        self.advance_career_round_with_team(team.zip(played))
     }
 
     /// Como [`AppState::advance_career_round_with`], pero el resultado jugado

@@ -258,14 +258,14 @@ pub fn apply_match_plans(
     human_teams: &[TeamId],
 ) -> [PlanSource; 2] {
     let mut sources = [PlanSource::Base; 2];
-    for slot in 0..2 {
+    for (slot, source_slot) in sources.iter_mut().enumerate() {
         let team = engine.teams[slot].team_id;
         let human = human_teams.contains(&team);
         let (plan, source) = plan_for(world, book, team, human);
         if source != PlanSource::Base {
             apply_plan(engine, slot, &plan);
         }
-        sources[slot] = source;
+        *source_slot = source;
     }
     sources
 }

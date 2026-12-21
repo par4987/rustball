@@ -556,10 +556,10 @@ impl MatchStats {
     /// Precisión de pase por equipo (0..100): completados sobre intentos.
     pub fn pass_accuracy(&self) -> [f32; 2] {
         let mut out = [0.0; 2];
-        for team in 0..2 {
+        for (team, slot) in out.iter_mut().enumerate() {
             if self.passes[team] > 0 {
                 let completed = self.passes_completed[team].min(self.passes[team]);
-                out[team] = completed as f32 / self.passes[team] as f32 * 100.0;
+                *slot = completed as f32 / self.passes[team] as f32 * 100.0;
             }
         }
         out
@@ -581,9 +581,9 @@ impl MatchStats {
     /// Porcentaje de remates con vuelo real (pico > 0.5 m) por equipo.
     pub fn lifted_shot_percent(&self) -> [f32; 2] {
         let mut out = [0.0; 2];
-        for team in 0..2 {
+        for (team, slot) in out.iter_mut().enumerate() {
             if self.shots[team] > 0 {
-                out[team] = self.shots_lifted[team] as f32 / self.shots[team] as f32 * 100.0;
+                *slot = self.shots_lifted[team] as f32 / self.shots[team] as f32 * 100.0;
             }
         }
         out
@@ -3055,12 +3055,11 @@ impl MatchEngine {
         if self.ball.owner.is_none()
             && self.ball.speed() > 12.0
             && self.ball.pos.distance(self.referee) < wave6::REFEREE_CONTACT_RADIUS
+            && self.handle_referee_ball_touch()
         {
-            if self.handle_referee_ball_touch() {
-                self.drop_ball(self.ball.pos);
-                self.check_clock();
-                return;
-            }
+            self.drop_ball(self.ball.pos);
+            self.check_clock();
+            return;
         }
         // Interferencia de un adelantado sin tocar el balón (Ley 11): tapar al
         // arquero o ir al balón se cobra antes del toque.
@@ -5952,7 +5951,7 @@ impl MatchEngine {
             .or_else(|| self.play_attack_plan());
 
         let mut chaser = [None::<usize>; 2];
-        for t in 0..2 {
+        for (t, slot) in chaser.iter_mut().enumerate() {
             let mut best: Option<(usize, f32)> = None;
             let defending_side = self.defending_goal_side(t);
             for (i, p) in self.teams[t].players.iter().enumerate() {
@@ -5974,7 +5973,7 @@ impl MatchEngine {
                     best = Some((i, d));
                 }
             }
-            chaser[t] = best.map(|(i, _)| i);
+            *slot = best.map(|(i, _)| i);
         }
 
         if let Some(owner) = self.ball.owner {
@@ -7210,7 +7209,7 @@ impl MatchEngine {
                 if crossing_zone {
                     let goal = self.attacking_goal(team);
                     let near_sign = if ball.y >= goal.y { 1.0 } else { -1.0 };
-                    let post = if index % 2 == 0 {
+                    let post = if index.is_multiple_of(2) {
                         Vec2::new(goal.x - dir * 5.0, goal.y + near_sign * 3.0)
                     } else {
                         Vec2::new(goal.x - dir * 8.0, goal.y - near_sign * 5.0)
@@ -7263,7 +7262,7 @@ impl MatchEngine {
                 let goal = self.attacking_goal(team);
                 let spot = Vec2::new(
                     goal.x - dir * 11.0,
-                    goal.y + if index % 2 == 0 { 4.5 } else { -4.5 },
+                    goal.y + if index.is_multiple_of(2) { 4.5 } else { -4.5 },
                 );
                 let line = self.offside_line(team);
                 let onside_x = if dir > 0.0 {
@@ -9154,6 +9153,10 @@ impl MatchEngine {
 
     /// [`MatchEngine::kick_ball`] con una intención explícita: el pase filtrado
     /// aprovecha `PlayerSkill::IncisivePass` y sufre menos error de puntería.
+    // Silencio deliberado: los siete datos del toque (origen, destino, fuerza,
+    // elevación, si es pase, receptor e intención) viajan juntos y agruparlos
+    // en una estructura sólo agregaría un envoltorio en cada llamada.
+    #[allow(clippy::too_many_arguments)]
     fn kick_ball_with_intent(
         &mut self,
         owner: PlayerRef,
@@ -11730,25 +11733,23 @@ impl MatchEngine {
             } else {
                 -touch.error_angle
             };
-            if speed > 17.0 || airborne {
-                if !self.rng.chance(keep) {
-                    let away = self.ball.velocity.normalized_or(Vec2::X);
-                    let rebound = if close_control { speed * 0.12 } else { speed * 0.3 };
-                    self.ball.velocity = away * rebound
-                        + Vec2::new(
-                            self.rng.range_f32(-4.0, 4.0),
-                            self.rng.range_f32(-4.0, 4.0),
-                        );
-                    self.ball.last_touch = Some(PlayerRef { team: t, player: i });
-                    // Un toque defectuoso es un rebote, no un juego deliberado:
-                    // no habilita al adelantado (Ley 11). El adelantado sí se
-                    // cobra si él mismo tocó el balón.
-                    self.resolve_offside_touch_kind(
-                        PlayerRef { team: t, player: i },
-                        OffsideTouchKind::Rebound,
+            if (speed > 17.0 || airborne) && !self.rng.chance(keep) {
+                let away = self.ball.velocity.normalized_or(Vec2::X);
+                let rebound = if close_control { speed * 0.12 } else { speed * 0.3 };
+                self.ball.velocity = away * rebound
+                    + Vec2::new(
+                        self.rng.range_f32(-4.0, 4.0),
+                        self.rng.range_f32(-4.0, 4.0),
                     );
-                    return;
-                }
+                self.ball.last_touch = Some(PlayerRef { team: t, player: i });
+                // Un toque defectuoso es un rebote, no un juego deliberado:
+                // no habilita al adelantado (Ley 11). El adelantado sí se
+                // cobra si él mismo tocó el balón.
+                self.resolve_offside_touch_kind(
+                    PlayerRef { team: t, player: i },
+                    OffsideTouchKind::Rebound,
+                );
+                return;
             }
             self.ball.owner = Some(PlayerRef { team: t, player: i });
             self.ball.last_touch = Some(PlayerRef { team: t, player: i });

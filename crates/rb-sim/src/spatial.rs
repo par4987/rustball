@@ -1417,7 +1417,6 @@ mod tests {
             defender_vel: Vec2::new(7.0, 0.0),
             carrier_balance: 0.8,
             carrier_radius: 0.6,
-            ..ShieldInput::default()
         };
         let outcome = shielding(&charging);
         assert!(outcome.from_behind);

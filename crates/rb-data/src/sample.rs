@@ -514,7 +514,7 @@ pub(crate) fn spawn_team(
         team.colors = TeamColors {
             primary: club.primary.into(),
             secondary: club.secondary.into(),
-            goalkeeper: if (index % 2) == 0 { "#00AA00".into() } else { "#FF8800".into() },
+            goalkeeper: if index.is_multiple_of(2) { "#00AA00".into() } else { "#FF8800".into() },
             text: "#FFFFFF".into(),
         };
         team.reputation = club.strength;
@@ -1216,7 +1216,7 @@ mod tests {
     ) -> usize {
         let n = teams.len();
         assert!(n >= 2);
-        let rounds = if n % 2 == 0 { n - 1 } else { n };
+        let rounds = if n.is_multiple_of(2) { n - 1 } else { n };
         let mut order = teams.to_vec();
         let mut played = 0;
         for leg in 0..legs {

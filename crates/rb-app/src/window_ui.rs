@@ -371,11 +371,11 @@ pub fn run(world: World, max_frames: Option<u32>) -> io::Result<()> {
                             crate::controls_config::set_active(pad_config.clone());
                         }
                     }
-                    InputEvent::KeyDown(Key::Escape) | InputEvent::KeyDown(Key::Backspace) => {
-                        if overlay.cancel() {
-                            pad_mapping = None;
-                            state.pad_mapping_open = false;
-                        }
+                    InputEvent::KeyDown(Key::Escape) | InputEvent::KeyDown(Key::Backspace)
+                        if overlay.cancel() =>
+                    {
+                        pad_mapping = None;
+                        state.pad_mapping_open = false;
                     }
                     _ => {}
                 }
@@ -807,6 +807,8 @@ fn friendly_tab(state: &mut AppState, shift: bool) -> bool {
     true
 }
 
+// Manejador de eventos: recibe el estado y los recursos que toca, a propósito.
+#[allow(clippy::too_many_arguments)]
 fn handle_key(
     state: &mut AppState,
     key: Key,
@@ -2110,7 +2112,7 @@ pub fn snapshot(world: World, dir: &str) -> io::Result<()> {
                     &rb_ui::MultiplayerSetup::default(),
                 );
                 write_bmp(
-                    &mut match_fb,
+                    &match_fb,
                     &format!("{dir}/strategy_{}.bmp", tab.slug()),
                 )?;
             }
@@ -2986,9 +2988,9 @@ pub fn snapshot(world: World, dir: &str) -> io::Result<()> {
                 &theme,
                 index,
             );
-            write_bmp(&mut match_fb, &format!("{dir}/summary_{slug}.bmp"))?;
+            write_bmp(&match_fb, &format!("{dir}/summary_{slug}.bmp"))?;
             if index == 0 {
-                write_bmp(&mut match_fb, &format!("{dir}/summary.bmp"))?;
+                write_bmp(&match_fb, &format!("{dir}/summary.bmp"))?;
             }
         }
 
@@ -3102,7 +3104,7 @@ pub fn snapshot(world: World, dir: &str) -> io::Result<()> {
                 build.captain = index == 0;
                 build.patch = true;
                 build.bandage = index % 3 == 1;
-                build.ankle_tape = index % 2 == 0;
+                build.ankle_tape = index.is_multiple_of(2);
                 build.dirt = index as f32 / 9.0;
                 build.sweat = 0.30 + 0.50 * (index as f32 / 9.0);
                 build
@@ -3975,7 +3977,7 @@ pub fn snapshot(world: World, dir: &str) -> io::Result<()> {
             &slide_rigs,
             std::f32::consts::PI,
         );
-        write_bmp(&mut slide_fb, &format!("{dir}/action_slide_phases.bmp"))?;
+        write_bmp(&slide_fb, &format!("{dir}/action_slide_phases.bmp"))?;
 
         // Ola 3: HUD por widgets, cámaras y animación en capas, con costos.
         snapshot_wave3(dir, &world, &engine, &mut match_fb, home_color, away_color)?;
@@ -4067,7 +4069,7 @@ fn snapshot_wave3(
         )
     };
     let figure_color = |column: usize| {
-        if column % 2 == 0 {
+        if column.is_multiple_of(2) {
             home_color
         } else {
             away_color
@@ -4113,7 +4115,8 @@ fn snapshot_wave3(
         write_bmp(fb, &format!("{dir}/{name}.bmp"))?;
     }
     // Variantes del HUD: tarjetas combinadas, tiempo añadido y stamina baja.
-    let variants: [(&str, fn(&mut HudState)); 4] = [
+    type HudVariant = (&'static str, fn(&mut HudState));
+    let variants: [HudVariant; 4] = [
         ("hud_cards", |hud| {
             hud.cards[0] = rb_render::CardTally {
                 yellows: 2,
@@ -6093,6 +6096,8 @@ fn accent_for_card(kind: CardKind, theme: &Theme) -> Color {
 }
 
 /// Chip pequeño estilo botón, con estado seleccionado.
+// Firma de dibujo con el contexto explícito: agruparlo no aclararía la llamada.
+#[allow(clippy::too_many_arguments)]
 fn draw_button(
     fb: &mut Framebuffer,
     theme: &Theme,
@@ -7408,6 +7413,8 @@ fn draw_mode_hero(
 }
 
 /// Muelle inferior con un mosaico de íconos del menú: mapa visual del hub.
+// Firma de dibujo con el contexto explícito: agruparlo no aclararía la llamada.
+#[allow(clippy::too_many_arguments)]
 fn draw_menu_dock(
     fb: &mut Framebuffer,
     theme: &Theme,
@@ -9381,10 +9388,7 @@ fn subs_out_indices(engine: &MatchEngine, team: usize) -> Vec<usize> {
 }
 
 /// Puestos de la formación activa (el contexto que juega el equipo ahora).
-fn active_formation_slots<'a>(
-    engine: &'a MatchEngine,
-    team: usize,
-) -> &'a [rb_data::FormationSlot] {
+fn active_formation_slots(engine: &MatchEngine, team: usize) -> &[rb_data::FormationSlot] {
     let context = engine.formation_context_data(team);
     engine.teams[team].formation.context_slots(context)
 }
@@ -10462,6 +10466,8 @@ fn strategy_lines(
 }
 
 /// Pantalla Estrategia unificada: barra de pestañas y resumen de la activa.
+// Firma de dibujo con el contexto explícito: agruparlo no aclararía la llamada.
+#[allow(clippy::too_many_arguments)]
 fn draw_strategy_hub(
     fb: &mut Framebuffer,
     engine: &MatchEngine,
@@ -12302,7 +12308,7 @@ fn draw_pre_match(
     let card_w = (width - 80 - gap) / 2;
     let card_h = 112;
     let card_y = header_y + 2;
-    for side in 0..2 {
+    for (side, source) in sources.iter().copied().enumerate() {
         let team = if side == 0 { info.home } else { info.away };
         let x = 40 + side as i32 * (card_w + gap);
         draw_pre_match_team_card(
@@ -12316,7 +12322,7 @@ fn draw_pre_match(
             team,
             if side == 0 { "LOCAL" } else { "VISITANTE" },
             side == info.human_side(),
-            sources[side],
+            source,
             engine.has_ai_coach(side),
         );
     }
@@ -13259,13 +13265,11 @@ fn handle_set_piece_inputs(
                     Some(SetPieceHit::Power(fraction)) => {
                         controls.manual_power[slot] = Some(fraction);
                     }
-                    Some(SetPieceHit::Action(action)) => {
-                        // Un botón deshabilitado se ve, pero no responde.
-                        if view.action_enabled(action) {
-                            mouse_action = Some(action);
-                        }
+                    // Un botón deshabilitado se ve, pero no responde.
+                    Some(SetPieceHit::Action(action)) if view.action_enabled(action) => {
+                        mouse_action = Some(action);
                     }
-                    None => {}
+                    _ => {}
                 }
             }
         }
@@ -14488,8 +14492,7 @@ fn play_match(
 
                 // Cambio dirigido con el stick derecho: se aplica al final para que
                 // la dirección no la pise el movimiento del frame.
-                for slot in 0..rb_sim::MAX_HUMAN_SLOTS {
-                    let dir = queued_switch_dir[slot];
+                for (slot, dir) in queued_switch_dir.iter_mut().enumerate() {
                     if !dir.is_zero() {
                         engine.apply_input_slot(
                             slot,
@@ -14499,7 +14502,7 @@ fn play_match(
                                 ..Default::default()
                             },
                         );
-                        queued_switch_dir[slot] = MoveAxes::default();
+                        *dir = MoveAxes::default();
                     }
                 }
             }
@@ -14509,14 +14512,14 @@ fn play_match(
             engine.step(dt);
             // Barrida recién empezada por una ranura humana: vibra el mando
             // una sola vez por barrida (mientras el temporizador siga vivo).
-            for slot in 0..rb_sim::MAX_HUMAN_SLOTS {
+            for (slot, last) in last_slide.iter_mut().enumerate() {
                 let sliding = controlled_player(&engine, slot)
                     .map(|(team, index)| engine.teams[team].players[index].slide_timer > 0.0)
                     .unwrap_or(false);
-                if sliding && !last_slide[slot] {
+                if sliding && !*last {
                     start_rumble(&mut pad_rumble, rb_render::RumbleEvent::Slide);
                 }
-                last_slide[slot] = sliding;
+                *last = sliding;
             }
             // Ajustes tácticos del rival: cartel breve y línea en el feed.
             for (slot, watcher) in coach_watchers.iter_mut() {
@@ -15808,7 +15811,7 @@ fn replay_focus(players: &[ReplayPlayer], ball: Vec2) -> Vec2 {
         let distance = (player.pos - ball).length();
         if distance < REACH {
             let w = 1.0 - distance / REACH;
-            sum = sum + player.pos * w;
+            sum += player.pos * w;
             weight += w;
         }
     }
@@ -16201,7 +16204,7 @@ fn render_replay(
     away_gk: Color,
     engine: &MatchEngine,
     time: f32,
-    mut gpu_meshes: Option<&mut Vec<rb_render::gpu::GpuVertex>>,
+    gpu_meshes: Option<&mut Vec<rb_render::gpu::GpuVertex>>,
 ) {
     render_replay_framed(
         fb,
@@ -16214,7 +16217,7 @@ fn render_replay(
         away_gk,
         engine,
         time,
-        gpu_meshes.as_deref_mut(),
+        gpu_meshes,
         None,
     );
 }
@@ -16234,7 +16237,7 @@ fn render_replay_framed(
     away_gk: Color,
     engine: &MatchEngine,
     time: f32,
-    mut gpu_meshes: Option<&mut Vec<rb_render::gpu::GpuVertex>>,
+    gpu_meshes: Option<&mut Vec<rb_render::gpu::GpuVertex>>,
     focus_override: Option<(Vec2, f32)>,
 ) {
     let Some(frame) = state.frames.get(state.index) else {
@@ -16341,7 +16344,7 @@ fn render_replay_framed(
         ball,
     );
     let scene_regions = {
-        let mut scene = Scene3D::new(fb, camera, gpu_meshes.as_deref_mut())
+        let mut scene = Scene3D::new(fb, camera, gpu_meshes)
             .with_lighting(rb_render::Lighting::for_weather(engine.weather()))
             .with_surface_wetness(rb_render::surface_for_weather(engine.weather()).wetness());
         scene.figures(&figures);
@@ -16475,7 +16478,7 @@ fn render_celebration(
     kits: MatchKitColors,
     camera_height: f32,
     time: f32,
-    mut gpu_meshes: Option<&mut Vec<rb_render::gpu::GpuVertex>>,
+    gpu_meshes: Option<&mut Vec<rb_render::gpu::GpuVertex>>,
 ) {
     let home_color = kits.home;
     let away_color = kits.away;
@@ -16528,14 +16531,16 @@ fn render_celebration(
     let wind = rb_render::Wind::for_weather(engine.weather());
     // La tribuna del festejo: marcador en el jumbotrón, ráfaga de flashes al
     // gritar el gol y el viento del clima en banderas y tifo.
-    let mut stadium_style = StadiumStyle::default();
-    stadium_style.wind = wind.strength;
-    stadium_style.camera_flash = (1.0 - elapsed / 2.5).clamp(0.0, 1.0);
-    stadium_style.scoreboard = Some(rb_render::Scoreboard::new(
-        engine.teams[0].score,
-        engine.teams[1].score,
-        celebration.minute.round().max(0.0) as u16,
-    ));
+    let stadium_style = StadiumStyle {
+        wind: wind.strength,
+        camera_flash: (1.0 - elapsed / 2.5).clamp(0.0, 1.0),
+        scoreboard: Some(rb_render::Scoreboard::new(
+            engine.teams[0].score,
+            engine.teams[1].score,
+            celebration.minute.round().max(0.0) as u16,
+        )),
+        ..StadiumStyle::default()
+    };
     // El árbitro va en 3D como en el partido, no como figura 2D.
     draw_match_view_at(fb, &camera, &stadium_style, time);
 
@@ -16680,7 +16685,7 @@ fn render_celebration(
         elapsed * 6.0,
     ));
     let scene_regions = {
-        let mut scene = Scene3D::new(fb, camera, gpu_meshes.as_deref_mut())
+        let mut scene = Scene3D::new(fb, camera, gpu_meshes)
             .with_lighting(rb_render::Lighting::for_weather(engine.weather()))
             .with_surface_wetness(rb_render::surface_for_weather(engine.weather()).wetness());
         scene.figures(&figures);
@@ -16940,6 +16945,8 @@ fn summary_name_column(name: &str, width: usize) -> String {
 
 /// Fila de estadística del resumen: etiqueta a la izquierda y un valor por
 /// equipo a cada lado del centro.
+// Firma de dibujo con el contexto explícito: agruparlo no aclararía la llamada.
+#[allow(clippy::too_many_arguments)]
 fn summary_stat_row(
     fb: &mut Framebuffer,
     theme: &Theme,
@@ -16966,6 +16973,8 @@ fn summary_stat_row(
 }
 
 /// Pestaña General: marcador ya dibujado arriba, panorama del partido y MVP.
+// Firma de dibujo con el contexto explícito: agruparlo no aclararía la llamada.
+#[allow(clippy::too_many_arguments)]
 fn draw_summary_general(
     fb: &mut Framebuffer,
     engine: &MatchEngine,
@@ -17086,6 +17095,8 @@ fn summary_rating_relevant(rating: &rb_sim::PlayerRating) -> bool {
 }
 
 /// Pestaña Valoraciones: todos los jugadores que jugaron, uno al lado del otro.
+// Firma de dibujo con el contexto explícito: agruparlo no aclararía la llamada.
+#[allow(clippy::too_many_arguments)]
 fn draw_summary_ratings(
     fb: &mut Framebuffer,
     engine: &MatchEngine,
@@ -17146,6 +17157,8 @@ fn draw_summary_ratings(
 }
 
 /// Pestaña Goles y asistencias: cronología de goles y aporte individual.
+// Firma de dibujo con el contexto explícito: agruparlo no aclararía la llamada.
+#[allow(clippy::too_many_arguments)]
 fn draw_summary_goals(
     fb: &mut Framebuffer,
     engine: &MatchEngine,
@@ -17254,6 +17267,8 @@ fn draw_summary_goals(
 
 /// Pestaña Estadísticas detalladas: números del motor, precisión real de
 /// pases y reparto de la posesión por tercios del campo.
+// Firma de dibujo con el contexto explícito: agruparlo no aclararía la llamada.
+#[allow(clippy::too_many_arguments)]
 fn draw_summary_stats(
     fb: &mut Framebuffer,
     engine: &MatchEngine,
@@ -17442,10 +17457,10 @@ fn draw_summary_changes(
     away_color: Color,
 ) -> usize {
     let mut row_y = y;
-    for team in 0..2 {
+    for (team, tally) in tallies.into_iter().enumerate() {
         let color = if team == 0 { home_color } else { away_color };
         let name = if team == 0 { home_name } else { away_name };
-        let header = summary_changes_header(name, tallies[team]);
+        let header = summary_changes_header(name, tally);
         summary_line(fb, x, row_y, w, &header, color, 1);
         row_y += 16;
     }
@@ -17491,7 +17506,7 @@ fn render_shootout(
     profile: ControlProfile,
     animator: &mut PoseAnimator,
     dt: f32,
-    mut gpu_meshes: Option<&mut Vec<rb_render::gpu::GpuVertex>>,
+    gpu_meshes: Option<&mut Vec<rb_render::gpu::GpuVertex>>,
 ) {
     // Con GPU activa el post y el AA van por shader y pipeline de mallas.
     let gpu_active = gpu_meshes.is_some();
@@ -17628,7 +17643,7 @@ fn render_shootout(
         info.round as f32 * 1.7,
     ));
     let scene_regions = {
-        let mut scene = Scene3D::new(fb, camera, gpu_meshes.as_deref_mut());
+        let mut scene = Scene3D::new(fb, camera, gpu_meshes);
         scene.figures(&figures);
         // Arcos y banderines con el mismo modelo y escala que el partido.
         add_static_pitch_meshes(&mut scene);
@@ -18033,6 +18048,8 @@ fn gpu_post_for_match(engine: &MatchEngine) -> rb_render::gpu::GpuPostParams {
         .with_bloom(0.35)
 }
 
+// Punto de entrada del dibujo del partido: todo el contexto va explícito.
+#[allow(clippy::too_many_arguments)]
 fn render_match(
     fb: &mut Framebuffer,
     engine: &MatchEngine,
@@ -18053,7 +18070,7 @@ fn render_match(
     set_piece_charge: f32,
     // Potencia que está cargando la ranura humana 1 en juego abierto (0 = nada).
     hud_power: f32,
-    mut gpu_meshes: Option<&mut Vec<rb_render::gpu::GpuVertex>>,
+    gpu_meshes: Option<&mut Vec<rb_render::gpu::GpuVertex>>,
 ) {
     // Los cuatro colores de camiseta y la indumentaria completa de cada uno
     // salen del mismo conjunto resuelto: el cuerpo usa kit, short, medias y
@@ -18158,7 +18175,7 @@ fn render_match(
     // las marcas de suciedad/sudor de cada figura.
     let captains = crate::match_wire::team_captains(engine);
     let wetness = rb_render::surface_for_weather(engine.weather()).wetness();
-    for t in 0..2 {
+    for (t, captain) in captains.into_iter().enumerate() {
         let kit = if t == 0 { home_color } else { away_color };
         let gk_kit = if t == 0 { home_gk } else { away_gk };
         for player in engine.teams[t].players.iter() {
@@ -18204,7 +18221,7 @@ fn render_match(
                 build.name = crate::player_model::ShirtName::new(&player.short_name);
                 // Accesorios: brazalete del capitán, parche de competición y
                 // venda/tobillera deterministas por dorsal.
-                build.captain = captains[t] == Some(player.player_id);
+                build.captain = captain == Some(player.player_id);
                 build.patch = true;
                 let (bandage, ankle_tape) =
                     crate::match_wire::wear_accessories(player.number, t, player.injury > 0);
@@ -18275,7 +18292,7 @@ fn render_match(
 
     draw_ball_trail(fb, &camera, trail, &BallTrailStyle::default());
     let scene_regions = {
-        let mut scene = Scene3D::new(fb, camera, gpu_meshes.as_deref_mut())
+        let mut scene = Scene3D::new(fb, camera, gpu_meshes)
             .with_lighting(rb_render::Lighting::for_weather(engine.weather()))
             .with_surface_wetness(rb_render::surface_for_weather(engine.weather()).wetness());
         scene.figures(&figures);
@@ -18999,7 +19016,7 @@ fn render_formation_editor(
             fb,
             px - text::text_width(label, 1) / 2,
             py - 3,
-            &label,
+            label,
             if selected { Color::BLACK } else { Color::WHITE },
             1,
         );
@@ -22034,6 +22051,8 @@ fn draw_stat_bar(
 }
 
 /// Panel de detalle del equipo resaltado.
+// Firma de dibujo con el contexto explícito: agruparlo no aclararía la llamada.
+#[allow(clippy::too_many_arguments)]
 fn draw_team_detail(
     fb: &mut Framebuffer,
     theme: &Theme,
@@ -22805,7 +22824,7 @@ fn pick_team(
                     }
                     Some(PickerTarget::Scroll(direction)) => {
                         for _ in 0..4 {
-                            cursor = step_team_row(&rows, cursor, direction as isize);
+                            cursor = step_team_row(&rows, cursor, direction);
                         }
                         audio.play(Sound::UiMove);
                     }
@@ -28808,7 +28827,7 @@ mod tests {
         let yellow = Color::rgb(250, 210, 56);
         let mut fb = Framebuffer::new(640, 360);
         draw_menu_card_marks(&mut fb, 100, 200, 100, 30, 3, 0, 12, &[false, true, false]);
-        assert!(fb.pixels().iter().any(|pixel| *pixel == yellow.0));
+        assert!(fb.pixels().contains(&yellow.0));
         // Sin amonestados no se dibuja nada.
         let mut empty = Framebuffer::new(640, 360);
         draw_menu_card_marks(&mut empty, 100, 200, 100, 30, 3, 0, 12, &[false; 3]);

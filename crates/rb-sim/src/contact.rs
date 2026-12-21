@@ -156,8 +156,11 @@ mod tests {
     fn contact_distances_follow_the_pose() {
         // De pie: dos torsos. La barrida llega más lejos y la estirada más aún.
         assert_eq!(STANDING_CONTACT, BODY_RADIUS * 2.0 + CONTACT_MARGIN);
-        assert!(SLIDE_CONTACT > STANDING_CONTACT);
-        assert!(DIVE_CONTACT > STANDING_CONTACT);
+        // Se comprueba sobre el mapeo gesto → distancia, no sobre las constantes.
+        assert!(
+            ContactKind::Sliding.contact_distance() > ContactKind::Standing.contact_distance()
+        );
+        assert!(ContactKind::Dive.contact_distance() > ContactKind::Standing.contact_distance());
         for kind in ContactKind::ALL {
             assert!(!kind.label().is_empty());
             assert_eq!(kind.contact_distance(), match kind {

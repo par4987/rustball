@@ -91,17 +91,16 @@ fn main() {
 
         // Historial de distancia al balón por jugador (para ver si se acercó).
         let mut history: Vec<Vec<Vec<f32>>> = vec![Vec::new(), Vec::new()];
-        for t in 0..2 {
-            history[t] = vec![Vec::new(); engine.teams[t].players.len()];
+        for (t, entries) in history.iter_mut().enumerate() {
+            *entries = vec![Vec::new(); engine.teams[t].players.len()];
         }
         let mut previous_owner = engine.ball.owner;
         let mut previous_dive = [[false; 64]; 2];
         while !engine.finished() {
             engine.step(1.0 / 60.0);
             let ball = engine.ball.pos;
-            for t in 0..2 {
-                for (i, p) in engine.teams[t].players.iter().enumerate() {
-                    let entry = &mut history[t][i];
+            for (t, entries) in history.iter_mut().enumerate() {
+                for (entry, p) in entries.iter_mut().zip(engine.teams[t].players.iter()) {
                     entry.push(p.pos.distance(ball));
                     if entry.len() > APPROACH_STEPS + 1 {
                         entry.remove(0);
@@ -139,7 +138,7 @@ fn main() {
                 engine.phase,
                 rb_sim::MatchPhase::HalfTime | rb_sim::MatchPhase::ExtraTimeBreak
             );
-            for t in 0..2 {
+            for (t, dive_row) in previous_dive.iter_mut().enumerate() {
                 if !measuring {
                     break;
                 }
@@ -158,10 +157,10 @@ fn main() {
                         keeper_box_steps += 1;
                     }
                     let diving = p.dive_timer > 0.0;
-                    if diving && !previous_dive[t][gk.min(63)] {
+                    if diving && !dive_row[gk.min(63)] {
                         keeper_dives += 1;
                     }
-                    previous_dive[t][gk.min(63)] = diving;
+                    dive_row[gk.min(63)] = diving;
                 }
             }
 

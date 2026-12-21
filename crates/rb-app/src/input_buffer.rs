@@ -90,9 +90,7 @@ impl InputBuffer {
     ///
     /// Devuelve la intención que reemplazó, si había una distinta viva.
     pub fn request(&mut self, slot: usize, kind: IntentKind, input: PlayerInput, now: f32) -> Option<BufferedIntent> {
-        let Some(entry) = self.slots.get_mut(slot) else {
-            return None;
-        };
+        let entry = self.slots.get_mut(slot)?;
         let replaced = entry.filter(|pending| pending.kind != kind);
         *entry = Some(BufferedIntent {
             kind,

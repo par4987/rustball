@@ -105,12 +105,9 @@ impl TeamCardZones {
     /// específicas. Un clic fuera de todas no devuelve nada.
     #[cfg(test)]
     pub fn hit(&self, x: i32, y: i32) -> Option<TeamCardZone> {
-        for zone in [TeamCardZone::Eleven, TeamCardZone::Pitch, TeamCardZone::Header] {
-            if contains(self.rect(zone), x, y) {
-                return Some(zone);
-            }
-        }
-        None
+        [TeamCardZone::Eleven, TeamCardZone::Pitch, TeamCardZone::Header]
+            .into_iter()
+            .find(|&zone| contains(self.rect(zone), x, y))
     }
 }
 

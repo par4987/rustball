@@ -370,7 +370,7 @@ impl Formation {
         for a in 0..slots.len() {
             for b in (a + 1)..slots.len() {
                 let distance = slots[a].distance(&slots[b]);
-                if best.map_or(true, |(_, _, d)| distance < d) {
+                if best.is_none_or(|(_, _, d)| distance < d) {
                     best = Some((a, b, distance));
                 }
             }

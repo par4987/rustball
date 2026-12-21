@@ -1079,7 +1079,7 @@ impl NationalSquad {
             && self.players.len() <= MAX_CALLUP
             && self
                 .captain
-                .map_or(true, |captain| self.players.contains(&captain))
+                .is_none_or(|captain| self.players.contains(&captain))
             && self.players.iter().enumerate().all(|(index, player)| {
                 world.player(*player).is_some() && !self.players[..index].contains(player)
             })

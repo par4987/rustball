@@ -941,7 +941,9 @@ mod tests {
         }
         let covered = e.teams[0].players[gk].pos.distance(start);
         assert!(covered > 0.5, "la estirada debe desplazar al arquero: {covered}");
-        assert!(DIVE_SPEED_FACTOR > 1.0);
+        // La estirada va más rápido que correr: invariante de diseño que se
+        // verifica al compilar, no en tiempo de ejecución.
+        const { assert!(DIVE_SPEED_FACTOR > 1.0) };
     }
 
     #[test]

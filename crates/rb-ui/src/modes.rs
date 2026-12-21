@@ -666,11 +666,7 @@ fn squad_average(state: &DraftState, ids: impl Iterator<Item = PlayerId>) -> u32
             count += 1;
         }
     }
-    if count == 0 {
-        0
-    } else {
-        total / count
-    }
+    total.checked_div(count).unwrap_or(0)
 }
 
 /// Primera competición del mundo por id (liga de origen por defecto).
@@ -767,6 +763,9 @@ fn play_bracket_tie(
 
 /// Registra una lesión nueva del equipo humano en una serie del torneo
 /// posterior, sorteada de forma determinista a partir de la semilla de la serie.
+// Los ocho parámetros describen una sola serie; agruparlos en un struct
+// artificial los escondería sin ganar claridad.
+#[allow(clippy::too_many_arguments)]
 fn register_postseason_injury(
     book: &mut InjuryBook,
     participants: &[DraftParticipant],

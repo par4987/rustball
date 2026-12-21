@@ -490,8 +490,7 @@ fn manual_set_piece_roles_are_kept_by_the_engine() {
     let target = e.teams[0]
         .on_pitch_indices()
         .into_iter()
-        .filter(|index| !e.teams[0].players[*index].is_goalkeeper())
-        .last()
+        .rfind(|index| !e.teams[0].players[*index].is_goalkeeper())
         .unwrap();
     let target_id = e.teams[0].players[target].player_id;
     e.set_corner_role(0, target, Some(SetPieceRole::NearPost));

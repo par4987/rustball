@@ -200,7 +200,7 @@ impl DisplayConfig {
         std::fs::write(Self::path(dir), self.to_json().to_string_pretty())
     }
 
-    pub fn to_json(&self) -> Json {
+    pub fn to_json(self) -> Json {
         Json::Obj(vec![
             ("fullscreen".into(), Json::Bool(self.fullscreen)),
             ("width".into(), Json::Num(self.width as f64)),
@@ -728,10 +728,12 @@ mod tests {
 
     #[test]
     fn from_settings_uses_world_values() {
-        let mut settings = GameSettings::default();
-        settings.fullscreen = true;
-        settings.resolution_width = 1600;
-        settings.resolution_height = 900;
+        let settings = GameSettings {
+            fullscreen: true,
+            resolution_width: 1600,
+            resolution_height: 900,
+            ..GameSettings::default()
+        };
         let config = DisplayConfig::from_settings(&settings);
         assert_eq!(
             config,

@@ -532,7 +532,7 @@ impl StaffAttributes {
         )
     }
 
-    fn to_json(&self) -> Json {
+    fn to_json(self) -> Json {
         obj(vec![
             ("leadership", num(self.leadership as f64)),
             ("organization", num(self.organization as f64)),
@@ -556,23 +556,13 @@ impl StaffAttributes {
 /// los partidos dirigidos en el club actual: crece cuatro puntos por partido y
 /// cae al cambiar de equipo (se conserva una fracción de la experiencia, mayor
 /// cuanto más adaptable es el cuerpo técnico).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct CoachingStaff {
     pub attributes: StaffAttributes,
     /// Club en el que está trabajando.
     pub club: Option<TeamId>,
     /// Partidos dirigidos en el club actual.
     pub matches: u32,
-}
-
-impl Default for CoachingStaff {
-    fn default() -> Self {
-        Self {
-            attributes: StaffAttributes::default(),
-            club: None,
-            matches: 0,
-        }
-    }
 }
 
 impl CoachingStaff {
