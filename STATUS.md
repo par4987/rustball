@@ -10,6 +10,7 @@ acompaña a cada número.
 | Comprobación | Resultado |
 |---|---|
 | `cargo test --workspace --offline -- --list` | **2.879 tests** listados · 20/12/2026 |
+| `cargo test --workspace --release --offline` | **OK**: la suite completa también pasa en release (sin aserciones de debug ni chequeo de overflow) · 20/12/2026 |
 | `cargo run -p rb-app --offline -- demo` | `Temporada 2026 · 734 equipos · 22020 jugadores · 70 competiciones` · Validación: OK · 20/12/2026 |
 | `cargo run -p rb-app --offline -- snapshot target\shots_final` | **237 capturas BMP** en la raíz (menú, partido, HUD, tácticas, playbook, pelota parada, festejo, resumen con sus 5 pestañas, 13 cámaras y 3D) más una secuencia de 40 cuadros en `motion/` · 20/12/2026 |
 
@@ -128,6 +129,10 @@ validación OK, según `cargo run -p rb-app -- demo`.
 
 - Medición GPU vs software en partido completo.
 - Balance fino y rendimiento en release.
+- Penales en juego casi inexistentes (~0.03/partido según `match_stats`): la IA
+  jockeya en el área y además baja la probabilidad de falta sobre el que lleva
+  la pelota ahí. Llegar a una tasa realista pide más duelos en el área, no sólo
+  quitar esos frenos.
 - Port de la ventana en Linux: la capa de plataforma ya compila con el stub
   no-Windows, pero el backend de ventana/audio/gamepad sigue pendiente
   (ver [docs/PORT_LINUX.md](docs/PORT_LINUX.md)).

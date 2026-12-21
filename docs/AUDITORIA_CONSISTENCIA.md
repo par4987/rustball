@@ -224,12 +224,11 @@
 10. **Actualizar `ARQUITECTURA.md`/`STATUS.md`** a los conteos reales y consolidar el HUD (estilo elegible o uno solo) (§7.1, §3.1).
 
 **Estado al 20/12/2026 (posterior al informe):** el 3 (kits), el 4 (contextos de
-formación), el 6 (entrenamiento) y el 9 (métrica de pases del relato) quedaron
-resueltos en el árbol; el 5 se resolvió retirando el parte médico persistente
-muerto de `rb-sim` (queda un solo `InjuryKind`, el de la carrera), sin conectar
-las lesiones del partido a la carrera; y del 10 se actualizaron los conteos de
-`STATUS.md`, `README.md` y `ARQUITECTURA.md`, no la consolidación del HUD. El
-resto sigue pendiente.
+formación), el 5 (lesiones: `InjuryKind` único en `rb-data`, con las lesiones
+del partido conectadas a la carrera y a los torneos multi-partido), el 6
+(entrenamiento) y el 9 (métrica de pases del relato) quedaron resueltos en el
+árbol; del 10 se actualizaron los conteos de `STATUS.md`, `README.md` y
+`ARQUITECTURA.md`, no la consolidación del HUD. El resto sigue pendiente.
 
 ---
 
