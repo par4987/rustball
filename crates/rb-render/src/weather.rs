@@ -82,7 +82,7 @@ impl WeatherStyle {
     /// Cantidad de partículas que se dibujan con este estilo.
     ///
     /// Es determinista y acotada: intensidad o densidad nulas dan cero, y el
-    /// resultado nunca supera [`MAX_PARTICLES_PER_LAYER`].
+    /// resultado nunca supera `MAX_PARTICLES_PER_LAYER`.
     pub fn particle_count(&self) -> u32 {
         let intensity = unit_or(self.intensity, 0.0);
         let density = unit_or(self.density, 1.0);

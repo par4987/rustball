@@ -50,7 +50,7 @@ impl FramePacer {
 
     /// Fija el deadline del próximo cuadro en `now + frame`.
     ///
-    /// Se llama al empezar el bucle; sin esto el primer [`wait_time`] sólo
+    /// Se llama al empezar el bucle; sin esto el primer `wait_time` sólo
     /// inicializa el deadline y no duerme.
     pub fn begin(&mut self, now: Duration) {
         self.deadline = Some(now + self.frame);

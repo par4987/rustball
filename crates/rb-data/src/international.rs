@@ -14,7 +14,7 @@
 //!   directa. Es idempotente: las competiciones se buscan por nombre y se
 //!   actualizan, nunca se duplican.
 //! - Si una confederación tiene más selecciones que cupos (`InternationalConfig`),
-//!   se arma "Eliminatorias [Confederación]" como liga. La fase final de cada
+//!   se arma "Eliminatorias \[Confederación\]" como liga. La fase final de cada
 //!   torneo se recorta a los clasificados en `rb-comp::Season`.
 //! - Reglas internacionales: 3 cambios, banco de 12, alargue y penales en las
 //!   competiciones eliminatorias (en amistosos no tienen sentido), puntos 3/1/0.
@@ -514,7 +514,7 @@ pub fn national_teams(world: &World) -> Vec<NationalTeam> {
 
 /// ¿El equipo es una selección nacional?
 ///
-/// Se detecta por nombre contra el catálogo [`COUNTRIES`], igual que
+/// Se detecta por nombre contra el catálogo `COUNTRIES`, igual que
 /// [`national_teams`]: un club también tiene `Team::country`, así que ese campo
 /// no sirve para distinguirlos.
 pub fn is_national_team(world: &World, team: TeamId) -> bool {

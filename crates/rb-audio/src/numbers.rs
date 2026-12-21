@@ -135,7 +135,7 @@ pub fn number_to_words(n: u32) -> String {
 
 /// Número ordinal en palabras (`0..=99`).
 ///
-/// Fuera de ese rango se devuelve "número <cardinal>" para no volver a meter
+/// Fuera de ese rango se devuelve `"número <cardinal>"` para no volver a meter
 /// cifras en el relato. Ejemplos: `1` -> "primero", `3` -> "tercero",
 /// `21` -> "vigésimo primero".
 pub fn ordinal_to_words(n: u32) -> String {

@@ -80,7 +80,7 @@ const FILLER_WORDS: [&str; 29] = [
 
 /// Iniciales de un club: hasta 3 letras ASCII en mayúscula.
 ///
-/// Se derivan del nombre ignorando palabras vacías ([`FILLER_WORDS`]) y
+/// Se derivan del nombre ignorando palabras vacías (`FILLER_WORDS`) y
 /// puntuación: `"FC Barcelona"` -> `BAR`, `"Boca Juniors"` -> `BJ`,
 /// `"San Lorenzo de Almagro"` -> `SLA`. Con una sola palabra significativa se
 /// usan sus primeras 3 letras; con varias, la inicial de cada una.

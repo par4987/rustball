@@ -1,4 +1,4 @@
-//! Asistencia del jugador humano, persistida junto a [`DisplayConfig`] en
+//! Asistencia del jugador humano, persistida junto a `DisplayConfig` en
 //! `saves/display.json`.
 //!
 //! El motor ([`rb_sim::AssistConfig`]) define los niveles y el procesamiento de

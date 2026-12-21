@@ -8,7 +8,7 @@ pub const DAYS_IN_MONTH: [u32; 12] = [31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30
 /// Duraciones efectivas de las mitades de un partido, en segundos.
 ///
 /// Es la fuente única del reloj: la simulación la calcula con las reglas del
-/// partido ([`MatchClock`] en `rb-sim`) y la presentación (HUD, repetición,
+/// partido (`MatchClock` en `rb-sim`) y la presentación (HUD, repetición,
 /// resumen) la recibe como dato en vez de suponer 45/90/105/120 minutos. Así
 /// una configuración de mitades cortas (5 o 10 minutos) se muestra con el
 /// minuto y el progreso correctos en todos lados.

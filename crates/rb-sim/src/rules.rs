@@ -358,7 +358,7 @@ pub fn is_dogso(score: f32) -> bool {
 ///
 /// Proyecta la trayectoria del balón desde el punto de la mano hasta el plano
 /// del arco: si cruza la línea dentro de los tres palos, por debajo del
-/// travesaño y en menos de [`HAND_BALL_GOAL_TIME`] segundos, la mano negó un
+/// travesaño y en menos de `HAND_BALL_GOAL_TIME` segundos, la mano negó un
 /// gol (roja). Es una lectura geométrica determinista: no depende del RNG.
 pub fn handball_denies_goal(
     spot: Vec2,

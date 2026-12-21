@@ -15,7 +15,7 @@
 //!   Portugal, Países Bajos, Bélgica, Turquía, México, Colombia, Uruguay,
 //!   Paraguay, Perú, Ecuador, Chile y Estados Unidos, con primera y segunda
 //!   división (Argentina además una tercera) y copa nacional cada uno. Ver
-//!   [`crate::league_data`]: los clubes se generan de forma procedural y
+//!   `crate::league_data`: los clubes se generan de forma procedural y
 //!   determinista.
 //! - Copa del Interior, Supercopa, Copa de Ascenso y los torneos de
 //!   selecciones que arma [`crate::international::build_international`].
@@ -23,7 +23,7 @@
 //! Decisiones:
 //! - Los primeros 10 clubes, sus ids y su orden no se tocan: hay tests de
 //!   otros crates que dependen de ellos. Sus planteles usan la misma
-//!   [`SQUAD_POSITIONS`] que el resto (30 jugadores).
+//!   `SQUAD_POSITIONS` que el resto (30 jugadores).
 //! - Todo es determinista: mismo binario, mismo mundo (mismo JSON).
 //! - Las divisiones inferiores usan `level` 3 y 4 (no 2) para dejar libre el
 //!   nivel 2: los mundos de prueba que arman una segunda división propia
@@ -33,7 +33,7 @@
 //! - Las ligas nacionales agregadas usan niveles 3 (primera), 4 (segunda) y
 //!   5 (tercera por el mismo motivo: nunca el nivel 2).
 //! - Posiciones múltiples: los jugadores se crean con un solo puesto y una
-//!   pasada final ([`assign_sample_secondary_positions`]) reparte 0-3
+//!   pasada final (`assign_sample_secondary_positions`) reparte 0-3
 //!   secundarias coherentes. Esa pasada no usa el RNG (hash determinista del
 //!   id del jugador), así que no corre el stream y ningún otro dato del mundo
 //!   cambia.
@@ -235,7 +235,7 @@ const SELECTION_PROFILE: SquadProfile = SquadProfile {
 
 /// Mundo de ejemplo completo.
 ///
-/// Equivale a [`build_sample_world_raw`] más la pasada de posiciones
+/// Equivale a `build_sample_world_raw` más la pasada de posiciones
 /// secundarias: el contenido base se genera igual que siempre y la pasada
 /// final sólo completa `secondary_positions`.
 pub fn build_sample_world() -> World {
