@@ -9,21 +9,10 @@ use rb_data::{
 };
 
 /// Todas las posiciones, en orden de cancha.
-pub const POSITIONS: [Position; 13] = [
-    Position::Gk,
-    Position::Cb,
-    Position::Lb,
-    Position::Rb,
-    Position::Dmf,
-    Position::Cmf,
-    Position::Lmf,
-    Position::Rmf,
-    Position::Amf,
-    Position::Lwf,
-    Position::Rwf,
-    Position::Ss,
-    Position::Cf,
-];
+///
+/// Es el catálogo de `rb-data`: el editor no mantiene su propia copia, así una
+/// posición nueva aparece acá sin tocar nada.
+pub const POSITIONS: [Position; 13] = Position::ALL;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AttributeKind {

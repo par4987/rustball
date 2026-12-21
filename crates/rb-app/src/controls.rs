@@ -1176,13 +1176,9 @@ impl ControlProfile {
 
     /// Etiqueta del botón del gamepad de una opción de pelota parada.
     pub fn set_piece_pad_label(self, action: SetPieceAction) -> &'static str {
-        match self.set_piece_pad_button(action) {
-            PadButton::A => "A",
-            PadButton::B => "B",
-            PadButton::X => "X",
-            PadButton::Y => "Y",
-            _ => "A",
-        }
+        // La etiqueta sale del botón efectivo: si el usuario remapeó la acción,
+        // el panel muestra el botón nuevo y no un "A" fijo.
+        self.set_piece_pad_button(action).label()
     }
 
     /// Tecla de pase que cuenta para el doble toque (centro raso).
@@ -2273,6 +2269,27 @@ mod tests {
             ControlProfile::Pes.pad_binding(ControlAction::Tackle),
             Some(PadButton::X)
         );
+    }
+
+    #[test]
+    fn set_piece_pad_labels_follow_the_effective_button() {
+        for profile in [ControlProfile::Classic, ControlProfile::Pes] {
+            for action in [
+                SetPieceAction::Shot,
+                SetPieceAction::Pass,
+                SetPieceAction::Cross,
+                SetPieceAction::Penalty,
+                SetPieceAction::ThrowIn,
+                SetPieceAction::LongKick,
+                SetPieceAction::ShortKick,
+            ] {
+                assert_eq!(
+                    profile.set_piece_pad_label(action),
+                    profile.set_piece_pad_button(action).label(),
+                    "{profile:?} {action:?}"
+                );
+            }
+        }
     }
 
     #[test]
