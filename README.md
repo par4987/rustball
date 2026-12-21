@@ -93,7 +93,7 @@ cargo test --workspace --offline
 cargo run -p rb-app -- play
 ```
 
-La suite lista **2.879 tests** en los 8 crates (ver [STATUS.md](STATUS.md) para el
+La suite lista **2.890 tests** en los 8 crates (ver [STATUS.md](STATUS.md) para el
 desglose y las cifras verificadas del mundo de ejemplo).
 
 Otros comandos:
@@ -156,9 +156,10 @@ el progreso guardado están en [docs/MODOS_Y_PROGRESO.md](docs/MODOS_Y_PROGRESO.
 
 ## Contenido y datos
 
-El mundo de ejemplo que genera el código tiene **734 equipos, 22020 jugadores y
-70 competiciones** (ligas y copas con divisiones y selecciones, inspiradas en la
-estructura de Argentina, Brasil, Inglaterra, España, Italia, Alemania y Francia),
+El mundo de ejemplo que genera el código tiene **938 equipos, 28140 jugadores y
+88 competiciones** (ligas y copas con divisiones y selecciones, inspiradas en la
+estructura de ligas de Argentina, Brasil, Inglaterra, España, Italia, Alemania,
+Francia y otros países),
 con nombres, escudos y colores ficticios creados por el propio proyecto. El
 mundo completo es JSON legible (`World::save` / `World::load`) y se puede editar
 desde el juego o con herramientas externas.

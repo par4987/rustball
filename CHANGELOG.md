@@ -1,6 +1,6 @@
 # Changelog · Rustball
 
-Evolución del proyecto a partir de su historial de git: **163 commits** entre el
+Evolución del proyecto a partir de su historial de git: **167 commits** entre el
 11 y el 21 de diciembre de 2026. Cada viñeta se puede rastrear a un commit (hash
 corto entre paréntesis); dentro de cada área el orden va de lo más viejo a lo
 más nuevo. Los commits que mezclaban varios frentes se citan completos en el
@@ -83,6 +83,8 @@ catálogo de documentos, en [docs/INDEX.md](docs/INDEX.md).
   de 40 (hasta 60) y ventana extra en alargue (c560220).
 - Faltas humanas sin espera: cartel separado del bloqueo, cierre al primer input
   y reloj con el temporizador de decisión (f9f4d35).
+- El mínimo de jugadores de la Ley 3 se escala con el formato: una expulsión ya
+  no termina un 4v4 (56948c4).
 
 ### IA, táctica y estrategia
 
@@ -228,6 +230,8 @@ catálogo de documentos, en [docs/INDEX.md](docs/INDEX.md).
   delanteros) y 22 020 jugadores en el mundo (fbaf34e).
 - Unificación (task-153): un solo resolutor de kits y un catálogo de
   entrenamiento compartido en rb-data (1be3e73).
+- Seis países nuevos en la pirámide (Bolivia, Venezuela, Suiza, Japón, Marruecos
+  y Canadá): mundo de 938 equipos y 88 competiciones (05730a4).
 
 ### Modos y carrera
 
@@ -347,12 +351,16 @@ versionan (ver `.gitignore`), así que no aparecen en el historial.
 - Controles: sin avisos en controls_config (1fa6dd7).
 - Clippy sin avisos en rb-data, rb-comp, rb-sim, rb-ui y rb-app (6a1ea09).
 - Test de moral independiente de una semilla concreta (87e297b).
+- Benchmark GPU vs software por cuadro, parcial y con contexto headless
+  (a165d5c).
+- Soak de 400 partidos con invariantes: barrera en cancha reducida, balón con el
+  sustituido y fase reabierta tras el final (38f74ae).
 
 ## Estado
 
 - **Juego completo offline**, en Rust y con 8 crates propios (motor, datos,
   competiciones, render, audio, UI y app), sin motor externo. [STATUS.md](STATUS.md)
-  reporta 2879 tests, 734 equipos, 22 020 jugadores y 70 competiciones.
+  reporta 2890 tests, 938 equipos, 28 140 jugadores y 88 competiciones.
 - **Windows y Linux**: corre en Windows y, tras el port integrado en tres PRs
   (f50797e, ca38041, 8f650a4), en Linux con ventana, GPU, audio y gamepad; el
   detalle está en [docs/PORT_LINUX.md](docs/PORT_LINUX.md).
