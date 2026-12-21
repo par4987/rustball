@@ -1,7 +1,7 @@
 # Changelog · Rustball
 
-Evolución del proyecto a partir de su historial de git: **116 commits** entre el
-11 y el 18 de diciembre de 2026. Cada viñeta se puede rastrear a un commit (hash
+Evolución del proyecto a partir de su historial de git: **163 commits** entre el
+11 y el 21 de diciembre de 2026. Cada viñeta se puede rastrear a un commit (hash
 corto entre paréntesis); dentro de cada área el orden va de lo más viejo a lo
 más nuevo. Los commits que mezclaban varios frentes se citan completos en el
 área que más peso tiene, sin agregar nada que el mensaje no diga.
@@ -37,6 +37,22 @@ catálogo de documentos, en [docs/INDEX.md](docs/INDEX.md).
 - Moral de equipo por eventos, con efecto acotado en las decisiones (d8217c4).
 - Asistencias configurables (Manual/Semiautomático/Automático), zona muerta y
   preview del receptor con anillo de destino (c5f6ed6).
+- Arquero: no se mete el balón en su arco y no abandona el arco en córners;
+  muestra de 5 semillas en tactics (684a73a).
+- Sustituciones: el equipo humano no recibe rotaciones automáticas, contador de
+  cupos correcto y cambios sólo con el juego detenido (a97c55f).
+- Cancha reducida y reloj: geometría y HalfClock compartidos entre simulación y
+  presentación (a23d2d1).
+- Lesiones: se retira el parte médico persistente muerto del motor; queda la
+  lesión transitoria del partido (118e407).
+- El motor reporta el parte médico del partido (equipo, jugador, gravedad y
+  minuto) y acepta bajas de entrada (559e6fd).
+- Cansancio real en partido: la recuperación ya no anula la fatiga, y la IA rota
+  cuando corresponde (dc5417d).
+- Realismo: córners por despejes del arquero y puntería del remate según la
+  distancia (7c6db7c).
+- Penales: una falta en el área ya no se descuenta dos veces (0.03 → 0.33 por
+  partido) (ea07aaa).
 
 ### Reglas y arbitraje
 
@@ -65,6 +81,8 @@ catálogo de documentos, en [docs/INDEX.md](docs/INDEX.md).
   temeridad real y estado disciplinario en el HUD (cb6b10d).
 - Reglas de convocatoria y ventanas de cambio: 5 cambios, banco de 12, plantel
   de 40 (hasta 60) y ventana extra en alargue (c560220).
+- Faltas humanas sin espera: cartel separado del bloqueo, cierre al primer input
+  y reloj con el temporizador de decisión (f9f4d35).
 
 ### IA, táctica y estrategia
 
@@ -78,6 +96,12 @@ catálogo de documentos, en [docs/INDEX.md](docs/INDEX.md).
   tiros libres (4797ada).
 - IA sin balón: desmarques, coberturas, línea y trampa, usando habilidades y
   estrategia (e81d4e1).
+- Formaciones: el motor aplica los contextos Inicio/Con Pelota/Sin Pelota y
+  unifica el enum de IA sin balón (ShapeContext) (4bb8365).
+- IA: no quema cambios en el minuto 0; la mejora por media sólo cuenta si el
+  titular ya está gastado (621d99e).
+- Formaciones: la UI lee el contexto aplicado y el 4v4 conserva con pelota/sin
+  pelota (6b5b8b7).
 
 ### Render y gráficos
 
@@ -124,6 +148,16 @@ catálogo de documentos, en [docs/INDEX.md](docs/INDEX.md).
 - Gráficos fase 2: DOF y estela en repeticiones, reflejos de estructuras, público
   orgánico, LED animados, niebla volumétrica, planos broadcast y periferia del
   estadio (7756fe7).
+- Estadio: esquinas curvas continuas entre lateral y fondo, y banco con
+  humanoides completos (4b28ec2).
+- Raster 3D optimizado: aristas incrementales, franja exacta por scanline, LOD
+  por área proyectada y AA acotado (−45 % a −51 % en mallas opacas) (f304d6c).
+- Caras close-up: nivel CloseUp con rasgos faciales detallados, sombreado suave y
+  capturas QA (2364a0c).
+- G1 repeticiones y visual: contacto real en repeticiones, árbitro único 3D,
+  tarjeta sólo en cartel, sin cuadros negros, banderines sin duplicar (981c6da).
+- G2 rendimiento: perfilado por figura y resolución, AA por zonas, buffers de
+  malla reutilizados, post optimizado y escalado de render interno (72e6634).
 
 ### Audio y relato
 
@@ -137,6 +171,11 @@ catálogo de documentos, en [docs/INDEX.md](docs/INDEX.md).
   extendidos con validación (18dc037).
 - Licencias: la muestra de voz CC BY-SA deja de versionarse en el repo MIT/Apache
   (369a010).
+- Voz pregrabada por manifest: clips WAV normalizados, fragmentos en secuencia y
+  fallback a Piper/SAPI/texto (b568c6b).
+- G4 relato y resumen: la precisión de pases del relato es la del resumen y la
+  pestaña Cambios detalla las sustituciones (5b1f1e2).
+- Relatos: voces alternativas evaluadas con muestras (49e9b24).
 
 ### UI y controles
 
@@ -163,6 +202,21 @@ catálogo de documentos, en [docs/INDEX.md](docs/INDEX.md).
   overlays y alineación en partido con cambios (0395a00).
 - Modos conectados a la UI: fútbol reducido 4v4, draft, escalera y torneo local,
   con capturas y tests de flujo (77dc309).
+- Editor: mini cancha vertical con geometría reglamentaria (línea media
+  horizontal, áreas simétricas, círculo centrado, penales y esquinas) (c541bbc).
+- Equipaciones: rotación manual de las cinco figuras (campo, arquero y árbitro),
+  perfil indicado y warnings limpios (f233e28).
+- Sustituciones con puesto, OVR, energía, marcas y mini cancha de encaje;
+  mercado y carrera ajustados a planteles de 30 (9dd9a72).
+- Gamepads: sondeo de las 4 ranuras XInput, sin cachear el negativo, 3 versiones
+  de DLL y asignación por jugador (786e92e).
+- G5 pelota parada estilo PES: panel compacto, opciones y mira tomadas del
+  motor, subtítulos fuera del panel (e15c85c).
+- G3 gestión de equipo: mover jugadores en el once inicial, charla de
+  entretiempo, zonas de la tarjeta y pausa unificada (26c1c11).
+- Controles: remapeo de botones del gamepad con captura y guardado en
+  saves/controls.json (1888963).
+- Configuración: un dueño efectivo por ajuste de pantalla y audio (bb16aa7).
 
 ### Datos y contenido
 
@@ -170,6 +224,10 @@ catálogo de documentos, en [docs/INDEX.md](docs/INDEX.md).
   habilidades ampliados (3782a97).
 - Posiciones secundarias por jugador: afinidad, compatibilidad y generación
   determinista (c7ebbf3).
+- Planteles de 30 jugadores por equipo (3 arqueros, 8 defensores, 10 medios, 9
+  delanteros) y 22 020 jugadores en el mundo (fbaf34e).
+- Unificación (task-153): un solo resolutor de kits y un catálogo de
+  entrenamiento compartido en rb-data (1be3e73).
 
 ### Modos y carrera
 
@@ -196,6 +254,12 @@ catálogo de documentos, en [docs/INDEX.md](docs/INDEX.md).
   formación e IA propias (8911dff).
 - Ola 7: fondo animado del menú, fases del partido, cantera y desarrollo,
   jerarquía de arqueros y relato con voz de relator (dba54d2).
+- Lesiones del partido en la carrera: persisten y dejan fuera al jugador de las
+  fechas siguientes (a67752c).
+- Lesiones persistentes en torneos multi-partido: libro por equipo humano en
+  torneo local y competición jugable (43899fe).
+- El libro de lesiones se guarda en el estado de torneo local, escalera y draft,
+  así sobrevive a guardar y reanudar (10add75).
 
 ### Selecciones
 
@@ -259,6 +323,15 @@ versionan (ver `.gitignore`), así que no aparecen en el historial.
   enlaces verificados (9f9bfc2).
 - Media final: 9 capturas de los modos nuevos, 63 actualizadas, demo.gif y
   draft.gif regenerados con enlaces verificados (d2502dc).
+- Auditoría de consistencia del workspace y sincronización de
+  ARQUITECTURA/STATUS (b4c1598).
+- Sugerencias de mejora gráfica y su entrada en el índice (5e166de).
+- Números verificados de STATUS/README y estado de la auditoría (f00cef7).
+- Lesiones persistentes y contadores al día (eed1b47).
+- Módulos de rb-data documentados y contadores al día (112a4f4).
+- Verificación de la suite completa en release y pendientes de realismo
+  anotados (756f4f3).
+- Rustdoc sin avisos (5f410f8).
 
 ### Pruebas y calidad
 
@@ -266,12 +339,20 @@ versionan (ver `.gitignore`), así que no aparecen en el historial.
   cantera, ligas, arqueros, relato) (996ba01).
 - Test de playbook determinista: ambos equipos humanos para observar la ventana
   de córner (e12975e).
+- Tests de rb-sim robustos ante planteles de 30 (3372260).
+- QA: Ley 10 en tandas de penales, balance de localía en una rueda y presupuesto
+  de simulate_to_end (e0db35c).
+- Clippy sin errores en todo el workspace (8751300).
+- Clippy sin avisos en rb-render y rb-audio (a0cb64d).
+- Controles: sin avisos en controls_config (1fa6dd7).
+- Clippy sin avisos en rb-data, rb-comp, rb-sim, rb-ui y rb-app (6a1ea09).
+- Test de moral independiente de una semilla concreta (87e297b).
 
 ## Estado
 
 - **Juego completo offline**, en Rust y con 8 crates propios (motor, datos,
   competiciones, render, audio, UI y app), sin motor externo. [STATUS.md](STATUS.md)
-  reporta 2636 tests, 734 equipos, 13 212 jugadores y 70 competiciones.
+  reporta 2879 tests, 734 equipos, 22 020 jugadores y 70 competiciones.
 - **Windows y Linux**: corre en Windows y, tras el port integrado en tres PRs
   (f50797e, ca38041, 8f650a4), en Linux con ventana, GPU, audio y gamepad; el
   detalle está en [docs/PORT_LINUX.md](docs/PORT_LINUX.md).
