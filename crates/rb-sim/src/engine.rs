@@ -3140,6 +3140,13 @@ impl MatchEngine {
     }
 
     fn begin_restart(&mut self, kind: RestartKind, team: usize, spot: Vec2) {
+        // El partido ya terminó (por ejemplo, abandono por Ley 3 tras una
+        // expulsión): un reinicio posterior no debe reabrir la fase ni mover
+        // jugadores. Sin este guard, el `begin_restart` que sigue al cobro de la
+        // falta pisaba `MatchPhase::Finished` con `Restart`.
+        if self.finished {
+            return;
+        }
         // Un reinicio nuevo cierra la jugada preparada anterior: la fase
         // extendida termina acá (salida por lateral/fondo, falta, nuevo saque).
         let played = self
@@ -3993,7 +4000,21 @@ impl MatchEngine {
         }
     }
 
+    /// Vuelve a juego abierto salvo que el partido ya haya terminado: una
+    /// tarjeta (o un abandono por Ley 3) en medio de la jugada no debe reabrir
+    /// la fase con `Playing`.
+    fn resume_playing(&mut self) {
+        if !self.finished {
+            self.phase = MatchPhase::Playing;
+        }
+    }
+
     fn execute_restart(&mut self) {
+        // Con el partido terminado no se ejecuta nada: el reinicio que quedó
+        // armado antes del abandono ya no existe.
+        if self.finished {
+            return;
+        }
         // La escena ya se vio: el reinicio se ejecuta.
         self.restart_hold = 0.0;
         // El juego se reanuda: la infracción que habilitaba anular un gol ya no
@@ -4085,7 +4106,7 @@ impl MatchEngine {
                     kind == RestartKind::GoalKick || kind == RestartKind::ThrowIn,
                 );
                 if taken {
-                    self.phase = MatchPhase::Playing;
+                    self.resume_playing();
                 }
             }
         }
@@ -4813,6 +4834,11 @@ impl MatchEngine {
     /// Prepara un tiro libre, córner o penal para que lo ejecute el humano
     /// (o, en un penal, para que el arquero humano elija su estirada).
     fn enter_set_piece(&mut self) {
+        // Un abandono (Ley 3) puede caer entre el reinicio y su ejecución:
+        // entonces no se entra en pelota parada.
+        if self.finished {
+            return;
+        }
         let kind = self.restart_kind;
         if kind == RestartKind::FreeKick {
             self.setup_wall(self.restart_team);
@@ -5051,7 +5077,7 @@ impl MatchEngine {
                 };
                 self.set_piece = None;
                 if taken {
-                    self.phase = MatchPhase::Playing;
+                    self.resume_playing();
                 }
             }
         } else if kind == RestartKind::Penalty {
@@ -5174,7 +5200,13 @@ impl MatchEngine {
         // desde su bisectriz. La geometría vive en `crate::spatial`.
         let near_sign = if ball.y >= goal.y { 1.0 } else { -1.0 };
         let near_post = Vec2::new(goal.x, goal.y + near_sign * self.pitch.goal_width / 2.0);
-        let spots = spatial::defensive_wall(ball, goal, near_post, 3);
+        // La geometría de la barrera se calcula sobre la cancha reglamentaria:
+        // en el fútbol reducido la cancha es más chica y, sin recortar, la
+        // barrera quedaba detrás de la línea de gol (fuera de la cancha).
+        let spots: Vec<Vec2> = spatial::defensive_wall(ball, goal, near_post, 3)
+            .into_iter()
+            .map(|spot| self.pitch.clamp_to_pitch(spot))
+            .collect();
         let wall_center = spots.first().copied().unwrap_or(ball + to_goal * spatial::WALL_DISTANCE);
         let mut candidates: Vec<(usize, f32)> = self.teams[defending]
             .players
@@ -5822,7 +5854,7 @@ impl MatchEngine {
         let taken = self.take_set_piece(kind, team, taker, aim, power, false);
         self.set_piece = None;
         if taken {
-            self.phase = MatchPhase::Playing;
+            self.resume_playing();
         }
     }
 
@@ -11134,6 +11166,11 @@ impl MatchEngine {
     /// Balón a tierra (Ley 8): el último equipo que tocó el balón lo reanuda,
     /// con los rivales a 4 m. Se usa cuando el juego se detiene sin infracción.
     fn drop_ball(&mut self, spot: Vec2) {
+        // Con el partido terminado no se reanuda: el balón a tierra que quedó
+        // pendiente ya no se ejecuta.
+        if self.finished {
+            return;
+        }
         let team = self
             .ball
             .last_touch
@@ -13318,6 +13355,14 @@ impl MatchEngine {
         self.teams[team].players[incoming].target = pos;
         self.teams[team].players[incoming].formation_slot = slot;
         self.teams[team].players[incoming].vel = Vec2::ZERO;
+        // El que sale no puede seguir siendo dueño del balón desde el banco:
+        // el que entra toma el control en su lugar (misma posición y equipo).
+        if self.ball.owner == Some(PlayerRef { team, player: out }) {
+            self.ball.owner = Some(PlayerRef {
+                team,
+                player: incoming,
+            });
+        }
         self.teams[team].subs_used += 1;
         // Un cambio puede romper la regla de un arquero por equipo (entra un
         // arquero por un jugador de campo, o sale el único arquero): se corrige.
@@ -18277,6 +18322,78 @@ mod tests {
             "el descanso debe recuperar energía"
         );
     }
+
+    /// Regresión: un cambio a mitad de juego dejaba el balón con dueño en el
+    /// banco (`has_played`, `!on_pitch`), y el motor lo seguía tratando como el
+    /// portador.
+    #[test]
+    fn a_substituted_player_does_not_keep_the_ball() {
+        let mut e = engine(CompetitionRules::standard(), 105);
+        let out = e.teams[0]
+            .on_pitch_indices()
+            .into_iter()
+            .find(|i| !e.teams[0].players[*i].is_goalkeeper())
+            .expect("hay jugador de campo");
+        let incoming = e.teams[0]
+            .bench_indices()
+            .into_iter()
+            .find(|i| !e.teams[0].players[*i].is_goalkeeper())
+            .expect("hay suplente");
+        e.give_ball_to(0, out);
+        assert_eq!(
+            e.ball.owner,
+            Some(PlayerRef {
+                team: 0,
+                player: out
+            })
+        );
+        e.do_substitution(0, out, incoming);
+        assert!(!e.teams[0].players[out].on_pitch);
+        assert!(e.teams[0].players[incoming].on_pitch);
+        assert_eq!(
+            e.ball.owner,
+            Some(PlayerRef {
+                team: 0,
+                player: incoming
+            }),
+            "el balón quedó con el jugador que salió"
+        );
+    }
+
+    /// Regresión: una expulsión durante una pelota parada puede terminar el
+    /// partido (abandono por Ley 3 en formatos chicos); ejecutar la jugada que
+    /// quedó abierta no debe reabrir la fase.
+    #[test]
+    fn a_finished_match_is_not_reopened_by_its_pending_set_piece() {
+        let mut e = engine(CompetitionRules::standard(), 106);
+        e.set_human_team(Some(0));
+        e.begin_restart(RestartKind::FreeKick, 0, Vec2::new(70.0, 34.0));
+        e.execute_restart();
+        assert!(
+            matches!(e.phase, MatchPhase::SetPiece { .. }),
+            "fase: {:?}",
+            e.phase
+        );
+        // Abandono a mitad de la pelota parada.
+        e.abandon_match();
+        assert!(e.finished());
+        // El humano ejecuta la pelota parada que quedó abierta.
+        e.apply_input(PlayerInput {
+            shoot: true,
+            shot_power: 0.8,
+            ..Default::default()
+        });
+        e.handle_set_piece_input(0);
+        assert!(
+            matches!(e.phase, MatchPhase::Finished),
+            "el partido terminado cambió de fase: {:?}",
+            e.phase
+        );
+        // Y un reinicio pedido después del abandono tampoco la reabre.
+        e.begin_restart(RestartKind::FreeKick, 0, Vec2::new(70.0, 34.0));
+        assert!(matches!(e.phase, MatchPhase::Finished), "{:?}", e.phase);
+    }
+
     #[test]
     fn free_kick_forms_a_wall() {
         let mut e = engine(CompetitionRules::standard(), 101);
@@ -18296,6 +18413,44 @@ mod tests {
             })
             .count();
         assert!(wall >= 3, "la barrera debe tener al menos 3 jugadores, hay {wall}");
+    }
+
+    /// Regresión: en cancha reducida la barrera se calculaba con la geometría
+    /// reglamentaria y podía quedar detrás de la línea de gol, fuera de cancha.
+    #[test]
+    fn wall_stays_inside_a_small_sided_pitch() {
+        let world = World::sample();
+        let home = *world.teams.keys().next().unwrap();
+        let away = *world.teams.keys().nth(1).unwrap();
+        let config = MatchConfig {
+            home,
+            away,
+            rules: CompetitionRules::standard(),
+            physics: world.physics,
+            seed: 104,
+        };
+        let mut e = MatchEngine::new_with_format(&world, config, MatchFormat::small_sided(5));
+        e.set_human_team(Some(0));
+        let goal = e.pitch.goal_center(geometry::attacking_goal(e.teams[0].attacking_dir));
+        // Tiro libre pegado a la línea de fondo: la barrera a 9.15 m del balón
+        // cae más allá de la línea si no se recorta a la cancha del partido.
+        e.begin_restart(
+            RestartKind::FreeKick,
+            0,
+            Vec2::new(e.pitch.length - 2.0, goal.y + 4.0),
+        );
+        for (index, player) in e.teams[1].players.iter().enumerate() {
+            if !player.on_pitch || player.sent_off {
+                continue;
+            }
+            assert!(
+                e.pitch.contains(player.pos),
+                "jugador {index} del equipo que defiende fuera de la cancha: {:?} (cancha {} x {})",
+                player.pos,
+                e.pitch.length,
+                e.pitch.width
+            );
+        }
     }
 
     #[test]
