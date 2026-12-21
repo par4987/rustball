@@ -985,6 +985,9 @@ fn raster_triangle(
     let mut painted = false;
 
     for y in min_y..=max_y {
+        // Inicio de la fila en el framebuffer: el píxel opaco se escribe directo,
+        // sin repetir la comprobación de límites que ya garantiza el recorte.
+        let fb_row = y as usize * fb.width();
         // Franja de la fila: intersección de las tres semiplanos del triángulo.
         let mut lo = min_x;
         let mut hi = max_x;
@@ -1045,7 +1048,7 @@ fn raster_triangle(
                             ])
                         };
                         if alpha >= 1.0 {
-                            fb.put_pixel(x, y, color);
+                            fb.pixels_mut()[fb_row + x as usize] = color.0;
                         } else {
                             fb.blend_pixel(x, y, color, alpha);
                         }
@@ -1211,7 +1214,6 @@ fn draw_mesh_with_alpha(
 
         // Color por esquina: normal suavizada si no hay arista viva, más
         // especular suave y niebla por profundidad.
-        let view = normalize(to_camera);
         let view_depth = dot(sub(centroid, camera.eye), forward);
         let fog = lighting.fog_factor(view_depth);
         // Presupuesto de píxeles: el área del rectángulo proyectado decide si
@@ -1224,11 +1226,21 @@ fn draw_mesh_with_alpha(
             }
             _ => f32::INFINITY,
         };
+        // La vista y el semivector sólo los usa el especular/aro de silueta: en
+        // triángulos por debajo del presupuesto de píxeles no se normalizan
+        // (dos raíces y dos divisiones que nadie lee).
+        let detail = area_budget >= SPECULAR_MIN_AREA;
+        let (view, half) = if detail {
+            let view = normalize(to_camera);
+            (view, normalize(light + view))
+        } else {
+            (Vec3::new(0.0, 0.0, 0.0), Vec3::new(0.0, 0.0, 0.0))
+        };
         let context = ShadingContext {
             light,
             view,
-            half: normalize(light + view),
-            detail: area_budget >= SPECULAR_MIN_AREA,
+            half,
+            detail,
         };
         let mut colors = [[0.0f32; 3]; 3];
         if area_budget < FLAT_MIN_AREA {
