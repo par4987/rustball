@@ -164,8 +164,8 @@ pub fn sync_world_settings(
 /// mundo se aplica a los dueños efectivos.
 ///
 /// Devuelve qué cambió en cada uno para que el bucle aplique y guarde sólo lo
-/// necesario. La resolución se acota a lo que la ventana soporta, igual que
-/// [`DisplayConfig::from_settings`].
+/// necesario. La resolución se acota a lo que la ventana soporta (640x360 a
+/// 3840x2160), igual que `DisplayConfig::from_settings`.
 pub fn apply_world_settings(
     settings: &GameSettings,
     display: &mut DisplayConfig,

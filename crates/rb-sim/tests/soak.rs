@@ -231,23 +231,23 @@ fn feed_human_input(engine: &mut MatchEngine, scenario: &Scenario, step: u32) {
             sprint: step % 7 < 3,
             ..Default::default()
         };
-        if step % 23 == 0 {
+        if step.is_multiple_of(23) {
             input.pass = true;
         }
-        if step % 41 == 0 {
+        if step.is_multiple_of(41) {
             input.shoot = true;
             input.shot_power = 0.7;
         }
-        if step % 53 == 0 {
+        if step.is_multiple_of(53) {
             input.tackle = true;
         }
-        if step % 97 == 0 {
+        if step.is_multiple_of(97) {
             input.switch = true;
         }
-        if step % 131 == 0 {
+        if step.is_multiple_of(131) {
             input.through = true;
         }
-        if step % 211 == 0 {
+        if step.is_multiple_of(211) {
             input.skill = true;
             input.skill_dir = Vec2::new(0.0, 1.0);
         }
