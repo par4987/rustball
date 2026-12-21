@@ -10,11 +10,12 @@
 //! - 10 clubes fundadores (ids 1..10, en orden estable) en la Liga Nacional.
 //! - Segunda y Tercera División con clubes inventados y `level` propio para
 //!   que el cierre de temporada de `rb-comp` conecte ascensos y descensos.
-//! - Ligas nacionales de 20 países: Argentina (tres categorías), Brasil
+//! - Ligas nacionales de 26 países: Argentina (tres categorías), Brasil
 //!   (Serie A y B), Inglaterra, España, Italia, Alemania, Francia, Escocia,
 //!   Portugal, Países Bajos, Bélgica, Turquía, México, Colombia, Uruguay,
-//!   Paraguay, Perú, Ecuador, Chile y Estados Unidos, con primera y segunda
-//!   división (Argentina además una tercera) y copa nacional cada uno. Ver
+//!   Paraguay, Perú, Ecuador, Chile, Estados Unidos, Bolivia, Venezuela,
+//!   Suiza, Japón, Marruecos y Canadá, con primera y segunda división
+//!   (Argentina además una tercera) y copa nacional cada uno. Ver
 //!   `crate::league_data`: los clubes se generan de forma procedural y
 //!   determinista.
 //! - Copa del Interior, Supercopa, Copa de Ascenso y los torneos de
@@ -399,8 +400,9 @@ fn build_sample_world_raw() -> World {
     // --- Ligas nacionales inspiradas en Argentina, Brasil y Europa ---
     // Van al final a propósito: así el RNG del resto del mundo no cambia y todo
     // lo anterior queda idéntico. El último equipo generado es el más débil de
-    // la última liga (Ligue 2), todavía muy por debajo del primero: hay tests
-    // de otros crates que comparan el primer id contra el último.
+    // la última liga (Segunda División de Canadá), todavía muy por debajo del
+    // primero: hay tests de otros crates que comparan el primer id contra el
+    // último.
     crate::league_data::spawn_national_leagues(&mut world, &mut rng);
 
     world
@@ -905,6 +907,18 @@ mod tests {
             ("Primera B de Chile", 16, 4),
             ("MLS de Estados Unidos", 18, 3),
             ("USL Championship de Estados Unidos", 16, 4),
+            ("Primera División de Bolivia", 16, 3),
+            ("Segunda División de Bolivia", 14, 4),
+            ("Primera División de Venezuela", 16, 3),
+            ("Segunda División de Venezuela", 14, 4),
+            ("Super Liga de Suiza", 16, 3),
+            ("Challenge League de Suiza", 14, 4),
+            ("Primera División de Japón", 16, 3),
+            ("Segunda División de Japón", 14, 4),
+            ("Primera División de Marruecos", 16, 3),
+            ("Segunda División de Marruecos", 14, 4),
+            ("Primera División de Canadá", 16, 3),
+            ("Segunda División de Canadá", 14, 4),
         ] {
             let competition = league(name);
             assert_eq!(competition.kind, CompetitionKind::League, "{name}");
@@ -943,6 +957,12 @@ mod tests {
             "Copa de Ecuador",
             "Copa de Chile",
             "Copa de Estados Unidos",
+            "Copa de Bolivia",
+            "Copa de Venezuela",
+            "Copa de Suiza",
+            "Copa de Japón",
+            "Copa de Marruecos",
+            "Copa de Canadá",
         ] {
             let cup = world
                 .competitions
@@ -1271,7 +1291,7 @@ mod tests {
             assert_eq!(played, expected, "{}", competition.name);
             total_matches += played;
         }
-        // Con 20 países el calendario completo supera los diez mil partidos.
+        // Con 26 países el calendario completo supera los diez mil partidos.
         assert!(total_matches > 10_000, "sólo {total_matches} partidos");
 
         // Cerrar la temporada: desarrollo, retiros y cantera de todos los clubes.
