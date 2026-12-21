@@ -1,6 +1,6 @@
 # Changelog · Rustball
 
-Evolución del proyecto a partir de su historial de git: **176 commits** entre el
+Evolución del proyecto a partir de su historial de git: **179 commits** entre el
 11 y el 21 de diciembre de 2026. Cada viñeta se puede rastrear a un commit (hash
 corto entre paréntesis); dentro de cada área el orden va de lo más viejo a lo
 más nuevo. Los commits que mezclaban varios frentes se citan completos en el
@@ -222,6 +222,9 @@ catálogo de documentos, en [docs/INDEX.md](docs/INDEX.md).
   entretiempo, zonas de la tarjeta y pausa unificada (26c1c11).
 - Controles: remapeo de botones del gamepad con captura y guardado en
   saves/controls.json (1888963).
+- Amistoso en ventana: las reglas party (serie, sorteo de equipos, reglas de
+  casa y balón) se aplican también al partido jugable, no sólo al simulado
+  (b5220f7).
 - Configuración: un dueño efectivo por ajuste de pantalla y audio (bb16aa7).
 - Pulido: el editor usa `Position::ALL` de rb-data y la etiqueta del botón de pad
   en pelota parada sale del botón efectivo (96ec4a2).
@@ -347,6 +350,9 @@ versionan (ver `.gitignore`), así que no aparecen en el historial.
 - CHANGELOG con los 47 commits posteriores al 18/12 (aa91f4d).
 - Contadores al día: 2890 tests y mundo de 938 equipos (574d102).
 - Contadores al día: 2903 tests (c6e0f07).
+- CHANGELOG con los últimos commits: HUD, render, leyenda, fuzz y JSON
+  (c7d29b8).
+- Contadores al día: 2907 tests (5c81383).
 
 ### Pruebas y calidad
 
@@ -375,7 +381,7 @@ versionan (ver `.gitignore`), así que no aparecen en el historial.
 
 - **Juego completo offline**, en Rust y con 8 crates propios (motor, datos,
   competiciones, render, audio, UI y app), sin motor externo. [STATUS.md](STATUS.md)
-  reporta 2907 tests, 938 equipos, 28 140 jugadores y 88 competiciones.
+  reporta 2910 tests, 938 equipos, 28 140 jugadores y 88 competiciones.
 - **Windows y Linux**: corre en Windows y, tras el port integrado en tres PRs
   (f50797e, ca38041, 8f650a4), en Linux con ventana, GPU, audio y gamepad; el
   detalle está en [docs/PORT_LINUX.md](docs/PORT_LINUX.md).
