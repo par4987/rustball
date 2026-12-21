@@ -127,7 +127,12 @@ validación OK, según `cargo run -p rb-app -- demo`.
 
 ## Pendientes conocidos
 
-- Medición GPU vs software en partido completo.
+- Medición GPU vs software en partido completo: hay una medición headless
+  reproducible (`cargo run -p rb-app --example gpu_vs_software --offline`,
+  1280x720, Intel Iris Xe): post-proceso 5.9 ms CPU vs 9.6 ms GPU y mallas 3D
+  0.24 ms vs 6.0 ms; los números GPU incluyen subida y lectura de vuelta (piso
+  de transferencia 8.75 ms), así que son cotas superiores. Falta medir el camino
+  real en ventana (sin lectura de vuelta) y con vsync.
 - Balance fino y rendimiento en release.
 - Port de la ventana en Linux: la capa de plataforma ya compila con el stub
   no-Windows, pero el backend de ventana/audio/gamepad sigue pendiente
