@@ -218,6 +218,7 @@ pub fn run(world: World, max_frames: Option<u32>) -> io::Result<()> {
                 &setup,
                 false,
                 false,
+                &rb_sim::MatchModifiers::default(),
                 &[],
                 state.coach.enabled(CoachMode::Friendly),
                 &MatchNarrative::friendly(),
@@ -1068,6 +1069,7 @@ fn play_legend_round(
         &rb_ui::MultiplayerSetup::default(),
         false,
         false,
+        &rb_sim::MatchModifiers::default(),
         &[],
         state.coach.enabled(CoachMode::Career),
         &narrative,
@@ -1195,6 +1197,7 @@ fn play_career_round(
             &rb_ui::MultiplayerSetup::default(),
             false,
             false,
+            &rb_sim::MatchModifiers::default(),
             &bajas,
             state.coach.enabled(CoachMode::Career),
             &narrative,
@@ -1219,20 +1222,22 @@ fn launch_friendly(
     audio: &mut AudioEngine,
     launch: LaunchOptions,
 ) -> io::Result<()> {
-    let (Some(home), Some(away)) = (state.friendly_home, state.friendly_away) else {
-        state.message = Some(Message::err("elegí local y visitante"));
-        return Ok(());
-    };
-    if home == away {
-        state.message = Some(Message::err("local y visitante deben ser distintos"));
-        return Ok(());
-    }
-    let mut rules = CompetitionRules::standard();
-    rules.match_minutes = state.world.settings.half_minutes.saturating_mul(2).max(2);
     let seed = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_nanos() as u64;
+    // Misma preparación que el amistoso simulado: sorteo de equipos si la
+    // regla party está activa, serie armada y modificadores de las reglas de
+    // casa para el motor (sin offside, primero a N, balón, …).
+    let (home, away, modifiers) = match state.prepare_friendly_window(seed) {
+        Ok(prepared) => prepared,
+        Err(error) => {
+            state.message = Some(Message::err(error));
+            return Ok(());
+        }
+    };
+    let mut rules = CompetitionRules::standard();
+    rules.match_minutes = state.world.settings.half_minutes.saturating_mul(2).max(2);
     let setup = state.multiplayer;
     let outcome = play_match(
         window,
@@ -1248,6 +1253,7 @@ fn launch_friendly(
         &setup,
         launch.player_lock,
         true,
+        &modifiers,
         &[],
         state.coach.enabled(CoachMode::Friendly),
         &MatchNarrative::friendly(),
@@ -1266,8 +1272,11 @@ fn launch_friendly(
         seed,
     });
     state.record_friendly_result(score.home_goals, score.away_goals);
+    // Serie party: el resultado del partido jugado avanza la serie igual que
+    // en el amistoso simulado.
+    let series_line = state.finish_friendly_window(home, away, score.home_goals, score.away_goals);
     state.navigate(Screen::MatchResult);
-    state.message = Some(Message::info("amistoso jugado"));
+    state.message = Some(Message::info(series_line.unwrap_or_else(|| "amistoso jugado".into())));
     Ok(())
 }
 
@@ -13478,6 +13487,7 @@ fn play_match(
     controls: &rb_ui::MultiplayerSetup,
     player_lock: bool,
     friendly: bool,
+    modifiers: &rb_sim::MatchModifiers,
     unavailable: &[PlayerId],
     coach: bool,
     narrative: &MatchNarrative,
@@ -13493,6 +13503,9 @@ fn play_match(
     let mut engine = MatchEngine::new_with_format(world, config, format);
     // En amistoso el motor reduce el riesgo de lesión.
     engine.set_friendly(friendly);
+    // Reglas de casa y balón del partido: en un amistoso salen de las reglas
+    // party; en el resto son las estándar del formato.
+    engine.set_modifiers(modifiers.clone());
     // La alineación elegida en los menús reemplaza la automática del motor.
     // En fútbol reducido el once lo arma el motor para la formación reducida:
     // la alineación de once puestos no aplica.
@@ -21753,6 +21766,7 @@ fn play_competition_mode(
                             &rb_ui::MultiplayerSetup::default(),
                             false,
                             false,
+                            &rb_sim::MatchModifiers::default(),
                             &unavailable,
                             state.coach.enabled(CoachMode::Competition),
                             &narrative,

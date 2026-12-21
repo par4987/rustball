@@ -3763,6 +3763,57 @@ impl AppState {
         Ok(update.line(&self.world, home, away))
     }
 
+    /// Prepara el amistoso que se juega en la ventana: valida los equipos,
+    /// aplica el sorteo de equipos de las reglas party y arma la serie si
+    /// corresponde.
+    ///
+    /// Devuelve los equipos que juegan (el sorteo puede cambiarlos) y los
+    /// modificadores de reglas/balón que el motor debe aplicar. Es la misma
+    /// preparación que hace el amistoso simulado (`Command::PlayFriendly`), así
+    /// las reglas party valen también en el partido jugable.
+    pub fn prepare_friendly_window(
+        &mut self,
+        seed: u64,
+    ) -> Result<(TeamId, TeamId, rb_sim::MatchModifiers), String> {
+        let (Some(mut home), Some(mut away)) = (self.friendly_home, self.friendly_away) else {
+            return Err("elegí local y visitante".into());
+        };
+        if home == away {
+            return Err("local y visitante deben ser distintos".into());
+        }
+        // El sorteo party elige los equipos del partido y los deja fijados en
+        // la pantalla del amistoso.
+        if self.party.rules.random_teams {
+            if let Some((drawn_home, drawn_away)) = crate::party::random_teams(&self.world, seed) {
+                home = drawn_home;
+                away = drawn_away;
+                self.friendly_home = Some(home);
+                self.friendly_away = Some(away);
+            }
+        }
+        if let Err(error) = self.party.ensure_series(home, away, seed) {
+            self.message = Some(Message::err(format!("serie: {error}")));
+        }
+        Ok((home, away, self.party.rules.modifiers()))
+    }
+
+    /// Cierra el amistoso jugado en la ventana: si hay serie activa suma el
+    /// resultado. Devuelve la línea de la serie para mostrar en el resultado
+    /// (o el motivo si un empate no define ganador).
+    pub fn finish_friendly_window(
+        &mut self,
+        home: TeamId,
+        away: TeamId,
+        home_goals: u8,
+        away_goals: u8,
+    ) -> Option<String> {
+        self.party.series.as_ref()?;
+        Some(match self.party.record_result(home_goals, away_goals) {
+            Ok(update) => update.line(&self.world, home, away),
+            Err(error) => format!("serie: {error}"),
+        })
+    }
+
     // -- comandos ----------------------------------------------------------
 
     /// Ejecuta una acción de carrera que necesita el mundo y devuelve la
@@ -6122,5 +6173,64 @@ mod tests {
                 .is_empty(),
             "un torneo nuevo arranca sin bajas"
         );
+    }
+
+    #[test]
+    fn window_friendly_applies_party_rules_and_series() {
+        let mut state = AppState::sample();
+        let home = state.friendly_home.expect("hay equipo local");
+        let away = state.friendly_away.expect("hay equipo visitante");
+        // Reglas party: serie al mejor de 3, sin offside y balón liviano.
+        state.party.rules.best_of = 3;
+        state.party.rules.offside = false;
+        state.party.rules.ball = rb_sim::BallPreset::Light;
+        let (h, a, modifiers) = state.prepare_friendly_window(11).expect("se prepara");
+        assert_eq!((h, a), (home, away));
+        assert!(modifiers.offside_disabled(), "regla party sin offside");
+        assert_eq!(modifiers.ball_preset, Some(rb_sim::BallPreset::Light));
+        assert!(state.party.series.is_some(), "la serie quedó armada");
+        assert_eq!(
+            state.party.score_line().unwrap(),
+            "Serie al mejor de 3: 0 - 0 · próximos: 1"
+        );
+        // Ganar el primer partido avanza la serie.
+        let line = state.finish_friendly_window(h, a, 2, 1).unwrap();
+        assert!(line.contains("1 - 0"), "{line}");
+        assert_eq!(state.party.series.as_ref().unwrap().wins_home, 1);
+        // Un empate no define ganador: la serie no avanza y se informa.
+        let line = state.finish_friendly_window(h, a, 1, 1).unwrap();
+        assert!(line.starts_with("serie:"), "{line}");
+        assert_eq!(state.party.series.as_ref().unwrap().wins_home, 1);
+        // La segunda victoria cierra la serie (2 de 3).
+        let line = state.finish_friendly_window(h, a, 3, 0).unwrap();
+        assert!(line.contains("Serie terminada"), "{line}");
+        assert_eq!(state.party.champion(), Some(home));
+    }
+
+    #[test]
+    fn window_friendly_without_series_does_not_create_one() {
+        let mut state = AppState::sample();
+        let home = state.friendly_home.expect("hay equipo local");
+        let away = state.friendly_away.expect("hay equipo visitante");
+        state.party.rules.best_of = 1;
+        let (h, a, modifiers) = state.prepare_friendly_window(5).expect("se prepara");
+        assert_eq!((h, a), (home, away));
+        assert_eq!(modifiers, rb_sim::MatchModifiers::standard());
+        assert!(state.party.series.is_none(), "partido único no arma serie");
+        assert_eq!(state.finish_friendly_window(h, a, 1, 0), None);
+    }
+
+    #[test]
+    fn window_friendly_random_teams_uses_the_party_draw() {
+        let mut state = AppState::sample();
+        state.party.rules.random_teams = true;
+        let (home, away, _) = state.prepare_friendly_window(99).expect("se prepara");
+        assert_ne!(home, away);
+        assert_eq!(
+            (home, away),
+            crate::party::random_teams(&state.world, 99).unwrap()
+        );
+        assert_eq!(state.friendly_home, Some(home));
+        assert_eq!(state.friendly_away, Some(away));
     }
 }

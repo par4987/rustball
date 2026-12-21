@@ -23,6 +23,13 @@ La serie lleva la cuenta de victorias con `SeriesState` de `rb-comp` y termina
 cuando un lado llega a las victorias necesarias. Las mismas reglas alimentan los
 `MatchModifiers` que recibe el motor de `rb-sim`.
 
+Las reglas party valen tanto en el amistoso simulado como en el partido jugable
+en ventana: la ventana prepara la serie (y el sorteo de equipos, si está activo)
+con `AppState::prepare_friendly_window`, le pasa los `MatchModifiers` al motor y
+registra el resultado en la serie con `AppState::finish_friendly_window`. Un
+empate no define ganador y la serie no avanza; las lesiones del amistoso nunca
+persisten.
+
 ## 2. Multijugador local (1 a 4 humanos)
 
 `MAX_HUMAN_SLOTS = 4`. Cada ranura tiene su dispositivo (dos bloques de teclado
