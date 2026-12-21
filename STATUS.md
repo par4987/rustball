@@ -129,10 +129,6 @@ validación OK, según `cargo run -p rb-app -- demo`.
 
 - Medición GPU vs software en partido completo.
 - Balance fino y rendimiento en release.
-- Penales en juego casi inexistentes (~0.03/partido según `match_stats`): la IA
-  jockeya en el área y además baja la probabilidad de falta sobre el que lleva
-  la pelota ahí. Llegar a una tasa realista pide más duelos en el área, no sólo
-  quitar esos frenos.
 - Port de la ventana en Linux: la capa de plataforma ya compila con el stub
   no-Windows, pero el backend de ventana/audio/gamepad sigue pendiente
   (ver [docs/PORT_LINUX.md](docs/PORT_LINUX.md)).

@@ -10136,10 +10136,12 @@ impl MatchEngine {
         self.teams[team].players[tackler].tackle_cooldown = if committed { 1.1 } else { 1.5 };
         self.stats.tackle_attempts[team] += 1;
 
-        // En el área propia se jockeya: entrar a robar regala penales.
+        // En el área propia se jockeya más: entrar a robar regala penales. No
+        // se evita del todo o el área sería un coladero, pero el defensor
+        // arriesga menos ahí que en el medio.
         let owner_in_box =
             self.pitch.in_penalty_area(owner_pos, self.defending_goal_side(team));
-        if owner_in_box && !self.rng.chance(if committed { 0.5 } else { 0.06 }) {
+        if owner_in_box && !self.rng.chance(if committed { 0.8 } else { 0.2 }) {
             // Se jockeyeó: el duelo se pierde (el portador conserva el balón).
             self.stats.duels_lost[team] += 1;
             return;
@@ -10276,9 +10278,10 @@ impl MatchEngine {
                         foul_p *= 0.7;
                     }
                 }
-                if owner_in_box {
-                    foul_p *= 0.45;
-                }
+                // Una falta es falta en cualquier parte de la cancha: no se
+                // baja la probabilidad dentro del área (eso casi eliminaba los
+                // penales en juego); el riesgo de penal ya lo modela la
+                // jockeya de arriba.
                 foul_p += ((tackler_speed - carrier_speed).max(0.0) * 0.01).min(0.08);
                 if self.rng.chance(foul_p.clamp(0.0, 1.0)) {
                     if shielding && shield.from_behind {
