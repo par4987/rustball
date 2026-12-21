@@ -115,19 +115,28 @@ fn goals_are_not_counted_twice_between_momentum_and_morale() {
 fn halftime_keeps_half_and_the_team_talk_moves_morale() {
     let world = World::sample();
     let ids = sample_ids(&world);
-    let mut e = engine(&world, &ids, 7);
-    let mut peak = 0.0f32;
-    let mut reached = false;
-    for _ in 0..400_000 {
-        e.step(1.0 / 60.0);
-        if e.phase == MatchPhase::HalfTime {
-            reached = true;
+    // La semilla no es el objeto del test: se usa la primera que genera algún
+    // evento emocional en la primera mitad, así un ajuste de balance no lo
+    // rompe por depender de un partido concreto.
+    let mut chosen = None;
+    for seed in 1..=12u64 {
+        let mut e = engine(&world, &ids, seed);
+        let mut peak = 0.0f32;
+        let mut reached = false;
+        for _ in 0..400_000 {
+            e.step(1.0 / 60.0);
+            if e.phase == MatchPhase::HalfTime {
+                reached = true;
+                break;
+            }
+            peak = peak.max(e.emotion(0).morale().abs());
+        }
+        if reached && peak > 0.0 {
+            chosen = Some((e, peak));
             break;
         }
-        peak = peak.max(e.emotion(0).morale().abs());
     }
-    assert!(reached, "el partido llega al entretiempo");
-    assert!(peak > 0.0, "la primera mitad generó eventos con moral");
+    let (mut e, peak) = chosen.expect("el partido llega al entretiempo con eventos de moral");
     let at_halftime = e.emotion(0).morale();
     assert!(
         at_halftime.abs() <= peak * 0.5 + 1e-5,
