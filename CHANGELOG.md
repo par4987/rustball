@@ -1,6 +1,6 @@
 # Changelog · Rustball
 
-Evolución del proyecto a partir de su historial de git: **167 commits** entre el
+Evolución del proyecto a partir de su historial de git: **176 commits** entre el
 11 y el 21 de diciembre de 2026. Cada viñeta se puede rastrear a un commit (hash
 corto entre paréntesis); dentro de cada área el orden va de lo más viejo a lo
 más nuevo. Los commits que mezclaban varios frentes se citan completos en el
@@ -160,6 +160,10 @@ catálogo de documentos, en [docs/INDEX.md](docs/INDEX.md).
   tarjeta sólo en cartel, sin cuadros negros, banderines sin duplicar (981c6da).
 - G2 rendimiento: perfilado por figura y resolución, AA por zonas, buffers de
   malla reutilizados, post optimizado y escalado de render interno (72e6634).
+- HUD: la repetición dibuja el mismo HUD que el partido, con la estela real del
+  balón armada desde los cuadros guardados (8630e5c).
+- Render por software: dos micro-optimizaciones en el rasterizador con salida
+  idéntica píxel a píxel en las 237 capturas del snapshot (2fd1f47).
 
 ### Audio y relato
 
@@ -219,6 +223,8 @@ catálogo de documentos, en [docs/INDEX.md](docs/INDEX.md).
 - Controles: remapeo de botones del gamepad con captura y guardado en
   saves/controls.json (1888963).
 - Configuración: un dueño efectivo por ajuste de pantalla y audio (bb16aa7).
+- Pulido: el editor usa `Position::ALL` de rb-data y la etiqueta del botón de pad
+  en pelota parada sale del botón efectivo (96ec4a2).
 
 ### Datos y contenido
 
@@ -264,6 +270,8 @@ catálogo de documentos, en [docs/INDEX.md](docs/INDEX.md).
   torneo local y competición jugable (43899fe).
 - El libro de lesiones se guarda en el estado de torneo local, escalera y draft,
   así sobrevive a guardar y reanudar (10add75).
+- Leyenda: `register_injury` conserva la peor lesión y se testea la baja, su
+  descuento único y el descanso de la leyenda lesionada (31bfbe2).
 
 ### Selecciones
 
@@ -336,6 +344,9 @@ versionan (ver `.gitignore`), así que no aparecen en el historial.
 - Verificación de la suite completa en release y pendientes de realismo
   anotados (756f4f3).
 - Rustdoc sin avisos (5f410f8).
+- CHANGELOG con los 47 commits posteriores al 18/12 (aa91f4d).
+- Contadores al día: 2890 tests y mundo de 938 equipos (574d102).
+- Contadores al día: 2903 tests (c6e0f07).
 
 ### Pruebas y calidad
 
@@ -355,6 +366,10 @@ versionan (ver `.gitignore`), así que no aparecen en el historial.
   (a165d5c).
 - Soak de 400 partidos con invariantes: barrera en cancha reducida, balón con el
   sustituido y fase reabierta tras el final (38f74ae).
+- Fuzz determinista de los lectores JSON de rb-data y rb-comp: ~33 000
+  mutaciones, 0 panics (412b2ea).
+- JSON: los números fuera de rango dan error en vez de saturarse en silencio
+  (ba40304).
 
 ## Estado
 
