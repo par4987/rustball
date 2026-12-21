@@ -10988,13 +10988,24 @@ impl MatchEngine {
             .count()
     }
 
-    /// Ley 3: un equipo con menos de 7 jugadores obliga a abandonar el partido.
+    /// Ley 3: un equipo con muy pocos jugadores obliga a abandonar el partido.
     /// La tanda de penales no se abandona por cantidad (Ley 10).
+    ///
+    /// El mínimo de 7 es el de IFAB para 11 jugadores por lado. En fútbol
+    /// reducido (4v4, 7v7…) se escala con el formato, porque pedir 7 en un 4v4
+    /// terminaría el partido con la primera expulsión; nunca se exige menos de
+    /// 2 (con uno no se juega).
     fn should_abandon_match(&self) -> bool {
         if self.finished || matches!(self.phase, MatchPhase::Shootout) {
             return false;
         }
-        (0..2).any(|t| self.active_players(t) < 7)
+        let per_side = self.format.per_side();
+        let minimum = if per_side >= 11 {
+            7
+        } else {
+            per_side.saturating_sub(4).max(2)
+        };
+        (0..2).any(|t| self.active_players(t) < minimum)
     }
 
     /// Cierra el partido por abandono: queda el marcador que había.
@@ -23065,6 +23076,41 @@ mod tests {
             .unwrap();
         e.send_off(0, i, CardReason::SeriousFoulPlay, true);
         assert!(e.finished(), "con 6 en cancha se abandona");
+    }
+
+    #[test]
+    fn a_red_card_does_not_end_a_small_sided_match() {
+        let world = World::sample();
+        let mut ids: Vec<TeamId> = world.teams.keys().copied().collect();
+        ids.sort();
+        let config = MatchConfig {
+            home: ids[0],
+            away: ids[1],
+            rules: CompetitionRules::standard(),
+            physics: world.physics,
+            seed: 411,
+        };
+        let mut e = MatchEngine::new_with_format(&world, config, MatchFormat::small_sided(4));
+        e.phase = MatchPhase::Playing;
+        // Dos expulsiones en un 4v4: quedan 2 y se sigue jugando.
+        for _ in 0..2 {
+            let i = e.teams[0]
+                .players
+                .iter()
+                .position(|p| p.on_pitch && !p.sent_off && !p.is_goalkeeper())
+                .unwrap();
+            e.send_off(0, i, CardReason::SeriousFoulPlay, true);
+        }
+        assert_eq!(e.active_players(0), 2);
+        assert!(!e.finished(), "un 4v4 con dos menos se sigue jugando");
+        // Con uno solo ya no.
+        let i = e.teams[0]
+            .players
+            .iter()
+            .position(|p| p.on_pitch && !p.sent_off)
+            .unwrap();
+        e.send_off(0, i, CardReason::SeriousFoulPlay, true);
+        assert!(e.finished(), "con uno en cancha se abandona");
     }
 
     #[test]
