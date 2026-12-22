@@ -262,7 +262,7 @@ mod platform {
         /// Carga `libasound.so.2`; `None` si no está instalada.
         fn load() -> Option<Alsa> {
             unsafe {
-                let handle = dlopen(b"libasound.so.2\0".as_ptr() as *const c_char, RTLD_NOW);
+                let handle = dlopen(c"libasound.so.2".as_ptr(), RTLD_NOW);
                 if handle.is_null() {
                     return None;
                 }
@@ -335,7 +335,7 @@ mod platform {
                 let mut pcm: SndPcm = null_mut();
                 let result = (alsa.open)(
                     &mut pcm,
-                    b"default\0".as_ptr() as *const c_char,
+                    c"default".as_ptr(),
                     SND_PCM_STREAM_PLAYBACK,
                     SND_PCM_NONBLOCK,
                 );

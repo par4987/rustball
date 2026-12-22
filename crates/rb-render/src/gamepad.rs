@@ -873,8 +873,10 @@ mod platform_linux {
     const O_NONBLOCK: i32 = 0o4000;
 
     // Tipos y códigos de evento de Linux (`input-event-codes.h`).
+    const EV_SYN: u16 = 0x00;
     const EV_KEY: u16 = 0x01;
     const EV_ABS: u16 = 0x03;
+    const SYN_DROPPED: u16 = 0x03;
 
     const ABS_X: u16 = 0x00;
     const ABS_Y: u16 = 0x01;
@@ -1044,7 +1046,9 @@ mod platform_linux {
         if span <= 0 {
             return value.clamp(i16::MIN as i32, i16::MAX as i32) as i16;
         }
-        ((value - range.minimum) as i64 * 65535 / span - 32768).clamp(-32768, 32767) as i16
+        // La resta se hace en i64: con valores extremos de `AbsInfo` en i32
+        // se desbordaría.
+        ((value as i64 - range.minimum as i64) * 65535 / span - 32768).clamp(-32768, 32767) as i16
     }
 
     /// Gatillo crudo (cualquier rango) a 0..=255.
@@ -1053,27 +1057,26 @@ mod platform_linux {
         if span <= 0 {
             return value.clamp(0, 255) as u8;
         }
-        ((value - range.minimum) as i64 * 255 / span).clamp(0, 255) as u8
+        ((value as i64 - range.minimum as i64) * 255 / span).clamp(0, 255) as u8
     }
 
     /// Estado de un mando: eventos evdev traducidos a XInput.
     ///
     /// No toca archivos: se testea con eventos sintéticos.
+    #[derive(Default)]
     struct PadState {
         raw: RawGamepadState,
         hat: (i32, i32),
+        /// Bits del D-pad llegados como `BTN_DPAD_*` (se combinan con el hat:
+        /// un mando puede reportar la cruz por las dos vías y soltar una no
+        /// debe borrar lo que mantenía la otra).
+        dpad_keys: u16,
         ranges: AxisRanges,
     }
 
-    impl Default for PadState {
-        fn default() -> Self {
-            Self {
-                raw: RawGamepadState::default(),
-                hat: (0, 0),
-                ranges: AxisRanges::default(),
-            }
-        }
-    }
+    /// Bits de la cruz.
+    const DPAD_BITS: u16 =
+        BUTTON_DPAD_UP | BUTTON_DPAD_DOWN | BUTTON_DPAD_LEFT | BUTTON_DPAD_RIGHT;
 
     impl PadState {
         /// Aplica un evento `EV_KEY`.
@@ -1095,7 +1098,12 @@ mod platform_linux {
                 BTN_DPAD_RIGHT => BUTTON_DPAD_RIGHT,
                 _ => return,
             };
-            set_bit(&mut self.raw.buttons, bit, pressed);
+            if bit & DPAD_BITS != 0 {
+                set_bit(&mut self.dpad_keys, bit, pressed);
+                self.apply_hat();
+            } else {
+                set_bit(&mut self.raw.buttons, bit, pressed);
+            }
         }
 
         /// Aplica un evento `EV_ABS`.
@@ -1120,17 +1128,22 @@ mod platform_linux {
             }
         }
 
-        /// Refleja la cruz (hat) en los bits de D-pad.
+        /// Refleja la cruz en los bits de D-pad combinando hat y botones.
         fn apply_hat(&mut self) {
             let (x, y) = self.hat;
+            let mut hat_bits = 0u16;
             for (bit, pressed) in [
                 (BUTTON_DPAD_UP, y < 0),
                 (BUTTON_DPAD_DOWN, y > 0),
                 (BUTTON_DPAD_LEFT, x < 0),
                 (BUTTON_DPAD_RIGHT, x > 0),
             ] {
-                set_bit(&mut self.raw.buttons, bit, pressed);
+                if pressed {
+                    hat_bits |= bit;
+                }
             }
+            // Las dos fuentes se suman: ninguna apaga la dirección de la otra.
+            self.raw.buttons = (self.raw.buttons & !DPAD_BITS) | self.dpad_keys | hat_bits;
         }
     }
 
@@ -1175,11 +1188,26 @@ mod platform_linux {
         /// `None` si el dispositivo desapareció.
         fn poll(&mut self) -> Option<RawGamepadState> {
             let mut buffer = [0u8; std::mem::size_of::<InputEvent>() * 64];
+            // Tras un `SYN_DROPPED` (overflow de la cola del kernel) los eventos
+            // intermedios no son confiables: se descartan hasta el próximo
+            // `SYN_REPORT`, cuando el estado ya está completo otra vez.
+            let mut dropped = false;
             loop {
                 match self.file.read(&mut buffer) {
                     Ok(0) => return None,
                     Ok(read) => {
                         for event in events(&buffer[..read]) {
+                            if event.kind == EV_SYN {
+                                if event.code == SYN_DROPPED {
+                                    dropped = true;
+                                } else if event.code == 0 {
+                                    dropped = false;
+                                }
+                                continue;
+                            }
+                            if dropped {
+                                continue;
+                            }
                             match event.kind {
                                 EV_KEY => self.state.on_key(event.code, event.value != 0),
                                 EV_ABS => self.state.on_abs(event.code, event.value),
@@ -1226,28 +1254,29 @@ mod platform_linux {
     /// Mandos detectados, con re-escaneo para hot-plug.
     struct PadSet {
         pads: Vec<Pad>,
-        scans: u32,
-        scanned: bool,
+        /// Último reescaneo de `/dev/input` (para el hot-plug).
+        last_scan: Option<std::time::Instant>,
     }
 
     impl PadSet {
         const fn new() -> PadSet {
             PadSet {
                 pads: Vec::new(),
-                scans: 0,
-                scanned: false,
+                last_scan: None,
             }
         }
 
-        /// Reescanea `/dev/input` al arrancar y cada ~2 s si faltan mandos.
+        /// Reescanea `/dev/input` al arrancar y cada 2 s si faltan mandos.
         fn refresh(&mut self) {
-            let rescan =
-                !self.scanned || (self.pads.len() < XINPUT_SLOTS && self.scans % 120 == 0);
-            self.scans = self.scans.wrapping_add(1);
-            if !rescan {
+            let due = self.last_scan.is_none()
+                || (self.pads.len() < XINPUT_SLOTS
+                    && self
+                        .last_scan
+                        .is_some_and(|last| last.elapsed() >= std::time::Duration::from_secs(2)));
+            if !due {
                 return;
             }
-            self.scanned = true;
+            self.last_scan = Some(std::time::Instant::now());
             for path in event_devices() {
                 if self.pads.len() >= XINPUT_SLOTS {
                     break;
@@ -1338,6 +1367,30 @@ mod platform_linux {
             assert_eq!(state.raw.buttons & BUTTON_DPAD_LEFT, 0);
             state.on_abs(ABS_HAT0Y, 1);
             assert_eq!(state.raw.buttons & BUTTON_DPAD_DOWN, BUTTON_DPAD_DOWN);
+        }
+
+        #[test]
+        fn hat_and_dpad_buttons_do_not_cancel_each_other() {
+            // Un mando que reporta la cruz por hat y por BTN_DPAD_*: soltar una
+            // fuente no debe borrar la dirección que mantiene la otra.
+            let mut state = PadState::default();
+            state.on_abs(ABS_HAT0X, -1);
+            state.on_key(BTN_DPAD_LEFT, true);
+            state.on_abs(ABS_HAT0X, 0);
+            assert_eq!(state.raw.buttons & BUTTON_DPAD_LEFT, BUTTON_DPAD_LEFT);
+            state.on_key(BTN_DPAD_LEFT, false);
+            assert_eq!(state.raw.buttons & BUTTON_DPAD_LEFT, 0);
+        }
+
+        #[test]
+        fn extreme_axis_ranges_do_not_overflow() {
+            let range = AxisRange {
+                minimum: i32::MIN,
+                maximum: i32::MAX,
+            };
+            assert_eq!(scale_axis(i32::MAX, range), 32767);
+            assert_eq!(scale_axis(i32::MIN, range), -32768);
+            assert_eq!(scale_trigger(i32::MAX, range), 255);
         }
 
         #[test]
@@ -1711,9 +1764,9 @@ mod tests {
         assert_eq!(state.left_stick.1, 0.0);
     }
 
-    #[cfg(not(windows))]
+    #[cfg(not(any(windows, target_os = "linux")))]
     #[test]
-    fn polling_without_windows_returns_none() {
+    fn polling_without_a_backend_returns_none() {
         assert_eq!(poll_gamepads(), [None, None]);
         assert_eq!(poll_gamepad(0), None);
     }
