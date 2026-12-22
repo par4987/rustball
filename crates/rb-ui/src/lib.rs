@@ -148,7 +148,8 @@ pub use picker::{
     DivisionEntry, PickerFilter, PickerScope, PickerSort, PickerStage, TeamGroup, TeamPickerPath,
 };
 pub use save::{
-    delete_save, list_saves, load_world, save_world, saves_dir, SaveSlot, DEFAULT_SAVE_DIR,
+    delete_save, is_reserved_save_name, list_saves, list_world_saves, load_world, save_world,
+    saves_dir, SaveSlot, DEFAULT_SAVE_DIR, RESERVED_SAVE_NAMES, RESERVED_SAVE_PREFIXES,
 };
 pub use prematch::{
     apply_match_plans, apply_plan, assign_rival_plan, estimate_pressure, plan_for,

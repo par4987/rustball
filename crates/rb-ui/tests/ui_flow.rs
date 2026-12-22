@@ -3,7 +3,7 @@
 //! Sirve como contrato para futuros frontends: ventana, consola o tests.
 
 use rb_sim::{MatchConfig, MatchEngine};
-use rb_ui::{Action, AppState, PromptTarget, Screen, TeamField};
+use rb_ui::{status_lines, Action, AppState, PromptTarget, Screen, ScreenInfo, TeamField};
 
 /// Baja la jerarquía del selector (país -> división) hasta la lista de equipos.
 fn enter_team_stage(state: &mut AppState) {
@@ -199,6 +199,56 @@ fn save_and_load_through_public_api() {
     state.world.remove_team(team);
     state.run_command_load_for_test("integracion");
     assert!(state.world.team(team).is_some());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn app_state_files_are_not_listed_or_overwritten_as_saves() {
+    let dir = std::env::temp_dir().join(format!(
+        "rustball-ui-integration-state-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let profile = r#"{"version":1,"stats":{"matches_played":5}}"#;
+    std::fs::write(dir.join("profile.json"), profile).unwrap();
+    std::fs::write(dir.join("display.json"), r#"{"width":1280}"#).unwrap();
+    std::fs::write(dir.join("controls.json"), r#"{"bindings":[]}"#).unwrap();
+    std::fs::write(dir.join("audio.cfg"), "master=80\n").unwrap();
+
+    let mut state = AppState::sample();
+    state.set_save_dir(dir.clone());
+    state.refresh_saves();
+    assert!(
+        state.saves.is_empty(),
+        "sólo hay estado de la app: {:?}",
+        state.saves
+    );
+    let saved = status_lines(&state, ScreenInfo::new(false, 1600, 900))
+        .into_iter()
+        .find(|line| line.label == "GUARDADO")
+        .expect("el menú principal muestra la línea GUARDADO");
+    assert_eq!(saved.value, "Sin partidas guardadas");
+
+    // Guardar con un nombre reservado falla y no toca profile.json.
+    state.begin_prompt(PromptTarget::Save);
+    let error = state.submit_prompt("profile").unwrap_err();
+    assert!(error.contains("reservado"), "{error}");
+    assert_eq!(
+        std::fs::read_to_string(dir.join("profile.json")).unwrap(),
+        profile
+    );
+    state.cancel_prompt();
+
+    // Una partida normal sí se guarda, se lista y no tapa el perfil.
+    state.begin_prompt(PromptTarget::Save);
+    state.submit_prompt("mi mundo").unwrap();
+    assert_eq!(state.saves.len(), 1);
+    assert_eq!(state.saves[0].name, "mi-mundo");
+    assert_eq!(
+        std::fs::read_to_string(dir.join("profile.json")).unwrap(),
+        profile
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }
 

@@ -969,7 +969,7 @@ impl AppState {
         state.friendly_away = teams.get(1).copied();
         state.career_team = teams.first().copied();
         state.legend_setup.club = teams.first().copied();
-        state.saves = save::list_saves(&state.save_dir);
+        state.saves = save::list_world_saves(&state.save_dir);
         state.legend_saves = save::list_saves(&legend::legends_dir(&state.save_dir));
         state.career_saves = save::list_saves(&crate::career::careers_dir(&state.save_dir));
         // Los modos nuevos arrancan con una configuración coherente al mundo.
@@ -988,7 +988,7 @@ impl AppState {
     }
 
     pub fn refresh_saves(&mut self) {
-        self.saves = save::list_saves(&self.save_dir);
+        self.saves = save::list_world_saves(&self.save_dir);
     }
 
     pub fn refresh_legend_saves(&mut self) {
@@ -5179,6 +5179,97 @@ mod tests {
         state.run_command(Command::LoadSave("mi partida".into()));
         assert!(state.world.team(team).is_some());
         assert_eq!(state.screen, Screen::MainMenu);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn profile_json_is_not_offered_as_a_saved_game() {
+        let dir = temp_dir("profile-not-game");
+        std::fs::create_dir_all(&dir).unwrap();
+        let profile = r#"{"version":1,"stats":{"matches_played":3}}"#;
+        std::fs::write(dir.join("profile.json"), profile).unwrap();
+
+        let mut state = AppState::sample();
+        state.set_save_dir(dir.clone());
+        state.refresh_saves();
+        assert!(
+            state.saves.is_empty(),
+            "profile.json no es una partida: {:?}",
+            state.saves
+        );
+
+        let lines = crate::main_menu::status_lines(
+            &state,
+            crate::main_menu::ScreenInfo::new(false, 1600, 900),
+        );
+        let saved = lines
+            .iter()
+            .find(|line| line.label == "GUARDADO")
+            .expect("el menú principal muestra la línea GUARDADO");
+        assert_eq!(saved.value, "Sin partidas guardadas");
+        assert!(!saved.value.contains("1 partida guardada"));
+
+        state.navigate(Screen::SaveLoad);
+        let labels: Vec<String> = state
+            .menu_items()
+            .into_iter()
+            .map(|item| item.label)
+            .collect();
+        assert!(
+            !labels.iter().any(|label| label.contains("profile")),
+            "no debe ofrecer Cargar/Borrar profile: {labels:?}"
+        );
+        assert!(
+            !labels
+                .iter()
+                .any(|label| label.starts_with("Cargar ") || label.starts_with("Borrar ")),
+            "{labels:?}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.join("profile.json")).unwrap(),
+            profile
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reserved_names_are_rejected_through_state_without_touching_files() {
+        let dir = temp_dir("reserved-state");
+        std::fs::create_dir_all(&dir).unwrap();
+        let profile = r#"{"version":1,"stats":{"matches_played":7}}"#;
+        std::fs::write(dir.join("profile.json"), profile).unwrap();
+
+        let mut state = AppState::sample();
+        state.set_save_dir(dir.clone());
+
+        state.begin_prompt(PromptTarget::Save);
+        let error = state.submit_prompt("profile").unwrap_err();
+        assert!(error.contains("'profile'"), "{error}");
+        assert!(error.contains("reservado"), "{error}");
+        assert!(state.saves.is_empty());
+        assert_eq!(
+            std::fs::read_to_string(dir.join("profile.json")).unwrap(),
+            profile
+        );
+        state.cancel_prompt();
+
+        state.run_command(Command::LoadSave("profile".into()));
+        let message = state.message.as_ref().expect("mensaje de error al cargar");
+        assert!(message.error, "{message:?}");
+        assert!(message.text.contains("reservado"), "{message:?}");
+        assert_eq!(
+            std::fs::read_to_string(dir.join("profile.json")).unwrap(),
+            profile
+        );
+
+        state.run_command(Command::DeleteSave("profile".into()));
+        let message = state.message.as_ref().expect("mensaje de error al borrar");
+        assert!(message.error, "{message:?}");
+        assert!(message.text.contains("reservado"), "{message:?}");
+        assert_eq!(
+            std::fs::read_to_string(dir.join("profile.json")).unwrap(),
+            profile
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
