@@ -1,6 +1,6 @@
 # Changelog · Rustball
 
-Evolución del proyecto a partir de su historial de git: **183 commits** entre el
+Evolución del proyecto a partir de su historial de git: **188 commits** entre el
 11 y el 21 de diciembre de 2026. Cada viñeta se puede rastrear a un commit (hash
 corto entre paréntesis); dentro de cada área el orden va de lo más viejo a lo
 más nuevo. Los commits que mezclaban varios frentes se citan completos en el
@@ -53,6 +53,10 @@ catálogo de documentos, en [docs/INDEX.md](docs/INDEX.md).
   distancia (7c6db7c).
 - Penales: una falta en el área ya no se descuenta dos veces (0.03 → 0.33 por
   partido) (ea07aaa).
+- Balance: rojas por juego brusco grave de 0.74 a 0.17 por partido (umbrales de
+  velocidad realistas y sin doble amonestación en el lateral repetido) y
+  penales equilibrados (IA vs IA 79 %, pateador humano 0.79, arquero humano
+  0.28 de atajadas) (2c1107b).
 
 ### Reglas y arbitraje
 
@@ -228,6 +232,13 @@ catálogo de documentos, en [docs/INDEX.md](docs/INDEX.md).
 - Configuración: un dueño efectivo por ajuste de pantalla y audio (bb16aa7).
 - Pulido: el editor usa `Position::ALL` de rb-data y la etiqueta del botón de pad
   en pelota parada sale del botón efectivo (96ec4a2).
+- Guardar / Cargar: ya no lista, borra ni sobrescribe `profile.json`,
+  `display.json`, `controls.json`, `draft.json`, `ladder.json`, `local.json` ni
+  `competition_*.json`; los nombres de estado quedan reservados (4550515).
+- QA visual y pantallas: snapshot hermético, cantera de ejemplo en la captura,
+  tarjeta 4v4 coherente con la formación reducida del motor, contador del
+  selector de equipos correcto y HUD de entrenamiento separado del fondo
+  (7477ecb).
 
 ### Datos y contenido
 
@@ -297,6 +308,9 @@ catálogo de documentos, en [docs/INDEX.md](docs/INDEX.md).
   port actualizada (8f650a4).
 - Empaquetado: scripts de instalador Windows (IExpress), paquete portable,
   AppImage/tar para Linux, icono y README para usuarios (de87136).
+- Empaquetado Linux: `rustball.desktop` con `Version=1.5` (usa `Keywords`, del
+  spec 1.1+, y appimagetool rechazaba `Version=1.0`) y `build.sh` con bit de
+  ejecución (PR #5) (ab948fa) (9eb7bba).
 
 El vendor de dependencias y las herramientas locales de reversing no se
 versionan (ver `.gitignore`), así que no aparecen en el historial.
@@ -353,6 +367,10 @@ versionan (ver `.gitignore`), así que no aparecen en el historial.
 - CHANGELOG con los últimos commits: HUD, render, leyenda, fuzz y JSON
   (c7d29b8).
 - Contadores al día: 2907 tests (5c81383).
+- Contadores al día: 2910 tests y CHANGELOG con las reglas party en ventana
+  (a0f481c).
+- Sincronización con el código actual: Linux ya implementado, módulos reales de
+  rb-ui y rb-app, empaquetado y TTS (519944b).
 
 ### Pruebas y calidad
 
@@ -376,12 +394,15 @@ versionan (ver `.gitignore`), así que no aparecen en el historial.
   mutaciones, 0 panics (412b2ea).
 - JSON: los números fuera de rango dan error en vez de saturarse en silencio
   (ba40304).
+- Soak sin avisos de clippy y docs sin enlaces rotos (e87c51e).
+- QA visual del remapeo de botones: capturas `pad_mapping` y
+  `pad_mapping_capture` (2057b1e).
 
 ## Estado
 
 - **Juego completo offline**, en Rust y con 8 crates propios (motor, datos,
   competiciones, render, audio, UI y app), sin motor externo. [STATUS.md](STATUS.md)
-  reporta 2922 tests, 938 equipos, 28 140 jugadores y 88 competiciones.
+  reporta 2925 tests, 938 equipos, 28 140 jugadores y 88 competiciones.
 - **Windows y Linux**: corre en Windows y, tras el port integrado en tres PRs
   (f50797e, ca38041, 8f650a4), en Linux con ventana, GPU, audio y gamepad; el
   detalle está en [docs/PORT_LINUX.md](docs/PORT_LINUX.md).
