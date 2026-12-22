@@ -3,3 +3,7 @@
 /piper/
 /models/*.onnx
 muestra.wav
+__pycache__/
+# Archivos temporales de descarga (se borran al extraer)
+*.zip
+*.tar.gz

@@ -884,6 +884,8 @@ mod platform_linux {
     const ABS_RX: u16 = 0x03;
     const ABS_RY: u16 = 0x04;
     const ABS_RZ: u16 = 0x05;
+    const ABS_GAS: u16 = 0x09;
+    const ABS_BRAKE: u16 = 0x0a;
     const ABS_HAT0X: u16 = 0x10;
     const ABS_HAT0Y: u16 = 0x11;
 
@@ -999,6 +1001,13 @@ mod platform_linux {
         ry: AxisRange,
         z: AxisRange,
         rz: AxisRange,
+        /// Gatillos alternativos de la API joystick (algunos mandos).
+        gas: AxisRange,
+        brake: AxisRange,
+        /// `true` si el dispositivo expone `ABS_Z`/`ABS_RZ`: en ese caso los
+        /// ejes `GAS`/`BRAKE` no se usan para no duplicar gatillos.
+        z_present: bool,
+        rz_present: bool,
     }
 
     impl Default for AxisRanges {
@@ -1010,6 +1019,10 @@ mod platform_linux {
                 ry: AxisRange::STICK,
                 z: AxisRange::TRIGGER,
                 rz: AxisRange::TRIGGER,
+                gas: AxisRange::TRIGGER,
+                brake: AxisRange::TRIGGER,
+                z_present: false,
+                rz_present: false,
             }
         }
     }
@@ -1018,24 +1031,27 @@ mod platform_linux {
         /// Consulta los rangos reales con `EVIOCGABS` (si el eje no existe
         /// queda el valor por defecto).
         fn query(file: &File) -> Self {
-            let axis = |code: u16, default: AxisRange| {
+            let axis = |code: u16| {
                 let mut info = AbsInfo::default();
-                if ioctl_get(file, eviocgabs(code), &mut info) && info.maximum > info.minimum {
-                    AxisRange {
+                (ioctl_get(file, eviocgabs(code), &mut info) && info.maximum > info.minimum)
+                    .then_some(AxisRange {
                         minimum: info.minimum,
                         maximum: info.maximum,
-                    }
-                } else {
-                    default
-                }
+                    })
             };
+            let z = axis(ABS_Z);
+            let rz = axis(ABS_RZ);
             Self {
-                x: axis(ABS_X, AxisRange::STICK),
-                y: axis(ABS_Y, AxisRange::STICK),
-                rx: axis(ABS_RX, AxisRange::STICK),
-                ry: axis(ABS_RY, AxisRange::STICK),
-                z: axis(ABS_Z, AxisRange::TRIGGER),
-                rz: axis(ABS_RZ, AxisRange::TRIGGER),
+                x: axis(ABS_X).unwrap_or(AxisRange::STICK),
+                y: axis(ABS_Y).unwrap_or(AxisRange::STICK),
+                rx: axis(ABS_RX).unwrap_or(AxisRange::STICK),
+                ry: axis(ABS_RY).unwrap_or(AxisRange::STICK),
+                z: z.unwrap_or(AxisRange::TRIGGER),
+                rz: rz.unwrap_or(AxisRange::TRIGGER),
+                gas: axis(ABS_GAS).unwrap_or(AxisRange::TRIGGER),
+                brake: axis(ABS_BRAKE).unwrap_or(AxisRange::TRIGGER),
+                z_present: z.is_some(),
+                rz_present: rz.is_some(),
             }
         }
     }
@@ -1116,6 +1132,14 @@ mod platform_linux {
                 ABS_RY => self.raw.right_thumb_y = scale_axis(value, self.ranges.ry).saturating_neg(),
                 ABS_Z => self.raw.left_trigger = scale_trigger(value, self.ranges.z),
                 ABS_RZ => self.raw.right_trigger = scale_trigger(value, self.ranges.rz),
+                // Fallback de la API joystick: solo si el mando no reporta
+                // Z/RZ (si no, se duplicaría el mismo gatillo).
+                ABS_GAS if !self.ranges.rz_present => {
+                    self.raw.right_trigger = scale_trigger(value, self.ranges.gas);
+                }
+                ABS_BRAKE if !self.ranges.z_present => {
+                    self.raw.left_trigger = scale_trigger(value, self.ranges.brake);
+                }
                 ABS_HAT0X => {
                     self.hat.0 = value;
                     self.apply_hat();
@@ -1432,6 +1456,27 @@ mod platform_linux {
             assert_eq!(state.raw.left_trigger, 255);
             state.on_abs(ABS_RZ, 0);
             assert_eq!(state.raw.right_trigger, 0);
+        }
+
+        #[test]
+        fn gas_and_brake_are_used_only_without_z_rz() {
+            // Mandos de la API joystick que no exponen Z/RZ.
+            let mut state = PadState::default();
+            state.on_abs(ABS_GAS, 255);
+            assert_eq!(state.raw.right_trigger, 255);
+            state.on_abs(ABS_BRAKE, 128);
+            assert_eq!(state.raw.left_trigger, 128);
+
+            // Con Z/RZ presentes no pisan los gatillos reales.
+            let mut state = PadState::default();
+            state.ranges.z_present = true;
+            state.ranges.rz_present = true;
+            state.on_abs(ABS_Z, 200);
+            state.on_abs(ABS_RZ, 10);
+            state.on_abs(ABS_BRAKE, 255);
+            state.on_abs(ABS_GAS, 255);
+            assert_eq!(state.raw.left_trigger, 200);
+            assert_eq!(state.raw.right_trigger, 10);
         }
 
         #[test]
