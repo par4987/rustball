@@ -42,6 +42,7 @@ fn main() {
     let mut offside_positions = [0u32; 2];
     let mut aerial_duels = [0u32; 2];
     let mut aerial_won = [0u32; 2];
+    let mut aerial_lost = [0u32; 2];
     let mut headers = [0u32; 2];
     let mut chest = [0u32; 2];
     let mut backpass_feet = [0u32; 2];
@@ -101,6 +102,7 @@ fn main() {
             offside_positions[team] += stats.offside_positions_at_kick[team];
             aerial_duels[team] += stats.aerial_duels[team];
             aerial_won[team] += stats.aerial_won[team];
+            aerial_lost[team] += stats.aerial_lost[team];
             headers[team] += stats.headers[team];
             chest[team] += stats.chest_controls[team];
             backpass_feet[team] += stats.keeper_backpass_feet[team];
@@ -127,8 +129,8 @@ fn main() {
             offsides[team], offside_positions[team]
         );
         println!(
-            "  aéreo: duelos {} · ganados {} · cabezazos {} · bajadas de pecho {}",
-            aerial_duels[team], aerial_won[team], headers[team], chest[team]
+            "  aéreo: disputados {} · ganados {} · perdidos {} · cabezazos {} · bajadas de pecho {}",
+            aerial_duels[team], aerial_won[team], aerial_lost[team], headers[team], chest[team]
         );
         println!(
             "  arquero: cesiones pie {} / pecho {} / cabeza {} · infracciones {} · bloqueos con el cuerpo {}",

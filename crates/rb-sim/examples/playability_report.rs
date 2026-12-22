@@ -265,5 +265,48 @@ fn main() {
         },
         third_steps
     );
+    // Avisos de umbral: el reporte sigue imprimiendo las mismas métricas, pero
+    // marca si la jugabilidad fina se quedó corta en algún objetivo.
+    let box_attackers_per_cross = if crosses > 0 {
+        cross_box as f32 / crosses as f32
+    } else {
+        0.0
+    };
+    let cross_preparation = if cross_ready_steps > 0 {
+        (cross_ready_box_sum / cross_ready_steps as f64) as f32
+    } else {
+        0.0
+    };
+    let box_attack = if third_steps > 0 {
+        (third_box_sum / third_steps as f64) as f32
+    } else {
+        0.0
+    };
+    let goals_per_match = goals as f32 / nf;
+    let mut warnings: Vec<String> = Vec::new();
+    if crosses == 0 {
+        warnings.push("no se ejecutó ningún centro".into());
+    } else if box_attackers_per_cross < 0.5 {
+        warnings.push(format!(
+            "atacantes en el área al centro {box_attackers_per_cross:.2} < 0.5 (ideal >= 1.0)"
+        ));
+    }
+    if cross_preparation < 0.5 {
+        warnings.push(format!(
+            "Preparación del centro {cross_preparation:.2} < 0.5 (media en banda ofensiva)"
+        ));
+    }
+    if box_attack < 1.0 {
+        warnings.push(format!(
+            "Ataque al área {box_attack:.2} < 1.0 (media con balón en el tercio ofensivo)"
+        ));
+    }
+    if !(1.5..=5.0).contains(&goals_per_match) {
+        warnings.push(format!(
+            "Goles/partido {goals_per_match:.2} fuera del rango 1.5..5.0"
+        ));
+    }
+    for warning in &warnings {
+        println!("AVISO: {warning}");
+    }
 }
-

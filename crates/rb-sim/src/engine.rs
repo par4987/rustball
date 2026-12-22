@@ -123,6 +123,44 @@ const GOAL_KICK_MIN_DISTANCE: f32 = 18.0;
 pub const SHORT_PASS_DISTANCE: f32 = 22.0;
 /// Desde esta distancia un pase cuenta como largo (pelotazo).
 pub const LONG_PASS_DISTANCE: f32 = 30.0;
+/// Avance mínimo del balón respecto de la mitad de cancha (m) para que el
+/// equipo con la pelota ataque el área: es el tercio ofensivo.
+const BOX_ATTACK_ADVANCE: f32 = 20.0;
+/// Cuántos jugadores ocupan el área cuando el balón llega al tercio ofensivo:
+/// los delanteros y los volantes más adelantados que acompañen.
+const BOX_ATTACK_RUNNERS: usize = 4;
+/// Margen (m) que se deja detrás de la línea de offside al atacar el área.
+const BOX_ATTACK_OFFSIDE_MARGIN: f32 = 0.25;
+/// Primer palo: profundidad desde el arco y desvío lateral desde el eje (m).
+const BOX_NEAR_POST_DEPTH: f32 = 6.0;
+const BOX_NEAR_POST_LATERAL: f32 = 5.0;
+/// Segundo palo: más profundo y más abierto que el primero.
+const BOX_FAR_POST_DEPTH: f32 = 7.5;
+const BOX_FAR_POST_LATERAL: f32 = 6.0;
+/// Segunda línea: llega desde el borde del área chica a la frontal del área.
+const BOX_SECOND_WAVE_DEPTH: f32 = 13.0;
+const BOX_SECOND_WAVE_LATERAL: f32 = 3.0;
+/// Desvío lateral mínimo (m) respecto del eje para considerar que el balón
+/// está en banda.
+const WIDE_BALL_OFFSET: f32 = 16.0;
+/// Antelación (s) con la que el bloque defensivo lee el movimiento del balón:
+/// un pase hacia el arco propio repliega la línea antes de que llegue.
+const DEFENSIVE_LINE_LOOKAHEAD: f32 = 0.5;
+/// Prioridad para atacar el área según el puesto (menor = más ofensivo):
+/// centrodelantero, segunda punta, extremos, enganche, volantes de banda,
+/// volantes centrales y contención.
+fn box_attack_priority(position: rb_data::Position) -> u8 {
+    match position {
+        rb_data::Position::Cf => 0,
+        rb_data::Position::Ss => 1,
+        rb_data::Position::Lwf | rb_data::Position::Rwf => 2,
+        rb_data::Position::Amf => 3,
+        rb_data::Position::Lmf | rb_data::Position::Rmf => 4,
+        rb_data::Position::Cmf => 5,
+        rb_data::Position::Dmf => 6,
+        _ => 7,
+    }
+}
 /// Altura a la que el ejecutor de un lateral sostiene el balón con las manos
 /// (Ley 15: se lanza con las manos, desde detrás de la cabeza).
 pub const THROW_IN_HOLD_HEIGHT: f32 = 1.95;
@@ -507,7 +545,9 @@ pub struct MatchStats {
     /// manos (cesión): no los dejó pasar hacia su arco.
     pub keeper_body_blocks: [u32; 2],
     // -- métricas del juego aéreo --
-    /// Balones aéreos disputados (duelos de cabeza o de pecho).
+    /// Balones aéreos disputados por cada equipo (cabeza o pecho), tenga
+    /// rival o no. Es el denominador de [`MatchStats::aerial_won`]: un equipo
+    /// nunca gana más aéreos de los que disputó.
     pub aerial_duels: [u32; 2],
     /// Balones aéreos ganados (cabezazo o bajada de pecho).
     pub aerial_won: [u32; 2],
@@ -5984,7 +6024,15 @@ impl MatchEngine {
         self.update_keeper_hold(dt);
 
         let ball_pos = self.ball.pos;
-        let possession = self.ball.owner.map(|o| o.team);
+        // Mientras el balón viaja, la posesión sigue siendo del equipo que lo
+        // jugó: la jugada no se reinicia en cada pase (si no, los compañeros
+        // volvían a su puesto defensivo durante el vuelo y el ataque se cortaba
+        // en seco antes de que el receptor controlara).
+        let possession = self
+            .ball
+            .owner
+            .map(|o| o.team)
+            .or_else(|| self.pass_flight.map(|pass| pass.team));
         // Transición de salida de la jugada preparada: se sostiene en el área
         // mientras se conserve la pelota en ataque, con histéresis y tope.
         self.update_play_transition(dt);
@@ -6910,6 +6958,160 @@ impl MatchEngine {
         }
     }
 
+    /// Punto del área que le toca a cada atacante cuando el equipo con el
+    /// balón llega al tercio ofensivo: primer palo, punto penal, segundo palo
+    /// y segunda línea.
+    ///
+    /// El reparto se calcula para todo el equipo de una vez porque depende de
+    /// quiénes son los elegidos (si el extremo de un lado es el que lleva la
+    /// pelota, el primer palo lo ataca otro). Se excluye al arquero, al que
+    /// lleva el balón, a los defensores (sostienen el contraataque rival) y a
+    /// quien tiene orden de quedarse atrás. Devuelve la lista vacía fuera del
+    /// tercio ofensivo: ahí manda el posicionamiento de siempre.
+    ///
+    /// Efecto del arreglo: antes los delanteros se quedaban en la línea de
+    /// offside rival (x ≈ 80-86, fuera del área, que empieza en 88.5) y los
+    /// centros salían sin nadie en el área. Ahora, en cuanto la línea rival
+    /// deja lugar, los atacantes están en el área o en su borde, esperando
+    /// habilitados para entrar.
+    fn box_attack_spots(&self, team: usize) -> Vec<(usize, Vec2)> {
+        // El que lleva la pelota no es candidato: ya la tiene. Si el balón está
+        // en vuelo, la posesión sigue siendo del equipo que lo jugó.
+        let carrier: Option<usize> = match self.ball.owner {
+            Some(owner) if owner.team == team => Some(owner.player),
+            Some(_) => return Vec::new(),
+            None => match self.pass_flight {
+                Some(pass) if pass.team == team => None,
+                _ => return Vec::new(),
+            },
+        };
+        let dir = self.teams[team].attacking_dir;
+        let ball = self.ball.pos;
+        let center = self.pitch.center();
+        // El mismo umbral que usan los reportes de jugabilidad para medir el
+        // ataque al área: el tercio ofensivo.
+        if (ball.x - center.x) * dir <= BOX_ATTACK_ADVANCE {
+            return Vec::new();
+        }
+        let side = geometry::attacking_goal(dir);
+        let goal = self.pitch.goal_center(side);
+
+        // Candidatos: jugadores de campo que no lleven la pelota. Manda el
+        // puesto (delantero > enganche > extremo > volante) y después cuán
+        // adelantado está en la formación. Los defensores no se suman.
+        let mut candidates: Vec<(usize, u8, f32, f32)> = Vec::new();
+        for (i, mate) in self.teams[team].players.iter().enumerate() {
+            if Some(i) == carrier || !mate.on_pitch || mate.sent_off || mate.is_goalkeeper() {
+                continue;
+            }
+            if self.orders[team].duty(mate.player_id) == PlayerDuty::StayBack {
+                continue;
+            }
+            if mate.role == crate::ai::AiRole::Defender {
+                continue;
+            }
+            let base =
+                self.teams[team].formation_base_for(mate, rb_data::FormationContext::Kickoff);
+            candidates.push((
+                i,
+                box_attack_priority(mate.position),
+                (base.x - center.x) * dir,
+                base.y,
+            ));
+        }
+        if candidates.is_empty() {
+            return Vec::new();
+        }
+        candidates.sort_by(|a, b| {
+            a.1.cmp(&b.1)
+                .then(b.2.partial_cmp(&a.2).unwrap_or(std::cmp::Ordering::Equal))
+                .then(a.0.cmp(&b.0))
+        });
+        candidates.truncate(BOX_ATTACK_RUNNERS);
+
+        // El primer palo es el del lado del centro; el segundo, el opuesto.
+        let near_sign = if ball.y >= goal.y { 1.0 } else { -1.0 };
+        let mut used = vec![false; candidates.len()];
+        fn pick(
+            candidates: &[(usize, u8, f32, f32)],
+            used: &mut [bool],
+            score: impl Fn(&(usize, u8, f32, f32)) -> f32,
+        ) -> Option<usize> {
+            let mut best: Option<(usize, f32)> = None;
+            for (k, candidate) in candidates.iter().enumerate() {
+                if used[k] {
+                    continue;
+                }
+                let value = score(candidate);
+                if best.map(|(_, b)| value > b).unwrap_or(true) {
+                    best = Some((k, value));
+                }
+            }
+            if let Some((k, _)) = best {
+                used[k] = true;
+            }
+            best.map(|(k, _)| k)
+        }
+        // Primer palo: el que naturalmente está del lado de la banda por donde
+        // entra el balón. Segundo palo: el más alejado, al lado contrario.
+        // Se compara la altura natural de cada candidato con la del palo
+        // objetivo: el primero, el más cercano al primer palo (lado del balón);
+        // el segundo, el más cercano al segundo.
+        let near = pick(&candidates, &mut used, |c| (c.3 - goal.y) * near_sign);
+        let far = pick(&candidates, &mut used, |c| -(c.3 - goal.y) * near_sign);
+        // Punto penal: el resto por orden de puesto (el delantero más central).
+        let spot = pick(&candidates, &mut used, |c| -(c.1 as f32) * 100.0 + c.2);
+        // Segunda línea: el último que queda, por el borde del área.
+        let second = pick(&candidates, &mut used, |c| -(c.1 as f32));
+
+        let line = self.offside_line(team);
+        let mut out: Vec<(usize, Vec2)> = Vec::with_capacity(candidates.len());
+        let mut place = |candidate: Option<usize>, point: Vec2| {
+            let Some(k) = candidate else {
+                return;
+            };
+            let player = candidates[k].0;
+            // Se espera habilitado justo detrás de la línea; si la línea rival
+            // todavía no entró al área, el objetivo queda en su borde.
+            let limit = line - dir * BOX_ATTACK_OFFSIDE_MARGIN;
+            let x = if dir > 0.0 {
+                point.x.min(limit)
+            } else {
+                point.x.max(limit)
+            };
+            out.push((player, self.pitch.clamp_to_pitch(Vec2::new(x, point.y))));
+        };
+        place(
+            near,
+            Vec2::new(
+                goal.x - dir * BOX_NEAR_POST_DEPTH,
+                goal.y + near_sign * BOX_NEAR_POST_LATERAL,
+            ),
+        );
+        place(
+            far,
+            Vec2::new(
+                goal.x - dir * BOX_FAR_POST_DEPTH,
+                goal.y - near_sign * BOX_FAR_POST_LATERAL,
+            ),
+        );
+        place(
+            spot,
+            Vec2::new(
+                goal.x - dir * self.pitch.penalty_spot_distance,
+                goal.y,
+            ),
+        );
+        place(
+            second,
+            Vec2::new(
+                goal.x - dir * BOX_SECOND_WAVE_DEPTH,
+                goal.y - near_sign * BOX_SECOND_WAVE_LATERAL,
+            ),
+        );
+        out
+    }
+
     fn compute_target(
         &self,
         team: usize,
@@ -7129,6 +7331,11 @@ impl MatchEngine {
                 .owner
                 .map(|o| self.teams[o.team].players[o.player].pos)
                 .unwrap_or(ball);
+            // Ataque al área: con el balón en el tercio ofensivo, los
+            // delanteros y los volantes más adelantados atacan el área. Se
+            // calcula una vez y se aplica al final del bloque, después de las
+            // capas de apoyo, para que no los arrastren de vuelta a la frontal.
+            let box_attack = self.box_attack_spots(team);
             let carrier_pressure = self.nearest_opponent_distance(team, carrier);
             let ball_shift = Vec2::new(
                 (ball.x - self.pitch.center().x) * 0.30,
@@ -7191,10 +7398,6 @@ impl MatchEngine {
                 let short = carrier - Vec2::new(dir * 3.0, 0.0);
                 target = target.lerp(short, 0.45);
             }
-            // Balón en zona de centro (banda del tercio ofensivo): la jugada se
-            // prepara metiendo gente al área.
-            let crossing_zone = (ball.y - self.pitch.center().y).abs() > 16.0
-                && (ball.x - self.pitch.center().x) * dir > 20.0;
             if p.role == crate::ai::AiRole::Attacker {
                 // Con el balón en el último tercio el delantero acompaña
                 // hasta el área; lejos de ahí se mantiene cerca de su puesto.
@@ -7247,28 +7450,6 @@ impl MatchEngine {
                         target.y += side * 4.0;
                     }
                 }
-                // Balón en zona de centro: el delantero ataca el área (primer
-                // y segundo palo) en vez de quedarse esperando en la línea.
-                // Respeta la línea de offside para no quedar adelantado antes
-                // del centro.
-                if crossing_zone {
-                    let goal = self.attacking_goal(team);
-                    let near_sign = if ball.y >= goal.y { 1.0 } else { -1.0 };
-                    let post = if index.is_multiple_of(2) {
-                        Vec2::new(goal.x - dir * 5.0, goal.y + near_sign * 3.0)
-                    } else {
-                        Vec2::new(goal.x - dir * 8.0, goal.y - near_sign * 5.0)
-                    };
-                    // La línea incluye al balón: con el centro profundo se
-                    // puede pisar el área sin quedar adelantado.
-                    let line = self.offside_line(team);
-                    let onside_x = if dir > 0.0 {
-                        post.x.min(line - 0.5)
-                    } else {
-                        post.x.max(line + 0.5)
-                    };
-                    target = target.lerp(Vec2::new(onside_x, post.y), 0.65);
-                }
             } else if p.run_timer > 0.0 {
                 // Un mediocampista que pasó sigue de largo.
                 target += Vec2::new(dir * 8.0, 0.0);
@@ -7299,23 +7480,6 @@ impl MatchEngine {
                 if p.role == crate::ai::AiRole::Midfielder {
                     target += Vec2::new(dir * 5.0, 0.0);
                 }
-            }
-            // Centro en preparación: la segunda línea pisa el área (primer y
-            // segundo palo) para que el centro tenga destinatario, en vez de
-            // quedarse toda la jugada en la frontal.
-            if crossing_zone && p.role == crate::ai::AiRole::Midfielder && joiner {
-                let goal = self.attacking_goal(team);
-                let spot = Vec2::new(
-                    goal.x - dir * 11.0,
-                    goal.y + if index.is_multiple_of(2) { 4.5 } else { -4.5 },
-                );
-                let line = self.offside_line(team);
-                let onside_x = if dir > 0.0 {
-                    spot.x.min(line - 0.5)
-                } else {
-                    spot.x.max(line + 0.5)
-                };
-                target = target.lerp(Vec2::new(onside_x, spot.y), 0.55);
             }
             // El delantero ya tiene su lógica de línea de offside: no se lo
             // empuja desde acá o quedaría adelantado.
@@ -7378,6 +7542,13 @@ impl MatchEngine {
                         * (0.2 + effects.offside_discipline * 0.8);
                     target.x -= dir * pull;
                 }
+            }
+            // Ataque al área: el punto del área que le toca (primer palo,
+            // punto penal, segundo palo o segunda línea), ya recortado a la
+            // línea de offside. Pisa todas las capas anteriores: el que ataca
+            // el área no vuelve a la frontal a ofrecer apoyo.
+            if let Some((_, spot)) = box_attack.iter().find(|(mate, _)| *mate == index) {
+                target = *spot;
             }
             return self.pitch.clamp_to_pitch(target);
         }
@@ -7521,7 +7692,10 @@ impl MatchEngine {
     fn coordinated_line_advance(&self, team: usize) -> f32 {
         let dir = self.teams[team].attacking_dir;
         let own_goal = self.pitch.goal_center(self.defending_goal_side(team));
-        let ball_advance = (self.ball.pos.x - own_goal.x) * dir;
+        // La línea reacciona al balón que viene, no sólo a dónde está: con un
+        // pase en movimiento se retrasa antes de que llegue y no queda descolgada.
+        let lookahead = self.ball.pos.x + self.ball.velocity.x * DEFENSIVE_LINE_LOOKAHEAD;
+        let ball_advance = (lookahead - own_goal.x) * dir;
         let plan = self.instructions(team);
         // La presión alta juega el bloque más adelante y la baja lo repliega:
         // la altura de la línea no es sólo la instrucción de línea.
@@ -8683,23 +8857,12 @@ impl MatchEngine {
         // Centro desde la banda en el tercio ofensivo. Con gente atacando el
         // área se centra; sin nadie en el área es más un pelotazo que un centro.
         let in_final_third = (pos.x - self.pitch.center().x) * dir > 20.0;
-        let wide = (pos.y - self.pitch.center().y).abs() > 16.0;
+        let wide = (pos.y - self.pitch.center().y).abs() > WIDE_BALL_OFFSET;
         if in_final_third && wide && distance < 38.0 {
-            let side = geometry::attacking_goal(dir);
-            let box_attackers = self.teams[team]
-                .players
-                .iter()
-                .filter(|mate| {
-                    mate.on_pitch
-                        && !mate.sent_off
-                        && !mate.is_goalkeeper()
-                        && (self.pitch.in_penalty_area(mate.pos, side)
-                            || self.pitch.in_penalty_area(mate.target, side))
-                })
-                .count();
-            // Sin nadie atacando el área el centro es un pelotazo: mejor
-            // seguir jugando.
-            let rate = match box_attackers {
+            // Sin nadie en el área el centro es un pelotazo: mejor seguir
+            // jugando. Cuantos más atacantes haya dentro, más rápido se suelta.
+            let (in_box, _) = self.cross_box_presence(team, index);
+            let rate = match in_box {
                 0 => 0.0,
                 1 => 1.0,
                 _ => 1.5,
@@ -9574,25 +9737,53 @@ impl MatchEngine {
         player.target = self.pitch.clamp_to_pitch(pos + dir * 7.0);
     }
 
-    /// Centro al área buscando un compañero.
-    fn cross(&mut self, owner: PlayerRef) {
-        let team = owner.team;
-        let pos = self.teams[team].players[owner.player].pos;
-        let side = geometry::attacking_goal(self.teams[team].attacking_dir);
-        self.stats.crosses[team] += 1;
-
-        // Mejor receptor dentro del área: cerca del punto penal y con buen remate.
-        let box_center = Vec2::new(
+    /// Punto del área usado como referencia de peligro: el punto penal.
+    fn penalty_spot_point(&self, side: GoalSide) -> Vec2 {
+        Vec2::new(
             match side {
                 GoalSide::Left => self.pitch.penalty_spot_distance,
                 GoalSide::Right => self.pitch.length - self.pitch.penalty_spot_distance,
             },
             self.pitch.width / 2.0,
-        );
-        let mut best: Option<(usize, f32)> = None;
-        let mut box_attackers = 0u32;
+        )
+    }
+
+    /// Compañeros de campo que dan sentido a un centro: (en el área ahora,
+    /// en el área o entrando a ella). Excluye al que centra y al arquero.
+    ///
+    /// Es la medida que comparten la decisión de centrar y la estadística
+    /// `cross_box_attackers`: un centro sólo se justifica si hay alguien dentro
+    /// del área o llegando a ella.
+    fn cross_box_presence(&self, team: usize, exclude: usize) -> (usize, usize) {
+        let side = geometry::attacking_goal(self.teams[team].attacking_dir);
+        let mut in_box = 0usize;
+        let mut total = 0usize;
         for (i, mate) in self.teams[team].players.iter().enumerate() {
-            if i == owner.player || !mate.on_pitch || mate.sent_off || mate.is_goalkeeper() {
+            if i == exclude || !mate.on_pitch || mate.sent_off || mate.is_goalkeeper() {
+                continue;
+            }
+            if self.pitch.in_penalty_area(mate.pos, side) {
+                in_box += 1;
+                total += 1;
+            } else if self.pitch.in_penalty_area(mate.target, side) {
+                total += 1;
+            }
+        }
+        (in_box, total)
+    }
+
+    /// Mejor destinatario de un centro y punto al que hay que jugarle el balón.
+    ///
+    /// Elige entre los compañeros que ya están en el área o que están entrando
+    /// a ella: mejor juego aéreo, más cerca del punto penal y preferencia por
+    /// el que ya llegó. Al que todavía no llegó se le apunta al área —a un
+    /// punto intermedio entre dónde está y adónde corre, nunca a la frontal—
+    /// para que el centro no salga a donde el receptor ya dejó de estar.
+    fn cross_receiver(&self, team: usize, kicker: usize, side: GoalSide) -> Option<(usize, Vec2)> {
+        let box_center = self.penalty_spot_point(side);
+        let mut best: Option<(usize, f32)> = None;
+        for (i, mate) in self.teams[team].players.iter().enumerate() {
+            if i == kicker || !mate.on_pitch || mate.sent_off || mate.is_goalkeeper() {
                 continue;
             }
             // Vale el que ya está en el área y el que está entrando: el centro
@@ -9601,9 +9792,6 @@ impl MatchEngine {
             let heading_to_box = self.pitch.in_penalty_area(mate.target, side);
             if !in_box && !heading_to_box {
                 continue;
-            }
-            if in_box {
-                box_attackers += 1;
             }
             let proximity = mate.pos.distance(box_center);
             if proximity > 30.0 {
@@ -9615,18 +9803,52 @@ impl MatchEngine {
                 best = Some((i, score));
             }
         }
-        self.stats.cross_box_attackers[team] += box_attackers;
+        best.map(|(i, _)| {
+            let mate = &self.teams[team].players[i];
+            let aim = if self.pitch.in_penalty_area(mate.target, side) {
+                let predicted = mate.pos.lerp(mate.target, 0.65);
+                if self.pitch.in_penalty_area(predicted, side) {
+                    predicted
+                } else {
+                    mate.target
+                }
+            } else {
+                let predicted = mate.pos + mate.vel * 0.5;
+                if self.pitch.in_penalty_area(predicted, side) {
+                    predicted
+                } else {
+                    mate.pos
+                }
+            };
+            (i, self.pitch.clamp_to_pitch(aim))
+        })
+    }
 
-        let target = match best {
-            Some((receiver, _)) => {
-                let mate = &self.teams[team].players[receiver];
-                mate.pos + mate.vel * 0.5
-            }
-            None => box_center,
+    /// Centro al área buscando un compañero.
+    ///
+    /// La IA sólo llega acá con alguien en el área (ver `owner_decision`); si
+    /// no hay nadie (humano o escena de test) el balón va al punto penal. Se
+    /// cuentan siempre los atacantes dentro del área al momento del centro, de
+    /// modo que la métrica no dependa de qué variante de centro se ejecutó.
+    fn cross(&mut self, owner: PlayerRef) {
+        let team = owner.team;
+        let pos = self.teams[team].players[owner.player].pos;
+        let dir = self.teams[team].attacking_dir;
+        let side = geometry::attacking_goal(dir);
+        self.stats.crosses[team] += 1;
+
+        // Atacantes dentro del área al momento del centro.
+        let (in_box, _) = self.cross_box_presence(team, owner.player);
+        self.stats.cross_box_attackers[team] += in_box as u32;
+
+        let chosen = self.cross_receiver(team, owner.player, side);
+        let target = match chosen {
+            Some((_, aim)) => aim,
+            None => self.penalty_spot_point(side),
         };
         let distance = pos.distance(target);
         let apex = (2.6 + distance * 0.08).clamp(3.2, 6.0);
-        let receiver = best.map(|(i, _)| i);
+        let receiver = chosen.map(|(i, _)| i);
         self.start_cross_flight(team, owner.player, target);
         self.arc_kick(owner, target, apex, true, receiver);
         // Centro con comba: el balón se cierra hacia el arco desde la banda.
@@ -9719,10 +9941,16 @@ impl MatchEngine {
         // margen de primer contacto. El que la gana cabecea si llega; si no
         // llega, le complica el cabezazo al que sí.
         let mut execution_scale = 1.0;
+        // Cada equipo que tiene candidato disputa el balón, haya contienda o
+        // no: antes sólo se contaban los duelos con rival, mientras
+        // `aerial_won` incluía también los aéreos sin oposición.
+        for (team, candidate) in best.iter().enumerate() {
+            if candidate.is_some() {
+                self.stats.aerial_duels[team] += 1;
+            }
+        }
         if let (Some(first), Some(second)) = (best[0], best[1]) {
             let duel = crate::tactics::AerialDuel::resolve(first.2, second.2, ball_height);
-            self.stats.aerial_duels[0] += 1;
-            self.stats.aerial_duels[1] += 1;
             let first_wins = duel.winner(self.rng.next_f32()) == 0;
             let (winner, loser) = if first_wins {
                 (first, second)
@@ -22192,6 +22420,152 @@ mod tests {
             .filter(|i| geometry::in_penalty_area(e.compute_target(0, *i, None, None), side))
             .count();
         assert!(in_box >= 2, "los atacantes van al área: {in_box}");
+    }
+
+    /// Escena de ataque por banda en el tercio ofensivo: el equipo 0 (4-3-3
+    /// del mundo de ejemplo) tiene la pelota en la banda izquierda rival, un
+    /// volante la lleva y la defensa rival está replegada dentro de su área.
+    fn wide_final_third_scene(seed: u64) -> (MatchEngine, usize) {
+        let mut e = engine(CompetitionRules::standard(), seed);
+        e.phase = MatchPhase::Playing;
+        let width = e.pitch.width;
+        // Rivales replegados: la línea de offside queda dentro del área, así
+        // el ataque puede ocuparla sin quedar adelantado.
+        for p in e.teams[1].players.iter_mut() {
+            if p.on_pitch {
+                p.pos = Vec2::new(95.0, p.pos.y.clamp(5.0, width - 5.0));
+                p.target = p.pos;
+            }
+        }
+        if let Some(gk) = e.teams[1].goalkeeper_index() {
+            e.teams[1].players[gk].pos = Vec2::new(102.0, width / 2.0);
+            e.teams[1].players[gk].target = e.teams[1].players[gk].pos;
+        }
+        let carrier = e.teams[0].players
+            .iter()
+            .enumerate()
+            .find(|(_, p)| p.on_pitch && p.role == crate::ai::AiRole::Midfielder)
+            .map(|(i, _)| i)
+            .expect("el equipo de ejemplo tiene volantes en cancha");
+        let spot = Vec2::new(84.0, 12.0);
+        e.teams[0].players[carrier].pos = spot;
+        e.teams[0].players[carrier].target = spot;
+        e.ball.pos = spot;
+        e.ball.owner = Some(PlayerRef { team: 0, player: carrier });
+        (e, carrier)
+    }
+
+    #[test]
+    fn wide_attack_in_the_final_third_sends_strikers_and_a_midfielder_into_the_box() {
+        let (e, carrier) = wide_final_third_scene(2077);
+        let side = GoalSide::Right;
+        let line = e.offside_line(0);
+        let dir = e.teams[0].attacking_dir;
+        let mut attackers_in_box = 0;
+        let mut midfielders_in_box = 0;
+        for (i, p) in e.teams[0].players.iter().enumerate() {
+            if i == carrier || !p.on_pitch || p.is_goalkeeper() {
+                continue;
+            }
+            let target = e.compute_target(0, i, None, Some(0));
+            assert!(
+                (target.x - line) * dir <= 0.01,
+                "el ataque al área respeta la línea de offside: {target:?} vs línea {line}"
+            );
+            if geometry::in_penalty_area(target, side) {
+                match p.role {
+                    crate::ai::AiRole::Attacker => attackers_in_box += 1,
+                    crate::ai::AiRole::Midfielder => midfielders_in_box += 1,
+                    _ => {}
+                }
+            }
+        }
+        assert!(
+            attackers_in_box >= 2,
+            "con el balón en la banda del tercio ofensivo los delanteros atacan el área: {attackers_in_box}"
+        );
+        assert!(
+            midfielders_in_box >= 1,
+            "y al menos un volante llega como segunda línea: {midfielders_in_box}"
+        );
+    }
+
+    #[test]
+    fn a_cross_in_the_box_aims_at_the_receiver_and_counts_him() {
+        let mut e = offside_scene(2078);
+        let owner = PlayerRef { team: 0, player: 0 };
+        // El 0 centra desde la banda; el 1 espera dentro del área; el 2 acompaña lejos.
+        e.teams[0].players[0].pos = Vec2::new(84.0, 12.0);
+        e.teams[0].players[0].target = e.teams[0].players[0].pos;
+        e.teams[0].players[1].pos = Vec2::new(93.0, 32.0);
+        e.teams[0].players[1].target = e.teams[0].players[1].pos;
+        e.teams[0].players[1].vel = Vec2::ZERO;
+        e.teams[0].players[2].pos = Vec2::new(60.0, 40.0);
+        e.teams[0].players[2].target = e.teams[0].players[2].pos;
+        e.ball.pos = e.teams[0].players[0].pos;
+        e.ball.owner = Some(owner);
+        e.cross(owner);
+        assert_eq!(e.stats.crosses[0], 1);
+        assert_eq!(
+            e.stats.cross_box_attackers[0], 1,
+            "se cuenta al atacante que ya está en el área"
+        );
+        let flight = e.cross_flight.expect("el centro queda en vuelo");
+        assert!(
+            geometry::in_penalty_area(flight.target, GoalSide::Right),
+            "el centro apunta dentro del área, al receptor: {:?}",
+            flight.target
+        );
+        assert_eq!(
+            e.pass_flight.map(|pass| pass.player),
+            Some(1),
+            "el receptor elegido es el que está en el área"
+        );
+        assert!(e.ball.velocity.x > 0.0 && e.ball.vertical_velocity > 0.0);
+    }
+
+    #[test]
+    fn no_cross_is_struck_without_a_receiver_in_the_box() {
+        let mut e = offside_scene(2079);
+        let owner = PlayerRef { team: 0, player: 0 };
+        // Nadie del equipo 0 en el área ni con destino en ella: el que lleva
+        // la pelota está en la banda, sus compañeros quedan atrás.
+        e.teams[0].players[0].pos = Vec2::new(84.0, 12.0);
+        e.teams[0].players[0].target = e.teams[0].players[0].pos;
+        e.teams[0].players[1].pos = Vec2::new(55.0, 34.0);
+        e.teams[0].players[1].target = e.teams[0].players[1].pos;
+        e.teams[0].players[2].pos = Vec2::new(50.0, 44.0);
+        e.teams[0].players[2].target = e.teams[0].players[2].pos;
+        e.ball.pos = e.teams[0].players[0].pos;
+        e.ball.owner = Some(owner);
+        for _ in 0..300 {
+            e.owner_decision(owner, 1.0 / 60.0);
+        }
+        assert_eq!(
+            e.stats.crosses[0], 0,
+            "sin nadie en el área el centro no se ejecuta"
+        );
+        assert!(e.cross_flight.is_none());
+    }
+
+    #[test]
+    fn every_ai_cross_in_a_match_has_an_attacker_in_the_box() {
+        for seed in [11u64, 23] {
+            let mut e = engine(CompetitionRules::standard(), seed);
+            e.set_time_scale(9.0);
+            e.simulate_to_end();
+            let crosses = e.stats.crosses[0] + e.stats.crosses[1];
+            let attackers = e.stats.cross_box_attackers[0] + e.stats.cross_box_attackers[1];
+            let runners = e.stats.cross_box_runners[0] + e.stats.cross_box_runners[1];
+            assert!(
+                attackers >= crosses,
+                "semilla {seed}: cada centro cuenta al menos un atacante en el área ({attackers} en {crosses})"
+            );
+            assert!(
+                runners >= crosses,
+                "semilla {seed}: y el vuelo también lo ve dentro del área ({runners} en {crosses})"
+            );
+        }
     }
 
     #[test]

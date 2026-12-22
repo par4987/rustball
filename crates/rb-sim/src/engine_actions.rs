@@ -330,31 +330,13 @@ impl MatchEngine {
         let team = owner.team;
         let pos = self.teams[team].players[owner.player].pos;
         let side = geometry::attacking_goal(self.teams[team].attacking_dir);
-        let box_center = Vec2::new(
-            match side {
-                GoalSide::Left => self.pitch.penalty_spot_distance,
-                GoalSide::Right => self.pitch.length - self.pitch.penalty_spot_distance,
-            },
-            self.pitch.width / 2.0,
-        );
-        let mut best: Option<(usize, f32)> = None;
-        for (i, mate) in self.teams[team].players.iter().enumerate() {
-            if i == owner.player || !mate.on_pitch || mate.sent_off || mate.is_goalkeeper() {
-                continue;
-            }
-            if !self.pitch.in_penalty_area(mate.pos, side) {
-                continue;
-            }
-            let score = -mate.pos.distance(box_center) + mate.attributes.finishing as f32 * 0.05;
-            if best.map(|(_, s)| score > s).unwrap_or(true) {
-                best = Some((i, score));
-            }
-        }
-        let (target, receiver) = match best {
-            Some((i, _)) => {
-                let mate = &self.teams[team].players[i];
-                (mate.pos + mate.vel * 0.2, Some(i))
-            }
+        let box_center = self.penalty_spot_point(side);
+        // Atacantes dentro del área al momento del centro: la misma medida en
+        // todas las variantes de centro.
+        let (in_box, _) = self.cross_box_presence(team, owner.player);
+        self.stats.cross_box_attackers[team] += in_box as u32;
+        let (target, receiver) = match self.cross_receiver(team, owner.player, side) {
+            Some((i, aim)) => (aim, Some(i)),
             None => (box_center, None),
         };
         let distance = pos.distance(target);
@@ -377,38 +359,14 @@ impl MatchEngine {
     fn cross_early(&mut self, owner: PlayerRef) {
         let team = owner.team;
         let pos = self.teams[team].players[owner.player].pos;
-        let dir = self.teams[team].attacking_dir;
         let side = geometry::attacking_goal(self.teams[team].attacking_dir);
-        let box_center = Vec2::new(
-            match side {
-                GoalSide::Left => self.pitch.penalty_spot_distance,
-                GoalSide::Right => self.pitch.length - self.pitch.penalty_spot_distance,
-            },
-            self.pitch.width / 2.0,
-        );
-        let mut best: Option<(usize, f32)> = None;
-        for (i, mate) in self.teams[team].players.iter().enumerate() {
-            if i == owner.player || !mate.on_pitch || mate.sent_off || mate.is_goalkeeper() {
-                continue;
-            }
-            let ahead = (mate.pos.x - pos.x) * dir;
-            if ahead < 4.0 {
-                continue;
-            }
-            let openness = self.nearest_opponent_distance(team, mate.pos).min(15.0);
-            let score = ahead * 0.6 + openness + if mate.break_timer > 0.0 { 12.0 } else { 0.0 };
-            if best.map(|(_, s)| score > s).unwrap_or(true) {
-                best = Some((i, score));
-            }
-        }
-        let (target, receiver) = match best {
-            Some((i, _)) => {
-                let mate = &self.teams[team].players[i];
-                (
-                    self.pitch.clamp_to_pitch(mate.pos + mate.vel * 0.7 + Vec2::new(dir * 2.0, 0.0)),
-                    Some(i),
-                )
-            }
+        let box_center = self.penalty_spot_point(side);
+        // El centro anticipado también busca a alguien en el área o entrando a
+        // ella; si no hay nadie no tiene sentido (la IA lo exige en `ai_action`).
+        let (in_box, _) = self.cross_box_presence(team, owner.player);
+        self.stats.cross_box_attackers[team] += in_box as u32;
+        let (target, receiver) = match self.cross_receiver(team, owner.player, side) {
+            Some((i, aim)) => (aim, Some(i)),
             None => (box_center, None),
         };
         let distance = pos.distance(target);
@@ -1126,7 +1084,7 @@ impl MatchEngine {
         let dir = self.teams[team].attacking_dir;
         let goal = self.attacking_goal(team);
         let distance = pos.distance(goal);
-        let wide = (pos.y - self.pitch.center().y).abs() > 16.0;
+        let wide = (pos.y - self.pitch.center().y).abs() > WIDE_BALL_OFFSET;
         let in_final_third = (pos.x - self.pitch.center().x) * dir > 20.0;
         let in_middle = (pos.x - self.pitch.center().x) * dir > -10.0;
 
@@ -1135,7 +1093,13 @@ impl MatchEngine {
             return true;
         }
         // Centro anticipado desde la banda, antes de la línea de fondo.
-        if wide && in_middle && !in_final_third && distance > 28.0 && self.rng.chance(0.5 * dt) {
+        if wide
+            && in_middle
+            && !in_final_third
+            && distance > 28.0
+            && self.cross_box_presence(team, owner.player).0 > 0
+            && self.rng.chance(0.5 * dt)
+        {
             self.cross_early(owner);
             return true;
         }
@@ -1144,7 +1108,7 @@ impl MatchEngine {
         if wide
             && in_final_third
             && distance < 24.0
-            && self.box_attackers(team) > 0
+            && self.cross_box_presence(team, owner.player).0 > 0
             && self.rng.chance(0.7 * dt)
         {
             self.cross_low(owner);

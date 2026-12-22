@@ -6,7 +6,7 @@
 
 use rb_core::math::Vec2;
 
-use crate::geometry::{self, GoalSide};
+use crate::geometry::GoalSide;
 
 use super::MatchEngine;
 
@@ -776,30 +776,13 @@ impl MatchEngine {
         });
         mates.iter().position(|(i, _)| *i == index)
     }
-
-    /// Compañeros de campo dentro del área rival (o llegando a ella): un
-    /// centro sólo tiene sentido si hay destinatario.
-    pub(super) fn box_attackers(&self, team: usize) -> usize {
-        let side = geometry::attacking_goal(self.teams[team].attacking_dir);
-        self.teams[team]
-            .players
-            .iter()
-            .filter(|p| {
-                p.on_pitch
-                    && !p.sent_off
-                    && !p.is_goalkeeper()
-                    && (self.pitch.in_penalty_area(p.pos, side)
-                        || self.pitch.in_penalty_area(p.target, side))
-            })
-            .count()
-    }
-
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::engine::{MatchConfig, MatchEngine, MatchPhase};
+    use crate::geometry;
     use crate::player::DIVE_SPEED_FACTOR;
     use rb_data::World;
 

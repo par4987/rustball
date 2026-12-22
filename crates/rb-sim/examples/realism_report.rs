@@ -95,7 +95,6 @@ fn main() {
             *entries = vec![Vec::new(); engine.teams[t].players.len()];
         }
         let mut previous_owner = engine.ball.owner;
-        let mut previous_dive = [[false; 64]; 2];
         while !engine.finished() {
             engine.step(1.0 / 60.0);
             let ball = engine.ball.pos;
@@ -138,7 +137,7 @@ fn main() {
                 engine.phase,
                 rb_sim::MatchPhase::HalfTime | rb_sim::MatchPhase::ExtraTimeBreak
             );
-            for (t, dive_row) in previous_dive.iter_mut().enumerate() {
+            for t in 0..2 {
                 if !measuring {
                     break;
                 }
@@ -156,11 +155,6 @@ fn main() {
                     if rb_sim::geometry::in_penalty_area(p.pos, side) {
                         keeper_box_steps += 1;
                     }
-                    let diving = p.dive_timer > 0.0;
-                    if diving && !dive_row[gk.min(63)] {
-                        keeper_dives += 1;
-                    }
-                    dive_row[gk.min(63)] = diving;
                 }
             }
 
@@ -288,6 +282,9 @@ fn main() {
         shots += stats.shots[0] + stats.shots[1];
         shots_on_target += stats.shots_on_target[0] + stats.shots_on_target[1];
         saves += stats.saves[0] + stats.saves[1];
+        // Una sola fuente para las estiradas: el contador del motor. Antes se
+        // sumaba también la detección por flanco de `dive_timer`, que contaba
+        // las mismas estiradas dos veces.
         keeper_dives += stats.keeper_dives[0] + stats.keeper_dives[1];
         keeper_claims += stats.keeper_claims[0] + stats.keeper_claims[1];
         keeper_parries += stats.keeper_parries[0] + stats.keeper_parries[1];
