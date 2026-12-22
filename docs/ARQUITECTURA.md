@@ -13,9 +13,10 @@ Convenciones de este documento:
   módulo/función que lo implementa.
 - Los números de línea son una foto del código leído al escribir este documento
   (18/12/2026; los conteos de módulos, pantallas y submódulos del motor se
-  revisaron contra el código el 19/12/2026): varios crates están en edición
-  concurrente, así que el nombre del módulo o de la función citada al lado es
-  la referencia estable.
+  revisaron contra el código el 19/12/2026, y los de `rb-ui`, `rb-app` y el
+  backend Linux el 21/12/2026): varios crates están en edición concurrente, así
+  que el nombre del módulo o de la función citada al lado es la referencia
+  estable.
 - Lo que no se pudo determinar leyendo el código se marca explícitamente como
   **desconocido** en la última sección, en vez de inventarlo.
 - El detalle del motor de partido tiene su propio documento:
@@ -25,7 +26,7 @@ Convenciones de este documento:
 
 ## 1. Resumen
 
-Rustball es un juego de fútbol para Windows, offline, escrito en Rust con
+Rustball es un juego de fútbol para Windows y Linux, offline, escrito en Rust con
 contenido propio (equipos, jugadores, escudos y ligas generados por código). El
 workspace tiene **8 crates** (`Cargo.toml:3-12`), un solo binario (`rustball`,
 definido en `crates/rb-app/Cargo.toml`) y ningún motor de juego externo.
@@ -125,13 +126,13 @@ editar y serializar (`crates/rb-data/src/lib.rs:1-4`).
 | `training` | catálogo único de entrenamiento compartido con `rb-sim` y `rb-ui`: `TrainingDrill`, `TrainingDifficulty` y `Medal` | `crates/rb-data/src/training.rs` |
 | `injury` | parte médico compartido: `InjuryKind`, `Injury` y `InjuryBook` (bajas por equipo y jugador) con el JSON histórico de los guardados | `crates/rb-data/src/injury.rs` |
 | `sample` | mundo de ejemplo determinista (`World::sample`) | `crates/rb-data/src/sample.rs`; `crates/rb-data/src/world.rs:75-77` |
-| `league_data`, `pyramid`, `presets`, `international`, `modern` | datos y construcción de ligas, pirámide de competiciones, presets, selecciones y equipos modernos | declarados en `crates/rb-data/src/lib.rs:6-21` |
+| `league_data`, `pyramid`, `presets`, `international`, `modern` | datos y construcción de ligas, pirámide de competiciones, presets, selecciones y equipos modernos | declarados en `crates/rb-data/src/lib.rs:6-22` |
 | `import` | importación de planteles desde JSON/CSV provistos por el usuario | `crates/rb-data/src/import.rs:85`, `:149` |
 | `jsonable` | macros y helpers de serialización (`impl_json_struct!`, `field`) | `crates/rb-data/src/jsonable.rs:10`, `:19` |
 
 `league_data` es el único módulo privado (`mod league_data` en
-`crates/rb-data/src/lib.rs:10`); el resto es público y se reexporta en
-`crates/rb-data/src/lib.rs:23-28`.
+`crates/rb-data/src/lib.rs:11`); el resto es público y se reexporta en
+`crates/rb-data/src/lib.rs:24-31`.
 
 `World` es la fuente de verdad del juego: se guarda y carga como JSON y es lo
 que edita el editor (`crates/rb-data/src/world.rs:39-52`).
@@ -168,10 +169,10 @@ tácticos. Es el crate más grande y el corazón jugable
 
 | módulo | qué aporta | referencias |
 |---|---|---|
-| `engine` | `MatchEngine`: reloj, fases, IA, reglas, sustituciones, penales; loop de paso fijo; `MatchStats`, `MatchScore`, `MatchPhase`, `RestartKind`, `PlayerRating` | `crates/rb-sim/src/engine.rs:839`, `:495`, `:485`, `:267`, `:248`, `:469`, `:2498` |
-| `player` | `MatchPlayer`, `MatchTeam` y `build_match_team` (once + banco) | `crates/rb-sim/src/player.rs:40`, `:293`, `:458` |
+| `engine` | `MatchEngine`: reloj, fases, IA, reglas, sustituciones, penales; loop de paso fijo; `MatchStats`, `MatchScore`, `MatchPhase`, `RestartKind`, `PlayerRating` | `crates/rb-sim/src/engine.rs:1001` (`MatchEngine`), `:373` (`MatchStats`), `:354` (`MatchScore`), `:621` (`MatchPhase`), `:611` (`RestartKind`), `:595` (`PlayerRating`), `:1211` (`MatchEngine::new`), `:2878` (`step`), `:2948` (`fixed_update`) |
+| `player` | `MatchPlayer`, `MatchTeam` y `build_match_team` (once + banco) | `crates/rb-sim/src/player.rs:43`, `:341`, `:529` |
 | `ball` | física del balón (`MatchBall`, gravedad, spin, sub-pasos a 240 Hz) | `crates/rb-sim/src/ball.rs:13`, `:22`, `:34`, `:146` |
-| `input` | `PlayerInput` y enums de acciones (`ShotKind`, `PassKind`, `KeeperAction`) | `crates/rb-sim/src/input.rs:7`, `:19`, `:37`, `:85` |
+| `input` | `PlayerInput` y enums de acciones (`ShotKind`, `PassKind`, `KeeperAction`) | `crates/rb-sim/src/input.rs:9`, `:21`, `:39`, `:87` |
 | `ai`, `decisions` | roles de IA y árboles de decisión; parámetros por dificultad | `crates/rb-sim/src/ai.rs`, `crates/rb-sim/src/decisions.rs` |
 | `tactics`, `coach` | instrucciones de equipo, órdenes por jugador, presets, `MatchPlan`; entrenador IA (`AiCoach`) | `crates/rb-sim/src/tactics.rs:172`, `:366`, `:505`, `:977`; `crates/rb-sim/src/coach.rs:365` |
 | `offball`, `positioning`, `spatial` | IA sin balón, posicionamiento por situación y control espacial del campo | `crates/rb-sim/src/offball.rs`, `crates/rb-sim/src/positioning.rs`, `crates/rb-sim/src/spatial.rs` |
@@ -208,10 +209,11 @@ nativa y presentar el resultado por software o por GPU (`crates/rb-render/src/li
 Depende sólo de `rb-core` a nivel de crates del juego, más `wgpu`, `winit`,
 `glam`, `pollster` y `softbuffer` (sólo no-Windows) de crates.io
 (`crates/rb-render/Cargo.toml`). En el código actual `winit` y `softbuffer` sí
-se usan, en el backend de ventana de Linux (`crates/rb-render/src/window.rs:1409-1430`);
+se usan, en el backend de ventana de Linux (`crates/rb-render/src/window.rs:1405-1430`);
 **`glam` está declarada y no se usa** (no aparece en `src/` ni en `examples/`).
-En Windows la ventana es Win32 por FFI directa y la GPU es `wgpu`. El comentario
-de `lib.rs` que dice "sin crates externos" quedó desactualizado respecto de
+En Windows la ventana es Win32 por FFI directa y la GPU es `wgpu`; en Linux el
+gamepad usa evdev (`crates/rb-render/src/gamepad.rs:845`). El comentario de
+`lib.rs` que dice "sin crates externos" quedó desactualizado respecto de
 `gpu.rs` y del backend Linux.
 
 | módulo | qué aporta | referencias |
@@ -222,29 +224,30 @@ de `lib.rs` que dice "sin crates externos" quedó desactualizado respecto de
 | `pitch` | cancha, cámara con perspectiva, jugadores, balón, HUD clásico | `crates/rb-render/src/pitch.rs:20-22`, `:104`, `:731` |
 | `raster3d` | rasterizador 3D por software: mallas, z-buffer, culling, iluminación, recorte del plano cercano | `crates/rb-render/src/raster3d.rs:165`, `:454`, `:880` |
 | `model3d` | modelos low-poly desde primitivas (jugador humanoide) | `crates/rb-render/src/model3d.rs` |
-| `gpu` | contexto `wgpu`: `GpuContext`, `GpuPresenter`, `GpuVertex`, conversión de mallas y post-proceso en el shader de presentación | `crates/rb-render/src/gpu.rs:7`, `:672`, `:903`, `:1053`, `:1341`, `:1584`, `:484` |
-| `window` | ventana nativa: Win32 por FFI (`user32`/`gdi32`/`kernel32`) con presentación DIB, y backend Linux sobre `winit`/`softbuffer`; eventos de entrada | `crates/rb-render/src/window.rs:18`, `:162`, `:189`, `:195`, `:1188`, `:1409-1430` |
+| `gpu` | contexto `wgpu`: `GpuContext`, `GpuPresenter`, `GpuVertex`, conversión de mallas y post-proceso en el shader de presentación | `crates/rb-render/src/gpu.rs:7` (`GpuContext`), `:917` y `:1213` (`new_for_raw_handles`), `:1187` (`GpuPresenter`), `:1207` (`GpuPresenter::new`), `:1460` (`present`), `:1619` y `:1633` (`present_scene` / `present_scene_with_overlays`), `:1917` (`GpuVertex`), `:2178` (`mesh_to_gpu_vertices`) |
+| `window` | ventana nativa: Win32 por FFI (`user32`/`gdi32`/`kernel32`) con presentación DIB, y backend Linux sobre `winit`/`softbuffer`; eventos de entrada | `crates/rb-render/src/window.rs:19` (`Key`), `:163` (`InputEvent`), `:190` (`Window`), `:196` (`Window::open`), `:338-339` (`#[cfg(windows)] mod platform`), `:1211` (`present` en Windows), `:1405-1430` (`#[cfg(not(windows))] mod platform` con `winit`/`softbuffer`) |
 | `hud`, `hud_modern` | HUD por widgets y HUD híbrido moderno (cursor, anillo, radar) | `crates/rb-render/src/hud.rs`, `crates/rb-render/src/hud_modern.rs` |
 | `menu`, `menu_match` | lenguaje visual de menús y fondo animado de fútbol | `crates/rb-render/src/menu.rs`, `crates/rb-render/src/menu_match.rs` |
 | `presentation` | festejo, tarjetas, sustitución, flash de gol, transición, intro, repetición, momentos | `crates/rb-render/src/presentation.rs:66`, `:227`, `:564`, `:727`, `:1015`, `:1369` |
 | `post`, `fx`, `weather` | post-proceso (color, viñeta, bloom) compartido por software y GPU, efectos de escena y partículas de clima | `crates/rb-render/src/post.rs`, `crates/rb-render/src/fx.rs`, `crates/rb-render/src/weather.rs` |
 | `stadium` | cielo, tribunas, público, carteles y torres de luz | `crates/rb-render/src/stadium.rs:32`, `:1213` |
 | `sprite`, `crest` | figuras de jugador/balón y escudos procedurales | `crates/rb-render/src/sprite.rs`, `crates/rb-render/src/crest.rs` |
-| `scale`, `display`, `gamepad`, `ui` | escalado con aspecto, opciones de pantalla, XInput, widgets de interfaz | `crates/rb-render/src/scale.rs:40`; `crates/rb-render/src/gamepad.rs`; `crates/rb-render/src/ui.rs` |
+| `scale`, `display`, `gamepad`, `ui` | escalado con aspecto, opciones de pantalla, gamepad (XInput en Windows, evdev en Linux), widgets de interfaz | `crates/rb-render/src/scale.rs:40`; `crates/rb-render/src/gamepad.rs:1-6` (documentación), `:845` (`mod platform_linux`); `crates/rb-render/src/ui.rs` |
 
 ### 3.6 `rb-audio` — audio sintetizado
 
 **Responsabilidad:** sintetizar todos los sonidos y la música, mezclarlos y
 reproducirlos, y convertir el estado del partido en relato y voz. No depende de
-ningún crate (ni siquiera de `rb-core`): sólo `std` y FFI a `winmm` en Windows
-(`crates/rb-audio/Cargo.toml`; `crates/rb-audio/src/lib.rs:1-4`).
+ningún crate (ni siquiera de `rb-core`): sólo `std` y FFI a `winmm` en Windows o
+a `libasound.so.2` en Linux, cargada con `dlopen` (`crates/rb-audio/Cargo.toml`;
+`crates/rb-audio/src/lib.rs:1-4`; `crates/rb-audio/src/backend.rs:1-6`).
 
 | módulo | qué aporta | referencias |
 |---|---|---|
-| `lib` | `AudioEngine`, `Sound`, `AudioBus`, `CrowdMood`, `CrowdReaction`, `AmbienceKind`; fachada pública | `crates/rb-audio/src/lib.rs:122`, `:129`, `:189`, `:223`, `:297`, `:414`, `:472` |
+| `lib` | `AudioEngine`, `Sound`, `AudioBus`, `CrowdMood`, `CrowdReaction`, `AmbienceKind`; fachada pública | `crates/rb-audio/src/lib.rs:145` (`CrowdMood`), `:205` (`AmbienceKind`), `:239` (`AudioBus`), `:313` (`Sound`), `:430` (`CrowdReaction`), `:488` (`AudioEngine`) |
 | `synth` | síntesis determinista de efectos, tribuna, clima, música y foley | `crates/rb-audio/src/synth.rs:162`, `:933`, `:1176`, `:1307`, `:1771`, `:1910` |
 | `mixer` | mezcla de one-shots + ambiente, buses, ducking, limitador; PCM 16-bit | `crates/rb-audio/src/mixer.rs:20`, `:283`, `:858` |
-| `backend` | salida Win32 `waveOut` (winmm) por FFI, triple buffering; stub en otras plataformas | `crates/rb-audio/src/backend.rs:1-5`, `:113`, `:158` |
+| `backend` | salida de audio por plataforma: en Windows, Win32 `waveOut` (winmm) por FFI con triple buffering (`#[cfg(windows)]`, `:11-203`; `Backend` `:114`, `open` `:120`, `pump` `:159`); en Linux, ALSA (`libasound.so.2`) por `dlopen` en modo no bloqueante (`#[cfg(not(windows))]`, `:205-411`; `Backend` `:320`, `open` `:330`, `pump` `:369`) | `crates/rb-audio/src/backend.rs:1-6`, `:11`, `:113`, `:158`, `:205`, `:320` |
 | `voice` | voz TTS del relato: backends (Piper neuronal local, SAPI, texto), caché por frase, cola por prioridad, síntesis asíncrona | `crates/rb-audio/src/voice.rs:184`, `:230`, `:341`, `:371`, `:493`, `:642`, `:780` |
 | `commentary` | cola de líneas de relato con timestamp | `crates/rb-audio/src/commentary.rs:79`, `:169` |
 | `narrative` | relato con contexto (posesión, pases, dureza, ritmo, momentum, torneo) | `crates/rb-audio/src/narrative.rs:96`, `:390` |
@@ -260,19 +263,20 @@ mundo, la pantalla actual y los borradores; `ScreenView` describe qué mostrar
 
 | módulo | qué aporta | referencias |
 |---|---|---|
-| `screen` | `Mode`, `Screen` (55 pantallas), `AppState`, `Action`/`Command`/`MenuItem`, `activate`, `ALL_SCREENS` | `crates/rb-ui/src/screen.rs:39`, `:77`, `:311`, `:239`, `:414`, `:438`, `:567`, `:2063` |
+| `screen` | `Mode`, `Screen` (55 pantallas), `AppState`, `Action`/`Command`/`MenuItem`, `activate`, `ALL_SCREENS` | `crates/rb-ui/src/screen.rs:47` (`Mode`), `:80` (`Screen`), `:368` (`ALL_SCREENS`), `:580` (`Action`), `:604` (`Command`), `:841` (`AppState`), `:1080` (`navigate`), `:3045` (`activate`) |
 | `view` | `ScreenView`: contrato entre la lógica y cualquier frontend (título, detalle, menú, mensaje, prompt) | `crates/rb-ui/src/view.rs:21`, `:76` |
 | `hub`, `main_menu` | modelo visual de menús: tarjetas, grilla, foco, transición, panel de estado y atajos | `crates/rb-ui/src/hub.rs:15`, `:425`; `crates/rb-ui/src/main_menu.rs:295` |
 | `career`, `career_events` | carrera de técnico multi-temporada (avance por jornadas, mercado, objetivos, pasaje de temporada) y la semana de trabajo: decisiones, charla, cuerpo técnico, confianza de la dirigencia y ofertas de selecciones | `crates/rb-ui/src/career.rs`; `crates/rb-ui/src/career_events.rs` |
 | `legend` | modo "Ser leyenda": carrera de un jugador creado por el usuario | `crates/rb-ui/src/legend.rs` |
 | `competition_mode`, `competition_editor` | jugar una competición completa y editarla/crear una a medida | `crates/rb-ui/src/competition_mode.rs`; `crates/rb-ui/src/competition_editor.rs` |
 | `prematch`, `gameplan`, `formation_editor`, `lineup` | previa del partido, estrategia completa, editor de formación con 3 contextos y alineaciones | `crates/rb-ui/src/prematch.rs`; `crates/rb-ui/src/gameplan.rs`; `crates/rb-ui/src/formation_editor.rs`; `crates/rb-ui/src/lineup.rs` |
-| `match_mode`, `multiplayer`, `setpiece`, `playbook`, `training`, `academy`, `party`, `scenarios`, `profile` | simulación de partidos, multijugador local, HUD de pelota parada, editor de jugadas preparadas, entrenamiento, academia, reglas party, escenarios de práctica y perfil local con medallas | `crates/rb-ui/src/match_mode.rs:96`; `crates/rb-ui/src/multiplayer.rs`; `crates/rb-ui/src/setpiece.rs`; `crates/rb-ui/src/playbook.rs`; `crates/rb-ui/src/training.rs`; `crates/rb-ui/src/academy.rs`; `crates/rb-ui/src/party.rs`; `crates/rb-ui/src/scenarios.rs`; `crates/rb-ui/src/profile.rs` |
+| `match_mode`, `multiplayer`, `setpiece`, `playbook`, `training`, `academy`, `party`, `scenarios`, `profile` | simulación de partidos, multijugador local, HUD de pelota parada, editor de jugadas preparadas, entrenamiento, academia, reglas party, escenarios de práctica y perfil local con medallas | `crates/rb-ui/src/match_mode.rs:97`; `crates/rb-ui/src/multiplayer.rs`; `crates/rb-ui/src/setpiece.rs`; `crates/rb-ui/src/playbook.rs`; `crates/rb-ui/src/training.rs`; `crates/rb-ui/src/academy.rs`; `crates/rb-ui/src/party.rs`; `crates/rb-ui/src/scenarios.rs`; `crates/rb-ui/src/profile.rs` |
 | `transfers`, `contracts`, `awards` | mercado y negociaciones, contratos/salarios/lesiones, premios y récords | `crates/rb-ui/src/transfers.rs`; `crates/rb-ui/src/contracts.rs`; `crates/rb-ui/src/awards.rs` |
 | `editor`, `edit_fields`, `fields` | operaciones de edición sobre `World`, catálogos de campos editables y parseo/validación de valores | `crates/rb-ui/src/editor.rs`; `crates/rb-ui/src/edit_fields.rs`; `crates/rb-ui/src/fields.rs` |
 | `picker`, `save`, `settings`, `kits`, `coach`, `text` | selectores masivos, guardado/carga, ajustes, elección de kits, entrenador rival y utilidades de texto | `crates/rb-ui/src/picker.rs`; `crates/rb-ui/src/save.rs`; `crates/rb-ui/src/settings.rs`; `crates/rb-ui/src/kits.rs`; `crates/rb-ui/src/coach.rs` |
+| `modes`, `national`, `scoreboard`, `strategy`, `subs` | lógica de los modos conectados desde el hub (4v4, draft, escalera y torneo local; guarda `draft.json`, `ladder.json` y `local.json`), convocatoria de selecciones y partidos internacionales, abreviaturas únicas del marcador del HUD, pantalla Estrategia unificada de la pausa y menú de sustituciones | `crates/rb-ui/src/modes.rs`; `crates/rb-ui/src/national.rs`; `crates/rb-ui/src/scoreboard.rs`; `crates/rb-ui/src/strategy.rs`; `crates/rb-ui/src/subs.rs` |
 
-Los 38 módulos se declaran en `crates/rb-ui/src/lib.rs:7-44` y se reexportan en
+Los 39 módulos se declaran en `crates/rb-ui/src/lib.rs:7-45` y se reexportan en
 el resto del archivo; el frontend sólo consume esa API pública.
 
 ### 3.8 `rb-app` — el binario
@@ -283,19 +287,22 @@ la CLI.
 
 | módulo | qué aporta | referencias |
 |---|---|---|
-| `main` | punto de entrada: junta argumentos y llama a `cli::run` | `crates/rb-app/src/main.rs:20-28` |
+| `main` | punto de entrada: declara los 23 módulos y llama a `cli::run` | `crates/rb-app/src/main.rs:3-25`, `:27-35` |
 | `cli` | parseo de argumentos y comandos no interactivos: `help`, `version`, `demo`, `sim`, `play`, `snapshot`, `watch`, `season`, `editor`, `career` | `crates/rb-app/src/cli.rs:11-36` |
-| `window_ui` | frontend de ventana: dibuja las pantallas de `rb-ui` y corre partidos jugables con el motor; también genera las capturas de QA | `crates/rb-app/src/window_ui.rs:1-2`, `:106`, `:1016` |
+| `window_ui` | frontend de ventana: dibuja las pantallas de `rb-ui` y corre partidos jugables con el motor; también genera las capturas de QA | `crates/rb-app/src/window_ui.rs:1-2`, `:118` (`run`), `:1298` (`snapshot`), `:6248` (`render_screen`), `:13620` (`play_match`) |
 | `player_model` | malla humana por lofts, rostro, pelo/barba, arquetipos y LOD con fundido según el tamaño en pantalla | `crates/rb-app/src/player_model.rs` |
 | `console` | frontend de consola interactivo para los menús | `crates/rb-app/src/console.rs:11` |
 | `controls` | perfiles de control de teclado y gamepad (PES por defecto, Clásico) | `crates/rb-app/src/controls.rs` |
+| `assist`, `controls_config` | asistencia del jugador humano (niveles de pase, pase filtrado y remate, calibración de sticks; se guarda en `saves/display.json`) y remapeo de botones del gamepad (overrides en `saves/controls.json`) | `crates/rb-app/src/assist.rs`; `crates/rb-app/src/controls_config.rs` |
 | `match_wire` | conexión partido ↔ presentación: kits, carteles de reglamento, relato, subtítulos y voz | `crates/rb-app/src/match_wire.rs` |
 | `match_data`, `input_buffer` | datos del panel de pausa/entretiempo (estadísticas, fatiga, momentum) y buffer de intenciones por ranura | `crates/rb-app/src/match_data.rs`; `crates/rb-app/src/input_buffer.rs` |
 | `summary_data` | detalle de los cambios para el resumen final: resuelve los eventos de sustitución contra el plantel y clasifica el motivo (táctico, lesión, arquero expulsado) | `crates/rb-app/src/summary_data.rs` |
+| `frame_pacer`, `team_card` | pacer de fotogramas por deadline a 60 fps y geometría/hit-test de las zonas de la tarjeta de equipo del amistoso | `crates/rb-app/src/frame_pacer.rs`; `crates/rb-app/src/team_card.rs` |
 | `player_model`, `player_rig`, `player_anim`, `player_layers`, `scene3d` | malla 3D del jugador, esqueleto, animación, capas y dibujo 3D compartido entre escenas | `crates/rb-app/src/player_model.rs`; `crates/rb-app/src/player_rig.rs`; `crates/rb-app/src/player_anim.rs`; `crates/rb-app/src/player_layers.rs`; `crates/rb-app/src/scene3d.rs` |
 | `hud_rules`, `setpiece_ui`, `kit_setup`, `formation_screen`, `display`, `audio_settings` | HUD de reglamento, UI de pelota parada, editor de equipaciones, pantalla de formación, configuración de pantalla y de audio | `crates/rb-app/src/hud_rules.rs`; `crates/rb-app/src/setpiece_ui.rs`; `crates/rb-app/src/kit_setup.rs`; `crates/rb-app/src/formation_screen.rs`; `crates/rb-app/src/display.rs`; `crates/rb-app/src/audio_settings.rs` |
 
-Los 22 módulos se declaran en `crates/rb-app/src/main.rs:3-24`.
+Los 23 módulos se declaran en `crates/rb-app/src/main.rs:3-25` (la función `main`
+está en `:27-35`).
 
 ---
 
@@ -308,64 +315,68 @@ partido) y qué se dibuja.
 ### 4.1 Frame de menú (ventana)
 
 El bucle principal de la ventana está en `window_ui::run`
-(`crates/rb-app/src/window_ui.rs:106`), y su ciclo es:
+(`crates/rb-app/src/window_ui.rs:118`), y su ciclo es:
 
 1. **Entrada.** `window.poll_events()` devuelve `InputEvent`
-   (`Key`, `KeyUp`, `Char`, `MouseMove`, `MouseDown`, `MouseUp`, `Resize`,
-   `Close`, …; ver `crates/rb-render/src/window.rs:162-188`) y se traduce a
-   acciones de `rb-ui` (`handle_key`, `crates/rb-app/src/window_ui.rs:593`).
+   (`KeyDown`, `KeyUp`, `MouseMove`, `MouseDown`, `MouseUp`, `Resize`,
+   `Close`; ver `crates/rb-render/src/window.rs:163-171`, consumido en el bucle en
+   `crates/rb-app/src/window_ui.rs:267`) y se traduce a acciones de `rb-ui`
+   (`handle_key`, `crates/rb-app/src/window_ui.rs:829`).
    Los gamepads se leen con `window.poll_gamepads()`
-   (`crates/rb-render/src/window.rs:210`).
+   (`crates/rb-render/src/window.rs:215`).
 2. **Actualización.** La acción se aplica a `AppState`
-   (`crates/rb-ui/src/screen.rs:567`): navegación, activación de ítems
-   (`AppState::activate`, `:2063`) y edición del mundo.
+   (`crates/rb-ui/src/screen.rs:841`): navegación, activación de ítems
+   (`AppState::activate`, `:3045`) y edición del mundo.
 3. **Modelo de vista.** `rb-ui` produce una `ScreenView`
    (`crates/rb-ui/src/view.rs:21`) o los modelos de layout
    (`hub::CardGrid`, `main_menu::MainMenuLayout`).
-4. **Dibujo.** `render_screen` (`crates/rb-app/src/window_ui.rs:4775`) pinta
-   todo en el `Framebuffer` (`crates/rb-render/src/framebuffer.rs:6`) con las
-   primitivas 2D, texto bitmap y paneles de `rb-render`.
-5. **Presentación.** `window.present(&fb)` (`crates/rb-app/src/window_ui.rs:556`;
-   API en `crates/rb-render/src/window.rs:215`) y una pausa de ~16 ms para
-   limitar a ~60 fps (`crates/rb-app/src/window_ui.rs:557`).
+4. **Dibujo.** `render_screen` (`crates/rb-app/src/window_ui.rs:6248`, llamado en
+   `:729`) pinta todo en el `Framebuffer` (`crates/rb-render/src/framebuffer.rs:6`)
+   con las primitivas 2D, texto bitmap y paneles de `rb-render`.
+5. **Presentación.** `window.present(&fb)` (`crates/rb-app/src/window_ui.rs:758`;
+   API en `crates/rb-render/src/window.rs:225`) y una pausa de ~16 ms para
+   limitar a ~60 fps (`crates/rb-app/src/window_ui.rs:759`).
 
 ### 4.2 Frame de partido jugable
 
 El partido con control humano lo corre `play_match`
-(`crates/rb-app/src/window_ui.rs:9469`). Su ciclo es:
+(`crates/rb-app/src/window_ui.rs:13620`). Su ciclo es:
 
 1. **Entrada de teclado/mouse/gamepad.** `window.poll_events()`
-   (`crates/rb-app/src/window_ui.rs:9651`) se mapea con los perfiles de
+   (`crates/rb-app/src/window_ui.rs:13852`) se mapea con los perfiles de
    `controls.rs` a un `ActionSet` y de ahí a `rb_sim::PlayerInput`
-   (`crates/rb-app/src/window_ui.rs:9112`; tipo en
-   `crates/rb-sim/src/input.rs:85`). Cada ranura humana lo inyecta con
-   `engine.apply_input_slot(slot, input)`
-   (`crates/rb-app/src/window_ui.rs:9981`; API en
-   `crates/rb-sim/src/engine.rs:1992`).
+   (`action_input`, `crates/rb-app/src/window_ui.rs:13016`; tipo en
+   `crates/rb-sim/src/input.rs:87`). Cada ranura humana lo inyecta con
+   `engine.apply_input_slot(slot, input)` a través de `route_input` y
+   `drain_input_buffer` (`crates/rb-app/src/window_ui.rs:13141`, `:13174`,
+   `:14670`; API en `crates/rb-sim/src/engine.rs:2330`).
 2. **Simulación de paso fijo.** `engine.step(dt)`
-   (`crates/rb-app/src/window_ui.rs:10396`; API en
-   `crates/rb-sim/src/engine.rs:2471`) acumula el tiempo real en
+   (`crates/rb-app/src/window_ui.rs:14685`; API en
+   `crates/rb-sim/src/engine.rs:2878`) acumula el tiempo real en
    `FixedStep` (`crates/rb-core/src/math.rs:248`) y ejecuta 0..N
-   `fixed_update` de 1/60 s cada uno (`crates/rb-sim/src/engine.rs:2498`).
+   `fixed_update` de 1/60 s cada uno (`crates/rb-sim/src/engine.rs:2948`).
    El reloj del partido avanza con `time_scale` (12× por defecto,
-   `crates/rb-sim/src/engine.rs:51-55`), mientras que la física del balón corre
+   `crates/rb-sim/src/engine.rs:82`), mientras que la física del balón corre
    en sub-pasos de 240 Hz (`crates/rb-sim/src/ball.rs:22`, `:146`;
-   `crates/rb-sim/src/engine.rs:2585-2591`).
+   `crates/rb-sim/src/engine.rs:3053`).
 3. **Audio y presentación derivada.** El estado del motor alimenta el relato,
    la tribuna y los carteles (`match_wire.rs`, `hud_rules.rs`), y el audio se
-   mezcla hacia `waveOut` (`crates/rb-audio/src/backend.rs:158`).
+   mezcla hacia `waveOut` en Windows (`crates/rb-audio/src/backend.rs:159`) o
+   ALSA en Linux (`:369`).
 4. **Dibujo.** Se pinta la escena: estadio/cancha (`rb-render/src/stadium.rs`,
    `pitch.rs`), jugadores 3D (`scene3d.rs` + `player_model.rs`), HUD
    (`hud.rs`, `hud_modern.rs`), carteles y overlays.
 5. **Presentación.** Si hay mallas 3D y GPU:
    `window.present_scene_with_overlays(fb, &gpu_meshes, &overlays)`
-   (`crates/rb-app/src/window_ui.rs:10891`; API en
-   `crates/rb-render/src/window.rs:234` y `crates/rb-render/src/gpu.rs:1067`).
-   Si no: `window.present(fb)` (`crates/rb-app/src/window_ui.rs:10893`).
-   Después, ~16 ms de espera (`:10895`).
+   (`crates/rb-app/src/window_ui.rs:15280`; API en
+   `crates/rb-render/src/window.rs:244` y `crates/rb-render/src/gpu.rs:1633`).
+   Si no: `window.present(fb)` (`crates/rb-app/src/window_ui.rs:15287`).
+   Después, el `FramePacer` agenda el próximo cuadro a 60 fps
+   (`crates/rb-app/src/frame_pacer.rs`; `pacer.pace(pacer_start.elapsed())`,
+   `crates/rb-app/src/window_ui.rs:15298`).
 
 La pausa no congela la presentación: el menú de pausa se dibuja encima
-(`draw_pause_menu`, `crates/rb-app/src/window_ui.rs:7225`) y permite tácticas,
+(`draw_pause_menu`, `crates/rb-app/src/window_ui.rs:9958`) y permite tácticas,
 cambios y Game Plan en vivo.
 
 ### 4.3 Camino de presentación: software y GPU
@@ -374,21 +385,22 @@ Hay dos caminos y el segundo es opcional:
 
 - **Software (siempre disponible).** El `Framebuffer` RGBA/`0x00RRGGBB` se
   copia a un DIB de 32 bits y se pinta en la ventana con GDI
-  (`BitBlt`/`StretchBlt`, `crates/rb-render/src/window.rs:1188-1263`). El
+  (`BitBlt`/`StretchBlt`, `crates/rb-render/src/window.rs:1211-1286`); en Linux
+  se presenta con `softbuffer` (`crates/rb-render/src/window.rs:1646`). El
   escalado a la ventana preserva el aspecto con letterbox/pillarbox, y
   `fit_rect` es la única fuente de verdad del rectángulo destino
   (`crates/rb-render/src/scale.rs:40`).
 - **GPU (`wgpu`).** El framebuffer 2D se sube como textura y las mallas 3D se
-  envían como vértices (`GpuVertex`, `crates/rb-render/src/gpu.rs:1341`) a un
+  envían como vértices (`GpuVertex`, `crates/rb-render/src/gpu.rs:1917`) a un
   pipeline con z-buffer propio; `GpuPresenter` cachea pipeline, bind group y
-  texturas entre frames (`crates/rb-render/src/gpu.rs:672`), y
+  texturas entre frames (`crates/rb-render/src/gpu.rs:1187`), y
   `present_scene_with_overlays` recorta las mallas fuera de los paneles de UI
-  (`:1067`, `:1240`, `:1263`). Si no hay GPU, `GpuPresenter::new` devuelve
-  `None` (`:689`) y todo cae al camino software.
+  (`:1633`). Si no hay GPU, `GpuPresenter::new` devuelve `None` (`:1207`) y todo
+  cae al camino software.
 
 La escena 3D se puede rasterizar por software
 (`crates/rb-render/src/raster3d.rs:880`) o convertir a vértices GPU
-(`mesh_to_gpu_vertices`, `crates/rb-render/src/gpu.rs:1584`) según el mismo
+(`mesh_to_gpu_vertices`, `crates/rb-render/src/gpu.rs:2178`) según el mismo
 `Scene3D` (`crates/rb-app/src/scene3d.rs`).
 
 ---
@@ -396,46 +408,46 @@ La escena 3D se puede rasterizar por software
 ## 5. Flujo de datos de un partido completo
 
 1. **Menú.** El usuario elige un modo en `AppState`
-   (`crates/rb-ui/src/screen.rs:567`). Para un amistoso se arma la pantalla
+   (`crates/rb-ui/src/screen.rs:841`). Para un amistoso se arma la pantalla
    `FriendlySetup` y el frontend de ventana llama a `launch_friendly`
-   (`crates/rb-app/src/window_ui.rs:938`); para competición/carrera, el flujo
+   (`crates/rb-app/src/window_ui.rs:1227`); para competición/carrera, el flujo
    equivalente guarda el resultado en la temporada.
 2. **Creación del motor.** `play_match` arma `MatchConfig` con los equipos, las
    `CompetitionRules`, la física del mundo y una semilla
-   (`crates/rb-app/src/window_ui.rs:9474-9481`). `MatchEngine::new`
-   (`crates/rb-sim/src/engine.rs:1009`) construye los dos `MatchTeam` con
-   `build_match_team` (`crates/rb-sim/src/player.rs:458`), resuelve kits y
-   árbitro (`:1023`), deriva las instrucciones tácticas (`:1030-1033`) y hace el
-   saque inicial (`:1132`).
+   (`crates/rb-app/src/window_ui.rs:13640-13647`). `MatchEngine::new_with_format`
+   (`crates/rb-sim/src/engine.rs:1217`; `MatchEngine::new` en `:1211`) construye
+   los dos `MatchTeam` con `build_match_team` (`crates/rb-sim/src/player.rs:529`),
+   resuelve kits y árbitro (`:1232`), deriva las instrucciones tácticas
+   (`:1240-1241`) y hace el saque inicial.
 3. **Previa.** Se aplican los planes tácticos guardados
-   (`rb_ui::apply_match_plans`, `crates/rb-app/src/window_ui.rs:9508`;
+   (`rb_ui::apply_match_plans`, `crates/rb-app/src/window_ui.rs:13688`;
    definición en `crates/rb-ui/src/prematch.rs`) y, si está activo, el
    entrenador IA del rival (`attach_match_coaches`,
-   `crates/rb-app/src/window_ui.rs:9440-9511`; `AiCoach` en
+   `crates/rb-app/src/window_ui.rs:13593`; `AiCoach` en
    `crates/rb-sim/src/coach.rs:365`).
 4. **Partido.** El bucle de la sección 4.2 avanza el motor hasta
-   `MatchPhase::Finished` (`crates/rb-sim/src/engine.rs:495-506`), pasando por
+   `MatchPhase::Finished` (`crates/rb-sim/src/engine.rs:621`), pasando por
    saques, reinicios, penales y tanda (ver
    [PARTIDO.md](PARTIDO.md)).
 5. **Cierre.** `finish_match` copia el marcador y los penales a `MatchScore`
-   (`crates/rb-sim/src/engine.rs:11505-11517`), `result()` lo expone
-   (`:2490`) y `MatchScore::to_result` lo convierte en `rb_comp::MatchResult`
-   (`:256-263`; tipo en `crates/rb-comp/src/result.rs:6`).
+   (`crates/rb-sim/src/engine.rs:13624`), `result()` lo expone
+   (`:2940`) y `MatchScore::to_result` lo convierte en `rb_comp::MatchResult`
+   (`:362`; tipo en `crates/rb-comp/src/result.rs:6`).
 6. **Competición.** `Season::record_result`
-   (`crates/rb-comp/src/season.rs:723`) busca el partido y actualiza tabla
+   (`crates/rb-comp/src/season.rs:961`) busca el partido y actualiza tabla
    (`LeagueTable::record`, `crates/rb-comp/src/table.rs:65`) o llave
    (`KnockoutBracket::record_leg`, `crates/rb-comp/src/knockout.rs:217`). Al
-   terminar la temporada, `Season::finish` (`crates/rb-comp/src/season.rs:924`)
-   produce un `SeasonReport` (`:255`) con campeones, clasificados,
+   terminar la temporada, `Season::finish` (`crates/rb-comp/src/season.rs:1194`)
+   produce un `SeasonReport` (`:319`) con campeones, clasificados,
    ascensos/descensos y cupos continentales.
 7. **Carrera / guardado.** `rb-ui` consume ese reporte en `career.rs` y
    persiste el mundo y la temporada en `saves/` (`crates/rb-ui/src/save.rs`).
 
 Cuando el partido se simula sin ventana (temporadas, carrera, otros equipos de
 la fecha), se usa el motor detallado en modo headless
-(`rb_ui::simulate_match`, `crates/rb-ui/src/match_mode.rs:96-105`) o la
+(`rb_ui::simulate_match`, `crates/rb-ui/src/match_mode.rs:97-106`) o la
 simulación rápida `rb_sim::quick_simulate`
-(`crates/rb-sim/src/quick.rs:101-144`), que genera un marcador plausible con
+(`crates/rb-sim/src/quick.rs:107`), que genera un marcador plausible con
 fuerza de plantel, Poisson, alargue y penales. La carrera usa el motor detallado
 para el partido del equipo propio y el rápido para el resto
 (`crates/rb-ui/src/career.rs:1-30`).
@@ -447,23 +459,23 @@ para el partido del equipo propio y el rápido para el resto
 ### 6.1 Motor de partido (`rb-sim`)
 
 - **Paso fijo y determinismo.** `FIXED_DT = 1/60`
-  (`crates/rb-sim/src/engine.rs:51`), `FixedStep`
+  (`crates/rb-sim/src/engine.rs:78`), `FixedStep`
   (`crates/rb-core/src/math.rs:248`) y un `Rng` sembrado con la semilla del
-  partido (`crates/rb-sim/src/engine.rs:1131`). Misma semilla ⇒ mismo partido
-  (test `same_seed_same_result`, `crates/rb-sim/src/engine.rs:11865`).
-- **Fases.** `MatchPhase` (`crates/rb-sim/src/engine.rs:495-506`): saque,
+  partido (`crates/rb-sim/src/engine.rs:1353`). Misma semilla ⇒ mismo partido
+  (test `same_seed_same_result`, `crates/rb-sim/src/engine.rs:14163`).
+- **Fases.** `MatchPhase` (`crates/rb-sim/src/engine.rs:621`): saque,
   juego, reinicio, penal, set piece humano, entretiempo, descanso del alargue,
   tanda y final.
-- **Un tick.** `fixed_update` (`crates/rb-sim/src/engine.rs:2498-2640`)
-  despacha por fase, actualiza entrenadores, IA, árbitro, momentum, movimiento,
-  física del balón, posesión, reglas, atajadas, estadísticas, sustituciones y
-  reloj. El orden exacto está en PARTIDO.md.
+- **Un tick.** `fixed_update` (`crates/rb-sim/src/engine.rs:2948`) despacha por
+  fase, actualiza entrenadores, IA, árbitro, momentum, movimiento, física del
+  balón, posesión, reglas, atajadas, estadísticas, sustituciones y reloj. El
+  orden exacto está en PARTIDO.md.
 - **Física.** Balón con gravedad, spin y roce por clima
   (`crates/rb-sim/src/ball.rs`), jugadores con aceleración/giro y stamina
   (`crates/rb-sim/src/player.rs`, `crates/rb-sim/src/fitness.rs`).
 - **IA en capas.** Decisión del que tiene el balón (`owner_decision`,
-  `crates/rb-sim/src/engine.rs:7230`), objetivo de cada jugador
-  (`compute_target`, `:5569`), IA sin balón (`crates/rb-sim/src/offball.rs`),
+  `crates/rb-sim/src/engine.rs:8599`), objetivo de cada jugador
+  (`compute_target`, `:6929`), IA sin balón (`crates/rb-sim/src/offball.rs`),
   posicionamiento por situación (`crates/rb-sim/src/positioning.rs`), control
   espacial (`crates/rb-sim/src/spatial.rs`), árboles de decisión
   (`crates/rb-sim/src/decisions.rs`), entrenador (`crates/rb-sim/src/coach.rs`)
@@ -472,9 +484,9 @@ para el partido del equipo propio y el rápido para el resto
   faltas, tarjetas, manos, penales, reinicios, reloj…) con evaluaciones puras
   en `rules.rs` (`assess_handball`, `dogso_score`, `high_foot_dangerous`,
   `tackle_is_reckless`, …) y criterio disciplinario en `discipline.rs`.
-- **Set pieces.** `RestartKind` (`crates/rb-sim/src/engine.rs:485`), ejecución
-  en `execute_restart` (`:3418`), ventana de decisión humana en `SetPiece` con
-  `enter_set_piece` (`:3743`) y `take_set_piece` (`:4416`); el ejecutor y su
+- **Set pieces.** `RestartKind` (`crates/rb-sim/src/engine.rs:611`), ejecución
+  en `execute_restart` (`:4016`), ventana de decisión humana en `SetPiece` con
+  `enter_set_piece` (`:4840`) y `take_set_piece` (`:5564`); el ejecutor y su
   habilidad viven en `crates/rb-sim/src/setpiece.rs`.
 
 ### 6.2 Render (`rb-render` + `rb-app`)
@@ -490,11 +502,13 @@ para el partido del equipo propio y el rápido para el resto
 - **Menús**: lenguaje visual propio sin assets externos
   (`crates/rb-render/src/menu.rs`), fondo animado de fútbol
   (`crates/rb-render/src/menu_match.rs`) y modelos de layout en `rb-ui`.
-- **Ventana Win32**: FFI directa a `user32`/`gdi32`/`kernel32`, presentación por
-  DIB, traducción de mensajes a `InputEvent`
-  (`crates/rb-render/src/window.rs:1-14`, `:162`, `:1188`).
+- **Ventana nativa**: en Windows, FFI directa a `user32`/`gdi32`/`kernel32`,
+  presentación por DIB y traducción de mensajes a `InputEvent`
+  (`crates/rb-render/src/window.rs:1-14`, `:338`, `:1211`); en Linux, `winit` +
+  `softbuffer` y `present` por `softbuffer`
+  (`crates/rb-render/src/window.rs:1405-1430`, `:1646`).
 - **GPU**: `wgpu` para textura 2D + mallas 3D con z-buffer y overlays
-  (`crates/rb-render/src/gpu.rs:672`, `:1067`), con fallback software.
+  (`crates/rb-render/src/gpu.rs:1187`, `:1633`), con fallback software.
 
 ### 6.3 Audio (`rb-audio`)
 
@@ -504,8 +518,9 @@ para el partido del equipo propio y el rápido para el resto
 - **Mezcla** con 16 voces, buses independientes (efectos, tribuna, canto,
   clima, música, voz), ducking cruzado y limitador; entrega PCM 16-bit
   (`crates/rb-audio/src/mixer.rs:20`, `:283`, `:858`).
-- **Salida** Win32 `waveOut` con triple buffering, sin crates
-  (`crates/rb-audio/src/backend.rs:1-5`, `:113`, `:158`).
+- **Salida** al sistema sin crates: Win32 `waveOut` con triple buffering
+  (`crates/rb-audio/src/backend.rs:1-6`, `:113`, `:159`) o ALSA por `dlopen` en
+  Linux (`:205`, `:320`, `:369`).
 - **Voz / TTS** del relato: caché por frase, cola por prioridad, backends
   Piper (neuronal local), SAPI o texto, con síntesis asíncrona (`crates/rb-audio/src/voice.rs:1-30`,
   `:184`, `:371`). El relato se genera como líneas de texto
@@ -515,14 +530,14 @@ para el partido del equipo propio y el rápido para el resto
 ### 6.4 UI (`rb-ui` + frontends en `rb-app`)
 
 - **Máquina de estados.** `AppState` + `Screen` (55 pantallas) + `Mode`
-  (`crates/rb-ui/src/screen.rs:39-109`, `:567`), resuelta en `activate`
-  (`:2063`).
+  (`crates/rb-ui/src/screen.rs:47-155`, `:841`), resuelta en `activate`
+  (`:3045`).
 - **Contrato de vista.** `ScreenView` (`crates/rb-ui/src/view.rs:21`) permite
   dos frontends: consola (`crates/rb-app/src/console.rs:11`) y ventana
   (`crates/rb-app/src/window_ui.rs`).
 - **Modos offline**: amistoso, competición, carrera de técnico, ser leyenda,
   entrenamiento, editor y ajustes/guardado
-  (`crates/rb-ui/src/screen.rs:39-49`).
+  (`crates/rb-ui/src/screen.rs:47-75`).
 - **Pantallas de estrategia**: Game Plan, formación con 3 contextos,
   alineaciones y previa del partido (sección 3.7).
 
@@ -543,13 +558,19 @@ para el partido del equipo propio y el rápido para el resto
 - **Persistencia**: JSON legible por `World::save` / `World::load`
   (`crates/rb-data/src/world.rs`), guardados en `saves/`
   (`crates/rb-ui/src/save.rs`), temporadas en JSON
-  (`crates/rb-comp/src/season.rs:987-1031`) y preferencias de pantalla/audio en
+  (`crates/rb-comp/src/season.rs:1409-1453`) y preferencias de pantalla/audio en
   archivos propios (`crates/rb-app/src/display.rs`, `crates/rb-audio/src/settings.rs`).
 
 ---
 
 ## 7. Verificación
 
+- Verificación del 21/12/2026 en este árbol:
+  `cargo test --workspace --offline -- --list` lista **2922 tests** y
+  `target\debug\rustball.exe demo` imprime `Temporada 2026 · 938 equipos · 28140
+  jugadores · 88 competiciones` con `Validación: OK`. `rb-ui` declara **39**
+  `pub mod` (`crates/rb-ui/src/lib.rs:7-45`) y `rb-app` declara **23** `mod`
+  (`crates/rb-app/src/main.rs:3-25`).
 - `cargo check --workspace --offline` en `rustball/`: **OK** (los 8 crates
   compilan; salida con warnings de imports sin usar y una asignación sin usar,
   sin errores).
@@ -572,13 +593,16 @@ para el partido del equipo propio y el rápido para el resto
 - **Uso real de todas las dependencias declaradas**: `glam` figura en
   `crates/rb-render/Cargo.toml` sin usos en `src/` ni en `examples/`; `winit` y
   `softbuffer` sí se usan, en el backend de ventana de Linux
-  (`crates/rb-render/src/window.rs:1409-1430`). Si algún build o feature usa
+  (`crates/rb-render/src/window.rs:1405-1430`). Si algún build o feature usa
   `glam`, no se pudo determinar.
 - **Comentarios desactualizados**: `crates/rb-render/src/lib.rs:3-5` dice que el
-  render no usa crates externos, pero `gpu.rs` usa `wgpu`; este documento sigue
-  al código, no al comentario.
+  render no usa crates externos, pero `gpu.rs` usa `wgpu`; `window.rs:1-9` sigue
+  describiendo la ventana como Win32 con fallback `Unsupported`, cuando en
+  Linux se usa el backend `winit`/`softbuffer` de `window.rs:1405-1430`. Este
+  documento sigue al código, no a los comentarios.
 - **Rendimiento GPU vs software en partido completo**: pendiente según
   `STATUS.md` (§ Pendientes conocidos); no hay medición en este documento.
 - **Contenido exacto del mundo de ejemplo**: cambia con los generadores; los
   números citados en README/STATUS corresponden a la última ejecución de
-  `cargo run -p rb-app -- demo`, no se re-ejecutó acá.
+  `cargo run -p rb-app -- demo` (`Temporada 2026 · 938 equipos · 28140 jugadores
+  · 88 competiciones`, verificado el 21/12/2026).

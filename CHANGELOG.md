@@ -1,6 +1,6 @@
 # Changelog · Rustball
 
-Evolución del proyecto a partir de su historial de git: **179 commits** entre el
+Evolución del proyecto a partir de su historial de git: **183 commits** entre el
 11 y el 21 de diciembre de 2026. Cada viñeta se puede rastrear a un commit (hash
 corto entre paréntesis); dentro de cada área el orden va de lo más viejo a lo
 más nuevo. Los commits que mezclaban varios frentes se citan completos en el
@@ -381,7 +381,7 @@ versionan (ver `.gitignore`), así que no aparecen en el historial.
 
 - **Juego completo offline**, en Rust y con 8 crates propios (motor, datos,
   competiciones, render, audio, UI y app), sin motor externo. [STATUS.md](STATUS.md)
-  reporta 2910 tests, 938 equipos, 28 140 jugadores y 88 competiciones.
+  reporta 2922 tests, 938 equipos, 28 140 jugadores y 88 competiciones.
 - **Windows y Linux**: corre en Windows y, tras el port integrado en tres PRs
   (f50797e, ca38041, 8f650a4), en Linux con ventana, GPU, audio y gamepad; el
   detalle está en [docs/PORT_LINUX.md](docs/PORT_LINUX.md).
@@ -389,5 +389,8 @@ versionan (ver `.gitignore`), así que no aparecen en el historial.
   (IExpress) y ZIP portable para Windows, más `build.sh` con tar.gz/AppImage para
   Linux; instrucciones en [packaging/README.md](packaging/README.md).
 - **Contenido y media propios**: 74 capturas PNG y 7 GIF en `docs/media/`,
-  generados desde `cargo run -p rb-app -- snapshot`; el catálogo está en
-  [docs/media/README.md](docs/media/README.md).
+  generados desde `cargo run -p rb-app -- snapshot`; las capturas actuales son
+  anteriores a la ampliación del mundo (muestran 734 equipos / 70 torneos, no los
+  938 equipos / 88 competiciones de hoy) y se regeneran con
+  `cargo run -p rb-app --offline -- snapshot target\shots_final` + conversión con
+  Pillow. El catálogo está en [docs/media/README.md](docs/media/README.md).

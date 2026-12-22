@@ -1,7 +1,7 @@
 # Índice de documentos
 
 Todo lo que vive en `docs/`. Las capturas y GIFs están en `media/` (GIFs
-cortos para redes en `media/social/`). Estado revisado: 18/12/2026.
+cortos para redes en `media/social/`). Estado revisado: 21/12/2026.
 
 ## Historial del proyecto
 
@@ -10,11 +10,12 @@ cortos para redes en `media/social/`). Estado revisado: 18/12/2026.
 ## Arquitectura y motor
 
 - [ARQUITECTURA.md](ARQUITECTURA.md) — los 8 crates, dependencias sin ciclos, módulos principales y flujo de datos de un frame y de un partido completo.
+- [AUDITORIA_CONSISTENCIA.md](AUDITORIA_CONSISTENCIA.md) — auditoría de consistencia y armonía arquitectónica del workspace (19/12/2026, con el estado posterior al 20/12/2026 anotado al final): fronteras entre crates, fuentes de verdad duplicadas, UI, entrada, recursos, errores, deriva de la documentación y tests.
 - [PARTIDO.md](PARTIDO.md) — el motor de partido paso a paso: estados, reinicios, reglas, IA y métricas.
 
 ## Plataforma
 
-- [PORT_LINUX.md](PORT_LINUX.md) — estado verificado del port a Linux, contrato de plataforma entre las ramas Windows/Linux, cambios necesarios archivo por archivo, plan por fases y reglas de coordinación. El error que bloqueaba la compilación ya se corrigió; el backend de ventana/audio/gamepad sigue pendiente.
+- [PORT_LINUX.md](PORT_LINUX.md) — estado verificado del port a Linux, contrato de plataforma entre las ramas Windows/Linux, cambios necesarios archivo por archivo, plan por fases y reglas de coordinación. El port está implementado: ventana con `winit` + `softbuffer`, surface GPU con handles nativos de winit, gamepad por evdev y audio ALSA por `dlopen`. Los pendientes que quedan (vibración por force-feedback en Linux, prueba con mando físico y Wayland, `$XDG_DATA_HOME` para Piper, CI) están en la sección «Pendientes» de ese documento.
 
 ## Juego y presentación
 
@@ -49,7 +50,17 @@ cortos para redes en `media/social/`). Estado revisado: 18/12/2026.
 
 `media/` guarda las capturas PNG del juego, `demo.gif` (secuencia de partido) y
 `social/` con los GIFs cortos de menú, táctica, pelota parada y festejo. Todos se
-generan desde `cargo run -p rb-app -- snapshot target\shots_final` y se convierten
-a PNG/GIF con Pillow; no hay assets de terceros. El catálogo de archivos y las
-limitaciones (las vistas de carrera, cantera, selección y mercado no las emite el
-comando `snapshot`) están en [media/README.md](media/README.md).
+generan desde `cargo run -p rb-app --offline -- snapshot target\shots_final` y se
+convierten a PNG/GIF con Pillow; no hay assets de terceros. El catálogo de archivos y las
+limitaciones están en [media/README.md](media/README.md). El comando `snapshot`
+emite también las vistas de carrera (`career_academy`, `career_national`,
+`career_market` y `career_contracts`; ver `snapshot_career` en
+`crates/rb-app/src/window_ui.rs:5674`) y `kits_overlay`. El estado actual de
+esas vistas se toma de un estado de carrera determinista; el `snapshot` las
+llama desde `crates/rb-app/src/window_ui.rs:4072`.
+
+**Aviso sobre las capturas:** los PNG y GIF actuales de `media/` son anteriores a
+la ampliación del mundo y muestran **734 equipos / 70 torneos**; el mundo actual
+tiene **938 equipos / 88 competiciones**. Se regeneran con
+`cargo run -p rb-app --offline -- snapshot target\shots_final` y la conversión de
+los BMP a PNG/GIF con Pillow.

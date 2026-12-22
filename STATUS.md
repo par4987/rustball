@@ -9,7 +9,7 @@ acompaña a cada número.
 
 | Comprobación | Resultado |
 |---|---|
-| `cargo test --workspace --offline -- --list` | **2.910 tests** listados · 21/12/2026 |
+| `cargo test --workspace --offline -- --list` | **2.922 tests** listados · 21/12/2026 |
 | `cargo test --workspace --release --offline` | **OK**: la suite completa también pasa en release (sin aserciones de debug ni chequeo de overflow) · 20/12/2026 |
 | `cargo run -p rb-app --offline -- demo` | `Temporada 2026 · 938 equipos · 28140 jugadores · 88 competiciones` · Validación: OK · 21/12/2026 |
 | `cargo run -p rb-app --offline -- snapshot target\shots_final` | **239 capturas BMP** en la raíz (menú, remapeo de botones del joystick, partido, HUD, tácticas, playbook, pelota parada, festejo, resumen con sus 5 pestañas, 13 cámaras y 3D) más una secuencia de 40 cuadros en `motion/` · 21/12/2026 |
@@ -26,9 +26,9 @@ La suite completa se corre con `cargo test --workspace --offline`.
 | `rb-sim` | 814 |
 | `rb-render` | 400 |
 | `rb-audio` | 321 |
-| `rb-ui` | 503 |
+| `rb-ui` | 515 |
 | `rb-app` | 479 |
-| **total** | **2.910** |
+| **total** | **2.922** |
 
 ## Crates (8)
 
@@ -38,8 +38,8 @@ La suite completa se corre con `cargo test --workspace --offline`.
 | `rb-data` | modelo editable, persistencia, formaciones de 3 contextos, estadios, importadores, pirámide, selecciones (convocatoria y ciclo internacional), agentes libres y presets |
 | `rb-comp` | fixtures, tablas, llaves, temporada completa, formatos personalizados, draft, series, escalera, torneo local y clasificación internacional |
 | `rb-sim` | motor de partido: física, IA, reglas, set pieces, playbook, tanda, entrenamiento/academia, Game Plan, habilidades y moral de equipo; fútbol reducido 4v4 |
-| `rb-render` | framebuffer, cancha/estadio, sprites, HUD moderno, escudos, clima, post-proceso, ventana Win32, presentación GPU y gamepad |
-| `rb-audio` | síntesis, mezcla, ambiente de clima/tribuna, relato y salida waveOut |
+| `rb-render` | framebuffer, cancha/estadio, sprites, HUD moderno, escudos, clima, post-proceso, ventana nativa (Win32 en Windows; `winit` + `softbuffer` en Linux), presentación GPU y gamepad (XInput en Windows; evdev en Linux) |
+| `rb-audio` | síntesis, mezcla, ambiente de clima/tribuna, relato y salida de audio (waveOut en Windows; ALSA por `dlopen` en Linux) |
 | `rb-ui` | pantallas, modos offline, editor, carrera (club y selección), leyenda, multijugador local, torneo local, academia, escenarios, reglas party y perfil |
 | `rb-app` | bucle de juego en ventana, CLI, consola interactiva, LOD humano y animación en capas |
 
@@ -134,9 +134,20 @@ validación OK, según `cargo run -p rb-app -- demo`.
   de transferencia 8.75 ms), así que son cotas superiores. Falta medir el camino
   real en ventana (sin lectura de vuelta) y con vsync.
 - Balance fino y rendimiento en release.
-- Port de la ventana en Linux: la capa de plataforma ya compila con el stub
-  no-Windows, pero el backend de ventana/audio/gamepad sigue pendiente
-  (ver [docs/PORT_LINUX.md](docs/PORT_LINUX.md)).
+- Port a Linux implementado (ver [docs/PORT_LINUX.md](docs/PORT_LINUX.md)):
+  ventana con `winit` + `softbuffer` (`crates/rb-render/src/window.rs:1405-1430`),
+  surface GPU con handles nativos de winit (`crates/rb-render/src/gpu.rs:1213`),
+  gamepad por evdev (`crates/rb-render/src/gamepad.rs:845`) y audio ALSA cargado
+  con `dlopen` (`crates/rb-audio/src/backend.rs:205-411`). Pendientes del port:
+  vibración por force-feedback en Linux (hoy `set_gamepad_vibration_slot`
+  devuelve `false`, `crates/rb-render/src/gamepad.rs:536-546`), probar con un
+  mando físico y en Wayland, y agregar `$XDG_DATA_HOME`/`~/.local/share/rustball/tts`
+  a la búsqueda de Piper.
+- Capturas de `docs/media/` anteriores a la ampliación del mundo: los PNG y los
+  GIF derivados muestran 734 equipos / 70 torneos, no el mundo actual de 938
+  equipos / 88 competiciones. Se regeneran con
+  `cargo run -p rb-app --offline -- snapshot target\shots_final` y la conversión
+  de esos BMP a PNG/GIF con Pillow (ver [docs/media/README.md](docs/media/README.md)).
 - Más contenido de ligas y competiciones con datos propios o abiertos.
 
 ## Cómo ejecutar

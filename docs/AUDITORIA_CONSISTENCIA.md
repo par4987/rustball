@@ -230,6 +230,13 @@ del partido conectadas a la carrera y a los torneos multi-partido), el 6
 árbol; del 10 se actualizaron los conteos de `STATUS.md`, `README.md` y
 `ARQUITECTURA.md`, no la consolidación del HUD. El resto sigue pendiente.
 
+**Estado al 21/12/2026:** los conteos de módulos cambiaron desde la auditoría:
+`rb-ui` declara **39** módulos (`crates/rb-ui/src/lib.rs:7-45`) y `rb-app`
+declara **23** (`crates/rb-app/src/main.rs:3-25`). El mundo de ejemplo tiene
+**938 equipos · 28 140 jugadores · 88 competiciones** y la suite lista **2922
+tests**. El port a Linux quedó implementado y documentado en `README.md`,
+`STATUS.md`, `docs/INDEX.md` y `docs/ARQUITECTURA.md`.
+
 ---
 
 **Lo que no pude verificar:** compilación, warnings y suite de tests (la tarea prohíbe `cargo` porque otros dos agentes compilan en el mismo árbol); el número de tests de `STATUS.md`; el resultado visual exacto del 4v4 (lo deduzco de las constantes y del flujo, no de una captura); y no revisé línea por línea los 25k de `window_ui.rs` ni los 23k de `engine.rs`, sino sus interfaces, sus módulos y los puntos de integración.

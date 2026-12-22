@@ -2,7 +2,8 @@
 
 Documento de coordinación entre el desarrollo en Windows y el port a Linux.
 Todo lo que sigue está respaldado por evidencia medida en una máquina Linux
-(X11, Rust 1.100.1). Última verificación: **18/12/2026**.
+(X11, Rust 1.100.1). Última verificación en Linux: **18/12/2026**; documentación
+sincronizada con el código el **21/12/2026**.
 
 ## Resumen
 
@@ -140,10 +141,13 @@ firma o semántica debe acordarse entre ambas ramas.
    `piper_linux_x86_64.tar.gz`.
 4. **`Cargo.lock`**: el del repo no tiene checksums (se generó con `vendor_v2/`);
    en una máquina con crates.io cargo lo reescribe. Conviene regenerarlo y
-   commitearlo para no verlo como cambio en cada build.
+   commitearlo para no verlo como cambio en cada build. Verificado el 21/12/2026:
+   `Cargo.lock` declara 252 paquetes y ninguna línea `checksum =`.
 5. **`glam`** sigue declarado en `rb-render` sin uso (warning de cargo).
-6. **Documentación**: `README.md`, `STATUS.md` y `docs/ARQUITECTURA.md` todavía
-   describen el proyecto como Windows-only.
+6. **Documentación**: `README.md`, `STATUS.md`, `docs/INDEX.md` y
+   `docs/ARQUITECTURA.md` ya describen el proyecto para Windows y Linux
+   (sincronizados el 21/12/2026); mantenerlos al día si cambia el estado del
+   port.
 7. **CI**: no hay workflows; conviene un job Linux (`cargo test --workspace`).
    `rb-ui` tarda ~40 min y `rb-sim` ~13 min en esta PC.
 

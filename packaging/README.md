@@ -63,8 +63,16 @@ del sistema. Las partidas quedan en `~/.local/share/Rustball/saves/`.
 
 ## Para quien empaqueta (desarrollo)
 
-Requisitos: Rust + cargo, PowerShell (Windows) / bash (Linux). El proyecto
-compila offline con el vendor incluido en el repo.
+Requisitos: Rust + cargo, PowerShell (Windows) / bash (Linux). Los scripts
+compilan con `--offline` (`packaging\windows\build.ps1:67` y
+`packaging\linux\build.sh:50`) apoyándose en un vendor **local que no está en el
+repo**: `.cargo/config.toml` reemplaza crates.io por `directory = "vendor_v2"`, y
+`.gitignore:4-7` excluye `/vendor_v2/` y `/.cargo/`. En un clon nuevo sin ese
+vendor hay que generarlo o compilar con acceso a crates.io (quitando
+`--offline`). Además, `Cargo.lock` no tiene checksums (`checksum =` no aparece en
+ninguno de sus 252 paquetes) porque se generó con `vendor_v2/`; cargo lo
+reescribe al resolver contra crates.io (ver `docs/PORT_LINUX.md`, sección
+«Pendientes»).
 
 ```powershell
 # Windows: compila release, arma portable + ZIP + instalador IExpress

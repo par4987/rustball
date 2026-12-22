@@ -4,7 +4,10 @@ Instalación local de [Piper TTS](https://github.com/rhasspy/piper) para Windows
 una voz en español de Argentina, usada por `rb-audio` para darle voz al relato del
 partido. Todo corre en CPU y offline una vez descargado.
 
-Estado: **instalado y verificado** (15/12/2026).
+Estado: **verificado en esta máquina** (15/12/2026). El binario (`piper/`), el
+modelo (`.onnx`) y `muestra.wav` no se versionan (`tools/tts/.gitignore:3-5`):
+en un checkout limpio se bajan con `python tools\tts\download_tts.py` y no
+existen hasta correrlo.
 
 ## Versión de Piper
 
@@ -53,16 +56,22 @@ tools/tts/
   synthesize_sample.py                 regenera muestra.wav
 ```
 
-`rb-audio` busca binario/modelo en `RUSTBALL_PIPER_BIN`/`RUSTBALL_PIPER_MODEL`,
-en `PATH`, en `%LOCALAPPDATA%\rustball\tts`, en `assets\tts` y en `tools\piper`.
-Esta instalación vive en `tools\tts`, así que **se configuran las variables de
-entorno** (no hizo falta tocar `rb-audio`).
+`rb-audio` busca el binario en `RUSTBALL_PIPER_BIN` y el modelo en
+`RUSTBALL_PIPER_MODEL` (esas variables tienen prioridad), después `piper` en
+`PATH` (sólo el binario), después `%LOCALAPPDATA%\rustball\tts` y después, en
+este orden, los subdirectorios del proyecto `tools\tts` (layout del repo),
+`assets\tts`, `tts` y `tools\piper` (legado), relativos al ejecutable y al
+directorio actual y a sus ancestros (`PIPER_SUBDIRS`,
+`crates/rb-audio/src/voice.rs:2627`; resolución en `piper_dirs`, `:2705`). Esta
+instalación vive en `tools\tts`, que es el primer subdirectorio que se prueba,
+así que las variables de entorno son opcionales dentro del repo y sirven para
+apuntar a otra ruta.
 
 ## Variables de entorno
 
 ```powershell
-$env:RUSTBALL_PIPER_BIN   = "E:\Projects\PES\PES 2017\rustball\tools\tts\piper\piper.exe"
-$env:RUSTBALL_PIPER_MODEL = "E:\Projects\PES\PES 2017\rustball\tools\tts\models\es_AR-daniela-high.onnx"
+$env:RUSTBALL_PIPER_BIN   = "F:\Projects\rustball\tools\tts\piper\piper.exe"
+$env:RUSTBALL_PIPER_MODEL = "F:\Projects\rustball\tools\tts\models\es_AR-daniela-high.onnx"
 $env:RUSTBALL_TTS        = "piper"   # opcional: "auto" (por defecto), "piper", "sapi" u "off"
 ```
 

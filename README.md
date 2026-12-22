@@ -1,6 +1,6 @@
 # Rustball
 
-Juego de fútbol en Rust para Windows, offline y con contenido propio: motor de
+Juego de fútbol en Rust para Windows y Linux, offline y con contenido propio: motor de
 partido, renderer, UI, audio y competiciones escritos desde cero en **8 crates**,
 sin motor externo. Equipos, jugadores, escudos y ligas se generan por código.
 
@@ -66,8 +66,9 @@ sin motor externo. Equipos, jugadores, escudos y ligas se generan por código.
   fluidez), órdenes por jugador y 5 presets tácticos.
 
 **Cancha y pantalla**
-- Ventana Win32 con presentación por software o GPU (wgpu), con fallback
-  automático al rasterizador si no hay GPU.
+- Ventana nativa con presentación por software o GPU (wgpu), con fallback
+  automático al rasterizador si no hay GPU: Win32 por FFI en Windows y `winit` +
+  `softbuffer` en Linux.
 - **Pantalla completa con resolución**: menú `F10` con las resoluciones del
   monitor, alternado con `F11`/`Alt+Enter`; arranca en fullscreen 720p y guarda
   la preferencia en `saves/display.json`.
@@ -93,7 +94,7 @@ cargo test --workspace --offline
 cargo run -p rb-app -- play
 ```
 
-La suite lista **2.910 tests** en los 8 crates (ver [STATUS.md](STATUS.md) para el
+La suite lista **2.922 tests** en los 8 crates (ver [STATUS.md](STATUS.md) para el
 desglose y las cifras verificadas del mundo de ejemplo).
 
 Otros comandos:
@@ -119,7 +120,7 @@ Clásico).
   `Ctrl` apuntado manual / amague · `C` cámara.
 - Combinaciones: `Q+S` pared · `Q+W` pase bombeado · `Q+A` centro anticipado ·
   doble `A` centro raso · `Shift+D` tiro colocado · `Q+D` vaselina.
-- Gamepad (XInput, hasta 2): `A` pase · `B` centro · `X` remate · `Y` filtrado ·
+- Gamepad (XInput en Windows, evdev en Linux; hasta 2 en partido): `A` pase · `B` centro · `X` remate · `Y` filtrado ·
   `LB` modificador · `RB` sprint · `LT` apuntado manual · `RT` tiro/freno ·
   stick derecho filigrana o cambio dirigido · vibración en los eventos del
   partido.
@@ -133,7 +134,15 @@ En multijugador el segundo bloque de teclado usa el numérico (`Num0` pasar,
 ## Requisitos
 
 - Rust estable (probado con 1.98.1).
-- Windows para la ventana (Win32 por FFI; el resto es portable).
+- Windows o Linux para la ventana. En Windows usa Win32 por FFI, salida
+  `waveOut` y XInput; en Linux usa `winit` + `softbuffer` (X11/Wayland; la
+  verificación de [docs/PORT_LINUX.md](docs/PORT_LINUX.md) se hizo en X11), GPU
+  por `wgpu` con handles nativos, audio ALSA por `dlopen` y gamepad por evdev.
+  El detalle verificado y los pendientes están en
+  [docs/PORT_LINUX.md](docs/PORT_LINUX.md).
+- En Linux, el gamepad necesita permiso de lectura de `/dev/input/event*`
+  (usuario en el grupo `input` o regla udev); sin eso simplemente no se
+  detecta ningún mando.
 
 ## Estructura
 
@@ -143,8 +152,8 @@ En multijugador el segundo bloque de teclado usa el numérico (`Num0` pasar,
 | `rb-data` | modelo editable (equipos, jugadores, competiciones, reglas, formaciones, estadios), posiciones secundarias, ciclo de vida (desarrollo, retiro y cantera), persistencia e importadores |
 | `rb-comp` | fixtures, tablas, llaves eliminatorias, temporada, formatos personalizados, draft, series y escalera |
 | `rb-sim` | simulación de partido (física, IA, reglas, set pieces, playbook, tanda, entrenamiento) |
-| `rb-render` | framebuffer software, cancha y estadio, HUD, sprites, ventana Win32 y presentación GPU (wgpu) |
-| `rb-audio` | síntesis de sonidos, mezcla, ambiente de tribuna y clima, salida waveOut |
+| `rb-render` | framebuffer software, cancha y estadio, HUD, sprites, ventana nativa (Win32 en Windows; `winit`/`softbuffer` en Linux) y presentación GPU (wgpu) |
+| `rb-audio` | síntesis de sonidos, mezcla, ambiente de tribuna y clima, salida waveOut (Windows) o ALSA (Linux) |
 | `rb-ui` | pantallas, modos offline, editor, carrera, Game Plan y playbook |
 | `rb-app` | binario `rustball`: bucle de juego en ventana, CLI, consola interactiva y animación en capas |
 
@@ -201,6 +210,12 @@ estadios, con verificación continua contra la suite de tests del workspace.
 ![Asignación del playbook de pelota parada](docs/media/playbook_assignment.png)
 
 ![Demo animada](docs/media/demo.gif)
+
+Las capturas de `docs/media/` son anteriores a la ampliación del mundo: muestran
+734 equipos / 70 torneos, mientras que el mundo actual tiene 938 equipos y 88
+competiciones. Se regeneran con
+`cargo run -p rb-app --offline -- snapshot target\shots_final` y la conversión de
+los BMP a PNG/GIF con Pillow (ver [docs/media/README.md](docs/media/README.md)).
 
 Más capturas en `docs/media/` y GIFs cortos en `docs/media/social/` (menú,
 táctica, pelota parada y festejo).

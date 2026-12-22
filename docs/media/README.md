@@ -3,6 +3,14 @@
 Capturas PNG del juego y GIFs cortos. Todo el contenido es propio: se genera
 desde el binario del juego y no hay assets de terceros.
 
+> **Aviso (21/12/2026):** las capturas y GIF actuales de esta carpeta son
+> anteriores a la ampliación del mundo. Los menús y las pantallas de
+> competición que muestran el estado del mundo dicen **734 equipos / 70 torneos**
+> (por ejemplo `menu_main.png` y `competition.png`), mientras que el mundo actual
+> tiene **938 equipos / 28 140 jugadores / 88 competiciones**
+> (`cargo run -p rb-app --offline -- demo`). Los archivos binarios no se editaron:
+> hay que regenerarlos con los comandos de la sección siguiente.
+
 ## Cómo se regenera
 
 ```powershell
@@ -14,6 +22,11 @@ Los BMP de `target\shots_final` se convierten a PNG con Pillow; `demo.gif` y los
 clips de `social/` se arman desde esos cuadros (y desde `motion/` para el
 partido). La verificación de que cada GIF abre con `n_frames > 1` también se hace
 con Pillow.
+
+Para refrescar las capturas con el mundo actual (938 equipos / 88 competiciones)
+se corre el mismo comando y se vuelven a convertir los BMP a PNG/GIF con Pillow.
+El comando escribe 239 BMP en la raíz de `target\shots_final` y una secuencia de
+40 cuadros en `motion/`.
 
 ## Capturas (`docs/media/*.png`)
 
@@ -51,6 +64,7 @@ pantallas de carrera: `career_academy.png` (cantera y desarrollo),
 pases) y `career_contracts.png` (contratos), además de `kits_overlay.png` con el
 panel de equipaciones sobre un cuadro de partido. Se arman con un estado de
 carrera determinista sobre el mundo de ejemplo (ver `snapshot_career` en
-`crates/rb-app/src/window_ui.rs`), así que se regeneran con el mismo comando. Los
+`crates/rb-app/src/window_ui.rs:5674`, invocado desde `snapshot` en `:4072`), así
+que se regeneran con el mismo comando. Los
 modos nuevos (amistoso 4v4, draft, escalera y torneo local) salen del mismo
 `snapshot` y viven en la tabla de capturas.

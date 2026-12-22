@@ -171,5 +171,16 @@ Todos cuelgan de `saves/`:
 - Carreras: `careers/<nombre>.json`.
 - Perfil local: `profile.json`.
 - Libro de playbook por equipo: `playbooks.txt`.
-- Preferencia de pantalla: `display.json`.
-- Preferencias de equipaciones: dentro de `display.json`.
+- Preferencia de pantalla: `display.json` (`crates/rb-app/src/display.rs:36`,
+  `DISPLAY_FILE`); también guarda las preferencias de equipaciones y la
+  asistencia del jugador humano.
+- Preferencias de audio: `audio.cfg` (`crates/rb-app/src/audio_settings.rs:13`,
+  `AUDIO_FILE`).
+- Botones del gamepad remapeados: `controls.json`
+  (`crates/rb-app/src/controls_config.rs:24`, `CONTROLS_FILE`).
+- Modos conectados: `draft.json`, `ladder.json` y `local.json`
+  (`crates/rb-ui/src/modes.rs:38-42`).
+- Planes de partido: `gameplans.txt` (`crates/rb-ui/src/gameplan.rs:1422`).
+- Autoguardado de la consola: `autosave.json` (`crates/rb-app/src/cli.rs:392`).
+- Progreso de competición en curso: `seasons/competition_<id>.json`
+  (`crates/rb-app/src/window_ui.rs`).
