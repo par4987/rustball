@@ -1,6 +1,6 @@
 # Changelog · Rustball
 
-Evolución del proyecto a partir de su historial de git: **193 commits** entre el
+Evolución del proyecto a partir de su historial de git: **196 commits** entre el
 11 y el 21 de diciembre de 2026. Cada viñeta se puede rastrear a un commit (hash
 corto entre paréntesis); dentro de cada área el orden va de lo más viejo a lo
 más nuevo. Los commits que mezclaban varios frentes se citan completos en el
@@ -324,6 +324,11 @@ catálogo de documentos, en [docs/INDEX.md](docs/INDEX.md).
 - Empaquetado Linux: `rustball.desktop` con `Version=1.5` (usa `Keywords`, del
   spec 1.1+, y appimagetool rechazaba `Version=1.0`) y `build.sh` con bit de
   ejecución (PR #5) (ab948fa) (9eb7bba).
+- Port a main de los arreglos vigentes del PR #4: gamepad Linux robusto
+  (`SYN_DROPPED`, hat+dpad por OR, resta en i64, reescaneo por tiempo),
+  C-string en dlopen, `TTS_TIMEOUT_MS` sólo Windows; y en el frontend Shift que
+  no queda pegado, equipaciones persistidas al cerrar el overlay, marcador real
+  al abandonar un partido y refresco de mandos en la pausa (a6981a6).
 
 El vendor de dependencias y las herramientas locales de reversing no se
 versionan (ver `.gitignore`), así que no aparecen en el historial.
@@ -385,6 +390,7 @@ versionan (ver `.gitignore`), así que no aparecen en el historial.
 - Sincronización con el código actual: Linux ya implementado, módulos reales de
   rb-ui y rb-app, empaquetado y TTS (519944b).
 - Contadores (2925 tests) y últimos commits en el CHANGELOG (61dbb47).
+- Contadores (2936 tests) y últimos commits en el CHANGELOG (d3c41fb).
 
 ### Pruebas y calidad
 
@@ -411,12 +417,14 @@ versionan (ver `.gitignore`), así que no aparecen en el historial.
 - Soak sin avisos de clippy y docs sin enlaces rotos (e87c51e).
 - QA visual del remapeo de botones: capturas `pad_mapping` y
   `pad_mapping_capture` (2057b1e).
+- Tests: los temporales van a `target/tmp` vía `rb_core::testing::tmp_root()` en
+  vez de depender de `%TEMP%` (41e77e3).
 
 ## Estado
 
 - **Juego completo offline**, en Rust y con 8 crates propios (motor, datos,
   competiciones, render, audio, UI y app), sin motor externo. [STATUS.md](STATUS.md)
-  reporta 2936 tests, 938 equipos, 28 140 jugadores y 88 competiciones.
+  reporta 2937 tests, 938 equipos, 28 140 jugadores y 88 competiciones.
 - **Windows y Linux**: corre en Windows y, tras el port integrado en tres PRs
   (f50797e, ca38041, 8f650a4), en Linux con ventana, GPU, audio y gamepad; el
   detalle está en [docs/PORT_LINUX.md](docs/PORT_LINUX.md).
