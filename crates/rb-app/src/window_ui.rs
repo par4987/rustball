@@ -182,13 +182,11 @@ pub fn run(world: World, max_frames: Option<u32>) -> io::Result<()> {
     // arrancar mandan los dueños (display.json y audio.cfg).
     sync_world_settings(&mut state.world.settings, &display, &audio_config);
     // Ya sincronizado, el espejo dice lo mismo que los dueños.
-    let sound_enabled = state.world.settings.sound_enabled;
-    let music_enabled = state.world.settings.music_enabled;
-    audio.set_muted(max_frames.is_some() || !sound_enabled);
+    audio.set_muted(max_frames.is_some() || !state.world.settings.sound_enabled);
     audio.apply_config(&audio_config);
     // Los ajustes guardados del relato (incluida la voz) valen desde el menú.
     apply_commentary_audio(display.commentary, &mut audio);
-    if music_enabled {
+    if menu_music_enabled(&audio_config) {
         audio.start_menu_music();
     }
 
@@ -462,7 +460,7 @@ pub fn run(world: World, max_frames: Option<u32>) -> io::Result<()> {
                                     &mut audio,
                                     launch,
                                 )?;
-                                if music_enabled {
+                                if menu_music_enabled(&audio_config) {
                                     audio.start_menu_music();
                                 }
                             }
@@ -493,7 +491,7 @@ pub fn run(world: World, max_frames: Option<u32>) -> io::Result<()> {
                         audio.play(Sound::UiMove);
                     }
                     // Si se volvió de un partido/entrenamiento, retoma la música.
-                    if music_enabled {
+                    if menu_music_enabled(&audio_config) {
                         audio.start_menu_music();
                     }
                 }
@@ -658,7 +656,7 @@ pub fn run(world: World, max_frames: Option<u32>) -> io::Result<()> {
                         if state.cursor != cursor_before {
                             audio.play(Sound::UiMove);
                         }
-                        if music_enabled {
+                        if menu_music_enabled(&audio_config) {
                             audio.start_menu_music();
                         }
                     }
@@ -13103,6 +13101,8 @@ fn intent_payload(kind: IntentKind, input: &PlayerInput) -> PlayerInput {
         IntentKind::Pass => {
             payload.pass = true;
             payload.pass_kind = input.pass_kind;
+            // La potencia cargada también se conserva si el pase espera en el buffer.
+            payload.pass_power = input.pass_power;
         }
         IntentKind::Through => payload.through = true,
         IntentKind::Shoot => {
@@ -13118,6 +13118,7 @@ fn intent_payload(kind: IntentKind, input: &PlayerInput) -> PlayerInput {
 /// Quita de la entrada inmediata las acciones que quedaron en el buffer.
 fn strip_buffered_actions(input: &mut PlayerInput) {
     input.pass = false;
+    input.pass_power = 0.0;
     input.through = false;
     input.shoot = false;
     input.tackle = false;
@@ -13780,6 +13781,14 @@ fn play_match(
     // Perfil de control activo del partido (se rota con `P` o `Back`).
     let mut profile = ControlProfile::default();
     let mut pad_shoot_hold = [0.0f32; 2];
+    // Carga del pase: mantener apretado el botón de pase acumula potencia y el
+    // pase sale al soltarlo (modelo PES). Se guarda la acción ya resuelta (con
+    // sus modificadores) del toque que inició la carga.
+    let mut pass_hold = [0.0f32; rb_sim::MAX_HUMAN_SLOTS];
+    let mut pass_pending: [Option<(rb_ui::KeyboardBlock, PlayerInput)>; rb_sim::MAX_HUMAN_SLOTS] =
+        [None; rb_sim::MAX_HUMAN_SLOTS];
+    let mut pad_pass_hold = [0.0f32; 2];
+    let mut pad_pass_pending: [Option<PlayerInput>; 2] = [None; 2];
     let two_keyboards = controls.two_keyboards();
     let mut event_index = 0usize;
     let mut feed: Vec<(String, f32)> = Vec::new();
@@ -14026,6 +14035,10 @@ fn play_match(
                             Key::Escape => {
                                 pause = Some(PauseMenu::in_match(world, &engine));
                                 shoot_hold = [0.0; rb_sim::MAX_HUMAN_SLOTS];
+                                pass_pending = [None; rb_sim::MAX_HUMAN_SLOTS];
+                                pass_hold = [0.0; rb_sim::MAX_HUMAN_SLOTS];
+                                pad_pass_pending = [None; 2];
+                                pad_pass_hold = [0.0; 2];
                                 input_buffer.clear_all();
                             }
                             Key::M => audio.set_muted(!audio.is_muted()),
@@ -14064,6 +14077,10 @@ fn play_match(
                             }
                             pause = Some(PauseMenu::in_match(world, &engine));
                             shoot_hold = [0.0; rb_sim::MAX_HUMAN_SLOTS];
+                            pass_pending = [None; rb_sim::MAX_HUMAN_SLOTS];
+                            pass_hold = [0.0; rb_sim::MAX_HUMAN_SLOTS];
+                            pad_pass_pending = [None; 2];
+                            pad_pass_hold = [0.0; 2];
                             input_buffer.clear_all();
                         }
                         Key::Enter => {
@@ -14216,19 +14233,51 @@ fn play_match(
                                 let move_dir = Vec2::new(axes.x as f32, axes.y as f32);
                                 let input =
                                     action_input(actions, move_dir, &mut queued_switch_dir[slot]);
-                                route_input(
-                                    &mut engine,
-                                    &mut input_buffer,
-                                    slot,
-                                    input,
-                                    visual_time,
-                                );
+                                // El pase se dispara al soltar la tecla: mientras
+                                // se mantiene se carga la potencia (modelo PES).
+                                // Amague, pared y acciones de arquero siguen
+                                // siendo inmediatos.
+                                if should_defer_pass(&actions) {
+                                    pass_pending[slot] = Some((block, input));
+                                    pass_hold[slot] = 0.0;
+                                } else {
+                                    route_input(
+                                        &mut engine,
+                                        &mut input_buffer,
+                                        slot,
+                                        input,
+                                        visual_time,
+                                    );
+                                }
                             }
                         }
                     }
                 }
                 InputEvent::KeyUp(key) => {
                     pressed.remove(&key);
+                    // Pase cargado: al soltar la tecla sale con la potencia
+                    // acumulada. Si el juego está en pausa o terminado se
+                    // descarta el pase pendiente.
+                    for slot in 0..rb_sim::MAX_HUMAN_SLOTS {
+                        let Some((block, mut input)) = pass_pending[slot] else {
+                            continue;
+                        };
+                        let pass_key = match block {
+                            rb_ui::KeyboardBlock::Main => profile.key_pass(),
+                            rb_ui::KeyboardBlock::Numpad => NUMPAD_PASS,
+                        };
+                        if key != pass_key {
+                            continue;
+                        }
+                        pass_pending[slot] = None;
+                        let charge = pass_charge(pass_hold[slot]);
+                        pass_hold[slot] = 0.0;
+                        if pause.is_some() || engine.finished() {
+                            continue;
+                        }
+                        input.pass_power = charge;
+                        route_input(&mut engine, &mut input_buffer, slot, input, visual_time);
+                    }
                 }
                 InputEvent::MouseMove { x, y } => {
                     mouse = (x, y);
@@ -14504,6 +14553,12 @@ fn play_match(
                 // Movimiento y carga de remate de cada ranura humana, según su
                 // dispositivo (bloque de teclado o gamepad).
                 let mut move_dirs = [Vec2::ZERO; rb_sim::MAX_HUMAN_SLOTS];
+                // La carga del pase crece mientras se mantiene la tecla.
+                for slot in 0..rb_sim::MAX_HUMAN_SLOTS {
+                    if pass_pending[slot].is_some() {
+                        pass_hold[slot] = (pass_hold[slot] + dt).min(PASS_CHARGE_SECONDS);
+                    }
+                }
                 for seat in seats {
                     let slot = seat.slot;
                     let device = controls.device_for_slot(slot).unwrap_or_default();
@@ -14619,7 +14674,25 @@ fn play_match(
                         }
                         let input =
                             action_input(actions, move_dirs[slot], &mut queued_switch_dir[slot]);
-                        route_input(&mut engine, &mut input_buffer, slot, input, visual_time);
+                        // El pase del gamepad se dispara al soltar el botón,
+                        // con la potencia acumulada mientras se mantiene.
+                        if should_defer_pass(&actions) {
+                            pad_pass_pending[index] = Some(input);
+                            pad_pass_hold[index] = 0.0;
+                        } else {
+                            route_input(&mut engine, &mut input_buffer, slot, input, visual_time);
+                        }
+                    }
+                    if let Some(mut input) = pad_pass_pending[index] {
+                        if now.is_down(profile.pad_layout().pass) {
+                            pad_pass_hold[index] =
+                                (pad_pass_hold[index] + dt).min(PASS_CHARGE_SECONDS);
+                        } else {
+                            pad_pass_pending[index] = None;
+                            input.pass_power = pass_charge(pad_pass_hold[index]);
+                            pad_pass_hold[index] = 0.0;
+                            route_input(&mut engine, &mut input_buffer, slot, input, visual_time);
+                        }
                     }
                     if profile.pad_shoot_held(now) {
                         if !pad_shoot_cancelled[index] {
@@ -14658,6 +14731,10 @@ fn play_match(
                     if now.buttons.start && !previous.buttons.start && pause.is_none() {
                         pause = Some(PauseMenu::in_match(world, &engine));
                         shoot_hold = [0.0; rb_sim::MAX_HUMAN_SLOTS];
+                        pass_pending = [None; rb_sim::MAX_HUMAN_SLOTS];
+                        pass_hold = [0.0; rb_sim::MAX_HUMAN_SLOTS];
+                        pad_pass_pending = [None; 2];
+                        pad_pass_hold = [0.0; 2];
                         input_buffer.clear_all();
                     }
                     pad_states[index] = now;
@@ -14744,6 +14821,10 @@ fn play_match(
                         if pause.is_none() {
                             pause = Some(PauseMenu::halftime());
                             shoot_hold = [0.0; rb_sim::MAX_HUMAN_SLOTS];
+                            pass_pending = [None; rb_sim::MAX_HUMAN_SLOTS];
+                            pass_hold = [0.0; rb_sim::MAX_HUMAN_SLOTS];
+                            pad_pass_pending = [None; 2];
+                            pad_pass_hold = [0.0; 2];
                             input_buffer.clear_all();
                         }
                     }
@@ -15051,11 +15132,13 @@ fn play_match(
                 .rev()
                 .map(|frame| frame.ball)
                 .collect();
-            // Potencia que se muestra bajo el cursor: la carga de remate de la
-            // ranura 1 (teclado o gamepad) o la de la pelota parada en curso.
+            // Potencia que se muestra bajo el cursor: la carga de remate o de
+            // pase de la ranura 1 (teclado o gamepad), o la de la pelota parada.
             let hud_power = (shoot_hold[0] / 0.8)
                 .clamp(0.0, 1.0)
                 .max((pad_shoot_hold[0] / 0.8).clamp(0.0, 1.0))
+                .max(pass_charge(pass_hold[0]))
+                .max(pass_charge(pad_pass_hold[0]))
                 .max(set_piece_controls.charge(0));
             render_match(
                 fb,
@@ -15159,7 +15242,9 @@ fn play_match(
             draw_subtitles(fb, narrative_session.feed(), commentary, set_piece_panel_top);
         }
 
-        // Barras de potencia de remate (una por ranura humana).
+        // Barras de potencia de remate (con el color de la ranura) y de pase
+        // cargado (celeste), una por ranura humana. La del pase se dibuja 22 px
+        // arriba para no tapar la del remate si se cargan a la vez.
         if pause.is_none() {
             for (slot, hold) in shoot_hold.iter().enumerate() {
                 if *hold <= 0.0 {
@@ -15167,20 +15252,18 @@ fn play_match(
                 }
                 let (r, g, b) = rb_ui::slot_color(slot);
                 let tint = Color::rgb(r, g, b);
-                let width = 320;
-                let height = 16;
-                let x = (fb.width() as i32 - width) / 2;
-                let y = fb.height() as i32 - 64 - slot as i32 * 24;
-                fb.fill_rounded_rect(x, y, width, height, 4, Color::rgb(20, 24, 28));
                 let fill = (*hold / 0.8).clamp(0.0, 1.0);
                 let color = Color::rgb(20, 20, 20).lerp(tint, 0.35 + fill * 0.65);
-                fb.fill_rect(
-                    x + 3,
-                    y + 3,
-                    ((width - 6) as f32 * fill) as i32,
-                    height - 6,
-                    color,
-                );
+                draw_charge_bar(fb, fb.height() as i32 - 64 - slot as i32 * 24, fill, color);
+            }
+            for (slot, hold) in pass_hold.iter().enumerate() {
+                if *hold <= 0.0 {
+                    continue;
+                }
+                let fill = pass_charge(*hold);
+                let color = Color::rgb(20, 20, 20)
+                    .lerp(Color::rgb(90, 200, 255), 0.35 + fill * 0.65);
+                draw_charge_bar(fb, fb.height() as i32 - 86 - slot as i32 * 24, fill, color);
             }
         }
 
@@ -15247,12 +15330,22 @@ fn play_match(
                 if let Some(rect) = crate::hud_rules::event_feed_rect(fb, &feed) {
                     extra.push(rect);
                 }
-                // Barras de potencia de remate (una por ranura humana).
+                // Barras de potencia de remate y de pase (una por ranura humana).
                 for (slot, hold) in shoot_hold.iter().enumerate() {
                     if *hold > 0.0 {
                         extra.push((
                             (fb.width() as i32 - 320) / 2,
                             fb.height() as i32 - 64 - slot as i32 * 24,
+                            320,
+                            16,
+                        ));
+                    }
+                }
+                for (slot, hold) in pass_hold.iter().enumerate() {
+                    if *hold > 0.0 {
+                        extra.push((
+                            (fb.width() as i32 - 320) / 2,
+                            fb.height() as i32 - 86 - slot as i32 * 24,
                             320,
                             16,
                         ));
@@ -15315,8 +15408,22 @@ fn play_match(
     })
 }
 
+/// ¿La música del menú está habilitada ahora mismo?
+///
+/// Se consulta el estado efectivo (`AudioConfig`, dueño del audio) y no una
+/// copia tomada al arrancar: si el usuario destilda «Música» desde F10 o
+/// silencia ese bus, el cambio vale en el acto, y si la vuelve a habilitar la
+/// música del menú arranca sin reiniciar el juego.
+fn menu_music_enabled(audio_config: &rb_audio::AudioConfig) -> bool {
+    !audio_config.muted(AudioBus::Music)
+}
+
 /// Duración del cartel de presentación antes del partido, en segundos.
 const MATCH_INTRO_SECONDS: f32 = 2.5;
+
+/// Segundos que hay que mantener el botón de pase para llegar a la potencia
+/// máxima del medidor (el pase automático es la potencia mínima).
+const PASS_CHARGE_SECONDS: f32 = 0.55;
 
 /// Un frame guardado para la repetición de un gol.
 #[derive(Debug, Clone)]
@@ -18236,6 +18343,37 @@ fn gpu_post_for_match(engine: &MatchEngine) -> rb_render::gpu::GpuPostParams {
         .with_bloom(0.35)
 }
 
+/// Barra horizontal centrada del medidor de carga (remate o pase).
+///
+/// `fill` va de 0 a 1; la usan tanto las barras de teclado de `play_match`
+/// como las de la carga de pase.
+fn draw_charge_bar(fb: &mut Framebuffer, y: i32, fill: f32, color: Color) {
+    let width = 320;
+    let height = 16;
+    let x = (fb.width() as i32 - width) / 2;
+    fb.fill_rounded_rect(x, y, width, height, 4, Color::rgb(20, 24, 28));
+    fb.fill_rect(
+        x + 3,
+        y + 3,
+        ((width - 6) as f32 * fill.clamp(0.0, 1.0)) as i32,
+        height - 6,
+        color,
+    );
+}
+
+/// Segundos que lleva mantenido el botón de pase → potencia 0..1.
+fn pass_charge(hold: f32) -> f32 {
+    (hold / PASS_CHARGE_SECONDS).clamp(0.0, 1.0)
+}
+
+/// ¿El pase de esta acción se dispara al soltar el botón para cargar potencia?
+///
+/// El amague, la pared y las acciones del arquero tienen prioridad en el
+/// motor y se disparan en el acto; el pase común espera al soltado.
+fn should_defer_pass(actions: &ActionSet) -> bool {
+    actions.pass && !actions.fake && !actions.one_two && actions.keeper.is_none()
+}
+
 // Punto de entrada del dibujo del partido: todo el contexto va explícito.
 #[allow(clippy::too_many_arguments)]
 fn render_match(
@@ -21072,7 +21210,7 @@ fn render_training(
         panel_w + 24,
         panel_h,
         Color::rgb(8, 14, 18),
-        0.80,
+        0.92,
     );
     fb.draw_rect(
         panel_x,
@@ -24857,6 +24995,24 @@ mod tests {
     }
 
     #[test]
+    fn buffered_pass_keeps_its_charge() {
+        let input = PlayerInput {
+            pass: true,
+            pass_power: 0.75,
+            ..Default::default()
+        };
+        let payload = intent_payload(IntentKind::Pass, &input);
+        assert!(payload.pass);
+        assert_eq!(payload.pass_power, 0.75);
+        // La entrada inmediata pierde la acción que quedó en el buffer, y con
+        // ella la carga: el pase no sale dos veces.
+        let mut immediate = input;
+        strip_buffered_actions(&mut immediate);
+        assert!(!immediate.pass);
+        assert_eq!(immediate.pass_power, 0.0);
+    }
+
+    #[test]
     fn halftime_panel_records_the_talk_and_resumes() {
         let mut engine = engine_for_pause();
         engine.phase = rb_sim::MatchPhase::HalfTime;
@@ -26153,6 +26309,35 @@ mod tests {
         let input = action_input(actions, Vec2::ZERO, &mut queued);
         assert!(!input.switch);
         assert_eq!(queued, MoveAxes { x: 0, y: -1 });
+    }
+
+    #[test]
+    fn pass_charge_maps_hold_to_power() {
+        assert_eq!(pass_charge(0.0), 0.0);
+        assert!((pass_charge(PASS_CHARGE_SECONDS / 2.0) - 0.5).abs() < 1e-5);
+        assert_eq!(pass_charge(PASS_CHARGE_SECONDS), 1.0);
+        assert_eq!(pass_charge(PASS_CHARGE_SECONDS * 3.0), 1.0);
+        // El pase simple se difiere hasta soltar el botón; amague, pared y
+        // acciones de arquero tienen prioridad y se disparan en el acto.
+        let pass = ActionSet {
+            pass: true,
+            ..ActionSet::NONE
+        };
+        assert!(should_defer_pass(&pass));
+        assert!(should_defer_pass(&ActionSet {
+            pass_kind: rb_sim::PassKind::Lofted,
+            ..pass
+        }));
+        assert!(!should_defer_pass(&ActionSet { fake: true, ..pass }));
+        assert!(!should_defer_pass(&ActionSet {
+            one_two: true,
+            ..pass
+        }));
+        assert!(!should_defer_pass(&ActionSet {
+            keeper: Some(rb_sim::KeeperAction::Punt),
+            ..pass
+        }));
+        assert!(!should_defer_pass(&ActionSet::NONE));
     }
 
     #[test]

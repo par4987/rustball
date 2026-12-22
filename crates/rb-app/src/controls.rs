@@ -27,37 +27,42 @@
 //!
 //! # Perfil `PES` (esquema Tipo 1 de PES 2018 en PC) · por defecto
 //!
-//! Teclado fiel al esquema **Tipo 1** por defecto de PES 2018 en PC:
+//! Teclado fiel al esquema **Tipo 1** por defecto de PES 2018 en PC
+//! (`S` = pase raso, `D` = pase bombeado, `A` = remate, `W` = pase al hueco):
 //!
 //! | Función PES | Tecla | Acción en Rustball |
 //! |---|---|---|
 //! | Mover | flechas | `move_dir` |
-//! | A (cruz) | `S` | `pass` con pelota / `tackle` sin ella |
-//! | B (círculo) | `A` | `pass` con pelota / `tackle` sin ella |
-//! | X (cuadrado) | `D` | `shoot` con carga / `second_press` defendiendo |
+//! | A (cruz) | `S` | `pass` con pelota (mantener carga la potencia) / `tackle` sin ella |
+//! | B (círculo) | `D` | `pass` bombeado (`PassKind::Lofted`) con pelota / `tackle` sin ella |
+//! | X (cuadrado) | `A` | `shoot` con carga / `second_press` defendiendo |
 //! | Y (triángulo) | `W` | `through` / `keeper Rush` si el arquero sale |
 //! | LB (L1) | `Q` | `switch` defendiendo; modificador atacando |
 //! | RB (R1) | `E` | `sprint`; con `Shift` supercancelación |
-//! | LT (L2) | `Ctrl` | apuntado manual / pase raso / amague |
+//! | LT (L2) | `Ctrl` | apuntado manual / pase raso |
 //! | RT (R2) | `Shift` | modificador de tiro, freno y control cerrado |
 //! | Stick derecho | `T/G/F/H` (arriba/abajo/izq/der) | `skill` atacando / `switch` defendiendo |
 //! | Tácticas | `Z/X/C/V` | `Z`/`X`/`V` sin acción; `C` es cámara |
 //!
 //! Combinaciones:
-//! - `Q+S` pared (uno-dos), `Q+W` pase bombeado medido, `Q+A` centro
-//!   anticipado, doble `A` centro raso.
+//! - `S` mantenida: medidor de potencia del pase; al soltar, el pase sale con
+//!   esa fuerza. Un toque es el pase automático calibrado a la distancia del
+//!   receptor.
+//! - `Q+S` pared (uno-dos), `Q+W` pase bombeado medido, `Q+D` centro
+//!   anticipado, doble `D` centro raso.
 //! - `Shift+S` pase conducido, `Ctrl+S` pase raso + apuntado manual.
-//! - `Shift+D` tiro colocado ([`ShotKind::Low`]), `Q+D` vaselina
+//! - `Shift+A` tiro colocado ([`ShotKind::Low`]), `Q+A` vaselina
 //!   ([`ShotKind::Chip`]); si se mantienen `Q` y `Shift` gana la vaselina.
 //! - `Ctrl` con pase o tiro: apuntado manual. `Shift+flechas`: control
 //!   cerrado; `Shift` solo: freno en seco. `E+Shift`: supercancelación.
-//! - `D` sin pelota: pedir presión al segundo jugador.
-//! - Arquero con balón: `S` saque con la mano, `W` al hueco, `D` volea larga,
+//! - `A` sin pelota: pedir presión al segundo jugador.
+//! - Arquero con balón: `S` saque con la mano, `W` al hueco, `A` volea larga,
 //!   `E` suelta el balón; sin balón `W` sale a cortar.
 //!
-//! Gamepad: mismo esquema (A pase, B centro, X remate, Y hueco, `LB`
-//! modificador, `RB` sprint, `LT` apuntado manual, `RT` tiro/freno/control
-//! cerrado, stick derecho filigrana o cambio dirigido).
+//! Gamepad: mismo esquema (A pase raso, B pase bombeado, X remate, Y hueco,
+//! `LB` modificador, `RB` sprint, `LT` apuntado manual, `RT` tiro/freno/control
+//! cerrado, stick derecho filigrana o cambio dirigido). Mantener apretado A o
+//! B carga la potencia del pase.
 //!
 //! # Perfil `Clásico` (el mapeo histórico, opcional)
 //!
@@ -416,10 +421,11 @@ pub mod pes {
     pub const MOVE_LEFT: Key = Key::Left;
     pub const MOVE_RIGHT: Key = Key::Right;
 
-    // Botones frontales: S=A, A=B, D=X, W=Y.
+    // Botones frontales según el esquema Tipo 1 de PES 2018 en PC:
+    // S = A (pase raso), D = B (pase bombeado), A = X (remate), W = Y (hueco).
     pub const BUTTON_A: Key = Key::S;
-    pub const BUTTON_B: Key = Key::A;
-    pub const BUTTON_X: Key = Key::D;
+    pub const BUTTON_B: Key = Key::D;
+    pub const BUTTON_X: Key = Key::A;
     pub const BUTTON_Y: Key = Key::W;
 
     // Hombros y gatillos: LB=Q, RB=E, LT=Ctrl, RT=Shift.
@@ -717,10 +723,10 @@ const CLASSIC_HELP: &[&str] = &[
 
 /// Ayuda del HUD por perfil: resumen de acciones de ataque, defensa y arquero.
 const PES_HELP: &[&str] = &[
-    "PES · flechas mover · E sprint · S pasar/presionar · A centro/barrida · W hueco · D rematar · Q cambiar · T/F/G/H stick",
-    "Pase: Q+S pared · Q+W bombeado · Q+A centro anticipado · Shift+S conducido · Ctrl+S raso+apuntado · doble A centro raso",
-    "Tiro: Shift+D colocado · Q+D vaselina · amague S+D · Ctrl apuntado manual · Shift+flechas control cerrado · Shift solo freno · E+Shift supercancel",
-    "Defensa: D segundo jugador · T/F/G/H cambio dirigido · Arquero: S mano · W hueco · D volea · E suelta · W salida",
+    "PES · flechas mover · E sprint · S pasar/presionar · D pase bombeado/barrida · A rematar · W hueco · Q cambiar · T/F/G/H stick",
+    "Pase: mantener S carga potencia · Q+S pared · Q+D centro anticipado · doble D centro raso · Q+W bombeado · Shift+S conducido · Ctrl+S raso+apuntado",
+    "Tiro: Shift+A colocado · Q+A vaselina · amague S+A · Ctrl apuntado manual · Shift+flechas control cerrado · Shift solo freno · E+Shift supercancel",
+    "Defensa: A segundo jugador · T/F/G/H cambio dirigido · Arquero: S mano · W hueco · A volea · E suelta · W salida",
 ];
 
 impl ControlProfile {
@@ -895,11 +901,17 @@ impl ControlProfile {
                 },
                 _ => {
                     match key {
-                        // A (cruz) y B (círculo): con pelota son pase; sin
-                        // pelota, presión y quite. El motor resuelve el
-                        // contexto por posesión.
-                        pes::BUTTON_A | pes::BUTTON_B => {
+                        // A (cruz): pase raso con pelota; sin pelota, presión
+                        // y quite. El motor resuelve el contexto por posesión.
+                        pes::BUTTON_A => {
                             actions.set(ControlAction::Pass);
+                            actions.set(ControlAction::Tackle);
+                        }
+                        // B (círculo): pase bombeado con pelota; sin pelota,
+                        // barrida. El doble toque y el modificador LB lo
+                        // convierten en centro raso o anticipado.
+                        pes::BUTTON_B => {
+                            actions.set(ControlAction::PassLofted);
                             actions.set(ControlAction::Tackle);
                         }
                         // Y (triángulo): pase al hueco.
@@ -1106,7 +1118,7 @@ impl ControlProfile {
     pub fn key_shoot_label(self) -> &'static str {
         match self {
             ControlProfile::Classic => "J",
-            ControlProfile::Pes => "D",
+            ControlProfile::Pes => "A",
         }
     }
 
@@ -1392,8 +1404,14 @@ impl ControlProfile {
                 }
             }
             ControlProfile::Pes => {
-                if pressed(pass) || pressed(P::B) {
+                if pressed(pass) {
                     actions.set(ControlAction::Pass);
+                    if matches!(context, KeyContext::Defending | KeyContext::KeeperRush) {
+                        actions.set(ControlAction::Tackle);
+                    }
+                }
+                if pressed(P::B) {
+                    actions.set(ControlAction::PassLofted);
                     if matches!(context, KeyContext::Defending | KeyContext::KeeperRush) {
                         actions.set(ControlAction::Tackle);
                     }
