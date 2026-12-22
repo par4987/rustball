@@ -920,6 +920,10 @@ struct PendingPenalty {
     /// Ya se tiró la suerte de atajada: el remate sigue de largo hasta el gol o
     /// la salida, sin volver a evaluar guantes.
     save_checked: bool,
+    /// Posición lateral del arquero en el instante del remate (m): la cobertura
+    /// del penal se mide desde donde estaba parado, no de dónde termina su
+    /// impulso.
+    keeper_y: f32,
 }
 
 /// Foto del ataque en el instante del toque de un compañero, para juzgar el
@@ -5506,8 +5510,14 @@ impl MatchEngine {
                     return true;
                 }
                 // Rival a menos de 2 m: demora el reinicio (amarilla, Ley 12).
+                // La amonestación se muestra una sola vez por lateral: si en
+                // el reintento el rival sigue dentro de los 2 m (la IA no se
+                // repliega entre reintentos), el lateral se repite sin sumar
+                // otra amarilla, que sería una expulsión por la misma posición.
                 if let Some(rival) = self.encroaching_rival(team, 2.0) {
-                    self.show_card(1 - team, rival, CardDecision::Yellow, CardReason::Foul);
+                    if self.restart_retakes == 0 {
+                        self.show_card(1 - team, rival, CardDecision::Yellow, CardReason::Foul);
+                    }
                     self.retake_restart(RestartKind::ThrowIn, team, false);
                     return true;
                 }
@@ -5649,6 +5659,9 @@ impl MatchEngine {
                     team,
                     situation: self.penalty_situation_for(team, Some(taker)),
                     save_checked: false,
+                    keeper_y: keeper
+                        .map(|k| self.teams[keeper_team].players[k].pos.y)
+                        .unwrap_or(self.pitch.center().y),
                 });
                 let distance = pos.distance(goal);
                 let penalty_scale =
@@ -10519,9 +10532,9 @@ impl MatchEngine {
             }
         }
         // Segunda amarilla con criterio: al jugador que ya está amonestado no
-        // se lo expulsa por una falta menor (temeraria común o persistencia).
-        // El árbitro guarda la segunda amarilla para una infracción clara
-        // (SPA, DOGSO, disidencia, plancha por detrás o juego brusco): así una
+        // se lo expulsa por una falta menor (temeraria común, ataque prometedor
+        // o persistencia). El árbitro guarda la segunda amarilla para una
+        // infracción clara (DOGSO, disidencia o juego brusco grave): así una
         // expulsión significa algo y no cae por acumulación de roces.
         if decision == CardDecision::Yellow
             && self.teams[team].players[player].yellow_cards > 0
@@ -10707,12 +10720,12 @@ impl MatchEngine {
 
     /// ¿La amarilla es "blanda" (no justifica una segunda amarilla y expulsión)?
     ///
-    /// Son las faltas menores: entrada temeraria común, ataque prometedor
-    /// cortado o reiteración de faltas leves. Una infracción clara (DOGSO,
-    /// disidencia, plancha por detrás o fuerza excesiva) sí puede ser segunda
-    /// amarilla.
+    /// Son las faltas menores: entrada temeraria común (incluida la barrida por
+    /// detrás sin fuerza excesiva), ataque prometedor cortado o reiteración de
+    /// faltas leves. Una infracción clara (DOGSO, disidencia o fuerza excesiva)
+    /// sí puede ser segunda amarilla.
     fn soft_second_yellow(ctx: &FoulContext) -> bool {
-        !ctx.dogso && !ctx.dissent && !ctx.excessive_force && !(ctx.sliding && ctx.from_behind)
+        !ctx.dogso && !ctx.dissent && !ctx.excessive_force
     }
 
     /// Motivo visible de la tarjeta decidida para una falta.
@@ -12522,9 +12535,10 @@ impl MatchEngine {
     ///
     /// Se evalúa una sola vez, cuando el balón llega a la zona del arquero: se
     /// proyecta el remate sobre la línea del arco y se combinan la distancia al
-    /// guante, la potencia, los reflejos y el palo elegido (misma fórmula de
-    /// bonus que la tanda). Si no hay atajada, el remate sigue su curso hasta el
-    /// gol o la salida.
+    /// guante desde la posición del arquero al remate, la potencia, los reflejos
+    /// y el palo elegido (misma fórmula de bonus que la tanda; el arquero humano
+    /// pesa más que la IA, que adivina). Si no hay atajada, el remate sigue su
+    /// curso hasta el gol o la salida.
     fn check_penalty_save(&mut self) {
         let Some(pending) = self.pending_penalty else {
             return;
@@ -12563,11 +12577,23 @@ impl MatchEngine {
         let cross_height =
             (self.ball.height + self.ball.vertical_velocity * time - 0.5 * gravity * time * time)
                 .max(0.0);
-        let gap = (cross_y - keeper_pos.y).abs();
+        // La cobertura se mide desde la posición del arquero al remate: la
+        // estirada suma por su lado (bonus de abajo), no por arrastrar el
+        // cuerpo más allá del palo.
+        let gap = (cross_y - pending.keeper_y).abs();
         let aim_norm = ((cross_y - goal_y) / (self.pitch.goal_width / 2.0)).clamp(-1.5, 1.5);
         // El palo ayuda, pero no tanto como para que la estirada pese más que la
-        // potencia y la puntería del remate.
-        let dive_bonus = shootout_dive_bonus(self.penalty_keeper_dive, Vec2::new(0.0, aim_norm)) * 0.5;
+        // potencia y la puntería del remate. El arquero humano elige la
+        // estirada a conciencia; la IA adivina el palo, así que su bonus pesa
+        // menos.
+        let keeper_is_human = !self.human_slots_for_team(1 - pending.team).is_empty();
+        let dive_weight = if keeper_is_human {
+            PENALTY_HUMAN_KEEPER_DIVE_WEIGHT
+        } else {
+            PENALTY_AI_KEEPER_DIVE_WEIGHT
+        };
+        let dive_bonus =
+            shootout_dive_bonus(self.penalty_keeper_dive, Vec2::new(0.0, aim_norm)) * dive_weight;
         let keeper_skills = self.teams[1 - pending.team].players[keeper].skills();
         let reflexes = self.teams[1 - pending.team].players[keeper].attributes.gk_reflexes as f32
             + keeper_skills.keeper_reflex_bonus();
@@ -13884,15 +13910,24 @@ pub fn parry_out_probability(distance_to_line: f32, speed: f32) -> f32 {
     (0.10 + near * 0.32 + pace * 0.10).clamp(0.0, 0.55)
 }
 
+/// Peso de la estirada del arquero humano en un penal: elige el palo a
+/// conciencia y se lanza a buscarlo, como en la tanda (bonus completo, con un
+/// leve margen extra a favor de la lectura humana).
+const PENALTY_HUMAN_KEEPER_DIVE_WEIGHT: f32 = 1.15;
+
+/// Peso de la estirada del arquero de la IA en un penal: adivina el palo sin
+/// leer el remate, así que su estirada no alcanza a cubrir todo el arco.
+const PENALTY_AI_KEEPER_DIVE_WEIGHT: f32 = 0.25;
+
 /// Probabilidad de atajada de un penal en ejecución.
 ///
 /// `gap` es la distancia lateral (m) entre la proyección del remate sobre la
-/// línea del arco y el arquero, `power` la potencia normalizada del remate,
-/// `reflexes` el atributo del arquero y `dive_bonus` el premio por elegir bien
-/// el palo ([`shootout_dive_bonus`]). Más lejos del guante, menos chance; más
-/// potencia, menos chance; mejor arquero, más chance.
+/// línea del arco y la posición del arquero al remate, `power` la potencia
+/// normalizada del remate, `reflexes` el atributo del arquero y `dive_bonus`
+/// el premio por elegir bien el palo ([`shootout_dive_bonus`]). Más lejos del
+/// guante, menos chance; más potencia, menos chance; mejor arquero, más chance.
 pub fn penalty_save_chance(gap: f32, power: f32, reflexes: f32, dive_bonus: f32) -> f32 {
-    (0.30 - gap * 0.12 - power * 0.12 + reflexes / 500.0 + dive_bonus).clamp(0.03, 0.85)
+    (0.24 - gap * 0.18 - power * 0.12 + reflexes / 500.0 + dive_bonus).clamp(0.03, 0.85)
 }
 
 /// Probabilidad de gol de un penal pateado por la IA.
@@ -13908,7 +13943,7 @@ pub fn penalty_goal_probability(
     taker: PlayerSkills,
     keeper: PlayerSkills,
 ) -> f32 {
-    (0.76 + (finishing + shooting - reflexes * 1.5) / 500.0
+    (0.69 + (finishing + shooting - reflexes * 1.5) / 500.0
         + taker.penalty_goal_bonus()
         - keeper.keeper_penalty_bonus())
     .clamp(0.55, 0.93)
@@ -18018,7 +18053,10 @@ mod tests {
         // El que barre es débil: el quite falla y hay que juzgar la falta.
         let offset = if from_behind { -1.15 } else { 1.15 };
         e.teams[0].players[slider].pos = geometry::CENTER + Vec2::new(dir * offset, 0.0);
-        e.teams[0].players[slider].vel = Vec2::new(dir * 9.0, 0.0);
+        // Por detrás llega a velocidad de sprint (juego brusco grave); de costado,
+        // a velocidad de carrera normal (temeraria).
+        let speed = if from_behind { 11.0 } else { 9.0 };
+        e.teams[0].players[slider].vel = Vec2::new(dir * speed, 0.0);
         e.teams[0].players[slider].attributes.tackling = 5;
         e.teams[0].players[slider].attributes.defending = 5;
         let slide_dir = (e.teams[1].players[carrier].pos - e.teams[0].players[slider].pos)
@@ -19085,7 +19123,7 @@ mod tests {
         let (mut e, keeper_team, challenger) = keeper_challenge_scene(1301);
         let rival_team = 1 - keeper_team;
         e.teams[rival_team].players[challenger].slide_timer = 0.5;
-        e.teams[rival_team].players[challenger].vel = Vec2::new(-9.0, 0.0);
+        e.teams[rival_team].players[challenger].vel = Vec2::new(-11.0, 0.0);
         let owner = e.ball.owner.expect("el arquero tiene el balón");
         e.try_tackle_committed(rival_team, challenger, owner, true);
 
@@ -20504,7 +20542,7 @@ mod tests {
         let dir = e.teams[1].attacking_dir;
         // El que barre llega desde atrás, a toda velocidad.
         e.teams[0].players[0].pos = geometry::CENTER + Vec2::new(-dir * 1.0, 0.0);
-        e.teams[0].players[0].vel = Vec2::new(dir * 9.0, 0.0);
+        e.teams[0].players[0].vel = Vec2::new(dir * 11.0, 0.0);
         e.teams[0].players[0].slide_timer = 0.4;
         e.teams[0].players[0].slide_dir = Vec2::new(dir, 0.0);
         e.commit_foul(0, 0);
@@ -22946,6 +22984,54 @@ mod tests {
     }
 
     #[test]
+    fn a_retaken_throw_in_does_not_caution_twice() {
+        let mut e = engine(CompetitionRules::standard(), 414);
+        e.phase = MatchPhase::Playing;
+        e.begin_restart(RestartKind::ThrowIn, 0, Vec2::new(52.0, 0.0));
+        e.teams[0].players[0].pos = Vec2::new(52.0, 0.0);
+        e.teams[1].players[3].pos = Vec2::new(52.0, 1.0);
+        let cards = e.card_log.len();
+        assert!(!e.take_set_piece(
+            RestartKind::ThrowIn,
+            0,
+            0,
+            Vec2::new(0.0, 1.0),
+            0.6,
+            false
+        ));
+        assert_eq!(e.card_log.len(), cards + 1, "la primera demora se amonesta");
+        // En el reintento el rival sigue dentro de los 2 m: el lateral se repite
+        // pero no se suma otra amarilla (ni una roja por la misma posición).
+        e.teams[1].players[3].pos = Vec2::new(52.0, 1.0);
+        assert!(!e.take_set_piece(
+            RestartKind::ThrowIn,
+            0,
+            0,
+            Vec2::new(0.0, 1.0),
+            0.6,
+            false
+        ));
+        assert_eq!(
+            e.card_log.len(),
+            cards + 1,
+            "el reintento no amonesta de nuevo: {:?}",
+            e.card_log()
+        );
+        assert_eq!(e.teams[1].players[3].yellow_cards, 1);
+        // Agotados los reintentos, el lateral se ejecuta igual.
+        e.teams[1].players[3].pos = Vec2::new(52.0, 1.0);
+        assert!(e.take_set_piece(
+            RestartKind::ThrowIn,
+            0,
+            0,
+            Vec2::new(0.0, 1.0),
+            0.6,
+            false
+        ));
+        assert_eq!(e.card_log.len(), cards + 1);
+    }
+
+    #[test]
     fn a_quick_free_kick_is_allowed_when_a_rival_is_close() {
         let mut e = engine(CompetitionRules::standard(), 405);
         e.phase = MatchPhase::Playing;
@@ -24584,8 +24670,8 @@ mod tests {
         let wall = penalty_goal_probability(80.0, 80.0, 80.0, PlayerSkills::empty(), keeper);
         assert!(specialist > base);
         assert!(wall < base);
-        // Sin habilidades la fórmula es exactamente la de siempre.
-        let classic = (0.76f32 + (80.0 + 80.0 - 80.0 * 1.5) / 500.0).clamp(0.55, 0.93);
+        // Sin habilidades la fórmula es la base, sin bonificaciones.
+        let classic = (0.69f32 + (80.0 + 80.0 - 80.0 * 1.5) / 500.0).clamp(0.55, 0.93);
         assert!((base - classic).abs() < 1e-6);
         // Un especialista patea con menos dispersión.
         assert!(taker.penalty_spread_scale() < 1.0);

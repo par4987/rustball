@@ -479,24 +479,37 @@ impl PromisingAttack {
 // Fuerza excesiva (Ley 12.3)
 // ---------------------------------------------------------------------------
 
+/// Velocidad (m/s) mínima de una barrida por detrás para considerarla juego
+/// brusco grave: el barridazo llega a velocidad de sprint casi completa, sin
+/// margen para frenar ni jugar el balón.
+pub const EXCESSIVE_FORCE_FROM_BEHIND_SPEED: f32 = 10.0;
+
+/// Velocidad (m/s) mínima de una barrida desde cualquier otro ángulo para
+/// considerarla juego brusco grave. Por debajo, la plancha sigue siendo
+/// temeraria (amarilla), pero no una expulsión.
+pub const EXCESSIVE_FORCE_SLIDING_SPEED: f32 = 11.0;
+
 /// Entrada con fuerza excesiva: juego brusco grave, roja directa.
 ///
 /// Es la diferencia entre una entrada temeraria (amarilla) y una que pone en
-/// riesgo la integridad del rival: barrida lanzada por detrás sin ninguna
-/// posibilidad de jugar el balón, o plancha a toda velocidad.
+/// riesgo la integridad del rival: una barrida lanzada a velocidad máxima
+/// (por encima de [`EXCESSIVE_FORCE_SLIDING_SPEED`]), o una barrida por detrás
+/// a velocidad de sprint plena ([`EXCESSIVE_FORCE_FROM_BEHIND_SPEED`]). Las
+/// barridas a velocidad de carrera normal quedan en temerarias (amarilla).
 pub fn tackle_is_excessive_force(
     sliding: bool,
     from_behind: bool,
     committed: bool,
     tackler_speed: f32,
 ) -> bool {
-    if !committed {
+    if !committed || !sliding {
         return false;
     }
-    if sliding && from_behind && tackler_speed > 6.0 {
-        return true;
+    if from_behind {
+        tackler_speed > EXCESSIVE_FORCE_FROM_BEHIND_SPEED
+    } else {
+        tackler_speed > EXCESSIVE_FORCE_SLIDING_SPEED
     }
-    sliding && tackler_speed > 7.5
 }
 
 /// Velocidad (m/s) a la que una entrada de pie a fondo se considera temeraria:
@@ -910,17 +923,20 @@ mod tests {
 
     #[test]
     fn a_sliding_tackle_from_behind_is_excessive_force() {
-        // Barrida lanzada por detrás: roja.
-        assert!(tackle_is_excessive_force(true, true, true, 7.0));
+        // Barrida lanzada por detrás a velocidad de sprint: roja.
+        assert!(tackle_is_excessive_force(true, true, true, 10.5));
         // Plancha a toda velocidad, aunque venga de costado.
-        assert!(tackle_is_excessive_force(true, false, true, 9.0));
+        assert!(tackle_is_excessive_force(true, false, true, 11.5));
+        // Barrida a velocidad de carrera normal: temeraria como mucho, no roja.
+        assert!(!tackle_is_excessive_force(true, true, true, 9.5));
+        assert!(!tackle_is_excessive_force(true, false, true, 10.5));
         // Barrida lenta desde atrás o de costado: temeraria como mucho.
         assert!(!tackle_is_excessive_force(true, true, true, 4.0));
         assert!(!tackle_is_excessive_force(true, false, true, 4.0));
         // Entrada de pie: no es fuerza excesiva por sí sola.
-        assert!(!tackle_is_excessive_force(false, true, true, 9.0));
+        assert!(!tackle_is_excessive_force(false, true, true, 11.5));
         // Un roce sin intención nunca es roja.
-        assert!(!tackle_is_excessive_force(true, true, false, 9.0));
+        assert!(!tackle_is_excessive_force(true, true, false, 12.0));
     }
 
     #[test]
@@ -951,10 +967,14 @@ mod tests {
         assert!(!keeper_challenge_red(false, false, 2.0));
         // Barrida lenta: sigue siendo amarilla.
         assert!(!keeper_challenge_red(true, true, 4.0));
-        // Barrida por detrás a toda velocidad: roja.
-        assert!(keeper_challenge_red(true, true, 8.0));
+        // Barrida por detrás a velocidad de carrera normal: amarilla.
+        assert!(!keeper_challenge_red(true, true, 9.5));
+        // Barrida por detrás a velocidad de sprint: roja.
+        assert!(keeper_challenge_red(true, true, 10.5));
         // Plancha descontrolada de costado: roja.
-        assert!(keeper_challenge_red(true, false, 9.0));
+        assert!(keeper_challenge_red(true, false, 11.5));
+        // Plancha de costado a velocidad de carrera normal: amarilla.
+        assert!(!keeper_challenge_red(true, false, 10.5));
     }
 
     // -- Retención del arquero ----------------------------------------------
