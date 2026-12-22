@@ -950,6 +950,16 @@ fn activate_current(
     }
     if let Some(Action::Prompt(PromptTarget::Lineup(team))) = &action {
         let team = *team;
+        // En fútbol reducido el once lo arma el motor (N por lado): el editor
+        // de once inicial de 11 no aplica y no se abre.
+        if state.screen == Screen::FriendlySetup && state.friendly_format.is_small_sided() {
+            state.message = Some(Message::info(format!(
+                "En {} el once lo arma el motor: {} por lado.",
+                state.friendly_format.label(),
+                state.friendly_format.per_side()
+            )));
+            return Ok(());
+        }
         let changed = {
             let world = &mut state.world;
             let lineups = &mut state.lineups;
@@ -1289,6 +1299,13 @@ pub fn snapshot(world: World, dir: &str) -> io::Result<()> {
     std::fs::create_dir_all(dir)?;
     let theme = menu_theme();
     let mut state = AppState::new(world.clone());
+    // Las capturas no dependen de los guardados de la máquina: el estado de QA
+    // usa un directorio de guardado vacío dentro de la carpeta de salida, así
+    // no aparecen "partidas guardadas" que vengan del saves/ real.
+    let snapshot_saves = std::path::Path::new(dir).join(".snapshot-saves");
+    state.set_save_dir(snapshot_saves.clone());
+    state.legend_saves.clear();
+    state.career_saves.clear();
     let menu_launch = LaunchOptions {
         screen: ScreenInfo::new(true, 1280, 720),
         ..LaunchOptions::default()
@@ -4053,6 +4070,8 @@ pub fn snapshot(world: World, dir: &str) -> io::Result<()> {
     snapshot_playbook(dir, &world, &ids)?;
     // Vistas de carrera armadas con una carrera de ejemplo sobre el mismo mundo.
     snapshot_career(dir, &world, &theme)?;
+    // El directorio auxiliar de guardado de las capturas no debe quedar.
+    let _ = std::fs::remove_dir(&snapshot_saves);
     Ok(())
 }
 
@@ -5515,6 +5534,46 @@ fn career_snapshot_state(world: &World) -> Option<AppState> {
         }
     }
 
+    // Cantera con una camada de ejemplo: sin esto la pantalla de academia sale
+    // vacía en las capturas. Se arma con los jugadores más jóvenes del plantel,
+    // con un potencial derivado de su media actual.
+    career.lifecycle.ensure_potentials(world, CAREER_SNAPSHOT_SEED);
+    let mut youth: Vec<&rb_data::Player> = career
+        .squad_players(world)
+        .into_iter()
+        .filter_map(|id| world.player(id))
+        .collect();
+    youth.sort_by_key(|player| (player.age, player.id.0));
+    let tiers = [
+        rb_data::lifecycle::YouthTier::Exceptional,
+        rb_data::lifecycle::YouthTier::Good,
+        rb_data::lifecycle::YouthTier::Normal,
+    ];
+    let prospects: Vec<rb_data::lifecycle::YouthProspect> = youth
+        .into_iter()
+        .take(tiers.len())
+        .zip(tiers)
+        .enumerate()
+        .map(|(index, (player, tier))| {
+            let mut prospect = player.clone();
+            prospect.id = PlayerId(0);
+            prospect.age = 17 + index as u8;
+            let overall = prospect.overall();
+            let potential = (overall + 10 + (2 - index as u8) * 5).min(99);
+            rb_data::lifecycle::YouthProspect {
+                player: prospect,
+                potential: potential.max(overall),
+                tier,
+                promoted: false,
+            }
+        })
+        .collect();
+    career.last_intake = Some(rb_data::lifecycle::YouthIntake {
+        team,
+        season: career.season,
+        prospects,
+    });
+
     state.career_team = Some(team);
     state.selected_team = Some(team);
     state.career = Some(career);
@@ -5622,6 +5681,9 @@ fn snapshot_career(dir: &str, world: &World, theme: &Theme) -> io::Result<()> { 
         ("career_market", Screen::CareerMarket),
         ("career_contracts", Screen::CareerContracts),
     ] {
+        // Cada captura arranca de cero: si no, el historial de navegación
+        // acumula las migas de las pantallas anteriores.
+        state.home();
         state.navigate(screen);
         let _ = render_screen(
             &mut fb,
@@ -7552,6 +7614,7 @@ fn draw_team_card(
     team_id: TeamId,
     side: &str,
     lineup: &rb_ui::Lineup,
+    match_format: rb_sim::MatchFormat,
     selected: bool,
     highlight: Option<TeamCardZone>,
 ) {
@@ -7648,18 +7711,36 @@ fn draw_team_card(
     let pitch_w = w - 36;
     let pitch_h = h - 220;
     draw_formation_pitch(fb, pitch_x, pitch_y, pitch_w, pitch_h);
-    if let Some(team_data) = world.team(team_id) {
-        for (index, slot) in team_data
-            .tactics
+    // En fútbol reducido la cancha muestra los puestos que realmente juega el
+    // motor (la formación recortada al 4v4), no los once de la táctica base.
+    let preview_slots: Vec<rb_data::FormationSlot> = if match_format.is_small_sided() {
+        rb_sim::build_match_team_for_format(world, team_id, 1.0, 0, match_format)
             .formation
             .slots
-            .iter()
-            .take(11)
-            .enumerate()
-        {
+    } else {
+        world
+            .team(team_id)
+            .map(|team_data| {
+                team_data
+                    .tactics
+                    .formation
+                    .slots
+                    .iter()
+                    .take(11)
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    {
+        for (index, slot) in preview_slots.iter().enumerate() {
             let px = pitch_x + (slot.x * pitch_w as f32) as i32;
             let py = pitch_y + (slot.y * pitch_h as f32) as i32;
-            let has_player = lineup.starters.get(index).is_some();
+            let has_player = if match_format.is_small_sided() {
+                index < match_format.per_side()
+            } else {
+                lineup.starters.get(index).is_some()
+            };
             fb.fill_circle(
                 px,
                 py,
@@ -7684,11 +7765,16 @@ fn draw_team_card(
         .map(|player| format!("{} {}", player.number, player.shirt_name))
         .unwrap_or_else(|| "-".into());
     let xi = lineup.overall(world);
+    let footer = if match_format.is_small_sided() {
+        format!("{} · ONCE AUTOMÁTICO DEL MOTOR", match_format.label())
+    } else {
+        format!("XI {xi}  ·  CAP {captain}")
+    };
     text::draw_text(
         fb,
         x + 18,
         y + h - 58,
-        &format!("XI {xi}  ·  CAP {captain}"),
+        &footer,
         theme.text,
         1,
     );
@@ -7698,11 +7784,16 @@ fn draw_team_card(
         fb.draw_rect(swatch, y + h - 34, 22, 14, theme.panel_border);
         swatch += 28;
     }
+    let formation_label = if match_format.is_small_sided() {
+        match_format.label()
+    } else {
+        team.tactics.formation.name.clone()
+    };
     text::draw_text(
         fb,
         x + 112,
         y + h - 32,
-        &team.tactics.formation.name,
+        &formation_label,
         theme.dim,
         1,
     );
@@ -7888,6 +7979,10 @@ fn render_friendly_setup(
         let lineup_selected = eleven_index
             .map(|index| index == state.cursor)
             .unwrap_or(false);
+        // En fútbol reducido el once lo arma el motor: no se edita ni se
+        // resalta como editable.
+        let small_sided = state.friendly_format.is_small_sided();
+        let lineup_selected = lineup_selected && !small_sided;
         let selected = header_selected || lineup_selected;
         let Some(team) = team else {
             continue;
@@ -7905,6 +8000,7 @@ fn render_friendly_setup(
             team,
             side,
             &lineup,
+            state.friendly_format,
             selected,
             if header_selected {
                 Some(TeamCardZone::Header)
@@ -7928,50 +8024,81 @@ fn render_friendly_setup(
         let button_y = card_y + card_h + 8;
         let button_h = 28;
         if let Some(index) = eleven_index {
-            // La cancha y el botón abren el mismo editor.
-            let (px, py, pw, ph) = zones.pitch;
-            hits.push(MenuHit {
-                index,
-                rect: (px, py, pw, ph),
-            });
-            let formation_name = state
-                .world
-                .team(team)
-                .map(|team| team.tactics.formation.name.clone())
-                .unwrap_or_else(|| "-".into());
-            let label = format!(
-                "ONCE INICIAL · {formation_name} · XI {}",
-                state.lineup(team).overall(&state.world)
-            );
-            draw_button(
-                fb,
-                theme,
-                x,
-                button_y,
-                card_w,
-                button_h,
-                &label,
-                state.cursor == index,
-                false,
-            );
-            hits.push(MenuHit {
-                index,
-                rect: (x, button_y, card_w, button_h),
-            });
+            if small_sided {
+                // No hay once de 11 que editar: se informa que el motor lo
+                // arma con `format.per_side()` jugadores por lado.
+                let label = format!(
+                    "ONCE AUTOMÁTICO · {} · {} por lado",
+                    state.friendly_format.label(),
+                    state.friendly_format.per_side()
+                );
+                draw_button(
+                    fb,
+                    theme,
+                    x,
+                    button_y,
+                    card_w,
+                    button_h,
+                    &label,
+                    false,
+                    false,
+                );
+            } else {
+                // La cancha y el botón abren el mismo editor.
+                let (px, py, pw, ph) = zones.pitch;
+                hits.push(MenuHit {
+                    index,
+                    rect: (px, py, pw, ph),
+                });
+                let formation_name = state
+                    .world
+                    .team(team)
+                    .map(|team| team.tactics.formation.name.clone())
+                    .unwrap_or_else(|| "-".into());
+                let label = format!(
+                    "ONCE INICIAL · {formation_name} · XI {}",
+                    state.lineup(team).overall(&state.world)
+                );
+                draw_button(
+                    fb,
+                    theme,
+                    x,
+                    button_y,
+                    card_w,
+                    button_h,
+                    &label,
+                    state.cursor == index,
+                    false,
+                );
+                hits.push(MenuHit {
+                    index,
+                    rect: (x, button_y, card_w, button_h),
+                });
+            }
         }
     }
 
     // Medallón VS central.
     vmenu::draw_versus(fb, width / 2, card_y + 92, 34, GOLD);
     // Pista de las zonas: qué hace cada bloque de la tarjeta.
-    let zone_hint = format!(
-        "{}: {} · {} / {}: {} · TAB: zona · ENTER: abrir",
-        TeamCardZone::Header.label(),
-        TeamCardZone::Header.hint(),
-        TeamCardZone::Pitch.label(),
-        TeamCardZone::Eleven.label(),
-        TeamCardZone::Pitch.hint(),
-    );
+    let zone_hint = if state.friendly_format.is_small_sided() {
+        format!(
+            "{}: {} · en {} el once lo arma el motor ({} por lado)",
+            TeamCardZone::Header.label(),
+            TeamCardZone::Header.hint(),
+            state.friendly_format.label(),
+            state.friendly_format.per_side()
+        )
+    } else {
+        format!(
+            "{}: {} · {} / {}: {} · TAB: zona · ENTER: abrir",
+            TeamCardZone::Header.label(),
+            TeamCardZone::Header.hint(),
+            TeamCardZone::Pitch.label(),
+            TeamCardZone::Eleven.label(),
+            TeamCardZone::Pitch.hint(),
+        )
+    };
     text::draw_text(
         fb,
         40,
@@ -20918,16 +21045,47 @@ fn render_training(
     }
 
     // HUD.
+    let title = format!(
+        "{} · {} pts · combo {}",
+        engine.drill.label(),
+        engine.score,
+        engine.combo
+    );
+    let stats = format!(
+        "Tiempo {:.0}s · aciertos {} · intentos {}",
+        engine.time_left.max(0.0),
+        engine.successes,
+        engine.attempts
+    );
+    // Panel propio detrás del texto: se separa de las vallas publicitarias y
+    // de la tribuna que asoman arriba.
+    let mut panel_w = text::text_width(&title, 2).max(text::text_width(&stats, 1));
+    let mut panel_h = 58;
+    if let Some(message) = &engine.message {
+        panel_w = panel_w.max(text::text_width(message, 2));
+        panel_h += 26;
+    }
+    let (panel_x, panel_y) = (12, 12);
+    fb.blend_rect(
+        panel_x,
+        panel_y,
+        panel_w + 24,
+        panel_h,
+        Color::rgb(8, 14, 18),
+        0.80,
+    );
+    fb.draw_rect(
+        panel_x,
+        panel_y,
+        panel_w + 24,
+        panel_h,
+        Color::rgb(52, 96, 110),
+    );
     text::draw_text(
         fb,
         20,
         20,
-        &format!(
-            "{} · {} pts · combo {}",
-            engine.drill.label(),
-            engine.score,
-            engine.combo
-        ),
+        &title,
         Color::WHITE,
         2,
     );
@@ -20935,12 +21093,7 @@ fn render_training(
         fb,
         20,
         48,
-        &format!(
-            "Tiempo {:.0}s · aciertos {} · intentos {}",
-            engine.time_left.max(0.0),
-            engine.successes,
-            engine.attempts
-        ),
+        &stats,
         Color::rgb(200, 220, 210),
         1,
     );
@@ -20967,7 +21120,7 @@ fn render_training(
         fb,
         20,
         fb.height() as i32 - 19,
-        "WASD mover · J rematar/dive (mantener) · Espacio pasar · Shift sprint · Esc salir",
+        "WASD mover · J rematar / estirarse (mantener) · Espacio pasar · Shift sprint · Esc salir",
         Color::rgb(230, 240, 235),
         1,
     );
@@ -22306,10 +22459,16 @@ fn render_team_picker(
     let panel_h = height - header_y - 52;
     let list_x = 40;
     let list_y = header_y;
-    let team_count = rows
+    // Total de equipos alcanzables en la rama mostrada: en país/división cada
+    // fila ya trae cuántos equipos tiene; en la lista de equipos se cuenta uno
+    // por fila. Así el encabezado no dice "EQUIPOS · 0" al entrar a un país.
+    let team_count: usize = rows
         .iter()
-        .filter(|row| matches!(row, TeamPickRow::Team(_)))
-        .count();
+        .map(|row| match row {
+            TeamPickRow::Country { teams, .. } | TeamPickRow::Division { teams, .. } => *teams,
+            TeamPickRow::Team(_) => 1,
+        })
+        .sum();
     draw_pes_panel(
         fb,
         theme,
