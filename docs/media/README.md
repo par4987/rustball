@@ -28,6 +28,7 @@ con Pillow.
 | Pelota parada y resumen | `setpiece.png`, `setpiece_ui_corner.png`, `setpiece_ui_free_kick.png`, `shootout.png`, `summary.png`, `summary_general.png`, `summary_valoraciones.png` |
 | Festejos | `celebration.png`, `celebration_stands.png` |
 | Equipaciones | `kits_auto.png`, `kits_clash.png`, `kits_swatches.png`, `kits_referee_manual.png` |
+| Controles | `pad_mapping.png` (lista de botones del joystick), `pad_mapping_capture.png` (esperando un botón) |
 | 3D | `players3d.png` |
 | Modos nuevos | `friendly_rush.png` (amistoso 4v4), `draft_setup.png`, `draft_board.png`, `draft_board_mid.png`, `draft_tournament.png` (draft), `ladder_hub.png`, `ladder_history.png` (escalera), `local_setup.png`, `local_table.png` (torneo local) |
 

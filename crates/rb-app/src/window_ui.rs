@@ -1384,6 +1384,23 @@ pub fn snapshot(world: World, dir: &str) -> io::Result<()> {
         rb_render::Motion::settled(),
     );
     write_bmp(&fb, &format!("{dir}/menu_static.bmp"))?;
+    // Remapeo de botones del joystick (Amistoso → Controles): la lista con los
+    // botones por defecto y el estado de captura esperando un botón del pad.
+    {
+        let pad_config = crate::controls_config::ControlsConfig::new();
+        let overlay = crate::controls_config::PadMappingOverlay::new();
+        let mut pad_fb = fb.clone();
+        draw_pad_mapping(&mut pad_fb, &theme, &overlay, &pad_config);
+        write_bmp(&pad_fb, &format!("{dir}/pad_mapping.bmp"))?;
+        let capturing = crate::controls_config::PadMappingOverlay {
+            cursor: 1,
+            capture: Some(crate::controls_config::PadAction::Shoot),
+            message: None,
+        };
+        let mut capture_fb = fb.clone();
+        draw_pad_mapping(&mut capture_fb, &theme, &capturing, &pad_config);
+        write_bmp(&capture_fb, &format!("{dir}/pad_mapping_capture.bmp"))?;
+    }
 
     // Menú de pantalla (F10): modo y resoluciones típicas del monitor.
     let display = DisplayConfig {

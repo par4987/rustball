@@ -388,6 +388,6 @@ versionan (ver `.gitignore`), así que no aparecen en el historial.
 - **Instaladores y paquetes** en `packaging/`: `Rustball-0.1.0-Setup.exe`
   (IExpress) y ZIP portable para Windows, más `build.sh` con tar.gz/AppImage para
   Linux; instrucciones en [packaging/README.md](packaging/README.md).
-- **Contenido y media propios**: 72 capturas PNG y 7 GIF en `docs/media/`,
+- **Contenido y media propios**: 74 capturas PNG y 7 GIF en `docs/media/`,
   generados desde `cargo run -p rb-app -- snapshot`; el catálogo está en
   [docs/media/README.md](docs/media/README.md).
