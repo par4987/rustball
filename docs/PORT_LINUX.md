@@ -2,8 +2,16 @@
 
 Documento de coordinación entre el desarrollo en Windows y el port a Linux.
 Todo lo que sigue está respaldado por evidencia medida en una máquina Linux
-(X11, Rust 1.100.1). Última verificación en Linux: **18/12/2026**; documentación
-sincronizada con el código el **21/12/2026**.
+(X11, Rust 1.100.1). Última verificación en Linux: **21/12/2026**; documentación
+sincronizada el **22/12/2026** con `main` (`61dbb47`, 2925 tests listados en
+`STATUS.md`).
+
+## Estado del port
+
+Completo salvo los pendientes de abajo: ventana, presentación GPU, audio y
+gamepad tienen backend Linux, y el empaquetado Linux (tar.gz + AppImage) se
+probó instalado en esta PC. PRs del port: **#5 mergeado** (empaquetado) y
+**#4 abierto** (fixes de Linux) esperando revisión.
 
 ## Resumen
 
@@ -42,6 +50,11 @@ Comandos y resultados en esta PC (Linux, X11, `DISPLAY=:0`):
 Las capturas del menú y de un partido en esta PC se verificaron visualmente
 (pantalla completa escalada a 1366x768, cancha 3D, HUD, radar y jugadores en
 movimiento).
+
+> Los conteos de la tabla salen de corridas en Linux entre el 18 y el 21/12
+> sobre distintos commits del port. El árbol actual (`main`, 22/12) tiene 2925
+> tests listados; no se re-corrió la suite completa en Linux desde entonces:
+> antes de publicar cifras nuevas, correr `cargo test --workspace` acá.
 
 ## Arquitectura del port
 
@@ -138,18 +151,39 @@ firma o semántica debe acordarse entre ambas ramas.
 3. **Voz**: `piper_dirs` solo mira `LOCALAPPDATA`; agregar
    `$XDG_DATA_HOME`/`~/.local/share/rustball/tts` en Linux. `tools/tts` solo
    descarga `piper_windows_amd64.zip`; para Linux existe
-   `piper_linux_x86_64.tar.gz`.
+   `piper_linux_x86_64.tar.gz`. SAPI sigue siendo Windows-only (correcto).
 4. **`Cargo.lock`**: el del repo no tiene checksums (se generó con `vendor_v2/`);
    en una máquina con crates.io cargo lo reescribe. Conviene regenerarlo y
-   commitearlo para no verlo como cambio en cada build. Verificado el 21/12/2026:
-   `Cargo.lock` declara 252 paquetes y ninguna línea `checksum =`.
+   commitearlo para no verlo como cambio en cada build. Verificado el 22/12/2026:
+   `Cargo.lock` commiteado sin ninguna línea `checksum =`.
 5. **`glam`** sigue declarado en `rb-render` sin uso (warning de cargo).
 6. **Documentación**: `README.md`, `STATUS.md`, `docs/INDEX.md` y
    `docs/ARQUITECTURA.md` ya describen el proyecto para Windows y Linux
    (sincronizados el 21/12/2026); mantenerlos al día si cambia el estado del
    port.
-7. **CI**: no hay workflows; conviene un job Linux (`cargo test --workspace`).
-   `rb-ui` tarda ~40 min y `rb-sim` ~13 min en esta PC.
+7. **CI**: no hay workflows (`.github/workflows` no existe); conviene un job
+   Linux (`cargo test --workspace`). `rb-ui` tarda ~40 min y `rb-sim` ~13 min
+   en esta PC.
+
+## Pendientes de diseño (generales, no exclusivos de Linux)
+
+Son lógica **compartida** entre Windows y Linux, no del port: se acuerdan entre
+ramas y se prueban jugando en ambas plataformas antes de tocarlos. Detalle de
+la auditoría del 18/12/2026.
+
+- **Bloque "numpad" del 2° teclado**: la UI lo llama numpad, pero el mapeo de
+  controles usa la fila superior de dígitos (`Key::Num0..Num9`); el teclado
+  numérico físico llega como `Key::Other(VK_NUMPAD*)` y no dispara acciones.
+  Pasa igual en Windows; es una decisión de diseño (remapear o renombrar la UI).
+- **Doble deadzone en sticks**: el movimiento usa la calibración del usuario y
+  las acciones vuelven a aplicar `STICK_DEADZONE` fijo (0.35) sobre el valor
+  ya calibrado (`controls.rs`, `window_ui.rs`).
+- **Barra de potencia cruzada**: `pad_shoot_hold` se indexa por pad pero el HUD
+  de la ranura 0 lee el índice 0.
+- **Layout de teclado US-only**: `Key` se arma con códigos virtuales de Win32
+  (y `KeyCode` físico en Linux), así que la entrada de texto asume QWERTY US.
+- **Enter+Escape en el mismo lote** del menú de pantalla: el Enter se descarta
+  en silencio (benigno, pero ambiguo).
 
 ## Pendientes de diseño (auditoría, requieren coordinación)
 
@@ -193,7 +227,8 @@ cargo run -p rb-audio --example voice_demo
 
 ## Riesgos
 
-- `winit` 0.31 es beta: la API puede cambiar; está pinneada en el workspace.
+- `winit` 0.31 es beta: la API puede cambiar; el workspace declara
+  `0.31.0-beta.5` (rango caret, no un pin exacto).
 - El rendimiento del rasterizador por software no se midió formalmente; con
   `llvmpipe` anda a 720p y el camino GPU es preferible cuando hay drivers.
 - Sin headers de desarrollo, cualquier enfoque que enlace X11/ALSA en build
