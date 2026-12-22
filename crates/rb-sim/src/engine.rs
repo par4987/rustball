@@ -2755,7 +2755,13 @@ impl MatchEngine {
                     self.start_auto_chase(slot);
                 }
             } else if input.pass {
-                self.human_pass(owner, input.move_dir, input.pass_kind, input.manual_aim);
+                self.human_pass(
+                    owner,
+                    input.move_dir,
+                    input.pass_kind,
+                    input.manual_aim,
+                    input.pass_power,
+                );
                 if self.ball.owner != Some(owner) {
                     self.start_auto_chase(slot);
                 }
@@ -7985,10 +7991,22 @@ impl MatchEngine {
             .collect()
     }
 
+    /// Velocidad inicial (m/s) de un pase raso según la distancia al destino.
+    ///
+    /// El balón rueda perdiendo velocidad con la fricción (`ball_friction`,
+    /// 0.42/s por defecto), así que recorre en total `v0 / fricción` metros.
+    /// La fórmula apunta a que llegue con resto al receptor: a 10 m v0 = 11 m/s
+    /// (llega en ~1,1 s), a 20 m 19 m/s y a 30 m 26 m/s. Con la fórmula
+    /// anterior (`distance * 0.5 + 2.0`) un pase de 10-30 m llegaba a 3-4 m/s
+    /// y el receptor tenía que volver a buscarlo.
+    fn ground_pass_power(distance: f32) -> f32 {
+        (distance * 0.8 + 3.0).clamp(9.0, 26.0)
+    }
+
     /// Velocidad horizontal estimada de un pase según la distancia: la misma
     /// escala que usa [`MatchEngine::pass_to`] para el pase raso.
     fn pass_speed_for(distance: f32) -> f32 {
-        (distance * 0.50 + 2.0).clamp(7.0, 24.0)
+        Self::ground_pass_power(distance)
     }
 
     /// Sombra (0 = tapado, 1 = limpio) del carril `from -> to` del equipo.
@@ -9245,6 +9263,28 @@ impl MatchEngine {
         receiver: Option<usize>,
         is_pass: bool,
     ) {
+        self.pass_to_with_power(owner, target, receiver, is_pass, 1.0);
+    }
+
+    /// Como [`MatchEngine::pass_to`], con un factor sobre la velocidad del pase
+    /// raso (`1.0` = el pase calibrado según la distancia al destino).
+    ///
+    /// Lo usa el pase del jugador humano cargado con la potencia del botón
+    /// ([`pass_power_scale`](actions::pass_power_scale)): sin carga el factor es
+    /// 1 y el pase sale igual que siempre.
+    fn pass_to_with_power(
+        &mut self,
+        owner: PlayerRef,
+        target: Vec2,
+        receiver: Option<usize>,
+        is_pass: bool,
+        power_scale: f32,
+    ) {
+        let power_scale = if power_scale.is_finite() {
+            power_scale.clamp(0.5, 2.0)
+        } else {
+            1.0
+        };
         let from = self.teams[owner.team].players[owner.player].pos;
         let mut target = target;
         // Pase a la corrida (lead pass): se apunta a donde el receptor va a
@@ -9281,7 +9321,8 @@ impl MatchEngine {
                     let apex = (1.0 + distance * 0.05).clamp(1.5, 3.8);
                     self.arc_kick(owner, target, apex, is_pass, receiver);
                 } else {
-                    let power = (distance * 0.50 + 2.0).clamp(7.0, 24.0);
+                    let power =
+                        (Self::ground_pass_power(distance) * power_scale).clamp(6.0, 33.0);
                     self.kick_ball(owner, target, power, 0.0, is_pass, receiver);
                 }
             }
@@ -11875,6 +11916,21 @@ impl MatchEngine {
                 if p.kick_timer > 0.0 {
                     continue;
                 }
+                // Tampoco puede retomar su propio pase mientras siga en vuelo:
+                // `kick_timer` dura 0.3 s y a 7 m/s el balón recorre ~2 m, así
+                // que el pasador lo recapturaba antes de que llegara al
+                // receptor. Se habilita de nuevo cuando otro jugador lo toca
+                // (cambia `last_touch`) o el pase deja de estar en vuelo.
+                if self.pass_flight.is_some_and(|pass| {
+                    pass.passer
+                        == Some(PlayerRef {
+                            team: t,
+                            player: i,
+                        })
+                        && self.ball.last_touch == pass.passer
+                }) {
+                    continue;
+                }
                 // Un arquero que acaba de soltar la pelota no puede volver a
                 // jugarla con las manos hasta que otro la toque; sí puede
                 // jugarla con los pies una cesión de un compañero (Ley 12).
@@ -11883,6 +11939,10 @@ impl MatchEngine {
                 }
                 // Lectura del pase: el que anticipa llega antes al balón (PES:
                 // ball winning + explosiveness escalan el alcance del corte).
+                // Durante un pase en vuelo ese anticipo es del rival; los
+                // compañeros (incluido el receptor) reciben con su radio de
+                // control normal. Un balón suelto sin pase asociado lo puede
+                // anticipar cualquiera. (Aquí `ball.owner` siempre es `None`.)
                 let intercepting = self.ball.owner.map(|o| o.team != t).unwrap_or(true)
                     || self.pass_flight.map(|pass| pass.team != t).unwrap_or(false);
                 let reach = if intercepting {
@@ -14927,6 +14987,74 @@ mod tests {
     }
 
     #[test]
+    fn a_pass_reaches_the_receiver_instead_of_returning_to_the_passer() {
+        use crate::input::PlayerInput;
+        let (mut e, passer, receiver) = pass_scene(223);
+        e.apply_input(PlayerInput {
+            pass: true,
+            ..Default::default()
+        });
+        let mut first_owner = None;
+        for _ in 0..240 {
+            e.step(1.0 / 60.0);
+            if let Some(owner) = e.ball.owner {
+                first_owner = Some((owner.team, owner.player));
+                break;
+            }
+        }
+        // El pasador no puede retomar su propio pase: el balón sigue hasta el receptor.
+        assert_eq!(
+            first_owner,
+            Some((0, receiver)),
+            "el pase volvió al pasador {passer} en vez de llegar al receptor {receiver}"
+        );
+    }
+
+    #[test]
+    fn holding_pass_power_makes_the_pass_faster() {
+        use crate::input::PlayerInput;
+        let (mut soft, _, _) = pass_scene(224);
+        soft.apply_input(PlayerInput {
+            pass: true,
+            pass_power: 0.0,
+            ..Default::default()
+        });
+        soft.apply_human(1.0 / 60.0);
+        let soft_speed = soft.ball.speed();
+        let (mut hard, _, _) = pass_scene(224);
+        hard.apply_input(PlayerInput {
+            pass: true,
+            pass_power: 1.0,
+            ..Default::default()
+        });
+        hard.apply_human(1.0 / 60.0);
+        let hard_speed = hard.ball.speed();
+        assert!(
+            hard_speed > soft_speed * 1.3,
+            "la carga completa debe salir más fuerte: {hard_speed} vs {soft_speed}"
+        );
+        assert_eq!(actions::pass_power_scale(0.0), 1.0);
+        assert!(actions::pass_power_scale(1.0) > 1.4);
+        assert_eq!(actions::pass_power_scale(f32::NAN), 1.0);
+    }
+
+    #[test]
+    fn ground_pass_power_grows_with_distance_and_leaves_speed_at_the_receiver() {
+        assert_eq!(MatchEngine::ground_pass_power(0.0), 9.0);
+        assert!(MatchEngine::ground_pass_power(20.0) > MatchEngine::ground_pass_power(10.0));
+        assert_eq!(MatchEngine::ground_pass_power(100.0), 26.0);
+        // Con la fricción por defecto, el pase de 10 m llega con resto (más de
+        // 6 m/s); con la fórmula anterior llegaba a ~3 m/s.
+        let friction = PhysicsSettings::default().ball_friction;
+        let speed = MatchEngine::ground_pass_power(10.0);
+        assert!(
+            speed - friction * 10.0 > 6.0,
+            "velocidad al llegar: {}",
+            speed - friction * 10.0
+        );
+    }
+
+    #[test]
     fn without_a_receiver_control_chases_the_nearest_teammate() {
         let (mut e, passer, receiver) = pass_scene(221);
         // El pase ya salió pero sin destinatario registrado (pase apuntado a
@@ -17419,7 +17547,7 @@ mod tests {
                 team: 0,
                 player: passer,
             };
-            e.human_pass(owner, Vec2::Y, crate::input::PassKind::Auto, false);
+            e.human_pass(owner, Vec2::Y, crate::input::PassKind::Auto, false, 0.0);
             assert_eq!(
                 e.pass_flight.map(|pass| pass.player),
                 exposed,

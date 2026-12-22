@@ -647,6 +647,7 @@ mod tests {
             Vec2::new(1.0, 0.0),
             PassKind::Auto,
             false,
+            0.0,
         );
         assert!(e.ball.owner.is_none(), "el balón sale al espacio apuntado");
         assert!(

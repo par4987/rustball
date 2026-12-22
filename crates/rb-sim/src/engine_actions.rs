@@ -65,6 +65,22 @@ pub(super) enum SkillMove {
     Roulette,
 }
 
+/// Aumento máximo de potencia de un pase con el botón cargado al máximo.
+pub(super) const PASS_POWER_MAX_BONUS: f32 = 0.5;
+
+/// Factor de potencia de un pase según la carga del botón (0..1).
+///
+/// Sin carga (0) el pase sale con la fuerza calibrada a la distancia del
+/// receptor; con la carga completa sale hasta un 50 % más fuerte, es decir más
+/// rápido y más largo, como el medidor de pase de PES. Un valor no finito no
+/// altera el pase.
+pub(super) fn pass_power_scale(pass_power: f32) -> f32 {
+    if !pass_power.is_finite() {
+        return 1.0;
+    }
+    1.0 + pass_power.clamp(0.0, 1.0) * PASS_POWER_MAX_BONUS
+}
+
 impl MatchEngine {
     // -----------------------------------------------------------------
     // Estado de acciones que duran varios pasos
@@ -234,17 +250,23 @@ impl MatchEngine {
     // -----------------------------------------------------------------
 
     /// Pase del jugador humano: contextual o con la variante elegida.
+    ///
+    /// `pass_power` es la carga del botón de pase (0..1, ver
+    /// [`pass_power_scale`]): 0 es el pase calibrado según la distancia al
+    /// receptor y 1 el más fuerte.
     pub(super) fn human_pass(
         &mut self,
         owner: PlayerRef,
         direction: Vec2,
         kind: PassKind,
         manual_aim: bool,
+        pass_power: f32,
     ) {
         let team = owner.team;
         let passer = owner.player;
+        let power_scale = pass_power_scale(pass_power);
         if manual_aim && direction.length_sq() > 0.01 {
-            self.manual_pass(owner, direction, kind);
+            self.manual_pass(owner, direction, kind, power_scale);
             return;
         }
         match kind {
@@ -264,7 +286,7 @@ impl MatchEngine {
         let receiver = match self.pass_choice(team, passer, direction) {
             Some(PassChoice::Assisted(index)) => index,
             Some(PassChoice::Manual) => {
-                self.manual_pass(owner, direction, kind);
+                self.manual_pass(owner, direction, kind, power_scale);
                 return;
             }
             None => return,
@@ -274,11 +296,13 @@ impl MatchEngine {
             self.pitch.clamp_to_pitch(mate.pos + mate.vel * 0.35)
         };
         match kind {
-            PassKind::Auto => self.pass_to(owner, mate_pos, Some(receiver), true),
+            PassKind::Auto => {
+                self.pass_to_with_power(owner, mate_pos, Some(receiver), true, power_scale)
+            }
             PassKind::Ground => {
                 let from = self.teams[team].players[passer].pos;
                 let distance = from.distance(mate_pos);
-                let power = (distance * 0.5 + 3.0).clamp(8.0, 24.0);
+                let power = (Self::ground_pass_power(distance) * power_scale).min(33.0);
                 self.kick_ball(owner, mate_pos, power, 0.0, true, Some(receiver));
             }
             PassKind::Lofted => self.measured_lofted_pass(owner, mate_pos, Some(receiver)),
@@ -289,7 +313,13 @@ impl MatchEngine {
 
     /// Pase apuntado a mano: la dirección del stick manda sobre el receptor
     /// automático (se busca igual a un compañero alineado para darle ventaja).
-    fn manual_pass(&mut self, owner: PlayerRef, direction: Vec2, kind: PassKind) {
+    fn manual_pass(
+        &mut self,
+        owner: PlayerRef,
+        direction: Vec2,
+        kind: PassKind,
+        power_scale: f32,
+    ) {
         let team = owner.team;
         let pos = self.teams[team].players[owner.player].pos;
         let aim = direction.normalized_or(Vec2::new(self.teams[team].attacking_dir, 0.0));
@@ -302,7 +332,7 @@ impl MatchEngine {
             PassKind::CrossEarly => self.cross_early(owner),
             _ => {
                 let distance = pos.distance(target);
-                let power = (distance * 0.5 + 2.5).clamp(8.0, 22.0);
+                let power = (Self::ground_pass_power(distance) * power_scale).min(33.0);
                 self.kick_ball(owner, target, power, 0.0, true, receiver);
             }
         }
@@ -1320,16 +1350,16 @@ mod tests {
             e
         };
         let mut ground = setup();
-        ground.human_pass(owner, Vec2::new(1.0, 0.0), PassKind::Ground, false);
+        ground.human_pass(owner, Vec2::new(1.0, 0.0), PassKind::Ground, false, 0.0);
         let ground_speed = ground.ball.velocity.length();
         assert_eq!(ground.ball.vertical_velocity, 0.0);
 
         let mut lofted = setup();
-        lofted.human_pass(owner, Vec2::new(1.0, 0.0), PassKind::Lofted, false);
+        lofted.human_pass(owner, Vec2::new(1.0, 0.0), PassKind::Lofted, false, 0.0);
         assert!(lofted.ball.vertical_velocity > 1.0);
 
         let mut driven = setup();
-        driven.human_pass(owner, Vec2::new(1.0, 0.0), PassKind::Driven, false);
+        driven.human_pass(owner, Vec2::new(1.0, 0.0), PassKind::Driven, false, 0.0);
         assert!(driven.ball.velocity.length() > ground_speed);
     }
 
@@ -1686,7 +1716,7 @@ mod tests {
         let owner = PlayerRef { team: 0, player: 0 };
 
         let mut auto = aiming_scene(63);
-        auto.human_pass(owner, Vec2::ZERO, PassKind::Auto, false);
+        auto.human_pass(owner, Vec2::ZERO, PassKind::Auto, false, 0.0);
         assert!(
             auto.ball.velocity.x > 5.0,
             "el pase automático busca al compañero de enfrente: {:?}",
@@ -1694,7 +1724,7 @@ mod tests {
         );
 
         let mut manual = aiming_scene(63);
-        manual.human_pass(owner, Vec2::Y, PassKind::Auto, true);
+        manual.human_pass(owner, Vec2::Y, PassKind::Auto, true, 0.0);
         assert!(
             manual.ball.velocity.y > manual.ball.velocity.x.abs(),
             "el apuntado manual manda: {:?}",

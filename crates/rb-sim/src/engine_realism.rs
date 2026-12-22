@@ -24,6 +24,10 @@ const CORNER_CLAIM_RADIUS: f32 = 5.5;
 pub(super) struct PassFlight {
     pub team: usize,
     pub player: usize,
+    /// Quién dio el pase. Mientras el pase siga en vuelo y nadie más haya
+    /// tocado el balón, el pasador no puede retomarlo: si no, el pase muere a
+    /// sus pies a los pocos metros.
+    pub passer: Option<crate::ball::PlayerRef>,
     /// Punto al que se jugó el pase.
     pub target: Vec2,
     /// Segundos restantes de la jugada.
@@ -107,6 +111,9 @@ impl MatchEngine {
         self.pass_flight = Some(PassFlight {
             team,
             player: receiver,
+            // El toque del pase ya quedó registrado en `ball.last_touch` al
+            // patear (`kick_ball_with_intent`), así que es el pasador real.
+            passer: self.ball.last_touch,
             target: self.pitch.clamp_to_pitch(target),
             timer: PASS_FLIGHT_SECONDS,
         });

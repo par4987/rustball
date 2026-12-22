@@ -90,6 +90,13 @@ pub struct PlayerInput {
     pub sprint: bool,
     /// Pase raso (se consume una vez).
     pub pass: bool,
+    /// Potencia del pase, 0..1.
+    ///
+    /// La carga el frontend manteniendo apretado el botón de pase (modelo de
+    /// PES: cuanto más se mantiene, más fuerte y largo sale).
+    /// `0.0` es el pase automático, con la fuerza calibrada según la distancia
+    /// al receptor; los pases de la IA y los tests usan ese valor.
+    pub pass_power: f32,
     /// Pase en profundidad / filtrado (se consume una vez).
     pub through: bool,
     /// Remate (se consume una vez).
@@ -141,6 +148,7 @@ impl Default for PlayerInput {
             move_dir: Vec2::ZERO,
             sprint: false,
             pass: false,
+            pass_power: 0.0,
             through: false,
             shoot: false,
             shot_power: 0.6,
@@ -180,6 +188,7 @@ impl PlayerInput {
     /// Limpia las acciones de un solo disparo, conservando movimiento/sprint.
     pub fn clear_actions(&mut self) {
         self.pass = false;
+        self.pass_power = 0.0;
         self.through = false;
         self.shoot = false;
         self.tackle = false;
@@ -206,6 +215,9 @@ impl PlayerInput {
         self.move_dir = other.move_dir;
         self.sprint = other.sprint;
         self.pass |= other.pass;
+        if other.pass {
+            self.pass_power = other.pass_power;
+        }
         self.through |= other.through;
         self.shoot |= other.shoot;
         self.tackle |= other.tackle;
