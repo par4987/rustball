@@ -998,13 +998,14 @@ fn detail_lines(state: &AppState) -> Vec<String> {
         )],
         crate::screen::Screen::Settings => vec![
             format!(
-                "Resolución {}x{} · cámara {:.1} · idioma {}",
+                "Resolución {}x{} · cámara {:.1} · dificultad {}",
                 state.world.settings.resolution_width,
                 state.world.settings.resolution_height,
                 state.world.settings.camera_height,
-                state.world.settings.language
+                state.world.settings.difficulty.label()
             ),
-            "Los ajustes se guardan junto con el mundo.".into(),
+            "Pantalla y audio viven en display.json y audio.cfg; el resto se guarda con el mundo."
+                .into(),
         ],
         crate::screen::Screen::SaveLoad => vec![
             format!("Directorio: {}", state.save_dir.display()),

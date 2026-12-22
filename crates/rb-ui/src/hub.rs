@@ -110,7 +110,10 @@ pub fn cards_from_menu(items: &[MenuItem]) -> Vec<MenuCard> {
         .map(|(index, item)| MenuCard {
             index,
             label: clean_label(&item.label),
-            hint: hint_for_action(&item.action).to_string(),
+            hint: item
+                .hint
+                .clone()
+                .unwrap_or_else(|| hint_for_action(&item.action).to_string()),
             kind: kind_for_action(&item.action),
         })
         .collect()

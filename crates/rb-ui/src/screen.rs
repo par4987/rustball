@@ -786,6 +786,10 @@ pub enum Command {
 pub struct MenuItem {
     pub label: String,
     pub action: Action,
+    /// Pista corta opcional que muestra la tarjeta del menú debajo del título.
+    /// Si falta, la ventana usa la pista genérica de la acción
+    /// (`rb_ui::hub::hint_for_action`).
+    pub hint: Option<String>,
 }
 
 impl MenuItem {
@@ -793,6 +797,17 @@ impl MenuItem {
         Self {
             label: label.into(),
             action,
+            hint: None,
+        }
+    }
+
+    /// Ítem con una pista propia para la tarjeta (por ejemplo, el detalle que
+    /// no entra en el título: contrato, monto, club).
+    pub fn with_hint(label: impl Into<String>, hint: impl Into<String>, action: Action) -> Self {
+        Self {
+            label: label.into(),
+            action,
+            hint: Some(hint.into()),
         }
     }
 }
@@ -1790,16 +1805,23 @@ impl AppState {
                                 .team(offer.club)
                                 .map(|team| team.short_name.clone())
                                 .unwrap_or_else(|| format!("EQ{}", offer.club.0));
+                            // El encabezado lleva club, jugador y monto: se
+                            // dibuja más chico y entra completo, mientras las
+                            // acciones quedan cortas y legibles.
                             items.push(item(
-                                format!("Aceptar {} de {club} por {player}", offer.fee),
+                                format!("{club} ofrece {} por {player}", offer.fee),
+                                Action::Heading,
+                            ));
+                            items.push(item(
+                                "Aceptar oferta",
                                 Action::Run(Command::AcceptCareerOffer(*index)),
                             ));
                             items.push(item(
-                                format!("Contraofertar por {player}"),
+                                "Contraofertar",
                                 Action::Run(Command::CounterCareerOffer(*index)),
                             ));
                             items.push(item(
-                                format!("Rechazar oferta por {player}"),
+                                "Rechazar oferta",
                                 Action::Run(Command::RejectCareerOffer(*index)),
                             ));
                         }
@@ -1813,7 +1835,11 @@ impl AppState {
                                 .map(|footballer| footballer.name.clone())
                                 .unwrap_or_else(|| format!("#{}", pending.player.0));
                             items.push(item(
-                                format!("Aceptar {} por {name}", pending.counter),
+                                format!("{name} · te piden {}", pending.counter),
+                                Action::Heading,
+                            ));
+                            items.push(item(
+                                "Aceptar contraoferta",
                                 Action::Run(Command::AcceptCareerTransferCounter(pending.player)),
                             ));
                         }
@@ -1829,12 +1855,16 @@ impl AppState {
                         career.market_candidates(&self.world).into_iter().enumerate()
                     {
                         if let Some(p) = self.world.player(player) {
-                            items.push(item(
+                            items.push(MenuItem::with_hint(
+                                format!("Fichar: {}", p.name),
                                 format!(
-                                    "{} · {} ({}) · valor {}",
-                                    p.name,
+                                    "{} {} · {} · valor {}",
                                     p.position.short(),
                                     p.overall(),
+                                    p.team
+                                        .and_then(|team| self.world.team(team))
+                                        .map(|team| team.short_name.clone())
+                                        .unwrap_or_else(|| "libre".into()),
                                     crate::career::player_value(p)
                                 ),
                                 Action::Run(Command::SignCareerTarget(player)),
@@ -1874,35 +1904,55 @@ impl AppState {
                     });
                     for player in squad {
                         if let Some(footballer) = self.world.player(player) {
-                            let contract = career
-                                .contract_of(player)
-                                .map(|contract| contract.label())
-                                .unwrap_or_else(|| "sin contrato".into());
-                            items.push(item(
-                                format!("Renovar {} · {}", footballer.name, contract),
+                            let contract = career.contract_of(player);
+                            // Encabezado por jugador con lo que hay que saber de un
+                            // vistazo: quién es y cuántos años le quedan. El detalle
+                            // completo (sueldo, cláusula, primas) va en la pista de
+                            // "Renovar contrato", que tiene más ancho que el título.
+                            let (heading, detail) = match contract {
+                                Some(contract) => (
+                                    format!(
+                                        "{} · {} año{} restante{} · sueldo {}",
+                                        footballer.name,
+                                        contract.years,
+                                        if contract.years == 1 { "" } else { "s" },
+                                        if contract.years == 1 { "" } else { "s" },
+                                        contract.wage
+                                    ),
+                                    contract.label(),
+                                ),
+                                None => (
+                                    format!("{} · sin contrato", footballer.name),
+                                    "sin contrato".to_string(),
+                                ),
+                            };
+                            items.push(item(heading, Action::Heading));
+                            items.push(MenuItem::with_hint(
+                                "Renovar contrato",
+                                detail,
                                 Action::Run(Command::RenewCareerContract(player)),
                             ));
                             match career.market.pending_renewal(player) {
-                                Some(pending) => items.push(item(
-                                    format!(
-                                        "Aceptar pedido de {}: {}",
-                                        footballer.name,
-                                        pending.demand.label()
-                                    ),
+                                Some(pending) => items.push(MenuItem::with_hint(
+                                    "Aceptar pedido",
+                                    pending.demand.label(),
                                     Action::Run(Command::AcceptCareerRenewal(player)),
                                 )),
                                 None => items.push(item(
-                                    format!("Negociar renovación de {}", footballer.name),
+                                    "Negociar renovación",
                                     Action::Run(Command::NegotiateCareerRenewal(player)),
                                 )),
                             }
                         }
                     }
                     if career.manager_years <= 1 {
-                        items.push(item(
+                        items.push(MenuItem::with_hint(
+                            "Renovar contrato del técnico",
                             format!(
-                                "Renovar contrato del técnico ({} año restante)",
-                                career.manager_years
+                                "{} año{} restante{}",
+                                career.manager_years,
+                                if career.manager_years == 1 { "" } else { "s" },
+                                if career.manager_years == 1 { "" } else { "s" }
                             ),
                             Action::Run(Command::RenewManagerContract),
                         ));
@@ -2964,10 +3014,19 @@ impl AppState {
     }
 
     /// Cantidad de entradas del selector que pasan el filtro actual.
+    ///
+    /// En el selector de equipos cuenta los equipos de la rama visible: un país
+    /// o una división son filas de navegación, no resultados, así que antes
+    /// esta cuenta daba 0 en esos niveles. Es la misma cuenta que usa la
+    /// ventana ([`AppState::picker_scope_count`]). En el selector de jugadores
+    /// cuenta los jugadores que pasan el filtro.
     pub fn picker_result_count(&self) -> usize {
+        if self.screen == Screen::TeamPicker {
+            return self.picker_scope_count();
+        }
         self.menu_items()
             .iter()
-            .filter(|item| matches!(item.action, Action::PickTeam(_) | Action::PickPlayer(_)))
+            .filter(|item| matches!(item.action, Action::PickPlayer(_)))
             .count()
     }
 
@@ -5944,6 +6003,56 @@ mod tests {
         assert_eq!(state.picker_path.stage, PickerStage::Country);
         state.back();
         assert_eq!(state.screen, Screen::MainMenu);
+    }
+
+    #[test]
+    fn picker_result_count_matches_scope_at_every_level() {
+        let mut state = AppState::sample();
+        state.open_picker(PickTarget::FriendlyHome);
+        // Nivel país: cuenta los equipos de todos los países, no las filas de país.
+        assert_eq!(state.picker_result_count(), state.world.teams.len());
+        assert_eq!(state.picker_result_count(), state.picker_scope_count());
+        let ids = state.sorted_team_ids();
+        let countries = crate::picker::country_entries(&state.world, &ids);
+        let first = countries[0].scope.clone();
+        let team_count = countries[0].teams;
+        // Entrar al primer país: cuenta los equipos de ese país.
+        let index = state
+            .menu_items()
+            .iter()
+            .position(|item| item.action == Action::PickerCountry(first.clone()))
+            .unwrap();
+        state.set_cursor(index);
+        state.activate();
+        assert_eq!(state.picker_result_count(), state.picker_scope_count());
+        assert_eq!(state.picker_result_count(), team_count);
+        assert!(state.picker_result_count() > 0, "un país tiene equipos");
+        // Una búsqueda activa filtra los equipos contados.
+        state.picker_set_query("zzzz");
+        assert_eq!(state.picker_result_count(), 0);
+        assert!(state
+            .view()
+            .lines
+            .iter()
+            .any(|line| line.contains("Sin resultados")));
+
+        // En el selector de jugadores cuenta los jugadores que pasan el filtro.
+        let mut state = AppState::sample();
+        state.open_picker(PickTarget::TrainingPlayer);
+        assert_eq!(state.screen, Screen::PlayerPicker);
+        assert!(state.picker_result_count() > 0);
+        let first_player = state
+            .menu_items()
+            .iter()
+            .find_map(|item| match item.action {
+                Action::PickPlayer(id) => Some(id),
+                _ => None,
+            })
+            .expect("hay jugadores para entrenar");
+        let name = state.world.player(first_player).unwrap().name.clone();
+        state.picker_set_query(&name);
+        assert!(state.picker_result_count() >= 1);
+        assert!(state.picker_result_count() < state.world.players.len());
     }
 
     #[test]

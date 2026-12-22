@@ -6,6 +6,8 @@ use crate::fields::{parse_bool, parse_choice, parse_integer, ValueKind};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SettingsField {
+    /// Sólo se conserva para leer guardados viejos: el juego está en español
+    /// y no hay localización que consuma otro idioma, así que no se edita.
     Language,
     Difficulty,
     HalfMinutes,
@@ -15,11 +17,16 @@ pub enum SettingsField {
     ResolutionWidth,
     ResolutionHeight,
     CameraHeight,
+    /// Sólo se conserva por compatibilidad: no existe un autoguardado que
+    /// consuma el valor, así que no se edita desde Ajustes.
     AutoSave,
 }
 
-pub const SETTINGS_FIELDS: [SettingsField; 10] = [
-    SettingsField::Language,
+/// Campos editables en la pantalla de Ajustes.
+///
+/// Se dejan fuera `Language` y `AutoSave` porque no tienen efecto en el juego
+/// (ver sus comentarios): mostrar un interruptor que no hace nada confunde.
+pub const SETTINGS_FIELDS: [SettingsField; 8] = [
     SettingsField::Difficulty,
     SettingsField::HalfMinutes,
     SettingsField::Sound,
@@ -28,7 +35,6 @@ pub const SETTINGS_FIELDS: [SettingsField; 10] = [
     SettingsField::ResolutionWidth,
     SettingsField::ResolutionHeight,
     SettingsField::CameraHeight,
-    SettingsField::AutoSave,
 ];
 
 pub fn difficulty_options() -> Vec<String> {
@@ -61,7 +67,9 @@ impl SettingsField {
         match self {
             SettingsField::Language => "Idioma",
             SettingsField::Difficulty => "Dificultad",
-            SettingsField::HalfMinutes => "Minutos por tiempo",
+            // Sólo el amistoso toma la duración de acá: competiciones y
+            // carrera usan la duración de sus propias reglas.
+            SettingsField::HalfMinutes => "Minutos por tiempo (amistoso)",
             SettingsField::Sound => "Sonido",
             SettingsField::Music => "Música",
             SettingsField::Fullscreen => "Pantalla completa",
@@ -194,6 +202,20 @@ mod tests {
             assert!(!field.current(&settings).is_empty());
             let _ = field.kind();
         }
+    }
+
+    #[test]
+    fn editable_settings_omit_fields_without_effect() {
+        // Idioma y autoguardado se conservan en el modelo por compatibilidad,
+        // pero no se ofrecen si no tienen efecto.
+        assert!(!SETTINGS_FIELDS.contains(&SettingsField::Language));
+        assert!(!SETTINGS_FIELDS.contains(&SettingsField::AutoSave));
+        assert_eq!(SETTINGS_FIELDS.len(), 8);
+        // La duración editable aclara que es la del amistoso.
+        assert_eq!(
+            SettingsField::HalfMinutes.label(),
+            "Minutos por tiempo (amistoso)"
+        );
     }
 
     #[test]

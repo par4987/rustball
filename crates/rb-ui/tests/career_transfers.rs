@@ -16,6 +16,26 @@ fn activate_label(state: &mut AppState, needle: &str) {
     state.activate();
 }
 
+/// Activa la primera acción `needle` que aparece después del encabezado que
+/// contiene `heading` (el detalle largo vive en el encabezado, no en cada
+/// acción).
+fn activate_after_heading(state: &mut AppState, heading: &str, needle: &str) {
+    let items = state.menu_items();
+    let start = items
+        .iter()
+        .position(|item| item.label.contains(heading))
+        .unwrap_or_else(|| panic!("no hay encabezado con '{heading}'"));
+    let index = items
+        .iter()
+        .enumerate()
+        .skip(start + 1)
+        .find(|(_, item)| item.label.contains(needle))
+        .map(|(index, _)| index)
+        .unwrap_or_else(|| panic!("no hay acción '{needle}' después de '{heading}'"));
+    state.set_cursor(index);
+    state.activate();
+}
+
 fn start_career() -> AppState {
     let mut state = AppState::sample();
     state.navigate(Screen::CareerSetup);
@@ -47,9 +67,10 @@ fn career_market_negotiation_through_public_api() {
         .market
         .pending_transfer(candidate)
     {
-        activate_label(
+        activate_after_heading(
             &mut state,
-            &format!("Aceptar {} por {name}", pending.counter),
+            &format!("{name} · te piden {}", pending.counter),
+            "Aceptar contraoferta",
         );
     }
     assert_eq!(state.world.player(candidate).unwrap().team, Some(team));
@@ -95,9 +116,10 @@ fn career_incoming_offer_through_public_api() {
     let budget = state.career.as_ref().unwrap().budget(&state.world);
 
     state.navigate(Screen::CareerMarket);
-    activate_label(
+    activate_after_heading(
         &mut state,
-        &format!("Aceptar {value} de {buyer_short} por {name}"),
+        &format!("{buyer_short} ofrece {value} por {name}"),
+        "Aceptar oferta",
     );
 
     assert_eq!(state.world.player(player).unwrap().team, Some(buyer));
@@ -118,7 +140,7 @@ fn career_renewal_through_public_api() {
         .set(player, rb_ui::Contract::new(2, 100_000));
 
     state.navigate(Screen::CareerContracts);
-    activate_label(&mut state, &format!("Negociar renovación de {name}"));
+    activate_after_heading(&mut state, &format!("{name} · "), "Negociar renovación");
 
     let contract = state.career.as_ref().unwrap().contract_of(player).unwrap();
     assert!(contract.release_clause > 0);
