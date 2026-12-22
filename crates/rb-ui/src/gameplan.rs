@@ -1935,7 +1935,7 @@ mod tests {
 
     #[test]
     fn book_saves_and_loads_from_disk() {
-        let dir = std::env::temp_dir().join(format!(
+        let dir = rb_core::testing::tmp_root().join(format!(
             "rustball-gameplan-test-{}-{}",
             std::process::id(),
             std::time::SystemTime::now()

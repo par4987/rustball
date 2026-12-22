@@ -56,7 +56,7 @@ Cada arista sale del `Cargo.toml` del crate consumidor:
 | `rb-comp` | `rb-core`, `rb-data` | `crates/rb-comp/Cargo.toml` |
 | `rb-sim` | `rb-core`, `rb-data`, `rb-comp` | `crates/rb-sim/Cargo.toml` |
 | `rb-render` | `rb-core` (+ `wgpu`, `winit` para el backend Linux, `glam` declarada sin uso, `pollster` y `softbuffer` no-Windows, de crates.io) | `crates/rb-render/Cargo.toml` |
-| `rb-audio` | *nadie* (sólo `std`) | `crates/rb-audio/Cargo.toml` |
+| `rb-audio` | *nadie* en runtime (sólo `std`; `rb-core` sólo como dependencia de desarrollo para los tests) | `crates/rb-audio/Cargo.toml` |
 | `rb-ui` | `rb-core`, `rb-data`, `rb-comp`, `rb-sim` | `crates/rb-ui/Cargo.toml` |
 | `rb-app` | los 7 crates anteriores | `crates/rb-app/Cargo.toml` |
 
@@ -102,6 +102,7 @@ depende de nada externo; todo el juego compila offline con la toolchain de Rust.
 | `json` | enum `Json`, parser y serializador propios | `crates/rb-core/src/json.rs:9`, `:190` |
 | `time` | `GameDate` (fecha del juego, día de semana, días entre fechas) | `crates/rb-core/src/time.rs:8` |
 | `weather` | `Weather` y sus factores sobre balón, jugadores y pases | `crates/rb-core/src/weather.rs:4` |
+| `testing` | `tmp_root()`: raíz escribible para los archivos temporales de tests y ejemplos (usa `CARGO_TARGET_TMPDIR` o `target/tmp`, no depende del `%TEMP%` del sistema) | `crates/rb-core/src/testing.rs` |
 
 `FixedStep` es la pieza que hace que la simulación sea independiente del frame
 rate: el motor le entrega el `dt` real y recibe cuántos pasos fijos ejecutar

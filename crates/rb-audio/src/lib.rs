@@ -1949,7 +1949,7 @@ mod tests {
 
     #[test]
     fn engine_saves_and_loads_config_file() {
-        let mut path = std::env::temp_dir();
+        let mut path = rb_core::testing::tmp_root();
         path.push(format!(
             "rb-audio-engine-{}-{}.cfg",
             std::process::id(),

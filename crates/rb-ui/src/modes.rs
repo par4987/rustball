@@ -1477,7 +1477,7 @@ mod tests {
             .duration_since(std::time::UNIX_EPOCH)
             .map(|time| time.as_nanos())
             .unwrap_or(0);
-        let dir = std::env::temp_dir().join(format!(
+        let dir = rb_core::testing::tmp_root().join(format!(
             "rustball-modes-{tag}-{}-{stamp}",
             std::process::id()
         ));

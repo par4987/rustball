@@ -359,7 +359,7 @@ mod tests {
 
     #[test]
     fn missing_or_broken_file_falls_back_to_defaults() {
-        let dir = std::env::temp_dir().join(format!(
+        let dir = rb_core::testing::tmp_root().join(format!(
             "rustball_controls_config_{}",
             std::process::id()
         ));
@@ -394,7 +394,7 @@ mod tests {
 
     #[test]
     fn the_overlay_assigns_resets_and_cancels() {
-        let dir = std::env::temp_dir().join(format!(
+        let dir = rb_core::testing::tmp_root().join(format!(
             "rustball_controls_overlay_{}",
             std::process::id()
         ));

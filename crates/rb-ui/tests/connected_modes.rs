@@ -279,7 +279,7 @@ fn local_setup_configures_humans_teams_and_format() {
 
 #[test]
 fn ladder_and_local_and_draft_save_and_load() {
-    let dir = std::env::temp_dir().join(format!(
+    let dir = rb_core::testing::tmp_root().join(format!(
         "rustball-modes-persist-{}-{}",
         std::process::id(),
         std::time::SystemTime::now()

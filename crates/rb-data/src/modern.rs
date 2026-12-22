@@ -1411,7 +1411,7 @@ mod tests {
 
     #[test]
     fn reads_leagues_from_disk() {
-        let dir = std::env::temp_dir().join(format!(
+        let dir = rb_core::testing::tmp_root().join(format!(
             "rustball-modern-disk-{}-{}",
             std::process::id(),
             line!()

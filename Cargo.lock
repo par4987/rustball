@@ -1041,6 +1041,9 @@ dependencies = [
 [[package]]
 name = "rb-audio"
 version = "0.1.0"
+dependencies = [
+ "rb-core",
+]
 
 [[package]]
 name = "rb-comp"

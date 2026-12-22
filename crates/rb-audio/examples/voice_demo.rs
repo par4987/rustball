@@ -31,7 +31,7 @@ fn main() {
         // La síntesis corre en un worker: acá esperamos el clip (herramienta).
         match voice.wait_for_clip(std::time::Duration::from_secs(10)) {
             Some(clip) => {
-                let path = std::env::temp_dir().join("rustball_voice_demo.wav");
+                let path = rb_core::testing::tmp_root().join("rustball_voice_demo.wav");
                 match std::fs::write(&path, clip.to_wav(SAMPLE_RATE)) {
                     Ok(()) => println!(
                         "clip de {} muestras escrito en {}",

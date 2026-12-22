@@ -26,7 +26,7 @@ fn main() {
     let base = std::env::args()
         .nth(1)
         .map(PathBuf::from)
-        .unwrap_or_else(|| std::env::temp_dir().join("rustball-audio-qa"));
+        .unwrap_or_else(|| rb_core::testing::tmp_root().join("rustball-audio-qa"));
     fs::create_dir_all(&base).expect("no se pudo crear el directorio de salida");
 
     for sound in Sound::ALL {

@@ -2798,7 +2798,7 @@ mod tests {
     fn save_and_load_file() {
         let (world, mut career) = sample_career();
         career.simulate_season(&world, 12).unwrap();
-        let dir = std::env::temp_dir().join(format!(
+        let dir = rb_core::testing::tmp_root().join(format!(
             "rustball-legend-test-{}-{}",
             std::process::id(),
             career.season

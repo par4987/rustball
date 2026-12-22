@@ -37,7 +37,7 @@ mod tests {
     use rb_audio::AudioBus;
 
     fn temp_dir(name: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!(
+        let dir = rb_core::testing::tmp_root().join(format!(
             "rustball_audio_settings_{name}_{}",
             std::process::id()
         ));

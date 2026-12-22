@@ -1843,7 +1843,7 @@ mod tests {
 
     #[test]
     fn book_saves_and_loads_from_disk() {
-        let dir = std::env::temp_dir().join(format!(
+        let dir = rb_core::testing::tmp_root().join(format!(
             "rustball-playbook-{}-{:?}",
             std::process::id(),
             std::thread::current().id()

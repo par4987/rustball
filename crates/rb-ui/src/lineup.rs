@@ -721,7 +721,7 @@ mod tests {
         book.auto(&world, team);
         assert!(book.len() == 1);
 
-        let dir = std::env::temp_dir().join(format!(
+        let dir = rb_core::testing::tmp_root().join(format!(
             "rustball-lineup-{}-{}",
             std::process::id(),
             book.len() as u64 * 7 + team.0 as u64

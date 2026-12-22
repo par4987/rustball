@@ -3527,7 +3527,7 @@ mod tests {
         fn new(tag: &str) -> Self {
             static COUNTER: AtomicU64 = AtomicU64::new(0);
             let id = COUNTER.fetch_add(1, Ordering::Relaxed);
-            let path = std::env::temp_dir().join(format!(
+            let path = rb_core::testing::tmp_root().join(format!(
                 "rb_audio_{}_{}_{}",
                 std::process::id(),
                 tag,

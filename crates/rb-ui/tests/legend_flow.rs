@@ -61,7 +61,7 @@ fn legend_season_market_and_retirement_through_public_api() {
 
 #[test]
 fn legend_setup_prompt_and_save_flow() {
-    let dir = std::env::temp_dir().join(format!("rustball-legend-flow-{}", std::process::id()));
+    let dir = rb_core::testing::tmp_root().join(format!("rustball-legend-flow-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     let mut state = AppState::sample();
     state.set_save_dir(dir.clone());

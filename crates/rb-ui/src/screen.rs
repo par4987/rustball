@@ -5005,7 +5005,7 @@ mod tests {
 
     fn temp_dir(tag: &str) -> PathBuf {
         let n = COUNTER.fetch_add(1, Ordering::SeqCst);
-        let dir = std::env::temp_dir().join(format!(
+        let dir = rb_core::testing::tmp_root().join(format!(
             "rustball-screen-test-{tag}-{}-{n}",
             std::process::id()
         ));

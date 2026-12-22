@@ -5,3 +5,9 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+
+# Sólo para tests y ejemplos: `rb_core::testing::tmp_root` ubica los archivos
+# temporales dentro de `target/` en vez de depender de `%TEMP%`. No afecta el
+# grafo de dependencias del binario (rb-audio sigue sin dependencias de runtime).
+[dev-dependencies]
+rb-core.workspace = true

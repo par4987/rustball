@@ -858,7 +858,7 @@ mod tests {
     fn temp_dir(tag: &str) -> PathBuf {
         let n = COUNTER.fetch_add(1, Ordering::SeqCst);
         let dir =
-            std::env::temp_dir().join(format!("rustball-profile-{tag}-{}-{n}", std::process::id()));
+            rb_core::testing::tmp_root().join(format!("rustball-profile-{tag}-{}-{n}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         dir
     }

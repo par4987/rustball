@@ -4842,7 +4842,7 @@ mod tests {
     fn career_save_and_load_file() {
         let (mut world, mut career) = career_for_sample();
         career.play_next_round(&mut world, 1).unwrap();
-        let dir = std::env::temp_dir().join(format!(
+        let dir = rb_core::testing::tmp_root().join(format!(
             "rustball-career-test-{}-{}",
             std::process::id(),
             career.season

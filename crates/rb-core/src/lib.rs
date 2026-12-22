@@ -7,5 +7,6 @@ pub mod geometry;
 pub mod json;
 pub mod math;
 pub mod rng;
+pub mod testing;
 pub mod time;
 pub mod weather;

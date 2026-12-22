@@ -430,7 +430,7 @@ mod tests {
 
     #[test]
     fn save_and_load_round_trip() {
-        let mut path = std::env::temp_dir();
+        let mut path = rb_core::testing::tmp_root();
         path.push(format!(
             "rb-audio-settings-{}-{}.cfg",
             std::process::id(),
@@ -450,7 +450,7 @@ mod tests {
 
     #[test]
     fn load_reports_missing_files() {
-        let mut path = std::env::temp_dir();
+        let mut path = rb_core::testing::tmp_root();
         path.push("rb-audio-settings-no-existe.cfg");
         let _ = std::fs::remove_file(&path);
         assert!(AudioConfig::load(&path).is_err());

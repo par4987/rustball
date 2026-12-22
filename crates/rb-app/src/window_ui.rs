@@ -23871,7 +23871,7 @@ mod tests {
         let back = competition_progress_from_json(&parsed).unwrap();
         assert_eq!(back, progress);
 
-        let dir = std::env::temp_dir().join(format!(
+        let dir = rb_core::testing::tmp_root().join(format!(
             "rustball_progress_{}",
             SystemTime::now()
                 .duration_since(UNIX_EPOCH)
@@ -25522,7 +25522,7 @@ mod tests {
 
     #[test]
     fn strategy_persists_instructions_and_orders_per_team() {
-        let dir = std::env::temp_dir().join(format!(
+        let dir = rb_core::testing::tmp_root().join(format!(
             "rustball-plan-app-{}-{}",
             std::process::id(),
             SystemTime::now()
@@ -28415,7 +28415,7 @@ mod tests {
             Some(id)
         );
         // Guardar y cargar desde un directorio temporal.
-        let dir = std::env::temp_dir().join(format!(
+        let dir = rb_core::testing::tmp_root().join(format!(
             "rustball-app-playbook-{}-{:?}",
             std::process::id(),
             std::thread::current().id()

@@ -187,7 +187,7 @@ fn prompt_flow_edits_world_from_outside() {
 
 #[test]
 fn save_and_load_through_public_api() {
-    let dir = std::env::temp_dir().join(format!("rustball-ui-integration-{}", std::process::id()));
+    let dir = rb_core::testing::tmp_root().join(format!("rustball-ui-integration-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     let mut state = AppState::sample();
     state.set_save_dir(dir.clone());
@@ -204,7 +204,7 @@ fn save_and_load_through_public_api() {
 
 #[test]
 fn app_state_files_are_not_listed_or_overwritten_as_saves() {
-    let dir = std::env::temp_dir().join(format!(
+    let dir = rb_core::testing::tmp_root().join(format!(
         "rustball-ui-integration-state-{}",
         std::process::id()
     ));
