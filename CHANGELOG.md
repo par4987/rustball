@@ -1,6 +1,6 @@
 # Changelog · Rustball
 
-Evolución del proyecto a partir de su historial de git: **188 commits** entre el
+Evolución del proyecto a partir de su historial de git: **193 commits** entre el
 11 y el 21 de diciembre de 2026. Cada viñeta se puede rastrear a un commit (hash
 corto entre paréntesis); dentro de cada área el orden va de lo más viejo a lo
 más nuevo. Los commits que mezclaban varios frentes se citan completos en el
@@ -57,6 +57,13 @@ catálogo de documentos, en [docs/INDEX.md](docs/INDEX.md).
   velocidad realistas y sin doble amonestación en el lateral repetido) y
   penales equilibrados (IA vs IA 79 %, pateador humano 0.79, arquero humano
   0.28 de atajadas) (2c1107b).
+- Centros y ataque al área: delanteros y volantes ocupan el área en el tercio
+  ofensivo, la posesión se mantiene durante el vuelo del pase y la IA sólo
+  centra con un receptor dentro del área; atacantes en el área al centro de 0.03
+  a 1.60 (d835e9c).
+- Pases: el pasador no retoma su propio pase (antes lo recapturaba a los 0.3 s
+  y a ~2 m) y la velocidad base se calibra a la distancia (un pase de 10 m sale
+  a 11 m/s en vez de 7); acierto en 8 partidos de 59.9 % a 68.1 % (b871df9).
 
 ### Reglas y arbitraje
 
@@ -239,6 +246,12 @@ catálogo de documentos, en [docs/INDEX.md](docs/INDEX.md).
   tarjeta 4v4 coherente con la formación reducida del motor, contador del
   selector de equipos correcto y HUD de entrenamiento separado del fondo
   (7477ecb).
+- Controles PES alineados con el Tipo 1 de PES 2018 en PC (S pasa, W hueco,
+  A remata, D pase bombeado; B del gamepad pasa bombeado) y pase con carga al
+  mantener el botón, con medidor en pantalla (b76a64c).
+- UI de carrera: encabezados con jugador/contrato o club/monto, acciones
+  cortas sin cortes, contador del selector y ajustes que reflejan su efecto
+  real (be1fe11).
 
 ### Datos y contenido
 
@@ -371,6 +384,7 @@ versionan (ver `.gitignore`), así que no aparecen en el historial.
   (a0f481c).
 - Sincronización con el código actual: Linux ya implementado, módulos reales de
   rb-ui y rb-app, empaquetado y TTS (519944b).
+- Contadores (2925 tests) y últimos commits en el CHANGELOG (61dbb47).
 
 ### Pruebas y calidad
 
@@ -402,7 +416,7 @@ versionan (ver `.gitignore`), así que no aparecen en el historial.
 
 - **Juego completo offline**, en Rust y con 8 crates propios (motor, datos,
   competiciones, render, audio, UI y app), sin motor externo. [STATUS.md](STATUS.md)
-  reporta 2925 tests, 938 equipos, 28 140 jugadores y 88 competiciones.
+  reporta 2936 tests, 938 equipos, 28 140 jugadores y 88 competiciones.
 - **Windows y Linux**: corre en Windows y, tras el port integrado en tres PRs
   (f50797e, ca38041, 8f650a4), en Linux con ventana, GPU, audio y gamepad; el
   detalle está en [docs/PORT_LINUX.md](docs/PORT_LINUX.md).
