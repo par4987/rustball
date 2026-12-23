@@ -1286,6 +1286,20 @@ pub fn restart_stadium_event(kind: RestartKind) -> Option<StadiumEvent> {
     }
 }
 
+/// Tipo de reinicio en curso según la fase del motor.
+///
+/// La tribuna y el relato reaccionan igual que cuando el cartel de espera
+/// existía para todos, aunque la IA ahora decida durante un tiempo aleatorio sin
+/// cartel: se mira la fase (`Restart`, `SetPiece`, `Kickoff`, `Penalty`).
+pub fn restart_kind_in_phase(engine: &MatchEngine) -> Option<RestartKind> {
+    match engine.phase {
+        MatchPhase::Restart { kind, .. } | MatchPhase::SetPiece { kind, .. } => Some(kind),
+        MatchPhase::Kickoff { .. } => Some(RestartKind::Kickoff),
+        MatchPhase::Penalty { .. } => Some(RestartKind::Penalty),
+        _ => None,
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Subtítulos
 // ---------------------------------------------------------------------------

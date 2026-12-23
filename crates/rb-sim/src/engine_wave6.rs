@@ -664,17 +664,28 @@ mod tests {
         let mut e = engine(11);
         e.begin_restart(RestartKind::Kickoff, 0, geometry::CENTER);
         e.execute_restart();
-        let owner = e.ball.owner.expect("el saque del medio tiene ejecutor");
-        assert_eq!(owner.team, 0);
+        // Ley 8: el saque inicial es un golpeo: el que saca patea un pase y no
+        // se lleva la pelota.
         assert!(
-            e.teams[0].players[owner.player]
+            e.ball.owner.is_none(),
+            "el que saca no conduce: {:?}",
+            e.ball.owner
+        );
+        let taker = e.ball.last_touch.expect("el saque del medio tiene ejecutor");
+        assert_eq!(taker.team, 0);
+        assert!(
+            e.teams[0].players[taker.player]
                 .pos
                 .distance(geometry::CENTER)
                 < 1.0,
             "el que saca debe estar en el círculo: {:?}",
-            e.teams[0].players[owner.player].pos
+            e.teams[0].players[taker.player].pos
         );
         assert_eq!(e.ball.pos, geometry::CENTER, "el balón sale del medio");
+        assert!(
+            e.pass_flight.map(|pass| pass.team) == Some(0),
+            "el saque se juega como un pase a un compañero"
+        );
         // El rival no puede estar dentro del círculo.
         assert!(e.teams[1]
             .players
@@ -911,21 +922,34 @@ mod tests {
     }
 
     #[test]
-    fn a_change_with_the_ball_in_play_is_rejected() {
+    fn a_change_requested_with_the_ball_in_play_waits_for_the_next_stoppage() {
         let mut e = engine(18);
         e.phase = MatchPhase::Playing;
         let out = outfield(&e, 0);
         let incoming = bench_outfield(&e, 0);
-        let error = e
-            .substitute(
-                0,
-                e.teams[0].players[out].player_id,
-                e.teams[0].players[incoming].player_id,
-            )
-            .unwrap_err();
-        assert!(error.contains("detenido"), "{error}");
-        assert_eq!(e.teams[0].subs_used, 0);
+        let out_id = e.teams[0].players[out].player_id;
+        let in_id = e.teams[0].players[incoming].player_id;
+        // La decisión se puede tomar con el balón en juego: queda pedida.
+        e.substitute(0, out_id, in_id).unwrap();
+        assert_eq!(e.teams[0].subs_used, 0, "no se cambia en plena jugada");
+        assert!(e.teams[0].players[out].on_pitch, "el saliente sigue en cancha");
+        assert_eq!(e.pending_substitutions(0), vec![(out_id, in_id)]);
+        // El cambio rápido sigue siendo sólo para el juego detenido.
         assert!(e.quick_substitution(0).is_none());
+        // Un pedido duplicado se rechaza sin gastar cupo.
+        assert!(e.substitute(0, out_id, in_id).is_err());
+        assert_eq!(e.pending_substitutions(0).len(), 1);
+        // En la próxima interrupción (un lateral para el rival) se ejecuta.
+        e.begin_restart(RestartKind::ThrowIn, 1, Vec2::new(52.0, 0.0));
+        assert_eq!(e.teams[0].subs_used, 1);
+        assert!(!e.teams[0].players[out].on_pitch, "salió en la interrupción");
+        assert!(e.teams[0].players[incoming].on_pitch, "entró en la interrupción");
+        assert!(e.pending_substitutions(0).is_empty());
+        // El cambio se anuncia como evento en el momento en que se hace.
+        assert!(e.events().iter().any(|event| matches!(
+            &event.kind,
+            MatchEventKind::Substitution { out, in_player, .. } if *out == out_id && *in_player == in_id
+        )));
     }
 
     #[test]

@@ -72,8 +72,9 @@ use crate::hud_rules::{
 use crate::kit_setup::{KitPreferences, KitRow, PreviewTarget};
 use crate::match_wire::{
     apply_commentary_audio, classify_restart, draw_kit_swatches, draw_restart_card, draw_subtitles,
-    draw_voice_badge, narrative_context, outcome_for, render_color, restart_stadium_event,
-    round_label, sync_referee_kits, CommentarySettings, MatchKitColors, MatchNarrative,
+    draw_voice_badge, narrative_context, outcome_for, render_color, restart_kind_in_phase,
+    restart_stadium_event, round_label, sync_referee_kits, CommentarySettings, MatchKitColors,
+    MatchNarrative,
     NarrativeSession, RestartCards, RestartNotice, SubtitleFeed, TeamForm, VoiceStatus,
 };
 use crate::player_anim::{apply_pose, PoseAnimator, PoseContext};
@@ -5777,6 +5778,9 @@ fn write_bmp(fb: &Framebuffer, path: &str) -> io::Result<()> {
 const GOLD: Color = Color::rgb(255, 205, 72);
 /// Verde de acento para acciones positivas.
 const MINT: Color = Color::rgb(78, 232, 164);
+/// Color de la mitad "visitante" de las barras comparativas del panel de datos
+/// (la del local usa el acento del tema).
+const AWAY_BAR: Color = Color::rgb(255, 138, 92);
 
 /// Paleta de menús: azul profundo, cian de acento y dorado para lo elegido.
 fn menu_theme() -> Theme {
@@ -8804,10 +8808,10 @@ impl PauseMenu {
                         self.message = None;
                     }
                     rb_ui::StrategyTab::Subs => {
-                        if !engine.substitutions_allowed() {
-                            self.message =
-                                Some("Sólo se puede cambiar con el juego detenido.".into());
-                        } else if engine.remaining_substitutions(team) == 0 {
+                        // La decisión se puede tomar en cualquier momento; si
+                        // el balón está en juego, el cambio se ejecuta en la
+                        // próxima interrupción.
+                        if engine.remaining_substitutions(team) == 0 {
                             self.message = Some("No quedan sustituciones.".into());
                         } else if engine.teams[team].bench_indices().is_empty() {
                             self.message = Some("No hay jugadores en el banco.".into());
@@ -8849,7 +8853,8 @@ impl PauseMenu {
                     let in_id = engine.teams[team].players[incoming].player_id;
                     match engine.substitute(team, out_id, in_id) {
                         Ok(()) => {
-                            self.message = Some("Cambio realizado.".into());
+                            self.message =
+                                Some(substitution_message(engine, team, "Cambio realizado."));
                             if let Some(tab) = self.strategy {
                                 self.view = PauseView::Strategy;
                                 self.cursor = tab.index();
@@ -8906,7 +8911,11 @@ impl PauseMenu {
                             };
                             self.lineup_pick = None;
                             self.message = Some(match result {
-                                Ok(()) => "Alineación actualizada.".into(),
+                                Ok(()) => substitution_message(
+                                    engine,
+                                    team,
+                                    "Alineación actualizada.",
+                                ),
                                 Err(error) => error,
                             });
                             // El cambio reordena cancha y banco: el cursor
@@ -8921,7 +8930,9 @@ impl PauseMenu {
                                 let result = lineup_substitute(engine, team, target, bench);
                                 self.lineup_pick = None;
                                 self.message = Some(match result {
-                                    Ok(()) => "Cambio realizado.".into(),
+                                    Ok(()) => {
+                                        substitution_message(engine, team, "Cambio realizado.")
+                                    }
                                     Err(error) => error,
                                 });
                                 self.cursor = 0;
@@ -9482,6 +9493,32 @@ fn lineup_substitute(
     engine.substitute(team, out_id, in_id)
 }
 
+/// Texto para avisar el resultado de pedir un cambio.
+///
+/// Si el juego estaba detenido el cambio ya se hizo (`done`); si el balón sigue
+/// en juego queda pedido y se ejecuta en la próxima interrupción, con los
+/// nombres del saliente y del entrante.
+fn substitution_message(engine: &MatchEngine, team: usize, done: &str) -> String {
+    let pending = engine.pending_substitutions(team);
+    if pending.is_empty() {
+        return done.to_string();
+    }
+    let name = |id: PlayerId| {
+        engine.teams[team]
+            .players
+            .iter()
+            .find(|player| player.player_id == id)
+            .map(|player| player.short_name.clone())
+            .unwrap_or_default()
+    };
+    let mut text = String::from("Cambio pedido para la próxima interrupción:");
+    for (out, incoming) in pending {
+        text.push_str(&format!(" {} → {}", name(out), name(incoming)));
+    }
+    text.push('.');
+    text
+}
+
 /// Rango de la línea de un puesto: 0 arquero, 1 defensa, 2 medio, 3 ataque.
 fn position_line_rank(position: rb_data::Position) -> i32 {
     if position.is_goalkeeper() {
@@ -10009,6 +10046,8 @@ fn draw_pause_menu(
     fb.fill_rounded_rect(x, y, w, h, 10, Color::rgb(8, 16, 14));
     fb.draw_rect(x, y, w, h, theme.accent);
     text::draw_text(fb, x + 28, y + 20, "PAUSA", theme.accent, 3);
+    // Línea de separación bajo el título: da jerarquía de encabezado.
+    fb.fill_rect(x + 28, y + 50, w - 56, 1, theme.panel_border);
 
     let team = engine.human_team_slot(menu.team_slot).unwrap_or(0);
     let owner = if engine.human_count() > 1 {
@@ -10038,41 +10077,54 @@ fn draw_pause_menu(
         1,
     );
 
-    // Momentum de cada equipo: flechas de confianza.
-    let arrow = |value: f32| {
-        if value > 0.08 {
-            "▲"
+    // Resumen como chips: cada dato en su píldora en vez de una línea de texto
+    // larga. El momento se colorea según esté a favor, en contra o parejo.
+    let stats = engine.stats();
+    let possession = stats.possession_percent();
+    let momentum_chip = |value: f32| {
+        let (mark, color) = if value > 0.08 {
+            ("▲", MINT)
         } else if value < -0.08 {
-            "▼"
+            ("▼", theme.error)
         } else {
-            "-"
-        }
+            ("=", theme.dim)
+        };
+        (
+            format!("{mark} {}", crate::match_data::MatchDataSnapshot::momentum_label(value)),
+            color,
+        )
     };
-    text::draw_text(
+    let mut chip_x = x + 28;
+    for team in 0..2 {
+        let (label, color) = momentum_chip(engine.momentum(team));
+        chip_x = draw_chip(
+            fb,
+            theme,
+            chip_x,
+            y + 66,
+            &format!("{} {label}", engine.teams[team].short_name),
+            color,
+        );
+    }
+    chip_x = draw_chip(
         fb,
-        x + 28,
-        y + 72,
-        &text::truncate(
-            &format!(
-                "Momento: {} {} · {} {} · Posesión {:.0}/{:.0} · Tiros {}/{}",
-                engine.teams[0].short_name,
-                arrow(engine.momentum(0)),
-                engine.teams[1].short_name,
-                arrow(engine.momentum(1)),
-                engine.stats().possession_percent()[0],
-                engine.stats().possession_percent()[1],
-                engine.stats().shots[0],
-                engine.stats().shots[1]
-            ),
-            w - 56,
-            1,
-        ),
-        theme.text,
-        1,
+        theme,
+        chip_x,
+        y + 66,
+        &format!("Posesión {:.0}/{:.0}", possession[0], possession[1]),
+        theme.accent,
+    );
+    let _ = draw_chip(
+        fb,
+        theme,
+        chip_x,
+        y + 66,
+        &format!("Tiros {}/{}", stats.shots[0], stats.shots[1]),
+        theme.accent,
     );
 
     let content_x = x + 32;
-    let content_y = y + 100;
+    let content_y = y + 104;
     let line_height = text::text_height(2) + 12;
 
     match menu.view {
@@ -10206,23 +10258,12 @@ fn draw_pause_menu(
         PauseView::Tactics => {
             for (index, (label, value, bar)) in quick_tactic_rows(engine, team).iter().enumerate() {
                 let selected = index == menu.cursor;
-                let line = match bar {
-                    Some(fill) => {
-                        let filled = (*fill as usize / 5).min(20);
-                        format!(
-                            "{:<18} {:>3}  [{}{}]",
-                            label,
-                            value,
-                            "#".repeat(filled),
-                            "·".repeat(20 - filled)
-                        )
-                    }
-                    None => format!("{:<18} {}", label, value),
-                };
+                let row_y = content_y + index as i32 * line_height;
+                let line = format!("{:<18} {:>3}", label, value);
                 if selected {
                     fb.fill_rounded_rect(
                         content_x - 10,
-                        content_y + index as i32 * line_height - 5,
+                        row_y - 5,
                         w - 84,
                         line_height,
                         6,
@@ -10232,11 +10273,26 @@ fn draw_pause_menu(
                 text::draw_text(
                     fb,
                     content_x,
-                    content_y + index as i32 * line_height,
+                    row_y,
                     &line,
                     if selected { theme.accent } else { theme.text },
                     2,
                 );
+                // La barra es una barra de verdad (fondo redondeado + relleno),
+                // no corchetes con `#`: se lee de un vistazo cuánto hay.
+                if let Some(fill) = *bar {
+                    let bar_x = content_x + text::text_width(" ", 1) + 18 * text::text_width("M", 2) + 24;
+                    let bar_w = (w - 64 - (bar_x - content_x) - 16).max(80);
+                    let bar_h = 10;
+                    let bar_y = row_y + (text::text_height(2) - bar_h) / 2;
+                    let fraction = (fill as f32 / 100.0).clamp(0.0, 1.0);
+                    fb.fill_rounded_rect(bar_x, bar_y, bar_w, bar_h, bar_h / 2, theme.panel_border);
+                    let filled = (bar_w as f32 * fraction).round() as i32;
+                    if filled > 0 {
+                        let color = if selected { theme.accent } else { GOLD };
+                        fb.fill_rounded_rect(bar_x, bar_y, filled.max(bar_h), bar_h, bar_h / 2, color);
+                    }
+                }
             }
         }
         PauseView::Data => {
@@ -10254,6 +10310,7 @@ fn draw_pause_menu(
             for row in &data.rows {
                 summary_stat_row(
                     fb, theme, content_x, row_y, row_w, row.label, &row.home, &row.away,
+                    row.share,
                 );
                 row_y += 24;
             }
@@ -10299,6 +10356,7 @@ fn draw_pause_menu(
             for row in &data.rows {
                 summary_stat_row(
                     fb, theme, content_x, row_y, column_w, row.label, &row.home, &row.away,
+                    row.share,
                 );
                 row_y += 22;
             }
@@ -10596,13 +10654,29 @@ fn strategy_lines(
             ),
             (
                 "Disponible".into(),
-                if engine.substitutions_allowed() {
-                    "sí: el juego está detenido".into()
-                } else {
-                    "no: sólo con el juego detenido".into()
-                },
+                "en cualquier momento: con el juego detenido se hace en el acto; con el balón en juego, en la próxima interrupción".into(),
             ),
-        ],
+        ]
+        .into_iter()
+        .chain(
+            engine
+                .pending_substitutions(team)
+                .into_iter()
+                .map(|(out, incoming)| {
+                    let name = |id: PlayerId| {
+                        side.players
+                            .iter()
+                            .find(|player| player.player_id == id)
+                            .map(|player| player.short_name.clone())
+                            .unwrap_or_default()
+                    };
+                    (
+                        "Cambio pedido".into(),
+                        format!("{} → {} (próxima interrupción)", name(out), name(incoming)),
+                    )
+                }),
+        )
+        .collect(),
         rb_ui::StrategyTab::Instructions => quick_tactic_rows(engine, team)
             .into_iter()
             .map(|(label, value, _)| (label, value))
@@ -10758,6 +10832,34 @@ fn pause_panel_rect_for(width: i32, height: i32) -> (i32, i32, i32, i32) {
     let w = (width * 7) / 10;
     let h = (height * 7) / 10;
     ((width - w) / 2, (height - h) / 2, w, h)
+}
+
+/// Píldora del panel: texto corto sobre fondo redondeado del color indicado.
+///
+/// Devuelve la coordenada `x` donde arranca el siguiente chip (con separación),
+/// así se encadenan en una fila sin calcular anchos a mano.
+fn draw_chip(
+    fb: &mut Framebuffer,
+    theme: &Theme,
+    x: i32,
+    y: i32,
+    label: &str,
+    color: Color,
+) -> i32 {
+    let pad = 10;
+    let height = 20;
+    let width = text::text_width(label, 1) + pad * 2;
+    fb.fill_rounded_rect(x, y, width, height, height / 2, color.shade(0.16));
+    fb.fill_rounded_rect(
+        x + 1,
+        y + 1,
+        width - 2,
+        height - 2,
+        (height - 2) / 2,
+        theme.panel.shade(0.8),
+    );
+    text::draw_text(fb, x + pad, y + (height - text::text_height(1)) / 2, label, color, 1);
+    x + width + 8
 }
 
 /// Carteles del HUD que se dibujan sobre la escena 3D.
@@ -15273,7 +15375,9 @@ fn play_match(
         // `RestartKind` (no como hecho del partido), así que se mapean acá a
         // `StadiumEvent` para que suenen y entren al relato.
         if pause.is_none() && celebration.is_none() && replay.is_none() {
-            let restart_now = engine.restart_scene().map(|(kind, _)| kind);
+            // La tribuna y el relato reaccionan al tipo de reinicio según la
+            // fase del motor, no al cartel: la IA ya no muestra cartel de espera.
+            let restart_now = restart_kind_in_phase(&engine);
             if restart_now != last_restart {
                 last_restart = restart_now;
                 if let Some(event) = restart_now.and_then(restart_stadium_event) {
@@ -17329,6 +17433,7 @@ fn summary_stat_row(
     label: &str,
     home: &str,
     away: &str,
+    share: Option<f32>,
 ) {
     let center = x + w / 2;
     summary_line(fb, x, y + 3, w / 2 - 80, label, theme.dim, 1);
@@ -17343,6 +17448,20 @@ fn summary_stat_row(
         2,
     );
     text::draw_text(fb, center + 12, y, &away, theme.text, 2);
+    // Barra comparativa: la parte del local a la izquierda y la del visitante a
+    // la derecha, con la marca del 50 % al centro. Sólo cuando la fila es una
+    // comparación numérica.
+    if let Some(share) = share {
+        let bar_h = 2;
+        let bar_w = w.min(420);
+        let bar_x = x + (w - bar_w) / 2;
+        let bar_y = y + text::text_height(2) + 3;
+        let split = bar_x + (bar_w as f32 * share.clamp(0.0, 1.0)).round() as i32;
+        fb.fill_rounded_rect(bar_x, bar_y, bar_w, bar_h, bar_h / 2, theme.panel_border);
+        fb.fill_rect(bar_x, bar_y, (split - bar_x).max(0), bar_h, theme.accent.shade(0.6));
+        fb.fill_rect(split, bar_y, (bar_x + bar_w - split).max(0), bar_h, AWAY_BAR.shade(0.6));
+        fb.fill_rect(bar_x + bar_w / 2, bar_y - 1, 1, bar_h + 2, theme.dim);
+    }
 }
 
 /// Pestaña General: marcador ya dibujado arriba, panorama del partido y MVP.
@@ -17413,7 +17532,7 @@ fn draw_summary_general(
         if row_y + 20 > bottom {
             break;
         }
-        summary_stat_row(fb, theme, x, row_y, w, label, &home, &away);
+        summary_stat_row(fb, theme, x, row_y, w, label, &home, &away, None);
         row_y += 30;
     }
 
@@ -17771,7 +17890,7 @@ fn draw_summary_stats(
         if row_y + 20 > bottom {
             break;
         }
-        summary_stat_row(fb, theme, x, row_y, w, label, &home, &away);
+        summary_stat_row(fb, theme, x, row_y, w, label, &home, &away, None);
         row_y += 22;
     }
 }
@@ -18693,6 +18812,38 @@ fn render_match(
     )
         .with_referee(true),
     );
+
+    // Escena de cambio: el jugador que ya salió del equipo sigue en cancha unos
+    // instantes caminando hacia la banda. Se dibuja con su misma malla, kit y
+    // rig (su pose sale de la velocidad con la que camina).
+    let ball_now = engine.ball.pos;
+    for walk in engine.substitution_walks() {
+        if walk.incoming {
+            continue;
+        }
+        let team = walk.team;
+        let Some(player) = engine.teams[team].players.get(walk.player) else {
+            continue;
+        };
+        let kit = if team == 0 { home_color } else { away_color };
+        let gk_kit = if team == 0 { home_gk } else { away_gk };
+        let color = if player.is_goalkeeper() { gk_kit } else { kit };
+        let context = PoseContext::from_player(player, ball_now);
+        let pose = animator.sample(player.player_id.0, player.pose(), context, dt);
+        let rig = animator.sample_rig(player.player_id.0, player.pose(), context, dt);
+        let mut build = crate::player_model::PlayerBuild::for_player(
+            player.number,
+            player.attributes.physical,
+            player.attributes.pace,
+            player.is_goalkeeper(),
+        );
+        build.name = crate::player_model::ShirtName::new(&player.short_name);
+        build.patch = true;
+        let skin = crate::player_model::skin_tone(player.number, (team * 100 + walk.player) as u32);
+        let mut figure = Figure3D::new(player.pos, player.facing, color, skin, build, rig);
+        figure.lift = pose.lift;
+        figures.push(figure.with_wear(kits.wear(team, player.is_goalkeeper())));
+    }
 
     draw_ball_trail(fb, &camera, trail, &BallTrailStyle::default());
     let scene_regions = {
@@ -24819,16 +24970,49 @@ mod tests {
     }
 
     #[test]
-    fn pause_menu_refuses_subs_while_the_ball_is_in_play() {
+    fn pause_menu_queues_a_sub_requested_while_the_ball_is_in_play() {
         let mut engine = engine_for_pause();
         engine.phase = rb_sim::MatchPhase::Playing;
         let mut menu = PauseMenu::new();
+        // La decisión se puede tomar con el balón en juego: la lista se abre.
         open_strategy_tab(&mut menu, &mut engine, rb_ui::StrategyTab::Subs);
-        assert_eq!(menu.view, PauseView::Strategy, "no abre la lista de cambios");
+        assert_eq!(menu.view, PauseView::SubsOut, "abre la lista de cambios");
+        assert!(menu.message.is_none());
+        // Elegir quién sale y quién entra deja el cambio pedido, no ejecutado.
+        let out = subs_out_indices(&engine, 0)
+            .into_iter()
+            .find(|index| !engine.teams[0].players[*index].is_goalkeeper())
+            .expect("hay jugadores de campo");
+        let incoming = engine.teams[0]
+            .bench_indices()
+            .into_iter()
+            .find(|index| !engine.teams[0].players[*index].is_goalkeeper())
+            .expect("hay suplentes de campo");
+        menu.cursor = subs_out_indices(&engine, 0)
+            .iter()
+            .position(|index| *index == out)
+            .unwrap();
+        menu.activate(&mut engine);
+        assert!(matches!(menu.view, PauseView::SubsIn { .. }));
+        menu.cursor = engine.teams[0]
+            .bench_indices()
+            .iter()
+            .position(|index| *index == incoming)
+            .unwrap();
+        let subs_before = engine.teams[0].subs_used;
+        menu.activate(&mut engine);
         assert_eq!(
-            menu.message.as_deref(),
-            Some("Sólo se puede cambiar con el juego detenido.")
+            engine.teams[0].subs_used, subs_before,
+            "el cambio no se ejecuta con la pelota en juego"
         );
+        assert!(engine.teams[0].players[out].on_pitch);
+        assert_eq!(engine.pending_substitutions(0).len(), 1);
+        let message = menu.message.clone().unwrap_or_default();
+        assert!(
+            message.contains("Cambio pedido") && message.contains("próxima interrupción"),
+            "avisa que el cambio espera la interrupción: {message}"
+        );
+        assert_eq!(menu.view, PauseView::Strategy);
     }
 
     #[test]
@@ -24974,7 +25158,7 @@ mod tests {
         let rows = subs_out_indices(&engine, 0).len();
         let (px, py, pw, ph) = pause_panel_rect_for(1280, 720);
         let layout = rb_ui::SubsLayout::new(
-            rb_ui::SubsRect::new(px + 32, py + 100, pw - 64, ph - 170),
+            rb_ui::SubsRect::new(px + 32, py + 104, pw - 64, ph - 170),
             rows,
         );
         let (x, y) = layout.row(2).center();
@@ -25020,8 +25204,13 @@ mod tests {
         // Y la segunda fila de la lista dibujó texto sobre el fondo.
         if rows > 1 {
             let row = layout.row(1);
-            let painted = (row.x..row.right()).step_by(3).any(|x| {
-                fb.get_pixel(x, row.y + 8) != Some(Color::rgb(8, 16, 14))
+            // Se mira toda la banda de la fila: la altura exacta de los glifos
+            // depende de la fuente y de la fila, así que una sola línea de
+            // píxeles podía caer en el hueco entre dos trazos.
+            let painted = (row.y..row.y + row.h).any(|y| {
+                (row.x..row.right()).step_by(3).any(|x| {
+                    fb.get_pixel(x, y) != Some(Color::rgb(8, 16, 14))
+                })
             });
             assert!(painted, "la fila tiene texto dibujado");
         }

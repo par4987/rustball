@@ -9,11 +9,14 @@
 use rb_sim::{MatchEngine, MatchPhase, PlayerRating};
 
 /// Fila comparativa: etiqueta y valor de cada equipo.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct DataRow {
     pub label: &'static str,
     pub home: String,
     pub away: String,
+    /// Proporción del local en la comparación (0..1), para la barra del panel.
+    /// `None` cuando la fila no es una comparación numérica.
+    pub share: Option<f32>,
 }
 
 /// Mejor calificación de un equipo, resumida para el panel.
@@ -57,7 +60,27 @@ impl MatchDataSnapshot {
 
     /// Momentum como texto con signo (`+0.35`).
     pub fn momentum_label(value: f32) -> String {
+        // Sin "-0.00": un valor prácticamente nulo se muestra como +0.00.
+        let value = if value.abs() < 0.005 { 0.0 } else { value };
         format!("{value:+.2}")
+    }
+
+    /// Momentum en palabras para el panel: el número con signo y, después, qué
+    /// significa para ese equipo (`a favor`, `parejo`, `en contra`).
+    ///
+    /// Antes la celda empezaba con un guion cuando el valor era neutro
+    /// (`- -0.04`), que se leía como un segundo signo negativo. Ahora el número
+    /// va primero y la palabra dice la dirección sin ambigüedad.
+    pub fn momentum_text(value: f32) -> String {
+        let value = if value.abs() < 0.005 { 0.0 } else { value };
+        let state = if value > 0.08 {
+            "a favor"
+        } else if value < -0.08 {
+            "en contra"
+        } else {
+            "parejo"
+        };
+        format!("{} {state}", MatchDataSnapshot::momentum_label(value))
     }
 
     /// Línea de contexto: minuto y fase del partido.
@@ -140,59 +163,79 @@ pub fn snapshot(engine: &MatchEngine) -> MatchDataSnapshot {
     let ratings = engine.player_ratings();
     let stamina = [average_stamina(engine, 0), average_stamina(engine, 1)];
     let momentum = [engine.momentum(0), engine.momentum(1)];
+    // Proporción del local para la barra comparativa de cada fila.
+    let share = |home: f32, away: f32| {
+        let total = home + away;
+        if total > 0.0 {
+            Some((home / total).clamp(0.0, 1.0))
+        } else {
+            None
+        }
+    };
     let rows = vec![
         DataRow {
             label: "Remates",
             home: stats.shots[0].to_string(),
             away: stats.shots[1].to_string(),
+            share: share(stats.shots[0] as f32, stats.shots[1] as f32),
         },
         DataRow {
             label: "Al arco",
             home: stats.shots_on_target[0].to_string(),
             away: stats.shots_on_target[1].to_string(),
+            share: share(
+                stats.shots_on_target[0] as f32,
+                stats.shots_on_target[1] as f32,
+            ),
         },
         DataRow {
             label: "Posesión",
             home: format!("{:.0}%", possession[0]),
             away: format!("{:.0}%", possession[1]),
+            share: Some((possession[0] / 100.0).clamp(0.0, 1.0)),
         },
         DataRow {
             label: "Precisión de pase",
             home: format!("{:.0}%", accuracy[0]),
             away: format!("{:.0}%", accuracy[1]),
+            share: share(accuracy[0], accuracy[1]),
         },
         DataRow {
             label: "Quites",
             home: stats.tackles[0].to_string(),
             away: stats.tackles[1].to_string(),
+            share: share(stats.tackles[0] as f32, stats.tackles[1] as f32),
         },
         DataRow {
             label: "Atajadas",
             home: stats.saves[0].to_string(),
             away: stats.saves[1].to_string(),
+            share: share(stats.saves[0] as f32, stats.saves[1] as f32),
         },
         DataRow {
             label: "Faltas",
             home: stats.fouls[0].to_string(),
             away: stats.fouls[1].to_string(),
+            // En faltas, más larga la barra del que menos cometió: la barra
+            // siempre muestra "quién está mejor", no quién suma más.
+            share: share(
+                (stats.fouls[1].saturating_sub(stats.fouls[0])) as f32 + 0.5,
+                (stats.fouls[0].saturating_sub(stats.fouls[1])) as f32 + 0.5,
+            ),
         },
         DataRow {
             label: "Fatiga media",
             home: format!("{:.0}%", stamina[0] * 100.0),
             away: format!("{:.0}%", stamina[1] * 100.0),
+            share: share(stamina[0], stamina[1]),
         },
         DataRow {
             label: "Momento",
-            home: format!(
-                "{} {}",
-                MatchDataSnapshot::arrow(momentum[0]),
-                MatchDataSnapshot::momentum_label(momentum[0])
-            ),
-            away: format!(
-                "{} {}",
-                MatchDataSnapshot::arrow(momentum[1]),
-                MatchDataSnapshot::momentum_label(momentum[1])
-            ),
+            home: MatchDataSnapshot::momentum_text(momentum[0]),
+            away: MatchDataSnapshot::momentum_text(momentum[1]),
+            // El momento tiene su propio texto con dirección; la barra sería
+            // engañosa (los dos valores no suman un total).
+            share: None,
         },
     ];
     MatchDataSnapshot {
@@ -349,6 +392,14 @@ mod tests {
         assert_eq!(row(&snapshot, "Posesión").home, "75%");
         assert_eq!(row(&snapshot, "Precisión de pase").home, "80%");
         assert_eq!(row(&snapshot, "Precisión de pase").away, "50%");
+        // La barra comparativa del local: remates 4 de 6, posesión 30 de 40.
+        assert!((row(&snapshot, "Remates").share.unwrap() - 4.0 / 6.0).abs() < 1e-5);
+        assert!((row(&snapshot, "Posesión").share.unwrap() - 0.75).abs() < 1e-5);
+        assert_eq!(
+            row(&snapshot, "Momento").share,
+            None,
+            "el momento no es una comparación de suma"
+        );
     }
 
     #[test]
@@ -426,6 +477,13 @@ mod tests {
         assert_eq!(MatchDataSnapshot::arrow(0.08), "-");
         assert_eq!(MatchDataSnapshot::momentum_label(0.5), "+0.50");
         assert_eq!(MatchDataSnapshot::momentum_label(-0.25), "-0.25");
+        // La celda del panel no arranca con un guion: número primero y palabra.
+        assert_eq!(MatchDataSnapshot::momentum_text(0.3), "+0.30 a favor");
+        assert_eq!(MatchDataSnapshot::momentum_text(-0.3), "-0.30 en contra");
+        assert_eq!(MatchDataSnapshot::momentum_text(0.0), "+0.00 parejo");
+        assert_eq!(MatchDataSnapshot::momentum_text(-0.04), "-0.04 parejo");
+        // Un valor casi nulo no se muestra como "-0.00".
+        assert_eq!(MatchDataSnapshot::momentum_text(-0.0004), "+0.00 parejo");
     }
 
     #[test]

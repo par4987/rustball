@@ -88,6 +88,10 @@ pub struct TransitionMetrics {
     pub late_rearms: u32,
     /// Rearmes abandonados: ni siquiera en el tope el bloque se armó.
     pub abandoned_rearms: u32,
+    /// Transiciones que se cerraron porque el equipo recuperó el balón antes
+    /// de que el bloque terminara de armarse (el perseguidor lo interceptó).
+    /// No son fallos de rearme: la jugada defensiva terminó con éxito.
+    pub regained_before_rearm: u32,
     /// Suma de segundos reales hasta el rearme dentro de la ventana.
     pub rearm_seconds: f32,
     /// Suma de segundos reales hasta el rearme tardío.
@@ -157,6 +161,7 @@ impl TransitionMetrics {
         self.failed_rearms += other.failed_rearms;
         self.late_rearms += other.late_rearms;
         self.abandoned_rearms += other.abandoned_rearms;
+        self.regained_before_rearm += other.regained_before_rearm;
         self.rearm_seconds += other.rearm_seconds;
         self.late_rearm_seconds += other.late_rearm_seconds;
         self.counter_presses += other.counter_presses;
@@ -223,6 +228,7 @@ mod tests {
             late_rearm_seconds: 6.0,
             counter_presses: 1,
             counter_goals_conceded: 1,
+            regained_before_rearm: 1,
         };
         a.accumulate(&b);
         assert_eq!(a.losses, 3);
@@ -231,6 +237,7 @@ mod tests {
         assert_eq!(a.failed_rearms, 1);
         assert_eq!(a.late_rearms, 1);
         assert_eq!(a.counter_goals_conceded, 1);
+        assert_eq!(a.regained_before_rearm, 1);
         assert!((a.average_rearm_seconds() - 3.0).abs() < 1e-6);
         assert!((a.average_late_rearm_seconds() - 6.0).abs() < 1e-6);
         // Un rearme fallido no cuenta como rearme exitoso.

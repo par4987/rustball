@@ -566,8 +566,8 @@ para el partido del equipo propio y el rápido para el resto
 
 ## 7. Verificación
 
-- Verificación del 21/12/2026 en este árbol:
-  `cargo test --workspace --offline -- --list` lista **2944 tests** y
+- Verificación del 23/12/2026 en este árbol:
+  `cargo test --workspace --offline -- --list` lista **2960 tests** y
   `target\debug\rustball.exe demo` imprime `Temporada 2026 · 938 equipos · 28140
   jugadores · 88 competiciones` con `Validación: OK`. `rb-ui` declara **39**
   `pub mod` (`crates/rb-ui/src/lib.rs:7-45`) y `rb-app` declara **23** `mod`

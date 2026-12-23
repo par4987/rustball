@@ -17,6 +17,15 @@ const PASS_FLIGHT_SECONDS: f32 = 3.0;
 /// Radio (m) desde su arco en el que el arquero puede reclamar un centro de
 /// córner sin abandonar el área chica: más lejos, el arco queda vacío.
 const CORNER_CLAIM_RADIUS: f32 = 5.5;
+/// Radio (m) desde el arquero en el que sale a buscar un balón suelto aunque
+/// esté fuera del área: más lejos el arco queda demasiado expuesto.
+const LOOSE_BALL_RADIUS: f32 = 18.0;
+/// Margen (m) por fuera del borde del área penal en el que aún se anima a
+/// salir a buscar un balón suelto.
+const LOOSE_BALL_BOX_MARGIN: f32 = 4.0;
+/// Ventaja mínima de llegada (s) sobre el rival más rápido para salir a
+/// buscar un balón suelto.
+const LOOSE_BALL_HEAD_START: f32 = 0.20;
 
 /// Pase en vuelo: quién lo recibió como destinatario y hasta cuándo la jugada
 /// se sigue. El receptor no se desentiende: ajusta su trayectoria al balón.
@@ -277,8 +286,10 @@ impl MatchEngine {
             return self.corner_keeper_target(team, index);
         }
 
-        // 2) Centro o balón aéreo que cae en el área: sale a cortar.
-        if loose && in_box && self.ball.is_airborne() {
+        // 2) Centro o balón aéreo que cae en el área: sale a cortar. Basta que
+        // el punto de caída esté en el área: el balón puede venir todavía de
+        // afuera cuando se decide la salida.
+        if loose && self.ball.is_airborne() {
             let landing = self.ball_landing_point();
             if self.pitch.in_penalty_area(landing, side) {
                 let mine = p.pos.distance(landing);
@@ -347,11 +358,34 @@ impl MatchEngine {
             }
         }
 
-        // 4) Balón suelto cerca del arco: sale a tomarlo si llega antes.
-        if loose && in_box && p.pos.distance(ball) < 9.0 {
-            let rival = self.nearest_opponent_distance(team, ball);
-            if p.pos.distance(ball) < rival + 1.5 {
-                return self.pitch.clamp_to_pitch(ball);
+        // 4) Balón suelto cerca del arco o del arquero: sale a tomarlo si llega
+        // antes que el rival, aunque esté fuera del área. Un balón aéreo se
+        // busca en su punto de caída; fuera del área no puede usar las manos
+        // (Ley 12) y lo juega con los pies o el cuerpo.
+        if loose {
+            let meeting = if self.ball.is_airborne() {
+                self.ball_landing_point()
+            } else {
+                ball
+            };
+            let scale = self.pitch.scale();
+            let in_own_half = (meeting.x - self.pitch.center().x) * dir <= 0.0;
+            let near_box = self.pitch.penalty_area_margin(meeting, side)
+                >= -LOOSE_BALL_BOX_MARGIN * scale;
+            let distance = p.pos.distance(meeting);
+            if in_own_half && near_box && distance <= LOOSE_BALL_RADIUS * scale {
+                // Se compara tiempo de llegada (distancia / velocidad), no sólo
+                // distancia: el arquero suele ser más lento que el delantero.
+                let keeper_time = distance / p.effective_speed().max(1.0);
+                let rival_time = self.teams[1 - team]
+                    .players
+                    .iter()
+                    .filter(|q| q.on_pitch && !q.sent_off)
+                    .map(|q| q.pos.distance(meeting) / q.effective_speed().max(1.0))
+                    .fold(f32::INFINITY, f32::min);
+                if keeper_time + LOOSE_BALL_HEAD_START <= rival_time {
+                    return self.pitch.clamp_to_pitch(meeting);
+                }
             }
         }
 
@@ -992,6 +1026,97 @@ mod tests {
     }
 
     #[test]
+    fn keeper_chases_a_loose_ball_outside_his_box_when_he_is_first() {
+        let mut e = engine(21);
+        let gk = keeper(&e, 0);
+        let goal = geometry::goal_center(geometry::defending_goal(1.0));
+        // Rivales lejos: el arquero llega mucho antes.
+        for (i, p) in e.teams[1].players.iter_mut().enumerate() {
+            p.pos = Vec2::new(80.0 + i as f32, 34.0);
+            p.target = p.pos;
+        }
+        e.ball.owner = None;
+        // Balón suelto a 18,5 m del arco: 2 m por fuera del área (16,5 m).
+        e.ball.pos = Vec2::new(goal.x + 18.5, goal.y);
+        e.ball.velocity = Vec2::ZERO;
+        e.ball.height = 0.0;
+        e.ball.vertical_velocity = 0.0;
+        e.teams[0].players[gk].pos = Vec2::new(goal.x + 3.0, goal.y);
+        let target = e.keeper_target(0, gk);
+        assert!(
+            target.distance(e.ball.pos) < 1.0,
+            "el arquero debe salir a buscar el balón suelto fuera del área: {target:?} vs {:?}",
+            e.ball.pos
+        );
+    }
+
+    #[test]
+    fn keeper_does_not_chase_a_loose_ball_outside_his_box_when_a_rival_is_first() {
+        let mut e = engine(22);
+        let gk = keeper(&e, 0);
+        let goal = geometry::goal_center(geometry::defending_goal(1.0));
+        for (i, p) in e.teams[1].players.iter_mut().enumerate() {
+            p.pos = Vec2::new(80.0 + i as f32, 34.0);
+            p.target = p.pos;
+        }
+        e.ball.owner = None;
+        e.ball.pos = Vec2::new(goal.x + 18.5, goal.y);
+        e.ball.velocity = Vec2::ZERO;
+        e.ball.height = 0.0;
+        e.ball.vertical_velocity = 0.0;
+        e.teams[0].players[gk].pos = Vec2::new(goal.x + 3.0, goal.y);
+        // Un rival está pegado al balón: llega antes.
+        e.teams[1].players[0].pos = Vec2::new(goal.x + 19.0, goal.y);
+        let target = e.keeper_target(0, gk);
+        assert!(
+            target.distance(e.ball.pos) > 3.0,
+            "si el rival llega antes, el arquero no deja el arco: {target:?}"
+        );
+    }
+
+    #[test]
+    fn a_keeper_collecting_a_loose_ball_outside_his_box_does_not_commit_handball() {
+        let mut e = engine(23);
+        let gk = keeper(&e, 0);
+        // Arquero a 18 m de su arco: fuera de los 16,5 m del área.
+        e.teams[0].players[gk].pos = Vec2::new(18.0, 34.0);
+        e.teams[0].players[gk].target = e.teams[0].players[gk].pos;
+        for i in 0..e.teams[0].players.len() {
+            if i != gk {
+                e.teams[0].players[i].pos = Vec2::new(60.0 + i as f32, 8.0);
+            }
+        }
+        for (i, p) in e.teams[1].players.iter_mut().enumerate() {
+            p.pos = Vec2::new(70.0 + i as f32, 60.0);
+            p.target = p.pos;
+        }
+        e.ball.owner = None;
+        e.ball.pos = Vec2::new(18.4, 34.0);
+        e.ball.velocity = Vec2::ZERO;
+        e.ball.height = 0.0;
+        e.ball.vertical_velocity = 0.0;
+        e.ball.last_touch = Some(crate::ball::PlayerRef { team: 1, player: 0 });
+        e.update_possession();
+        assert_eq!(
+            e.ball.owner,
+            Some(crate::ball::PlayerRef { team: 0, player: gk }),
+            "el arquero controla el balón suelto con los pies"
+        );
+        assert!(
+            !e.keeper_holding_hands[0],
+            "fuera del área no se toma el balón con las manos"
+        );
+        let before = e.events().len();
+        e.update_keeper_hold(0.1);
+        assert!(
+            !e.events()[before..]
+                .iter()
+                .any(|ev| matches!(ev.kind, crate::events::MatchEventKind::Handball { .. })),
+            "no debe cobrarse mano"
+        );
+    }
+
+    #[test]
     fn keeper_claims_a_cross_that_reaches_his_hands() {
         let mut e = engine(10);
         let gk = keeper(&e, 0);
@@ -1397,8 +1522,12 @@ mod tests {
                         max_unowned = max_unowned.max(to_line);
                     }
                 }
+                // La salida a reclamar un centro puede llevar al arquero hasta
+                // `CORNER_CLAIM_RADIUS` (5,5 m) de su posición base, ~7,5 m de la
+                // línea de gol; sigue muy dentro del área (16,5 m) y vuelve al
+                // arco en cuanto el balón deja de ser reclamable.
                 assert!(
-                    max_unowned <= 7.0,
+                    max_unowned <= 8.0,
                     "semilla {seed} equipo {defending}: el arquero se fue del arco en el córner: {max_unowned:.2} m"
                 );
             }

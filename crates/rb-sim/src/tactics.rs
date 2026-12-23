@@ -767,37 +767,54 @@ pub enum AerialAction {
     AttackingHeader,
     /// Cabezazo defensivo: se despeja lejos del arco propio.
     DefensiveHeader,
+    /// Pase con la cabeza: balón amortiguado a un compañero.
+    PassHeader,
     /// Control orientado: el pecho amortigua y baja el balón al piso.
     ChestControl,
 }
+
+/// Distancia máxima al arco rival (m) en la que un cabezazo busca el arco:
+/// más lejos no es un remate con sentido.
+pub const HEADER_SHOT_RANGE: f32 = 28.0;
+/// Distancia máxima (m) al compañero para intentar un pase con la cabeza.
+pub const HEADER_PASS_RANGE: f32 = 22.0;
+/// Altura máxima (m) del balón para bajarlo con el pecho.
+pub const CHEST_MAX_HEIGHT: f32 = 1.7;
 
 /// Decide la acción aérea según dónde está la jugada, la presión rival, la
 /// altura del balón y la técnica del jugador.
 ///
 /// Orden de prioridad (cascada de selector):
 /// 1. dentro del área propia se despeja, sin adornos;
-/// 2. un balón a media altura, con espacio y técnica suficiente se baja con el
+/// 2. en campo rival y cerca del arco se cabecea al arco (remate);
+/// 3. un balón a media altura, con espacio y técnica suficiente se baja con el
 ///    pecho (control orientado) en vez de cabecearlo sin destino;
-/// 3. en campo rival se cabecea al arco;
-/// 4. en el resto de la cancha se despeja.
+/// 4. si hay un compañero a distancia de pase, se la juega con la cabeza
+///    (también al arquero);
+/// 5. en el resto de la cancha se despeja (nunca se "remata" desde lejos).
+#[allow(clippy::too_many_arguments)]
 pub fn aerial_action(
     attacking_half: bool,
     own_box: bool,
     rival_distance: f32,
     height: f32,
     skill: f32,
+    goal_distance: f32,
+    mate_distance: f32,
 ) -> AerialAction {
     if own_box {
         return AerialAction::DefensiveHeader;
     }
-    if height <= 1.7 && rival_distance >= 2.0 && skill >= 40.0 {
+    if attacking_half && goal_distance <= HEADER_SHOT_RANGE {
+        return AerialAction::AttackingHeader;
+    }
+    if height <= CHEST_MAX_HEIGHT && rival_distance >= 2.0 && skill >= 40.0 {
         return AerialAction::ChestControl;
     }
-    if attacking_half {
-        AerialAction::AttackingHeader
-    } else {
-        AerialAction::DefensiveHeader
+    if mate_distance <= HEADER_PASS_RANGE {
+        return AerialAction::PassHeader;
     }
+    AerialAction::DefensiveHeader
 }
 
 fn parse_u8(text: &str) -> Option<u8> {
@@ -1363,34 +1380,52 @@ mod tests {
 
     #[test]
     fn aerial_action_cascades_from_own_box_to_chest_to_header() {
+        let near_goal = 18.0f32;
+        let far = 48.0f32;
+        let no_mate = f32::INFINITY;
+        let mate = 12.0f32;
         // En el área propia, despeje.
         assert_eq!(
-            aerial_action(false, true, 5.0, 1.4, 80.0),
+            aerial_action(false, true, 5.0, 1.4, 80.0, far, mate),
             AerialAction::DefensiveHeader
         );
-        // Media altura, con espacio y técnica: se baja con el pecho.
+        // En campo rival y cerca del arco: cabezazo al arco, incluso a media
+        // altura (remate).
         assert_eq!(
-            aerial_action(true, false, 4.0, 1.4, 70.0),
+            aerial_action(true, false, 4.0, 2.0, 70.0, near_goal, no_mate),
+            AerialAction::AttackingHeader
+        );
+        // Lejos del arco, media altura, con espacio y técnica: se baja con el
+        // pecho.
+        assert_eq!(
+            aerial_action(true, false, 4.0, 1.4, 70.0, far, no_mate),
             AerialAction::ChestControl
         );
-        // Con un rival encima no hay tiempo de bajar el balón: cabezazo.
+        // Con un rival encima no hay tiempo de bajar el balón: si hay
+        // compañero a distancia de pase, se la juega con la cabeza.
         assert_eq!(
-            aerial_action(true, false, 0.8, 1.4, 70.0),
-            AerialAction::AttackingHeader
+            aerial_action(true, false, 0.8, 1.4, 70.0, far, mate),
+            AerialAction::PassHeader
         );
-        // Poca técnica: no arriesga el control, cabecea.
+        // Poca técnica: no arriesga el control; con compañero, pase de cabeza;
+        // sin compañero, despeja.
         assert_eq!(
-            aerial_action(true, false, 4.0, 1.4, 20.0),
-            AerialAction::AttackingHeader
+            aerial_action(true, false, 4.0, 1.4, 20.0, far, mate),
+            AerialAction::PassHeader
         );
-        // En campo propio sin área: despeje; en campo rival: al arco.
         assert_eq!(
-            aerial_action(false, false, 4.0, 2.0, 70.0),
+            aerial_action(true, false, 4.0, 1.4, 20.0, far, no_mate),
+            AerialAction::DefensiveHeader
+        );
+        // En campo propio sin área: despeje si no hay compañero; pase de cabeza
+        // si lo hay.
+        assert_eq!(
+            aerial_action(false, false, 4.0, 2.0, 70.0, far, no_mate),
             AerialAction::DefensiveHeader
         );
         assert_eq!(
-            aerial_action(true, false, 4.0, 2.0, 70.0),
-            AerialAction::AttackingHeader
+            aerial_action(false, false, 4.0, 2.0, 70.0, far, mate),
+            AerialAction::PassHeader
         );
     }
 

@@ -2040,9 +2040,11 @@ fn draw_banners(
 // Carteles publicitarios
 // ---------------------------------------------------------------------------
 
-/// Marcas ficticias de los carteles LED: nombre, color de marca y forma del
-/// emblema (0 círculo, 1 triángulo, 2 barras, 3 rombo).
-const AD_BRANDS: [(&str, Color, u8); 8] = [
+/// Marcas de los carteles LED: nombre, color de marca y forma del emblema
+/// (0 círculo, 1 triángulo, 2 barras, 3 rombo, 4 marca de SubQ, 5 marca de
+/// DeepSeek). Las dos últimas son las del proyecto: SubQ (el modelo Savant)
+/// y DeepSeek (la herramienta DeepSeek Harness).
+const AD_BRANDS: [(&str, Color, u8); 10] = [
     ("RUSTBALL", Color::rgb(232, 74, 58), 0),
     ("SUBQ AIR", Color::rgb(86, 170, 238), 1),
     ("VOLT MOTORS", Color::rgb(240, 192, 48), 2),
@@ -2051,6 +2053,8 @@ const AD_BRANDS: [(&str, Color, u8); 8] = [
     ("TITAN TEL", Color::rgb(156, 132, 240), 2),
     ("AURORA TV", Color::rgb(120, 204, 232), 0),
     ("PAMPA OIL", Color::rgb(214, 152, 72), 3),
+    ("SUBQ SAVANT", Color::rgb(126, 92, 255), 4),
+    ("DEEPSEEK HARNESS", Color::rgb(77, 107, 254), 5),
 ];
 
 /// Segundos que cada marca permanece en un cartel antes de rotar.
@@ -2284,7 +2288,7 @@ fn draw_ad_label(
             fb.fill_rect(emblem_x - 3, emblem_y - 2, 2, 5, emblem_color);
             fb.fill_rect(emblem_x, emblem_y - 1, 2, 3, emblem_color.shade(0.8));
         }
-        _ => fb.fill_polygon(
+        3 => fb.fill_polygon(
             &[
                 (emblem_x, emblem_y - 3),
                 (emblem_x + 3, emblem_y),
@@ -2293,6 +2297,42 @@ fn draw_ad_label(
             ],
             emblem_color,
         ),
+        // SubQ: la "Q" de la marca (anillo con su cola).
+        4 => {
+            let back = color.shade(0.38);
+            fb.fill_circle(emblem_x, emblem_y - 1, 3, emblem_color);
+            fb.fill_circle(emblem_x, emblem_y - 1, 1, back);
+            fb.fill_polygon(
+                &[
+                    (emblem_x, emblem_y + 1),
+                    (emblem_x + 4, emblem_y + 5),
+                    (emblem_x + 2, emblem_y + 5),
+                ],
+                emblem_color,
+            );
+        }
+        // DeepSeek: la ballena estilizada (cuerpo redondo, cola y aleta).
+        _ => {
+            fb.fill_circle(emblem_x - 1, emblem_y, 2, emblem_color);
+            fb.fill_polygon(
+                &[
+                    (emblem_x + 1, emblem_y),
+                    (emblem_x + 5, emblem_y - 3),
+                    (emblem_x + 5, emblem_y + 2),
+                ],
+                emblem_color,
+            );
+            fb.fill_polygon(
+                &[
+                    (emblem_x - 1, emblem_y + 1),
+                    (emblem_x - 3, emblem_y + 4),
+                    (emblem_x + 1, emblem_y + 3),
+                ],
+                emblem_color.shade(0.85),
+            );
+            let back = color.shade(0.38);
+            fb.put_pixel(emblem_x - 2, emblem_y - 1, back);
+        }
     }
     let text_x = emblem_x + 6;
     let available = span - (text_x - min_x) - 3;
@@ -2300,25 +2340,69 @@ fn draw_ad_label(
         return;
     }
     // Rótulo actual: se corre a la izquierda durante la transición.
-    let current = AD_BRANDS[brand].0;
     let slide = (mix * available as f32) as i32;
-    let current = text::truncate(current, available, 1);
-    text::draw_text(fb, text_x - slide, y, &current, color.shade(1.9), 1);
+    let stackable = max_y - min_y >= text_h * 2 + 4;
+    draw_ad_text(
+        fb,
+        AD_BRANDS[brand].0,
+        color.shade(1.9),
+        text_x - slide,
+        y,
+        available,
+        stackable,
+    );
     // Rótulo siguiente: entra desde la derecha.
     if let Some(next) = next_brand {
-        let next_label = text::truncate(AD_BRANDS[next].0, available, 1);
         let next_x = text_x + available - slide;
         if next_x < max_x - 2 {
-            text::draw_text(
+            draw_ad_text(
                 fb,
+                AD_BRANDS[next].0,
+                AD_BRANDS[next].1.shade(1.9),
                 next_x,
                 y,
-                &next_label,
-                AD_BRANDS[next].1.shade(1.9),
-                1,
+                available,
+                stackable,
             );
         }
     }
+}
+
+/// Rótulo de una marca dentro del ancho útil del cartel.
+///
+/// Si el nombre no entra en una línea y hay alto suficiente, se parte en dos
+/// (por ejemplo `DEEPSEEK` / `HARNESS`) centradas verticalmente alrededor de
+/// `y`: es lo que permite leer el nombre completo en carteles angostos.
+fn draw_ad_text(
+    fb: &mut Framebuffer,
+    name: &str,
+    color: Color,
+    x: i32,
+    y: i32,
+    available: i32,
+    stackable: bool,
+) {
+    let text_h = text::text_height(1);
+    if text::text_width(name, 1) <= available || !stackable {
+        let label = text::truncate(name, available, 1);
+        text::draw_text(fb, x, y, &label, color, 1);
+        return;
+    }
+    let Some((first, second)) = name.split_once(' ') else {
+        let label = text::truncate(name, available, 1);
+        text::draw_text(fb, x, y, &label, color, 1);
+        return;
+    };
+    let top = y - text_h / 2 - 1;
+    text::draw_text(fb, x, top, &text::truncate(first, available, 1), color, 1);
+    text::draw_text(
+        fb,
+        x,
+        top + text_h + 2,
+        &text::truncate(second, available, 1),
+        color.shade(0.9),
+        1,
+    );
 }
 
 // ---------------------------------------------------------------------------

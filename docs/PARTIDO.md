@@ -153,11 +153,14 @@ partido. En cada paso de 1/60 s:
      (`:2525-2540`). Es la única fase donde el reloj no se acelera.
    - `Finished`: nada (`:2541`).
 4. Calcula `game_dt = dt * time_scale` (`:2545`).
-5. Para `Kickoff`, `Restart` y `Penalty`: si hay pausa de escena
-   (`restart_hold`), la descuenta y vuelve; si no, avanza el reloj, descuenta el
-   temporizador del reinicio, reubica al árbitro, mueve jugadores y ejecuta el
-   reinicio cuando corresponde (`:2547-2569`). La pausa de escena no consume
-   reloj de juego (`:2551-2556`).
+5. Para `Kickoff`, `Restart` y `Penalty`: si hay pausa de escena bloqueante
+   (`restart_hold`: cartel de tarjeta, saque inicial o penal de la IA), la
+   descuenta y vuelve; si no, descuenta el temporizador del reinicio en tiempo
+   real, reubica al árbitro, mueve jugadores y ejecuta el reinicio cuando
+   corresponde (`fixed_update`, rama `Restart`). La espera no consume reloj de
+   juego (`dead_ball_time`). La IA no tiene pantalla de espera: decide durante
+   un tiempo aleatorio (`ai_restart_delay`) y ejecuta al vencerlo; el humano
+   abre su ventana de decisión en el primer paso de la fase.
 6. En `Playing`, avanza el reloj y enfría la pausa de cartel pendiente
    (`:2571-2576`).
 7. Actualiza entrenadores IA (`:2580`), IA (`:2581`), árbitro (`:2582`) y
@@ -197,8 +200,13 @@ Entre tick y tick, la app sólo aporta entradas y dibuja el estado resultante.
 - Limpia offside pendiente, pase en vuelo, mano previa, ventaja, tiro libre
   indirecto, ejecutor y origen del reinicio (`:2661-2680`).
 - Guarda `restart_kind`, `restart_team` y `restart_spot` (`:2681-2683`).
-- Fija el temporizador del reinicio (`:2692-2701`) y la pausa de escena
-  (`:2702-2713`).
+- Fija la demora del reinicio: el humano recibe la ventana de decisión
+  (`restart_wait`) y la IA una espera aleatoria de decisión
+  (`ai_restart_delay`); sólo el saque inicial y el penal de la IA conservan
+  pausa de cartel bloqueante. El silbato además limpia las acciones
+  transitorias de todos los jugadores (barrida, estirada, salto, golpeo,
+  velocidad y objetivo viejo) para que nadie quede colgado en la pose anterior
+  durante la interrupción.
 - Cambia la fase (`:2714-2718`).
 - Prepara el terreno según el reinicio: saque inicial (`setup_kickoff`,
   `:2719-2724`), penal (`setup_penalty`, `:2725-2727`), distancia legal
@@ -215,8 +223,11 @@ Entre tick y tick, la app sólo aporta entradas y dibuja el estado resultante.
 - Si no:
   - **Penal**: `take_penalty` (`:3448-3450`).
   - **Saque inicial**: si el rival invadió el círculo, se repite (hasta 2
-    retomas, `:3451-3457`); si no, el jugador del círculo saca y se pasa a
-    `Playing` (`:3458-3478`).
+    retomas); si no, el jugador del círculo **patea un pase** (nunca se lleva la
+    pelota) con `take_kickoff`, y se pasa a `Playing`. Con humano en cancha el
+    saque es una pelota parada más (`SetPiece`, ventana de 3 s) donde la mira
+    elige la dirección del pase y el botón de pase/remate lo ejecuta; la IA
+    pasa sola hacia un compañero en la dirección por defecto.
   - **Resto de reinicios**: la IA ejecuta de verdad el saque con el ejecutor
     asignado (o el más cercano; el arquero en el saque de arco) llamando a
     `take_set_piece` (`:3479-3529`): córner como centro, lateral como
@@ -326,9 +337,25 @@ sólo una elige la estirada del arquero en un penal.
 La ventana dura **10 segundos reales** por defecto
 (`SET_PIECE_SECONDS_DEFAULT`), se configura por partido
 (`configure_set_piece_decision`) y al vencer `auto_take_set_piece` la resuelve
-la IA. El saque inicial conserva su ventana corta de 3 s.
+la IA. El saque inicial tiene su ventana corta de 3 s: es un golpeo obligatorio
+(Ley 8), no una conducción.
 
-### 5.9 Ventanas de cambio y convocatoria
+### 5.9 Cambios
+
+Un cambio se puede **decidir en cualquier momento** del partido
+(`substitute`), pero se **ejecuta en la próxima interrupción**: salida del
+balón, falta, saque de meta, lateral, córner, entretiempo o balón a tierra. Si
+el juego ya está detenido, se hace en el acto. La cola es
+`pending_subs` y se aplica en `begin_restart`/`drop_ball` con
+`apply_pending_substitutions`; el panel de pausa muestra el cambio pedido
+(`pending_substitutions`).
+
+Al aplicarse arranca la escena del cambio (`SubstitutionWalk`): el jugador que
+sale camina hasta la banda más cercana y el que entra arranca desde esa banda
+hacia el puesto que quedó libre. La escena la dibuja la app (el que sale se
+dibuja unos instantes más) y la IA espera a que termine antes de sacar.
+
+### 5.10 Ventanas de cambio y convocatoria
 
 Las reglas de partido (`CompetitionRules`, `crates/rb-data/src/model.rs`) cuentan
 los cambios dos veces: por cantidad (`substitutions`, 5 por defecto) y por

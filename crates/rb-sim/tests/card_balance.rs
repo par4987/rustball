@@ -12,7 +12,11 @@ use rb_data::{CompetitionRules, World};
 use rb_sim::{CardKind, CardReason, MatchConfig, MatchEngine};
 
 /// Mismos partidos que el comienzo de `balance_report` (semillas 0..MATCHES).
-const MATCHES: u64 = 16;
+///
+/// Con 16 partidos una sola expulsión mueve la tasa 0.06 y el rango se rompía
+/// por azar de la muestra (la tasa real medida en 120 partidos es ~0.20). 32
+/// partidos conservan el test rápido y miden con la mitad de ruido.
+const MATCHES: u64 = 32;
 
 #[test]
 fn red_cards_per_match_stay_in_a_realistic_range() {
