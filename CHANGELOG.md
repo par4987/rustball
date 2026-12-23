@@ -1,7 +1,7 @@
 # Changelog · Rustball
 
-Evolución del proyecto a partir de su historial de git: **197 commits** entre el
-11 y el 21 de diciembre de 2026. Cada viñeta se puede rastrear a un commit (hash
+Evolución del proyecto a partir de su historial de git: **201 commits** entre el
+11 y el 23 de diciembre de 2026. Cada viñeta se puede rastrear a un commit (hash
 corto entre paréntesis); dentro de cada área el orden va de lo más viejo a lo
 más nuevo. Los commits que mezclaban varios frentes se citan completos en el
 área que más peso tiene, sin agregar nada que el mensaje no diga.
@@ -64,6 +64,10 @@ catálogo de documentos, en [docs/INDEX.md](docs/INDEX.md).
 - Pases: el pasador no retoma su propio pase (antes lo recapturaba a los 0.3 s
   y a ~2 m) y la velocidad base se calibra a la distancia (un pase de 10 m sale
   a 11 m/s en vez de 7); acierto en 8 partidos de 59.9 % a 68.1 % (b871df9).
+- Controles PES: el pase propio en vuelo no dispara barrida (la posesión sigue
+  siendo del equipo que pasó), el auto-repeat deja de reiniciar la carga del
+  pase y mantener el botón carga hasta el máximo; los pases bombeados o
+  combinados también salen al soltarlos con su carga (100e08f).
 
 ### Reglas y arbitraje
 
@@ -395,6 +399,11 @@ versionan (ver `.gitignore`), así que no aparecen en el historial.
   rb-ui y rb-app, empaquetado y TTS (519944b).
 - Contadores (2925 tests) y últimos commits en el CHANGELOG (61dbb47).
 - Contadores (2936 tests) y últimos commits en el CHANGELOG (d3c41fb).
+- Temporales de tests en target/tmp, port de los arreglos vigentes del PR #4 y
+  contadores (2937 tests) (f96f814).
+- Numpad físico y contadores (2938 tests) (132e30f).
+- Capturas PNG de docs/media regeneradas desde el snapshot actual; los GIF
+  siguen siendo clips anteriores (65f3e71).
 
 ### Pruebas y calidad
 
@@ -428,7 +437,7 @@ versionan (ver `.gitignore`), así que no aparecen en el historial.
 
 - **Juego completo offline**, en Rust y con 8 crates propios (motor, datos,
   competiciones, render, audio, UI y app), sin motor externo. [STATUS.md](STATUS.md)
-  reporta 2938 tests, 938 equipos, 28 140 jugadores y 88 competiciones.
+  reporta 2941 tests, 938 equipos, 28 140 jugadores y 88 competiciones.
 - **Windows y Linux**: corre en Windows y, tras el port integrado en tres PRs
   (f50797e, ca38041, 8f650a4), en Linux con ventana, GPU, audio y gamepad; el
   detalle está en [docs/PORT_LINUX.md](docs/PORT_LINUX.md).

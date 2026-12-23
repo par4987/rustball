@@ -1,7 +1,7 @@
 # Rustball · Estado del proyecto
 
 Resumen verificable del juego de fútbol en Rust con contenido propio.
-Última verificación completa: **22/12/2026**, corrida entera en este árbol. Los
+Última verificación completa: **23/12/2026**, corrida entera en este árbol. Los
 números de abajo salen de esa corrida; para refrescarlos, correr el comando que
 acompaña a cada número.
 
@@ -9,7 +9,7 @@ acompaña a cada número.
 
 | Comprobación | Resultado |
 |---|---|
-| `cargo test --workspace --offline -- --list` | **2.938 tests** listados · 22/12/2026 |
+| `cargo test --workspace --offline -- --list` | **2.941 tests** listados · 23/12/2026 |
 | `cargo test --workspace --release --offline` | **OK**: la suite completa también pasa en release (sin aserciones de debug ni chequeo de overflow) · 20/12/2026 |
 | `cargo run -p rb-app --offline -- demo` | `Temporada 2026 · 938 equipos · 28140 jugadores · 88 competiciones` · Validación: OK · 21/12/2026 |
 | `cargo run -p rb-app --offline -- snapshot target\shots_final` | **239 capturas BMP** en la raíz (menú, remapeo de botones del joystick, partido, HUD, tácticas, playbook, pelota parada, festejo, resumen con sus 5 pestañas, 13 cámaras y 3D) más una secuencia de 40 cuadros en `motion/` · 21/12/2026 |
@@ -18,17 +18,17 @@ La suite completa se corre con `cargo test --workspace --offline`.
 
 ### Tests por crate
 
-| crate | tests listados (22/12/2026, de `cargo test --workspace --offline -- --list`) |
+| crate | tests listados (23/12/2026, de `cargo test --workspace --offline -- --list`) |
 |---|---|
 | `rb-core` | 25 |
 | `rb-data` | 232 |
 | `rb-comp` | 137 |
-| `rb-sim` | 824 |
+| `rb-sim` | 825 |
 | `rb-render` | 400 |
 | `rb-audio` | 321 |
 | `rb-ui` | 517 |
-| `rb-app` | 482 |
-| **total** | **2.938** |
+| `rb-app` | 484 |
+| **total** | **2.941** |
 
 ## Crates (8)
 
