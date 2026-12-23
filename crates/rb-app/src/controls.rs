@@ -45,9 +45,9 @@
 //! | Tácticas | `Z/X/C/V` | `Z`/`X`/`V` sin acción; `C` es cámara |
 //!
 //! Combinaciones:
-//! - `S` mantenida: medidor de potencia del pase; al soltar, el pase sale con
-//!   esa fuerza. Un toque es el pase automático calibrado a la distancia del
-//!   receptor.
+//! - `S` mantenida (atacando): medidor de potencia del pase; al soltar, el
+//!   pase sale con esa fuerza. Un toque es el pase automático calibrado a la
+//!   distancia del receptor. Defendiendo el quite es inmediato al presionar.
 //! - `Q+S` pared (uno-dos), `Q+W` pase bombeado medido, `Q+D` centro
 //!   anticipado, doble `D` centro raso.
 //! - `Shift+S` pase conducido, `Ctrl+S` pase raso + apuntado manual.

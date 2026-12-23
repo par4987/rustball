@@ -1,6 +1,6 @@
 # Changelog · Rustball
 
-Evolución del proyecto a partir de su historial de git: **201 commits** entre el
+Evolución del proyecto a partir de su historial de git: **202 commits** entre el
 11 y el 23 de diciembre de 2026. Cada viñeta se puede rastrear a un commit (hash
 corto entre paréntesis); dentro de cada área el orden va de lo más viejo a lo
 más nuevo. Los commits que mezclaban varios frentes se citan completos en el
@@ -68,6 +68,8 @@ catálogo de documentos, en [docs/INDEX.md](docs/INDEX.md).
   siendo del equipo que pasó), el auto-repeat deja de reiniciar la carga del
   pase y mantener el botón carga hasta el máximo; los pases bombeados o
   combinados también salen al soltarlos con su carga (100e08f).
+- Pases: la carga al mantener el botón sólo aplica atacando; defendiendo el
+  quite se dispara en el acto al presionar (8a137d7).
 
 ### Reglas y arbitraje
 
