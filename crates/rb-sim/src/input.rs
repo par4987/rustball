@@ -107,6 +107,9 @@ pub struct PlayerInput {
     pub shot_kind: ShotKind,
     /// Quite / barrida (se consume una vez).
     pub tackle: bool,
+    /// Presión al portador rival sin barrerse: sólo intenta el quite de pie
+    /// si el rival está al alcance. En PES es el botón de pase sin balón.
+    pub press: bool,
     /// Cambiar de jugador controlado (se consume una vez).
     pub switch: bool,
     /// Toque de gambeta / explosión (se consume una vez).
@@ -154,6 +157,7 @@ impl Default for PlayerInput {
             shot_power: 0.6,
             shot_kind: ShotKind::Normal,
             tackle: false,
+            press: false,
             switch: false,
             skill: false,
             skill_dir: Vec2::ZERO,
@@ -192,6 +196,7 @@ impl PlayerInput {
         self.through = false;
         self.shoot = false;
         self.tackle = false;
+        self.press = false;
         self.switch = false;
         self.skill = false;
         self.skill_dir = Vec2::ZERO;
@@ -221,6 +226,7 @@ impl PlayerInput {
         self.through |= other.through;
         self.shoot |= other.shoot;
         self.tackle |= other.tackle;
+        self.press |= other.press;
         self.switch |= other.switch;
         self.skill |= other.skill;
         self.one_two |= other.one_two;

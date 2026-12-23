@@ -2896,6 +2896,16 @@ pub fn draw_match_view(fb: &mut Framebuffer, camera: &Camera, style: &StadiumSty
     draw_match_view_at(fb, camera, style, 0.0);
 }
 
+/// Vista mínima para escenas de práctica (entrenamiento): estadio, terreno y
+/// cancha con sus líneas, sin árbitro, banco técnico, banderines ni figuras de
+/// periferia (cuarto árbitro, fotógrafos, recogepelotas). El llamador dibuja
+/// sólo a los jugadores que participan del ejercicio.
+pub fn draw_match_view_field_only(fb: &mut Framebuffer, camera: &Camera, style: &StadiumStyle) {
+    draw_stadium_at(fb, camera, style, 0.0);
+    draw_ground(fb, camera, style);
+    crate::pitch::draw_pitch_field_styled(fb, camera, &SurfaceStyle::default());
+}
+
 /// Igual que [`draw_match_view`] con tiempo para animar la tribuna.
 pub fn draw_match_view_at(
     fb: &mut Framebuffer,
@@ -3609,6 +3619,43 @@ mod tests {
             different > 0 && different < full.pixels().len() / 4,
             "demasiado cambió al quitar al árbitro: {different}"
         );
+    }
+
+    #[test]
+    fn field_only_view_keeps_the_pitch_but_drops_the_presenters() {
+        // El entrenamiento dibuja sólo a los jugadores del ejercicio: sin
+        // árbitro, banco técnico, fotógrafos, recogepelotas ni banderines.
+        let camera = test_camera();
+        let style = StadiumStyle::default();
+        let mut full = Framebuffer::new(480, 270);
+        draw_match_view(&mut full, &camera, &style);
+        let mut field_only = Framebuffer::new(480, 270);
+        field_only.clear(SENTINEL);
+        draw_match_view_field_only(&mut field_only, &camera, &style);
+        // Se dibujó el estadio y la cancha.
+        assert!(field_only.pixels().iter().any(|pixel| *pixel != SENTINEL.0));
+        // El cuadro cambia al quitar a los presentadores...
+        assert_ne!(full.pixels(), field_only.pixels());
+        // ...pero la mayoría del estadio y el césped siguen igual.
+        let different = full
+            .pixels()
+            .iter()
+            .zip(field_only.pixels())
+            .filter(|(a, b)| a != b)
+            .count();
+        assert!(
+            different > 0 && different < full.pixels().len() / 2,
+            "demasiado cambió al quitar a los presentadores: {different}"
+        );
+        // Determinista y seguro en framebuffers chicos.
+        let mut again = Framebuffer::new(480, 270);
+        again.clear(SENTINEL);
+        draw_match_view_field_only(&mut again, &camera, &style);
+        assert_eq!(field_only.pixels(), again.pixels());
+        for (w, h) in [(1, 1), (8, 8), (33, 17)] {
+            let mut tiny = Framebuffer::new(w, h);
+            draw_match_view_field_only(&mut tiny, &camera, &style);
+        }
     }
 
     #[test]

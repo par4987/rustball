@@ -2778,7 +2778,7 @@ impl MatchEngine {
                     self.start_auto_chase(slot);
                 }
             }
-        } else if input.tackle {
+        } else if input.tackle || input.press {
             let direction = if input.move_dir.length_sq() > 0.01 {
                 input.move_dir.normalized_or_zero()
             } else {
@@ -2791,9 +2791,11 @@ impl MatchEngine {
                 .unwrap_or(controlled_pos);
             let distance = controlled_pos.distance(rival_pos);
             // De cerca se entra de pie; lejos (o sin rival con la pelota), la
-            // barrida es el último recurso.
+            // barrida es el último recurso del quite/barrida (`tackle`).
+            // La presión (`press`, el botón de pase de PES sin balón) nunca
+            // barre: sólo intenta el quite de pie si el rival está al alcance.
             let close = opponent.is_some() && distance < TACKLE_REACH;
-            if !close && self.teams[team].players[controlled].slide_timer <= 0.0 {
+            if input.tackle && !close && self.teams[team].players[controlled].slide_timer <= 0.0 {
                 self.start_slide(team, controlled, direction, 0.6);
             }
             if let Some(opponent) = opponent {
@@ -18417,6 +18419,53 @@ mod tests {
         e.apply_human(0.0);
         assert!(e.teams[0].players[ci].slide_timer > 0.0);
         assert_eq!(e.teams[0].players[ci].slide_dir, Vec2::X);
+    }
+
+    #[test]
+    fn human_press_does_not_slide_but_tackles_when_close() {
+        use crate::input::PlayerInput;
+        // Lejos del rival (o sin balón en juego): presionar no barre.
+        let mut e = engine(CompetitionRules::standard(), 92);
+        e.set_human_team(Some(0));
+        e.phase = MatchPhase::Playing;
+        e.ball.owner = None;
+        let ci = e.controlled_index().unwrap();
+        e.apply_input(PlayerInput {
+            press: true,
+            move_dir: Vec2::new(1.0, 0.0),
+            ..Default::default()
+        });
+        e.apply_human(0.0);
+        assert_eq!(
+            e.teams[0].players[ci].slide_timer, 0.0,
+            "la presión no se tira al suelo"
+        );
+        assert_eq!(e.stats.tackle_attempts[0], 0);
+
+        // Con el rival y el balón al alcance, la presión intenta el quite de pie.
+        let mut e = engine(CompetitionRules::standard(), 93);
+        e.set_human_team(Some(0));
+        e.phase = MatchPhase::Playing;
+        let ci = e.controlled_index().unwrap();
+        let rival = outfield_index(&e, 1);
+        e.teams[0].players[ci].pos = geometry::CENTER;
+        e.teams[0].players[ci].facing = Vec2::X;
+        e.teams[1].players[rival].pos = geometry::CENTER + Vec2::new(1.0, 0.0);
+        e.ball.pos = e.teams[1].players[rival].pos;
+        e.ball.owner = Some(PlayerRef {
+            team: 1,
+            player: rival,
+        });
+        e.apply_input(PlayerInput {
+            press: true,
+            ..Default::default()
+        });
+        e.apply_human(0.0);
+        assert_eq!(
+            e.teams[0].players[ci].slide_timer, 0.0,
+            "la presión de cerca tampoco barre"
+        );
+        assert!(e.stats.tackle_attempts[0] >= 1, "la presión intenta el quite");
     }
 
     // ------------------------------------------------------------------

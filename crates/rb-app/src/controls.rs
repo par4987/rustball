@@ -183,6 +183,8 @@ pub struct ActionSet {
     pub through: bool,
     pub shoot: bool,
     pub tackle: bool,
+    /// Presión sin barrida: sólo quite de pie si el rival está al alcance.
+    pub press: bool,
     pub switch: bool,
     pub skill: bool,
     pub one_two: bool,
@@ -207,6 +209,7 @@ impl ActionSet {
         through: false,
         shoot: false,
         tackle: false,
+        press: false,
         switch: false,
         skill: false,
         one_two: false,
@@ -301,6 +304,7 @@ impl ActionSet {
         self.through |= other.through;
         self.shoot |= other.shoot;
         self.tackle |= other.tackle;
+        self.press |= other.press;
         self.switch |= other.switch;
         self.skill |= other.skill;
         self.one_two |= other.one_two;
@@ -911,7 +915,7 @@ impl ControlProfile {
                         pes::BUTTON_A => {
                             actions.set(ControlAction::Pass);
                             if defending {
-                                actions.set(ControlAction::Tackle);
+                                actions.press = true;
                             }
                         }
                         // B (círculo): pase bombeado con pelota; sin pelota,
@@ -1128,6 +1132,14 @@ impl ControlProfile {
         match self {
             ControlProfile::Classic => "J",
             ControlProfile::Pes => "A",
+        }
+    }
+
+    /// Etiqueta de la tecla de sprint para el HUD.
+    pub fn key_sprint_label(self) -> &'static str {
+        match self {
+            ControlProfile::Classic => "Shift",
+            ControlProfile::Pes => "E",
         }
     }
 
@@ -1416,7 +1428,9 @@ impl ControlProfile {
                 if pressed(pass) {
                     actions.set(ControlAction::Pass);
                     if matches!(context, KeyContext::Defending | KeyContext::KeeperRush) {
-                        actions.set(ControlAction::Tackle);
+                        // Botón de pase sin balón = presión: quite de pie si el
+                        // rival está al alcance, nunca barrida.
+                        actions.press = true;
                     }
                 }
                 if pressed(P::B) {
@@ -1866,14 +1880,17 @@ mod tests {
     #[test]
     fn pes_face_buttons_map_to_pes_type_1() {
         let profile = ControlProfile::Pes;
-        // A (S) y B (A): pase con pelota; quite/presión sin ella.
-        for key in [pes::BUTTON_A, pes::BUTTON_B] {
-            let attacking = profile.key_actions(key, KeyContext::Attacking);
-            assert!(attacking.pass);
-            let defending = profile.key_actions(key, KeyContext::Defending);
-            assert!(defending.tackle);
-        }
-        // Y (W) pase al hueco; X (D) remate.
+        // A (S): pase raso con pelota; defendiendo, presión (quite de pie).
+        let pass = profile.key_actions(pes::BUTTON_A, KeyContext::Attacking);
+        assert!(pass.pass);
+        let press = profile.key_actions(pes::BUTTON_A, KeyContext::Defending);
+        assert!(press.press && !press.tackle, "el botón de pase no barre");
+        // B (D): pase bombeado con pelota; defendiendo, quite/barrida.
+        let lofted = profile.key_actions(pes::BUTTON_B, KeyContext::Attacking);
+        assert!(lofted.pass && lofted.pass_kind == rb_sim::PassKind::Lofted);
+        let slide = profile.key_actions(pes::BUTTON_B, KeyContext::Defending);
+        assert!(slide.tackle);
+        // Y (W) pase al hueco; X (A) remate.
         assert!(
             profile
                 .key_actions(pes::BUTTON_Y, KeyContext::Attacking)
@@ -1895,14 +1912,21 @@ mod tests {
         let profile = ControlProfile::Pes;
         for key in [pes::BUTTON_A, pes::BUTTON_B] {
             // Atacando (o con el propio pase en vuelo) el botón de pase no
-            // dispara quite: no hay barrida.
-            assert!(!profile.key_actions(key, KeyContext::Attacking).tackle);
-            assert!(profile.key_actions(key, KeyContext::Defending).tackle);
-            assert!(profile.key_actions(key, KeyContext::KeeperRush).tackle);
+            // dispara quite ni presión: no hay barrida.
+            let attacking = profile.key_actions(key, KeyContext::Attacking);
+            assert!(!attacking.tackle && !attacking.press);
+        }
+        // Defendiendo: A (pase) es presión sin barrida; B (bombeado) es el
+        // quite/barrida. En KeeperRush igual.
+        for context in [KeyContext::Defending, KeyContext::KeeperRush] {
+            let press = profile.key_actions(pes::BUTTON_A, context);
+            assert!(press.press && !press.tackle);
+            let tackle = profile.key_actions(pes::BUTTON_B, context);
+            assert!(tackle.tackle && !tackle.press);
         }
         // El pase raso y el bombeado siguen saliendo en ataque.
         let ground = profile.key_actions(pes::BUTTON_A, KeyContext::Attacking);
-        assert!(ground.pass && !ground.tackle);
+        assert!(ground.pass && !ground.tackle && !ground.press);
         let lofted = profile.key_actions(pes::BUTTON_B, KeyContext::Attacking);
         assert!(lofted.pass && lofted.pass_kind == rb_sim::PassKind::Lofted);
         assert!(!lofted.tackle);

@@ -21,7 +21,7 @@ use rb_render::model3d::{goal_frame_mesh, PLAYER_HEIGHT};
 use rb_render::{
     apply_camera_fx, apply_edge_aa, apply_edge_aa_in, apply_post, draw_background, draw_ball_trail,
     draw_footer,
-    draw_header, draw_hud, draw_hud_modern, draw_lines, draw_match_view, draw_match_view_at,
+    draw_header, draw_hud, draw_hud_modern, draw_lines, draw_match_view_at,
     draw_match_view_full_without_referee_or_flags, draw_menu, draw_message, draw_overlay,
     draw_panel,
     draw_prompt, draw_weather, text, BallTrailStyle, Camera, CelebrationAnim, CelebrationPlan,
@@ -1830,6 +1830,7 @@ pub fn snapshot(world: World, dir: &str) -> io::Result<()> {
             kit_color(&world, team, false),
             kit_color(&world, team, true),
             0.0,
+            ControlProfile::default(),
             &mut training_animator,
             0.0,
             None,
@@ -13046,6 +13047,7 @@ fn action_input(actions: ActionSet, move_dir: Vec2, switch_dir: &mut MoveAxes) -
         pass: actions.pass,
         through: actions.through,
         tackle: actions.tackle,
+        press: actions.press,
         switch,
         skill: actions.skill,
         one_two: actions.one_two,
@@ -13145,6 +13147,7 @@ fn strip_buffered_actions(input: &mut PlayerInput) {
     input.through = false;
     input.shoot = false;
     input.tackle = false;
+    input.press = false;
     input.pass_kind = rb_sim::PassKind::Auto;
 }
 
@@ -20951,6 +20954,9 @@ fn run_training_window(
     let mut shoot_hold = 0.0f32;
     let mut pending_pass = false;
     let mut pending_dive = false;
+    // Los controles del entrenamiento son los del partido: perfil PES por
+    // defecto (o Clásico), intercambiable con P igual que en el partido.
+    let mut profile = ControlProfile::default();
     let mut last = Instant::now();
     let max_frames: Option<u32> = std::env::var("RUSTBALL_FRAMES")
         .ok()
@@ -20972,17 +20978,30 @@ fn run_training_window(
                 }
                 InputEvent::Resize { .. } => {}
                 InputEvent::KeyDown(key) => {
+                    // Las repeticiones de tecla no cuentan como toque nuevo.
+                    let fresh = !pressed.contains(&key);
                     pressed.insert(key);
+                    if !fresh {
+                        continue;
+                    }
                     match key {
                         Key::Escape => return Ok(engine),
-                        Key::Space => pending_pass = true,
-                        Key::J => {
-                            if engine.drill == rb_sim::TrainingDrill::Goalkeeping {
-                                pending_dive = true;
-                            }
-                        }
                         Key::Enter if engine.finished() => return Ok(engine),
+                        Key::P => profile = profile.next(),
                         _ => {}
+                    }
+                    // Mismos botones que el partido: pase con la tecla de pase
+                    // del perfil (S en PES, Espacio en Clásico) y, para el
+                    // arquero, estirada con la de remate (A en PES, J en Clásico).
+                    if key == profile.key_pass()
+                        && engine.drill != rb_sim::TrainingDrill::Goalkeeping
+                    {
+                        pending_pass = true;
+                    }
+                    if key == profile.key_shoot()
+                        && engine.drill == rb_sim::TrainingDrill::Goalkeeping
+                    {
+                        pending_dive = true;
                     }
                 }
                 InputEvent::KeyUp(key) => {
@@ -20999,39 +21018,17 @@ fn run_training_window(
         let dt = (now - last).as_secs_f32().min(0.05);
         last = now;
 
-        let right = pressed.contains(&Key::D) || pressed.contains(&Key::Right);
-        let left = pressed.contains(&Key::A) || pressed.contains(&Key::Left);
-        let up = pressed.contains(&Key::W) || pressed.contains(&Key::Up);
-        let down = pressed.contains(&Key::S) || pressed.contains(&Key::Down);
-        let move_dir = Vec2::new(
-            (right as i32 - left as i32) as f32,
-            (up as i32 - down as i32) as f32,
+        let input = training_frame_input(
+            profile,
+            &pressed,
+            &mut pending_pass,
+            &mut pending_dive,
+            &mut shoot_hold,
+            dt,
+            drill,
         );
-
-        let mut input = PlayerInput {
-            move_dir,
-            sprint: pressed.contains(&Key::Shift),
-            ..Default::default()
-        };
-        if pending_pass {
-            input.pass = true;
-            pending_pass = false;
+        if input.pass || input.shoot {
             audio.play(Sound::Kick);
-        }
-        if pending_dive {
-            input.shoot = true;
-            pending_dive = false;
-            audio.play(Sound::Kick);
-        }
-        if drill != rb_sim::TrainingDrill::Goalkeeping {
-            if pressed.contains(&Key::J) {
-                shoot_hold = (shoot_hold + dt).min(1.0);
-            } else if shoot_hold > 0.0 {
-                input.shoot = true;
-                input.shot_power = (shoot_hold / 0.8).clamp(0.15, 1.0);
-                shoot_hold = 0.0;
-                audio.play(Sound::Kick);
-            }
         }
 
         engine.step(dt, input);
@@ -21051,6 +21048,7 @@ fn run_training_window(
             player_color,
             gk_color,
             shoot_hold,
+            profile,
             &mut pose_animator,
             dt,
             if collect_gpu {
@@ -21101,6 +21099,48 @@ fn run_training_window(
     }
 }
 
+/// Entrada de un cuadro de entrenamiento con el mismo mapeo que el partido:
+/// movimiento y sprint del perfil activo, pase con su tecla y remate con carga
+/// al mantener la tecla (o estirada inmediata en el entrenamiento de arqueros).
+///
+/// `pending_pass` / `pending_dive` son los pulsos pendientes del evento de
+/// teclado y se consumen acá; `shoot_hold` es la carga acumulada del remate.
+fn training_frame_input(
+    profile: ControlProfile,
+    pressed: &HashSet<Key>,
+    pending_pass: &mut bool,
+    pending_dive: &mut bool,
+    shoot_hold: &mut f32,
+    dt: f32,
+    drill: rb_sim::TrainingDrill,
+) -> PlayerInput {
+    // Mismo mapeo de movimiento que el partido para el teclado principal.
+    let axes = profile.key_move_block(pressed, rb_ui::KeyboardBlock::Main, false);
+    let mut input = PlayerInput {
+        move_dir: Vec2::new(axes.x as f32, axes.y as f32),
+        sprint: profile.key_sprint(pressed),
+        ..Default::default()
+    };
+    if *pending_pass && drill != rb_sim::TrainingDrill::Goalkeeping {
+        input.pass = true;
+        *pending_pass = false;
+    }
+    if *pending_dive {
+        input.shoot = true;
+        *pending_dive = false;
+    }
+    if drill != rb_sim::TrainingDrill::Goalkeeping {
+        if profile.key_shoot_held(pressed) {
+            *shoot_hold = (*shoot_hold + dt).min(1.0);
+        } else if *shoot_hold > 0.0 {
+            input.shoot = true;
+            input.shot_power = (*shoot_hold / 0.8).clamp(0.15, 1.0);
+            *shoot_hold = 0.0;
+        }
+    }
+    input
+}
+
 #[allow(clippy::too_many_arguments)]
 fn render_training(
     fb: &mut Framebuffer,
@@ -21108,6 +21148,7 @@ fn render_training(
     player_color: Color,
     gk_color: Color,
     shoot_hold: f32,
+    profile: ControlProfile,
     animator: &mut PoseAnimator,
     dt: f32,
     mut gpu_meshes: Option<&mut Vec<rb_render::gpu::GpuVertex>>,
@@ -21128,7 +21169,11 @@ fn render_training(
         rb_render::Vec3::new(fx, fy, 1.0),
         38f32.to_radians(),
     );
-    draw_match_view(fb, &camera, &StadiumStyle::default());
+    // Estadio, césped y líneas, sin árbitro, banco, fotógrafos ni recogepelotas:
+    // en el entrenamiento sólo se ven los jugadores que participan del ejercicio.
+    // (El árbitro de presentación se dibuja como una figura de círculos y
+    // líneas en el medio de la cancha y no pinta nada acá.)
+    rb_render::draw_match_view_field_only(fb, &camera, &StadiumStyle::default());
 
     // Aros / puertas del ejercicio.
     let viewport = (fb.width() as u32, fb.height() as u32);
@@ -21316,11 +21361,25 @@ fn render_training(
         );
     }
 
+    // Ayuda de teclas con el perfil activo, igual que los controles del partido.
+    let shoot_label = if engine.drill == rb_sim::TrainingDrill::Goalkeeping {
+        format!("{} estirarse", profile.key_shoot_label())
+    } else {
+        format!("{} rematar (mantener)", profile.key_shoot_label())
+    };
+    let hint = format!(
+        "{} · {} mover · {} sprint · {} pasar · {} · P perfil · Esc salir",
+        profile.label(),
+        profile.move_label(),
+        profile.key_sprint_label(),
+        profile.key_pass_label(),
+        shoot_label,
+    );
     text::draw_text(
         fb,
         20,
         fb.height() as i32 - 19,
-        "WASD mover · J rematar / estirarse (mantener) · Espacio pasar · Shift sprint · Esc salir",
+        &hint,
         Color::rgb(230, 240, 235),
         1,
     );
@@ -26400,6 +26459,85 @@ mod tests {
             ..pass
         }));
         assert!(!should_defer_pass(&ActionSet::NONE));
+    }
+
+    #[test]
+    fn training_uses_the_match_controls() {
+        let keys = |list: &[Key]| -> HashSet<Key> { list.iter().copied().collect() };
+        use rb_sim::TrainingDrill;
+
+        // PES: flechas para moverse, E sprint, A carga el remate y S pasa.
+        let profile = ControlProfile::Pes;
+        let (mut pending_pass, mut pending_dive, mut hold) = (false, false, 0.0f32);
+        let input = training_frame_input(
+            profile,
+            &keys(&[Key::Up, Key::E, Key::A]),
+            &mut pending_pass,
+            &mut pending_dive,
+            &mut hold,
+            1.0 / 60.0,
+            TrainingDrill::Shooting,
+        );
+        assert_eq!(input.move_dir, Vec2::new(0.0, 1.0));
+        assert!(input.sprint);
+        assert!(!input.shoot, "mantener el remate carga, no dispara");
+        assert!(hold > 0.0);
+        // Al soltar A con la carga completa sale el remate a máxima potencia.
+        hold = 0.8;
+        let input = training_frame_input(
+            profile,
+            &keys(&[Key::Up]),
+            &mut pending_pass,
+            &mut pending_dive,
+            &mut hold,
+            1.0 / 60.0,
+            TrainingDrill::Shooting,
+        );
+        assert!(input.shoot);
+        assert!((input.shot_power - 1.0).abs() < 1e-6);
+        assert_eq!(hold, 0.0);
+        // El pase sale con S.
+        pending_pass = true;
+        let input = training_frame_input(
+            profile,
+            &keys(&[Key::S]),
+            &mut pending_pass,
+            &mut pending_dive,
+            &mut hold,
+            1.0 / 60.0,
+            TrainingDrill::Shooting,
+        );
+        assert!(input.pass);
+        assert!(!pending_pass);
+        // En arqueros, la tecla de remate (A en PES) dispara la estirada en el acto.
+        pending_dive = true;
+        let input = training_frame_input(
+            profile,
+            &keys(&[Key::A]),
+            &mut pending_pass,
+            &mut pending_dive,
+            &mut hold,
+            1.0 / 60.0,
+            TrainingDrill::Goalkeeping,
+        );
+        assert!(input.shoot);
+        assert!(!pending_dive);
+
+        // Clásico: WASD mueve, Shift sprint, Espacio pasa.
+        let profile = ControlProfile::Classic;
+        let (mut pending_pass, mut pending_dive, mut hold) = (true, false, 0.0f32);
+        let input = training_frame_input(
+            profile,
+            &keys(&[Key::W, Key::Shift, Key::Space]),
+            &mut pending_pass,
+            &mut pending_dive,
+            &mut hold,
+            1.0 / 60.0,
+            TrainingDrill::Shooting,
+        );
+        assert_eq!(input.move_dir, Vec2::new(0.0, 1.0));
+        assert!(input.sprint);
+        assert!(input.pass);
     }
 
     #[test]
