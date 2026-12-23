@@ -211,9 +211,9 @@ estadios, con verificación continua contra la suite de tests del workspace.
 
 ![Demo animada](docs/media/demo.gif)
 
-Las capturas de `docs/media/` son anteriores a la ampliación del mundo: muestran
-734 equipos / 70 torneos, mientras que el mundo actual tiene 938 equipos y 88
-competiciones. Se regeneran con
+Las capturas PNG de `docs/media/` se regeneraron el 22/12/2026 desde el snapshot
+actual (mundo de 938 equipos y 88 competiciones). Los GIF (`demo.gif` y
+`social/`) son clips de una captura anterior. Todo se regenera con
 `cargo run -p rb-app --offline -- snapshot target\shots_final` y la conversión de
 los BMP a PNG/GIF con Pillow (ver [docs/media/README.md](docs/media/README.md)).
 

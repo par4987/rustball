@@ -59,8 +59,8 @@ emite también las vistas de carrera (`career_academy`, `career_national`,
 esas vistas se toma de un estado de carrera determinista; el `snapshot` las
 llama desde `crates/rb-app/src/window_ui.rs:4072`.
 
-**Aviso sobre las capturas:** los PNG y GIF actuales de `media/` son anteriores a
-la ampliación del mundo y muestran **734 equipos / 70 torneos**; el mundo actual
-tiene **938 equipos / 88 competiciones**. Se regeneran con
+**Aviso sobre las capturas:** los PNG de `media/` se regeneraron el 22/12/2026
+desde el snapshot actual (**938 equipos / 88 competiciones**); los GIF (`demo.gif`
+y `social/`) son clips de una captura anterior. Se regeneran con
 `cargo run -p rb-app --offline -- snapshot target\shots_final` y la conversión de
 los BMP a PNG/GIF con Pillow.

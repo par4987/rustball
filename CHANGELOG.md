@@ -436,8 +436,8 @@ versionan (ver `.gitignore`), así que no aparecen en el historial.
   (IExpress) y ZIP portable para Windows, más `build.sh` con tar.gz/AppImage para
   Linux; instrucciones en [packaging/README.md](packaging/README.md).
 - **Contenido y media propios**: 74 capturas PNG y 7 GIF en `docs/media/`,
-  generados desde `cargo run -p rb-app -- snapshot`; las capturas actuales son
-  anteriores a la ampliación del mundo (muestran 734 equipos / 70 torneos, no los
-  938 equipos / 88 competiciones de hoy) y se regeneran con
+  generados desde `cargo run -p rb-app -- snapshot`; los PNG se regeneraron el
+  22/12/2026 desde el snapshot actual (muestran los 938 equipos / 88 competiciones),
+  mientras que los GIF son clips de una captura anterior. Se regeneran con
   `cargo run -p rb-app --offline -- snapshot target\shots_final` + conversión con
   Pillow. El catálogo está en [docs/media/README.md](docs/media/README.md).

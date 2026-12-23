@@ -3,13 +3,25 @@
 Capturas PNG del juego y GIFs cortos. Todo el contenido es propio: se genera
 desde el binario del juego y no hay assets de terceros.
 
-> **Aviso (21/12/2026):** las capturas y GIF actuales de esta carpeta son
-> anteriores a la ampliación del mundo. Los menús y las pantallas de
-> competición que muestran el estado del mundo dicen **734 equipos / 70 torneos**
-> (por ejemplo `menu_main.png` y `competition.png`), mientras que el mundo actual
-> tiene **938 equipos / 28 140 jugadores / 88 competiciones**
-> (`cargo run -p rb-app --offline -- demo`). Los archivos binarios no se editaron:
-> hay que regenerarlos con los comandos de la sección siguiente.
+> **Aviso (22/12/2026):** los **PNG** de esta carpeta se regeneraron desde el
+> snapshot actual: muestran el mundo de **938 equipos / 28 140 jugadores / 88
+> competiciones** (`cargo run -p rb-app --offline -- demo`). Los **GIF**
+> (`demo.gif` y `social/*.gif`) son clips armados sobre una captura anterior y
+> todavía pueden mostrar el contador viejo; se rehacen a partir de los PNG
+> nuevos.
+
+## Mapeo PNG ← BMP del snapshot
+
+69 imágenes tienen el mismo nombre que su BMP (`<nombre>.bmp` → `<nombre>.png`).
+Las cinco restantes usan un alias histórico:
+
+| PNG | BMP del snapshot |
+|---|---|
+| `celebration.png` | `celebration_opener_group.bmp` |
+| `menu_friendly.png` | `friendly.bmp` |
+| `menu_lineup.png` | `lineup.bmp` |
+| `menu_main.png` | `menu.bmp` |
+| `menu_team_select.png` | `team_select.bmp` |
 
 ## Cómo se regenera
 

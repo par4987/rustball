@@ -143,9 +143,9 @@ validación OK, según `cargo run -p rb-app -- demo`.
   devuelve `false`, `crates/rb-render/src/gamepad.rs:536-546`), probar con un
   mando físico y en Wayland, y agregar `$XDG_DATA_HOME`/`~/.local/share/rustball/tts`
   a la búsqueda de Piper.
-- Capturas de `docs/media/` anteriores a la ampliación del mundo: los PNG y los
-  GIF derivados muestran 734 equipos / 70 torneos, no el mundo actual de 938
-  equipos / 88 competiciones. Se regeneran con
+- Los PNG de `docs/media/` se regeneraron el 22/12/2026 desde el snapshot actual
+  (mundo de 938 equipos / 88 competiciones). Los GIF (`demo.gif` y `social/`)
+  siguen siendo clips de una captura anterior. Se regeneran con
   `cargo run -p rb-app --offline -- snapshot target\shots_final` y la conversión
   de esos BMP a PNG/GIF con Pillow (ver [docs/media/README.md](docs/media/README.md)).
 - Más contenido de ligas y competiciones con datos propios o abiertos.
