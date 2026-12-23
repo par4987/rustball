@@ -125,7 +125,14 @@ temporadas que la carrera de técnico.
 
 ## 7. Entrenamiento y academia
 
-El entrenamiento jugable usa la misma física del partido. La **academia**
+El entrenamiento jugable usa la misma física y los mismos controles que el
+partido: manda el `ControlProfile` activo (PES por defecto: flechas, `S` para
+pasar, `A` para rematar —mantener carga—, `E` sprint; Clásico: WASD, Espacio,
+`J`, Shift), se alterna con `P` y la ayuda en pantalla muestra las teclas del
+perfil activo. En el ejercicio del arquero la tecla de remate dispara la
+estirada. La escena dibuja sólo el estadio, la cancha y los jugadores que
+participan del ejercicio (sin árbitro ni figuras de presentación). La
+**academia**
 (`crates/rb-ui/src/academy.rs` + `rb_sim::TrainingAcademy`) elige:
 
 | Campo | Opciones |

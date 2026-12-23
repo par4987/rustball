@@ -1,6 +1,6 @@
 # Changelog · Rustball
 
-Evolución del proyecto a partir de su historial de git: **202 commits** entre el
+Evolución del proyecto a partir de su historial de git: **203 commits** entre el
 11 y el 23 de diciembre de 2026. Cada viñeta se puede rastrear a un commit (hash
 corto entre paréntesis); dentro de cada área el orden va de lo más viejo a lo
 más nuevo. Los commits que mezclaban varios frentes se citan completos en el
@@ -262,6 +262,10 @@ catálogo de documentos, en [docs/INDEX.md](docs/INDEX.md).
   igual que la fila superior, así funciona el bloque de acciones del segundo
   jugador, los atajos 1-9 y la entrada de dígitos; la pista de ayuda del bloque
   dice las teclas reales (c50228a).
+- Entrenamiento con los controles del partido (perfil PES/Clásico, `P` alterna)
+  y escena sólo con los jugadores del ejercicio: sin árbitro 2D, banco,
+  fotógrafos ni banderines. En PES, sin balón, `S` es presión (quite de pie,
+  nunca barrida) y `D`/`B` la barrida (d67e6b6).
 
 ### Datos y contenido
 
@@ -439,7 +443,7 @@ versionan (ver `.gitignore`), así que no aparecen en el historial.
 
 - **Juego completo offline**, en Rust y con 8 crates propios (motor, datos,
   competiciones, render, audio, UI y app), sin motor externo. [STATUS.md](STATUS.md)
-  reporta 2941 tests, 938 equipos, 28 140 jugadores y 88 competiciones.
+  reporta 2944 tests, 938 equipos, 28 140 jugadores y 88 competiciones.
 - **Windows y Linux**: corre en Windows y, tras el port integrado en tres PRs
   (f50797e, ca38041, 8f650a4), en Linux con ventana, GPU, audio y gamepad; el
   detalle está en [docs/PORT_LINUX.md](docs/PORT_LINUX.md).
