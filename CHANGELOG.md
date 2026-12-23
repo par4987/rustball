@@ -1,6 +1,6 @@
 # Changelog · Rustball
 
-Evolución del proyecto a partir de su historial de git: **203 commits** entre el
+Evolución del proyecto a partir de su historial de git: **209 commits** entre el
 11 y el 23 de diciembre de 2026. Cada viñeta se puede rastrear a un commit (hash
 corto entre paréntesis); dentro de cada área el orden va de lo más viejo a lo
 más nuevo. Los commits que mezclaban varios frentes se citan completos en el
@@ -70,6 +70,28 @@ catálogo de documentos, en [docs/INDEX.md](docs/INDEX.md).
   combinados también salen al soltarlos con su carga (100e08f).
 - Pases: la carga al mantener el botón sólo aplica atacando; defendiendo el
   quite se dispara en el acto al presionar (8a137d7).
+- Arqueros: sale a buscar un balón suelto fuera del área cuando llega antes que
+  el rival (compara tiempo de llegada, no sólo distancia) y, al controlarlo con
+  los pies fuera del área, ya no se le cobra mano ni amarilla (Ley 12); el
+  defensor más cercano persigue la pelota suelta en defensa aunque el equipo
+  esté en rearme, y el control humano pasa a ese jugador al entrar en la
+  situación (cccfad7).
+- Laterales de la IA: elige un receptor concreto (compañero de campo
+  desmarcado, con carril libre y fuera del área propia) o un punto seguro, y el
+  receptor sale al encuentro, en vez de lanzar siempre 22,8 m hacia el arco
+  rival (cccfad7).
+- Cabezazos: la IA decide entre remate (sólo a ≤28 m del arco), pase de cabeza
+  a un compañero o al arquero, y despeje, con potencia acotada (14-24 m/s el
+  remate, 14-22 m/s el despeje) en vez de sacársela de encima a 30+ m/s
+  recorriendo media cancha; el jugador humano sólo cabecea si pide
+  remate/despeje o pase (cccfad7).
+- Pelota parada de la IA: sin pantalla de espera ni cartel fijo; se toma un
+  tiempo aleatorio de decisión (1-3 s) mientras el equipo se acomoda, sin
+  correr el reloj de juego. El silbato corta barridas, estiradas y saltos que
+  quedaban colgados durante la interrupción (cccfad7).
+- Cambios: se pueden pedir en cualquier momento y se ejecutan en la próxima
+  interrupción; la escena muestra al que sale caminando a la banda y al que
+  entra llegando desde ella a su puesto (cccfad7).
 
 ### Reglas y arbitraje
 
@@ -102,6 +124,9 @@ catálogo de documentos, en [docs/INDEX.md](docs/INDEX.md).
   y reloj con el temporizador de decisión (f9f4d35).
 - El mínimo de jugadores de la Ley 3 se escala con el formato: una expulsión ya
   no termina un 4v4 (56948c4).
+- Saque inicial (Ley 8): es un golpeo obligatorio, no una conducción. El
+  ejecutor patea un pase (con humano en cancha, pelota parada con mira y 3 s)
+  y no puede llevarse la pelota (cccfad7).
 
 ### IA, táctica y estrategia
 
@@ -181,6 +206,9 @@ catálogo de documentos, en [docs/INDEX.md](docs/INDEX.md).
   balón armada desde los cuadros guardados (8630e5c).
 - Render por software: dos micro-optimizaciones en el rasterizador con salida
   idéntica píxel a píxel en las 237 capturas del snapshot (2fd1f47).
+- Carteles publicitarios: se suman SubQ Savant y DeepSeek Harness a la rotación
+  LED, con emblema propio y rótulo en dos líneas cuando el nombre no entra en
+  una (cccfad7).
 
 ### Audio y relato
 
@@ -266,6 +294,13 @@ catálogo de documentos, en [docs/INDEX.md](docs/INDEX.md).
   y escena sólo con los jugadores del ejercicio: sin árbitro 2D, banco,
   fotógrafos ni banderines. En PES, sin balón, `S` es presión (quite de pie,
   nunca barrida) y `D`/`B` la barrida (d67e6b6).
+- Panel de pausa: chips de resumen (momento por equipo, posesión, tiros),
+  barras comparativas por estadística, barras reales en tácticas y la fila
+  "Momento" con texto claro en vez del guion ambiguo que parecía otro signo
+  (cccfad7).
+- Sustituciones en pausa: la pestaña ya no bloquea el pedido con el juego en
+  marcha; el cambio queda pedido para la próxima interrupción y el panel
+  muestra cuál (cccfad7).
 
 ### Datos y contenido
 
@@ -282,6 +317,8 @@ catálogo de documentos, en [docs/INDEX.md](docs/INDEX.md).
 
 ### Modos y carrera
 
+- Academia jugable en ventana: "Empezar sesión" juega el ejercicio con los
+  controles del partido y registra medalla y estrellas en el perfil (d4d6a2c).
 - Entrenador dinámico integrado en amistoso, competición, carrera, leyenda y
   watch (1170673).
 - Multijugador local de 4 slots, cuerpos masculinos y correcciones de arquero,
@@ -410,6 +447,12 @@ versionan (ver `.gitignore`), así que no aparecen en el historial.
 - Numpad físico y contadores (2938 tests) (132e30f).
 - Capturas PNG de docs/media regeneradas desde el snapshot actual; los GIF
   siguen siendo clips anteriores (65f3e71).
+- Docs: contadores (2941 tests) y CHANGELOG con los arreglos de pase y
+  controles PES (e83803e).
+- Docs: ajuste de carga del pase en el CHANGELOG y comentario del perfil PES
+  (a48f6f9).
+- Docs: entrenamiento con los controles del partido y presión/barrida;
+  contadores (2944 tests) (09d9978).
 
 ### Pruebas y calidad
 
@@ -438,12 +481,13 @@ versionan (ver `.gitignore`), así que no aparecen en el historial.
   `pad_mapping_capture` (2057b1e).
 - Tests: los temporales van a `target/tmp` vía `rb_core::testing::tmp_root()` en
   vez de depender de `%TEMP%` (41e77e3).
+- Contadores al día: 2960 tests (cccfad7).
 
 ## Estado
 
 - **Juego completo offline**, en Rust y con 8 crates propios (motor, datos,
   competiciones, render, audio, UI y app), sin motor externo. [STATUS.md](STATUS.md)
-  reporta 2944 tests, 938 equipos, 28 140 jugadores y 88 competiciones.
+  reporta 2960 tests, 938 equipos, 28 140 jugadores y 88 competiciones.
 - **Windows y Linux**: corre en Windows y, tras el port integrado en tres PRs
   (f50797e, ca38041, 8f650a4), en Linux con ventana, GPU, audio y gamepad; el
   detalle está en [docs/PORT_LINUX.md](docs/PORT_LINUX.md).
