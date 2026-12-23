@@ -3710,6 +3710,17 @@ impl AppState {
             session.finish();
         }
         let result = session.result();
+        self.finish_academy_with_result(result)
+    }
+
+    /// Cierra la academia con un resultado ya calculado (la sesión jugada en
+    /// la ventana), lo registra en el perfil y muestra la pantalla de resultado.
+    ///
+    /// Es el mismo cierre que [`AppState::finish_academy`] pero sin depender de
+    /// la sesión interna: la ventana juega el ejercicio con el mismo motor y
+    /// entrega su resultado.
+    pub fn finish_academy_with_result(&mut self, result: rb_sim::TrainingResult) -> Outcome {
+        self.academy_session = None;
         let setup = self.academy.clone();
         let summary = setup.register_result(&mut self.profile, result);
         self.profile_dirty = true;

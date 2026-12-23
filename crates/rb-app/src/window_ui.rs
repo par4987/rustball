@@ -238,9 +238,8 @@ pub fn run(world: World, max_frames: Option<u32>) -> io::Result<()> {
                 &mut fb,
                 &state.world,
                 team,
-                rb_sim::TrainingDrill::Shooting,
+                rb_sim::TrainingSpec::new(rb_sim::TrainingDrill::Shooting).with_seed(7),
                 None,
-                7,
                 &mut audio,
                 player_color,
                 gk_color,
@@ -249,6 +248,13 @@ pub fn run(world: World, max_frames: Option<u32>) -> io::Result<()> {
             state.flush_profile();
             return Ok(());
         }
+    }
+
+    // Smoke opcional: jugar una sesión de academia directo (con `RUSTBALL_FRAMES`
+    // se cierra sola a los N cuadros).
+    if std::env::var("RUSTBALL_ACADEMY").ok().as_deref() == Some("1") {
+        academy_mode(&mut state, &mut window, &mut fb, &mut audio)?;
+        return Ok(());
     }
 
     let started = Instant::now();
@@ -996,6 +1002,13 @@ fn activate_current(
     }
     if let Some(Action::Run(Command::RunTraining(drill))) = &action {
         training_mode(state, window, fb, theme, audio, *drill)?;
+        return Ok(());
+    }
+    // La academia es un entrenamiento con dificultad y duración propias: al
+    // pulsar "Empezar sesión" (o "Repetir ejercicio") se juega de verdad y el
+    // resultado se guarda en el perfil y pasa a la pantalla de resultado.
+    if let Some(Action::Run(Command::StartAcademy)) = &action {
+        academy_mode(state, window, fb, audio)?;
         return Ok(());
     }
     if let Some(Action::Run(Command::AdvanceLegendRound)) = &action {
@@ -20900,19 +20913,11 @@ fn training_mode(
         .unwrap_or_default()
         .as_nanos() as u64;
 
+    let spec = rb_sim::TrainingSpec::new(drill).with_seed(seed);
     let engine = {
         let world = &state.world;
         run_training_window(
-            window,
-            fb,
-            world,
-            team,
-            drill,
-            player_id,
-            seed,
-            audio,
-            player_color,
-            gk_color,
+            window, fb, world, team, spec, player_id, audio, player_color, gk_color,
         )?
     };
 
@@ -20936,20 +20941,69 @@ fn training_mode(
     Ok(())
 }
 
+/// Juega una sesión de academia en la ventana y guarda su resultado.
+///
+/// La configuración sale de `AppState::academy` (ejercicio, dificultad y
+/// duración elegidos en la pantalla de academia): se arma la sesión con su
+/// semilla y se juega con el mismo bucle que el entrenamiento libre. Al salir,
+/// el resultado se registra en el perfil (medalla y estrellas) y se muestra la
+/// pantalla de resultado de la academia.
+fn academy_mode(
+    state: &mut AppState,
+    window: &mut Window,
+    fb: &mut Framebuffer,
+    audio: &mut AudioEngine,
+) -> io::Result<()> {
+    let _ = state.start_academy();
+    let Some((team, player_id, spec)) = state
+        .academy_session
+        .as_ref()
+        .map(|session| (session.team(), session.player_id(), session.spec()))
+    else {
+        return Ok(());
+    };
+    // La academia corta la música de menú; al salir se retoma.
+    let menu_music_was_playing = audio.is_menu_music_playing();
+    audio.stop_menu_music();
+    let player_color = kit_color(&state.world, team, false);
+    let gk_color = kit_color(&state.world, team, true);
+    let engine = {
+        let world = &state.world;
+        run_training_window(
+            window,
+            fb,
+            world,
+            team,
+            spec,
+            player_id,
+            audio,
+            player_color,
+            gk_color,
+        )?
+    };
+    if menu_music_was_playing {
+        audio.start_menu_music();
+    }
+    state.finish_academy_with_result(engine.result());
+    state.flush_profile();
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_training_window(
     window: &mut Window,
     fb: &mut Framebuffer,
     world: &World,
     team: TeamId,
-    drill: rb_sim::TrainingDrill,
+    spec: rb_sim::TrainingSpec,
     player_id: Option<PlayerId>,
-    seed: u64,
     audio: &mut AudioEngine,
     player_color: Color,
     gk_color: Color,
 ) -> io::Result<rb_sim::TrainingEngine> {
-    let mut engine = rb_sim::TrainingEngine::new(world, team, drill, player_id, seed);
+    // `with_spec` usa ejercicio, dificultad, duración y semilla de la spec:
+    // el entrenamiento libre y la academia comparten el mismo bucle jugable.
+    let mut engine = rb_sim::TrainingEngine::with_spec(world, team, spec, player_id);
     let mut pressed: HashSet<Key> = HashSet::new();
     let mut shoot_hold = 0.0f32;
     let mut pending_pass = false;
@@ -21025,7 +21079,7 @@ fn run_training_window(
             &mut pending_dive,
             &mut shoot_hold,
             dt,
-            drill,
+            engine.drill,
         );
         if input.pass || input.shoot {
             audio.play(Sound::Kick);

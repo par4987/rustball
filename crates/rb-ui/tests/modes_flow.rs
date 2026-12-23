@@ -97,6 +97,57 @@ fn academy_result_registers_medal_and_stars_in_profile() {
     assert_eq!(state.profile.stats.trainings, 1);
 }
 
+#[test]
+fn academy_session_plays_with_the_engine_and_registers_its_result() {
+    use rb_sim::{PlayerInput, TrainingEngine};
+    let mut state = AppState::sample();
+    state.navigate(Screen::AcademySetup);
+    // Sesión corta (30 s) para jugarla de verdad con el mismo motor del entrenamiento.
+    state.academy.duration_index = 0;
+    assert_eq!(state.academy.duration(), Some(30.0));
+    activate_row(&mut state, "Empezar sesión");
+    let spec = state.academy_spec().expect("sesión de academia configurada");
+    let team = state
+        .academy_session
+        .as_ref()
+        .expect("sesión activa")
+        .team();
+    // Lo que hace la ventana: juega el ejercicio con la spec elegida.
+    let mut engine = TrainingEngine::with_spec(&state.world, team, spec, None);
+    for _ in 0..(30 * 60 + 120) {
+        engine.step(
+            1.0 / 60.0,
+            PlayerInput {
+                shoot: true,
+                shot_power: 1.0,
+                ..Default::default()
+            },
+        );
+        if engine.is_finished() {
+            break;
+        }
+    }
+    assert!(engine.is_finished(), "la sesión termina al agotarse el reloj");
+    engine.score = 10_000;
+    let result = engine.result();
+    assert_eq!(result.medal, Some(Medal::Gold));
+    // Al salir, la ventana cierra la academia con ese resultado.
+    state.finish_academy_with_result(result);
+    assert_eq!(state.screen, Screen::AcademyResult);
+    assert!(state.academy_session.is_none());
+    let summary = state.academy_result.expect("resumen del resultado");
+    assert_eq!(summary.score, 10_000);
+    assert_eq!(summary.medal, Some(Medal::Gold));
+    assert_eq!(summary.stars, 3);
+    let record = state
+        .profile
+        .academy_record(&state.academy.record_key())
+        .expect("récord guardado en el perfil");
+    assert_eq!(record.best_score, 10_000);
+    assert_eq!(record.medal, Some(Medal::Gold));
+    assert_eq!(record.plays, 1);
+}
+
 // ---------------------------------------------------------------------------
 // Escenarios
 // ---------------------------------------------------------------------------
