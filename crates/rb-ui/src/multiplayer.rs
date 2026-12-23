@@ -60,7 +60,10 @@ impl KeyboardBlock {
     pub fn move_hint(self) -> &'static str {
         match self {
             KeyboardBlock::Main => "WASD / flechas",
-            KeyboardBlock::Numpad => "numpad 8-4-6-2",
+            // El bloque de acciones del 2° jugador es la fila 0-9 (también el
+            // teclado numérico físico); el movimiento es IJKL en PES y
+            // flechas en Clásico.
+            KeyboardBlock::Numpad => "IJKL / flechas + teclas 0-9",
         }
     }
 }

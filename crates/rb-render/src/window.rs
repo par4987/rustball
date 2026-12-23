@@ -107,6 +107,19 @@ impl Key {
             0x37 => Key::Num7,
             0x38 => Key::Num8,
             0x39 => Key::Num9,
+            // Teclado numérico físico (VK_NUMPAD0..9): es el mismo dígito que
+            // la fila superior, así que se comporta igual en menús, entrada de
+            // texto y en el bloque numérico del segundo jugador.
+            0x60 => Key::Num0,
+            0x61 => Key::Num1,
+            0x62 => Key::Num2,
+            0x63 => Key::Num3,
+            0x64 => Key::Num4,
+            0x65 => Key::Num5,
+            0x66 => Key::Num6,
+            0x67 => Key::Num7,
+            0x68 => Key::Num8,
+            0x69 => Key::Num9,
             0x41 => Key::A,
             0x42 => Key::B,
             0x43 => Key::C,
@@ -1923,9 +1936,10 @@ mod platform {
             KeyCode::KeyX => Key::X,
             KeyCode::KeyY => Key::Y,
             KeyCode::KeyZ => Key::Z,
-            // Fila superior de números: es la que usa el juego como atajos y
-            // como bloque numérico del segundo jugador (igual que Win32, donde
-            // el teclado numérico llega como VK_NUMPAD* y cae en Other).
+            // Dígitos: la fila superior y el teclado numérico físico son el
+            // mismo `Key::Num*` (igual que Win32, donde VK_NUMPAD* también se
+            // traduce a `Key::Num*`). Los usa el menú como atajos y el segundo
+            // jugador de teclado como bloque de acciones.
             KeyCode::Digit0 => Key::Num0,
             KeyCode::Digit1 => Key::Num1,
             KeyCode::Digit2 => Key::Num2,
@@ -1936,16 +1950,16 @@ mod platform {
             KeyCode::Digit7 => Key::Num7,
             KeyCode::Digit8 => Key::Num8,
             KeyCode::Digit9 => Key::Num9,
-            KeyCode::Numpad0 => Key::Other(0x60),
-            KeyCode::Numpad1 => Key::Other(0x61),
-            KeyCode::Numpad2 => Key::Other(0x62),
-            KeyCode::Numpad3 => Key::Other(0x63),
-            KeyCode::Numpad4 => Key::Other(0x64),
-            KeyCode::Numpad5 => Key::Other(0x65),
-            KeyCode::Numpad6 => Key::Other(0x66),
-            KeyCode::Numpad7 => Key::Other(0x67),
-            KeyCode::Numpad8 => Key::Other(0x68),
-            KeyCode::Numpad9 => Key::Other(0x69),
+            KeyCode::Numpad0 => Key::Num0,
+            KeyCode::Numpad1 => Key::Num1,
+            KeyCode::Numpad2 => Key::Num2,
+            KeyCode::Numpad3 => Key::Num3,
+            KeyCode::Numpad4 => Key::Num4,
+            KeyCode::Numpad5 => Key::Num5,
+            KeyCode::Numpad6 => Key::Num6,
+            KeyCode::Numpad7 => Key::Num7,
+            KeyCode::Numpad8 => Key::Num8,
+            KeyCode::Numpad9 => Key::Num9,
             KeyCode::ArrowLeft => Key::Left,
             KeyCode::ArrowRight => Key::Right,
             KeyCode::ArrowUp => Key::Up,
@@ -2030,9 +2044,13 @@ mod platform {
         }
 
         #[test]
-        fn numpad_is_other_like_win32() {
-            // En Win32 el teclado numérico llega como VK_NUMPAD*: `Other`.
-            assert_eq!(key_from_code(KeyCode::Numpad5), Key::Other(0x65));
+        fn numpad_aliases_the_digit_row() {
+            // El teclado numérico físico es el mismo dígito que la fila de
+            // arriba: así funciona el bloque numérico del segundo jugador y la
+            // escritura de dígitos en cualquier prompt.
+            assert_eq!(key_from_code(KeyCode::Numpad0), Key::Num0);
+            assert_eq!(key_from_code(KeyCode::Numpad5), Key::Num5);
+            assert_eq!(key_from_code(KeyCode::Numpad9), Key::Num9);
             assert_eq!(key_from_code(KeyCode::NumpadEnter), Key::Enter);
         }
 
@@ -2052,6 +2070,10 @@ mod tests {
         assert_eq!(Key::from_vk(0x41), Key::A);
         assert_eq!(Key::from_vk(0x5A), Key::Z);
         assert_eq!(Key::from_vk(0x30), Key::Num0);
+        // Teclado numérico físico (VK_NUMPAD0..9): mismos dígitos.
+        assert_eq!(Key::from_vk(0x60), Key::Num0);
+        assert_eq!(Key::from_vk(0x65), Key::Num5);
+        assert_eq!(Key::from_vk(0x69), Key::Num9);
         assert_eq!(Key::from_vk(0x25), Key::Left);
         assert_eq!(Key::from_vk(0x1B), Key::Escape);
         assert_eq!(Key::from_vk(0x20), Key::Space);

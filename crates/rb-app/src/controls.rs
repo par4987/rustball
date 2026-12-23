@@ -1967,7 +1967,7 @@ mod tests {
         );
         assert!(lofted.contains(ControlAction::PassLofted));
         assert!(!lofted.through);
-        // Centro anticipado: Q+A.
+        // Centro anticipado: Q+D (botón B).
         let early = profile.key_combo_actions(
             pes::BUTTON_B,
             &keys(&[pes::BUTTON_B, pes::LB]),
@@ -2021,6 +2021,51 @@ mod tests {
                 )
                 .contains(ControlAction::Fake)
         );
+    }
+
+    #[test]
+    fn pes_layout_matches_pes_2018_type_1() {
+        use rb_sim::PassKind;
+        // Teclado por defecto de PES 2018 en PC (Tipo 1): W hueco, S pase,
+        // A remate, D pase bombeado. Q cambiar, E sprint.
+        assert_eq!(pes::BUTTON_A, Key::S);
+        assert_eq!(pes::BUTTON_B, Key::D);
+        assert_eq!(pes::BUTTON_X, Key::A);
+        assert_eq!(pes::BUTTON_Y, Key::W);
+        assert_eq!(pes::LB, Key::Q);
+        assert_eq!(pes::RB, Key::E);
+
+        let profile = ControlProfile::Pes;
+        let attacking = KeyContext::Attacking;
+        // S: pase raso contextual.
+        let pass = profile.key_actions(Key::S, attacking);
+        assert!(pass.pass);
+        assert_eq!(pass.pass_kind, PassKind::Auto);
+        // D: pase bombeado (botón B / círculo).
+        let lofted = profile.key_actions(Key::D, attacking);
+        assert!(lofted.pass);
+        assert_eq!(lofted.pass_kind, PassKind::Lofted);
+        // A: remate.
+        assert!(profile.key_actions(Key::A, attacking).shoot);
+        // W: pase al hueco.
+        assert!(profile.key_actions(Key::W, attacking).through);
+        // La etiqueta del HUD coincide con la tecla de remate.
+        assert_eq!(profile.key_shoot_label(), "A");
+        assert_eq!(profile.key_pass_label(), "S");
+
+        // Gamepad: A pase raso, B pase bombeado, X remate, Y hueco.
+        let press = |button: PadButton| {
+            let now = pad_state(&[button], (0.0, 0.0));
+            profile.pad_action_set(now, PadState::NEUTRAL, attacking)
+        };
+        let pad_pass = press(PadButton::A);
+        assert!(pad_pass.pass);
+        assert_eq!(pad_pass.pass_kind, PassKind::Auto);
+        let pad_lofted = press(PadButton::B);
+        assert!(pad_lofted.pass);
+        assert_eq!(pad_lofted.pass_kind, PassKind::Lofted);
+        assert!(press(PadButton::X).shoot);
+        assert!(press(PadButton::Y).through);
     }
 
     #[test]

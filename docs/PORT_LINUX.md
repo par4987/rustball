@@ -157,15 +157,6 @@ Estos hallazgos son lógica **compartida** entre Windows y Linux: cambiarlos
 altera el juego en ambas plataformas, así que se acuerdan entre ramas y se
 prueban jugando antes de tocar código.
 
-- **Bloque "numpad" del 2° teclado**: la UI lo llama numpad, pero el mapeo de
-  controles usa la fila superior de dígitos (`Key::Num0..Num9`, armada por la
-  ventana con `0x30..0x39` en `crates/rb-render/src/window.rs:100-109`); el
-  teclado numérico físico llega como `Key::Other(0x60..0x69)` (`VK_NUMPAD*` en
-  Windows y `KeyCode::Numpad*` en Linux, `window.rs:1928-1946`) y no dispara
-  acciones. Pasa igual en las dos plataformas; es una decisión de diseño
-  (remapear a `Other(0x60..)` o renombrar la UI). Ver `NUMPAD_*`,
-  `action_key_block` y `numpad_actions` en
-  `crates/rb-app/src/controls.rs:1539-1610`.
 - **Doble deadzone en sticks**: el movimiento aplica la calibración del usuario
   (`apply_stick_axes`, `crates/rb-app/src/window_ui.rs:14683`) y las acciones
   vuelven a aplicar `STICK_DEADZONE` fijo (0,35) sobre el valor ya calibrado
