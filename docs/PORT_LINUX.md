@@ -2,8 +2,17 @@
 
 Documento de coordinación entre el desarrollo en Windows y el port a Linux.
 Todo lo que sigue está respaldado por evidencia medida en una máquina Linux
-(X11, Rust 1.100.1). Última verificación en Linux: **18/12/2026**; documentación
-sincronizada con el código el **21/12/2026**.
+(X11, Rust 1.100.1). Última verificación en Linux: **21/12/2026**; documentación
+sincronizada el **22/12/2026** con `main` (`61dbb47`, 2925 tests listados en
+`STATUS.md`).
+
+## Estado del port
+
+Completo salvo los pendientes de abajo: ventana, presentación GPU, audio y
+gamepad tienen backend Linux, y el empaquetado Linux (tar.gz + AppImage) se
+probó instalado en esta PC. PRs del port: **#5 mergeado** (empaquetado),
+**#4 cerrado** (su contenido se portó a main en `a6981a6`) y **#6 abierto**
+(pendientes restantes de Linux).
 
 ## Resumen
 
@@ -42,6 +51,11 @@ Comandos y resultados en esta PC (Linux, X11, `DISPLAY=:0`):
 Las capturas del menú y de un partido en esta PC se verificaron visualmente
 (pantalla completa escalada a 1366x768, cancha 3D, HUD, radar y jugadores en
 movimiento).
+
+> Los conteos de la tabla salen de corridas en Linux entre el 18 y el 21/12
+> sobre distintos commits del port. El árbol actual (`main`, 22/12) tiene 2925
+> tests listados; no se re-corrió la suite completa en Linux desde entonces:
+> antes de publicar cifras nuevas, correr `cargo test --workspace` acá.
 
 ## Arquitectura del port
 
@@ -131,25 +145,30 @@ firma o semántica debe acordarse entre ambas ramas.
 ## Pendientes
 
 1. **Gamepad**: probar con un mando físico (esta PC no tiene y el usuario no
-   está en el grupo `input`), implementar vibración por force-feedback y
-   evaluar gatillos que no expongan `ABS_Z`/`ABS_RZ`.
+   está en el grupo `input`), implementar vibración por force-feedback. Los
+   gatillos `ABS_GAS`/`ABS_BRAKE` ya se usan como fallback cuando el mando no
+   expone `ABS_Z`/`ABS_RZ` (22/12).
 2. **Wayland**: no está disponible en esta PC; el backend hay que probarlo en
    otra máquina (o contenedor con weston headless).
-3. **Voz**: `piper_dirs` solo mira `LOCALAPPDATA`; agregar
-   `$XDG_DATA_HOME`/`~/.local/share/rustball/tts` en Linux. `tools/tts` solo
-   descarga `piper_windows_amd64.zip`; para Linux existe
-   `piper_linux_x86_64.tar.gz`.
+3. **Voz**: ✅ el 22/12 se agregó `$XDG_DATA_HOME`/`~/.local/share` como base de
+   datos del usuario (además de `LOCALAPPDATA`) y `tools/tts/download_tts.py`
+   ahora instala `piper_linux_x86_64.tar.gz` en Linux. Verificado en esta PC:
+   Piper se detecta, el modelo `es_AR-daniela-high` se carga y sintetiza PCM
+   (la inferencia tarda ~19 s por frase acá, más que los 10 s que espera
+   `voice_demo`). SAPI sigue siendo Windows-only (correcto).
 4. **`Cargo.lock`**: el del repo no tiene checksums (se generó con `vendor_v2/`);
    en una máquina con crates.io cargo lo reescribe. Conviene regenerarlo y
-   commitearlo para no verlo como cambio en cada build. Verificado el 21/12/2026:
-   `Cargo.lock` declara 252 paquetes y ninguna línea `checksum =`.
-5. **`glam`** sigue declarado en `rb-render` sin uso (warning de cargo).
-6. **Documentación**: `README.md`, `STATUS.md`, `docs/INDEX.md` y
+   commitearlo para no verlo como cambio en cada build. Verificado el 22/12/2026:
+   `Cargo.lock` commiteado sin ninguna línea `checksum =`. Requiere coordinación
+   con la rama Windows (vendor).
+5. **Documentación**: `README.md`, `STATUS.md`, `docs/INDEX.md` y
    `docs/ARQUITECTURA.md` ya describen el proyecto para Windows y Linux
    (sincronizados el 21/12/2026); mantenerlos al día si cambia el estado del
    port.
-7. **CI**: no hay workflows; conviene un job Linux (`cargo test --workspace`).
-   `rb-ui` tarda ~40 min y `rb-sim` ~13 min en esta PC.
+6. **CI**: ✅ el 22/12 se agregó `.github/workflows/linux.yml` (check de todo el
+   workspace + tests en ubuntu-latest). No se pudo ejecutar en GitHub desde esta
+   máquina; `rb-ui` tarda ~40 min y `rb-sim` ~13 min acá, de ahí el timeout de
+   3 h del job.
 
 ## Pendientes de diseño (auditoría, requieren coordinación)
 
@@ -193,7 +212,8 @@ cargo run -p rb-audio --example voice_demo
 
 ## Riesgos
 
-- `winit` 0.31 es beta: la API puede cambiar; está pinneada en el workspace.
+- `winit` 0.31 es beta: la API puede cambiar; el workspace declara
+  `0.31.0-beta.5` (rango caret, no un pin exacto).
 - El rendimiento del rasterizador por software no se midió formalmente; con
   `llvmpipe` anda a 720p y el camino GPU es preferible cuando hay drivers.
 - Sin headers de desarrollo, cualquier enfoque que enlace X11/ALSA en build

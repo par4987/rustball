@@ -10,7 +10,6 @@ rb-core.workspace = true
 # Dependencias GPU (crates.io; offline se resuelven desde vendor_v2/)
 wgpu.workspace = true
 winit.workspace = true
-glam.workspace = true
 pollster = "0.4"
 
 # La presentación por software con softbuffer es del backend no-Windows

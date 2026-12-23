@@ -35,6 +35,8 @@
 //!    tools\tts\models\<voz>.onnx
 //!    %LOCALAPPDATA%\rustball\tts\piper.exe
 //!    %LOCALAPPDATA%\rustball\tts\models\<voz>.onnx
+//!    ~/.local/share/rustball/tts/piper    (Linux: $XDG_DATA_HOME)
+//!    ~/.local/share/rustball/tts/models/<voz>.onnx
 //!    ```
 //!
 //!    La búsqueda mira `tools\tts`, `assets\tts`, `tts` y `tools\piper`
@@ -2705,8 +2707,30 @@ fn tts_dirs(local_app_data: Option<&Path>, roots: Vec<PathBuf>) -> Vec<PathBuf> 
 
 /// Directorios donde se buscan binario y modelos en esta máquina.
 fn piper_dirs() -> Vec<PathBuf> {
-    let local = std::env::var_os("LOCALAPPDATA").map(PathBuf::from);
-    tts_dirs(local.as_deref(), project_roots())
+    tts_dirs(user_data_base().as_deref(), project_roots())
+}
+
+/// Base del directorio de datos del usuario según la plataforma.
+///
+/// En Windows es `%LOCALAPPDATA%`; en Linux, `$XDG_DATA_HOME` o
+/// `~/.local/share`. La instalación de TTS vive en `rustball/tts` dentro de esa
+/// base (ver [`tts_dirs`]).
+fn user_data_base() -> Option<PathBuf> {
+    if cfg!(windows) {
+        std::env::var_os("LOCALAPPDATA").map(PathBuf::from)
+    } else {
+        xdg_data_base(
+            std::env::var_os("XDG_DATA_HOME").map(PathBuf::from).as_deref(),
+            std::env::var_os("HOME").map(PathBuf::from).as_deref(),
+        )
+    }
+}
+
+/// Base XDG de datos: `$XDG_DATA_HOME` o `~/.local/share` (Linux y otros Unix).
+fn xdg_data_base(xdg_data_home: Option<&Path>, home: Option<&Path>) -> Option<PathBuf> {
+    xdg_data_home
+        .map(Path::to_path_buf)
+        .or_else(|| home.map(|home| home.join(".local").join("share")))
 }
 
 /// Primer binario de Piper que exista en los directorios dados.
@@ -3574,6 +3598,18 @@ mod tests {
         // Sin instalación del usuario la primera es la del proyecto.
         let dirs = tts_dirs(None, vec![root.clone()]);
         assert_eq!(dirs[0], root.join("tools").join("tts"));
+    }
+
+    #[test]
+    fn user_data_base_prefers_xdg_then_home() {
+        let xdg = PathBuf::from("/xdg/data");
+        let home = PathBuf::from("/home/jugador");
+        assert_eq!(xdg_data_base(Some(&xdg), Some(&home)), Some(xdg));
+        assert_eq!(
+            xdg_data_base(None, Some(&home)),
+            Some(home.join(".local").join("share"))
+        );
+        assert_eq!(xdg_data_base(None, None), None);
     }
 
     #[test]

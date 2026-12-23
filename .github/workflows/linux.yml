@@ -1,0 +1,21 @@
+name: Linux
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      # La ventana Linux (winit/softbuffer) y el audio (ALSA) se cargan en
+      # runtime con dlopen: no hacen falta paquetes -dev del sistema.
+      - name: Compilar todo (libs, bins, tests y examples)
+        run: cargo check --workspace --all-targets
+      - name: Tests del workspace
+        run: cargo test --workspace
