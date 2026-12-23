@@ -128,6 +128,40 @@ firma o semántica debe acordarse entre ambas ramas.
 - `/dev/input/event*` es `root:input 660` y el usuario de esta PC no está en
   el grupo `input`: no se pudo probar un gamepad real acá.
 
+## Rendimiento medido (22/12/2026, esta PC)
+
+Medido en release con un partido real (`RUSTBALL_AUTOPLAY=1
+RUSTBALL_FRAMES=120`), con instrumentación temporal ya revertida:
+
+| Configuración | 120 cuadros | ~fps |
+|---|---|---|
+| Por defecto (wgpu + voz Piper) | ~52 s | 2,3 |
+| Voz apagada (`RUSTBALL_TTS=off`) | ~18,5 s | 6,5 |
+| Rasterizador propio (`RUSTBALL_NO_GPU=1`) | ~20 s | 6,0 |
+| Ambos (`NO_GPU` + TTS off) | ~18,5 s | 6,5 |
+
+Hallazgos:
+
+- Esta PC no tiene aceleración real (Vulkan cae a `llvmpipe`): acá el camino
+  wgpu es ~3x más lento que el rasterizador propio. Con GPU real se espera lo
+  contrario; el número es de esta máquina.
+- La voz TTS sintetiza en un worker y consume ~60% del tiempo de cuadro cuando
+  Piper está instalado (cada frase cuesta ~19 s de CPU en esta PC).
+  Configuración recomendada sin GPU: `RUSTBALL_NO_GPU=1 RUSTBALL_TTS=off`
+  (los subtítulos del relato siguen andando).
+- Desglose del render del partido: estadio+cancha ~50 ms, figuras de jugadores
+  ~40 ms, HUD ~10 ms, presentación/overlays ~40 ms.
+- `render_bench` a 720p: el estadio cuesta ~35 ms sin caché y ~0,5 ms con
+  caché; el resto de la vista de partido ~14 ms.
+
+Candidatos de optimización, en orden de impacto medido:
+
+1. Cachear el fondo del estadio entre cuadros (la cámara suele quedarse en el
+   mismo plano): es la ganancia más grande y es código compartido.
+2. LOD o tasa de actualización de las figuras de jugadores.
+3. Bajar la escala de render (`F10`): en esta PC casi no cambió el tiempo
+   (no es fill-bound), así que priorizar 1 y 2.
+
 ## Pendientes
 
 1. **Gamepad**: probar con un mando físico (esta PC no tiene y el usuario no
