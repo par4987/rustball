@@ -900,19 +900,28 @@ impl ControlProfile {
                     _ => {}
                 },
                 _ => {
+                    // Sólo en contexto defensivo los botones de pase hacen
+                    // además de presión/quite: mientras el equipo ataca (y
+                    // mientras su propio pase viaja) no se barre.
+                    let defending =
+                        matches!(context, KeyContext::Defending | KeyContext::KeeperRush);
                     match key {
-                        // A (cruz): pase raso con pelota; sin pelota, presión
-                        // y quite. El motor resuelve el contexto por posesión.
+                        // A (cruz): pase raso con pelota; defendiendo, presión
+                        // y quite.
                         pes::BUTTON_A => {
                             actions.set(ControlAction::Pass);
-                            actions.set(ControlAction::Tackle);
+                            if defending {
+                                actions.set(ControlAction::Tackle);
+                            }
                         }
                         // B (círculo): pase bombeado con pelota; sin pelota,
                         // barrida. El doble toque y el modificador LB lo
                         // convierten en centro raso o anticipado.
                         pes::BUTTON_B => {
                             actions.set(ControlAction::PassLofted);
-                            actions.set(ControlAction::Tackle);
+                            if defending {
+                                actions.set(ControlAction::Tackle);
+                            }
                         }
                         // Y (triángulo): pase al hueco.
                         pes::BUTTON_Y => actions.set(ControlAction::Through),
@@ -1879,6 +1888,24 @@ mod tests {
         let defending = profile.key_actions(pes::BUTTON_X, KeyContext::Defending);
         assert!(defending.second_press);
         assert!(!defending.shoot);
+    }
+
+    #[test]
+    fn pes_pass_buttons_only_tackle_in_defending_context() {
+        let profile = ControlProfile::Pes;
+        for key in [pes::BUTTON_A, pes::BUTTON_B] {
+            // Atacando (o con el propio pase en vuelo) el botón de pase no
+            // dispara quite: no hay barrida.
+            assert!(!profile.key_actions(key, KeyContext::Attacking).tackle);
+            assert!(profile.key_actions(key, KeyContext::Defending).tackle);
+            assert!(profile.key_actions(key, KeyContext::KeeperRush).tackle);
+        }
+        // El pase raso y el bombeado siguen saliendo en ataque.
+        let ground = profile.key_actions(pes::BUTTON_A, KeyContext::Attacking);
+        assert!(ground.pass && !ground.tackle);
+        let lofted = profile.key_actions(pes::BUTTON_B, KeyContext::Attacking);
+        assert!(lofted.pass && lofted.pass_kind == rb_sim::PassKind::Lofted);
+        assert!(!lofted.tackle);
     }
 
     #[test]

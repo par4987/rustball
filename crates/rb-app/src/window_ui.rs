@@ -13010,8 +13010,11 @@ fn key_context(engine: &MatchEngine, slot: usize) -> KeyContext {
         (Some(team), Some(index)) => engine.teams[team].players[index].is_goalkeeper(),
         _ => false,
     };
-    let human_has_ball = match (team, engine.ball.owner) {
-        (Some(team), Some(owner)) => owner.team == team,
+    // Cuenta como posesión propia también mientras el propio pase está en
+    // vuelo (el balón no tiene dueño todavía): así pulsar pase mientras la
+    // pelota viaja a un compañero no se interpreta como quite ni barrida.
+    let human_has_ball = match (team, engine.possession_team()) {
+        (Some(team), Some(in_possession)) => in_possession == team,
         _ => false,
     };
     // En una pelota parada manda el ejecutor: los botones de arquero no aplican.
@@ -13802,13 +13805,13 @@ fn play_match(
     let mut profile = ControlProfile::default();
     let mut pad_shoot_hold = [0.0f32; 2];
     // Carga del pase: mantener apretado el botón de pase acumula potencia y el
-    // pase sale al soltarlo (modelo PES). Se guarda la acción ya resuelta (con
-    // sus modificadores) del toque que inició la carga.
+    // pase sale al soltarlo (modelo PES). Se guarda la tecla que inició la
+    // carga y la acción ya resuelta (con sus modificadores).
     let mut pass_hold = [0.0f32; rb_sim::MAX_HUMAN_SLOTS];
-    let mut pass_pending: [Option<(rb_ui::KeyboardBlock, PlayerInput)>; rb_sim::MAX_HUMAN_SLOTS] =
+    let mut pass_pending: [Option<(Key, PlayerInput)>; rb_sim::MAX_HUMAN_SLOTS] =
         [None; rb_sim::MAX_HUMAN_SLOTS];
     let mut pad_pass_hold = [0.0f32; 2];
-    let mut pad_pass_pending: [Option<PlayerInput>; 2] = [None; 2];
+    let mut pad_pass_pending: [Option<(PadButton, PlayerInput)>; 2] = [None; 2];
     let two_keyboards = controls.two_keyboards();
     let mut event_index = 0usize;
     let mut feed: Vec<(String, f32)> = Vec::new();
@@ -14192,6 +14195,13 @@ fn play_match(
                             ));
                         }
                         other => {
+                            // El auto-repeat del teclado no vuelve a disparar
+                            // acciones: si no, mantener apretado el pase
+                            // reiniciaba la carga del pase y los botones de
+                            // quite repetían la barrida.
+                            if !fresh {
+                                continue;
+                            }
                             // Cada tecla de acción pertenece a un bloque de
                             // teclado; el bloque lo controla la ranura que lo
                             // tenga asignado (puede ser P1..P4).
@@ -14261,7 +14271,7 @@ fn play_match(
                                 // Amague, pared y acciones de arquero siguen
                                 // siendo inmediatos.
                                 if should_defer_pass(&actions) {
-                                    pass_pending[slot] = Some((block, input));
+                                    pass_pending[slot] = Some((other, input));
                                     pass_hold[slot] = 0.0;
                                 } else {
                                     route_input(
@@ -14282,14 +14292,10 @@ fn play_match(
                     // acumulada. Si el juego está en pausa o terminado se
                     // descarta el pase pendiente.
                     for slot in 0..rb_sim::MAX_HUMAN_SLOTS {
-                        let Some((block, mut input)) = pass_pending[slot] else {
+                        let Some((pending_key, mut input)) = pass_pending[slot] else {
                             continue;
                         };
-                        let pass_key = match block {
-                            rb_ui::KeyboardBlock::Main => profile.key_pass(),
-                            rb_ui::KeyboardBlock::Numpad => NUMPAD_PASS,
-                        };
-                        if key != pass_key {
+                        if key != pending_key {
                             continue;
                         }
                         pass_pending[slot] = None;
@@ -14706,16 +14712,27 @@ fn play_match(
                         let input =
                             action_input(actions, move_dirs[slot], &mut queued_switch_dir[slot]);
                         // El pase del gamepad se dispara al soltar el botón,
-                        // con la potencia acumulada mientras se mantiene.
-                        if should_defer_pass(&actions) {
-                            pad_pass_pending[index] = Some(input);
+                        // con la potencia acumulada mientras se mantiene. Sólo
+                        // el botón principal de pase admite carga: los pases
+                        // auxiliares (B del perfil PES, Y del Clásico) salen
+                        // en el acto.
+                        let pass_button = profile.pad_layout().pass;
+                        let trigger = if now.is_down(PadButton::B)
+                            && actions.pass_kind != rb_sim::PassKind::Auto
+                        {
+                            PadButton::B
+                        } else {
+                            pass_button
+                        };
+                        if should_defer_pass(&actions) && trigger == pass_button {
+                            pad_pass_pending[index] = Some((trigger, input));
                             pad_pass_hold[index] = 0.0;
                         } else {
                             route_input(&mut engine, &mut input_buffer, slot, input, visual_time);
                         }
                     }
-                    if let Some(mut input) = pad_pass_pending[index] {
-                        if now.is_down(profile.pad_layout().pass) {
+                    if let Some((button, mut input)) = pad_pass_pending[index] {
+                        if now.is_down(button) {
                             pad_pass_hold[index] =
                                 (pad_pass_hold[index] + dt).min(PASS_CHARGE_SECONDS);
                         } else {
@@ -26378,6 +26395,40 @@ mod tests {
             ..pass
         }));
         assert!(!should_defer_pass(&ActionSet::NONE));
+    }
+
+    #[test]
+    fn a_pass_in_flight_keeps_the_attacking_context() {
+        let mut engine = engine_for_pause();
+        engine.phase = rb_sim::MatchPhase::Playing;
+        let passer = engine.controlled_index_slot(0).expect("hay controlado");
+        let receiver = engine.teams[0]
+            .on_pitch_indices()
+            .into_iter()
+            .find(|i| *i != passer && !engine.teams[0].players[*i].is_goalkeeper())
+            .expect("hay compañero");
+        engine.teams[0].players[passer].pos = Vec2::new(40.0, 34.0);
+        engine.teams[0].players[passer].target = Vec2::new(40.0, 34.0);
+        engine.teams[0].players[receiver].pos = Vec2::new(50.0, 34.0);
+        engine.teams[0].players[receiver].target = Vec2::new(50.0, 34.0);
+        engine.ball.pos = Vec2::new(40.0, 34.0);
+        engine.ball.owner = Some(rb_sim::PlayerRef {
+            team: 0,
+            player: passer,
+        });
+        assert_eq!(key_context(&engine, 0), KeyContext::Attacking);
+        engine.apply_input(PlayerInput {
+            pass: true,
+            ..Default::default()
+        });
+        engine.step(1.0 / 60.0);
+        assert!(engine.ball.owner.is_none(), "el pase salió y está en vuelo");
+        assert_eq!(engine.possession_team(), Some(0));
+        assert_eq!(
+            key_context(&engine, 0),
+            KeyContext::Attacking,
+            "mientras el pase propio viaja no cambia a controles de defensa (S no barre)"
+        );
     }
 
     #[test]

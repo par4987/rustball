@@ -306,7 +306,7 @@ impl MatchEngine {
                 self.kick_ball(owner, mate_pos, power, 0.0, true, Some(receiver));
             }
             PassKind::Lofted => self.measured_lofted_pass(owner, mate_pos, Some(receiver)),
-            PassKind::Driven => self.driven_pass(owner, mate_pos, Some(receiver)),
+            PassKind::Driven => self.driven_pass(owner, mate_pos, Some(receiver), power_scale),
             PassKind::CrossLow | PassKind::CrossEarly => {}
         }
     }
@@ -326,7 +326,7 @@ impl MatchEngine {
         let target = self.pitch.clamp_to_pitch(pos + aim * 22.0);
         let receiver = self.manual_pass_receiver(team, owner.player, aim);
         match kind {
-            PassKind::Driven => self.driven_pass(owner, target, receiver),
+            PassKind::Driven => self.driven_pass(owner, target, receiver, power_scale),
             PassKind::Lofted => self.measured_lofted_pass(owner, target, receiver),
             PassKind::CrossLow => self.cross_low(owner),
             PassKind::CrossEarly => self.cross_early(owner),
@@ -347,10 +347,16 @@ impl MatchEngine {
     }
 
     /// Pase conducido: raso, fuerte y con poca elevación.
-    fn driven_pass(&mut self, owner: PlayerRef, target: Vec2, receiver: Option<usize>) {
+    fn driven_pass(
+        &mut self,
+        owner: PlayerRef,
+        target: Vec2,
+        receiver: Option<usize>,
+        power_scale: f32,
+    ) {
         let from = self.teams[owner.team].players[owner.player].pos;
         let distance = from.distance(target);
-        let power = (14.0 + distance * 0.75).clamp(16.0, 32.0);
+        let power = ((14.0 + distance * 0.75).clamp(16.0, 32.0) * power_scale).min(33.0);
         let lift = if distance > 22.0 { 0.5 } else { 0.1 };
         self.kick_ball(owner, target, power, lift, true, receiver);
     }
@@ -1324,7 +1330,7 @@ mod tests {
         loft.measured_lofted_pass(owner, target, Some(1));
 
         let mut driven = crossing_scene(12);
-        driven.driven_pass(owner, target, Some(1));
+        driven.driven_pass(owner, target, Some(1), 1.0);
 
         assert!(
             loft.ball.vertical_velocity > driven.ball.vertical_velocity + 1.0,

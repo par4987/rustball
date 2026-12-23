@@ -1555,6 +1555,18 @@ impl MatchEngine {
         self.teams[team.min(1)].formation_context
     }
 
+    /// Equipo que tiene la pelota en juego en este instante: el dueño actual
+    /// o, si el balón está en vuelo, el equipo que dio el pase en curso.
+    ///
+    /// Lo usa la UI para no cambiar el contexto de los controles
+    /// (ataque/defensa) mientras el propio pase viaja hacia el receptor.
+    pub fn possession_team(&self) -> Option<usize> {
+        self.ball
+            .owner
+            .map(|owner| owner.team)
+            .or_else(|| self.pass_flight.map(|pass| pass.team))
+    }
+
     /// Vuelca el estado sin balón a la alineación de cada equipo.
     ///
     /// En juego abierto el contexto de la IA elige los puestos editables
@@ -15036,6 +15048,35 @@ mod tests {
         assert_eq!(actions::pass_power_scale(0.0), 1.0);
         assert!(actions::pass_power_scale(1.0) > 1.4);
         assert_eq!(actions::pass_power_scale(f32::NAN), 1.0);
+    }
+
+    #[test]
+    fn a_pass_in_flight_keeps_possession_with_the_passing_team() {
+        use crate::input::PlayerInput;
+        let (mut e, _, receiver) = pass_scene(225);
+        assert_eq!(e.possession_team(), Some(0));
+        e.apply_input(PlayerInput {
+            pass: true,
+            ..Default::default()
+        });
+        e.apply_human(1.0 / 60.0);
+        assert!(e.ball.owner.is_none(), "el pase está en vuelo");
+        assert_eq!(
+            e.possession_team(),
+            Some(0),
+            "la posesión sigue siendo del equipo que pasó"
+        );
+        // Cuando el receptor lo recibe, sigue siendo del mismo equipo.
+        let mut received_by = None;
+        for _ in 0..240 {
+            e.step(1.0 / 60.0);
+            if let Some(owner) = e.ball.owner {
+                received_by = Some((owner.team, owner.player));
+                break;
+            }
+        }
+        assert_eq!(received_by, Some((0, receiver)));
+        assert_eq!(e.possession_team(), Some(0));
     }
 
     #[test]
