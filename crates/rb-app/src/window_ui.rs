@@ -14270,7 +14270,9 @@ fn play_match(
                                 // se mantiene se carga la potencia (modelo PES).
                                 // Amague, pared y acciones de arquero siguen
                                 // siendo inmediatos.
-                                if should_defer_pass(&actions) {
+                                if should_defer_pass(&actions)
+                                    && context == KeyContext::Attacking
+                                {
                                     pass_pending[slot] = Some((other, input));
                                     pass_hold[slot] = 0.0;
                                 } else {
@@ -14724,7 +14726,10 @@ fn play_match(
                         } else {
                             pass_button
                         };
-                        if should_defer_pass(&actions) && trigger == pass_button {
+                        if should_defer_pass(&actions)
+                            && trigger == pass_button
+                            && context == KeyContext::Attacking
+                        {
                             pad_pass_pending[index] = Some((trigger, input));
                             pad_pass_hold[index] = 0.0;
                         } else {
