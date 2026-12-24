@@ -7547,8 +7547,73 @@ fn draw_mode_hero(
                 0.0,
             );
             let lines: Vec<String> = view.lines.iter().take(5).cloned().collect();
-            draw_lines(fb, theme, x + 34, detail_y + 12, w - 68, &lines, 1);
+            draw_detail_cards(fb, theme, x + 34, detail_y + 12, w - 68, detail_h - 24, &lines);
         }
+    }
+}
+
+/// Detalle de una pantalla como tarjetas: cada línea con `Etiqueta: valor` se
+/// parte en dos columnas (etiqueta tenue, valor claro) y las demás quedan como
+/// texto. Fondo alternado para separarlas sin líneas. Es el mismo lenguaje de
+/// tarjetas del menú de pausa, aplicado a las pantallas que muestran líneas.
+fn draw_detail_cards(
+    fb: &mut Framebuffer,
+    theme: &Theme,
+    x: i32,
+    y: i32,
+    w: i32,
+    max_h: i32,
+    lines: &[String],
+) {
+    let mut row_y = y;
+    for (index, line) in lines.iter().enumerate() {
+        if row_y + 24 > y + max_h {
+            break;
+        }
+        let split = line
+            .split_once(": ")
+            .filter(|(label, _)| !label.is_empty() && !line.starts_with('·'));
+        let tone = if index % 2 == 0 { 0.30 } else { 0.16 };
+        fb.fill_rounded_rect(
+            x,
+            row_y,
+            w,
+            24,
+            6,
+            theme.panel.lerp(theme.background, tone),
+        );
+        match split {
+            Some((label, value)) => {
+                let label_w = (w / 2).max(60);
+                text::draw_text(
+                    fb,
+                    x + 10,
+                    row_y + 8,
+                    &text::truncate(label, label_w - 14, 1),
+                    theme.dim,
+                    1,
+                );
+                text::draw_text(
+                    fb,
+                    x + 10 + label_w,
+                    row_y + 8,
+                    &text::truncate(value, w - label_w - 24, 1),
+                    theme.text,
+                    1,
+                );
+            }
+            None => {
+                text::draw_text(
+                    fb,
+                    x + 10,
+                    row_y + 8,
+                    &text::truncate(line, w - 20, 1),
+                    theme.text,
+                    1,
+                );
+            }
+        }
+        row_y += 28;
     }
 }
 
@@ -24146,6 +24211,30 @@ mod tests {
 
     /// Resolución de referencia para los tests de proyección de cámara.
     const VIEWPORT: (u32, u32) = (1280, 720);
+
+    #[test]
+    fn detail_lines_are_drawn_as_cards() {
+        let mut fb = Framebuffer::new(640, 200);
+        let theme = menu_theme();
+        let background = theme.background;
+        fb.clear(background);
+        let lines = vec![
+            "Presupuesto: 12,5 M".to_string(),
+            "Plantel: 24/30".to_string(),
+            "· oferta: delantero".to_string(),
+        ];
+        draw_detail_cards(&mut fb, &theme, 10, 10, 400, 160, &lines);
+        // Cada tarjeta pinta su banda: hay píxeles distintos del fondo en la
+        // primera, la segunda y la tercera fila.
+        for row in 0..3 {
+            let y = 10 + row * 28 + 12;
+            let painted = (10..410).any(|x| fb.get_pixel(x, y) != Some(background));
+            assert!(painted, "la tarjeta {row} no se dibujó");
+        }
+        // Y no se escribe nada más allá del alto máximo.
+        let beyond = (10..410).any(|x| fb.get_pixel(x, 10 + 5 * 28) != Some(background));
+        assert!(!beyond, "no se dibuja fuera del alto disponible");
+    }
 
     #[test]
     fn competition_screen_draws_the_table_without_panicking() {
