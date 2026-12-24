@@ -1,6 +1,6 @@
 # Changelog · Rustball
 
-Evolución del proyecto a partir de su historial de git: **210 commits** entre el
+Evolución del proyecto a partir de su historial de git: **220 commits** entre el
 11 y el 23 de diciembre de 2026. Cada viñeta se puede rastrear a un commit (hash
 corto entre paréntesis); dentro de cada área el orden va de lo más viejo a lo
 más nuevo. Los commits que mezclaban varios frentes se citan completos en el
@@ -319,6 +319,11 @@ catálogo de documentos, en [docs/INDEX.md](docs/INDEX.md).
 - Sustituciones en pausa: la pestaña ya no bloquea el pedido con el juego en
   marcha; el cambio queda pedido para la próxima interrupción y el panel
   muestra cuál (cccfad7).
+- Pestañas del resumen final como chips y datos de Estrategia como tarjetas con
+  etiqueta y valor (166d6a0, 9deb8a1).
+- Tabla de posiciones de competición como filas-tarjeta con medalla de puesto y
+  resaltado del equipo propio, y líneas de detalle de carrera en tarjetas
+  (e4370d3, 116f060).
 - Panel de pausa modernizado: chips de resumen y barras comparativas por
   estadística, con la altura del remate en la pelota parada (5b73df5).
 
@@ -474,6 +479,8 @@ versionan (ver `.gitignore`), así que no aparecen en el historial.
 - Docs: entrenamiento con los controles del partido y presión/barrida;
   contadores (2944 tests) (09d9978).
 - Contadores al día: 2960 tests (2772753).
+- CHANGELOG del bloque defensivo, reloj, entretiempo, altura del remate, pases
+  y tarjetas; contadores (2969 tests) (edaa914).
 
 ### Pruebas y calidad
 
@@ -504,6 +511,9 @@ versionan (ver `.gitignore`), así que no aparecen en el historial.
   vez de depender de `%TEMP%` (41e77e3).
 - Contadores al día: 2960 tests (cccfad7).
 - Contadores al día: 2969 tests (5b73df5).
+- Test de ataque al área: el delantero ocupa el área con el balón adelante y
+  respeta la línea de offside con la defensa adelantada (14f1d8b).
+- Clippy limpio: silencio deliberado en `shoot_aimed_kind` (06ad768).
 
 ## Estado
 
