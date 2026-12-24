@@ -482,12 +482,18 @@ impl PromisingAttack {
 /// Velocidad (m/s) mínima de una barrida por detrás para considerarla juego
 /// brusco grave: el barridazo llega a velocidad de sprint casi completa, sin
 /// margen para frenar ni jugar el balón.
-pub const EXCESSIVE_FORCE_FROM_BEHIND_SPEED: f32 = 10.0;
+pub const EXCESSIVE_FORCE_FROM_BEHIND_SPEED: f32 = 11.9;
 
 /// Velocidad (m/s) mínima de una barrida desde cualquier otro ángulo para
 /// considerarla juego brusco grave. Por debajo, la plancha sigue siendo
 /// temeraria (amarilla), pero no una expulsión.
-pub const EXCESSIVE_FORCE_SLIDING_SPEED: f32 = 11.0;
+///
+/// Una barrida desliza a 12 m/s como máximo (ver `move_players`), así que un
+/// umbral de 12,2 deja la roja directa sólo para la entrada por detrás a toda
+/// velocidad: una plancha frontal o lateral que comete falta es temeraria
+/// (amarilla), no juego brusco grave. Con 11 m/s casi cualquier barrida con
+/// falta era roja (0,34 por partido).
+pub const EXCESSIVE_FORCE_SLIDING_SPEED: f32 = 12.2;
 
 /// Entrada con fuerza excesiva: juego brusco grave, roja directa.
 ///
@@ -923,10 +929,18 @@ mod tests {
 
     #[test]
     fn a_sliding_tackle_from_behind_is_excessive_force() {
-        // Barrida lanzada por detrás a velocidad de sprint: roja.
-        assert!(tackle_is_excessive_force(true, true, true, 10.5));
-        // Plancha a toda velocidad, aunque venga de costado.
-        assert!(tackle_is_excessive_force(true, false, true, 11.5));
+        // Barrida lanzada por detrás a velocidad de sprint plena: roja.
+        assert!(tackle_is_excessive_force(true, true, true, 12.0));
+        assert!(!tackle_is_excessive_force(true, true, true, 11.5));
+        // A velocidad de barrida común: temeraria como mucho.
+        assert!(!tackle_is_excessive_force(true, true, true, 10.5));
+        // Plancha de costado: la velocidad de una barrida (12 m/s) no basta
+        // sola para roja; es temeraria.
+        assert!(!tackle_is_excessive_force(true, false, true, 11.5));
+        assert!(!tackle_is_excessive_force(true, false, true, 12.0));
+        // Por encima del tope de una barrida (no debería pasar en el partido)
+        // sí sería juego brusco grave.
+        assert!(tackle_is_excessive_force(true, false, true, 12.5));
         // Barrida a velocidad de carrera normal: temeraria como mucho, no roja.
         assert!(!tackle_is_excessive_force(true, true, true, 9.5));
         assert!(!tackle_is_excessive_force(true, false, true, 10.5));
@@ -969,10 +983,12 @@ mod tests {
         assert!(!keeper_challenge_red(true, true, 4.0));
         // Barrida por detrás a velocidad de carrera normal: amarilla.
         assert!(!keeper_challenge_red(true, true, 9.5));
-        // Barrida por detrás a velocidad de sprint: roja.
-        assert!(keeper_challenge_red(true, true, 10.5));
-        // Plancha descontrolada de costado: roja.
-        assert!(keeper_challenge_red(true, false, 11.5));
+        // Barrida por detrás a tope de velocidad: roja.
+        assert!(keeper_challenge_red(true, true, 12.0));
+        // Plancha de costado a tope: temeraria, amarilla (la roja directa por
+        // costado exige más que la velocidad de una barrida).
+        assert!(!keeper_challenge_red(true, false, 11.5));
+        assert!(keeper_challenge_red(true, false, 12.5));
         // Plancha de costado a velocidad de carrera normal: amarilla.
         assert!(!keeper_challenge_red(true, false, 10.5));
     }

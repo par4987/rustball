@@ -13982,6 +13982,9 @@ fn play_match(
     // Último reinicio de escena visto: sólo se reacciona al cambio (tiro libre,
     // córner, penal...), no en cada cuadro de la pausa.
     let mut last_restart: Option<RestartKind> = None;
+    // Espera breve del entretiempo: el árbitro pita, los equipos se van y recién
+    // después se abre el panel (mientras tanto la cancha se ve vacía).
+    let mut halftime_delay = 0.0f32;
     let mut mood_timer = 0.0f32;
     let mut visual_time = 0.0f32;
     // Decisiones de pelota parada (apuntado, palo, potencia) y cartel del penal.
@@ -14989,14 +14992,11 @@ fn play_match(
                         // El motor queda congelado en `HalfTime` mientras la
                         // pausa siga abierta: su temporizador no corre y el
                         // segundo tiempo no arranca hasta cerrar el panel.
-                        if pause.is_none() {
-                            pause = Some(PauseMenu::halftime());
-                            shoot_hold = [0.0; rb_sim::MAX_HUMAN_SLOTS];
-                            pass_pending = [None; rb_sim::MAX_HUMAN_SLOTS];
-                            pass_hold = [0.0; rb_sim::MAX_HUMAN_SLOTS];
-                            pad_pass_pending = [None; 2];
-                            pad_pass_hold = [0.0; 2];
-                            input_buffer.clear_all();
+                        // Primero la escena: pita el árbitro y los equipos se van
+                        // a los vestuarios (la cancha se ve vacía). El panel se
+                        // abre un instante después, no en el mismo cuadro.
+                        if pause.is_none() && halftime_delay <= 0.0 {
+                            halftime_delay = 1.0;
                         }
                     }
                     MatchEventKind::FullTime => audio.play(Sound::FinalWhistle),
@@ -15153,6 +15153,20 @@ fn play_match(
                 }
             }
             event_index = engine.events().len();
+            // Entretiempo: cerrada la escena del silbato y los equipos yéndose,
+            // se abre el panel de datos y charla.
+            if halftime_delay > 0.0 {
+                halftime_delay -= dt;
+                if halftime_delay <= 0.0 && pause.is_none() {
+                    pause = Some(PauseMenu::halftime());
+                    shoot_hold = [0.0; rb_sim::MAX_HUMAN_SLOTS];
+                    pass_pending = [None; rb_sim::MAX_HUMAN_SLOTS];
+                    pass_hold = [0.0; rb_sim::MAX_HUMAN_SLOTS];
+                    pad_pass_pending = [None; 2];
+                    pad_pass_hold = [0.0; 2];
+                    input_buffer.clear_all();
+                }
+            }
             if let Some(state) = take_card_replay(
                 &mut pending_card_replay,
                 &engine,
@@ -18688,6 +18702,12 @@ fn render_match(
     );
 
     let mut sprites = Vec::with_capacity(22);
+    // Entretiempo (y descanso del alargue): los equipos se van al vestuario, así
+    // que la cancha queda vacía detrás del panel.
+    let dressing_room = matches!(
+        engine.phase,
+        rb_sim::MatchPhase::HalfTime | rb_sim::MatchPhase::ExtraTimeBreak
+    );
     // Los sprites se arman equipo por equipo: los primeros son del local.
     let mut home_count = 0usize;
     let mut poses = Vec::with_capacity(22);
@@ -18699,6 +18719,9 @@ fn render_match(
     let captains = crate::match_wire::team_captains(engine);
     let wetness = rb_render::surface_for_weather(engine.weather()).wetness();
     for (t, captain) in captains.into_iter().enumerate() {
+        if dressing_room {
+            break;
+        }
         let kit = if t == 0 { home_color } else { away_color };
         let gk_kit = if t == 0 { home_gk } else { away_gk };
         for player in engine.teams[t].players.iter() {
@@ -18885,8 +18908,12 @@ fn render_match(
 
     // Cursor de los jugadores controlados: triángulo del color del equipo con
     // el nombre flotante, aro direccional y barra de potencia. Un cursor por
-    // ranura humana, con la etiqueta de su ranura (P1..P4).
+    // ranura humana, con la etiqueta de su ranura (P1..P4). En el entretiempo
+    // no hay jugadores en cancha: tampoco cursor.
     for slot in 0..rb_sim::MAX_HUMAN_SLOTS {
+        if dressing_room {
+            break;
+        }
         let (Some(team), Some(index)) = (
             engine.human_team_slot(slot),
             engine.controlled_index_slot(slot),

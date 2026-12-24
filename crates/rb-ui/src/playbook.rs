@@ -1645,7 +1645,11 @@ mod tests {
         let mut corner = false;
         for _ in 0..40_000 {
             engine.step(1.0 / 60.0);
-            if engine.set_piece_kind() == Some(rb_sim::RestartKind::Corner) {
+            // Sólo el córner a favor del equipo 0: el rival también es humano y
+            // puede tener el primer córner, y entonces no hay jugada armada.
+            if engine.set_piece_kind() == Some(rb_sim::RestartKind::Corner)
+                && engine.active_play_info().is_some()
+            {
                 corner = true;
                 break;
             }

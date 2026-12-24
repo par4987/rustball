@@ -17,7 +17,7 @@ use crate::color::Color;
 use crate::framebuffer::Framebuffer;
 use crate::hud_modern::{draw_radar_modern, RadarModern};
 use crate::pitch::{
-    draw_radar, format_match_minute, half_label, half_progress, HudState, PlayerSprite,
+    draw_radar, format_match_clock, half_label, half_progress, HudState, PlayerSprite,
 };
 use crate::text;
 
@@ -433,7 +433,8 @@ impl HudWidget for ClockWidget<'_> {
             Color::WHITE,
             0.10,
         );
-        let minute = format_match_minute(hud.clock_seconds, hud.half, hud.half_clock);
+        // Reloj de transmisión: minutos y segundos, no sólo el minuto.
+        let minute = format_match_clock(hud.clock_seconds, hud.half, hud.half_clock);
         let minute_scale = layout.minute_scale;
         let minute_w = text::text_width(&minute, minute_scale);
         // Etiqueta de la mitad a la izquierda del reloj (1T, 2T, ET1, ET2).
@@ -1025,10 +1026,10 @@ mod tests {
         hud.half_clock = short;
         hud.clock_seconds = 3 * 60;
         hud.stoppage_seconds = 60;
-        // 3' del 2T con mitades de 5': el minuto mostrado es 8', no 48'.
+        // 3' del 2T con mitades de 5': el reloj mostrado es 8:00, no 48:00.
         assert_eq!(
-            format_match_minute(hud.clock_seconds, hud.half, short),
-            "8'"
+            format_match_clock(hud.clock_seconds, hud.half, short),
+            "8:00"
         );
         // Sin cartel de descuento hasta el último minuto de la mitad corta.
         assert_eq!(added_time_badge(&hud), None);

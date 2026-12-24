@@ -806,6 +806,9 @@ struct SetPieceState {
     keeper_dive: Vec2,
     /// Potencia elegida por el humano (0..1).
     power: f32,
+    /// Altura buscada del remate (-1 rasa .. 0 automática .. 1 alta), elegida
+    /// por el humano con los modificadores del remate o el stick derecho.
+    height: f32,
     /// Ranura humana que ejecuta la pelota parada (si hay humano en el equipo).
     taker_slot: Option<usize>,
     /// Ranura humana que controla al arquero en un penal (si hay humano
@@ -3139,6 +3142,7 @@ impl MatchEngine {
                         aim,
                         input.shot_kind,
                         1.0,
+                        None,
                     );
                 }
             } else if input.through {
@@ -4689,6 +4693,12 @@ impl MatchEngine {
         self.set_piece.as_ref().map(|piece| piece.power)
     }
 
+    /// Altura buscada del remate en la set piece en curso: -1 rasa, 0
+    /// automática (la que sale de la potencia y la distancia), 1 alta.
+    pub fn set_piece_height(&self) -> Option<f32> {
+        self.set_piece.as_ref().map(|piece| piece.height)
+    }
+
     /// Palo elegido por el arquero humano en la set piece de penal en curso:
     /// y en -1..1 (0 = centro). `None` si no hay penal esperando ejecución.
     pub fn set_piece_keeper_dive(&self) -> Option<Vec2> {
@@ -5449,6 +5459,7 @@ impl MatchEngine {
             aim,
             keeper_dive: Vec2::ZERO,
             power: 0.6,
+            height: 0.0,
             taker_slot,
             keeper_slot,
         });
@@ -5608,9 +5619,23 @@ impl MatchEngine {
                 aim = input.move_dir.normalized_or(aim);
             }
             let power = input.shot_power.clamp(0.15, 1.0);
+            // Altura del remate: el modificador del remate la lleva a los
+            // extremos (Ctrl: rasa, Shift: picada) y el stick derecho la afina
+            // (arriba más alta, abajo más baja). 0 es la altura automática, que
+            // ya sale de la potencia y la distancia.
+            let height = if input.skill_dir.y.abs() > 0.01 {
+                input.skill_dir.y.clamp(-1.0, 1.0)
+            } else {
+                match input.shot_kind {
+                    crate::input::ShotKind::Low => -1.0,
+                    crate::input::ShotKind::Chip => 1.0,
+                    crate::input::ShotKind::Normal => 0.0,
+                }
+            };
             if let Some(piece) = self.set_piece.as_mut() {
                 piece.aim = aim;
                 piece.power = power;
+                piece.height = height;
             }
             if input.shoot || input.pass || input.set_piece_action.is_some() {
                 let taken = match input.set_piece_action {
@@ -6307,6 +6332,7 @@ impl MatchEngine {
                     aim.y.clamp(-1.0, 1.0),
                     ShotKind::Normal,
                     0.5 * penalty_scale,
+                    None,
                 );
             }
             RestartKind::Corner => {
@@ -7838,6 +7864,39 @@ impl MatchEngine {
             return self.keeper_target(team, index);
         }
 
+        // Restricciones de posición que impone el reinicio en curso.
+        if let Some(piece) = self.set_piece.as_ref() {
+            // Ley 8: en el saque inicial nadie cruza la línea media hasta que
+            // el ejecutor patea. Después del golpeo se libera la búsqueda.
+            if piece.kind == RestartKind::Kickoff && index != piece.taker {
+                let limit = self.pitch.center().x;
+                let spot = if dir > 0.0 {
+                    Vec2::new(p.pos.x.min(limit - 0.6), p.pos.y)
+                } else {
+                    Vec2::new(p.pos.x.max(limit + 0.6), p.pos.y)
+                };
+                return self.pitch.clamp_to_pitch(spot);
+            }
+            // Ley 16: el rival espera fuera del área hasta el saque de arco.
+            if piece.kind == RestartKind::GoalKick && team != piece.team {
+                let side = self.defending_goal_side(piece.team);
+                // Con 2 m de margen: si se lo empuja sólo hasta el borde, el
+                // pressing lo devuelve adentro y oscila justo sobre la línea.
+                if self.pitch.penalty_area_margin(p.pos, side) > -2.0 {
+                    let goal = self.pitch.goal_center(side);
+                    let outward = (p.pos - goal).normalized_or(Vec2::new(-dir, 0.0));
+                    let mut spot = p.pos;
+                    for _ in 0..40 {
+                        if self.pitch.penalty_area_margin(spot, side) <= -2.0 {
+                            break;
+                        }
+                        spot += outward * 0.5;
+                    }
+                    return self.pitch.clamp_to_pitch(spot);
+                }
+            }
+        }
+
         let has_possession = possession == Some(team);
         // Pase en vuelo hacia este jugador: va al encuentro del balón en vez
         // de seguir su corrida y desentenderse de la jugada.
@@ -8409,7 +8468,10 @@ impl MatchEngine {
     ///
     /// La línea acompaña al balón con una separación que fija la instrucción de
     /// línea (18 m con línea alta, 34 m con línea baja), nunca cruza más de
-    /// ~10 m la mitad de cancha ni queda pegada al arco.
+    /// ~10 m la mitad de cancha ni retrocede dentro de su área con la pelota del
+    /// rival: frena como máximo en la línea del área grande, salvo que el balón
+    /// ya esté más adentro que esa línea. La trampa del offside la empuja todo
+    /// lo que el balón permita, hasta la mitad de la cancha.
     fn coordinated_line_advance(&self, team: usize) -> f32 {
         let dir = self.teams[team].attacking_dir;
         let own_goal = self.pitch.goal_center(self.defending_goal_side(team));
@@ -8428,9 +8490,25 @@ impl MatchEngine {
             - (plan.pressing.factor() - 1.0) * 8.0)
             .clamp(12.0, 40.0))
             * scale;
-        (ball_advance - line_offset).clamp(
+        let mut advance = ball_advance - line_offset;
+        // Piso: la línea del área grande. Si el balón está más adentro que esa
+        // línea, el piso acompaña al balón (hay que estar del lado del arco).
+        let box_line = self.pitch.penalty_area_depth * scale;
+        let floor = box_line.min(ball_advance - 1.5 * scale).max(2.0 * scale);
+        advance = advance.max(floor);
+        // Trampa del offside: la línea sube hasta la línea del balón y, si el
+        // rival no cruzó la mitad, hasta donde le permita la jugada; nunca pasa
+        // la mitad de la cancha.
+        let half_advance = (self.pitch.center().x - own_goal.x) * dir;
+        if plan.offside_trap && self.trap_broken[team] <= 0.0 {
+            advance = advance.max(ball_advance.min(half_advance));
+        }
+        advance.clamp(
             6.0 * scale,
-            (ball_advance - 3.0 * scale).max(6.0 * scale).min(62.0 * scale),
+            (ball_advance - 3.0 * scale)
+                .max(6.0 * scale)
+                .min(62.0 * scale)
+                .max(floor),
         )
     }
 
@@ -8466,16 +8544,35 @@ impl MatchEngine {
         let base_advance = (base.x - own_goal.x) * dir;
         let back_advance = self.coordinated_line_advance(team);
         // Distancia de cada línea a la última: el bloque se arma escalonado y
-        // no como una fila de once jugadores.
+        // no como una fila de once jugadores. El estilo defensivo cambia esas
+        // distancias: con presión baja el equipo se junta detrás de la línea del
+        // área (volantes a pocos metros, delanteros apenas más adelante), y con
+        // presión alta el bloque se mantiene corto pero bien adelantado para
+        // ahogar la salida rival.
+        let scale = self.pitch.scale();
+        let instructions = self.instructions(team);
+        let (mid_offset, attack_offset) = match instructions.pressing {
+            PressingLevel::Low => (5.0, 10.0),
+            PressingLevel::Medium => (12.0, 22.0),
+            PressingLevel::High => (10.0, 18.0),
+        };
         let offset = match p.role {
-            crate::ai::AiRole::Attacker => 28.0,
-            crate::ai::AiRole::Midfielder => 15.0,
+            crate::ai::AiRole::Attacker => attack_offset * scale,
+            crate::ai::AiRole::Midfielder => mid_offset * scale,
             _ => 0.0,
         };
         let anchor = back_advance + offset;
         // La defensa manda la línea; el resto del bloque la acompaña más suave.
-        let weight =
-            ((if p.position.is_defender() { 0.85 } else { 0.55 }) * urgency).clamp(0.0, 1.0);
+        let base_weight = if p.position.is_defender() {
+            0.85
+        } else if instructions.pressing == PressingLevel::Low {
+            // Repliegue ordenado: todos buscan su puesto junto a la línea (con
+            // 0.8 el volante todavía quedaba ~16 m adelantado del bloque).
+            0.95
+        } else {
+            0.55
+        };
+        let weight = (base_weight * urgency).clamp(0.0, 1.0);
         let mut desired = base_advance + (anchor - base_advance) * weight;
         // El delantero respeta el offside: no se queda detrás de la última
         // línea rival esperando un pase que, recibido así, no valdría.
@@ -10385,6 +10482,7 @@ impl MatchEngine {
             offset,
             ShotKind::Normal,
             distance_spread,
+            None,
         );
     }
 
@@ -10402,7 +10500,7 @@ impl MatchEngine {
 
     /// Remate con potencia (0..1) y dirección lateral (-1..1).
     fn shoot_aimed(&mut self, owner: PlayerRef, distance: f32, power: f32, aim_offset: f32) {
-        self.shoot_aimed_kind(owner, distance, power, aim_offset, ShotKind::Normal, 1.0);
+        self.shoot_aimed_kind(owner, distance, power, aim_offset, ShotKind::Normal, 1.0, None);
     }
 
     /// Elevación y velocidad de un remate según el tipo, la distancia y la
@@ -10439,6 +10537,26 @@ impl MatchEngine {
         }
     }
 
+    /// Elevación y velocidad para buscar una altura concreta al cruzar el arco.
+    ///
+    /// `height` va de -1 (rasa, pegada al piso) a 1 (alta, cerca del travesaño);
+    /// la velocidad horizontal es la del remate normal con esa potencia, así el
+    /// balón llega al arco en el tiempo previsto y la altura elegida es la que
+    /// se ve en la boca. Es la altura que el humano elige en una pelota parada.
+    fn shot_lift_for_height(&self, distance: f32, power: f32, height: f32) -> (f32, f32) {
+        let gravity = self.effective_physics().gravity.max(0.1);
+        let power = power.clamp(0.1, 1.0);
+        let distance = distance.max(0.5);
+        let speed = 16.0 + power * 18.0;
+        let flight = (distance / speed).clamp(0.08, 2.2) * 1.08;
+        // Altura en la boca: de 0,25 m (casi sobre la línea) a 2,15 m (bajo el
+        // travesaño de 2,44 m).
+        let fraction = ((height.clamp(-1.0, 1.0) + 1.0) * 0.5).clamp(0.0, 1.0);
+        let target_height = 0.25 + fraction * 1.90;
+        let lift = target_height / flight + 0.5 * gravity * flight;
+        (lift.clamp(0.2, 9.5), speed)
+    }
+
     /// Remate completo. `spread_scale` achica el error de puntería: un penal es
     /// un gesto practicado y no debe repartir como un remate en carrera.
     fn shoot_aimed_kind(
@@ -10449,6 +10567,7 @@ impl MatchEngine {
         aim_offset: f32,
         kind: ShotKind,
         spread_scale: f32,
+        height: Option<f32>,
     ) {
         let team = owner.team;
         // Un remate corona la ventaja: ya no se vuelve a la falta.
@@ -10461,7 +10580,10 @@ impl MatchEngine {
         let shooting = shooter.attributes.shooting as f32;
         let skills = shooter.skills();
         let power = power.clamp(0.1, 1.0);
-        let (lift, speed) = self.shot_lift_and_speed(distance, power, kind);
+        let (lift, speed) = match height {
+            Some(height) => self.shot_lift_for_height(distance, power, height),
+            None => self.shot_lift_and_speed(distance, power, kind),
+        };
         let aim_scale = match kind {
             ShotKind::Normal => 1.0,
             ShotKind::Low => 0.8,
@@ -10524,6 +10646,8 @@ impl MatchEngine {
         let aim_offset = aim_offset.clamp(-1.0, 1.0);
         // La habilidad achica el error de puntería y agranda la comba.
         let spread_scale = crate::setpiece::free_kick_spread_scale(rating);
+        // Altura elegida por el humano en la pelota parada (0 = automática).
+        let height = self.set_piece.as_ref().map(|piece| piece.height).unwrap_or(0.0);
         self.shoot_aimed_kind(
             owner,
             distance,
@@ -10531,6 +10655,7 @@ impl MatchEngine {
             aim_offset,
             ShotKind::Normal,
             spread_scale,
+            (height.abs() > 0.02).then_some(height),
         );
         self.ball.spin += crate::setpiece::free_kick_curve(rating, aim_offset, power);
         self.stats.free_kick_shots[team] += 1;
@@ -11907,8 +12032,10 @@ impl MatchEngine {
         }
         if ctx.sliding && ctx.from_behind {
             // Juego brusco grave: barrida por detrás sin opción de balón. La
-            // roja no es automática: sólo la más temeraria lo es.
-            return if roll < 0.25 {
+            // roja no es automática: sólo la más temeraria lo es. Con 0.25 la
+            // tasa de expulsiones quedaba en 0,34 por partido (un cuarto de las
+            // barridas por detrás); 0.07 la deja en un rango de fútbol real.
+            return if roll < 0.07 {
                 CardDecision::Red
             } else {
                 CardDecision::Yellow
@@ -18662,6 +18789,95 @@ mod tests {
     }
 
     #[test]
+    fn the_defensive_line_holds_at_the_box_instead_of_sitting_on_the_goal_line() {
+        let mut e = engine(CompetitionRules::standard(), 1201);
+        e.phase = MatchPhase::Playing;
+        // Rival con la pelota en nuestro campo, fuera del área: la línea frena
+        // en el borde del área grande, no se mete hasta el arco.
+        e.ball.pos = Vec2::new(25.0, 34.0);
+        e.ball.velocity = Vec2::ZERO;
+        e.ball.owner = Some(PlayerRef { team: 1, player: 0 });
+        let advance = e.coordinated_line_advance(0);
+        assert!(
+            advance >= e.pitch.penalty_area_depth - 0.1,
+            "la línea no se mete en el área: {advance} vs {}",
+            e.pitch.penalty_area_depth
+        );
+        // Si el balón está más adentro que la línea del área, se acompaña para
+        // quedar del lado del arco.
+        e.ball.pos = Vec2::new(4.0, 34.0);
+        let deep = e.coordinated_line_advance(0);
+        assert!(
+            deep < e.pitch.penalty_area_depth && deep > 1.0,
+            "con el balón dentro del área la línea acompaña: {deep}"
+        );
+    }
+
+    #[test]
+    fn the_offside_trap_pushes_the_line_up_to_the_ball_and_the_halfway_line() {
+        let mut e = engine(CompetitionRules::standard(), 1202);
+        e.phase = MatchPhase::Playing;
+        e.ball.pos = Vec2::new(60.0, 34.0);
+        e.ball.velocity = Vec2::ZERO;
+        e.ball.owner = Some(PlayerRef { team: 1, player: 0 });
+        let half = e.pitch.center().x;
+        let without_trap = {
+            let mut instructions = e.base_instructions(0);
+            instructions.offside_trap = false;
+            e.set_instructions(0, instructions);
+            e.coordinated_line_advance(0)
+        };
+        let with_trap = {
+            let mut instructions = e.base_instructions(0);
+            instructions.offside_trap = true;
+            e.set_instructions(0, instructions);
+            e.coordinated_line_advance(0)
+        };
+        assert!(
+            with_trap > without_trap + 1.0,
+            "la trampa adelanta la línea: {with_trap} vs {without_trap}"
+        );
+        assert!(
+            with_trap <= half + 0.1,
+            "la línea no cruza la mitad: {with_trap} vs {half}"
+        );
+    }
+
+    #[test]
+    fn a_defensive_block_stays_compact_behind_the_line() {
+        let mut e = engine(CompetitionRules::standard(), 1203);
+        e.phase = MatchPhase::Playing;
+        e.ball.pos = Vec2::new(30.0, 34.0);
+        e.ball.velocity = Vec2::ZERO;
+        e.ball.owner = Some(PlayerRef { team: 1, player: 0 });
+        let midfielder = e.teams[0]
+            .players
+            .iter()
+            .enumerate()
+            .find(|(_, p)| p.on_pitch && p.role == crate::ai::AiRole::Midfielder)
+            .map(|(i, _)| i)
+            .expect("hay volante");
+        let gap = |e: &mut MatchEngine, pressing: PressingLevel| {
+            let mut instructions = e.base_instructions(0);
+            instructions.pressing = pressing;
+            e.set_instructions(0, instructions);
+            let line = e.coordinated_line_advance(0);
+            let base = e.tactical_base(0, &e.teams[0].players[midfielder], false);
+            let target = e.coordinate_defending_block(0, midfielder, base);
+            let own_goal = e.pitch.goal_center(e.defending_goal_side(0));
+            let dir = e.teams[0].attacking_dir;
+            ((target.x - own_goal.x) * dir - line).abs()
+        };
+        let low = gap(&mut e, PressingLevel::Low);
+        let high = gap(&mut e, PressingLevel::High);
+        assert!(
+            low < high,
+            "con presión baja el volante se pega a la línea: {low} vs {high}"
+        );
+        assert!(low < 7.0, "bloque compacto: {low}");
+    }
+
+    #[test]
     fn weather_changes_ball_friction() {
         let mut e = engine(CompetitionRules::standard(), 74);
         e.set_weather(rb_core::weather::Weather::Clear);
@@ -18880,6 +19096,61 @@ mod tests {
                 "nivel {level:?}: la vista previa debe coincidir con el receptor"
             );
         }
+    }
+
+    #[test]
+    fn a_manual_pass_goes_to_the_teammate_instead_of_22_metres_ahead() {
+        use crate::assist::{AssistConfig, AssistLevel};
+        let (mut e, passer) = assist_scene(94);
+        // Compañero alineado a 6 m: antes el pase manual salía hacia un punto
+        // fijo a 22 m y pasaba de largo por encima suyo.
+        put_mate(&mut e, 1, Vec2::new(46.0, 34.0));
+        e.set_assist(AssistConfig {
+            pass: AssistLevel::Manual,
+            ..AssistConfig::default()
+        });
+        let owner = PlayerRef {
+            team: 0,
+            player: passer,
+        };
+        e.human_pass(owner, Vec2::X, crate::input::PassKind::Auto, false, 0.0);
+        let from = e.teams[0].players[passer].pos;
+        let to_mate = (e.teams[0].players[1].pos - from).normalized_or(Vec2::X);
+        let dir = e.ball.velocity.normalized_or(Vec2::X);
+        assert!(
+            dir.dot(to_mate) > 0.99,
+            "el pase va al compañero: {dir:?} vs {to_mate:?}"
+        );
+        assert_eq!(
+            e.pass_flight.map(|pass| pass.player),
+            Some(1),
+            "el receptor queda registrado"
+        );
+    }
+
+    #[test]
+    fn a_pass_without_an_assisted_receiver_still_goes_out() {
+        use crate::assist::{AssistConfig, AssistLevel};
+        let (mut e, passer) = assist_scene(95);
+        // Sin compañeros cerca: antes el botón de pase no hacía nada.
+        for index in [1usize, 2, 3] {
+            e.teams[0].players[index].on_pitch = false;
+        }
+        e.set_assist(AssistConfig {
+            pass: AssistLevel::Semi,
+            ..AssistConfig::default()
+        });
+        let owner = PlayerRef {
+            team: 0,
+            player: passer,
+        };
+        e.human_pass(owner, Vec2::X, crate::input::PassKind::Auto, false, 0.0);
+        assert!(
+            e.ball.speed() > 3.0 || e.ball.owner.is_none(),
+            "el pase se ejecuta igual: balón {:?} velocidad {}",
+            e.ball.owner,
+            e.ball.speed()
+        );
     }
 
     #[test]
@@ -19311,6 +19582,120 @@ mod tests {
             e.ball.last_touch == Some(PlayerRef { team: 0, player: taker })
                 && e.ball.owner != Some(PlayerRef { team: 0, player: taker }),
             "el ejecutor no recupera su propio saque"
+        );
+    }
+
+    #[test]
+    fn a_set_piece_shot_can_be_aimed_high_or_low() {
+        use crate::input::{PlayerInput, ShotKind};
+        let shot = |kind: ShotKind| {
+            let mut e = engine(CompetitionRules::standard(), 609);
+            assert!(e.set_human_team(Some(0)));
+            e.begin_restart(RestartKind::FreeKick, 0, Vec2::new(80.0, 34.0));
+            let mut guard = 0;
+            while e.set_piece_state().is_none() && guard < 600 {
+                e.fixed_update();
+                guard += 1;
+            }
+            assert!(e.set_piece_state().is_some(), "ventana de tiro libre");
+            e.apply_input(PlayerInput {
+                shoot: true,
+                shot_power: 0.6,
+                shot_kind: kind,
+                ..Default::default()
+            });
+            e.fixed_update();
+            assert!(
+                e.set_piece_state().is_none(),
+                "el remate se ejecuta: {:?}",
+                e.set_piece_state()
+            );
+            e.ball.vertical_velocity
+        };
+        let low = shot(ShotKind::Low);
+        let high = shot(ShotKind::Chip);
+        assert!(
+            high > low + 1.0,
+            "la altura elegida cambia el vuelo: arriba {high} vs abajo {low}"
+        );
+    }
+
+    #[test]
+    fn nobody_crosses_the_halfway_line_before_the_kickoff_is_taken() {
+        let mut e = engine(CompetitionRules::standard(), 607);
+        assert!(e.set_human_team(Some(0)));
+        e.begin_restart(RestartKind::Kickoff, 0, geometry::CENTER);
+        let mut guard = 0;
+        while e.set_piece_state().is_none() && guard < 600 {
+            e.fixed_update();
+            guard += 1;
+        }
+        assert!(e.set_piece_state().is_some(), "ventana de saque inicial");
+        let taker = e.set_piece.as_ref().map(|piece| piece.taker).unwrap();
+        // Durante toda la ventana nadie cruza la línea media (salvo el que saca).
+        for _ in 0..120 {
+            e.fixed_update();
+            for t in 0..2 {
+                for (i, p) in e.teams[t].players.iter().enumerate() {
+                    if !p.on_pitch || p.sent_off || (t == 0 && i == taker) {
+                        continue;
+                    }
+                    let dir = e.teams[t].attacking_dir;
+                    assert!(
+                        (p.pos.x - e.pitch.center().x) * dir <= 0.7,
+                        "equipo {t} jugador {i} cruzó la línea media antes del saque: {:?}",
+                        p.pos
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_goal_kick_waits_for_rivals_to_leave_the_box_instead_of_retaking() {
+        use crate::input::PlayerInput;
+        let mut e = engine(CompetitionRules::standard(), 608);
+        assert!(e.set_human_team(Some(0)));
+        let side = e.defending_goal_side(0);
+        let goal = e.pitch.goal_center(side);
+        let inward = (e.pitch.center() - goal).normalized_or(Vec2::X);
+        e.begin_restart(RestartKind::GoalKick, 0, goal + inward * 6.0);
+        let mut guard = 0;
+        while e.set_piece_state().is_none() && guard < 900 {
+            e.fixed_update();
+            guard += 1;
+        }
+        assert!(e.set_piece_state().is_some(), "ventana de saque de arco");
+        // Un atacante rival dentro del área al momento del saque (Ley 16).
+        let rival = e.teams[1]
+            .on_pitch_indices()
+            .into_iter()
+            .find(|i| !e.teams[1].players[*i].is_goalkeeper())
+            .unwrap();
+        e.teams[1].players[rival].pos = goal + inward * 8.0;
+        assert!(e
+            .pitch
+            .in_penalty_area(e.teams[1].players[rival].pos, side));
+        for _ in 0..300 {
+            e.fixed_update();
+        }
+        assert!(
+            !e
+                .pitch
+                .in_penalty_area(e.teams[1].players[rival].pos, side),
+            "el rival sale del área: {:?}",
+            e.teams[1].players[rival].pos
+        );
+        // El primer intento ejecuta el saque: no hay retomas silenciosas.
+        e.apply_input(PlayerInput {
+            shoot: true,
+            ..Default::default()
+        });
+        e.fixed_update();
+        assert!(
+            matches!(e.phase, MatchPhase::Playing),
+            "el primer intento ya saca: {:?}",
+            e.phase
         );
     }
 
@@ -20061,10 +20446,16 @@ mod tests {
                 .contacts_near(contact.minute, 0.5)
                 .iter()
                 .any(|c| c.player == contact.player && c.victim == contact.victim));
-            // Desde atrás y a toda velocidad: plancha temeraria, roja directa.
+            // Desde atrás y a toda velocidad: plancha temeraria, con tarjeta
+            // para el que barrió (la roja directa queda para la velocidad
+            // máxima de barrida).
+            let slider_team = e.teams[0].team_id;
             assert!(
-                e.card_log().iter().any(|c| c.card == CardKind::Red),
-                "la plancha por detrás debe ser roja: {:?}",
+                e.card_log()
+                    .iter()
+                    .any(|c| c.team == slider_team
+                        && matches!(c.card, CardKind::Red | CardKind::Yellow)),
+                "la plancha por detrás debe cobrar tarjeta al que barrió: {:?}",
                 e.card_log()
             );
             break;
@@ -21083,7 +21474,8 @@ mod tests {
         let (mut e, keeper_team, challenger) = keeper_challenge_scene(1301);
         let rival_team = 1 - keeper_team;
         e.teams[rival_team].players[challenger].slide_timer = 0.5;
-        e.teams[rival_team].players[challenger].vel = Vec2::new(-11.0, 0.0);
+        // A tope de barrida: la carga violenta sobre el arquero es roja.
+        e.teams[rival_team].players[challenger].vel = Vec2::new(-12.0, 0.0);
         let owner = e.ball.owner.expect("el arquero tiene el balón");
         e.try_tackle_committed(rival_team, challenger, owner, true);
 
@@ -22207,7 +22599,7 @@ mod tests {
                     committed: true,
                     ..base
                 },
-                0.1
+                0.05
             ),
             CardDecision::Red
         );
@@ -22502,7 +22894,8 @@ mod tests {
         let dir = e.teams[1].attacking_dir;
         // El que barre llega desde atrás, a toda velocidad.
         e.teams[0].players[0].pos = geometry::CENTER + Vec2::new(-dir * 1.0, 0.0);
-        e.teams[0].players[0].vel = Vec2::new(dir * 11.0, 0.0);
+        // A tope de barrida (12 m/s): el umbral de juego brusco grave es 11,9.
+        e.teams[0].players[0].vel = Vec2::new(dir * 12.0, 0.0);
         e.teams[0].players[0].slide_timer = 0.4;
         e.teams[0].players[0].slide_dir = Vec2::new(dir, 0.0);
         e.commit_foul(0, 0);
@@ -26731,7 +27124,7 @@ mod tests {
         e.ball.pos = p.pos;
         let owner = PlayerRef { team: 0, player: shooter };
         e.ball.owner = Some(owner);
-        e.shoot_aimed_kind(owner, 20.0, 0.8, 0.0, ShotKind::Normal, 1.0);
+        e.shoot_aimed_kind(owner, 20.0, 0.8, 0.0, ShotKind::Normal, 1.0, None);
         (e, shooter)
     }
 

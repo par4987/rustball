@@ -289,7 +289,12 @@ impl MatchEngine {
                 self.manual_pass(owner, direction, kind, power_scale);
                 return;
             }
-            None => return,
+            // Sin receptor asistido, el botón de pase no se pierde: sale
+            // apuntado a la dirección del stick (o al frente).
+            None => {
+                self.manual_pass(owner, direction, kind, power_scale);
+                return;
+            }
         };
         let mate_pos = {
             let mate = &self.teams[team].players[receiver];
@@ -323,8 +328,18 @@ impl MatchEngine {
         let team = owner.team;
         let pos = self.teams[team].players[owner.player].pos;
         let aim = direction.normalized_or(Vec2::new(self.teams[team].attacking_dir, 0.0));
-        let target = self.pitch.clamp_to_pitch(pos + aim * 22.0);
         let receiver = self.manual_pass_receiver(team, owner.player, aim);
+        // Con un compañero alineado, el pase va a sus pies (o un poco adelante
+        // de su carrera), no a un punto fijo a 22 m: antes el balón pasaba de
+        // largo por encima del receptor y era casi imposible que lo controlara.
+        let target = match receiver {
+            Some(index) => {
+                let mate = &self.teams[team].players[index];
+                self.pitch
+                    .clamp_to_pitch(mate.pos + mate.vel * 0.3)
+            }
+            None => self.pitch.clamp_to_pitch(pos + aim * 22.0),
+        };
         match kind {
             PassKind::Driven => self.driven_pass(owner, target, receiver, power_scale),
             PassKind::Lofted => self.measured_lofted_pass(owner, target, receiver),

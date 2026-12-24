@@ -144,6 +144,8 @@ pub struct SetPieceView {
     pub aim_target: Vec2,
     /// Potencia efectiva que se muestra (cargada o confirmada).
     pub power: f32,
+    /// Altura buscada del remate: -1 rasa, 0 automática, 1 alta.
+    pub height: f32,
     /// Se está cargando una acción en este instante.
     pub charging: bool,
     /// La potencia cambia algo en esta jugada.
@@ -282,6 +284,7 @@ impl SetPieceView {
             aim,
             aim_target,
             power,
+            height: engine.set_piece_height().unwrap_or(0.0),
             charging: charge > 0.0,
             power_matters,
             zone: hud.zone(),
@@ -341,6 +344,22 @@ impl SetPieceView {
     /// Potencia en porcentaje ("Potencia 62%").
     pub fn power_label(&self) -> String {
         rb_ui::power_label(self.power)
+    }
+
+    /// Altura buscada del remate en palabras: "RASA", "MEDIA" o "ALTA".
+    pub fn height_label(&self) -> &'static str {
+        if self.height < -0.35 {
+            "RASA"
+        } else if self.height > 0.35 {
+            "ALTA"
+        } else {
+            "MEDIA"
+        }
+    }
+
+    /// Si esta jugada ofrece remate al arco (donde la altura tiene efecto).
+    pub fn has_shot(&self) -> bool {
+        self.option(SetPieceAction::Shot).is_some()
     }
 
     /// Ángulo de la mira respecto de la dirección de ataque, en grados
@@ -1101,6 +1120,11 @@ fn draw_power(fb: &mut Framebuffer, view: &SetPieceView, layout: &SetPieceLayout
         let (bx, by) = (bar.min.x as i32, bar.min.y as i32);
         let (bw, bh) = (bar.width() as i32, bar.height() as i32);
         let mut label = view.power_label().to_uppercase();
+        if view.has_shot() {
+            // Altura buscada del remate: se elige con los modificadores del
+            // remate (o el stick derecho) y cambia dónde cruza el balón el arco.
+            label.push_str(&format!(" · ALTURA {}", view.height_label()));
+        }
         if view.charging {
             label.push_str(" · soltá");
         }
@@ -1466,6 +1490,7 @@ mod tests {
                 attacking_dir,
             ),
             power: 0.7,
+            height: 0.0,
             charging: false,
             power_matters: power_matters(
                 kind,
@@ -1492,6 +1517,22 @@ mod tests {
 
     fn actions(view: &SetPieceView) -> Vec<SetPieceAction> {
         view.options.iter().map(|option| option.action).collect()
+    }
+
+    #[test]
+    fn the_height_of_the_shot_is_shown_in_words() {
+        let mut view = preview_view(RestartKind::FreeKick, SetPieceRoleView::Shooter);
+        assert!(view.has_shot(), "un tiro libre ofrece remate");
+        assert_eq!(view.height_label(), "MEDIA");
+        view.height = -1.0;
+        assert_eq!(view.height_label(), "RASA");
+        view.height = -0.5;
+        assert_eq!(view.height_label(), "RASA");
+        view.height = 0.9;
+        assert_eq!(view.height_label(), "ALTA");
+        // Sin remate disponible (lateral) no se muestra altura.
+        let throw_in = preview_view(RestartKind::ThrowIn, SetPieceRoleView::Shooter);
+        assert!(!throw_in.has_shot());
     }
 
     fn layout_for(view: &SetPieceView) -> SetPieceLayout {

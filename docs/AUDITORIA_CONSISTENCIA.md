@@ -233,7 +233,7 @@ del partido conectadas a la carrera y a los torneos multi-partido), el 6
 **Estado al 23/12/2026:** los conteos de módulos cambiaron desde la auditoría:
 `rb-ui` declara **39** módulos (`crates/rb-ui/src/lib.rs:7-45`) y `rb-app`
 declara **23** (`crates/rb-app/src/main.rs:3-25`). El mundo de ejemplo tiene
-**938 equipos · 28 140 jugadores · 88 competiciones** y la suite lista **2960
+**938 equipos · 28 140 jugadores · 88 competiciones** y la suite lista **2969
 tests**. El port a Linux quedó implementado y documentado en `README.md`,
 `STATUS.md`, `docs/INDEX.md` y `docs/ARQUITECTURA.md`.
 

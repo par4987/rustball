@@ -3470,6 +3470,18 @@ pub fn format_match_minute(
     }
 }
 
+/// Reloj del partido con minutos y segundos (`40:12`), como el de una
+/// transmisión.
+///
+/// A diferencia de [`format_match_minute`] (que resume en minutos y usa
+/// `45+2'` para el descuento), acá el reloj sigue contando segundo a segundo y
+/// el descuento se ve como tiempo corrido: `45:30`, `46:12`.
+pub fn format_match_clock(seconds: u32, half: u8, clock: rb_core::time::HalfClock) -> String {
+    let start = clock.start(half);
+    let total = (start + seconds as f32).max(0.0).floor() as u32;
+    format!("{}:{:02}", total / 60, total % 60)
+}
+
 /// Fracción jugada de la mitad actual (0..1); el descuento cuenta como 1.
 pub fn half_progress(seconds: u32, half: u8, clock: rb_core::time::HalfClock) -> f32 {
     let span = clock.regulation(half).max(1.0);
@@ -5019,6 +5031,15 @@ mod tests {
         assert_eq!(format_match_minute(15 * 60 + 60, 4, clock), "120+1'");
         assert_eq!(clock.start(2), 45.0 * 60.0);
         assert_eq!(clock.end(2), 90.0 * 60.0);
+        // El reloj de la transmisión va con minutos y segundos, y el descuento
+        // sigue corriendo (45:30, 46:35) en vez de pasar a 45+1'.
+        assert_eq!(format_match_clock(0, 1, clock), "0:00");
+        assert_eq!(format_match_clock(12, 1, clock), "0:12");
+        assert_eq!(format_match_clock(40 * 60 + 12, 1, clock), "40:12");
+        assert_eq!(format_match_clock(22 * 60 + 5, 2, clock), "67:05");
+        assert_eq!(format_match_clock(45 * 60 + 30, 1, clock), "45:30");
+        assert_eq!(format_match_clock(45 * 60 + 95, 1, clock), "46:35");
+        assert_eq!(format_match_clock(15 * 60 + 95, 3, clock), "106:35");
         assert!((half_progress(0, 2, clock) - 0.0).abs() < 1e-5);
         assert!((half_progress(22 * 60 + 30, 2, clock) - 0.5).abs() < 1e-3);
         assert_eq!(half_progress(1_000_000, 2, clock), 1.0);

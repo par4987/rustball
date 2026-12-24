@@ -527,7 +527,20 @@ pub fn set_piece_hint(
                     )
                 })
                 .collect();
-            format!("{move_label} apuntar · {} · Esc pausa", keys.join(" · "))
+            // Altura del remate: modificadores del remate (o stick derecho).
+            let height = if view.has_shot() {
+                let modifiers = match profile {
+                    ControlProfile::Classic => "Ctrl/Shift",
+                    ControlProfile::Pes => "Q/Shift",
+                };
+                format!(" · {modifiers} o stick der. altura ({})", view.height_label())
+            } else {
+                String::new()
+            };
+            format!(
+                "{move_label} apuntar · {}{height} · Esc pausa",
+                keys.join(" · ")
+            )
         }
     })
 }
