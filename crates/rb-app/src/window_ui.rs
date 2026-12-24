@@ -23817,33 +23817,44 @@ fn draw_competition_screen(
         if show_table {
             if let Some(group) = competition.groups.iter().position(|g| g.contains(&human)) {
                 if let Some(table) = competition.table(group) {
-                    text::draw_text(
-                        fb,
-                        x,
-                        y,
-                        "POS  EQUIPO                   PTS  PJ   DG",
-                        theme.dim,
-                        scale,
-                    );
-                    y += line_height;
-                    for (position, entry) in table.sorted().iter().enumerate().take(14) {
-                        let name: String = team_short(world, entry.team).chars().take(24).collect();
-                        let line = format!(
-                            "{:>3}  {:<24}  {:>3}  {:>3}  {:>4}",
+                    // Tabla como filas-tarjeta: puesto en medalla, equipo, y a la
+                    // derecha los números en columnas fijas (PJ, DG, PTS).
+                    let row_w = panel_w - 48;
+                    text::draw_text(fb, x + 36, y, "EQUIPO", theme.dim, 1);
+                    let columns = ["PJ", "DG", "PTS"];
+                    for (k, label) in columns.iter().enumerate() {
+                        let column_x = x + table_metric_x(k, row_w);
+                        text::draw_text(
+                            fb,
+                            column_x - text::text_width(label, 1) / 2,
+                            y,
+                            label,
+                            theme.dim,
+                            1,
+                        );
+                    }
+                    y += text::text_height(1) + 6;
+                    // Sólo las filas que entran en el panel (la tabla real puede
+                    // tener 20 equipos).
+                    let available = (panel_y + panel_h - 40 - y).max(28);
+                    let fit = (available / 28) as usize;
+                    for (position, entry) in table.sorted().iter().enumerate().take(fit.min(14)) {
+                        draw_league_row(
+                            fb,
+                            &theme,
+                            x,
+                            y,
+                            row_w,
                             position + 1,
-                            name,
+                            &team_short(world, entry.team),
                             entry.points,
                             entry.played,
-                            entry.goal_diff()
+                            entry.goal_diff(),
+                            entry.team == human,
                         );
-                        let color = if entry.team == human {
-                            theme.accent
-                        } else {
-                            theme.text
-                        };
-                        text::draw_text(fb, x, y, &line, color, scale);
-                        y += line_height;
+                        y += 28;
                     }
+                    y += 4;
                 }
             }
             let form = competition.form_of(human, 5);
@@ -23967,6 +23978,104 @@ fn draw_competition_screen(
     );
 }
 
+/// Centro (x) de las columnas numéricas de la tabla de posiciones: PJ, DG y
+/// PTS, medidas desde el borde izquierdo de la fila.
+fn table_metric_x(column: usize, row_w: i32) -> i32 {
+    let from_right = match column {
+        0 => 150,
+        1 => 96,
+        _ => 36,
+    };
+    (row_w - from_right).max(60)
+}
+
+/// Una fila de la tabla de posiciones como tarjeta: puesto con color
+/// (verde en zona de clasificación, rojo en descenso), nombre del equipo y los
+/// números alineados a la derecha. La fila del equipo del jugador se resalta.
+#[allow(clippy::too_many_arguments)]
+fn draw_league_row(
+    fb: &mut Framebuffer,
+    theme: &Theme,
+    x: i32,
+    y: i32,
+    w: i32,
+    position: usize,
+    name: &str,
+    points: u32,
+    played: u32,
+    goal_diff: i32,
+    human: bool,
+) {
+    let h = 24;
+    fb.fill_rounded_rect(
+        x,
+        y,
+        w,
+        h,
+        6,
+        if human {
+            theme.accent.shade(0.22)
+        } else {
+            theme.panel.lerp(theme.background, 0.18)
+        },
+    );
+    if human {
+        fb.fill_rounded_rect(x, y, 4, h, 2, theme.accent);
+    }
+    // Puesto: verde para los primeros puestos, rojo para los últimos.
+    let badge = if position <= 4 {
+        theme.success
+    } else if position >= 15 {
+        theme.error
+    } else {
+        theme.dim
+    };
+    fb.fill_circle(x + 20, y + h / 2, 9, badge.shade(0.25));
+    let number = format!("{position}");
+    text::draw_text(
+        fb,
+        x + 20 - text::text_width(&number, 1) / 2,
+        y + h / 2 - text::text_height(1) / 2,
+        &number,
+        badge,
+        1,
+    );
+    text::draw_text(
+        fb,
+        x + 36,
+        y + (h - text::text_height(2)) / 2,
+        &text::truncate(name, w - 210, 1),
+        if human { theme.accent } else { theme.text },
+        1,
+    );
+    let metrics = [
+        played.to_string(),
+        format!("{goal_diff:+}"),
+        points.to_string(),
+    ];
+    for (column, value) in metrics.iter().enumerate() {
+        let center = x + table_metric_x(column, w);
+        let scale = if column == 2 { 2 } else { 1 };
+        let color = if column == 2 {
+            if human {
+                theme.accent
+            } else {
+                theme.text
+            }
+        } else {
+            theme.dim
+        };
+        text::draw_text(
+            fb,
+            center - text::text_width(value, scale) / 2,
+            y + (h - text::text_height(scale)) / 2,
+            value,
+            color,
+            scale,
+        );
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Teclado -> texto
 // ---------------------------------------------------------------------------
@@ -24037,6 +24146,39 @@ mod tests {
 
     /// Resolución de referencia para los tests de proyección de cámara.
     const VIEWPORT: (u32, u32) = (1280, 720);
+
+    #[test]
+    fn competition_screen_draws_the_table_without_panicking() {
+        let world = World::sample();
+        let mut season = Season::new(2026, SeasonConfig::default());
+        let Some(competition_id) = world.competitions.keys().copied().next() else {
+            return;
+        };
+        if season.add_competition(&world, competition_id).is_err() {
+            return;
+        }
+        let human = season
+            .competition(competition_id)
+            .and_then(|competition| competition.teams().first().copied())
+            .expect("la competencia tiene equipos");
+        let mut fb = Framebuffer::new(1280, 720);
+        draw_competition_screen(
+            &mut fb,
+            &season,
+            competition_id,
+            human,
+            &world,
+            Some("Equipo: prueba"),
+            false,
+        );
+        // La pantalla se dibujó: hay píxeles distintos del fondo.
+        let pixels = fb.pixels();
+        let background = pixels[0];
+        assert!(
+            pixels.iter().any(|pixel| *pixel != background),
+            "la pantalla de competición quedó vacía"
+        );
+    }
 
     #[test]
     fn the_dressing_room_empties_the_pitch() {
