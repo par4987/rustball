@@ -17413,7 +17413,8 @@ fn draw_match_summary(
     fb.fill_rect(panel_x + 40, panel_y + 108, panel_w - 80, 2, home_color);
     fb.fill_rect(panel_x + 40, panel_y + 110, panel_w - 80, 2, away_color);
 
-    // Pestañas: la activa se resalta y las demás quedan como texto.
+    // Pestañas como chips: la activa llena con el acento y las demás en el
+    // tono del panel con borde, igual que la barra de Estrategia.
     let tab = tab.min(SUMMARY_TABS.len() - 1);
     let tab_y = panel_y + 122;
     let tabs_w = panel_w - 80;
@@ -17421,23 +17422,38 @@ fn draw_match_summary(
     for (index, label) in SUMMARY_TABS.iter().enumerate() {
         let x = panel_x + 40 + index as i32 * tab_w;
         let active = index == tab;
+        let chip_w = tab_w - 8;
+        fb.fill_rounded_rect(
+            x,
+            tab_y,
+            chip_w,
+            26,
+            13,
+            if active {
+                theme.accent.shade(0.30)
+            } else {
+                theme.panel.lerp(theme.background, 0.2)
+            },
+        );
         if active {
-            fb.fill_rounded_rect(x, tab_y, tab_w - 6, 24, 5, theme.accent.shade(0.25));
+            fb.draw_rect(x, tab_y, chip_w, 26, theme.accent);
+        } else {
+            fb.draw_rect(x, tab_y, chip_w, 26, theme.panel_border);
         }
         text::draw_text(
             fb,
-            x + 10,
-            tab_y + 8,
+            x + (chip_w - text::text_width(label, 1)) / 2,
+            tab_y + 9,
             label,
             if active { theme.accent } else { theme.dim },
             1,
         );
     }
-    fb.fill_rect(panel_x + 40, tab_y + 28, tabs_w, 1, theme.panel_border);
+    fb.fill_rect(panel_x + 40, tab_y + 32, tabs_w, 1, theme.panel_border);
 
     let x = panel_x + 48;
     let w = panel_w - 96;
-    let top = tab_y + 40;
+    let top = tab_y + 44;
     let bottom = panel_y + panel_h - 44;
     match tab {
         0 => draw_summary_general(fb, engine, theme, x, top, w, bottom, home_color, away_color),
