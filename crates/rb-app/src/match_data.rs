@@ -47,17 +47,6 @@ pub struct MatchDataSnapshot {
 }
 
 impl MatchDataSnapshot {
-    /// Flecha del momentum: sube, baja o estable.
-    pub fn arrow(value: f32) -> &'static str {
-        if value > 0.08 {
-            "▲"
-        } else if value < -0.08 {
-            "▼"
-        } else {
-            "-"
-        }
-    }
-
     /// Momentum como texto con signo (`+0.35`).
     pub fn momentum_label(value: f32) -> String {
         // Sin "-0.00": un valor prácticamente nulo se muestra como +0.00.
@@ -471,10 +460,6 @@ mod tests {
 
     #[test]
     fn momentum_labels_match_the_sign() {
-        assert_eq!(MatchDataSnapshot::arrow(0.3), "▲");
-        assert_eq!(MatchDataSnapshot::arrow(-0.3), "▼");
-        assert_eq!(MatchDataSnapshot::arrow(0.0), "-");
-        assert_eq!(MatchDataSnapshot::arrow(0.08), "-");
         assert_eq!(MatchDataSnapshot::momentum_label(0.5), "+0.50");
         assert_eq!(MatchDataSnapshot::momentum_label(-0.25), "-0.25");
         // La celda del panel no arranca con un guion: número primero y palabra.
