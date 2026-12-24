@@ -10860,21 +10860,33 @@ fn draw_strategy_hub(
     draw_pes_panel(fb, theme, cx, cy, cw, ch, Some("ESTRATEGIA"));
     text::draw_text(fb, cx + 18, cy + 42, active.title(), theme.accent, 2);
     let team = engine.human_team_slot(menu.team_slot).unwrap_or(0);
-    let mut line_y = cy + 74;
-    for (label, value) in strategy_lines(engine, team, active) {
-        if line_y + 16 > cy + ch - 40 {
+    // Cada dato es una tarjeta: etiqueta chica arriba y valor grande abajo, con
+    // fondo alternado para separarlas sin líneas.
+    let card_h = 34;
+    let card_gap = 6;
+    for (index, (label, value)) in strategy_lines(engine, team, active).iter().enumerate() {
+        let card_y = cy + 74 + index as i32 * (card_h + card_gap);
+        if card_y + card_h > cy + ch - 40 {
             break;
         }
-        text::draw_text(fb, cx + 18, line_y, &label, theme.dim, 1);
+        let tone = if index % 2 == 0 { 0.28 } else { 0.14 };
+        fb.fill_rounded_rect(
+            cx + 16,
+            card_y,
+            cw - 32,
+            card_h,
+            6,
+            theme.panel.lerp(theme.background, tone),
+        );
+        text::draw_text(fb, cx + 28, card_y + 5, label, theme.dim, 1);
         text::draw_text(
             fb,
-            cx + 18 + 150,
-            line_y,
-            &text::truncate(&value, cw - 190, 1),
+            cx + 28,
+            card_y + 18,
+            &text::truncate(value, cw - 60, 1),
             theme.text,
             1,
         );
-        line_y += 20;
     }
     let action = match active {
         rb_ui::StrategyTab::OnceInicial => "ENTER · alineación y banco · F · formación y posiciones",
