@@ -42,6 +42,7 @@ fn main() {
     let mut saves = 0u32;
     let mut passes = 0u32;
     let mut passes_completed = 0u32;
+    let mut intercepted = 0u32;
     let mut short = 0u32;
     let mut long = 0u32;
     let mut lofted = 0u32;
@@ -150,6 +151,7 @@ fn main() {
         saves += stats.saves[0] + stats.saves[1];
         passes += stats.passes[0] + stats.passes[1];
         passes_completed += stats.passes_completed[0] + stats.passes_completed[1];
+        intercepted += stats.off_ball.interceptions[0] + stats.off_ball.interceptions[1];
         short += stats.passes_short[0] + stats.passes_short[1];
         long += stats.passes_long[0] + stats.passes_long[1];
         lofted += stats.passes_lofted[0] + stats.passes_lofted[1];
@@ -198,14 +200,15 @@ fn main() {
         percent(lofted, passes)
     );
     println!(
-        "Pases completados: {:.1}% ({} de {})",
+        "Pases completados: {:.1}% ({} de {}) · intercepciones rivales/partido: {:.1}",
         if passes == 0 {
             0.0
         } else {
             passes_completed as f32 * 100.0 / passes as f32
         },
         passes_completed,
-        passes
+        passes,
+        intercepted as f32 / nf
     );
     println!(
         "  Juego abierto con el pie: {:.0}/partido · cortos {:.0}% · largos {:.0}% · elevados {:.0}%",
