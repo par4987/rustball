@@ -1274,6 +1274,10 @@ pub struct MatchEngine {
     offball_sample: f32,
     /// Pase en curso para medir precisión (intentos y completados).
     pending_pass: Option<wave6::PendingPass>,
+    /// Intentos y completados de pase por equipo y por tipo: `[equipo][0]`
+    /// corto, `[equipo][1]` largo.
+    pass_tries: [[u32; 2]; 2],
+    pass_done: [[u32; 2]; 2],
     /// Control espacial del campo (grilla 42x28) recalculado cada cuarto de
     /// segundo: alimenta posicionamiento, coberturas y sombras de pase.
     pitch_control: spatial::PitchControl,
@@ -1437,6 +1441,8 @@ impl MatchEngine {
             offball_context: [offball::ContextState::new(); 2],
             offball_sample: 1.0,
             pending_pass: None,
+            pass_tries: [[0; 2]; 2],
+            pass_done: [[0; 2]; 2],
             pitch_control: spatial::PitchControl::neutral(),
             pitch_control_timer: 0.0,
             off_ball_intents,
@@ -2311,6 +2317,17 @@ impl MatchEngine {
 
     pub fn fixed_human_player(&self, slot: usize) -> Option<PlayerId> {
         self.humans.get(slot)?.as_ref()?.fixed
+    }
+
+    /// Precisión de pase desglosada: `[(completados, intentos); 2]` para pases
+    /// cortos y largos (el largo es el que supera [`LONG_PASS_DISTANCE`]).
+    pub fn pass_completion(&self) -> [(u32, u32); 2] {
+        [0, 1].map(|kind| {
+            (
+                self.pass_done[0][kind] + self.pass_done[1][kind],
+                self.pass_tries[0][kind] + self.pass_tries[1][kind],
+            )
+        })
     }
 
     /// Sustituciones que le quedan a un equipo.
@@ -10394,9 +10411,10 @@ impl MatchEngine {
         }
         if is_pass {
             self.stats.passes[owner.team] += 1;
-            // Todo pase es un intento: se completa sólo si llega a un compañero.
-            self.begin_pass_attempt(owner);
             let pass_distance = from.distance(target);
+            // Todo pase es un intento: se completa sólo si llega a un compañero.
+            // Se lleva aparte la precisión del pase corto y del largo.
+            self.begin_pass_attempt(owner, pass_distance >= LONG_PASS_DISTANCE);
             if pass_distance <= SHORT_PASS_DISTANCE {
                 self.stats.passes_short[owner.team] += 1;
             }
@@ -11205,7 +11223,7 @@ impl MatchEngine {
                     self.stats.passes_lofted_open[team] += 1;
                 }
                 self.teams[team].players[index].passes += 1;
-                self.begin_pass_attempt(owner);
+                self.begin_pass_attempt(owner, ball_pos.distance(target) >= LONG_PASS_DISTANCE);
                 self.track_pass_flight(team, receiver, target);
             }
         }
@@ -16262,6 +16280,39 @@ mod tests {
             Some((0, receiver)),
             "el pase volvió al pasador {passer} en vez de llegar al receptor {receiver}"
         );
+    }
+
+    #[test]
+    fn pass_completion_splits_short_and_long() {
+        use crate::input::PlayerInput;
+        // Pase corto: el receptor está a 10 m.
+        let (mut e, _passer, _receiver) = pass_scene(226);
+        e.apply_input(PlayerInput {
+            pass: true,
+            ..Default::default()
+        });
+        e.apply_human(1.0 / 60.0);
+        let after_short = e.pass_completion();
+        assert_eq!(after_short[0], (0, 1), "un intento corto: {after_short:?}");
+        assert_eq!(after_short[1], (0, 0), "ningún intento largo");
+        for _ in 0..240 {
+            e.step(1.0 / 60.0);
+            if e.ball.owner.is_some() {
+                break;
+            }
+        }
+        assert_eq!(e.pass_completion()[0].0, 1, "el pase corto se completó");
+        // Pase largo: el receptor está a 45 m.
+        let (mut e, _passer, receiver) = pass_scene(227);
+        e.teams[0].players[receiver].pos = Vec2::new(85.0, 34.0);
+        e.teams[0].players[receiver].target = e.teams[0].players[receiver].pos;
+        e.apply_input(PlayerInput {
+            pass: true,
+            ..Default::default()
+        });
+        e.apply_human(1.0 / 60.0);
+        let after_long = e.pass_completion();
+        assert_eq!(after_long[1].1, 1, "un intento largo: {after_long:?}");
     }
 
     #[test]

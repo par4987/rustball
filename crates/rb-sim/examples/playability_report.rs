@@ -43,6 +43,8 @@ fn main() {
     let mut passes = 0u32;
     let mut passes_completed = 0u32;
     let mut intercepted = 0u32;
+    let mut pass_short = (0u32, 0u32);
+    let mut pass_long = (0u32, 0u32);
     let mut short = 0u32;
     let mut long = 0u32;
     let mut lofted = 0u32;
@@ -152,6 +154,11 @@ fn main() {
         passes += stats.passes[0] + stats.passes[1];
         passes_completed += stats.passes_completed[0] + stats.passes_completed[1];
         intercepted += stats.off_ball.interceptions[0] + stats.off_ball.interceptions[1];
+        let by_type = engine.pass_completion();
+        pass_short.0 += by_type[0].0;
+        pass_short.1 += by_type[0].1;
+        pass_long.0 += by_type[1].0;
+        pass_long.1 += by_type[1].1;
         short += stats.passes_short[0] + stats.passes_short[1];
         long += stats.passes_long[0] + stats.passes_long[1];
         lofted += stats.passes_lofted[0] + stats.passes_lofted[1];
@@ -209,6 +216,22 @@ fn main() {
         passes_completed,
         passes,
         intercepted as f32 / nf
+    );
+    let percent_of = |(done, tries): (u32, u32)| {
+        if tries == 0 {
+            0.0
+        } else {
+            done as f32 * 100.0 / tries as f32
+        }
+    };
+    println!(
+        "  Por tipo: cortos {:.1}% ({} de {}) · largos {:.1}% ({} de {})",
+        percent_of(pass_short),
+        pass_short.0,
+        pass_short.1,
+        percent_of(pass_long),
+        pass_long.0,
+        pass_long.1
     );
     println!(
         "  Juego abierto con el pie: {:.0}/partido · cortos {:.0}% · largos {:.0}% · elevados {:.0}%",

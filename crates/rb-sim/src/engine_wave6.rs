@@ -28,6 +28,9 @@ pub(super) struct PendingPass {
     passer: usize,
     /// Último toque del balón al momento del pase (el del pase mismo).
     last_touch: Option<PlayerRef>,
+    /// El pase fue largo (más de [`crate::engine::LONG_PASS_DISTANCE`] m): se
+    /// lleva la precisión aparte del pase corto.
+    long: bool,
     /// Segundos restantes de la ventana.
     timer: f32,
 }
@@ -43,18 +46,26 @@ impl MatchEngine {
     /// Si había otro pase pendiente del mismo equipo, este pase lo completa
     /// (el compañero lo recibió y lo jugó); si era del rival, el pase anterior
     /// fracasó.
-    pub(super) fn begin_pass_attempt(&mut self, owner: PlayerRef) {
+    pub(super) fn begin_pass_attempt(&mut self, owner: PlayerRef, long: bool) {
         if let Some(previous) = self.pending_pass.take() {
             if previous.team == owner.team && previous.passer != owner.player {
-                self.stats.passes_completed[previous.team] += 1;
+                self.complete_pass_attempt(previous);
             }
         }
+        self.pass_tries[owner.team][usize::from(long)] += 1;
         self.pending_pass = Some(PendingPass {
             team: owner.team,
             passer: owner.player,
             last_touch: self.ball.last_touch,
+            long,
             timer: PASS_ATTEMPT_SECONDS,
         });
+    }
+
+    /// Suma un pase completado: al total del partido y al desglose corto/largo.
+    fn complete_pass_attempt(&mut self, pass: PendingPass) {
+        self.stats.passes_completed[pass.team] += 1;
+        self.pass_done[pass.team][usize::from(pass.long)] += 1;
     }
 
     /// Avanza el pase pendiente: lo completa si un compañero toca el balón y lo
@@ -65,7 +76,7 @@ impl MatchEngine {
         };
         if let Some(owner) = self.ball.owner {
             if owner.team == pass.team && owner.player != pass.passer {
-                self.stats.passes_completed[pass.team] += 1;
+                self.complete_pass_attempt(pass);
             }
             self.pending_pass = None;
             return;
@@ -74,7 +85,7 @@ impl MatchEngine {
             let is_passer = touch.team == pass.team && touch.player == pass.passer;
             if Some(touch) != pass.last_touch && !is_passer {
                 if touch.team == pass.team {
-                    self.stats.passes_completed[pass.team] += 1;
+                    self.complete_pass_attempt(pass);
                 }
                 self.pending_pass = None;
                 return;
