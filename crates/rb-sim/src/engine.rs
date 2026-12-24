@@ -1278,6 +1278,10 @@ pub struct MatchEngine {
     /// corto, `[equipo][1]` largo.
     pass_tries: [[u32; 2]; 2],
     pass_done: [[u32; 2]; 2],
+    /// Pases perdidos por motivo: `[equipo][0]` lo interceptó el rival,
+    /// `[equipo][1]` salió de la cancha, `[equipo][2]` venció la ventana o lo
+    /// cortó un reinicio.
+    pass_failures: [[u32; 3]; 2],
     /// Control espacial del campo (grilla 42x28) recalculado cada cuarto de
     /// segundo: alimenta posicionamiento, coberturas y sombras de pase.
     pitch_control: spatial::PitchControl,
@@ -1443,6 +1447,7 @@ impl MatchEngine {
             pending_pass: None,
             pass_tries: [[0; 2]; 2],
             pass_done: [[0; 2]; 2],
+            pass_failures: [[0; 3]; 2],
             pitch_control: spatial::PitchControl::neutral(),
             pitch_control_timer: 0.0,
             off_ball_intents,
@@ -2328,6 +2333,18 @@ impl MatchEngine {
                 self.pass_tries[0][kind] + self.pass_tries[1][kind],
             )
         })
+    }
+
+    /// Pases perdidos por motivo: `[interceptados por el rival, fuera de la
+    /// cancha, vencidos o cortados por un reinicio]`, sumando los dos equipos.
+    pub fn pass_failures(&self) -> [u32; 3] {
+        let mut out = [0u32; 3];
+        for team in self.pass_failures.iter() {
+            for (total, count) in out.iter_mut().zip(team.iter()) {
+                *total += *count;
+            }
+        }
+        out
     }
 
     /// Sustituciones que le quedan a un equipo.

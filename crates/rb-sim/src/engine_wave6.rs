@@ -74,9 +74,23 @@ impl MatchEngine {
         let Some(mut pass) = self.pending_pass else {
             return;
         };
+        // El balón salió de la cancha: el pase se pierde por eso, no por el
+        // receptor.
+        let ball = self.ball.pos;
+        if ball.x < 0.0
+            || ball.y < 0.0
+            || ball.x > self.pitch.length
+            || ball.y > self.pitch.width
+        {
+            self.pass_failures[pass.team][1] += 1;
+            self.pending_pass = None;
+            return;
+        }
         if let Some(owner) = self.ball.owner {
             if owner.team == pass.team && owner.player != pass.passer {
                 self.complete_pass_attempt(pass);
+            } else if owner.team != pass.team {
+                self.pass_failures[pass.team][0] += 1;
             }
             self.pending_pass = None;
             return;
@@ -86,17 +100,27 @@ impl MatchEngine {
             if Some(touch) != pass.last_touch && !is_passer {
                 if touch.team == pass.team {
                     self.complete_pass_attempt(pass);
+                } else {
+                    self.pass_failures[pass.team][0] += 1;
                 }
                 self.pending_pass = None;
                 return;
             }
         }
         pass.timer -= dt;
-        self.pending_pass = if pass.timer > 0.0 { Some(pass) } else { None };
+        if pass.timer > 0.0 {
+            self.pending_pass = Some(pass);
+        } else {
+            self.pass_failures[pass.team][2] += 1;
+            self.pending_pass = None;
+        }
     }
 
     /// Cierra el pase pendiente sin completarlo (reinicio, salida del balón).
     pub(super) fn fail_pending_pass(&mut self) {
+        if let Some(pass) = self.pending_pass {
+            self.pass_failures[pass.team][2] += 1;
+        }
         self.pending_pass = None;
     }
 

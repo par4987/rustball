@@ -45,6 +45,7 @@ fn main() {
     let mut intercepted = 0u32;
     let mut pass_short = (0u32, 0u32);
     let mut pass_long = (0u32, 0u32);
+    let mut pass_lost = [0u32; 3];
     let mut short = 0u32;
     let mut long = 0u32;
     let mut lofted = 0u32;
@@ -159,6 +160,10 @@ fn main() {
         pass_short.1 += by_type[0].1;
         pass_long.0 += by_type[1].0;
         pass_long.1 += by_type[1].1;
+        let failures = engine.pass_failures();
+        for (total, count) in pass_lost.iter_mut().zip(failures) {
+            *total += count;
+        }
         short += stats.passes_short[0] + stats.passes_short[1];
         long += stats.passes_long[0] + stats.passes_long[1];
         lofted += stats.passes_lofted[0] + stats.passes_lofted[1];
@@ -232,6 +237,10 @@ fn main() {
         percent_of(pass_long),
         pass_long.0,
         pass_long.1
+    );
+    println!(
+        "  Pases perdidos: interceptados {} · fuera {} · vencidos/cortados {}",
+        pass_lost[0], pass_lost[1], pass_lost[2]
     );
     println!(
         "  Juego abierto con el pie: {:.0}/partido · cortos {:.0}% · largos {:.0}% · elevados {:.0}%",
