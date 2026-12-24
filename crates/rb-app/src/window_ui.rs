@@ -31,9 +31,9 @@ use rb_render::{
 };
 use rb_sim::geometry::{GOAL_WIDTH, PITCH_LENGTH, PITCH_WIDTH};
 use rb_sim::{
-    KeeperAction, MatchConfig, MatchEngine, MatchEvent, MatchEventKind, MatchPlayer, MatchScore,
-    PlayInstruction, PlayKey, PlayKind, PlayRole, PlayerInput, RestartKind, SetPieceAction,
-    SetPlay,
+    KeeperAction, MatchConfig, MatchEngine, MatchEvent, MatchEventKind, MatchPhase, MatchPlayer,
+    MatchScore, PlayInstruction, PlayKey, PlayKind, PlayRole, PlayerInput, RestartKind,
+    SetPieceAction, SetPlay,
 };
 // La tarjeta del partido no es la tarjeta de los menús (`rb_ui::hub::CardKind`).
 use rb_sim::{CardKind as MatchCardKind, CardReason};
@@ -10129,22 +10129,7 @@ fn draw_pause_menu(
 
     match menu.view {
         PauseView::Main => {
-            let items: Vec<String> = PauseMenu::main_items()
-                .iter()
-                .map(|item| item.to_string())
-                .collect();
-            draw_menu(
-                fb,
-                theme,
-                content_x,
-                content_y,
-                w - 64,
-                line_height,
-                &items,
-                menu.cursor,
-                items.len(),
-                2,
-            );
+            draw_pause_main_cards(fb, theme, content_x, content_y, w - 64, menu.cursor);
         }
         PauseView::Strategy => draw_strategy_hub(
             fb,
@@ -10594,6 +10579,88 @@ fn draw_pause_menu(
         ),
     };
     text::draw_text(fb, content_x, y + h - 36, &footer, theme.dim, 1);
+}
+
+/// Descripción corta de cada opción del menú principal de pausa, en el mismo
+/// orden que [`PauseMenu::main_items`].
+const PAUSE_MAIN_DETAILS: [&str; 5] = [
+    "Volver al partido",
+    "Alineación, cambios, instrucciones, órdenes y pelota parada",
+    "Estadísticas, fatiga y momento del partido",
+    "Teclas, gamepad y perfiles",
+    "Abandonar y volver al menú",
+];
+
+/// Menú principal de la pausa como tarjetas: título grande, una línea que dice
+/// qué hace cada opción y un filo de acento en la elegida.
+fn draw_pause_main_cards(
+    fb: &mut Framebuffer,
+    theme: &Theme,
+    x: i32,
+    y: i32,
+    w: i32,
+    cursor: usize,
+) {
+    let items = PauseMenu::main_items();
+    let card_h = 52;
+    let gap = 10;
+    for (index, item) in items.iter().enumerate() {
+        let card_y = y + index as i32 * (card_h + gap);
+        let selected = index == cursor;
+        // Tarjeta con sombra sutil y borde: la elegida se destaca con el acento.
+        fb.fill_rounded_rect(
+            x + 2,
+            card_y + 2,
+            w,
+            card_h,
+            8,
+            Color::rgb(4, 8, 12),
+        );
+        fb.fill_rounded_rect(
+            x,
+            card_y,
+            w,
+            card_h,
+            8,
+            if selected {
+                theme.accent.shade(0.18)
+            } else {
+                theme.panel.shade(1.12)
+            },
+        );
+        if selected {
+            fb.fill_rounded_rect(x, card_y, 5, card_h, 2, theme.accent);
+        }
+        text::draw_text(
+            fb,
+            x + 22,
+            card_y + 10,
+            item,
+            if selected { theme.text } else { theme.dim },
+            2,
+        );
+        text::draw_text(
+            fb,
+            x + 22,
+            card_y + 32,
+            &text::truncate(
+                PAUSE_MAIN_DETAILS.get(index).copied().unwrap_or(""),
+                w - 70,
+                1,
+            ),
+            if selected { theme.accent } else { theme.dim.shade(0.85) },
+            1,
+        );
+        // Chevron a la derecha: invita a entrar.
+        text::draw_text(
+            fb,
+            x + w - 26,
+            card_y + 18,
+            ">",
+            if selected { theme.accent } else { theme.dim },
+            2,
+        );
+    }
 }
 
 /// Pestaña activa de la Estrategia según el cursor del menú.
@@ -18704,10 +18771,7 @@ fn render_match(
     let mut sprites = Vec::with_capacity(22);
     // Entretiempo (y descanso del alargue): los equipos se van al vestuario, así
     // que la cancha queda vacía detrás del panel.
-    let dressing_room = matches!(
-        engine.phase,
-        rb_sim::MatchPhase::HalfTime | rb_sim::MatchPhase::ExtraTimeBreak
-    );
+    let dressing_room = !players_visible_in(engine.phase);
     // Los sprites se arman equipo por equipo: los primeros son del local.
     let mut home_count = 0usize;
     let mut poses = Vec::with_capacity(22);
@@ -19048,6 +19112,16 @@ fn render_match(
     let hint = match_hud_hint(engine, profile, controls);
     let bottom = fb.height() as i32 - 19;
     text::draw_text(fb, 16, bottom, &hint, Color::rgb(230, 240, 235), 1);
+}
+
+/// ¿Se dibujan los jugadores en cancha en esta fase? En el entretiempo y en el
+/// descanso del alargue los equipos están en el vestuario: la cancha se ve vacía
+/// detrás del panel de pausa.
+fn players_visible_in(phase: MatchPhase) -> bool {
+    !matches!(
+        phase,
+        MatchPhase::HalfTime | MatchPhase::ExtraTimeBreak
+    )
 }
 
 /// Línea corta de ayuda del HUD del partido.
@@ -23935,6 +24009,20 @@ mod tests {
 
     /// Resolución de referencia para los tests de proyección de cámara.
     const VIEWPORT: (u32, u32) = (1280, 720);
+
+    #[test]
+    fn the_dressing_room_empties_the_pitch() {
+        assert!(players_visible_in(MatchPhase::Playing));
+        assert!(players_visible_in(MatchPhase::Kickoff { team: 0 }));
+        assert!(players_visible_in(MatchPhase::Restart {
+            kind: RestartKind::Corner,
+            team: 0,
+        }));
+        // En el entretiempo y en el descanso del alargue los equipos están en el
+        // vestuario: no se dibujan jugadores ni cursores.
+        assert!(!players_visible_in(MatchPhase::HalfTime));
+        assert!(!players_visible_in(MatchPhase::ExtraTimeBreak));
+    }
 
     #[test]
     fn key_to_char_maps_letters_and_symbols() {
