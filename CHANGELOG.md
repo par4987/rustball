@@ -1,6 +1,6 @@
 # Changelog · Rustball
 
-Evolución del proyecto a partir de su historial de git: **209 commits** entre el
+Evolución del proyecto a partir de su historial de git: **210 commits** entre el
 11 y el 23 de diciembre de 2026. Cada viñeta se puede rastrear a un commit (hash
 corto entre paréntesis); dentro de cada área el orden va de lo más viejo a lo
 más nuevo. Los commits que mezclaban varios frentes se citan completos en el
@@ -92,6 +92,17 @@ catálogo de documentos, en [docs/INDEX.md](docs/INDEX.md).
 - Cambios: se pueden pedir en cualquier momento y se ejecutan en la próxima
   interrupción; la escena muestra al que sale caminando a la banda y al que
   entra llegando desde ella a su puesto (cccfad7).
+- Bloque defensivo: la línea frena como máximo en el borde del área grande con
+  la pelota del rival (antes podía meterse hasta el arco), la trampa del
+  offside la empuja hasta la línea del balón o la mitad de cancha, y el bloque
+  se compacta por estilo (presión baja: volantes a pocos metros y delanteros
+  apenas más adelante; presión alta: bloque corto y adelantado) (5b73df5).
+- Remate de pelota parada con altura elegible (Ctrl/Q rasa, Shift colocado,
+  stick derecho fino) y mostrada en el panel; el vuelo apunta a la altura
+  buscada en la boca del arco (5b73df5).
+- Pases: el pase manual apunta al compañero alineado en vez de a un punto fijo
+  a 22 m (el balón pasaba de largo por encima) y el botón de pase siempre se
+  ejecuta (5b73df5).
 
 ### Reglas y arbitraje
 
@@ -127,6 +138,9 @@ catálogo de documentos, en [docs/INDEX.md](docs/INDEX.md).
 - Saque inicial (Ley 8): es un golpeo obligatorio, no una conducción. El
   ejecutor patea un pase (con humano en cancha, pelota parada con mira y 3 s)
   y no puede llevarse la pelota (cccfad7).
+- Tarjetas: la roja directa por barrida exige más que la velocidad de una
+  barrida común (antes casi cualquier plancha con falta era roja): 0,34 → 0,28
+  rojas por partido en la muestra del test y 0,13 en 120 partidos (5b73df5).
 
 ### IA, táctica y estrategia
 
@@ -209,6 +223,10 @@ catálogo de documentos, en [docs/INDEX.md](docs/INDEX.md).
 - Carteles publicitarios: se suman SubQ Savant y DeepSeek Harness a la rotación
   LED, con emblema propio y rótulo en dos líneas cuando el nombre no entra en
   una (cccfad7).
+- Entretiempo: los equipos se van a los vestuarios (cancha vacía, sin cursores)
+  y el panel de pausa se abre un instante después del silbato (5b73df5).
+- Reloj del HUD con minutos y segundos (`40:12`) y el descuento corriendo
+  (`46:35`) en vez de mostrar sólo el minuto (5b73df5).
 
 ### Audio y relato
 
@@ -301,6 +319,8 @@ catálogo de documentos, en [docs/INDEX.md](docs/INDEX.md).
 - Sustituciones en pausa: la pestaña ya no bloquea el pedido con el juego en
   marcha; el cambio queda pedido para la próxima interrupción y el panel
   muestra cuál (cccfad7).
+- Panel de pausa modernizado: chips de resumen y barras comparativas por
+  estadística, con la altura del remate en la pelota parada (5b73df5).
 
 ### Datos y contenido
 
@@ -453,6 +473,7 @@ versionan (ver `.gitignore`), así que no aparecen en el historial.
   (a48f6f9).
 - Docs: entrenamiento con los controles del partido y presión/barrida;
   contadores (2944 tests) (09d9978).
+- Contadores al día: 2960 tests (2772753).
 
 ### Pruebas y calidad
 
@@ -482,12 +503,13 @@ versionan (ver `.gitignore`), así que no aparecen en el historial.
 - Tests: los temporales van a `target/tmp` vía `rb_core::testing::tmp_root()` en
   vez de depender de `%TEMP%` (41e77e3).
 - Contadores al día: 2960 tests (cccfad7).
+- Contadores al día: 2969 tests (5b73df5).
 
 ## Estado
 
 - **Juego completo offline**, en Rust y con 8 crates propios (motor, datos,
   competiciones, render, audio, UI y app), sin motor externo. [STATUS.md](STATUS.md)
-  reporta 2960 tests, 938 equipos, 28 140 jugadores y 88 competiciones.
+  reporta 2969 tests, 938 equipos, 28 140 jugadores y 88 competiciones.
 - **Windows y Linux**: corre en Windows y, tras el port integrado en tres PRs
   (f50797e, ca38041, 8f650a4), en Linux con ventana, GPU, audio y gamepad; el
   detalle está en [docs/PORT_LINUX.md](docs/PORT_LINUX.md).
