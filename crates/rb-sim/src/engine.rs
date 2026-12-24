@@ -18793,6 +18793,62 @@ mod tests {
     }
 
     #[test]
+    fn a_forward_attacks_the_box_when_his_team_has_the_ball_upfield() {
+        let mut e = engine(CompetitionRules::standard(), 1204);
+        e.phase = MatchPhase::Playing;
+        let carrier = e.teams[0]
+            .on_pitch_indices()
+            .into_iter()
+            .find(|i| !e.teams[0].players[*i].is_goalkeeper())
+            .unwrap();
+        let forward = e.teams[0]
+            .on_pitch_indices()
+            .into_iter()
+            .filter(|i| *i != carrier)
+            .max_by(|a, b| {
+                box_attack_priority(e.teams[0].players[*b].position)
+                    .cmp(&box_attack_priority(e.teams[0].players[*a].position))
+            })
+            .unwrap();
+        let carrier_pos = Vec2::new(78.0, 12.0);
+        e.teams[0].players[carrier].pos = carrier_pos;
+        e.ball.pos = carrier_pos;
+        e.ball.owner = Some(PlayerRef {
+            team: 0,
+            player: carrier,
+        });
+        // La defensa rival, replegada a su área: la línea de offside deja pasar
+        // a los atacantes.
+        for p in e.teams[1].players.iter_mut() {
+            if p.on_pitch {
+                p.pos = Vec2::new(100.0, p.pos.y.clamp(5.0, 63.0));
+                p.target = p.pos;
+            }
+        }
+        let target = e.compute_target(0, forward, None, Some(0));
+        assert!(
+            e.pitch
+                .in_penalty_area(target, geometry::attacking_goal(1.0)),
+            "el delantero ocupa el área con el balón en el tercio ofensivo: {target:?}"
+        );
+        // Con la defensa rival adelantada, el atacante no se pasa de la línea
+        // de offside: espera habilitado en vez de regalar un offside.
+        for p in e.teams[1].players.iter_mut() {
+            if p.on_pitch {
+                p.pos = Vec2::new(76.0, p.pos.y);
+                p.target = p.pos;
+            }
+        }
+        let onside_target = e.compute_target(0, forward, None, Some(0));
+        let line = e.offside_line(0);
+        let dir = e.teams[0].attacking_dir;
+        assert!(
+            (onside_target.x - line) * dir <= 0.3,
+            "el atacante respeta la línea de offside ({line}): {onside_target:?}"
+        );
+    }
+
+    #[test]
     fn the_defensive_line_holds_at_the_box_instead_of_sitting_on_the_goal_line() {
         let mut e = engine(CompetitionRules::standard(), 1201);
         e.phase = MatchPhase::Playing;
