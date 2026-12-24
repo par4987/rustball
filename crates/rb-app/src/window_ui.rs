@@ -10194,7 +10194,7 @@ fn draw_pause_menu(
 
     match menu.view {
         PauseView::Main => {
-            draw_pause_main_cards(fb, theme, content_x, content_y, w - 64, menu.cursor);
+            draw_pause_main_cards(fb, theme, content_x, content_y, w - 64, h, menu.cursor);
         }
         PauseView::Strategy => draw_strategy_hub(
             fb,
@@ -10659,17 +10659,31 @@ const PAUSE_MAIN_DETAILS: [&str; 5] = [
 
 /// Menú principal de la pausa como tarjetas: título grande, una línea que dice
 /// qué hace cada opción y un filo de acento en la elegida.
+///
+/// Alto de las tarjetas para un alto de panel dado: las cinco opciones entran
+/// siempre, también en ventanas chicas (640x480), y en pantallas grandes
+/// quedan cómodas.
+fn pause_main_card_layout(panel_h: i32, content_y: i32) -> (i32, i32) {
+    let gap = 8;
+    let available = (panel_h - content_y - 24).max(5 * 24);
+    let card_h = ((available - gap * 4) / 5).clamp(24, 52);
+    (card_h, gap)
+}
+
 fn draw_pause_main_cards(
     fb: &mut Framebuffer,
     theme: &Theme,
     x: i32,
     y: i32,
     w: i32,
+    panel_h: i32,
     cursor: usize,
 ) {
     let items = PauseMenu::main_items();
-    let card_h = 52;
-    let gap = 10;
+    let (card_h, gap) = pause_main_card_layout(panel_h, y);
+    // En tarjetas bajas no entra la descripción: queda el título y el chevron.
+    let with_detail = card_h >= 40;
+    let title_y = if with_detail { 10 } else { (card_h - text::text_height(2)) / 2 };
     for (index, item) in items.iter().enumerate() {
         let card_y = y + index as i32 * (card_h + gap);
         let selected = index == cursor;
@@ -10700,28 +10714,30 @@ fn draw_pause_main_cards(
         text::draw_text(
             fb,
             x + 22,
-            card_y + 10,
+            card_y + title_y,
             item,
             if selected { theme.text } else { theme.dim },
             2,
         );
-        text::draw_text(
-            fb,
-            x + 22,
-            card_y + 32,
-            &text::truncate(
-                PAUSE_MAIN_DETAILS.get(index).copied().unwrap_or(""),
-                w - 70,
+        if with_detail {
+            text::draw_text(
+                fb,
+                x + 22,
+                card_y + 32,
+                &text::truncate(
+                    PAUSE_MAIN_DETAILS.get(index).copied().unwrap_or(""),
+                    w - 70,
+                    1,
+                ),
+                if selected { theme.accent } else { theme.dim.shade(0.85) },
                 1,
-            ),
-            if selected { theme.accent } else { theme.dim.shade(0.85) },
-            1,
-        );
+            );
+        }
         // Chevron a la derecha: invita a entrar.
         text::draw_text(
             fb,
             x + w - 26,
-            card_y + 18,
+            card_y + (card_h - text::text_height(2)) / 2,
             ">",
             if selected { theme.accent } else { theme.dim },
             2,
@@ -24235,6 +24251,24 @@ mod tests {
         // Y no se escribe nada más allá del alto máximo.
         let beyond = (10..410).any(|x| fb.get_pixel(x, 10 + 5 * 28) != Some(background));
         assert!(!beyond, "no se dibuja fuera del alto disponible");
+    }
+
+    #[test]
+    fn the_pause_cards_fit_every_window_size() {
+        for (width, height) in [(640, 480), (800, 600), (1280, 720), (1920, 1080)] {
+            let (_, _, _, panel_h) = pause_panel_rect_for(width, height);
+            // El contenido empieza 104 px debajo del panel (mismo valor que en
+            // `draw_pause_menu`).
+            let (card_h, gap) = pause_main_card_layout(panel_h, 104);
+            let last_bottom = 104 + 4 * (card_h + gap) + card_h;
+            assert!(
+                last_bottom <= panel_h - 8,
+                "{width}x{height}: la última tarjeta termina en {last_bottom} y el panel mide {panel_h}"
+            );
+            assert!(card_h >= 24, "{width}x{height}: tarjeta legible ({card_h})");
+        }
+        // En una ventana grande la tarjeta usa el alto cómodo.
+        assert_eq!(pause_main_card_layout(504, 104).0, 52);
     }
 
     #[test]
