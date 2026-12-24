@@ -10559,6 +10559,10 @@ impl MatchEngine {
 
     /// Remate completo. `spread_scale` achica el error de puntería: un penal es
     /// un gesto practicado y no debe repartir como un remate en carrera.
+    // Silencio deliberado: los siete datos del remate (origen, distancia,
+    // potencia, mira, tipo, dispersión y altura) viajan juntos y agruparlos en
+    // una estructura sólo agregaría un envoltorio en cada llamada.
+    #[allow(clippy::too_many_arguments)]
     fn shoot_aimed_kind(
         &mut self,
         owner: PlayerRef,
