@@ -9,7 +9,7 @@ acompaña a cada número.
 
 | Comprobación | Resultado |
 |---|---|
-| `cargo test --workspace --offline -- --list` | **2.974 tests** listados · 24/12/2026 |
+| `cargo test --workspace --offline -- --list` | **2.975 tests** listados · 24/12/2026 |
 | `cargo test --workspace --release --offline` | **OK**: la suite completa también pasa en release (sin aserciones de debug ni chequeo de overflow) · 20/12/2026 |
 | `cargo run -p rb-app --offline -- demo` | `Temporada 2026 · 938 equipos · 28140 jugadores · 88 competiciones` · Validación: OK · 21/12/2026 |
 | `cargo run -p rb-app --offline -- snapshot target\shots_final` | **239 capturas BMP** en la raíz (menú, remapeo de botones del joystick, partido, HUD, tácticas, playbook, pelota parada, festejo, resumen con sus 5 pestañas, 13 cámaras y 3D) más una secuencia de 40 cuadros en `motion/` · 21/12/2026 |
@@ -27,8 +27,8 @@ La suite completa se corre con `cargo test --workspace --offline`.
 | `rb-render` | 401 |
 | `rb-audio` | 321 |
 | `rb-ui` | 518 |
-| `rb-app` | 490 |
-| **total** | **2.974** |
+| `rb-app` | 491 |
+| **total** | **2.975** |
 
 ## Crates (8)
 

@@ -10159,34 +10159,30 @@ fn draw_pause_menu(
             color,
         )
     };
-    let mut chip_x = x + 28;
+    // Los chips se encadenan mientras entren en el ancho del panel: en ventanas
+    // chicas se dejan los últimos fuera en vez de dibujarlos fuera del borde.
+    let mut chips: Vec<(String, Color)> = Vec::with_capacity(4);
     for team in 0..2 {
         let (label, color) = momentum_chip(engine.momentum(team));
-        chip_x = draw_chip(
-            fb,
-            theme,
-            chip_x,
-            y + 66,
-            &format!("{} {label}", engine.teams[team].short_name),
-            color,
-        );
+        chips.push((format!("{} {label}", engine.teams[team].short_name), color));
     }
-    chip_x = draw_chip(
-        fb,
-        theme,
-        chip_x,
-        y + 66,
-        &format!("Posesión {:.0}/{:.0}", possession[0], possession[1]),
+    chips.push((
+        format!("Posesión {:.0}/{:.0}", possession[0], possession[1]),
         theme.accent,
-    );
-    let _ = draw_chip(
-        fb,
-        theme,
-        chip_x,
-        y + 66,
-        &format!("Tiros {}/{}", stats.shots[0], stats.shots[1]),
+    ));
+    chips.push((
+        format!("Tiros {}/{}", stats.shots[0], stats.shots[1]),
         theme.accent,
-    );
+    ));
+    let chips_right = x + w - 28;
+    let mut chip_x = x + 28;
+    for (label, color) in chips {
+        let chip_w = text::text_width(&label, 1) + 20;
+        if chip_x + chip_w > chips_right {
+            break;
+        }
+        chip_x = draw_chip(fb, theme, chip_x, y + 66, &label, color);
+    }
 
     let content_x = x + 32;
     let content_y = y + 104;
@@ -24269,6 +24265,42 @@ mod tests {
         }
         // En una ventana grande la tarjeta usa el alto cómodo.
         assert_eq!(pause_main_card_layout(504, 104).0, 52);
+    }
+
+    #[test]
+    fn pause_chips_stay_inside_the_panel_in_small_windows() {
+        let mut fb = Framebuffer::new(640, 480);
+        let engine = engine_for_pause();
+        let menu = PauseMenu::new();
+        let theme = menu_theme();
+        fb.clear(theme.background);
+        draw_pause_menu(
+            &mut fb,
+            &engine,
+            &menu,
+            &theme,
+            ControlProfile::default(),
+            &rb_ui::MultiplayerSetup::default(),
+        );
+        let (px, py, pw, _ph) = pause_panel_rect_for(640, 480);
+        let right = px + pw;
+        // La banda de chips: nada pintado a la derecha del panel.
+        let mut painted = false;
+        for y in (py + 66)..(py + 86) {
+            for x in (right + 1)..640 {
+                assert_eq!(
+                    fb.get_pixel(x, y),
+                    Some(theme.background),
+                    "chip fuera del panel en ({x},{y})"
+                );
+            }
+            for x in (px + 28)..right {
+                if fb.get_pixel(x, y) != Some(theme.background) {
+                    painted = true;
+                }
+            }
+        }
+        assert!(painted, "algún chip se dibujó dentro del panel");
     }
 
     #[test]
