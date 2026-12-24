@@ -10451,10 +10451,11 @@ fn draw_pause_menu(
                 content_y + 34,
                 &text::truncate(
                     &format!(
-                        "MOMENTO {} {} {:+.2}",
+                        "MOMENTO {} {}",
                         engine.teams[team].short_name,
-                        crate::match_data::MatchDataSnapshot::arrow(data.momentum[team]),
-                        data.momentum[team]
+                        crate::match_data::MatchDataSnapshot::momentum_text(
+                            data.momentum[team]
+                        )
                     ),
                     column_w,
                     1,
