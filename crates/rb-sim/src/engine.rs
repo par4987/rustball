@@ -3687,7 +3687,8 @@ impl MatchEngine {
     // Reinicios y fases
     // ---------------------------------------------------------------------
 
-    /// Espera (segundos de juego) antes de ejecutar un reinicio. En el fútbol
+    /// Espera (segundos reales, sin correr el reloj de juego) antes de ejecutar
+    /// un reinicio: es el tiempo de decisión del humano o de la IA. En el fútbol
     /// reducido los saques y córners se juegan rápido.
     fn restart_wait(&self, kind: RestartKind) -> f32 {
         let base = match kind {
