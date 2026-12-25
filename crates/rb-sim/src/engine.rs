@@ -20502,33 +20502,46 @@ mod tests {
 
     #[test]
     fn nobody_crosses_the_halfway_line_before_the_kickoff_is_taken() {
+        // El saque inicial es juego vivo: la regla de la Ley 8 se cumple en el
+        // momento del golpeo (el acomodo previo), no con una ventana de espera.
         let mut e = engine(CompetitionRules::standard(), 607);
         assert!(e.set_human_team(Some(0)));
         e.begin_restart(RestartKind::Kickoff, 0, geometry::CENTER);
         let mut guard = 0;
-        while e.set_piece_state().is_none() && guard < 600 {
+        while matches!(
+            e.phase,
+            MatchPhase::Kickoff { .. } | MatchPhase::Restart { .. }
+        ) && guard < 600
+        {
             e.fixed_update();
             guard += 1;
-        }
-        assert!(e.set_piece_state().is_some(), "ventana de saque inicial");
-        let taker = e.set_piece.as_ref().map(|piece| piece.taker).unwrap();
-        // Durante toda la ventana nadie cruza la línea media (salvo el que saca).
-        for _ in 0..120 {
-            e.fixed_update();
+            // Mientras no se golpeó el balón, nadie cruza la línea media.
             for t in 0..2 {
-                for (i, p) in e.teams[t].players.iter().enumerate() {
-                    if !p.on_pitch || p.sent_off || (t == 0 && i == taker) {
-                        continue;
-                    }
+                for p in e
+                    .teams[t]
+                    .players
+                    .iter()
+                    .filter(|p| p.on_pitch && !p.sent_off)
+                {
                     let dir = e.teams[t].attacking_dir;
                     assert!(
                         (p.pos.x - e.pitch.center().x) * dir <= 0.7,
-                        "equipo {t} jugador {i} cruzó la línea media antes del saque: {:?}",
+                        "equipo {t} cruzó la línea media antes del saque: {:?}",
                         p.pos
                     );
                 }
             }
         }
+        assert!(
+            matches!(e.phase, MatchPhase::Playing),
+            "el saque inicial se ejecuta: {:?}",
+            e.phase
+        );
+        // Ya en juego, el que saca tiene el balón bajo control (juego vivo).
+        assert!(
+            e.ball.owner.is_some(),
+            "el saque inicial deja el balón en juego bajo control"
+        );
     }
 
     #[test]

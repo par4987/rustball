@@ -492,12 +492,15 @@ pub mod pes2 {
 }
 
 /// Dirección del stick derecho según la tecla (`T/G/F/H`), si es una de ellas.
+///
+/// Los dos perfiles PES usan las mismas teclas para el stick derecho, así que
+/// alcanza con las constantes del Tipo 1.
 pub fn right_stick_from_key(key: Key) -> Option<MoveAxes> {
     match key {
-        pes::RS_UP | pes2::RS_UP => Some(MoveAxes { x: 0, y: 1 }),
-        pes::RS_DOWN | pes2::RS_DOWN => Some(MoveAxes { x: 0, y: -1 }),
-        pes::RS_LEFT | pes2::RS_LEFT => Some(MoveAxes { x: -1, y: 0 }),
-        pes::RS_RIGHT | pes2::RS_RIGHT => Some(MoveAxes { x: 1, y: 0 }),
+        pes::RS_UP => Some(MoveAxes { x: 0, y: 1 }),
+        pes::RS_DOWN => Some(MoveAxes { x: 0, y: -1 }),
+        pes::RS_LEFT => Some(MoveAxes { x: -1, y: 0 }),
+        pes::RS_RIGHT => Some(MoveAxes { x: 1, y: 0 }),
         _ => None,
     }
 }
