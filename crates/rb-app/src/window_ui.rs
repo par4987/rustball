@@ -33,7 +33,7 @@ use rb_sim::geometry::{GOAL_WIDTH, PITCH_LENGTH, PITCH_WIDTH};
 use rb_sim::{
     KeeperAction, MatchConfig, MatchEngine, MatchEvent, MatchEventKind, MatchPhase, MatchPlayer,
     MatchScore, PlayInstruction, PlayKey, PlayKind, PlayRole, PlayerInput, RestartKind,
-    SetPieceAction, SetPlay,
+    SetPlay,
 };
 // La tarjeta del partido no es la tarjeta de los menús (`rb_ui::hub::CardKind`).
 use rb_sim::{CardKind as MatchCardKind, CardReason};
