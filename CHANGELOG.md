@@ -1,6 +1,6 @@
 # Changelog · Rustball
 
-Evolución del proyecto a partir de su historial de git: **233 commits** entre el
+Evolución del proyecto a partir de su historial de git: **235 commits** entre el
 11 y el 23 de diciembre de 2026. Cada viñeta se puede rastrear a un commit (hash
 corto entre paréntesis); dentro de cada área el orden va de lo más viejo a lo
 más nuevo. Los commits que mezclaban varios frentes se citan completos en el
@@ -523,6 +523,9 @@ versionan (ver `.gitignore`), así que no aparecen en el historial.
   vez de depender de `%TEMP%` (41e77e3).
 - Contadores al día: 2960 tests (cccfad7).
 - Contadores al día: 2969 tests (5b73df5).
+- Playbook: los tests arman el córner con `begin_restart` (ahora público) en vez
+  de esperar que el partido lo regale (49a842c).
+- Contadores tras la integración del parche externo: 2958 tests (e6cf61d).
 - Test de ataque al área: el delantero ocupa el área con el balón adelante y
   respeta la línea de offside con la defensa adelantada (14f1d8b).
 - Clippy limpio: silencio deliberado en `shoot_aimed_kind` (06ad768).
