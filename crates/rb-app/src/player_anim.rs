@@ -103,9 +103,19 @@ impl PoseContext {
             SimPose::Dive => (player.dive_timer / 0.4).clamp(0.0, 1.0),
             _ => 0.0,
         };
+        // La estirada del arquero tiene su propia dirección (la elige en el
+        // penal o la elige el motor al tirarse); si no la tiene, se estira
+        // hacia el balón. Antes usaba siempre al balón y, con el arquero
+        // mirando al campo, el lado de la estirada no se notaba.
         let dive_world = match pose {
             SimPose::Slide => player.slide_dir.normalized_or(facing),
-            SimPose::Dive => (ball - player.pos).normalized_or(facing),
+            SimPose::Dive => {
+                if player.dive_dir.length_sq() > 1e-4 {
+                    player.dive_dir.normalized_or(facing)
+                } else {
+                    (ball - player.pos).normalized_or(facing)
+                }
+            }
             _ => Vec2::ZERO,
         };
         // El modelo local mira hacia +x: su eje lateral es `perp(facing)`.
@@ -652,6 +662,16 @@ mod tests {
             (context.action - 0.5).abs() < 0.01,
             "acción {}",
             context.action
+        );
+        // La estirada con dirección propia (un penal al palo) marca el lado
+        // aunque el balón quede al frente: la dirección del buceo manda.
+        player.dive_dir = Vec2::new(0.0, 1.0);
+        let ball_in_front = player.pos + Vec2::new(5.0, 0.0);
+        let context = PoseContext::from_player(player, ball_in_front);
+        assert!(
+            context.dive_side > 0.9,
+            "lado de la estirada dirigida: {}",
+            context.dive_side
         );
     }
 

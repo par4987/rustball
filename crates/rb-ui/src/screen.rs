@@ -926,6 +926,9 @@ pub struct AppState {
     pub profile_dirty: bool,
     pub quit_requested: bool,
     seed: u64,
+    /// Ranura seleccionada en la pantalla de controles multijugador para
+    /// cambiar su equipo (Local/Visitante), estilo PES.
+    pub controls_selected_slot: Option<usize>,
 }
 
 impl AppState {
@@ -978,6 +981,7 @@ impl AppState {
             profile_dirty: false,
             quit_requested: false,
             seed: 0x2017_0001,
+            controls_selected_slot: None,
         };
         let teams: Vec<TeamId> = state.world.teams.keys().copied().collect();
         state.friendly_home = teams.first().copied();
