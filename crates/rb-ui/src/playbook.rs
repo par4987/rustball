@@ -1642,20 +1642,19 @@ mod tests {
                 .unwrap();
         }
         engine.set_play_button(0, seed_button);
-        let mut corner = false;
-        for _ in 0..40_000 {
+        // Se arma el córner directo en vez de esperar a que el partido lo
+        // regale: el motor entra en la ventana de decisión con la jugada
+        // preparada y el test no depende del azar del juego.
+        engine.begin_restart(rb_sim::RestartKind::Corner, 0, Vec2::new(0.0, 0.0));
+        for _ in 0..900 {
             engine.step(1.0 / 60.0);
-            // Sólo el córner a favor del equipo 0: el rival también es humano y
-            // puede tener el primer córner, y entonces no hay jugada armada.
             if engine.set_piece_kind() == Some(rb_sim::RestartKind::Corner)
                 && engine.active_play_info().is_some()
             {
-                corner = true;
-                break;
+                return engine;
             }
         }
-        assert!(corner, "no llegó un córner en el tiempo de prueba");
-        engine
+        panic!("no llegó un córner en el tiempo de prueba");
     }
 
     // -- biblioteca ------------------------------------------------------
@@ -1869,7 +1868,6 @@ mod tests {
     // -- HUD y disparo ---------------------------------------------------
 
     #[test]
-    #[ignore = "la pelota parada humana ya no abre la ventana modal: el helper corner_engine espera un córner del partido que no llega; adaptar cuando haya un hook público para armar el córner"]
     fn hud_shows_context_and_assigned_buttons() {
         let engine = corner_engine(1);
         let hud = PlaybookHud::from_engine(&engine, 0).expect("córner en curso");
@@ -1889,7 +1887,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "la pelota parada humana ya no abre la ventana modal: el helper corner_engine espera un córner del partido que no llega; adaptar cuando haya un hook público para armar el córner"]
     fn triggering_a_button_switches_the_armed_play_without_shooting() {
         let mut engine = corner_engine(1);
         assert_eq!(engine.play_button(0), 1);
@@ -1908,7 +1905,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "la pelota parada humana ya no abre la ventana modal: el helper corner_engine espera un córner del partido que no llega; adaptar cuando haya un hook público para armar el córner"]
     fn trigger_uses_the_context_zone() {
         let mut engine = corner_engine(1);
         let hud = PlaybookHud::from_engine(&engine, 0).expect("córner en curso");

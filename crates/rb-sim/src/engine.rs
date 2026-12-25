@@ -3748,7 +3748,13 @@ impl MatchEngine {
         }
     }
 
-    fn begin_restart(&mut self, kind: RestartKind, team: usize, spot: Vec2) {
+    /// Arma un reinicio en `spot` para `team`: acomodo de los jugadores, jugada
+    /// preparada y espera de ejecución (o ventana de decisión del humano).
+    ///
+    /// Es público porque también se usa fuera del flujo del partido: tests de
+    /// la UI y capturas de QA necesitan poner el motor en un córner o un tiro
+    /// libre sin depender de que el partido lo regale.
+    pub fn begin_restart(&mut self, kind: RestartKind, team: usize, spot: Vec2) {
         // El partido ya terminó (por ejemplo, abandono por Ley 3 tras una
         // expulsión): un reinicio posterior no debe reabrir la fase ni mover
         // jugadores. Sin este guard, el `begin_restart` que sigue al cobro de la
