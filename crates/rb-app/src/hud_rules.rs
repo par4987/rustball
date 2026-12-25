@@ -8,8 +8,6 @@
 use rb_render::{text, CardTally, Color, ControlledPlayer, Framebuffer, HudEvent, HudState};
 use rb_sim::{GoalDisallowedReason, MatchEngine, MatchEventKind};
 
-use crate::controls::ControlProfile;
-
 /// Segundos que vive una línea del feed antes de desaparecer.
 pub const FEED_LIFETIME: f32 = 9.0;
 /// Líneas del feed que se dibujan a la vez.
@@ -410,141 +408,6 @@ pub fn timer_color(fraction: f32) -> Color {
         Color::rgb(240, 80, 60)
     }
 }
-
-/// Dibuja el panel de decisión de una pelota parada humana.
-///
-/// El panel muestra la jugada, quién la ejecuta, la mira, la potencia, las
-/// opciones y las teclas de cada dispositivo. El dibujo y la lógica viven en
-/// [`crate::setpiece_ui`], compartidos con las capturas de QA.
-///
-/// `charge` es la potencia que se está cargando en este instante (0 si no se
-/// mantiene el botón de remate): se muestra en lugar de la última confirmada.
-#[allow(dead_code)] // Atajo para tests y capturas: el partido pasa los dispositivos reales.
-pub fn draw_set_piece_hud(
-    fb: &mut Framebuffer,
-    engine: &MatchEngine,
-    profile: ControlProfile,
-    charge: f32,
-) {
-    draw_set_piece_hud_with_devices(
-        fb,
-        engine,
-        profile,
-        charge,
-        crate::setpiece_ui::SetPieceDevices::all(),
-    );
-}
-
-/// Igual que [`draw_set_piece_hud`] pero indicando qué dispositivos están
-/// conectados (teclado, mouse, gamepad) para mostrar sus teclas.
-pub fn draw_set_piece_hud_with_devices(
-    fb: &mut Framebuffer,
-    engine: &MatchEngine,
-    profile: ControlProfile,
-    charge: f32,
-    devices: crate::setpiece_ui::SetPieceDevices,
-) {
-    let Some(view) = crate::setpiece_ui::SetPieceView::from_engine(
-        engine,
-        engine.human_team(),
-        charge,
-        devices,
-    ) else {
-        return;
-    };
-    let actions: Vec<rb_sim::SetPieceAction> =
-        view.options.iter().map(|option| option.action).collect();
-    let layout = crate::setpiece_ui::layout(
-        fb.width() as i32,
-        fb.height() as i32,
-        view.role == crate::setpiece_ui::SetPieceRoleView::Keeper,
-        &actions,
-        view.power_matters,
-    );
-    crate::setpiece_ui::draw(fb, &view, &layout, profile);
-}
-
-/// Rectángulo del panel de pelota parada `(x, y, ancho, alto)`, si hay uno.
-///
-/// El panel se dibuja opaco encima de la escena: la capa de ventana lo usa
-/// para no dejar que las figuras 3D se pinten encima (en el camino GPU las
-/// mallas se presentan después del framebuffer 2D).
-pub fn set_piece_panel_rect(
-    engine: &MatchEngine,
-    _profile: ControlProfile,
-    devices: crate::setpiece_ui::SetPieceDevices,
-    width: i32,
-    height: i32,
-) -> Option<(i32, i32, i32, i32)> {
-    let view = crate::setpiece_ui::SetPieceView::from_engine(
-        engine,
-        engine.human_team(),
-        0.0,
-        devices,
-    )?;
-    let actions: Vec<rb_sim::SetPieceAction> =
-        view.options.iter().map(|option| option.action).collect();
-    let layout = crate::setpiece_ui::layout(
-        width,
-        height,
-        view.role == crate::setpiece_ui::SetPieceRoleView::Keeper,
-        &actions,
-        view.power_matters,
-    );
-    let panel = layout.panel;
-    Some((
-        panel.min.x as i32,
-        panel.min.y as i32,
-        panel.width() as i32,
-        panel.height() as i32,
-    ))
-}
-
-/// Ayuda de pie del HUD durante una pelota parada (reemplaza la genérica).
-pub fn set_piece_hint(
-    engine: &MatchEngine,
-    profile: ControlProfile,
-    devices: crate::setpiece_ui::SetPieceDevices,
-) -> Option<String> {
-    use crate::setpiece_ui::{SetPieceRoleView, SetPieceView};
-    let view = SetPieceView::from_engine(engine, engine.human_team(), 0.0, devices)?;
-    let move_label = profile.move_label();
-    Some(match view.role {
-        SetPieceRoleView::Keeper => format!(
-            "Penal (arquero): {move_label} o stick elegir palo · Palo: {} · Esc pausa",
-            view.zone_label
-        ),
-        SetPieceRoleView::Shooter => {
-            // Las teclas son las mismas del chip de cada opción del panel.
-            let keys: Vec<String> = view
-                .options
-                .iter()
-                .map(|option| {
-                    format!(
-                        "{} {}",
-                        devices.option_key_label(profile, option.action),
-                        option.label
-                    )
-                })
-                .collect();
-            // Altura del remate: modificadores del remate (o stick derecho).
-            let height = if view.has_shot() {
-                let modifiers = match profile {
-                    ControlProfile::Classic => "Ctrl/Shift",
-                    ControlProfile::Pes => "Q/Shift",
-                };
-                format!(" · {modifiers} o stick der. altura ({})", view.height_label())
-            } else {
-                String::new()
-            };
-            format!(
-                "{move_label} apuntar · {}{height} · Esc pausa",
-                keys.join(" · ")
-            )
-        }
-    })
-}
-
 /// Cartel breve mientras el penal rematado está en ejecución.
 pub fn draw_penalty_execution(fb: &mut Framebuffer, engine: &MatchEngine) {
     if !engine.penalty_in_play() {
@@ -823,26 +686,6 @@ mod tests {
         assert_eq!(timer_color(-1.0), Color::rgb(240, 80, 60));
     }
 
-    #[test]
-    fn set_piece_hud_draws_for_shooter_and_keeper() {
-        // Pateador humano.
-        let engine = penalty_engine(0);
-        let mut fb = Framebuffer::new(1280, 720);
-        fb.clear(Color::BLACK);
-        draw_set_piece_hud(&mut fb, &engine, ControlProfile::Classic, 0.0);
-        assert!(fb.pixels().iter().any(|pixel| *pixel != 0), "el panel dibuja");
-        // Arquero humano.
-        let mut keeper = penalty_engine(1);
-        keeper.apply_input(rb_sim::PlayerInput::move_towards(
-            rb_core::math::Vec2::new(0.0, 1.0),
-        ));
-        keeper.step(1.0 / 60.0);
-        let mut keeper_fb = Framebuffer::new(1280, 720);
-        keeper_fb.clear(Color::BLACK);
-        draw_set_piece_hud(&mut keeper_fb, &keeper, ControlProfile::Pes, 0.0);
-        assert!(keeper_fb.pixels().iter().any(|pixel| *pixel != 0));
-        assert_ne!(fb.pixels(), keeper_fb.pixels(), "pateador y arquero no son el mismo panel");
-    }
 
     #[test]
     fn penalty_result_and_execution_draw_without_window() {
@@ -881,49 +724,7 @@ mod tests {
         assert!(playing.pixels().iter().any(|pixel| *pixel != 0));
     }
 
-    #[test]
-    fn set_piece_hint_describes_role_and_keys() {
-        let shooter = penalty_engine(0);
-        let hint =
-            set_piece_hint(&shooter, ControlProfile::Classic, crate::setpiece_ui::SetPieceDevices::all())
-                .expect("hay penal");
-        assert!(hint.contains('J') && hint.contains("Rematar"), "{hint}");
-        let keeper = penalty_engine(1);
-        let hint =
-            set_piece_hint(&keeper, ControlProfile::Pes, crate::setpiece_ui::SetPieceDevices::all())
-                .expect("hay penal");
-        assert!(hint.contains("arquero") && hint.contains("palo"), "{hint}");
-    }
 
-    #[test]
-    fn subtitles_never_overlap_the_set_piece_panel() {
-        let engine = penalty_engine(0);
-        let profile = ControlProfile::Classic;
-        let devices = crate::setpiece_ui::SetPieceDevices::all();
-        for (width, height) in [(640, 360), (1280, 720), (1920, 1080)] {
-            let panel = set_piece_panel_rect(&engine, profile, devices, width, height)
-                .expect("panel de pelota parada");
-            let fb = Framebuffer::new(width as usize, height as usize);
-            let mut feed = crate::match_wire::SubtitleFeed::default();
-            let mut subtitle = crate::match_wire::Subtitle::new(
-                "Un centro al área",
-                rb_audio::NarrativeCategory::Style,
-            );
-            subtitle.age = 0.5;
-            feed.push(subtitle);
-            let settings = crate::match_wire::CommentarySettings::default();
-            let (x, y, w, h) =
-                crate::match_wire::subtitles_rect(&fb, &feed, settings, Some(panel.1))
-                    .expect("subtítulo visible");
-            let overlap_x = x < panel.0 + panel.2 && x + w > panel.0;
-            let overlap_y = y < panel.1 + panel.3 && y + h > panel.1;
-            assert!(
-                !(overlap_x && overlap_y),
-                "{width}x{height}: subtítulos {y}+{h} pisan el panel {panel:?}"
-            );
-            assert!(y >= 0, "{width}x{height}: subtítulo fuera de pantalla");
-        }
-    }
 
     #[test]
     fn fill_hud_brings_controlled_player_cards_and_event() {

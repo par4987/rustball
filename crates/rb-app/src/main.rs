@@ -19,7 +19,6 @@ mod player_layers;
 mod player_model;
 mod player_rig;
 mod scene3d;
-mod setpiece_ui;
 mod summary_data;
 mod team_card;
 mod window_ui;

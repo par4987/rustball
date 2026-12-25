@@ -253,10 +253,8 @@ impl MatchEngine {
                     let near_sign = if ball.y >= goal.y { 1.0 } else { -1.0 };
                     let far_post =
                         Vec2::new(goal.x, goal.y - near_sign * self.pitch.goal_width / 2.0);
-                    // Sobre la línea, dos tercios hacia el palo lejano, y medio
-                    // paso al frente para achicar apenas el ángulo.
-                    let mut spot = goal.lerp(far_post, 0.6);
-                    spot.x += dir * 0.35;
+                    // Sobre la línea, dos tercios hacia el palo lejano.
+                    let spot = goal.lerp(far_post, 0.6);
                     return self.pitch.clamp_to_pitch(spot);
                 }
             }
@@ -456,10 +454,11 @@ impl MatchEngine {
         let p = &self.teams[team].players[index];
         let ball = self.ball.pos;
         let near_sign = if ball.y >= goal.y { 1.0 } else { -1.0 };
-        let near_post = Vec2::new(goal.x, goal.y + near_sign * self.pitch.goal_width / 2.0);
-        let far_post = Vec2::new(goal.x, goal.y - near_sign * self.pitch.goal_width / 2.0);
-        // Punto base: bisectriz pegada a la línea, dentro del área chica.
-        let mut home = crate::spatial::keeper_bisector(ball, goal, near_post, far_post, 0.8);
+        // Punto base: centrado sobre la boca, apenas adelantado y levemente
+        // volcado al palo lejano del córner (PES). El primer palo lo cubren
+        // los marcadores, así que el arquero tapa el espacio libre donde el
+        // centro rara vez encuentra a un defensor.
+        let mut home = Vec2::new(goal.x - dir * 1.2, goal.y - near_sign * 1.0);
         home.y = home.y.clamp(goal.y - 4.0, goal.y + 4.0);
         let home = self.pitch.clamp_to_pitch(home);
         // Salida sólo si el balón va a caer a su alcance y llega antes: mismo
@@ -565,6 +564,17 @@ impl MatchEngine {
         let goal = self.pitch.goal_center(self.defending_goal_side(team));
         let pos = self.teams[team].players[keeper].pos;
         let dir = self.teams[team].attacking_dir;
+        Self::keeper_field_facing_at(goal, dir, pos, wanted)
+    }
+
+    /// Variante pura de [`Self::keeper_field_facing`] para usarla desde el
+    /// movimiento con la posición ya calculada (sin préstamo del jugador).
+    pub(super) fn keeper_field_facing_at(
+        goal: Vec2,
+        dir: f32,
+        pos: Vec2,
+        wanted: Vec2,
+    ) -> Vec2 {
         let to_field = (pos - goal)
             .normalized_or(Vec2::new(dir, 0.0));
         let wanted = wanted.normalized_or(to_field);
@@ -968,6 +978,57 @@ mod tests {
         // La estirada va más rápido que correr: invariante de diseño que se
         // verifica al compilar, no en tiempo de ejecución.
         const { assert!(DIVE_SPEED_FACTOR > 1.0) };
+    }
+
+    #[test]
+    fn a_retreating_keeper_still_faces_the_field() {
+        let mut e = engine(21);
+        let gk = keeper(&e, 0);
+        let goal = geometry::goal_center(geometry::defending_goal(1.0));
+        // El arquero retrocede hacia su propio arco.
+        e.teams[0].players[gk].pos = Vec2::new(goal.x + 6.0, goal.y);
+        e.teams[0].players[gk].target = goal + Vec2::new(2.0, 0.0);
+        e.teams[0].players[gk].vel = Vec2::new(-4.0, 0.0);
+        e.teams[0].players[gk].facing = Vec2::X;
+        for _ in 0..60 {
+            e.move_players(1.0 / 60.0, 1.0 / 60.0);
+            let p = &e.teams[0].players[gk];
+            assert!(
+                p.facing.x > 0.2,
+                "retrocede sin mirar su propio arco: {:?}",
+                p.facing
+            );
+        }
+        let p = &e.teams[0].players[gk];
+        assert!(p.pos.x < 5.0, "igual retrocede hacia su arco: {:?}", p.pos);
+    }
+
+    #[test]
+    fn a_diriless_dive_stretches_in_place_facing_the_field() {
+        let mut e = engine(22);
+        let gk = keeper(&e, 0);
+        let goal = geometry::goal_center(geometry::defending_goal(1.0));
+        let start = Vec2::new(goal.x + 3.0, goal.y);
+        e.teams[0].players[gk].pos = start;
+        e.teams[0].players[gk].facing = Vec2::X;
+        e.teams[0].players[gk].dive_timer = 0.45;
+        // Estirada sin dirección (atajada al cuerpo, palo no elegido): el
+        // arquero no avanza hacia donde mira.
+        for _ in 0..27 {
+            e.move_players(1.0 / 60.0, 1.0 / 60.0);
+            let p = &e.teams[0].players[gk];
+            assert!(
+                p.facing.x > 0.2,
+                "la estirada no lo deja de espaldas: {:?}",
+                p.facing
+            );
+        }
+        let p = &e.teams[0].players[gk];
+        assert!(
+            p.pos.distance(start) < 0.2,
+            "sin dirección la estirada no lo arrastra: {:?}",
+            p.pos
+        );
     }
 
     #[test]

@@ -257,6 +257,10 @@ pub struct MultiplayerSetup {
     slots: [bool; GAMEPAD_SLOTS],
     /// Ranura XInput asignada a cada mando de jugador, si hay una conectada.
     pad_slots: [Option<usize>; MAX_GAMEPADS],
+    /// Equipo al que juega cada ranura humana (0 = local, 1 = visitante).
+    /// Se inicializa desde los asientos del modo y puede cambiarse por ranura
+    /// con [`Self::set_team`], como en PES.
+    slot_teams: [Option<usize>; MAX_HUMAN_SLOTS],
 }
 
 impl Default for MultiplayerSetup {
@@ -272,6 +276,10 @@ impl MultiplayerSetup {
         for seat in mode.seats() {
             devices[seat.slot] = Some(SlotDevice::ALL[seat.slot.min(SlotDevice::ALL.len() - 1)]);
         }
+        let mut slot_teams = [None; MAX_HUMAN_SLOTS];
+        for seat in mode.seats() {
+            slot_teams[seat.slot] = Some(seat.team);
+        }
         let mut setup = Self {
             mode,
             devices,
@@ -279,6 +287,7 @@ impl MultiplayerSetup {
             // que realmente detecta.
             slots: [true, true, false, false],
             pad_slots: [None; MAX_GAMEPADS],
+            slot_teams,
         };
         setup.assign_pads();
         setup
@@ -302,6 +311,9 @@ impl MultiplayerSetup {
             if self.devices[seat.slot].is_none() {
                 self.devices[seat.slot] = self.first_free_device();
             }
+            // El equipo de la ranura se toma del asiento del modo, a menos que
+            // el usuario lo haya cambiado previamente con set_team.
+            self.slot_teams[seat.slot] = Some(seat.team);
         }
     }
 
@@ -311,6 +323,31 @@ impl MultiplayerSetup {
 
     pub fn device(&self, slot: usize) -> Option<SlotDevice> {
         self.devices.get(slot).copied().flatten()
+    }
+
+    /// Equipo al que juega la ranura `slot` (0 = local, 1 = visitante).
+    ///
+    /// Se inicializa desde los asientos del modo y puede cambiarse con
+    /// [`Self::set_team`], como en PES: cada mando puede elegir su equipo
+    /// independientemente del modo de partido.
+    pub fn slot_team(&self, slot: usize) -> Option<usize> {
+        self.slot_teams.get(slot).copied().flatten()
+    }
+
+    /// Cambia el equipo al que juega la ranura `slot`.
+    ///
+    /// Devuelve `false` si la ranura no existe o `team` no es 0 ni 1.
+    /// Múltiples ranuras pueden compartir el mismo equipo (co-op).
+    pub fn set_team(&mut self, slot: usize, team: usize) -> bool {
+        if slot >= MAX_HUMAN_SLOTS || team >= 2 {
+            return false;
+        }
+        // La ranura debe existir en el modo actual.
+        if !self.mode.seats().iter().any(|s| s.slot == slot) {
+            return false;
+        }
+        self.slot_teams[slot] = Some(team);
+        true
     }
 
     /// Vista legada de dos mandos: marca las ranuras XInput 0 y 1.
@@ -525,12 +562,18 @@ impl MultiplayerSetup {
     }
 
     /// Ranuras activas del modo con su equipo y dispositivo, en orden.
+    ///
+    /// El equipo de cada ranura se toma de [`Self::slot_teams`], que puede
+    /// haberse modificado con [`Self::set_team`] (estilo PES: cada mando elige
+    /// su equipo independientemente del modo).
     pub fn active_slots(&self) -> Vec<(Seat, SlotDevice)> {
         self.mode
             .seats()
             .iter()
             .copied()
             .map(|seat| {
+                let team = self.slot_teams[seat.slot].unwrap_or(seat.team);
+                let seat = Seat { slot: seat.slot, team };
                 let device = self.devices[seat.slot]
                     .filter(|device| self.device_available(*device))
                     .or_else(|| {

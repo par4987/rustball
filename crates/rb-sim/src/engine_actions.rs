@@ -263,6 +263,19 @@ impl MatchEngine {
         pass_power: f32,
     ) {
         let team = owner.team;
+        // Saque del medio (Ley 8): el primer toque debe ir hacia el arco rival.
+        if self.kickoff_first_touch
+            && self.restart_kind == RestartKind::Kickoff
+            && self.restart_team == team
+        {
+            let dir = self.teams[team].attacking_dir;
+            let aim = direction.normalized_or(Vec2::new(dir, 0.0));
+            if aim.x * dir <= 0.0 {
+                self.kickoff_live(team);
+                return;
+            }
+            self.kickoff_first_touch = false;
+        }
         let passer = owner.player;
         let power_scale = pass_power_scale(pass_power);
         if manual_aim && direction.length_sq() > 0.01 {
@@ -644,8 +657,12 @@ impl MatchEngine {
         Some(candidate)
     }
 
-    /// Cambio de jugador dirigido: elige al compañero más cercano al balón en
-    /// la dirección pedida desde el jugador actual, sin pisar a otro humano.
+    /// Cambio de jugador dirigido (estilo PES): elige al compañero más cercano
+    /// al balón en la dirección del stick desde el jugador actual, sin pisar a
+    /// otro humano. La dirección tiene prioridad sobre la cercanía: un jugador
+    /// un poco más lejos pero bien alineado gana sobre uno muy cercano pero
+    /// lateral. El arquero solo es elegible si tiene el balón o está fuera del
+    /// área.
     pub(super) fn switch_controlled_towards(&mut self, slot: usize, direction: Vec2) -> bool {
         let Some(team) = self.human_team_slot(slot) else {
             return false;
@@ -666,24 +683,39 @@ impl MatchEngine {
             {
                 continue;
             }
+            // El arquero solo es válido si tiene el balón o está fuera del área.
+            if p.is_goalkeeper() {
+                let has_ball = self.ball.owner.map(|o| o.team == team && o.player == i).unwrap_or(false);
+                let in_box = self.pitch.in_penalty_area(self.ball.pos, self.defending_goal_side(team));
+                let out_of_area = !in_box || p.pos.distance(self.ball.pos) > 4.0;
+                if !has_ball && !out_of_area {
+                    continue;
+                }
+            }
             let delta = p.pos - origin;
+            let distance = delta.length();
+            if distance < 0.5 {
+                continue;
+            }
             let alignment = delta.normalized_or(aim).dot(aim);
+            let threshold = match level {
+                // Manual: solo dirección, umbral bajo para no bloquear.
+                AssistLevel::Manual => 0.25,
+                // Semi: dirección pesa fuerte, umbral medio.
+                AssistLevel::Semi => 0.35,
+                // Automático: ignora dirección, ir al más cercano al balón.
+                AssistLevel::Automatico => -1.0,
+            };
+            if alignment < threshold {
+                continue;
+            }
+            // Score: alineación pesada, luego cercanía al balón como desempate.
+            // En PES, un jugador bien alineado gana aunque esté un poco más lejos.
             let score = match level {
-                // Manual: sólo manda la dirección del stick.
-                AssistLevel::Manual => {
-                    if alignment < 0.35 {
-                        continue;
-                    }
-                    alignment
-                }
-                // Semi: la dirección pesa fuerte y la cercanía al balón desempata.
-                AssistLevel::Semi => {
-                    if alignment < 0.35 {
-                        continue;
-                    }
-                    alignment * 20.0 - p.pos.distance(ball) * 0.1
-                }
-                // Automático: el más cercano al balón, sin mirar la dirección.
+                AssistLevel::Manual => alignment,
+                AssistLevel::Semi => alignment * 15.0 - distance * 0.08,
+                // Automático: el más cercano al balón (no al origen), ignorando
+                // la dirección.
                 AssistLevel::Automatico => -p.pos.distance(ball),
             };
             if best.map(|(_, s)| score > s).unwrap_or(true) {
