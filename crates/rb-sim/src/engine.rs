@@ -10770,6 +10770,9 @@ impl MatchEngine {
         receiver: Option<usize>,
         intent: KickIntent,
     ) {
+        // El balón se juega: el saque inicial deja de estar pendiente y el
+        // partido sigue como juego normal.
+        self.kickoff_first_touch = false;
         // Un ejecutor de reinicio que vuelve a patear antes que otro jugador
         // comete doble toque (Leyes 13 a 17).
         if self.register_touch(owner) {
@@ -12795,6 +12798,10 @@ impl MatchEngine {
     /// Registra un toque del balón. Devuelve true si es doble toque: el
     /// ejecutor de un reinicio volvió a tocar antes que cualquier otro.
     fn register_touch(&mut self, toucher: PlayerRef) -> bool {
+        // Un toque de otro jugador termina el saque inicial pendiente.
+        if self.kickoff_first_touch && self.restart_taker != Some(toucher) {
+            self.kickoff_first_touch = false;
+        }
         // Si el rival toca el balón, la mano anterior del atacante deja de
         // anular un gol futuro (Leyes 10 y 12).
         if let Some(hand) = self.hand_touch {
@@ -13136,6 +13143,14 @@ impl MatchEngine {
 
     fn move_players(&mut self, dt: f32, game_dt: f32) {
         let weather_speed = self.weather.player_speed_factor();
+        // Saque inicial pendiente: el ejecutor no se aleja del balón, que espera
+        // quieto en el centro hasta que lo juegue (Ley 8: no se conduce).
+        let kickoff_taker = if self.kickoff_first_touch {
+            self.restart_taker
+        } else {
+            None
+        };
+        let center = self.pitch.center();
         let momentum = [self.momentum(0), self.momentum(1)];
         let emotion_sprint = [
             self.emotion_factor(0, EmotionAspect::Sprint),
@@ -13257,6 +13272,14 @@ impl MatchEngine {
                 p.vel += dv.clamp_length(accel_limit * dt);
                 p.pos += p.vel * dt;
                 p.pos = self.pitch.clamp_to_pitch(p.pos);
+                if let Some(taker) = kickoff_taker {
+                    if taker.team == t && taker.player == i {
+                        let delta = p.pos - center;
+                        if delta.length() > 1.2 {
+                            p.pos = center + delta.normalized_or(Vec2::X) * 1.2;
+                        }
+                    }
+                }
                 // Giro suave del cuerpo hacia la dirección de carrera.
                 if p.vel.length() > 0.15 {
                     let target_facing = p.vel.normalized_or(p.facing);
@@ -13368,6 +13391,16 @@ impl MatchEngine {
                 self.ball.height = THROW_IN_HOLD_HEIGHT;
                 self.ball.vertical_velocity = 0.0;
                 self.pass_flight = None;
+                return;
+            }
+            // Saque inicial: el balón está quieto en el centro hasta que el que
+            // saca lo juega. No se conduce (Ley 8): el ejecutor puede moverse
+            // para acomodarse, pero el balón no lo sigue.
+            if self.kickoff_first_touch && self.restart_taker == Some(owner) {
+                self.ball.pos = self.pitch.center();
+                self.ball.velocity = Vec2::ZERO;
+                self.ball.height = 0.0;
+                self.ball.vertical_velocity = 0.0;
                 return;
             }
 
@@ -20370,7 +20403,7 @@ mod tests {
     }
 
     #[test]
-    fn a_human_kickoff_is_normal_play_with_the_ball_under_control() {
+    fn a_human_kickoff_is_live_play_but_the_taker_cannot_carry() {
         use crate::input::PlayerInput;
         let mut e = engine(CompetitionRules::standard(), 605);
         e.set_time_scale(1.0);
@@ -20393,7 +20426,8 @@ mod tests {
         );
         assert!(e.ball.pos.distance(e.pitch.center()) < 1.0);
         let start = e.teams[0].players[owner.player].pos;
-        // Manejo normal: conducir con el stick.
+        // El ejecutor se mueve con el stick, pero NO conduce: el balón queda
+        // quieto en el centro hasta que lo juega (Ley 8).
         e.apply_input(PlayerInput {
             move_dir: Vec2::new(1.0, 0.0),
             ..Default::default()
@@ -20404,7 +20438,19 @@ mod tests {
         let moved = e.teams[0].players[owner.player].pos.distance(start);
         assert!(
             moved > 0.4,
-            "conduce con el stick como en juego abierto: {moved}"
+            "el ejecutor se acomoda moviéndose: {moved}"
+        );
+        assert!(
+            e.ball.pos.distance(e.pitch.center()) < 1.0,
+            "el balón no sigue al jugador (no se conduce): {:?}",
+            e.ball.pos
+        );
+        assert!(
+            e.teams[0].players[owner.player]
+                .pos
+                .distance(e.pitch.center())
+                <= 1.3,
+            "el ejecutor no se aleja del balón"
         );
         assert_eq!(e.ball.owner.map(|o| o.team), Some(0));
         // Pase normal: el balón sale del pie y sigue la dirección de la mira.
