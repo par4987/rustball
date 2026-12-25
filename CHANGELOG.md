@@ -1,6 +1,6 @@
 # Changelog · Rustball
 
-Evolución del proyecto a partir de su historial de git: **220 commits** entre el
+Evolución del proyecto a partir de su historial de git: **233 commits** entre el
 11 y el 23 de diciembre de 2026. Cada viñeta se puede rastrear a un commit (hash
 corto entre paréntesis); dentro de cada área el orden va de lo más viejo a lo
 más nuevo. Los commits que mezclaban varios frentes se citan completos en el
@@ -92,6 +92,14 @@ catálogo de documentos, en [docs/INDEX.md](docs/INDEX.md).
 - Cambios: se pueden pedir en cualquier momento y se ejecutan en la próxima
   interrupción; la escena muestra al que sale caminando a la banda y al que
   entra llegando desde ella a su puesto (cccfad7).
+- Pelota parada integrada del parche externo `setpiece_keeper_fix` (base
+  2772753): orientación del arquero, penal visible con estirada al palo,
+  distancias legales por tipo de reinicio (Leyes 13-17), saque de arco corto
+  raso, córner estilo PES con corridas por rol y saque del medio inmediato
+  (0354d51).
+- Saque del medio humano: sigue en juego vivo, pero el ejecutor no puede
+  conducir el balón: espera quieto en el centro hasta que lo juega y el jugador
+  no se aleja más de 1,2 m (Ley 8) (8f570f1).
 - Bloque defensivo: la línea frena como máximo en el borde del área grande con
   la pelota del rival (antes podía meterse hasta el arco), la trampa del
   offside la empuja hasta la línea del balón o la mitad de cancha, y el bloque
@@ -319,6 +327,10 @@ catálogo de documentos, en [docs/INDEX.md](docs/INDEX.md).
 - Sustituciones en pausa: la pestaña ya no bloquea el pedido con el juego en
   marcha; el cambio queda pedido para la próxima interrupción y el panel
   muestra cuál (cccfad7).
+- Pelota parada simplificada: se elimina el panel modal (y el módulo
+  `setpiece_ui`), queda una mira mínima del ejecutor en la cancha; se suman los
+  perfiles PES Tipo 1 y Tipo 2 y la selección de equipo por ranura en el
+  multijugador local (0354d51).
 - Pestañas del resumen final como chips y datos de Estrategia como tarjetas con
   etiqueta y valor (166d6a0, 9deb8a1).
 - Tabla de posiciones de competición como filas-tarjeta con medalla de puesto y
@@ -514,12 +526,16 @@ versionan (ver `.gitignore`), así que no aparecen en el historial.
 - Test de ataque al área: el delantero ocupa el área con el balón adelante y
   respeta la línea de offside con la defensa adelantada (14f1d8b).
 - Clippy limpio: silencio deliberado en `shoot_aimed_kind` (06ad768).
+- Adaptación del árbol a la integración del parche: test de línea media del
+  saque inicial reescrito para el saque en juego vivo, teclas del stick derecho
+  sin duplicar y tres tests del playbook marcados como pendientes de adaptar
+  (0ca083d).
 
 ## Estado
 
 - **Juego completo offline**, en Rust y con 8 crates propios (motor, datos,
   competiciones, render, audio, UI y app), sin motor externo. [STATUS.md](STATUS.md)
-  reporta 2969 tests, 938 equipos, 28 140 jugadores y 88 competiciones.
+  reporta 2958 tests, 938 equipos, 28 140 jugadores y 88 competiciones.
 - **Windows y Linux**: corre en Windows y, tras el port integrado en tres PRs
   (f50797e, ca38041, 8f650a4), en Linux con ventana, GPU, audio y gamepad; el
   detalle está en [docs/PORT_LINUX.md](docs/PORT_LINUX.md).
