@@ -1076,6 +1076,10 @@ struct CrossFlight {
     timer: f32,
     /// Máximo de atacantes en el área visto durante el vuelo.
     max_box: u32,
+    /// Es un centro de juego abierto (se mide en las estadísticas de centros).
+    /// El córner también registra el vuelo para que los atacantes ataquen los
+    /// palos, pero es otra jugada: sus números no se suman a los del centro.
+    counts_as_cross: bool,
 }
 
 /// Rearme defensivo en curso tras una pérdida de balón.
@@ -2735,6 +2739,18 @@ impl MatchEngine {
         if let Some(pending) = self.pending_inputs.get_mut(slot) {
             pending.merge(input);
         }
+    }
+
+    /// Última dirección de movimiento enviada para la ranura humana `slot`.
+    ///
+    /// La app la consulta al ejecutar una acción que estuvo guardada en el
+    /// buffer: el pase (o el remate) tiene que salir hacia donde apunta el
+    /// stick en ese momento, no hacia donde apuntaba al pedirlo.
+    pub fn human_move_dir(&self, slot: usize) -> Vec2 {
+        self.pending_inputs
+            .get(slot)
+            .map(|input| input.move_dir)
+            .unwrap_or(Vec2::ZERO)
     }
 
     /// Asigna `index` a la ranura y libera ese jugador de cualquier otra ranura
@@ -6699,7 +6715,9 @@ impl MatchEngine {
                 // corridas de los atacantes ocurran durante el vuelo (PES:
                 // arrancan cuando se golpea, no mientras se prepara la jugada)
                 // y para que el plan del córner siga vivo en Playing.
-                self.start_cross_flight(team, taker, target);
+                // No es un centro de juego abierto: no entra en las métricas
+                // de centros (tiene las suyas: córners).
+                self.start_cross_flight(team, taker, target, false);
             }
             RestartKind::FreeKick => {
                 let distance = pos.distance(goal);
@@ -7029,7 +7047,9 @@ impl MatchEngine {
                 .count() as u32;
             cross.max_box = cross.max_box.max(in_box);
             if cross.timer <= 0.0 || self.ball.owner.is_some() {
-                self.stats.cross_box_runners[cross.team] += cross.max_box;
+                if cross.counts_as_cross {
+                    self.stats.cross_box_runners[cross.team] += cross.max_box;
+                }
                 self.cross_flight = None;
             } else {
                 self.cross_flight = Some(cross);
@@ -7215,14 +7235,14 @@ impl MatchEngine {
                         .collect()
                 })
                 .collect();
-            for t in 0..2 {
+            for (t, human_row) in human_controlled.iter().enumerate() {
                 if t == piece_team {
                     continue;
                 }
                 let (mouth_min, mouth_max) = self.pitch.goal_mouth_y();
                 let own_goal_x = self.pitch.goal_x(self.defending_goal_side(t));
-                for i in 0..self.teams[t].players.len() {
-                    if human_controlled[t][i] {
+                for (i, is_human) in human_row.iter().enumerate() {
+                    if *is_human {
                         continue;
                     }
                     let player = &mut self.teams[t].players[i];
@@ -9055,7 +9075,22 @@ impl MatchEngine {
 
     /// Registra un centro en vuelo: la jugada sigue viva y los compañeros
     /// atacan el área hasta que alguien toque el balón o se agote el tiempo.
-    fn start_cross_flight(&mut self, team: usize, kicker: usize, target: Vec2) {
+    fn start_cross_flight(
+        &mut self,
+        team: usize,
+        kicker: usize,
+        target: Vec2,
+        counts_as_cross: bool,
+    ) {
+        // Si había un centro anterior todavía en vuelo (lo reemplaza otro
+        // golpeo, por ejemplo tras un rebote o un córner), se cierra su cuenta
+        // antes de pisarlo: si no, su máximo en el área se perdía y el total de
+        // atacantes en vuelo quedaba por debajo de los contados al centro.
+        if let Some(previous) = self.cross_flight {
+            if previous.counts_as_cross {
+                self.stats.cross_box_runners[previous.team] += previous.max_box;
+            }
+        }
         let side = geometry::attacking_goal(self.teams[team].attacking_dir);
         let in_box = self.teams[team]
             .players
@@ -9073,6 +9108,7 @@ impl MatchEngine {
             target,
             timer: 2.5,
             max_box: in_box,
+            counts_as_cross,
         });
     }
 
@@ -10459,8 +10495,11 @@ impl MatchEngine {
                 best = Some((i, score));
             }
         }
+        // Sin receptor en la dirección pedida NO se recurre al mejor pase de
+        // cualquier lado: un pase apuntado hacia atrás o al costado tiene que
+        // salir hacia allá (al compañero alineado o al espacio), nunca cambiar
+        // de rumbo al frente por su cuenta.
         best.map(|(i, _)| i)
-            .or_else(|| self.best_pass_option(team, passer, include_backward))
     }
 
     fn pass_lane_clear(&self, team: usize, from: Vec2, to: Vec2) -> bool {
@@ -11285,7 +11324,7 @@ impl MatchEngine {
         let distance = pos.distance(target);
         let apex = (2.6 + distance * 0.08).clamp(3.2, 6.0);
         let receiver = chosen.map(|(i, _)| i);
-        self.start_cross_flight(team, owner.player, target);
+        self.start_cross_flight(team, owner.player, target, true);
         self.arc_kick(owner, target, apex, true, receiver);
         // Centro con comba: el balón se cierra hacia el arco desde la banda.
         let side = if pos.y < target.y { 1.0 } else { -1.0 };
@@ -19760,6 +19799,10 @@ mod tests {
         let up = e.best_pass_option_towards(0, 0, Vec2::new(0.0, 1.0), true);
         assert_eq!(right, Some(1));
         assert_eq!(up, Some(2));
+        // Apuntar hacia atrás no puede devolver a un compañero que está
+        // adelante: sin nadie en esa dirección no hay receptor asistido.
+        let back = e.best_pass_option_towards(0, 0, Vec2::new(-1.0, 0.0), true);
+        assert_eq!(back, None, "nadie está detrás del pasador");
     }
 
     #[test]
@@ -23650,6 +23693,64 @@ mod tests {
             e.ball.velocity.x < 0.0,
             "desde la esquina derecha el centro va al área: {:?}",
             e.ball.velocity
+        );
+    }
+
+    #[test]
+    fn a_corner_flight_does_not_pollute_the_cross_statistics() {
+        // El córner registra un vuelo para que los atacantes ataquen los palos,
+        // pero no es un centro de juego abierto: si sus números se sumaran a
+        // `cross_box_runners` sin contar como `crosses`, la media de atacantes
+        // en el área durante el vuelo salía disparatada (68.86 en el reporte).
+        let mut e = engine(CompetitionRules::standard(), 203);
+        e.begin_restart(
+            RestartKind::Corner,
+            0,
+            Vec2::new(geometry::PITCH_LENGTH, 0.0),
+        );
+        e.execute_restart();
+        let flight = e.cross_flight.expect("el vuelo del córner queda registrado");
+        assert!(!flight.counts_as_cross);
+        for _ in 0..300 {
+            if e.cross_flight.is_none() {
+                break;
+            }
+            e.fixed_update();
+        }
+        assert!(e.cross_flight.is_none(), "el vuelo caduca");
+        assert_eq!(e.stats.crosses[0], 0, "el córner no se cuenta como centro");
+        assert_eq!(
+            e.stats.cross_box_runners[0], 0,
+            "tampoco suma a los atacantes en el área durante el vuelo de un centro"
+        );
+
+        // Un centro de juego abierto sí alimenta la métrica.
+        let mut e = offside_scene(2078);
+        let owner = PlayerRef { team: 0, player: 0 };
+        e.teams[0].players[0].pos = Vec2::new(84.0, 12.0);
+        e.teams[0].players[0].target = e.teams[0].players[0].pos;
+        e.teams[0].players[1].pos = Vec2::new(93.0, 32.0);
+        e.teams[0].players[1].target = e.teams[0].players[1].pos;
+        e.teams[0].players[1].vel = Vec2::ZERO;
+        e.ball.pos = e.teams[0].players[0].pos;
+        e.ball.owner = Some(owner);
+        e.cross(owner);
+        let flight = e.cross_flight.expect("el centro queda en vuelo");
+        assert!(flight.counts_as_cross);
+        // Un segundo centro antes de que caduque el primero cierra la cuenta
+        // del anterior en vez de pisarla: no se pierde ningún atacante.
+        e.cross(owner);
+        for _ in 0..300 {
+            if e.cross_flight.is_none() {
+                break;
+            }
+            e.fixed_update();
+        }
+        assert!(
+            e.stats.cross_box_runners[0] >= e.stats.cross_box_attackers[0],
+            "cada centro cuenta en vuelo al menos a los atacantes que había en el área: {} vs {}",
+            e.stats.cross_box_runners[0],
+            e.stats.cross_box_attackers[0]
         );
     }
 

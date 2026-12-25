@@ -894,7 +894,7 @@ fn handle_key(
                     .multiplayer
                     .active_slots()
                     .iter()
-                    .filter_map(|(seat, _)| Some(seat.slot))
+                    .map(|(seat, _)| seat.slot)
                     .next_back()
                     .or(state.controls_selected_slot);
             } else {
@@ -13212,7 +13212,14 @@ fn drain_input_buffer(engine: &mut MatchEngine, buffer: &mut InputBuffer, now: f
         let ready = buffer.poll(slot, now, INPUT_BUFFER_WINDOW, |kind| {
             intent_available(engine, slot, kind)
         });
-        if let Some(input) = ready {
+        if let Some(mut input) = ready {
+            // La mira vigente manda: la acción pudo pedirse unos cuadros antes
+            // y el stick ya apunta a otro lado. Si el jugador no está
+            // apuntando a nada ahora, se conserva la dirección guardada.
+            let current = engine.human_move_dir(slot);
+            if current.length_sq() > 0.01 && (input.pass || input.through || input.shoot) {
+                input.move_dir = current;
+            }
             engine.apply_input_slot(slot, input);
         }
     }
@@ -14325,6 +14332,10 @@ fn play_match(
                             pad_pass_pending[index] = None;
                             input.pass_power = pass_charge(pad_pass_hold[index]);
                             pad_pass_hold[index] = 0.0;
+                            // La dirección que manda es la del stick al soltar:
+                            // se puede cargar el pase y girar el stick mientras
+                            // tanto, y el pase sale hacia donde se apunta.
+                            input.move_dir = move_dirs[slot];
                             route_input(&mut engine, &mut input_buffer, slot, input, visual_time);
                         }
                     }

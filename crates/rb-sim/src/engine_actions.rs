@@ -340,7 +340,16 @@ impl MatchEngine {
     ) {
         let team = owner.team;
         let pos = self.teams[team].players[owner.player].pos;
-        let aim = direction.normalized_or(Vec2::new(self.teams[team].attacking_dir, 0.0));
+        // Sin dirección de stick (p. ej. el portador ya orientado al costado),
+        // el pase sigue hacia donde mira el jugador, no hacia el arco rival:
+        // antes caía al frente recto aunque el cuerpo apuntara a otro lado.
+        let facing = self.teams[team].players[owner.player].facing;
+        let fallback = if facing.length_sq() > 0.01 {
+            facing
+        } else {
+            Vec2::new(self.teams[team].attacking_dir, 0.0)
+        };
+        let aim = direction.normalized_or(fallback);
         let receiver = self.manual_pass_receiver(team, owner.player, aim);
         // Con un compañero alineado, el pase va a sus pies (o un poco adelante
         // de su carrera), no a un punto fijo a 22 m: antes el balón pasaba de
@@ -404,7 +413,7 @@ impl MatchEngine {
             None => (box_center, None),
         };
         let distance = pos.distance(target);
-        self.start_cross_flight(team, owner.player, target);
+        self.start_cross_flight(team, owner.player, target, true);
         self.kick_ball(
             owner,
             target,
@@ -435,7 +444,7 @@ impl MatchEngine {
         };
         let distance = pos.distance(target);
         let apex = (2.8 + distance * 0.07).clamp(3.2, 5.6);
-        self.start_cross_flight(team, owner.player, target);
+        self.start_cross_flight(team, owner.player, target, true);
         self.arc_kick(owner, target, apex, true, receiver);
         self.ball.spin = if pos.y < target.y { 4.5 } else { -4.5 };
         self.stats.early_crosses[team] += 1;
@@ -876,23 +885,88 @@ impl MatchEngine {
         self.keeper_hold[team] = 0.0;
         let power = power.clamp(0.1, 1.0);
         let pos = self.teams[team].players[keeper].pos;
-        let aimed = if direction.length_sq() > 0.01 {
+        // Con stick: el saque va hacia donde apunta el humano. Sólo se busca
+        // un compañero EN ESA DIRECCIÓN (hacia atrás incluido); si no hay
+        // nadie alineado, la pelota sale hacia ese espacio, nunca al mejor
+        // compañero de otro lado (antes, apuntar atrás con el arquero
+        // terminaba jugándola al frente).
+        if direction.length_sq() > 0.01 {
             let aim = direction.normalized_or(Vec2::X);
-            self.teams[team]
-                .players
-                .iter()
-                .enumerate()
-                .filter(|(i, mate)| *i != keeper && mate.on_pitch && !mate.sent_off)
-                .map(|(i, mate)| {
+            let mut best: Option<(usize, f32)> = None;
+            for (i, mate) in self.teams[team].players.iter().enumerate() {
+                if i == keeper || !mate.on_pitch || mate.sent_off {
+                    continue;
+                }
+                let delta = mate.pos - pos;
+                let dist = delta.length();
+                if dist < 2.0 || dist > 45.0 {
+                    continue;
+                }
+                let alignment = delta.normalized_or(aim).dot(aim);
+                // Fuera del cono de la mira no es el destinatario elegido.
+                if alignment < 0.35 {
+                    continue;
+                }
+                let openness = self.nearest_opponent_distance(team, mate.pos).min(14.0);
+                let lane = self.pass_lane_clear(team, pos, mate.pos);
+                let score = alignment * 30.0 - dist * 0.10 + openness * 0.30
+                    + if lane { 4.0 } else { 0.0 };
+                if best.map(|(_, s)| score > s).unwrap_or(true) {
+                    best = Some((i, score));
+                }
+            }
+            // Jugada hacia atrás: si nadie cae en el cono estricto de la mira,
+            // se busca entre los compañeros que están a la altura del arquero o
+            // detrás (nunca adelante). Así un defensor cercano recibe el saque
+            // atrasado en vez de lanzar el balón hacia el arco propio.
+            let dir = self.teams[team].attacking_dir;
+            if best.is_none() && aim.x * dir < -0.2 {
+                for (i, mate) in self.teams[team].players.iter().enumerate() {
+                    if i == keeper || !mate.on_pitch || mate.sent_off {
+                        continue;
+                    }
                     let delta = mate.pos - pos;
-                    (i, delta.normalized_or(aim).dot(aim) * 30.0 - delta.length() * 0.1)
-                })
-                .filter(|(_, score)| *score > 8.0)
-                .max_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal))
-                .map(|(i, _)| i)
-        } else {
-            None
-        };
+                    let dist = delta.length();
+                    if dist < 2.0 || dist > 45.0 || delta.x * dir > 0.5 {
+                        continue;
+                    }
+                    let alignment = delta.normalized_or(aim).dot(aim);
+                    let openness = self.nearest_opponent_distance(team, mate.pos).min(14.0);
+                    let lane = self.pass_lane_clear(team, pos, mate.pos);
+                    let score = alignment * 30.0 - dist * 0.10 + openness * 0.30
+                        + if lane { 4.0 } else { 0.0 };
+                    if best.map(|(_, s)| score > s).unwrap_or(true) {
+                        best = Some((i, score));
+                    }
+                }
+            }
+            let (target, receiver) = match best {
+                Some((i, _)) => {
+                    let mate = &self.teams[team].players[i];
+                    (self.pitch.clamp_to_pitch(mate.pos + mate.vel * 0.25), Some(i))
+                }
+                None => (
+                    self.pitch.clamp_to_pitch(pos + aim * (10.0 + power * 14.0)),
+                    None,
+                ),
+            };
+            let distance = pos.distance(target);
+            let force = (distance * 0.55 + 4.0).clamp(8.0, 18.0) * (0.7 + power * 0.6);
+            self.kick_ball(
+                PlayerRef {
+                    team,
+                    player: keeper,
+                },
+                target,
+                force,
+                0.8,
+                true,
+                receiver,
+            );
+            self.finish_keeper_distribution(team, keeper);
+            self.stats.keeper_hand_distributions[team] += 1;
+            return;
+        }
         let mut best: Option<(usize, f32)> = None;
         for (i, mate) in self.teams[team].players.iter().enumerate() {
             if i == keeper || !mate.on_pitch || mate.sent_off {
@@ -906,7 +980,7 @@ impl MatchEngine {
                 continue;
             }
             let openness = self.nearest_opponent_distance(team, mate.pos).min(14.0);
-            let score = -dist + openness * 0.6 + if aimed == Some(i) { 40.0 } else { 0.0 };
+            let score = -dist + openness * 0.6;
             if best.map(|(_, s)| score > s).unwrap_or(true) {
                 best = Some((i, score));
             }
@@ -1841,5 +1915,196 @@ mod tests {
         );
         assert!(one_twos > 0, "la IA debe usar paredes");
         assert!(skill_moves > 0, "la IA debe usar filigranas");
+    }
+
+    #[test]
+    fn a_neutral_stick_pass_follows_the_players_facing() {
+        // Sin dirección de stick y sin compañeros a la vista, el pase sale hacia
+        // donde mira el portador; antes salía recto al frente aunque el cuerpo
+        // apuntara al costado.
+        let mut e = engine(106);
+        clear_pitch(&mut e);
+        place(&mut e, 0, 0, Vec2::new(60.0, 34.0));
+        place(&mut e, 1, 0, Vec2::new(90.0, 34.0));
+        e.teams[0].players[0].facing = Vec2::new(0.0, -1.0);
+        e.ball.owner = Some(PlayerRef { team: 0, player: 0 });
+        e.ball.pos = Vec2::new(60.0, 34.0);
+        e.human_pass(
+            PlayerRef { team: 0, player: 0 },
+            Vec2::ZERO,
+            PassKind::Auto,
+            false,
+            0.0,
+        );
+        assert!(
+            e.ball.velocity.y < -8.0 && e.ball.velocity.x.abs() < 1.0,
+            "el pase sigue la orientación del jugador: {:?}",
+            e.ball.velocity
+        );
+        // Lo mismo entrando por la entrada real de la ranura humana (stick
+        // neutro + botón de pase), que es el camino del partido.
+        let mut e = engine(109);
+        clear_pitch(&mut e);
+        place(&mut e, 0, 0, Vec2::new(60.0, 34.0));
+        place(&mut e, 1, 0, Vec2::new(90.0, 34.0));
+        e.teams[0].players[0].facing = Vec2::new(0.0, -1.0);
+        e.set_human_team(Some(0));
+        e.ball.owner = Some(PlayerRef { team: 0, player: 0 });
+        e.ball.pos = Vec2::new(60.0, 34.0);
+        e.apply_input(PlayerInput {
+            pass: true,
+            ..Default::default()
+        });
+        e.apply_human(0.0);
+        assert!(
+            e.ball.velocity.y < -8.0 && e.ball.velocity.x.abs() < 1.0,
+            "el pase del humano con stick neutro sigue su orientación: {:?}",
+            e.ball.velocity
+        );
+        // Y con la mira puesta al costado, tampoco se va al frente.
+        let mut e = engine(104);
+        clear_pitch(&mut e);
+        place(&mut e, 0, 0, Vec2::new(60.0, 34.0));
+        place(&mut e, 0, 1, Vec2::new(85.0, 34.0)); // adelante
+        place(&mut e, 0, 2, Vec2::new(45.0, 34.0)); // atrás
+        e.ball.owner = Some(PlayerRef { team: 0, player: 0 });
+        e.ball.pos = Vec2::new(60.0, 34.0);
+        e.human_pass(
+            PlayerRef { team: 0, player: 0 },
+            Vec2::new(0.0, -1.0),
+            PassKind::Auto,
+            false,
+            0.0,
+        );
+        assert!(
+            e.ball.velocity.y < -8.0 && e.ball.velocity.x.abs() < 2.0,
+            "apuntar al costado manda al costado: {:?}",
+            e.ball.velocity
+        );
+    }
+
+    #[test]
+    fn a_keeper_throw_backwards_follows_the_aim() {
+        // Sin nadie atrás, mirar hacia el propio arco lanza la pelota hacia
+        // atrás (espacio), no al compañero más cercano que está adelante.
+        let (mut e, gk) = keeper_setup(101);
+        place(&mut e, 0, 1, Vec2::new(25.0, 34.0));
+        place(&mut e, 0, 2, Vec2::new(35.0, 12.0));
+        place(&mut e, 0, 3, Vec2::new(35.0, 56.0));
+        e.keeper_throw_short(0, gk, Vec2::new(-1.0, 0.0), 0.3);
+        assert!(
+            e.ball.owner.is_none() && e.ball.velocity.x < -2.0,
+            "el saque con la mano va hacia donde apunta el arquero: {:?}",
+            e.ball.velocity
+        );
+        assert!(
+            e.pass_flight.is_none(),
+            "sin destinatario atrás, sale al espacio"
+        );
+        // Con un compañero alineado atrás, el saque va a su encuentro.
+        let (mut e, gk) = keeper_setup(102);
+        place(&mut e, 0, 1, Vec2::new(2.0, 30.0));
+        place(&mut e, 0, 2, Vec2::new(35.0, 34.0));
+        e.keeper_throw_short(0, gk, Vec2::new(-1.0, 0.0), 0.3);
+        let pass = e.pass_flight.expect("hay destinatario alineado atrás");
+        assert_eq!(pass.player, 1, "elige al compañero que está atrás");
+        assert!(
+            e.ball.velocity.x < 0.0,
+            "el balón va hacia atrás: {:?}",
+            e.ball.velocity
+        );
+        // Si nadie está en el cono estricto pero hay un compañero a la altura
+        // del arquero o detrás, el saque va a él (no se arriesga el arco propio).
+        let (mut e, gk) = keeper_setup(111);
+        place(&mut e, 0, 1, Vec2::new(4.0, 16.0));
+        place(&mut e, 0, 2, Vec2::new(35.0, 34.0));
+        e.keeper_throw_short(0, gk, Vec2::new(-1.0, 0.0), 0.3);
+        let pass = e.pass_flight.expect("hay compañero atrasado a la altura");
+        assert_eq!(pass.player, 1);
+        assert!(
+            e.ball.velocity.y < 0.0,
+            "la pelota va hacia el compañero atrasado: {:?}",
+            e.ball.velocity
+        );
+        // Por la entrada real: arquero humano con las manos, stick hacia atrás
+        // y botón de pase (la acción de arquero y el pase común armados juntos).
+        let (mut e, gk) = keeper_setup(110);
+        e.set_human_team(Some(0));
+        place(&mut e, 0, 1, Vec2::new(25.0, 34.0));
+        place(&mut e, 0, 2, Vec2::new(35.0, 12.0));
+        e.apply_input(PlayerInput {
+            keeper_action: Some(KeeperAction::ThrowShort),
+            pass: true,
+            move_dir: Vec2::new(-1.0, 0.0),
+            ..Default::default()
+        });
+        e.apply_human(0.0);
+        assert_eq!(e.stats.keeper_hand_distributions[0], 1);
+        assert_ne!(
+            e.ball.owner,
+            Some(PlayerRef { team: 0, player: gk }),
+            "el arquero juega el balón"
+        );
+        assert!(
+            e.ball.velocity.x < -2.0,
+            "el saque del arquero humano con stick atrás va hacia atrás: {:?}",
+            e.ball.velocity
+        );
+    }
+
+    #[test]
+    fn a_keeper_punt_backwards_follows_the_aim() {
+        let (mut e, gk) = keeper_setup(103);
+        place(&mut e, 0, 1, Vec2::new(25.0, 34.0));
+        place(&mut e, 0, 2, Vec2::new(35.0, 12.0));
+        e.keeper_punt(0, gk, Vec2::new(-1.0, 0.0), 0.3);
+        assert!(
+            e.ball.velocity.x < 0.0,
+            "la volea apuntada atrás no se da vuelta al frente: {:?}",
+            e.ball.velocity
+        );
+    }
+
+    #[test]
+    fn a_keeper_with_the_ball_at_his_feet_passes_with_the_foot() {
+        // Cesión al arquero (balón a los pies, sin manos): la tecla de pase
+        // manda a la vez la acción de arquero y el pase común; como la acción
+        // de manos no vale, se juega el pase con el pie.
+        let (mut e, gk) = keeper_setup(107);
+        e.set_human_team(Some(0));
+        e.keeper_holding_hands[0] = false;
+        e.keeper_backpass[0] = true;
+        place(&mut e, 0, 1, Vec2::new(25.0, 34.0));
+        e.apply_input(PlayerInput {
+            keeper_action: Some(KeeperAction::ThrowShort),
+            pass: true,
+            move_dir: Vec2::new(1.0, 0.0),
+            ..Default::default()
+        });
+        e.apply_human(0.0);
+        assert!(e.ball.owner.is_none(), "el balón sale de los pies");
+        assert!(
+            e.ball.speed() > 5.0,
+            "el pase se ejecuta: {}",
+            e.ball.speed()
+        );
+        assert_eq!(e.teams[0].players[gk].touches, 1);
+        assert_eq!(
+            e.stats.keeper_hand_distributions[0], 0,
+            "no usó las manos"
+        );
+        // Con las manos, en cambio, el saque es la acción de arquero (una sola).
+        let (mut e, _gk) = keeper_setup(108);
+        e.set_human_team(Some(0));
+        place(&mut e, 0, 1, Vec2::new(25.0, 34.0));
+        e.apply_input(PlayerInput {
+            keeper_action: Some(KeeperAction::ThrowShort),
+            pass: true,
+            move_dir: Vec2::new(1.0, 0.0),
+            ..Default::default()
+        });
+        e.apply_human(0.0);
+        assert_eq!(e.stats.keeper_hand_distributions[0], 1);
+        assert!(e.ball.speed() > 3.0, "el saque con la mano se ejecuta");
     }
 }

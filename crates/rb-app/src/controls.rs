@@ -953,8 +953,17 @@ impl ControlProfile {
         match self {
             ControlProfile::Classic => match context {
                 KeyContext::Keeper => match key {
-                    Key::Space => actions.set(ControlAction::KeeperThrowShort),
-                    Key::L => actions.set(ControlAction::KeeperThrowThrough),
+                    // Con el balón en las manos son saques del arquero; si lo
+                    // tiene a los pies (p. ej. tras una cesión) la misma tecla
+                    // juega el pase normal con el pie.
+                    Key::Space => {
+                        actions.set(ControlAction::KeeperThrowShort);
+                        actions.set(ControlAction::Pass);
+                    }
+                    Key::L => {
+                        actions.set(ControlAction::KeeperThrowThrough);
+                        actions.set(ControlAction::Through);
+                    }
                     Key::J => actions.set(ControlAction::KeeperPunt),
                     Key::Shift => actions.set(ControlAction::KeeperRoll),
                     _ => {}
@@ -976,8 +985,14 @@ impl ControlProfile {
             },
             ControlProfile::Pes => match context {
                 KeyContext::Keeper => match key {
-                    pes::BUTTON_A => actions.set(ControlAction::KeeperThrowShort),
-                    pes::BUTTON_Y => actions.set(ControlAction::KeeperThrowThrough),
+                    pes::BUTTON_A => {
+                        actions.set(ControlAction::KeeperThrowShort);
+                        actions.set(ControlAction::Pass);
+                    }
+                    pes::BUTTON_Y => {
+                        actions.set(ControlAction::KeeperThrowThrough);
+                        actions.set(ControlAction::Through);
+                    }
                     pes::BUTTON_X => actions.set(ControlAction::KeeperPunt),
                     pes::RB => actions.set(ControlAction::KeeperRoll),
                     _ => {}
@@ -1047,8 +1062,14 @@ impl ControlProfile {
             },
             ControlProfile::Pes2 => match context {
                 KeyContext::Keeper => match key {
-                    pes2::BUTTON_A => actions.set(ControlAction::KeeperThrowShort),
-                    pes2::BUTTON_Y => actions.set(ControlAction::KeeperThrowThrough),
+                    pes2::BUTTON_A => {
+                        actions.set(ControlAction::KeeperThrowShort);
+                        actions.set(ControlAction::Pass);
+                    }
+                    pes2::BUTTON_Y => {
+                        actions.set(ControlAction::KeeperThrowThrough);
+                        actions.set(ControlAction::Through);
+                    }
                     pes2::BUTTON_X => actions.set(ControlAction::KeeperPunt),
                     pes2::RB => actions.set(ControlAction::KeeperRoll),
                     _ => {}
@@ -1475,9 +1496,11 @@ impl ControlProfile {
                 ControlProfile::Classic => {
                     if pressed(pass) {
                         actions.set(ControlAction::KeeperThrowShort);
+                        actions.set(ControlAction::Pass);
                     }
                     if pressed(through) {
                         actions.set(ControlAction::KeeperThrowThrough);
+                        actions.set(ControlAction::Through);
                     }
                     if pressed(shoot) {
                         actions.set(ControlAction::KeeperPunt);
@@ -1489,9 +1512,11 @@ impl ControlProfile {
                 ControlProfile::Pes => {
                     if pressed(pass) {
                         actions.set(ControlAction::KeeperThrowShort);
+                        actions.set(ControlAction::Pass);
                     }
                     if pressed(through) {
                         actions.set(ControlAction::KeeperThrowThrough);
+                        actions.set(ControlAction::Through);
                     }
                     if pressed(shoot) {
                         actions.set(ControlAction::KeeperPunt);
@@ -1503,9 +1528,11 @@ impl ControlProfile {
                 ControlProfile::Pes2 => {
                     if pressed(pass) {
                         actions.set(ControlAction::KeeperThrowShort);
+                        actions.set(ControlAction::Pass);
                     }
                     if pressed(through) {
                         actions.set(ControlAction::KeeperThrowThrough);
+                        actions.set(ControlAction::Through);
                     }
                     if pressed(shoot) {
                         actions.set(ControlAction::KeeperPunt);
@@ -1830,7 +1857,10 @@ pub fn numpad_actions(key: Key, context: KeyContext) -> Option<ActionSet> {
     let mut set = ActionSet::NONE;
     match key {
         Key::Num0 => match context {
-            KeyContext::Keeper => set.set(ControlAction::KeeperThrowShort),
+            KeyContext::Keeper => {
+                set.set(ControlAction::KeeperThrowShort);
+                set.set(ControlAction::Pass);
+            }
             _ => set.set(ControlAction::Pass),
         },
         Key::Num1 => match context {
@@ -1838,7 +1868,10 @@ pub fn numpad_actions(key: Key, context: KeyContext) -> Option<ActionSet> {
             _ => set.set(ControlAction::Shoot),
         },
         Key::Num2 => match context {
-            KeyContext::Keeper => set.set(ControlAction::KeeperThrowThrough),
+            KeyContext::Keeper => {
+                set.set(ControlAction::KeeperThrowThrough);
+                set.set(ControlAction::Through);
+            }
             KeyContext::KeeperRush => set.set(ControlAction::KeeperRush),
             _ => set.set(ControlAction::Through),
         },
@@ -2428,6 +2461,21 @@ mod tests {
                 .keeper,
             Some(KeeperAction::Rush)
         );
+        // La tecla de pase del arquero deja además armado el pase común: si el
+        // arquero tiene la pelota a los pies (no puede usar las manos), la
+        // misma tecla juega con el pie en vez de no hacer nada.
+        let keeper_pass = classic.key_actions(Key::Space, KeyContext::Keeper);
+        assert!(keeper_pass.pass, "la tecla de pase arma el pase con el pie");
+        assert_eq!(keeper_pass.keeper, Some(KeeperAction::ThrowShort));
+        let keeper_through = pes.key_actions(pes::BUTTON_Y, KeyContext::Keeper);
+        assert!(
+            keeper_through.through,
+            "la tecla de hueco arma el pase filtrado con el pie"
+        );
+        assert_eq!(keeper_through.keeper, Some(KeeperAction::ThrowThrough));
+        let numpad = numpad_actions(Key::Num0, KeyContext::Keeper).expect("acción de lateral");
+        assert!(numpad.pass);
+        assert_eq!(numpad.keeper, Some(KeeperAction::ThrowShort));
     }
 
     #[test]
