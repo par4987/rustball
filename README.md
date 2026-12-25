@@ -33,9 +33,11 @@ sin motor externo. Equipos, jugadores, escudos y ligas se generan por código.
   interactiva, manos, DOGSO, ley de la ventaja, lesiones, alargue y descuento.
   Las 17 leyes están investigadas y traducidas al motor en
   [REGLAS_Y_REFERENCIAS.md](docs/REGLAS_Y_REFERENCIAS.md).
-- Set pieces humanas (tiro libre, córner, penal, lateral y saque de arco),
-  remates con variantes, pases apuntados y filtrados, gambeta, barrida, clima,
-  13 cámaras, repeticiones, intro y resumen con MVP.
+- Set pieces humanas (tiro libre, córner, penal, lateral y saque de arco) que se
+  juegan en vivo con los controles normales, con la mira del ejecutor en la
+  cancha; remates con variantes (la altura se elige con los modificadores del
+  remate), pases apuntados y filtrados, gambeta, barrida, clima, 13 cámaras,
+  repeticiones, intro y resumen con MVP.
 - **Playbook de pelota parada**: hasta cinco jugadas por equipo (córner, tiro
   libre y lateral) con roles por jugador, asignación por tipo de jugada, zona y
   botón, **cambio de ejecutor** en la ventana de decisión y transición que
