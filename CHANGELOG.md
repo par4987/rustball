@@ -349,6 +349,8 @@ catálogo de documentos, en [docs/INDEX.md](docs/INDEX.md).
   (e4370d3, 116f060).
 - Panel de pausa modernizado: chips de resumen y barras comparativas por
   estadística, con la altura del remate en la pelota parada (5b73df5).
+- Pase cargado con teclado: la dirección se toma al soltar la tecla, así girar
+  mientras se carga manda el pase hacia donde se apunta (7e599a4).
 
 ### Datos y contenido
 
