@@ -554,7 +554,7 @@ versionan (ver `.gitignore`), así que no aparecen en el historial.
 
 - **Juego completo offline**, en Rust y con 8 crates propios (motor, datos,
   competiciones, render, audio, UI y app), sin motor externo. [STATUS.md](STATUS.md)
-  reporta 2963 tests, 938 equipos, 28 140 jugadores y 88 competiciones.
+  reporta 2964 tests, 938 equipos, 28 140 jugadores y 88 competiciones.
 - **Windows y Linux**: corre en Windows y, tras el port integrado en tres PRs
   (f50797e, ca38041, 8f650a4), en Linux con ventana, GPU, audio y gamepad; el
   detalle está en [docs/PORT_LINUX.md](docs/PORT_LINUX.md).

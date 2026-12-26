@@ -13913,6 +13913,21 @@ fn play_match(
                             continue;
                         }
                         input.pass_power = charge;
+                        // La dirección que manda es la del stick al soltar: se
+                        // puede cargar el pase y girar mientras tanto, y el
+                        // pase sale hacia donde se apunta (si no hay dirección
+                        // nueva, se conserva la que se tenía al pedirlo).
+                        if let Some(rb_ui::SlotDevice::Keyboard(block)) =
+                            controls.device_for_slot(slot)
+                        {
+                            input.move_dir = pass_release_direction(
+                                profile,
+                                &pressed,
+                                block,
+                                two_keyboards,
+                                input.move_dir,
+                            );
+                        }
                         route_input(&mut engine, &mut input_buffer, slot, input, visual_time);
                     }
                 }
@@ -18064,6 +18079,26 @@ fn draw_charge_bar(fb: &mut Framebuffer, y: i32, fill: f32, color: Color) {
 /// Segundos que lleva mantenido el botón de pase → potencia 0..1.
 fn pass_charge(hold: f32) -> f32 {
     (hold / PASS_CHARGE_SECONDS).clamp(0.0, 1.0)
+}
+
+/// Dirección del bloque de teclado en el instante de soltar el pase cargado.
+///
+/// Si el jugador sigue marcando una dirección al soltar, manda esa; si no,
+/// se conserva la dirección que tenía al empezar a cargar (`fallback`).
+fn pass_release_direction(
+    profile: ControlProfile,
+    pressed: &HashSet<Key>,
+    block: rb_ui::KeyboardBlock,
+    two_keyboards: bool,
+    fallback: Vec2,
+) -> Vec2 {
+    let axes = profile.key_move_block(pressed, block, two_keyboards);
+    let current = Vec2::new(axes.x as f32, axes.y as f32);
+    if current.length_sq() > 0.01 {
+        current
+    } else {
+        fallback
+    }
 }
 
 /// ¿El pase de esta acción se dispara al soltar el botón para cargar potencia?
@@ -26466,6 +26501,35 @@ mod tests {
             ..pass
         }));
         assert!(!should_defer_pass(&ActionSet::NONE));
+    }
+
+    #[test]
+    fn pass_release_uses_the_stick_direction_at_release() {
+        let profile = ControlProfile::Classic;
+        let block = rb_ui::KeyboardBlock::Main;
+        let pressed = |list: &[Key]| -> HashSet<Key> { list.iter().copied().collect() };
+        // Al soltar se sigue apretando otra dirección: manda la nueva.
+        assert_eq!(
+            pass_release_direction(
+                profile,
+                &pressed(&[Key::Up]),
+                block,
+                false,
+                Vec2::new(1.0, 0.0)
+            ),
+            Vec2::new(0.0, 1.0)
+        );
+        // Sin dirección apretada al soltar, se conserva la del pedido.
+        assert_eq!(
+            pass_release_direction(
+                profile,
+                &pressed(&[]),
+                block,
+                false,
+                Vec2::new(1.0, 0.0)
+            ),
+            Vec2::new(1.0, 0.0)
+        );
     }
 
     #[test]
