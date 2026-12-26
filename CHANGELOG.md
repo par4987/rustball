@@ -1,7 +1,7 @@
 # Changelog · Rustball
 
-Evolución del proyecto a partir de su historial de git: **235 commits** entre el
-11 y el 23 de diciembre de 2026. Cada viñeta se puede rastrear a un commit (hash
+Evolución del proyecto a partir de su historial de git: **240 commits** entre el
+11 y el 25 de diciembre de 2026. Cada viñeta se puede rastrear a un commit (hash
 corto entre paréntesis); dentro de cada área el orden va de lo más viejo a lo
 más nuevo. Los commits que mezclaban varios frentes se citan completos en el
 área que más peso tiene, sin agregar nada que el mensaje no diga.
@@ -111,6 +111,17 @@ catálogo de documentos, en [docs/INDEX.md](docs/INDEX.md).
 - Pases: el pase manual apunta al compañero alineado en vez de a un punto fijo
   a 22 m (el balón pasaba de largo por encima) y el botón de pase siempre se
   ejecuta (5b73df5).
+- Pases y arquero: el pase sigue la orientación del jugador cuando el stick no
+  marca dirección (antes salía recto al frente aunque el cuerpo apuntara al
+  costado); un pase apuntado a una dirección sin compañero alineado ya no cae
+  al mejor pase de otra dirección; los saques del arquero con stick (mano corta,
+  mano al hueco y volea) van hacia donde se apunta, también hacia atrás, con un
+  defensor atrasado como respaldo; con el balón a los pies (cesión) la tecla de
+  pase juega con el pie; la app usa la dirección vigente del stick al soltar el
+  pase cargado y al consumir del buffer (c1deeb8).
+- Estadísticas: los córners ya no suman a `cross_box_runners` (el máximo en vuelo
+  daba 68,86, imposible); un centro nuevo cierra la cuenta del anterior. Medido:
+  máx. en vuelo 2,57 frente a 2,14 atacantes al centrar (c1deeb8).
 
 ### Reglas y arbitraje
 
@@ -533,12 +544,17 @@ versionan (ver `.gitignore`), así que no aparecen en el historial.
   saque inicial reescrito para el saque en juego vivo, teclas del stick derecho
   sin duplicar y tres tests del playbook marcados como pendientes de adaptar
   (0ca083d).
+- Tests nuevos de dirección de pase y arquero: stick neutro con cuerpo al
+  costado, saque atrasado del arquero (mano, volea y por la entrada real),
+  arquero con el balón a los pies y córner que no contamina las métricas de
+  centros (c1deeb8).
+- Contadores tras la corrección de pases: 2963 tests (docs).
 
 ## Estado
 
 - **Juego completo offline**, en Rust y con 8 crates propios (motor, datos,
   competiciones, render, audio, UI y app), sin motor externo. [STATUS.md](STATUS.md)
-  reporta 2958 tests, 938 equipos, 28 140 jugadores y 88 competiciones.
+  reporta 2963 tests, 938 equipos, 28 140 jugadores y 88 competiciones.
 - **Windows y Linux**: corre en Windows y, tras el port integrado en tres PRs
   (f50797e, ca38041, 8f650a4), en Linux con ventana, GPU, audio y gamepad; el
   detalle está en [docs/PORT_LINUX.md](docs/PORT_LINUX.md).
